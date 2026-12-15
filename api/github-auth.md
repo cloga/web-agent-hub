@@ -1,6 +1,6 @@
 # GitHub authentication cloud contract
 
-verified_at: 2026-12-14
+verified_at: 2026-12-16
 
 recheck_trigger: GitHub device-flow, host profile isolation, or Azure Tables concurrency changes.  
 related_assets: `src/lib/githubAuth.js`, `src/lib/githubOperations.js`, `test/github-auth.test.js`.
@@ -15,6 +15,9 @@ related_assets: `src/lib/githubAuth.js`, `src/lib/githubOperations.js`, `test/gi
   public client identifier from the user approval and host-side token exchange.
 - [Azure entity-group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions):
   profile slots and operation records share one partition with ETag-conditional transactions.
+- [GitHub authenticated user](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)
+  supplies host-verified identity; [Azure Update Entity](https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2)
+  uses `If-Match` to keep additive config edits from overwriting an existing rule.
 
 Existing Azure auth is the authorization baseline. GitHub additionally needs owner wildcard
 bindings, session-scoped auth-required notifications, and immediately terminal cancellation.
@@ -24,6 +27,14 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 - Owner-only config/bindings/login/action/cancel/poll; host tokens must match route hosts.
   Sessions must belong to the current owner and exact host; disabled nodes fail closed.
 - Bindings normalize `owner/repo` or `owner/*`, exact wins; `default`/`native` are reserved.
+- After GitHub.com login, owner settings offer one-click personal bindings from the online host's
+  authenticated profile inventory. `POST /api/github-auth/hosts/{hostId}/personal-binding`
+  accepts `{repo,profileId}` only if `repo` is the case-insensitive `<login>/*` and the target
+  host has a single authenticated profile for that login. This inserts a guarded `{profileId,personal:true}`
+  wildcard without replacing an explicit rule, changing the OAuth Client ID, or exceeding 64 bindings.
+  Login alone does not write bindings. Guarded rules are kept out of the legacy storage map so
+  older API versions cannot interpret them as unconditional bindings after a rollback.
+  Organizations and cross-account overrides still require manual rules.
 - In **GitHub 多账号治理**, save the public Client ID from a GitHub OAuth App with Device
   Flow enabled. `PUT /api/github-auth/oauth-client` accepts `{oauthClientId}` (empty
   clears the saved value). The owner config takes precedence over the Hub
@@ -73,8 +84,11 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 - `turn.start` resolves the current session owner's binding using host workspace Git metadata or
   same-owner project provenance, never browser-supplied context. It projects only
   `payload.githubContext:{profileId,repo}` and `payload.githubBindings:{[repo]:profileId}` (strings),
-  not unrelated owner bindings. Direct and durable dispatch share a snapshot; resumed tasks lose
-  context rather than silently switching accounts if the owner binding has changed.
+  not unrelated owner bindings. A personal wildcard requires GitHub.com repo provenance and a
+  unique matching authenticated identity on the dispatch host; an identically named profile logged
+  into a different account does not qualify. Its snapshot adds `githubContext.personal:true`.
+  Direct and durable dispatch share a snapshot; resumed tasks lose context rather than silently
+  switching accounts if the binding or its identity guard has changed.
 
 Rejected: cloud OAuth/CLI execution, credential storage, command-claim routes, and process-only
 dedup. The Hub distributes only the public identifier; the host performs OAuth and stores

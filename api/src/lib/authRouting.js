@@ -37,11 +37,14 @@ async function githubContextForSession(store, session, hostId, payload, visited 
     const parent = await store.getSession(parentId);
     if (parent?.memberId === member.memberId) project = parent.projectRepo;
   }
-  const repo = normalizeRepo(workspace?.git?.repo)
-    || normalizeRepo(typeof project === 'string' ? project : project?.repo);
+  const workspaceRepo = normalizeRepo(workspace?.git?.repo);
+  const repo = workspaceRepo || normalizeRepo(typeof project === 'string' ? project : project?.repo);
   if (!repo) return null;
-  const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), repo);
-  return binding ? { profileId: binding.profileId, repo } : null;
+  // Canonical project repos use two segments only for GitHub.com.
+  const repoHost = workspace?.git?.remoteHost || (workspaceRepo ? '' : 'github.com');
+  const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), repo,
+    repoHost === 'github.com' ? host?.githubAuth : null);
+  return binding ? { ...binding, repo } : null;
 }
 
 async function projectGithubEnvelope(store, hostId, envelope, stored = false) {
@@ -58,7 +61,8 @@ async function projectGithubEnvelope(store, hostId, envelope, stored = false) {
     && (!actorId || (actor?.role === 'owner' && actor.memberId === session.memberId))) {
     const context = await githubContextForSession(store, session, hostId, payload);
     // A queued task cannot silently switch accounts after an owner changes its binding.
-    if (context && (!stored || (previous?.profileId === context.profileId && previous?.repo === context.repo))) {
+    if (context && (!stored || (previous?.profileId === context.profileId && previous?.repo === context.repo
+      && previous?.personal === context.personal))) {
       payload.githubContext = context;
       payload.githubBindings = { [context.repo]: context.profileId };
     }

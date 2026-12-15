@@ -279,7 +279,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       git.canGitPush = git.pushHealth !== 'blocked'
         && (typeof git.canGitPush === 'boolean' ? git.canGitPush : git.pushHealth === 'ok');
       const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
-      const binding = resolveGithubBindingForRepo(githubConfig, git.repo);
+      const binding = resolveGithubBindingForRepo(githubConfig, git.repo, git.remoteHost === 'github.com' ? hb.githubAuth : null);
       const profileReady = binding ? hb?.githubAuth?.cliAvailable === true && hb.githubAuth.profiles?.some((profile) =>
         profile.profileId === binding.profileId && profile.status === 'authenticated'
         && profile.login?.toLowerCase() === owner) === true : git.githubProfileReady !== false;

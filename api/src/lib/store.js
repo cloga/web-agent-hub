@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
-const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig } = require('./githubAuth');
+const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
@@ -1789,7 +1789,9 @@ class MemoryStore {
 
   async patchGithubConfig(memberId, patch) {
     const mid = sanitizeId(memberId);
-    return this.saveGithubConfig(mid, { bindings: {}, ...this.githubConfigs.get(mid), ...patch });
+    const current = this.githubConfigs.get(mid) || { bindings: {} };
+    const changes = typeof patch === 'function' ? patch(sanitizeGithubConfig(current)) : patch;
+    return changes === null ? sanitizeGithubConfig(current) : this.saveGithubConfig(mid, { ...current, ...changes });
   }
 
   createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
@@ -4025,7 +4027,7 @@ class AzureStorageStore {
     if (!mid) throw new Error('Invalid memberId');
     const safe = sanitizeGithubConfig(config);
     await this.sessionsTable.upsertEntity({
-      partitionKey: 'github_config', rowKey: mid, payloadJson: JSON.stringify(safe),
+      partitionKey: 'github_config', rowKey: mid, payloadJson: JSON.stringify(githubConfigForStorage(safe)),
     }, 'Replace');
     return safe;
   }
@@ -4039,8 +4041,10 @@ class AzureStorageStore {
       try { row = await this.sessionsTable.getEntity(partitionKey, rowKey); }
       catch (error) { if (error.statusCode !== 404) throw error; }
       const current = row ? sanitizeStoredGithubConfig(JSON.parse(row.payloadJson)) : { bindings: {} };
-      const saved = sanitizeGithubConfig({ ...current, ...patch });
-      const entity = { partitionKey, rowKey, payloadJson: JSON.stringify(saved) };
+      const changes = typeof patch === 'function' ? patch(current) : patch;
+      if (changes === null) return current;
+      const saved = sanitizeGithubConfig({ ...current, ...changes });
+      const entity = { partitionKey, rowKey, payloadJson: JSON.stringify(githubConfigForStorage(saved)) };
       try {
         if (row) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: row.etag });
         else await this.sessionsTable.createEntity(entity);

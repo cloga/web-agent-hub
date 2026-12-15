@@ -17,6 +17,11 @@
   const PROBE_TIMEOUT_HINT = '宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失，稍后点击「刷新」或等待自动恢复。';
   const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
   const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
+  const BINDING_ERRORS = {
+    personal_binding_unavailable: '个人仓绑定不可用：请确认宿主机在线且该 GitHub.com 账号已登录、无重复档位。',
+    github_binding_exists: '此仓库通配规则已有绑定，未覆盖原规则。',
+    github_binding_limit: '已达到 64 条绑定上限，请先移除不再使用的绑定。',
+  };
   const formatCountdown = (ms) => {
     const totalSec = Math.max(0, Math.ceil(ms / 1000));
     const minutes = Math.floor(totalSec / 60);
@@ -509,6 +514,8 @@
       this.panelError = node('p', '', 'settings-hint');
       this.panelError.setAttribute('role', 'status');
       this.hostList = node('div');
+      this.bindingSummary = node('p', '', 'settings-hint');
+      this.bindingSummary.tabIndex = -1;
       this.bindingList = node('div');
       const form = node('form', '', 'azure-form github-auth-form auth-binding-form');
       const repo = input(form, '仓库 owner/repo 或 owner/*', 140);
@@ -519,7 +526,7 @@
       this.profileOptions.id = 'github-binding-profile-options';
       profile.setAttribute('list', this.profileOptions.id);
       const actions = node('div', '', 'azure-actions');
-      const save = node('button', '保存绑定', 'auth-button');
+      const save = node('button', '添加绑定', 'auth-button');
       save.type = 'submit';
       actions.append(save);
       form.append(this.profileOptions, actions);
@@ -529,9 +536,11 @@
         if (await this.saveBindings({ ...this.bindings, [repo.value.trim().toLowerCase()]: { profileId: profile.value.trim() } })) form.reset();
         save.disabled = false;
       });
-      this.root.append(heading, node('p', '凭据仅保留在宿主机隔离 profile；无需提前登录。精确仓库绑定优先于 owner/*。', 'settings-hint'),
+      this.root.append(heading, node('p', '凭据仅保留在宿主机隔离 profile。', 'settings-hint'),
         this.buildOauthForm(), this.panelError, this.hostList, node('h4', '仓库 → GitHub profile'),
-        node('p', '绑定后，对应仓库的 gh 和 PR 操作会使用此隔离账号。', 'settings-hint'), this.bindingList, form);
+        node('p', '登录后可在账号旁一键绑定同名个人仓。组织仓或跨账号映射需手动添加，可逐条绑定多个仓库。', 'settings-hint'),
+        node('p', '精确规则 owner/repo 优先于通配规则 owner/*。', 'settings-hint'),
+        this.bindingSummary, this.bindingList, form);
       this.buildDialog();
     }
     buildOauthForm() {
@@ -789,10 +798,11 @@
       if (!this.isOwner()) return;
       const generation = this.generation, sequence = this.loadSequence = (this.loadSequence || 0) + 1;
       const oauthRevision = this.oauthRevision;
+      const bindingRevision = this.bindingRevision;
       try {
         const data = await this.api('/api/github-auth/config', { cache: 'no-store', timeoutMs: 12000 });
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
-        this.bindings = data.bindings || {};
+        if (bindingRevision === this.bindingRevision) this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
         for (const host of this.hosts) {
           const entry = this.settingsEntries.get(host.hostId);
@@ -887,6 +897,19 @@
                 ? (host.githubAuth?.cliUpgradeRequired ? '需升级 gh' : host.githubAuth?.probeTimedOut ? '探测超时' : '探测失败')
                 : '未登录', authenticated));
           row.append(info);
+          const personal = host.personalBindings?.find(({ profileId, repo }) =>
+            profileId === item.profileId && !Object.hasOwn(this.bindings, repo));
+          if (authenticated && personal) {
+            const bind = button(`一键绑定 ${personal.repo}`, async () => {
+              bind.disabled = true;
+              if (await this.writeBindings(`/api/github-auth/hosts/${encodeURIComponent(host.hostId)}/personal-binding`, 'POST', personal)) {
+                this.bindingSummary.focus();
+              }
+              bind.disabled = Boolean(this.pendingSettingsOperation(host.hostId));
+            });
+            bind.dataset.profileAction = '';
+            actions.append(bind);
+          }
           for (const [label, action] of [[authenticated ? '重新登录' : '登录', 'login'], ['刷新', 'refresh'], ['退出登录', 'logout']]) {
             const control = button(label, (event) => {
               if (action !== 'logout' || window.confirm(`确认退出隔离 profile ${item.profileId}？`)) {
@@ -906,27 +929,40 @@
     }
     renderBindings() {
       this.bindingList.textContent = '';
-      for (const [repo, binding] of Object.entries(this.bindings)) {
+      const bindings = Object.entries(this.bindings);
+      this.bindingSummary.textContent = `已保存 ${bindings.length} 条绑定`;
+      if (!bindings.length) {
+        this.bindingList.append(node('p', '暂无绑定，可一键补全个人仓或在下方添加规则。', 'settings-hint'));
+      }
+      for (const [repo, binding] of bindings) {
         const row = node('div', '', 'azure-binding');
-        row.append(node('span', `${repo} → ${binding.profileId}`), button('移除', async () => {
+        row.append(node('span', `${repo} → ${binding.profileId}${binding.personal ? '（同名个人仓）' : ''}`), button('移除', async () => {
           const next = { ...this.bindings }; delete next[repo]; await this.saveBindings(next);
         }));
         this.bindingList.append(row);
       }
     }
-    async saveBindings(bindings) {
+    saveBindings(bindings) {
+      return this.writeBindings('/api/github-auth/bindings', 'PUT', { bindings });
+    }
+    async writeBindings(path, method, body) {
       if (!this.isOwner() || this.saving) return false;
       const generation = this.generation;
       this.saving = true;
       try {
-        const result = await this.api('/api/github-auth/bindings', { method: 'PUT', body: JSON.stringify({ bindings }), timeoutMs: 12000 });
+        const result = await this.api(path, { method, body: JSON.stringify(body), timeoutMs: 12000 });
         if (generation !== this.generation || !this.isOwner()) return false;
+        this.bindingRevision = (this.bindingRevision || 0) + 1;
         this.bindings = result.bindings;
+        this.renderHosts();
         this.renderBindings();
         this.panelError.textContent = '绑定已保存';
         return true;
       } catch (error) {
-        if (generation === this.generation) this.panelError.textContent = error.message;
+        if (method === 'POST' && error.status === 409 && generation === this.generation) await this.load();
+        if (generation === this.generation && this.isOwner()) {
+          this.panelError.textContent = BINDING_ERRORS[error.data?.error] || error.message;
+        }
         return false;
       } finally { this.saving = false; }
     }
