@@ -17,7 +17,7 @@ When a control plane stops heartbeating, the failed process cannot vouch for its
 `api/src/lib/factoryMetamonitor.js` evaluates four planes independently:
 
 1. **`roomBatchSweep`** — Reads the persisted sweep maintenance row (`room-batch-sweep`) directly without claiming or extending its lease; detects missing receipts, missed 60s cadence windows, repeated `slowRooms` failures, and sweep execution anomalies.
-2. **`schedulerFollowup`** — Audits blocked dependencies, follow-up hooks, merge receipt reconciliation, and triage or host-restart handbacks. It flags orders verified for more than 15 minutes with a bound PR but no confirmed merge, in-flight receipt, or active merge order for that repo/PR and known head. Legacy verification retains matching merge confirmation from its final GitHub PR check. Pending human approvals and read-only reports are excluded. This is a ledger alert, not a live GitHub merge check or authorization to merge.
+2. **`schedulerFollowup`** — Audits blocked dependencies, follow-up hooks, merge receipt reconciliation, and triage or host-restart handbacks. It flags orders verified for more than 15 minutes when the bound PR is still open at the known head and has no in-flight merge receipt or active merge order. The monitor first excludes matching merge confirmations, pending human approvals, and read-only reports, then checks up to eight distinct PRs per tick using read-only GitHub lookups. Excess candidates rotate across ticks. `verifiedMergeChecks` distinguishes unavailable or deferred lookups from confirmed open PRs; neither authorizes a merge.
 3. **`verification`** — Audits verification stalls, expired leases, unflushed rework/escalation flags, and runtime failures. It also flags recent Super Master write orders with `premerge_repo_unconfigured`: their targets passed the unified pre-merge capability check, but no valid repo allowlist was configured when the order was negotiated.
 4. **`cadence`** — Audits `daily_proactive` (24h) and `weekly_dreaming` (7d) tasks on each member's authoritative Super Master session for missed trigger windows, expired claim leases, stale action reservations, and explicit disable switches.
 
@@ -28,7 +28,7 @@ Each plane reports exactly one explicit state:
 | `healthy` | Within expected cadence and zero unhandled stalls/failures | Yes (only when all 4 planes are `healthy`) |
 | `missed_trigger` | Heartbeat missing/stale or overdue item not advanced within SLA | No (`P0`) |
 | `failed` | Exhausted recovery/reconciliation, crashed lease, or runtime failure | No (`P0`) |
-| `unreadable` | Independent storage read failed or returned malformed state | No (`P0`) |
+| `unreadable` | Independent storage or GitHub read failed or returned malformed state | No (`P0`) |
 | `paused` | Explicitly paused via `HUB_FACTORY_PAUSED_PLANES` or disabled cadence switches | No (`P2`, auto-action suppressed) |
 
 Paused and unreadable states are never collapsed into `healthy`, and never trigger duplicate recovery actions.
