@@ -533,6 +533,35 @@ test('concurrent review and legacy dispatch respect the pending unified executor
   assert.equal((await store.listWorkOrders('s')).length, 1);
 });
 
+for (const boundary of ['createSession', 'createWorkOrder']) {
+  test(`an expired executor cannot publish after a replacement during ${boundary}`, async (t) => {
+    const { store, dispatch, events } = await singleRepoFixture(t);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const create = store[boundary].bind(store);
+    t.mock.method(store, boundary, async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return create(...args);
+    }, { times: 1 });
+    const original = dispatch();
+    await Promise.race([entered.promise, original.then(() => assert.fail('Expected a paused creator'))]);
+    try {
+      t.mock.timers.tick(120001);
+      for (const hostId of ['home-pc', 'worker', 'legacy']) await store.upsertHost(await store.getHost(hostId));
+      const replacement = await dispatch({ targetHostId: 'legacy', prompt: 'Finish the same task.' });
+      assert.equal(replacement.status, 201);
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await original).jsonBody.code, 'STALE_EXECUTOR_RESERVATION');
+    assert.deepEqual(events.filter((event) => event.type === 'turn.start').map((event) => event.hostId), ['legacy']);
+    assert.equal((await store.listWorkOrders('s')).length, 1);
+    assert.equal((await store.listSessionsForMember('owner')).filter((session) => session.workOrderId).length, 1);
+  });
+}
+
 test('a canonical query-string source is distinct, but its append belongs to the original executor', async (t) => {
   const { store, dispatch } = await singleRepoFixture(t);
   const direct = (id, extra) => dispatch({ ...extra, sourceMessageId: undefined }, `https://hub.example/?sourceMessageId=${id}`);
@@ -543,8 +572,16 @@ test('a canonical query-string source is distinct, but its append belongs to the
     url: `https://hub.example/?sourceMessageId=${next.messageId}`, params: { sessionId: 's', workOrderId },
   });
   assert.equal(append.jsonBody.append.sourceMessageId, next.messageId);
+  const independent = await dispatch({ independentTask: true, prompt: 'Independent parallel task.' });
+  const sibling = await handleAppendWorkOrder({
+    ...request({ host: 'home-pc', body: { content: 'Test the separate change.', sourceMessageId: next.messageId } }),
+    params: { sessionId: 's', workOrderId: independent.jsonBody.workOrder.workOrderId },
+  });
+  assert.equal(sibling.status, 200);
   for (const extra of [{ taskType: 'review' }, { targetHostId: 'legacy' }]) {
-    assert.equal((await direct(next.messageId, extra)).jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+    const response = await direct(next.messageId, extra);
+    assert.equal(response.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+    assert.equal(response.jsonBody.workOrderId, workOrderId);
   }
   for (const content of ['Feature B', 'Feature C']) {
     const { messageId } = await store.appendMessage('s', { role: 'user', content });
@@ -552,6 +589,28 @@ test('a canonical query-string source is distinct, but its append belongs to the
     assert.equal(result.status, 201);
     assert.equal(result.jsonBody.workOrder.sourceMessageId, messageId);
   }
+});
+
+test('pre-upgrade query-only operation receipts are reusable only on the bound source turn', async (t) => {
+  const { store, dispatch, base } = await singleRepoFixture(t);
+  const sourceTurnId = 'original-turn';
+  const source = await store.appendMessage('s', { role: 'user', turnId: sourceTurnId, content: 'File the issue.' });
+  const contract = { state: 'issue_created', title: 'Track a feature' };
+  const task = {
+    title: 'Issue', taskType: 'implementation', prompt: 'Create the requested issue.',
+    sourceMessageId: '', sourceTurnId, acceptanceCriteria: [`deliveryContract: issue_created ${contract.title}`],
+  };
+  const { key } = computeDispatchKey({ ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['worker'] });
+  await store.createWorkOrder('s', {
+    workOrderId: 'legacy-query', status: 'running', dispatchKey: key, sourceMessageId: '', sourceTurnId,
+    targetHostIds: ['worker'], configSnapshot: { projectRepo: { repo: base.projectRepo }, deliveryContract: contract },
+  });
+  const replay = await dispatch(task, `https://hub.example/?sourceMessageId=${source.messageId}`);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.workOrder.workOrderId, 'legacy-query');
+  const other = await store.appendMessage('s', { role: 'user', turnId: 'other-turn', content: 'A new issue.' });
+  assert.equal((await dispatch({ ...task, sourceTurnId: 'other-turn' },
+    `https://hub.example/?sourceMessageId=${other.messageId}`)).status, 201);
 });
 
 test('rolling dispatch keys reuse matching old receipts but separate repositories and operation contracts', async (t) => {

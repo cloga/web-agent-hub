@@ -145,6 +145,30 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
 
+test('a stale executor cannot publish a work order or release a newer claim for the same order', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const workOrderId = 'task';
+    const reserve = (leaseId) => store.reserveWorkOrderDispatch('room', 'feature', { workOrderId, leaseId }, {
+      allowReplace: (prior) => prior.leaseId === 'old',
+    });
+    assert.ok((await reserve('old')).reserved);
+    assert.ok((await reserve('current')).reserved);
+    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'old'), false);
+    const read = () => store.getWorkOrderDispatch('room', 'feature');
+    assert.equal((await read()).leaseId, 'current');
+    const record = { workOrderId, appends: [{ content: 'x'.repeat(340_000) }] };
+    const save = (id) => store.createWorkOrder('room', record, {
+      ifAbsent: true, authorizeWrite: async () => (await read())?.leaseId === id,
+    });
+    assert.equal(await save('old'), null);
+    assert.equal(await store.getWorkOrder('room', workOrderId), null);
+    if (store.blobContainer) assert.deepEqual(await Array.fromAsync(store.blobContainer.listBlobsFlat()), []);
+    assert.equal((await save('current')).workOrderId, workOrderId);
+    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'current'), true);
+    assert.equal(await read(), null);
+  }
+});
+
 test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
   const a = createAzureStore();
   const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });

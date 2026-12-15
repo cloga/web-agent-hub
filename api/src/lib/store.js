@@ -1143,7 +1143,7 @@ class MemoryStore {
     return existed;
   }
 
-  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false, authorizeWrite } = {}) {
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
@@ -1154,6 +1154,7 @@ class MemoryStore {
       createdAt: (workOrder && workOrder.createdAt) || now,
       updatedAt: now,
     };
+    if (authorizeWrite && !await authorizeWrite()) return null;
     let roomMap = this.workOrders.get(rid);
     if (!roomMap) {
       roomMap = new Map();
@@ -1234,11 +1235,16 @@ class MemoryStore {
     return { reserved: false, reservation: structuredClone(existing) };
   }
 
-  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+  async getWorkOrderDispatch(roomId, dispatchKey) {
+    const id = JSON.stringify([sanitizeId(roomId), String(dispatchKey || '')]);
+    return structuredClone(this.workOrderDispatches.get(id) || null);
+  }
+
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId, leaseId) {
     const rid = sanitizeId(roomId);
     const id = JSON.stringify([rid, String(dispatchKey || '')]);
     const existing = this.workOrderDispatches.get(id);
-    if (!existing || existing.workOrderId !== workOrderId) return false;
+    if (!existing || existing.workOrderId !== workOrderId || existing.leaseId !== leaseId) return false;
     this.workOrderDispatches.delete(id);
     return true;
   }
@@ -2941,7 +2947,7 @@ class AzureStorageStore {
     return JSON.parse(raw);
   }
 
-  async createWorkOrder(roomId, workOrder, { ifAbsent = false } = {}) {
+  async createWorkOrder(roomId, workOrder, { ifAbsent = false, authorizeWrite } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -2960,6 +2966,10 @@ class AzureStorageStore {
       updatedAt: now,
       ...await this._packWorkOrderPayload(record),
     };
+    if (authorizeWrite && !await authorizeWrite()) {
+      if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
+      return null;
+    }
     if (ifAbsent) {
       try { await this.sessionsTable.createEntity(entity); } catch (error) {
         if (error.statusCode === 409) return null;
@@ -3091,7 +3101,18 @@ class AzureStorageStore {
     }
   }
 
-  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId) {
+  async getWorkOrderDispatch(roomId, dispatchKey) {
+    await this._ensureInit();
+    const rowKey = crypto.createHash('sha256').update(JSON.stringify([sanitizeId(roomId), String(dispatchKey || '')])).digest('hex');
+    try {
+      return JSON.parse((await this.sessionsTable.getEntity('wo_dispatch', rowKey)).payloadJson);
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async releaseWorkOrderDispatch(roomId, dispatchKey, workOrderId, leaseId) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const rowKey = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
@@ -3103,7 +3124,7 @@ class AzureStorageStore {
       throw error;
     }
     const existing = JSON.parse(entity.payloadJson);
-    if (!existing || existing.workOrderId !== workOrderId) return false;
+    if (!existing || existing.workOrderId !== workOrderId || existing.leaseId !== leaseId) return false;
     try {
       await this.sessionsTable.deleteEntity('wo_dispatch', rowKey, { etag: entity.etag });
       return true;

@@ -257,6 +257,8 @@ test('delivery reminders do not inflate effort or hide actual requirements in th
     assert.equal(grade('Keep all guardrails unchanged. CI: api-unit, adapters-guardrails.'), 'high');
     assert.equal(grade('No deployment.', { prompt: 'Update the glyph.\n交付门禁：通过本地门禁。' }), 'high');
     assert.equal(grade('Modify the adapters-guardrails job.'), 'xhigh');
+    assert.equal(grade('node scripts/verify-repo-guardrails.mjs'), 'high');
+    assert.equal(grade('Edit scripts/verify-repo-guardrails.mjs'), 'xhigh');
     assert.equal(grade('保持现有门禁不变，新增 ACL 权限校验。'), 'xhigh');
     assert.equal(grade('Keep existing gates intact and deploy the migration.'), 'xhigh');
     assert.equal(grade('Change security guardrail enforcement.'), 'xhigh');

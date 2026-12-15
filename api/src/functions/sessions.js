@@ -4393,10 +4393,15 @@ function directFeatureRepo(session, actor, projectRepo) {
 }
 
 function ownsFeatureSource(order, sourceMessageId, repo) {
-  return isUnifiedPremergeOrder(order) && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === repo
-    && ((!order.independentTask && !order.continuationOf && !order.followupOf && order.sourceMessageId === sourceMessageId)
+  return isUnifiedPremergeOrder(order) && !order.independentTask
+    && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === repo
+    && ((!order.continuationOf && !order.followupOf && order.sourceMessageId === sourceMessageId)
       || order.appends?.some((append) => append?.sourceMessageId === sourceMessageId));
 }
+
+const staleExecutor = () => ({ status: 409, jsonBody: {
+  code: 'STALE_EXECUTOR_RESERVATION', error: 'The executor reservation expired or changed. Check get_task_status before retrying.',
+} });
 
 async function existingDelivery(store, member, nodeMap, owner) {
   if (!await canAccessWorkOrderTargets(store, member, owner, nodeMap)) {
@@ -4412,11 +4417,19 @@ async function reserveFeatureExecutor(store, member, nodeMap, { roomId, sourceMe
   // Keep the internal reservation outside the 120-character caller idempotency-key namespace.
   const key = `executor_${crypto.createHash('sha512').update(JSON.stringify([sourceMessageId, repo])).digest('hex')}`;
   const createdMs = Date.now();
-  const claim = await store.reserveWorkOrderDispatch(roomId, key, { workOrderId, createdMs }, {
+  const leaseId = crypto.randomUUID();
+  const claim = await store.reserveWorkOrderDispatch(roomId, key, { workOrderId, createdMs, leaseId }, {
     allowReplace: async (prior) => createdMs - prior.createdMs > DISPATCH_RESERVATION_TTL_MS
       && !ownsFeatureSource(await store.getWorkOrder(roomId, prior.workOrderId), sourceMessageId, repo),
   });
-  if (claim.reserved) return { key };
+  if (claim.reserved) {
+    const expired = () => Date.now() - createdMs > DISPATCH_RESERVATION_TTL_MS;
+    const matchesLease = async () => (await store.getWorkOrderDispatch(roomId, key))?.leaseId === leaseId;
+    const authorizeWrite = async () => await matchesLease() && !expired();
+    // Until the lease expires no contender can replace it; avoid a second storage read after commit.
+    const stillOwned = () => !expired() || matchesLease();
+    return { key, leaseId, stillOwned, authorizeWrite };
+  }
   const owner = claim.reservation?.workOrderId && await store.getWorkOrder(roomId, claim.reservation.workOrderId);
   if (ownsFeatureSource(owner, sourceMessageId, repo)) {
     if (owner.workOrderId === workOrderId) return {};
@@ -4427,9 +4440,9 @@ async function reserveFeatureExecutor(store, member, nodeMap, { roomId, sourceMe
   } } };
 }
 
-async function releaseFeatureExecutor(store, roomId, key, workOrderId) {
+async function releaseFeatureExecutor(store, roomId, { key, leaseId }, workOrderId) {
   try {
-    await store.releaseWorkOrderDispatch(roomId, key, workOrderId);
+    await store.releaseWorkOrderDispatch(roomId, key, workOrderId, leaseId);
   } catch (error) {
     // A transient cleanup failure must not strand an already persisted turn before dispatch.
     console.warn('[work-order] Executor reservation cleanup deferred to expiry.', workOrderId, error.message);
@@ -4771,6 +4784,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     roomId: sessionId,
     projectRepo: deliveryContract ? normalizeRepo(effectiveProjectRepo.repo) : directRepo,
     deliveryContract,
+    querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
+      && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
     dispatchKey: body.dispatchKey,
     idempotencyKey: derivedIdempotencyKey,
     sourceMessageId,
@@ -5147,7 +5162,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       roomId: sessionId, sourceMessageId, repo: directRepo, workOrderId,
     });
     if (claim.error) return claim.error;
-    executorReservation = claim.key;
+    executorReservation = claim;
   }
   for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
@@ -5471,7 +5486,17 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   if (!continuationReserved) {
     if (dispatchReserved) {
-      const saved = await store.createWorkOrder(sessionId, workOrder, { ifAbsent: true });
+      const saved = await store.createWorkOrder(sessionId, workOrder, {
+        ifAbsent: true, authorizeWrite: executorReservation?.authorizeWrite,
+      });
+      // The execution session and the order are separate writes. Never publish a late loser.
+      if (executorReservation && (!saved || !await executorReservation.stillOwned())) {
+        if (saved) await stopWorkOrder(store, saved, new Date().toISOString());
+        else {
+          for (const item of plannedDispatches) await store.deleteSession(item.execSessionId);
+        }
+        return staleExecutor();
+      }
       workOrder = saved || await store.getWorkOrder(sessionId, workOrderId) || workOrder;
     } else {
       workOrder = await store.createWorkOrder(sessionId, workOrder);
@@ -6543,7 +6568,10 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   };
 
   let appendIndex = existingAppends.length + 1;
-  const commitAppend = () => store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const commitAppend = () => store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
+    if (claim?.authorizeWrite && !await claim.authorizeWrite()) {
+      return { abort: true, result: { staleExecutor: true } };
+    }
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
         || (latest.stoppedAt || '') !== (existing.stoppedAt || ''))) {
@@ -6612,10 +6640,12 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     committed = await commitAppend();
   } finally {
     if (claim?.key && !ownsFeatureSource(committed?.workOrder, sourceMessageId, repo)) {
-      await releaseFeatureExecutor(store, sessionId, claim.key, workOrderId);
+      await releaseFeatureExecutor(store, sessionId, claim, workOrderId);
     }
   }
   const { workOrder: updatedWo, result: mutRes } = committed;
+  if (mutRes?.staleExecutor || (claim?.key && ownsFeatureSource(updatedWo, sourceMessageId, repo)
+    && !await claim.stillOwned())) return staleExecutor();
   if (mutRes?.stopped) return { status: 409, jsonBody: {
     code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot resume automatic rework.',
   } };

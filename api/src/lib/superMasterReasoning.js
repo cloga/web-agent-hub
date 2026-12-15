@@ -53,10 +53,11 @@ const NO_ROLLOUT = /^(?:(?:no|do not)\s+(?:deployment|deploy|release)|(?:无需|
 // Match complete reminders, never substrings in requirements such as "allow merging without passing gates".
 function taskScope(text) {
   return text
+    .replace(/^[ \t]*(?:[-*][ \t]+)?`?node[ \t]+scripts[\\/]verify-repo-guardrails\.mjs`?[ \t]*$/gim, ' ')
     .replace(/^[ \t#*-]*(?:交付|验收|合并)门禁[ \t]*[:：]/gim, ' ')
     .replace(/(\b(?:ci|checks?|api-unit)\b[ `,，:：]+)adapters-guardrails\b/gi, '$1')
     .replace(/[^.。!?！？,，;；:：\r\n]+/g, (part) => {
-      const clause = part.trim().replace(/^[-*]\s+/, '');
+      const clause = part.trim().replace(/^[-*]\s+/, '').replace(/\s+/g, ' ');
       return PRESERVE_GATES_ZH.test(clause) || PRESERVE_GATES_EN.test(clause) || NO_ROLLOUT.test(clause) ? ' ' : part;
     });
 }

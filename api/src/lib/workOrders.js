@@ -685,6 +685,7 @@ function computeDispatchKey({
   roomId = '',
   projectRepo = '',
   deliveryContract = null,
+  querySourceTurn = '',
   dispatchKey = '',
   idempotencyKey = '',
   sourceMessageId = '',
@@ -722,6 +723,9 @@ function computeDispatchKey({
     key: hash({ ...payload, projectRepo, deliveryContract }),
     explicit: false,
     legacyKey: hash(payload), projectRepo, deliveryContract,
+    ...(querySourceTurn ? {
+      querySourceTurn, legacyQueryKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: querySourceTurn }),
+    } : {}),
   };
 }
 
@@ -732,7 +736,9 @@ function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs
     if (!wo) continue;
     if (wo.dispatchKey !== targetKey) {
       // Old automatic keys did not include the repository or the frozen operation.
-      if (!dispatchKeyInfo.legacyKey || wo.dispatchKey !== dispatchKeyInfo.legacyKey
+      const queryReplay = dispatchKeyInfo.legacyQueryKey && !wo.sourceMessageId
+        && wo.sourceTurnId === dispatchKeyInfo.querySourceTurn && wo.dispatchKey === dispatchKeyInfo.legacyQueryKey;
+      if (!dispatchKeyInfo.legacyKey || (!queryReplay && wo.dispatchKey !== dispatchKeyInfo.legacyKey)
         || String(wo.configSnapshot?.projectRepo?.repo || '').toLowerCase() !== dispatchKeyInfo.projectRepo
         || !isDeepStrictEqual(wo.configSnapshot?.deliveryContract ?? null, dispatchKeyInfo.deliveryContract)) continue;
     }
