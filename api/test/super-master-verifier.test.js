@@ -4356,6 +4356,12 @@ function azureWorkOrderFixture() {
   };
   store.sessionsTable = {
     upsertEntity: save, updateEntity: save,
+    async createEntity(entity) {
+      if (tableRows.has(`${entity.partitionKey}:${entity.rowKey}`)) {
+        throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
+      }
+      return save(entity);
+    },
     async getEntity(partitionKey, rowKey) {
       const row = tableRows.get(`${partitionKey}:${rowKey}`);
       if (!row) throw Object.assign(new Error('NotFound'), { statusCode: 404 });
