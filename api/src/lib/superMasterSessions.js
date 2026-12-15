@@ -3,18 +3,21 @@
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
-const { sanitizePageContext } = require('./pageContext');
+const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
 const { sendToGroup } = require('./webPubSub');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { pendingTurnDigest } = require('./store');
 const {
   buildSuperMasterHandoverContext, buildSuperMasterRolloverSummary, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
-  isOrdinarySuperMaster, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
+  isOrdinarySuperMaster, isInteractiveSuperMasterSession, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
+  nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
-async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {}) {
+async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, preparationOwner } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
   const signal = roomSweepSignal();
   // A bounded sweep can retry a busy runner on its next pass.
@@ -32,7 +35,15 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {
       claimedOrUncertain = true;
       claim = await store.mutateSession(sessionId, (latest) => {
         if (latest.superMasterLease?.expiresAt > Date.now()) return { abort: true };
-        return { patch: { superMasterLease: { token, expiresAt: Date.now() + leaseTtlMs } }, result: true };
+        const expiresAt = Date.now() + leaseTtlMs;
+        const patch = { superMasterLease: { token, expiresAt } };
+        // A rebuilt input must survive a host switch without reviving a cancelled or superseded reservation.
+        const input = latest.queueDispatch;
+        if (preparationOwner && input?.leaseOwner === preparationOwner && input.inputOutboxId
+          && Date.parse(input.leaseExpiresAt) < expiresAt) {
+          patch.queueDispatch = { ...input, leaseExpiresAt: new Date(expiresAt).toISOString() };
+        }
+        return { patch, result: true };
       });
       if (!claim.result) claimedOrUncertain = false;
       if (claim.result || Date.now() >= deadline) break;
@@ -83,7 +94,7 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
   return message;
 }
 
-async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, activeWorkOrders) {
+async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { activeWorkOrders, pending = [] } = {}) {
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
   activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
@@ -91,6 +102,7 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
+    ...(pending.length || session.checkpointRetiredWakes?.length ? { checkpointRetiredWakes: pending } : {}),
     lastCompactedMsgId: messages.at(-1)?.messageId || '',
     lastCompactedSeq: messages.at(-1)?.seq || 0,
     lastCompactedAt: new Date().toISOString(),
@@ -104,13 +116,59 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   };
 }
 
-async function switchSuperMasterHost(store, session, target, member, nodeMap) {
+function canFailOverTurn(session, latest, turnId) {
+  const turn = latest?.queueActiveTurns?.[turnId];
+  const active = latest?.superMasterActiveTurns?.[turnId];
+  return ownsRunnerLease(session, latest) && turn?.hostId === session.hostId && !turn.deliveredAt
+    && !turn.cancelRequestedAt && !latest.superMasterCompletedTurns?.[turnId]
+    && active?.hostId === session.hostId && active.runnerEpoch === runnerEpoch(session);
+}
+
+async function prepareFailoverOutbox(store, next, target, member, nodeMap, history, failedTurn) {
+  const { sessionId, hostId } = next;
+  const { envelope, prompt, pageContext, explicitModel } = failedTurn;
+  const { turnId } = envelope;
+  const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history);
+  const replacement = { ...envelope, hostId, payload: {
+    ...envelope.payload, ...superMasterRunnerPayload(next),
+    workspacePath: next.workspacePath || undefined,
+    model: explicitModel || resolveSuperMasterEffectiveModel(next.preferredModel || '', target).effectiveModel || undefined,
+    prompt: buildPromptWithPageContext([context, prompt].filter(Boolean).join('\n\n'), pageContext),
+    queueBinding: require('./sessionQueue').queueRoutingBinding(next, envelope),
+  } };
+  const outboxId = `ob_${crypto.randomUUID()}`;
+  const createdAt = new Date().toISOString();
+  await store.putQueueOutbox(sessionId, outboxId, {
+    createdAt, memberId: member.memberId, envelopes: [{ hostId, turnId, envelope: replacement }],
+  });
+  return {
+    outboxId, createdAt, memberId: member.memberId, hostId, turnId, attempts: 0,
+    runnerEpoch: runnerEpoch(next), sourceMessageId: failedTurn.userMessage.messageId,
+  };
+}
+
+async function switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner } = {}) {
   const messages = (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
-  const transition = await runnerTransitionPatch(store, session, target, member, nodeMap, messages);
-  const pending = unfinishedSuperMasterMessages(messages);
+  // A failover sends this input as the current prompt, not as unanswered checkpoint history.
+  const failedTurnId = failedTurn?.envelope.turnId;
+  const inputMessageId = failedTurn?.userMessage.messageId
+    || (session.queueDispatch?.inputOutboxId && `m_${session.queueDispatch.turnId}`);
+  const history = inputMessageId ? messages.filter((m) => m.messageId !== inputMessageId) : messages;
+  const transition = {
+    ...await runnerTransitionPatch(store, session, target, member, nodeMap, history),
+    hostId: target.hostId, agentType: target.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+    workspaceId: '', workspaceTitle: '', workspacePath: '',
+  };
+  // Publish both registrations and the durable retry in the host-switch CAS. Stop must never see a gap.
+  const retry = failedTurn && await prepareFailoverOutbox(store, { ...session, ...transition }, target, member, nodeMap, history, failedTurn);
+  const pending = unfinishedSuperMasterMessages(history);
   const oldHostId = session.hostId;
-  await store.deletePendingTurnsForSession(oldHostId, session.sessionId);
-  const { session: updated, result: retiredInfo } = await store.mutateSession(session.sessionId, (latest) => {
+  const { session: updated, result: retired } = await store.mutateSession(session.sessionId, (latest) => {
+    // Polling ACKs bypass the runner lease. Check again at the host-switch CAS, before retiring any delivery.
+    if (failedTurnId && !canFailOverTurn(session, latest, failedTurnId)) return { abort: true };
+    if (preparationOwner && (!ownsRunnerLease(session, latest) || latest.queueDispatch?.leaseOwner !== preparationOwner)) {
+      return { abort: true };
+    }
     const prevHostId = latest.hostId || oldHostId;
     const hostWatermarks = { ...(latest.hostWatermarks || {}) };
     if (Object.keys(latest.superMasterActiveTurns || {}).length) delete hostWatermarks[prevHostId];
@@ -143,31 +201,52 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap) {
       ...foreignActiveTurnIds,
       ...droppedOutboxTurnIds,
     ].filter(Boolean))];
-    const expiredDispatch = Boolean(latest.queueDispatch && Date.parse(latest.queueDispatch.leaseExpiresAt) <= Date.now());
+    const superMasterActiveTurns = {};
+    if (retry) {
+      nextQueueOutbox.push(retry);
+      nextQueueActiveTurns[failedTurnId] = { ...latest.queueActiveTurns[failedTurnId], hostId: target.hostId };
+      superMasterActiveTurns[failedTurnId] = {
+        ...latest.superMasterActiveTurns[failedTurnId], hostId: target.hostId, runnerEpoch: transition.runnerEpoch,
+      };
+    }
+    // An immediate input has no second copy in queuedTurns; its reservation is the recovery pointer.
+    const expiredDispatch = latest.queueDispatch && !latest.queueDispatch.inputOutboxId
+      && Date.parse(latest.queueDispatch.leaseExpiresAt) <= Date.now();
     return {
       patch: {
         ...transition,
-        hostId: target.hostId, agentType: target.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
-        dshSessionId: '', workspaceId: '', workspaceTitle: '', workspacePath: '',
-        lastSuperMasterHostId: latest.lastSuperMasterHostId || prevHostId,
+        lastSuperMasterHostId: retry ? target.hostId : latest.lastSuperMasterHostId || prevHostId,
         superMasterHostEpoch: (latest.superMasterHostEpoch || 0) + 1,
         superMasterRetiredTurns: [
           ...(latest.superMasterRetiredTurns || []),
           ...retiredIds.map((turnId) => ({ hostId: prevHostId, turnId })),
         ].slice(-50),
-        superMasterActiveTurns: {},
+        // The pending table can also contain unregistered rows. Remember the switch boundary even if its scan fails.
+        retiredHostEpochs: [
+          ...(latest.retiredHostEpochs || []).filter((entry) => !foreignHostIds.has(entry.hostId)),
+          ...[...foreignHostIds].map((hostId) => ({ hostId, beforeRunnerEpoch: transition.runnerEpoch })),
+        ].slice(-16),
+        superMasterActiveTurns,
         queueActiveTurns: nextQueueActiveTurns,
         queueOutbox: nextQueueOutbox,
         ...(expiredDispatch ? { queueDispatch: null } : {}),
-        hostWatermarks,
+        hostWatermarks: retry
+          ? advanceHostWatermark({ ...transition, hostWatermarks }, target.hostId, failedTurn.userMessage) : hostWatermarks,
       },
       result: { prevHostId, retiredIds, droppedOutboxIds, foreignHostIds: [...foreignHostIds] },
     };
   });
-  const retired = retiredInfo || { prevHostId: oldHostId, retiredIds: [], droppedOutboxIds: [], foreignHostIds: [oldHostId] };
+  if (!retired) {
+    if (retry) await store.deleteQueueOutbox(session.sessionId, retry.outboxId);
+    return null;
+  }
   for (const foreignHostId of retired.foreignHostIds) {
-    if (foreignHostId && foreignHostId !== oldHostId && foreignHostId !== target.hostId) {
-      await store.deletePendingTurnsForSession(foreignHostId, session.sessionId).catch(() => {});
+    if (!foreignHostId || foreignHostId === target.hostId) continue;
+    try {
+      await store.deletePendingTurnsForSession(foreignHostId, session.sessionId, { beforeRunnerEpoch: transition.runnerEpoch });
+    } catch (error) {
+      // The switch and any retry are committed. The old host's next poll can retire the exact row.
+      console.warn('[super-master] Deferred retired host cleanup.', session.sessionId, foreignHostId, error.message);
     }
   }
   if (typeof store.deleteQueueOutbox === 'function') {
@@ -206,14 +285,22 @@ function formatFailoverReason(reason) {
   return code.slice(0, 60);
 }
 
-async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, { reason = '' } = {}) {
+async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
+  reason = '', failedTurn, preparationOwner,
+} = {}) {
+  if (failedTurn) {
+    const latest = await store.getSession(session.sessionId);
+    if (!canFailOverTurn(session, latest, failedTurn.envelope.turnId)) return { session };
+    session = latest;
+  }
   const hosts = eligibleSuperMasterHosts(member, hostMap, nodeMap);
   const target = selectSuperMasterHost(hosts, [session.hostId]);
   const reasonLabel = formatFailoverReason(reason);
   const reasonSuffix = reasonLabel ? `（${reasonLabel}）` : '';
   if (!target) return { session, notice: await postSuperMasterNotice(store, session,
     `当前宿主暂不可达${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
-  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap);
+  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner });
+  if (!updated) return { session };
   return { session: updated, notice: await postSuperMasterNotice(store, updated,
     `主宿主暂不可达${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
 }
@@ -232,6 +319,85 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
     code: 'SUPER_MASTER_ARCHIVED', sessionId: session.sessionId, nextSessionId: successorId || '',
   } };
   return compactSuperMaster(store, session, member, nodeMap, hostMap);
+}
+
+function ownsRunnerLease(session, current) {
+  return session.superMasterLease?.token && current?.superMasterLease?.token === session.superMasterLease.token
+    && current.superMasterLease.expiresAt > Date.now() && current.hostId === session.hostId
+    && current.memberId === session.memberId && runnerEpoch(current) === runnerEpoch(session);
+}
+
+function checkpointRetirement(session, record) {
+  const epoch = record.envelope?.payload?.runnerEpoch;
+  if (!session?.isSuperMaster || record.sessionId !== session.sessionId || !Number.isSafeInteger(epoch)
+    || epoch < 1 || epoch >= runnerEpoch(session)) return null;
+  if (session.retiredHostEpochs?.some((entry) => entry.hostId === record.hostId && epoch < entry.beforeRunnerEpoch)) {
+    const registered = session.superMasterCompletedTurns?.[record.turnId]
+      || session.superMasterRetiredTurns?.some((turn) => turn.hostId === record.hostId && turn.turnId === record.turnId);
+    return { turnId: record.turnId, expectedDigest: pendingTurnDigest(record), retireUnsent: !registered };
+  }
+  const ref = session.checkpointRetiredWakes?.find((entry) => entry.turnId === record.turnId);
+  return ref && record.hostId === session.hostId && ref.expectedDigest === pendingTurnDigest(record) ? ref : null;
+}
+
+// Called inside the session CAS. Null blocks rotation; an empty list needs no cleanup.
+async function checkpointPendingWakes(store, session, member, nodeMap, retireTurnId = '') {
+  if (session.superMasterLease?.checkpointInvalidated) return null;
+  const { sessionId, hostId } = session;
+  const rows = await store.listPendingTurns(hostId, { sessionId, limit: 50, metadataOnly: true });
+  const refs = rows.filter(({ turnId }) => turnId !== retireTurnId);
+  if (!refs.length) return [];
+  // A full page may hide another command. Poll and realtime both require
+  // activation under the runner lease, not just a durable pending row.
+  if (rows.length >= 50 || !isInteractiveSuperMasterSession(session) || session.memberId !== member.memberId
+    || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
+    || Object.keys(session.queueActiveTurns || {}).some((id) => id !== retireTurnId)
+    || session.queueOutbox?.some((entry) => entry.turnId !== retireTurnId)
+    || refs.some(({ turnId }) => session.queueDispatch?.turnId === turnId)) return null;
+  const { reserveUnactivatedFollowup } = require('./workOrderFollowup');
+  const pending = [];
+  let packets;
+  let idleSince = null;
+  for (const { turnId, createdAt } of refs) {
+    const record = await store.getPendingTurn(hostId, turnId);
+    if (!record || record.turnId !== turnId || record.createdAt !== createdAt) return null;
+    const retired = checkpointRetirement(session, record);
+    if (retired) {
+      pending.push(retired);
+      continue;
+    }
+    if (session.superMasterCompletedTurns?.[turnId]
+      || session.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId)) return null;
+    // Both legacy and claim-specific packets are evidence of a possibly activated wake.
+    packets ??= await store.listQueueOutboxes(sessionId);
+    const packetId = nativeWakeOutboxId(turnId, runnerEpoch(session));
+    if (packets.some(({ outboxId }) => outboxId === packetId || outboxId.startsWith(`${packetId}_`))) return null;
+    if (!await reserveUnactivatedFollowup(store, session, member, nodeMap, record)) return null;
+    const enqueuedAt = Date.parse(createdAt);
+    if (!Number.isFinite(enqueuedAt)) return null;
+    idleSince = Math.max(idleSince ?? enqueuedAt, enqueuedAt);
+    pending.push({ turnId, expectedDigest: pendingTurnDigest(record) });
+  }
+  if (idleSince === null) return pending;
+  const host = await store.getHost(hostId);
+  const seen = Date.parse(host?.lastSeenAt);
+  if (host?.hostId !== hostId || host.busy !== false || host.status === 'busy'
+    || host.activeTurnsCount !== 0 || host.queuedTurnsCount !== 0 || host.draining
+    || !Number.isFinite(seen) || Date.now() - seen >= HOST_ONLINE_TTL_MS || seen < idleSince) return null;
+  return pending;
+}
+
+async function retireCheckpointWakes(store, hostId, pending) {
+  // Only after the epoch commits: a retry can otherwise activate the same
+  // unchanged row if our lease expires while the conditional ACK is in flight.
+  for (const { turnId, expectedDigest, retireUnsent = true } of pending) {
+    try {
+      await store.ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent });
+    } catch (error) {
+      // The epoch commit retained this digest for polling or the next checkpoint.
+      console.warn('[super-master] Deferred old-epoch wake cleanup.', hostId, turnId, error.message);
+    }
+  }
 }
 
 function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
@@ -443,7 +609,7 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
 }
 
 async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
-  automatic = false, background = false, preparationOwner = '', messages, activeWorkOrders,
+  automatic = false, background = false, preparationOwner = '', messages, activeWorkOrders, inputOutboxId,
 } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
@@ -457,6 +623,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     const reconciledIds = failedChildren.map(([id]) => id).filter((id) => !queued.has(id));
     if (reconciledIds.length) {
       const { session: cleaned } = await store.mutateSession(session.sessionId, (latest) => {
+        if (!ownsRunnerLease(session, latest)) return { abort: true };
         const active = { ...(latest.superMasterActiveTurns || {}) };
         const queueActive = { ...(latest.queueActiveTurns || {}) };
         let activeChanged = false;
@@ -479,27 +646,11 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
           },
         };
       });
-      if (cleaned) session = cleaned;
+      if (ownsRunnerLease(session, cleaned)) session = cleaned;
     }
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));
-  const pendingTurns = (await store.listPendingTurns(session.hostId, { limit: 1, sessionId: session.sessionId })).length > 0;
-  const unsettledTurns = Object.entries(session.queueActiveTurns || {})
-    .some(([, turn]) => (background ? true : !turn?.cancelRequestedAt));
-  const hasOutbox = (session.queueOutbox || []).length > 0;
-  const liveForeignDispatch = Boolean(
-    session.queueDispatch
-    && (!preparationOwner || session.queueDispatch.leaseOwner !== preparationOwner)
-    && Date.parse(session.queueDispatch.leaseExpiresAt) > Date.now(),
-  );
-  if (Object.keys(session.superMasterActiveTurns || {}).length || nativeBusy || pendingTurns
-    || unsettledTurns || hasOutbox || liveForeignDispatch) {
-    return automatic ? { session } : { status: 409, jsonBody: {
-      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文；若会话已卡住可使用「重置并交接新会话」。',
-      code: 'SUPER_MASTER_TURN_ACTIVE',
-    } };
-  }
   const bootstrapping = isNativeContextBootstrap(session);
   const needsCheckpoint = isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint;
   // Give an empty replacement one turn to bind before reverting to legacy pressure.
@@ -509,9 +660,33 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
   if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
-  const updated = await store.updateSession(session.sessionId, {
-    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages, activeWorkOrders),
+  const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
+    if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
+    const unsettledTurns = Object.values(latest.queueActiveTurns || {}).some((turn) => background || !turn?.cancelRequestedAt);
+    const liveForeignDispatch = latest.queueDispatch
+      && (!preparationOwner || latest.queueDispatch.leaseOwner !== preparationOwner)
+      && Date.parse(latest.queueDispatch.leaseExpiresAt) > Date.now();
+    if (latest.archivedAt || latest.rolloverTargetId || Object.keys(latest.superMasterActiveTurns || {}).length
+      || nativeBusy || unsettledTurns || latest.queueOutbox?.length || liveForeignDispatch) return { abort: true };
+    if (!ownsRunnerLease(session, latest)) {
+      // Preserve the stale snapshot so activation must rebuild the immutable input under a fresh lease.
+      if (inputOutboxId) return { abort: true };
+      throw new Error('Super Master lost its runner lease before checkpoint.');
+    }
+    const wakes = await checkpointPendingWakes(store, latest, member, nodeMap);
+    if (!wakes) return { abort: true };
+    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, { activeWorkOrders, pending: wakes });
+    if (latest.superMasterLease.expiresAt <= Date.now()) return { abort: true };
+    return { patch, result: wakes };
   });
+  if (!pending) {
+    if (inputOutboxId && updated?.queueDispatch?.inputOutboxId !== inputOutboxId) return null;
+    return automatic ? { session } : { status: 409, jsonBody: {
+      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文；若会话已卡住可使用「重置并交接新会话」。',
+      code: 'SUPER_MASTER_TURN_ACTIVE',
+    } };
+  }
+  await retireCheckpointWakes(store, session.hostId, pending);
   const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
   const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
   return { session: updated, message, status: 201, jsonBody: {
@@ -546,8 +721,14 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
       requestedEffort: reasoningRouting.requestedEffort || '',
     }
     : null;
-  await store.mutateSession(session.sessionId, (latest) => ({
-    patch: {
+  const { result } = await store.mutateSession(session.sessionId, (latest) => {
+    const preparationOwner = reasoningOrOpts?.preparationOwner;
+    if (!ownsRunnerLease(session, latest) || (preparationOwner
+      && (latest.queueDispatch?.leaseOwner !== preparationOwner || latest.queueDispatch.turnId !== turnId))) {
+      if (preparationOwner || reasoningOrOpts?.nativeWakeOutboxId) return { abort: true };
+      throw new Error('Super Master lost its runner lease before activation.');
+    }
+    return { patch: {
       runnerEpoch: runnerEpoch(session),
       activeRunner: { hostId: session.hostId, runnerEpoch: runnerEpoch(session) },
       ...(!userMessage.hidden ? { hostWatermarks: advanceHostWatermark(latest, session.hostId, userMessage) } : {}),
@@ -564,18 +745,21 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         ...(latest.superMasterActiveTurns || {}),
         [turnId]: {
           hostId: session.hostId, sourceMessageId: userMessage.messageId, runnerEpoch: runnerEpoch(session), startedAt: new Date().toISOString(),
+          ...(reasoningOrOpts?.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
           ...(safeReasoning ? { reasoning: safeReasoning } : {}),
           ...(deliveryMode === 'steer' && Object.keys(latest.superMasterActiveTurns || {}).length
             ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),
         },
       },
-    },
-  }));
+    }, result: true };
+  });
+  return result;
 }
 
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
+  checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
   runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
 };

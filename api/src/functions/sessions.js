@@ -2610,6 +2610,11 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }
 
+function preparationConflict() {
+  const { QueueError } = require('../lib/sessionQueue');
+  return new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+}
+
 async function submitTurnForMember(store, session, member, body, options = {}) {
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
@@ -2631,8 +2636,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   if (!prompt && attachments.length === 0) {
     return { status: 400, jsonBody: { error: 'Prompt or attachment is required.' } };
   }
-  const previousQueuedMessage = options.messageCreatedAt
-    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null;
+  const previousQueuedMessage = options.preparedUserMessage || (options.messageCreatedAt
+    ? await store.getMessage(sessionId, `m_${options.turnId}`) : null);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
     ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
@@ -3054,6 +3059,11 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   }
 
   if (session.isSuperMaster) {
+    // A heartbeat reclaiming an immutable immediate input must not replay it as history too.
+    if (session.queueDispatch?.inputOutboxId && session.queueDispatch.turnId === options.turnId
+      && previousQueuedMessage?.role === 'user' && previousQueuedMessage.turnId === options.turnId) {
+      options = { ...options, preparedUserMessage: previousQueuedMessage };
+    }
     if (options.superMasterLeaseToken
       && session.superMasterLease?.token === options.superMasterLeaseToken
       && session.superMasterLease.expiresAt > Date.now()
@@ -3063,7 +3073,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
       });
     }
-    return withSuperMasterLease(store, sessionId, async (latest) => {
+    const result = await withSuperMasterLease(store, sessionId, async (latest) => {
+      if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
       if (latest.archivedAt || latest.rolloverTargetId) {
         return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
       }
@@ -3083,7 +3094,9 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
         if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, { reason: failoverReason });
+          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
+            reason: failoverReason, preparationOwner: options.preparationOwner,
+          });
           target = failover.session;
           notice = failover.notice;
         }
@@ -3099,7 +3112,12 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         return result;
       };
       return submit(latest);
-    }, { waitMs: options.superMasterLeaseWaitMs });
+    }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
+    if (options.preparationOwner && session.queueDispatch?.inputOutboxId && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+      const { QueueError } = require('../lib/sessionQueue');
+      throw new QueueError(409, 'Super Master is busy; the saved message is retained for retry.');
+    }
+    return result;
   }
   return submitDirectTurn({
     store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
@@ -3112,17 +3130,24 @@ async function submitDirectTurn({
   executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
 }) {
   const sessionId = session.sessionId;
+  const inputOutboxId = session.isSuperMaster && session.queueDispatch?.turnId === options.turnId
+    ? session.queueDispatch?.inputOutboxId : null;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
+  const inputMessageId = inputOutboxId ? messageIdentity.messageId : options.preparedUserMessage?.messageId;
+  if (inputMessageId) history = history.filter((m) => m.messageId !== inputMessageId);
   let compactNotice = null;
   if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
     const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, {
-      automatic: true, preparationOwner: options.preparationOwner || '', messages: history,
+      automatic: true, preparationOwner: options.preparationOwner || '', messages: history, inputOutboxId,
     });
+    if (!compacted) throw preparationConflict();
     session = compacted.session;
     compactNotice = compacted.message;
     if (compactNotice) history = [...history, compactNotice];
   }
-  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).length >= 20) {
+  const ownSlot = inputOutboxId && session.superMasterActiveTurns?.[options.turnId]?.sourceMessageId === inputMessageId
+    ? options.turnId : null;
+  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).filter((id) => id !== ownSlot).length >= 20) {
     return { status: 409, jsonBody: { error: '待处理指令较多，请等待当前轮次或切换宿主后重试。', code: 'SUPER_MASTER_QUEUE_FULL' } };
   }
   const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -3175,7 +3200,8 @@ async function submitDirectTurn({
     directChatReasoningEffort = directResolved.reasoningEffort;
   }
 
-  const userMessage = replaySource || await store.appendMessage(sessionId, {
+  // The original request and a reclaiming heartbeat can both reach the first transcript write.
+  const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
     role: 'user',
@@ -3184,7 +3210,8 @@ async function submitDirectTurn({
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
-  });
+  }, { insertOnly: Boolean(inputOutboxId) });
+  if (inputOutboxId) options.onInputSaved?.(userMessage);
 
   if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
     const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
@@ -3251,7 +3278,7 @@ async function submitDirectTurn({
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
-  let envelope = buildEnvelope(
+  const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
@@ -3289,7 +3316,20 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
+    const registered = await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, {
+      reasoning: superMasterReasoningRouting, preparationOwner: options.preparationOwner,
+    });
+    if (!registered) {
+      // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
+      const current = await store.getSession(sessionId);
+      if (options.preparedUserMessage || !options.preparationOwner
+        || current?.queueDispatch?.leaseOwner !== options.preparationOwner || current.queueDispatch.turnId !== turnId) {
+        throw preparationConflict();
+      }
+      return submitTurnForMember(store, current, member, body, {
+        ...options, superMasterLeaseToken: '', preparedUserMessage: userMessage,
+      });
+    }
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
@@ -3297,28 +3337,22 @@ async function submitDirectTurn({
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });
-    dispatch = { sent: delivered.jsonBody.realtimeDispatched };
+    // A receipt for an input recovered by another owner is not a failed send.
+    dispatch = delivered.dispatch;
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
+  if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
-      const moved = await failoverSuperMasterHost(store, await store.getSession(sessionId), member, hostMap, nodeMap, {
+      const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
         reason: 'dispatch_unreachable',
+        failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
       });
-      systemMessages.push(moved.notice);
+      if (moved.notice) systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
-        session = moved.session;
-        const context = await prepareSuperMasterHandover(store, session, member, nodeMap, history);
-        const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId));
-        envelope = { ...envelope, hostId: session.hostId, payload: {
-          ...envelope.payload, ...superMasterRunnerPayload(session), model: explicitTurnModel || modelRes.effectiveModel || undefined,
-          prompt: buildPromptWithPageContext([context, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
-        } };
-        dispatch = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-          requireDurability: true, beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting),
-        });
+        const deliveries = await require('./sessionQueue').flushSessionOutbox(store, sessionId);
+        dispatch = deliveries.find((entry) => entry.turnId === turnId);
       }
     }
   }
@@ -3488,7 +3522,13 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
       }
     }
     for (const hId of stopHostIds) {
-      if (hId) await store.deletePendingTurnsForSession(hId, sessionId);
+      if (!hId) continue;
+      try {
+        await store.deletePendingTurnsForSession(hId, sessionId);
+      } catch (error) {
+        // Cancellation is already recorded. Pending cleanup cannot prevent signaling running turns.
+        console.warn('[sessions] Stop pending cleanup deferred.', sessionId, hId, error.message);
+      }
     }
   }
 

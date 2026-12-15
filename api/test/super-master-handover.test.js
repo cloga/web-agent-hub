@@ -19,14 +19,15 @@ const {
 const {
   handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleSuperMasterReset, handleListMessages, handleStopSession,
-  triggerSuperMasterWorkOrderVerification,
+  handleUpsertWorkOrderFollowup, handleCancelWorkOrderFollowup,
+  dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches, flushFollowupBatches,
 } = require('../src/functions/sessions');
-const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
+const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
-const { handleAckPendingTurn } = require('../src/functions/hosts');
+const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const {
-  registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
-  resolveFollowupOwnerSession, FOLLOWUP_MISSED_CHECK_MS,
+  registerWorkOrderFollowup, cancelWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
+  resolveFollowupOwnerSession, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
 } = require('../src/lib/workOrderFollowup');
 const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
 
@@ -284,24 +285,146 @@ test('all-hosts-offline retains the instruction and exposes an honest recovery n
   assert.equal((await store.listPendingTurns('a')).length, 1);
 });
 
-test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
-  const { store, submit } = await fixture(t);
-  globalThis.fetch = async (_url, options) => {
+function failRealtimeOnA(store) {
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
     const event = JSON.parse(options.body);
-    if (event.type === 'turn.start' && event.hostId === 'a') {
-      store.hosts.get('a').status = 'unreachable';
-      return { ok: false, status: 503, text: async () => 'Unavailable' };
-    }
-    return { ok: true, status: 202 };
+    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
+    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    return { ok: false, status: 503, text: async () => 'Unavailable' };
   };
+}
+
+test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
+  const { store, submit, reply } = await fixture(t);
+  failRealtimeOnA(store);
   const moved = await submit('Dispatch during host failure');
   assert.equal(moved.jsonBody.session.hostId, 'b');
+  assert.equal(moved.jsonBody.realtimeDispatched, true);
   assert.equal((await store.listPendingTurns('a')).length, 0);
   assert.equal((await store.listMessages('sm')).filter((m) => m.role === 'user').length, 1);
+  const retry = await filterQueuePendingTurns(store, await store.listPendingTurns('b'));
+  assert.deepEqual(retry.map((row) => row.turnId), [moved.jsonBody.turnId]);
+  assert.equal(retry[0].envelope.payload.prompt.split('Dispatch during host failure').length, 2);
+  assert.equal((await reply(moved.jsonBody.turnId, 'b')).status, 201);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
   const stayed = await submit('Storage fallback');
   assert.equal(stayed.jsonBody.session.hostId, 'b');
   assert.equal(stayed.jsonBody.realtimeDispatched, false);
+});
+
+test('terminal backup denial retires the undelivered registration without starting the command', async (t) => {
+  const { store, submit, sent, rollover } = await fixture(t);
+  failRealtimeOnA(store);
+  const backup = await store.getAgentNode('b');
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    await store.saveAgentNode({ ...backup, enabled: false });
+    return remove(...args);
+  }, { times: 1 });
+  const result = await submit('No delivery after revocation');
+  const { turnId } = result.jsonBody;
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.realtimeDispatched, false);
+  const denied = await store.getSession('sm');
+  assert.equal(denied.hostId, 'b');
+  assert.match(denied.queueError, /not permitted|not authorized|no longer authorized/);
+  assert.equal(denied.queueActiveTurns?.[turnId], undefined);
+  assert.equal(denied.superMasterActiveTurns?.[turnId], undefined);
+  await store.saveAgentNode({ ...backup, enabled: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  assert.deepEqual(await store.listPendingTurns('b'), []);
+  assert.equal((await rollover()).status, 201);
+});
+
+test('old-host cleanup failure after failover keeps acceptance and is retried by polling', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  failRealtimeOnA(store);
+  t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await submit('Committed on B');
+  assert.equal(result.status, 202);
+  const { turnId } = result.jsonBody;
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', turnId]]);
+  assert.deepEqual(await filterQueuePendingTurns(store, await store.listPendingTurns('a')), []);
+  assert.equal(await store.getPendingTurn('a', turnId), null);
+  assert.ok(await store.getPendingTurn('b', turnId));
+});
+
+test('a failed notice cannot reject a committed backup outbox before heartbeat delivery', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  failRealtimeOnA(store);
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (id, message, options) => {
+    if (message.role === 'system' && (await store.getSession(id)).hostId === 'b') {
+      throw Object.assign(new Error('Notice storage unavailable'), { statusCode: 503 });
+    }
+    return append(id, message, options);
+  });
+  const result = await submit('Keep the backup receipt');
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.realtimeDispatched, false);
+  assert.equal((await store.getSession('sm')).queueOutbox[0].turnId, result.jsonBody.turnId);
+  await recoverHostQueues(store, 'b', { idle: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', result.jsonBody.turnId]]);
+});
+
+test('a late A-to-B cleanup cannot remove a new polling delivery after returning to A', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, switchHost } = await fixture(t);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  await submit('Old epoch');
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  let accepted;
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    t.mock.timers.tick(120001);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await switchHost('a')).status, 200);
+    accepted = await submit('New epoch');
+    return remove(...args);
+  }, { times: 1 });
+  await switchHost('b');
+  assert.equal(accepted.status, 202);
+  const pending = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.deepEqual(pending.map((row) => [row.turnId, row.envelope.payload.runnerEpoch]), [[accepted.jsonBody.turnId, 3]]);
+});
+
+test('Stop still signals running and pending turns if the pending table is unavailable', async (t) => {
+  const { store, submit, headers, sent } = await fixture(t);
+  const running = (await submit('Already running')).jsonBody.turnId;
+  assert.equal((await ackWake(running)).jsonBody.acked, true);
+  const waiting = (await submit('Waiting for polling')).jsonBody.turnId;
+  t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.cancel').map((e) => e.turnId).sort(), [running, waiting].sort());
+  assert.deepEqual(await filterQueuePendingTurns(store, await store.listPendingTurns('a')), []);
+});
+
+test('Stop after the failover commit fences both polling and realtime delivery on the backup', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, headers, sent } = await fixture(t);
+  failRealtimeOnA(store);
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  let stopped;
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    assert.equal((await store.getSession('sm')).hostId, 'b');
+    t.mock.timers.tick(120001);
+    stopped = await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+    return remove(...args);
+  }, { times: 1 });
+  const result = await submit('Stop on B').catch((error) => error);
+  assert.equal(stopped.status, 200);
+  const poll = await handleListPendingTurns(req({}, { authorization: 'Bearer host-token', 'x-hub-host-id': 'b' }));
+  assert.deepEqual(poll.jsonBody.pendingTurns.map((row) => row.turnId), []);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  if (result instanceof Error) throw result;
 });
 
 test('native context passes the old pressure boundary, preserves the transcript, and manual compaction still rotates', async (t) => {
@@ -361,7 +484,8 @@ async function registerBackgroundTurn(store, turnId, hidden = true) {
       kind: turnId.startsWith('t_triage_handback_') ? 'lead_triage_handback' : 'work_order_followup',
     },
   });
-  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  await withSuperMasterLease(store, 'sm', (session) =>
+    recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
 }
 
 test('Super Master: a later receipt cannot settle an acknowledged sibling on either adapter', async (t) => {
@@ -684,8 +808,10 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
   assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
 }
 
-async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
-  const epoch = (await store.getSession('sm')).runnerEpoch || 1;
+async function prepareHiddenWake(store, {
+  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' },
+  ids = batch ? ['wake_a', 'wake_b'] : ['wake_a'],
+} = {}) {
   const wakeOptions = {
     store,
     authorizeRunner: async () => true,
@@ -700,7 +826,7 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
     },
   };
   const orders = [];
-  for (const id of batch ? ['wake_a', 'wake_b'] : ['wake_a']) {
+  for (const id of ids) {
     await store.createWorkOrder('sm', {
       workOrderId: id, title: 'Follow up after verification', status: 'completed', verificationStatus: 'verified',
       ownerKind: 'super_master', dispatchedBySuperMasterSessionId: 'sm',
@@ -708,31 +834,48 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
       configSnapshot: { projectRepo: { repo: 'example/project' } },
     });
     const reg = await registerWorkOrderFollowup(store, 'sm', id, {
-      precondition: { kind: 'verified' }, nextGoal: 'Reconcile the delivery',
+      precondition, nextGoal: 'Reconcile the delivery',
       ownerSuperMasterSessionId: 'sm', ownerMemberId: 'owner', wakeOnTerminal: batch,
       nowMs: Date.now() - 70_000,
     });
     assert.equal(reg.shouldWakeNow, true);
     orders.push(reg.workOrder);
   }
+  let pending;
+  if (interrupt) {
+    if (previousAttempts) {
+      await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
+        patch: { followupHook: {
+          ...order.followupHook, wakeAttempts: previousAttempts, wakeTurnId: 'previous', wakeMessageId: 'previous-source',
+          wakeSessionId: 'sm', wakeHostId: 'a',
+        } },
+      }));
+    }
+    await assert.rejects(wakeWorkOrderFollowup({
+      ...wakeOptions,
+      order: orders[0],
+      dispatch: async (target, hostId, envelope) => {
+        pending = await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+        throw new Error('Interrupted before wake activation');
+      },
+    }), /Interrupted before wake activation/);
+    await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
+      patch: { followupHook: { ...order.followupHook, wakeLeaseUntil: 0,
+        ...(previousAttempts ? { fallbackBackoffUntil: Date.now() + 60_000 } : {}) } },
+    }));
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  }
+  return { orders, wakeOptions, pending };
+}
+
+async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+  const epoch = (await store.getSession('sm')).runnerEpoch || 1;
+  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
     const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
     assert.equal(result.dispatchedItems, 2);
   } else {
-    if (resumePending) {
-      await assert.rejects(wakeWorkOrderFollowup({
-        ...wakeOptions,
-        order: orders[0],
-        dispatch: async (target, hostId, envelope) => {
-          await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
-          throw new Error('Interrupted before wake activation');
-        },
-      }), /Interrupted before wake activation/);
-      await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
-        patch: { followupHook: { ...order.followupHook, wakeLeaseUntil: 0 } },
-      }));
-    }
     await wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0] });
   }
   const currentOrders = await Promise.all(orders.map((order) => store.getWorkOrder('sm', order.workOrderId)));
@@ -743,6 +886,835 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
   // The host ACKs on receipt, before a queued turn ever runs.
   if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
+}
+
+test('native context: an unactivated follow-up cannot strand the next user on a rejected epoch', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  await store.updateSession('sm', { runnerEpoch: 72 });
+  const { pending, orders, wakeOptions } = await prepareHiddenWake(store, { interrupt: true, previousAttempts: 2 });
+  const before = await store.getWorkOrder('sm', orders[0].workOrderId);
+  await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  const user = await submit('hello');
+  assert.equal(user.status, 202);
+  const start = sent.find((event) => event.type === 'turn.start');
+  assert.equal(start.payload.runnerEpoch, 73);
+  assert.equal(start.payload.nativeContextNeedsCheckpoint, undefined);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await reply(user.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'fresh' });
+
+  const waiting = await reconcileWorkOrderFollowup({ ...wakeOptions, order: await store.getWorkOrder('sm', before.workOrderId) });
+  assert.deepEqual(waiting.followupHook, before.followupHook);
+  const order = await reconcileWorkOrderFollowup({ ...wakeOptions, order: waiting, nowMs: waiting.followupHook.fallbackBackoffUntil });
+  assert.equal(order.followupHook.wakeAttempts, 3, 'only activation consumes an attempt');
+  assert.equal(order.followupHook.wakeMessageId, pending.envelope.payload.sourceMessageId);
+  const replacement = await store.getPendingTurn('a', pending.turnId);
+  assert.equal(replacement.envelope.payload.runnerEpoch, 73);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.equal((await filterQueuePendingTurns(store, [replacement])).length, 1);
+});
+
+test('native context: a room sweep retries an interrupted single wake before batching other follow-ups', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, reply, sent } = await fixture(t);
+  await prepareHiddenWake(store);
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let interrupted;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    interrupted = await enqueue(...args);
+    throw new Error('Interrupted before wake activation');
+  }, { times: 1 });
+  await assert.rejects(reconcileAllExpiredRoomBatches(store), /Interrupted before wake activation/);
+  t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+  await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  await prepareHiddenWake(store, { ids: ['wake_b', 'wake_c'] });
+  await reconcileAllExpiredRoomBatches(store);
+  const poll = async () => filterQueuePendingTurns(store, await store.listPendingTurns('a', { sessionId: 'sm' }));
+  assert.deepEqual((await poll()).map((row) => row.turnId), [interrupted.turnId]);
+  assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
+  assert.equal((await store.getWorkOrder('sm', 'wake_b')).followupHook.wakeAttempts, 0);
+  assert.equal((await ackWake(interrupted.turnId)).jsonBody.acked, true);
+  assert.equal((await reply(interrupted.turnId)).status, 201);
+  assert.deepEqual(await store.listPendingTurns('a', { sessionId: 'sm' }), []);
+
+  const user = (await submit('Next instruction')).jsonBody;
+  const rejection = await reply(user.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  assert.equal(rejection.jsonBody.nativeContextReplayed, true);
+  const replay = sent.filter((event) => event.type === 'turn.start').at(-1);
+  assert.equal(replay.payload.sourceMessageId, user.message.messageId);
+  await reply(replay.turnId);
+  await reconcileAllExpiredRoomBatches(store);
+  const [batch] = await poll();
+  assert.match(batch.turnId, /^t_followup_batch_/);
+  for (const id of ['wake_b', 'wake_c']) {
+    assert.equal((await store.getWorkOrder('sm', id)).followupHook.wakeTurnId, batch.turnId);
+  }
+});
+
+test('a bounded sweep rebuilding a single wake never reads an unrelated room ledger', async (t) => {
+  const { store } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true, ids: ['wake_a', 'wake_b'] });
+  await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+  await store.createSession({ sessionId: 'slow', kind: 'room', memberId: 'owner', hostId: 'a' });
+  const orders = await Promise.all(['wake_a', 'wake_b'].map((id) => store.getWorkOrder('sm', id)));
+  const list = store.listWorkOrders.bind(store);
+  t.mock.method(store, 'listWorkOrders', (id, ...args) => {
+    assert.notEqual(id, 'slow', 'context must use the authorized order, not the live ledger');
+    return list(id, ...args);
+  });
+  const result = await flushFollowupBatches(store, orders, Date.now(), { deferredRooms: new Set(['slow']) });
+  assert.equal(result.dispatchedItems, 1);
+  assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeTurnId, pending.turnId);
+  assert.equal((await store.getWorkOrder('sm', 'wake_b')).followupHook.wakeAttempts, 0);
+});
+
+test('a lone legacy wake rebuilds after checkpoint retirement without revisiting a deferred room', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await rollover()).status, 201);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await store.createSession({ sessionId: 'slow', kind: 'room', memberId: 'owner', hostId: 'a' });
+  const list = store.listWorkOrders.bind(store);
+  let unrelatedReads = 0;
+  t.mock.method(store, 'listWorkOrders', (id, ...args) => {
+    if (id === 'slow' && args[1]?.includeAll) unrelatedReads++;
+    return list(id, ...args);
+  });
+  const now = Date.now();
+  await reconcileAllExpiredRoomBatches(store, now, {
+    deadlineAtMs: now + 5000,
+    cursor: { stage: 'followups', followups: [['sm', 'wake_a']], slowRooms: [{ roomId: 'slow', retryAtMs: now + 60000 }] },
+  });
+  assert.equal(unrelatedReads, 0);
+  assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
+  assert.equal((await store.getPendingTurn('a', pending.turnId)).envelope.payload.runnerEpoch, 2);
+});
+
+test('cancellation during packet persistence cannot leave an uncharged registration blocking checkpoints', async (t) => {
+  const { store, rollover, sent } = await fixture(t);
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const put = store.putQueueOutbox.bind(store);
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const packet = await put(...args);
+    assert.equal((await cancelWorkOrderFollowup(store, 'sm', order.workOrderId)).ok, true);
+    return packet;
+  }, { times: 1 });
+  const stopped = await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  assert.equal(stopped.followupHook.status, 'cancelled');
+  assert.equal(stopped.followupHook.wakeAttempts, 0);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  assert.deepEqual(await store.listPendingTurns('a'), []);
+  assert.equal((await rollover()).status, 201);
+  assert.deepEqual(await store.listQueueOutboxes('sm'), []);
+});
+
+test('a pending read failure cannot reject an already committed replacement hook', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  t.mock.method(store, 'getPendingTurn', async () => {
+    throw Object.assign(new Error('Transient read failure'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await handleUpsertWorkOrderFollowup(req({
+    replace: true, dedupeKey: 'new-goal', nextGoal: 'New goal', precondition: { kind: 'verified' }, wakeOnTerminal: true,
+  }, headers, { sessionId: 'sm', workOrderId: 'wake_a' }));
+  assert.equal(result.status, 201);
+  const order = await store.getWorkOrder('sm', 'wake_a');
+  assert.equal(result.jsonBody.receipt.followupId, order.followupHook.followupId);
+  assert.equal(result.jsonBody.receipt.persisted, true);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
+  await flushFollowupBatches(store, [order], Date.now() + 70000);
+  const permitted = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.equal(permitted.length, 1);
+  assert.match(permitted[0].envelope.payload.prompt, /New goal/);
+});
+
+test('a cancelled hook returns its receipt and never retries an ACK against a replacement row', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const ack = store.ackPendingTurn.bind(store);
+  let replacement;
+  t.mock.method(store, 'ackPendingTurn', async (hostId, turnId, options) => {
+    if (!replacement) {
+      const envelope = structuredClone(pending.envelope);
+      envelope.payload.runnerEpoch++;
+      replacement = await store.enqueuePendingTurn(hostId, turnId, envelope);
+      throw Object.assign(new Error('Transient ACK failure'), { statusCode: 503 });
+    }
+    return ack(hostId, turnId, options);
+  });
+  const result = await handleCancelWorkOrderFollowup(req({}, headers, { sessionId: 'sm', workOrderId: 'wake_a' }));
+  assert.equal(result.status, 200);
+  assert.equal(result.jsonBody.followup.status, 'cancelled');
+  assert.ok(replacement);
+  assert.deepEqual(await store.getPendingTurn('a', wakeTurnId), replacement);
+});
+
+test('a cancelled single wake cannot supply the goal of a new same-key registration', async (t) => {
+  const { store } = await fixture(t);
+  const { orders: [first], pending, wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await cancelWorkOrderFollowup(store, 'sm', first.workOrderId)).ok, true);
+  const replacement = await registerWorkOrderFollowup(store, 'sm', first.workOrderId, {
+    dedupeKey: first.followupHook.dedupeKey, precondition: { kind: 'verified' }, nextGoal: 'Replacement goal',
+    ownerSuperMasterSessionId: 'sm', ownerMemberId: 'owner', wakeOnTerminal: true, nowMs: Date.now() - 70_000,
+  });
+  assert.equal(replacement.created, true);
+  await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
+  await flushCoalescedFollowupBatches({ ...wakeOptions, orders: [replacement.workOrder] });
+  const permitted = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.equal(permitted.length, 1);
+  assert.match(permitted[0].envelope.payload.prompt, /Replacement goal/);
+  assert.doesNotMatch(permitted[0].envelope.payload.prompt, /Reconcile the delivery/);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+});
+
+for (const reason of ['foreground deferral', 'checkpoint after interruption']) {
+  test(`native context: ${reason} preserves the next polling delivery for the same wake`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store } = await fixture(t);
+    delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    await prepareHiddenWake(store);
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    let interrupted;
+    t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+      interrupted = await enqueue(...args);
+      if (reason === 'checkpoint after interruption') throw new Error('Interrupted after enqueue');
+      await store.updateSession('sm', { queuedTurns: [{ id: 'user' }] });
+      return interrupted;
+    }, { times: 1 });
+    if (reason === 'checkpoint after interruption') {
+      await assert.rejects(reconcileAllExpiredRoomBatches(store), /Interrupted after enqueue/);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+    } else {
+      await reconcileAllExpiredRoomBatches(store);
+      assert.equal(await store.getPendingTurn('a', interrupted.turnId), null);
+      await store.updateSession('sm', { queuedTurns: [] });
+    }
+    assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 0);
+    await reconcileAllExpiredRoomBatches(store);
+    const deliveries = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+    assert.deepEqual(deliveries.map((d) => [d.turnId, d.envelope.payload.runnerEpoch]),
+      [[interrupted.turnId, reason === 'checkpoint after interruption' ? 2 : 1]]);
+    assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
+  });
+}
+
+test('native context: interrupted follow-up enqueue permits one silent replay and manual recovery before the FIFO', async (t) => {
+  const env = await fixture(t);
+  const { store, submit, reply, sent, headers } = env;
+  await prepareHiddenWake(store, { interrupt: true });
+  const original = (await submit('Recover me')).jsonBody;
+  const waiting = await queueTwoUserMessages(store, headers);
+  const reject = (id) => reply(id, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  assert.equal((await reject(original.turnId)).jsonBody.nativeContextReplayed, true);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  const replay = starts().at(-1);
+  assert.equal(replay.payload.runnerEpoch, 2);
+  await reject(replay.turnId);
+  assert.equal(starts().length, 2);
+  assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, replay.turnId);
+  const resumed = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers,
+    { sessionId: 'sm' }), { operation: 'RECOVER' });
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.jsonBody.recoveryResult.resolvedAction, 'resumed');
+  assert.equal(starts().at(-1).payload.runnerEpoch, 3);
+  assert.equal(starts().at(-1).payload.sourceMessageId, original.message.messageId);
+  await reply(starts().at(-1).turnId);
+  await assertUserQueueContinues(env, waiting);
+});
+
+test('native context: Continue waits for idle evidence and the wake lease, then recovers before TTL', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true });
+  const user = (await submit('Interrupted')).jsonBody;
+  const setLease = (wakeLeaseUntil) => store.mutateWorkOrder('sm', order.workOrderId, (current) => ({
+    patch: { followupHook: { ...current.followupHook, wakeLeaseUntil } },
+  }));
+  await setLease(Date.now() + 60_000);
+  await reply(user.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  const resume = () => handleSessionQueue(req({ action: 'resume_interrupted', turnId: user.turnId }, headers,
+    { sessionId: 'sm' }), { operation: 'RECOVER' });
+  assert.equal((await resume()).status, 409);
+  await setLease(Date.now() - 1);
+  await store.upsertHost({ hostId: 'a', activeTurnsCount: 1 });
+  assert.equal((await resume()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+  assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, user.turnId);
+  await store.upsertHost({ hostId: 'a', activeTurnsCount: 0 });
+  assert.equal((await resume()).status, 200);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [1, 2]);
+  assert.equal(starts[1].payload.sourceMessageId, user.message.messageId);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+});
+
+test('native context: live leases, uncertain follow-ups and unrelated pending deliveries still block rotation', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true });
+  const compact = async () => (await handleSuperMasterCompact(req({ sessionId: 'sm' }, headers))).status;
+  const setHook = (patch) => store.mutateWorkOrder('sm', order.workOrderId, () => ({
+    patch: { followupHook: { ...order.followupHook, ...patch } },
+  }));
+  await setHook({ wakeLeaseUntil: Date.now() + 60000 });
+  assert.equal(await compact(), 409);
+  await setHook({ wakeEventKey: 'different-event' });
+  assert.equal(await compact(), 409);
+  await setHook({ wakeTurnId: pending.turnId });
+  assert.equal(await compact(), 409);
+  await setHook({ status: 'enqueued', wakeTurnId: pending.turnId });
+  assert.equal(await compact(), 409);
+  await setHook({});
+  for (const packetId of [`wake_${pending.turnId}_1`, `wake_${pending.turnId}_1_1`]) {
+    await store.putQueueOutbox('sm', packetId, { nativeWake: { turnId: pending.turnId } });
+    assert.equal(await compact(), 409);
+    await store.deleteQueueOutbox('sm', packetId);
+  }
+  const host = await store.getHost('a');
+  t.mock.method(store, 'getHost', async () => ({ ...host, queuedTurnsCount: undefined }), { times: 1 });
+  assert.equal(await compact(), 409);
+  await store.enqueuePendingTurn('a', 'unrelated', { type: 'turn.start', sessionId: 'sm', turnId: 'unrelated', payload: {} });
+  assert.equal(await compact(), 409);
+  assert.ok(await store.getPendingTurn('a', 'unrelated'));
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+  await store.ackPendingTurn('a', 'unrelated');
+  assert.equal(await compact(), 201);
+});
+
+test('native context: a pending merge receipt prevents retiring an interrupted PR follow-up', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const precondition = { kind: 'pr_merged', repo: 'example/project', prNumber: 7 };
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true, precondition });
+  await store.mutateWorkOrder('sm', order.workOrderId, () => ({ patch: {
+    verificationStrategy: 'hub_unified_premerge', mergeState: { ...precondition, status: 'merging' },
+  } }));
+  assert.equal((await rollover()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+});
+
+test('native context: checkpoint cleanup preserves a mismatched epoch, source or persisted wake receipt', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  const replace = async (patch) => {
+    const envelope = structuredClone(pending.envelope);
+    Object.assign(envelope.payload, patch);
+    await store.enqueuePendingTurn('a', pending.turnId, envelope);
+    await store.upsertHost({ hostId: 'a', activeTurnsCount: 0 });
+  };
+  await replace({ runnerEpoch: 2, sessionEpoch: 2 });
+  assert.equal((await rollover()).status, 409);
+  assert.equal((await store.getPendingTurn('a', pending.turnId)).envelope.payload.runnerEpoch, 2);
+  await replace({ sourceMessageId: 'another-source' });
+  assert.equal((await rollover()).status, 409);
+  await replace({});
+  await store.appendMessage('sm', { turnId: pending.turnId, role: 'assistant', content: 'Already handled' });
+  assert.equal((await rollover()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+});
+
+test('native context: delayed checkpoint cleanup cannot acknowledge a newly activated retry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  const { pending, orders: [order], wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+  const ack = store.ackPendingTurn.bind(store);
+  t.mock.method(store, 'ackPendingTurn', async (...args) => {
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
+    assert.equal(retried.followupHook.status, 'enqueued');
+    return ack(...args);
+  }, { times: 1 });
+  await rollover();
+  const session = await store.getSession('sm');
+  const replacement = await store.getPendingTurn('a', pending.turnId);
+  assert.ok(replacement, 'the retry still needs its polling delivery');
+  assert.equal(replacement.envelope.payload.runnerEpoch, session.runnerEpoch);
+  assert.equal(session.superMasterActiveTurns[pending.turnId].runnerEpoch, session.runnerEpoch);
+  assert.deepEqual(await filterQueuePendingTurns(store, [replacement]), [replacement]);
+});
+
+test('native context: delayed wake activation cannot restore a checkpointed runner after losing its lease', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const put = store.putQueueOutbox.bind(store);
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    return put(...args);
+  }, { times: 1 });
+  await assert.rejects(wakeWorkOrderFollowup({ ...wakeOptions, order }), /lost its runner lease/);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 2);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 0);
+  const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
+  assert.equal(retried.followupHook.wakeAttempts, 1);
+  assert.equal((await store.getPendingTurn('a', retried.followupHook.wakeTurnId)).envelope.payload.runnerEpoch, 2);
+});
+
+for (const cleanup of ['poll', 'checkpoint']) {
+  test(`native context: ${cleanup} retires an unregistered old wake after returning to a host`, async (t) => {
+    const { store, switchHost, submit, reply } = await fixture(t);
+    const { pending, orders: [order], wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+    t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+      throw Object.assign(new Error('Old host scan failed'), { statusCode: 503 });
+    }, { times: 1 });
+    assert.equal((await switchHost('b')).status, 200);
+    assert.ok(await store.getPendingTurn('a', pending.turnId));
+    assert.equal((await switchHost('a')).status, 200);
+    if (cleanup === 'poll') {
+      assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+      assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    }
+    const input = (await submit('Use the new A')).jsonBody;
+    const rejected = await reply(input.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+    assert.equal(rejected.jsonBody.nativeContextReplayed, true);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 0);
+    const active = Object.keys((await store.getSession('sm')).superMasterActiveTurns);
+    assert.equal(active.length, 1);
+    assert.equal((await reply(active[0])).status, 201);
+    const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+    assert.equal(retried.followupHook.wakeTurnId, pending.turnId);
+    assert.equal(retried.followupHook.wakeAttempts, 1);
+  });
+}
+
+test('a failed rebind notice preserves the original receipt before backup activation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const append = store.appendMessage.bind(store);
+  let saved;
+  t.mock.method(store, 'appendMessage', async (id, message, options) => {
+    if (message.role === 'system') throw Object.assign(new Error('Notice unavailable'), { statusCode: 503 });
+    saved = await append(id, message, options);
+    t.mock.timers.tick(120001);
+    await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    return saved;
+  });
+  const result = await submit('Rebuild once');
+  assert.equal(result.status, 202);
+  assert.deepEqual(result.jsonBody.message, saved);
+  await recoverHostQueues(store, 'b', { idle: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', saved.turnId]]);
+});
+
+test('native context: a delayed user preparation rebuilds on the checkpointed runner without duplicating the message', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, reply, rollover, sent } = await fixture(t);
+  const { orders: [order], wakeOptions, pending } = await prepareHiddenWake(store, { interrupt: true });
+  const wake = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (...args) => {
+    const message = await append(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    assert.equal((await wake()).followupHook.wakeAttempts, 0, 'background wakes wait for the user preparation');
+    return message;
+  }, { times: 1 });
+
+  const user = await submit('Save this once');
+  assert.equal(user.status, 202);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [2]);
+  assert.equal(starts[0].turnId, user.jsonBody.turnId);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user').map((m) => m.messageId),
+    [user.jsonBody.message.messageId]);
+  assert.deepEqual((await store.getSession('sm')).activeRunner, { hostId: 'a', runnerEpoch: 2 });
+  assert.equal((await reply(user.jsonBody.turnId)).status, 201);
+  assert.equal((await wake()).followupHook.wakeAttempts, 1);
+  const retry = await store.getPendingTurn('a', pending.turnId);
+  assert.equal(retry.envelope.payload.runnerEpoch, 2);
+  assert.deepEqual(await filterQueuePendingTurns(store, [retry]), [retry]);
+});
+
+async function retainBusyInput(t, store, submit, { missedRead = false } = {}) {
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (...args) => {
+    const saved = await append(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    await store.updateSession('sm', {
+      superMasterLease: { token: 'checkpoint', expiresAt: Date.now() + 60000 },
+      runnerEpoch: 2, activeRunner: { hostId: 'a', runnerEpoch: 2 },
+    });
+    // Azure's general transcript lookup can miss the saved row when its Blob is temporarily unavailable.
+    if (missedRead) t.mock.method(store, 'getMessage', async () => null, { times: 2 });
+    return saved;
+  }, { times: 1 });
+  return submit('Execute exactly once');
+}
+
+test('native context: an immediate input saved before lease loss stays accepted through a busy heartbeat', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const result = await retainBusyInput(t, store, submit, { missedRead: true });
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(result.status, 202, 'a retained instruction must not restore a retryable client draft');
+  const { turnId, message, realtimeDispatched } = result.jsonBody;
+  assert.equal(message.turnId, turnId);
+  assert.equal(realtimeDispatched, false);
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.equal((await store.getSession('sm')).queueDispatch.turnId, turnId);
+  assert.equal(starts().length, 0);
+  await store.updateSession('sm', { superMasterLease: null });
+  await recoverHostQueues(store, 'a', { idle: true });
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.deepEqual(starts().map((event) => event.turnId), [turnId]);
+  assert.equal(starts()[0].payload.runnerEpoch, 2);
+  assert.equal(starts()[0].payload.sourceMessageId, message.messageId);
+  assert.equal(starts()[0].payload.prompt.split('Execute exactly once').length, 2);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [message]);
+});
+
+test('clearing queued messages leaves the accepted immediate input for heartbeat recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent, headers } = await fixture(t);
+  const first = await retainBusyInput(t, store, submit);
+  assert.equal(first.status, 202);
+  await queueTwoUserMessages(store, headers);
+  const clear = await handleSessionQueue(req({}, headers, { sessionId: 'sm' }), { operation: 'DELETE' });
+  assert.equal(clear.status, 200);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
+  await store.updateSession('sm', { superMasterLease: null });
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.deepEqual(sent.filter((event) => event.type === 'turn.start').map((e) => e.turnId), [first.jsonBody.turnId]);
+});
+
+test('heartbeat can finish the twentieth registered input without admitting a twenty-first', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  for (let i = 1; i < 20; i++) assert.equal((await submit(`Sibling ${i}`)).status, 202);
+  const put = store.putQueueOutbox.bind(store);
+  let reclaimed;
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const packet = await put(...args);
+    if (!reclaimed && packet.envelopes) {
+      reclaimed = packet.envelopes[0].turnId;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: 'a' });
+      await recoverHostQueues(store, 'a', { idle: false });
+    }
+    return packet;
+  });
+  const result = await submit('Last free slot');
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.turnId, reclaimed);
+  assert.equal(sent.filter((e) => e.type === 'turn.start' && e.turnId === reclaimed).length, 1);
+  assert.ok(await store.getPendingTurn('a', reclaimed));
+  assert.equal((await submit('Over limit')).status, 409);
+  assert.equal((await store.getSession('sm')).queueDispatch, null);
+});
+
+test('a later submission cannot evict an accepted immediate input when the host goes offline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const first = await retainBusyInput(t, store, submit);
+  assert.equal(first.status, 202);
+  await store.updateSession('sm', { superMasterLease: null });
+  await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+  await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  const second = await submit('Next instruction');
+  await recoverHostQueues(store, 'b', { idle: true });
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((e) => [e.hostId, e.turnId]), [['b', first.jsonBody.turnId]]);
+  assert.equal(starts[0].payload.prompt.split('Execute exactly once').length, 2);
+  assert.equal(second.status, 409);
+});
+
+test('a late prepared outbox from A cannot overwrite a heartbeat reclaim on B', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const put = store.putQueueOutbox.bind(store);
+  let delayed, committed;
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const hostId = args[2].envelopes?.[0].hostId;
+    if (hostId === 'a' && !delayed) {
+      delayed = args;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+      await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await recoverHostQueues(store, 'a', { idle: true });
+      return committed;
+    }
+    if (hostId === 'b' && delayed) committed = await put(...delayed);
+    return put(...args);
+  });
+  const result = await submit('Keep the winning host');
+  assert.ok(committed);
+  assert.equal(result.status, 202);
+  await recoverHostQueues(store, 'b', { idle: true });
+  const starts = sent.filter((e) => e.type === 'turn.start');
+  assert.deepEqual(starts.map((e) => [e.hostId, e.turnId]), [['b', result.jsonBody.turnId]]);
+  assert.equal(starts[0].payload.sourceMessageId, result.jsonBody.message.messageId);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [result.jsonBody.message]);
+});
+
+for (const takeover of ['heartbeat', 'heartbeat with native replay', 'Stop']) {
+  test(`native context: a late immediate submit reflects ${takeover} taking over its expired preparation`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store, submit, headers, sent, reply } = await fixture(t);
+    const append = store.appendMessage.bind(store);
+    let saved;
+    t.mock.method(store, 'appendMessage', async (...args) => {
+      saved = await append(...args);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      if (takeover === 'Stop') await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+      else await recoverHostQueues(store, 'a', { idle: true });
+      if (takeover === 'heartbeat with native replay') {
+        assert.equal((await ackWake(saved.turnId)).jsonBody.acked, true);
+        const rejection = await reply(saved.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+        assert.equal(rejection.jsonBody.nativeContextReplayed, true);
+      }
+      return saved;
+    }, { times: 1 });
+
+    const response = await submit('Single delivery');
+    await recoverHostQueues(store, 'a', { idle: true });
+    const starts = sent.filter((event) => event.type === 'turn.start');
+    if (takeover !== 'Stop') {
+      assert.equal(response.status, 202);
+      assert.equal(response.jsonBody.turnId, saved.turnId);
+      assert.deepEqual(response.jsonBody.message, saved);
+      assert.equal(starts[0].turnId, saved.turnId);
+      assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), takeover === 'heartbeat' ? [1] : [1, 2]);
+      assert.ok(starts.every((event) => event.payload.sourceMessageId === saved.messageId));
+      assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [saved]);
+    } else {
+      assert.equal(response.status, 409);
+      assert.equal(starts.length, 0);
+      assert.equal((await store.getSession('sm')).queueDispatch, null);
+    }
+  });
+}
+
+test('native context: a stale outbox commit cannot fail over an input completed by heartbeat recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, reply, sent } = await fixture(t);
+  const get = store.getQueueOutbox.bind(store);
+  t.mock.method(store, 'getQueueOutbox', async (...args) => {
+    // A backup heartbeat remains fresh when the original preparation finally returns.
+    t.mock.timers.tick(60000);
+    await store.upsertHost({ hostId: 'b' });
+    return get(...args);
+  }, { times: 1 });
+  const mutate = store.mutateSession.bind(store);
+  let completed;
+  t.mock.method(store, 'mutateSession', (id, mutator, options) => mutate(id, async (latest) => {
+    const change = await mutator(latest);
+    if (!completed && latest.queueDispatch?.inputOutboxId && change?.patch?.queueOutbox?.length) {
+      completed = latest.queueDispatch.turnId;
+      t.mock.timers.tick(60001);
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      await recoverHostQueues(store, 'a', { idle: true });
+      assert.equal((await ackWake(completed)).jsonBody.acked, true);
+      assert.equal((await reply(completed)).status, 201);
+      await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    }
+    return change;
+  }, options));
+
+  const response = await submit('Do not dispatch again').catch((error) => error);
+  const poll = await handleListPendingTurns(req({}, { authorization: 'Bearer host-token', 'x-hub-host-id': 'b' }));
+  assert.equal(poll.status, 200);
+  assert.deepEqual(poll.jsonBody.pendingTurns.map((turn) => turn.turnId), []);
+  if (response instanceof Error) throw response;
+  assert.equal(response.status, 202);
+  assert.equal(response.jsonBody.turnId, completed);
+  assert.equal(response.jsonBody.message.messageId, `m_${completed}`);
+  assert.equal((await store.getSession('sm')).hostId, 'a');
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['a', completed]]);
+});
+
+test('a host ACK during failover preparation wins over a failed realtime send', async (t) => {
+  const { store, submit } = await fixture(t);
+  const fetch = globalThis.fetch;
+  let acked;
+  globalThis.fetch = async (url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
+    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    const list = store.listMessagePage.bind(store);
+    t.mock.method(store, 'listMessagePage', async (...args) => {
+      acked = (await ackWake(event.turnId)).jsonBody.acked;
+      return list(...args);
+    }, { times: 1 });
+    return { ok: false, status: 503, text: async () => 'Unavailable' };
+  };
+  const result = await submit('Delivered by polling');
+  assert.equal(acked, true);
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.session.hostId, 'a');
+  assert.ok(result.jsonBody.session.queueActiveTurns[result.jsonBody.turnId].deliveredAt);
+  assert.deepEqual(await store.listPendingTurns('b'), []);
+});
+
+for (const takeover of ['retry', 'heartbeat', 'heartbeat preparing', 'busy runner', 'offline host', 'Stop']) {
+  test(`native context: ${takeover} after the lease expires loading history before checkpoint`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { store, submit, headers, sent } = await fixture(t);
+    await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+    const list = store.listMessagePage.bind(store);
+    const resume = Promise.withResolvers();
+    let recovering, turnId;
+    t.mock.method(store, 'listMessagePage', async (...args) => {
+      const history = await list(...args);
+      const reservation = (await store.getSession('sm')).queueDispatch;
+      turnId = reservation.turnId;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: takeover === 'offline host' ? 'b' : 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      if (takeover === 'heartbeat') await recoverHostQueues(store, 'a', { idle: true });
+      if (takeover === 'heartbeat preparing') {
+        t.mock.method(store, 'listMessagePage', async (...args) => {
+          await resume.promise;
+          return list(...args);
+        }, { times: 1 });
+        recovering = recoverHostQueues(store, 'a', { idle: true });
+        await new Promise(setImmediate);
+        assert.notEqual((await store.getSession('sm')).queueDispatch.leaseOwner, reservation.leaseOwner);
+      }
+      if (takeover === 'busy runner') await store.updateSession('sm', {
+        superMasterLease: { token: 'other-runner', expiresAt: Date.now() + 60000 },
+      });
+      if (takeover === 'Stop') await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+      return history;
+    }, { times: 1 });
+
+    const response = await submit('Survive slow history').finally(async () => {
+      resume.resolve();
+      await recovering;
+    });
+    if (takeover === 'busy runner') {
+      await recoverHostQueues(store, 'a', { idle: true });
+      assert.equal((await store.getSession('sm')).queueDispatch.turnId, turnId);
+      await store.updateSession('sm', { superMasterLease: null });
+    }
+    await recoverHostQueues(store, 'a', { idle: true });
+    const starts = sent.filter((e) => e.type === 'turn.start');
+    const users = (await store.listMessages('sm')).filter((message) => message.role === 'user');
+    assert.equal((await store.getSession('sm')).queueDispatch, null);
+    if (takeover === 'Stop') {
+      assert.equal(response.status, 409);
+      assert.deepEqual(starts, []);
+      assert.deepEqual(users, []);
+      return;
+    }
+    assert.equal(response.status, 202);
+    assert.equal(response.jsonBody.turnId, turnId);
+    assert.deepEqual(users, [response.jsonBody.message]);
+    assert.equal(starts[0].hostId, takeover === 'offline host' ? 'b' : 'a');
+    assert.deepEqual(starts.map((e) => [e.turnId, e.payload.runnerEpoch, e.payload.sourceMessageId]),
+      [[turnId, 2, response.jsonBody.message.messageId]]);
+    assert.equal(starts[0].payload.prompt.split('Survive slow history').length, 2);
+  });
+}
+
+test('native context: an expired enqueue cannot overwrite the polling-only retry of the same attempt', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const send = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let replacement;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    // The write committed but the response was lost. The sender retries after takeover.
+    const interrupted = await enqueue(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    assert.equal(await store.getPendingTurn('a', interrupted.turnId), null);
+    const retry = await send();
+    assert.equal(retry.followupHook.wakeAttempts, 1);
+    replacement = await store.getPendingTurn('a', interrupted.turnId);
+    assert.equal(replacement.envelope.payload.runnerEpoch, 2);
+    return enqueue(...args);
+  }, { times: 1 });
+  await send();
+  assert.deepEqual(await store.getPendingTurn('a', replacement.turnId), replacement);
+  assert.deepEqual(await filterQueuePendingTurns(store, [replacement]), [replacement]);
+});
+
+test('native context: a losing activation cannot unregister the winner after its host ACK', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover, reply } = await fixture(t);
+  const { orders: [order], wakeOptions, pending } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await rollover()).status, 201);
+  const send = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  const mutate = store.mutateSession.bind(store);
+  let takenOver = false;
+  t.mock.method(store, 'mutateSession', async (...args) => {
+    const outcome = await mutate(...args);
+    if (!takenOver && outcome.session?.superMasterActiveTurns?.[pending.turnId]) {
+      takenOver = true;
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      assert.equal((await send()).followupHook.status, 'wake_pending', 'a live registration blocks another wake');
+      // Model a peer cleaning the abandoned registration while the old writer is suspended.
+      await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
+      const winner = await send();
+      assert.equal(winner.followupHook.status, 'enqueued');
+      const record = await store.getPendingTurn('a', pending.turnId);
+      assert.deepEqual(await filterQueuePendingTurns(store, [record]), [record]);
+      assert.equal((await ackWake(pending.turnId)).jsonBody.acked, true);
+    }
+    return outcome;
+  });
+  await send();
+  assert.ok(takenOver);
+  assert.equal((await reply(pending.turnId)).status, 201);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 1);
+});
+
+for (const retryVia of ['poll', 'Continue']) {
+  test(`native context: ${retryVia} retries a failed retirement ACK before TTL, independently of patrol`, async (t) => {
+    const { store, submit, reply, sent, headers } = await fixture(t);
+    const { pending } = await prepareHiddenWake(store, { interrupt: true });
+    const user = (await submit('Recover now')).jsonBody;
+    const ack = store.ackPendingTurn.bind(store);
+    let attempts = 0;
+    t.mock.method(store, 'ackPendingTurn', async (hostId, turnId, options) => {
+      if (turnId === pending.turnId && ++attempts === 1) throw new Error('Temporary storage outage');
+      return ack(hostId, turnId, options);
+    });
+    const reject = (id) => reply(id, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+    assert.equal((await reject(user.turnId)).jsonBody.nativeContextReplayed, true);
+    const replay = sent.filter((event) => event.type === 'turn.start').at(-1);
+    await reject(replay.turnId);
+    assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, replay.turnId);
+    if (retryVia === 'poll') {
+      assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+      assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    }
+    const result = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers,
+      { sessionId: 'sm' }), { operation: 'RECOVER' });
+    assert.equal(result.status, 200);
+    assert.equal(attempts, 2);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.deepEqual(sent.filter((event) => event.type === 'turn.start').map((event) => event.payload.runnerEpoch), [1, 2, 3]);
+  });
+}
+
+for (const change of ['new claim', 'pending merge receipt']) {
+  test(`native context: a ${change} before the idle heartbeat invalidates checkpoint eligibility`, async (t) => {
+    const { store, rollover } = await fixture(t);
+    const precondition = { kind: 'pr_merged', repo: 'example/project', prNumber: 7 };
+    const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true, precondition });
+    await store.upsertHost({ hostId: 'a', busy: true, activeTurnsCount: 1 });
+    const getHost = store.getHost.bind(store);
+    t.mock.method(store, 'getHost', async (id) => {
+      await store.mutateWorkOrder('sm', order.workOrderId, (latest) => ({ patch: change === 'new claim'
+        ? { followupHook: { ...latest.followupHook, wakeLeaseUntil: Date.now() + FOLLOWUP_LEASE_MS } }
+        : { verificationStrategy: 'hub_unified_premerge', mergeState: { ...precondition, status: 'merging' } } }));
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      return getHost(id);
+    }, { times: 1 });
+    assert.equal((await rollover()).status, 409);
+    assert.equal((await store.getSession('sm')).runnerEpoch || 1, 1);
+    assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
+  });
 }
 
 test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {
@@ -762,13 +1734,15 @@ test('native context does not rotate a cold replacement again for an adjacent ba
 
   const member = { memberId: 'owner', role: 'owner' };
   const hostMap = new Map([['a', { adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } }]]);
-  const followup = await compactSuperMaster(store, failed, member, new Map(), hostMap, { automatic: true, background: true });
+  const compact = () => withSuperMasterLease(store, 'sm', (runner) =>
+    compactSuperMaster(store, runner, member, new Map(), hostMap, { automatic: true, background: true }));
+  const followup = await compact();
   assert.equal(followup.session.runnerEpoch, 2);
   assert.equal(followup.session.nativeContextNeedsCheckpoint, true, 'background must defer, not send to the failed epoch');
   assert.equal((await store.listMessages('sm')).filter((message) => message.compactMeta).length, 1);
 
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(failed.lastCompactedAt) + 120_000 });
-  const recovered = await compactSuperMaster(store, failed, member, new Map(), hostMap, { automatic: true, background: true });
+  const recovered = await compact();
   assert.equal(recovered.session.runnerEpoch, 3);
   assert.equal(recovered.session.nativeContextNeedsCheckpoint, false);
 });
@@ -1228,7 +2202,8 @@ test('native context does not replay a hidden independent verification trigger',
   const turnId = 't_hidden_verifier';
   const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Independent verification',
     superMasterVerificationMeta: { roomId: 'sm', workOrderId: 'verification', verificationRunId: 'verify_1' } });
-  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  await withSuperMasterLease(store, 'sm', (session) =>
+    recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
   const result = await reply(turnId, 'a', 'Internal checkpoint required', 'sm', nativeContextLoss);
   assert.equal(result.status, 201);
   assert.equal(result.jsonBody.nativeContextReplayed, undefined);
@@ -1923,8 +2898,8 @@ test('issue-280: hidden triage handback native_context failure never pauses user
 test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patrol retirement fences context, retiredTurns, exhausted slots, and RECEIVED deferral', async (t) => {
   const { store, reply, submit } = await fixture(t);
   const { wakeTurnId, currentOrders } = await enqueueHiddenWake(store);
-  const outboxId = `wake_${wakeTurnId}_1`;
-  assert.ok(await store.getQueueOutbox('sm', outboxId));
+  const outboxId = (await store.getSession('sm')).queueActiveTurns[wakeTurnId].nativeWakeOutboxId;
+  assert.equal((await store.getQueueOutbox('sm', outboxId)).nativeWake.turnId, wakeTurnId);
 
   // Part A: normal completion via handleAppendMessage cleans nativeWakeOutboxId immediately via settleSessionQueue.
   assert.equal((await reply(wakeTurnId, 'a', 'Follow-up completed')).status, 201);
@@ -1999,8 +2974,8 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
     ...opts, order: await store.getWorkOrder('sm', crashedOrder.workOrderId), nowMs: now0,
   });
   const lostTurnId = first.followupHook.wakeTurnId;
-  const lostOutboxId = `wake_${lostTurnId}_1`;
-  assert.ok(await store.getQueueOutbox('sm', lostOutboxId));
+  const lostOutboxId = (await store.getSession('sm')).queueActiveTurns[lostTurnId].nativeWakeOutboxId;
+  assert.equal((await store.getQueueOutbox('sm', lostOutboxId)).nativeWake.turnId, lostTurnId);
   await store.ackPendingTurn('a', lostTurnId);
 
   const recovered = await reconcileWorkOrderFollowup({
@@ -2462,7 +3437,8 @@ test('compactSuperMaster failedChildren cleanup uses CAS and never resurrects co
     return res;
   };
 
-  const compacted = await compactSuperMaster(store, await store.getSession('sm'), member, nodeMap, hostMap);
+  const compacted = await withSuperMasterLease(store, 'sm', (runner) =>
+    compactSuperMaster(store, runner, member, nodeMap, hostMap));
   assert.equal(compacted.status, 201);
   assert.equal(compacted.session.runnerEpoch, 2);
   assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});

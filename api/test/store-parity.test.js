@@ -18,17 +18,20 @@ Module._load = function (request) {
 const {
   MemoryStore,
   AzureStorageStore,
+  pendingTurnDigest,
   fitHostRecordToBudget,
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
-const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
+const { handleAppendMessage, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
 const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
+const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -109,12 +112,12 @@ function createMockTableClient({ supportsCas = true } = {}) {
       if (rows.has(key)) throw makeError(409);
       rows.set(key, { ...structuredClone(entity), etag: String(++version) });
     };
-    table.updateEntity = async (entity, _mode, { etag } = {}) => {
+    table.updateEntity = async (entity, mode, { etag } = {}) => {
       const key = keyOf(entity.partitionKey, entity.rowKey);
       const current = rows.get(key);
       if (!current) throw makeError(404);
       if (etag && current.etag !== etag) throw makeError(412);
-      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+      rows.set(key, { ...(mode === 'Merge' ? current : {}), ...structuredClone(entity), etag: String(++version) });
     };
   }
 
@@ -164,6 +167,251 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('Azure: a verifier cleanup error does not abort cancellation or skip remaining rows', async (t) => {
+  const store = createAzureStore();
+  for (const turnId of ['first', 'second']) {
+    await store.enqueuePendingTurn('a', turnId, { sessionId: 'verifier', turnId, type: 'turn.start', payload: {} });
+  }
+  t.mock.method(store.messagesTable, 'deleteEntity', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  await store.deletePendingTurnsForSession('a', 'verifier');
+  assert.deepEqual((await store.listPendingTurns('a')).map((row) => row.turnId), ['first']);
+});
+
+test('Azure: a counter failure after inserting the immediate message preserves its receipt before FIFO', async (t) => {
+  const store = createAzureStore();
+  const member = { memberId: 'owner', role: 'owner' };
+  await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+  await store.saveAgentNode({ agentId: 'a', adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+  await store.upsertHost({ hostId: 'a', adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } });
+  const starts = [];
+  const service = createQueueService({
+    store, publish: async () => {}, resolveMember: async () => member, submit: submitTurnForMember,
+    dispatch: async (_store, _host, envelope) => { starts.push(envelope.turnId); return { sent: true }; },
+  });
+  await service.mutate('sm', member, 'POST', '', { prompt: 'Later', clientItemId: 'later' });
+  const update = store.sessionsTable.updateEntity;
+  let failed = false;
+  t.mock.method(store.sessionsTable, 'updateEntity', async (entity, ...args) => {
+    if (!failed && entity.partitionKey === 'session' && JSON.parse(entity.payloadJson).messageCount === 1) {
+      failed = true;
+      throw Object.assign(new Error('Message count update unavailable'), { statusCode: 503 });
+    }
+    return update(entity, ...args);
+  });
+  const result = await service.submitImmediate('sm', member, { prompt: 'First' });
+  assert.equal(failed, true);
+  assert.equal(result.status, 202);
+  const { turnId, message } = result.jsonBody;
+  assert.deepEqual(await store.getInsertedMessage('sm', `m_${turnId}`), message);
+  await service.drain('sm');
+  await service.drain('sm');
+  assert.deepEqual(starts, [turnId]);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns.map((q) => q.prompt), ['Later']);
+});
+
+test('Azure: late host cleanup excludes new epochs and a replacement between read and delete', async (t) => {
+  const store = createAzureStore();
+  const enqueue = (turnId, runnerEpoch) => store.enqueuePendingTurn('a', turnId, {
+    type: 'turn.start', sessionId: 'sm', turnId, payload: { runnerEpoch },
+  });
+  await enqueue('old', 1);
+  await enqueue('reused', 1);
+  await enqueue('new', 3);
+  const remove = store.messagesTable.deleteEntity;
+  t.mock.method(store.messagesTable, 'deleteEntity', async (pk, id, opts) => {
+    if (id === 'reused') await enqueue(id, 3);
+    return remove(pk, id, opts);
+  });
+  assert.equal(await store.deletePendingTurnsForSession('a', 'sm', { beforeRunnerEpoch: 2 }), 1);
+  assert.equal(await store.getPendingTurn('a', 'old'), null);
+  for (const id of ['new', 'reused']) assert.equal((await store.getPendingTurn('a', id)).envelope.payload.runnerEpoch, 3);
+});
+
+test('only a higher claim can reuse an unsent retirement; a host ACK remains final', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const turnId = 't_followup_retry';
+    const enqueue = (seq) => store.enqueuePendingTurn('a', turnId, {
+      type: 'turn.start', sessionId: 'sm', turnId, payload: { runnerEpoch: seq },
+    }, { dispatchLeaseSeq: seq, dispatchLeaseToken: `claim:${seq}` });
+    const first = await enqueue(1);
+    const retire = () => store.ackPendingTurn('a', turnId, { expectedDigest: pendingTurnDigest(first), retireUnsent: true });
+    assert.equal(await retire(), true);
+    assert.equal(await enqueue(1), null);
+    const retry = await enqueue(2);
+    assert.equal(retry.envelope.payload.runnerEpoch, 2);
+    assert.equal(await retire(), false);
+    assert.deepEqual(await store.getPendingTurn('a', turnId), retry);
+    assert.equal(await store.ackPendingTurn('a', turnId), true);
+    assert.equal(await enqueue(3), null);
+  }
+});
+
+async function interruptedWake(t, store) {
+  const member = { memberId: 'owner', role: 'owner' };
+  const nodes = new Map([['a', { agentId: 'a', adapterType: 'copilot-cli', allowedMembers: ['owner'] }]]);
+  await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+  await store.createWorkOrder('sm', { workOrderId: 'wake', ownerKind: 'super_master', targetHostIds: ['a'],
+    title: 'Follow up', status: 'completed', verificationStatus: 'verified' });
+  const { workOrder } = await registerWorkOrderFollowup(store, 'sm', 'wake', {
+    precondition: { kind: 'verified' }, nextGoal: 'Verify delivery', ownerMemberId: 'owner', ownerSuperMasterSessionId: 'sm',
+  });
+  const wake = (dispatch) => wakeWorkOrderFollowup({
+    store, order: workOrder, authorizeRunner: async () => true, buildRunnerContext: async () => ({ member }),
+    dispatch,
+  });
+  await assert.rejects(wake(async (target, hostId, envelope, options) => {
+    await target.enqueuePendingTurn(hostId, envelope.turnId, envelope, options);
+    throw new Error('Interrupted before activation');
+  }), /Interrupted before activation/);
+  const [pending] = await store.listPendingTurns('a');
+  assert.ok(pending);
+  t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+  const host = await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  const checkpoint = () => withSuperMasterLease(store, 'sm', (runner) =>
+    compactSuperMaster(store, runner, member, nodes, new Map([['a', host]])));
+  return { checkpoint, pending, wake };
+}
+
+for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  test(`${name}: lease veto after packet persistence leaves the inactive wake checkpointable`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = create();
+    const { pending, wake, checkpoint } = await interruptedWake(t, store);
+    const put = store.putQueueOutbox.bind(store);
+    t.mock.method(store, 'putQueueOutbox', async (...args) => {
+      const packet = await put(...args);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      return packet;
+    }, { times: 1 });
+    await assert.rejects(wake(() => assert.fail('the interrupted wake is already pending')), /lost its runner lease/);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await checkpoint()).status, 201);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.deepEqual(await store.listQueueOutboxes('sm'), []);
+    assert.equal((await store.getWorkOrder('sm', 'wake')).followupHook.wakeAttempts, 0);
+  });
+
+  test(`${name}: expiry between wake registration and charging releases only the unsent attempt`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = create();
+    const { pending, wake, checkpoint } = await interruptedWake(t, store);
+    const mutate = store.mutateSession.bind(store);
+    let packet;
+    t.mock.method(store, 'mutateSession', async (...args) => {
+      const result = await mutate(...args);
+      if (!packet && result.session?.superMasterActiveTurns?.[pending.turnId]) {
+        packet = result.session.queueActiveTurns[pending.turnId].nativeWakeOutboxId;
+        t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      }
+      return result;
+    });
+    const order = await wake(() => assert.fail('the interrupted wake is already pending'));
+    assert.ok(packet);
+    assert.equal(order.followupHook.status, 'wake_pending');
+    assert.equal(order.followupHook.wakeAttempts, 0);
+    const session = await store.getSession('sm');
+    assert.equal(session.superMasterActiveTurns?.[pending.turnId], undefined);
+    assert.equal(session.queueActiveTurns?.[pending.turnId], undefined);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.equal(await store.getQueueOutbox('sm', packet), null);
+    assert.equal((await checkpoint()).status, 201);
+  });
+
+  for (const delayed of ['ackPendingTurn', 'deleteQueueOutbox']) {
+    test(`${name}: late ${delayed} cannot delete a same-epoch follow-up retry`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const store = create();
+      const { pending, wake } = await interruptedWake(t, store);
+      const pollOnly = async (target, hostId, envelope, options) => {
+        assert.ok(await target.enqueuePendingTurn(hostId, envelope.turnId, envelope, options));
+        await options.beforeSend();
+        return { sent: false, reason: 'pubsub_not_configured' };
+      };
+      const put = store.putQueueOutbox.bind(store);
+      t.mock.method(store, 'putQueueOutbox', async (...args) => {
+        const packet = await put(...args);
+        // The hook changes after authorization but before activation can charge it.
+        await store.mutateWorkOrder('sm', 'wake', (order) => ({ patch: {
+          followupHook: { ...order.followupHook, wakeLeaseUntil: 0 },
+        } }));
+        return packet;
+      }, { times: 1 });
+      const cleanup = store[delayed].bind(store);
+      let winner;
+      t.mock.method(store, delayed, async (...args) => {
+        t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+        winner = (await wake(pollOnly)).followupHook;
+        return cleanup(...args);
+      }, { times: 1 });
+
+      await wake(pollOnly);
+      assert.equal(winner.status, 'enqueued');
+      assert.equal(winner.wakeAttempts, 1);
+      assert.equal(winner.wakeTurnId, pending.turnId);
+      const retry = await store.getPendingTurn('a', pending.turnId);
+      assert.ok(retry, 'the winner still needs its polling delivery');
+      assert.equal(retry.dispatchLeaseSeq, winner.wakeLeaseSeq);
+      const active = (await store.getSession('sm')).queueActiveTurns[pending.turnId];
+      const packet = await store.getQueueOutbox('sm', active.nativeWakeOutboxId);
+      assert.equal(packet?.nativeWake?.sourceMessageId, winner.wakeMessageId);
+    });
+  }
+}
+
+test('Azure: a peer claiming an interrupted wake at the session write fences the checkpoint', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const store = createAzureStore();
+  const peer = Object.assign(createAzureStore(), { sessionsTable: store.sessionsTable });
+  const { checkpoint, pending } = await interruptedWake(t, store);
+  const before = await peer.getWorkOrder('sm', 'wake');
+  const update = store.sessionsTable.updateEntity;
+  let claimed = false;
+  t.mock.method(store.sessionsTable, 'updateEntity', async (entity, ...args) => {
+    if (!claimed && entity.partitionKey === 'session' && JSON.parse(entity.payloadJson).runnerEpoch === 2) {
+      claimed = true;
+      assert.deepEqual(await peer.getWorkOrder('sm', 'wake'), before);
+      await peer.mutateWorkOrder('sm', 'wake', (order) => ({ patch: {
+        followupHook: { ...order.followupHook, wakeLeaseUntil: Date.now() + FOLLOWUP_LEASE_MS },
+      } }));
+    }
+    return update(entity, ...args);
+  });
+  const result = await checkpoint();
+  assert.ok(claimed);
+  assert.equal(result.status, 409);
+  assert.equal((await store.getSession('sm')).runnerEpoch || 1, 1);
+  assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
+});
+
+for (const { name, create } of STORE_FACTORIES) {
+  test(`${name}: replacing a pinned order blocks only that checkpoint, not a subsequent retry`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = create();
+    const { checkpoint, pending, wake } = await interruptedWake(t, store);
+    const before = await store.getWorkOrder('sm', 'wake');
+    const getHost = store.getHost.bind(store);
+    t.mock.method(store, 'getHost', async (id) => {
+      await store.createWorkOrder('sm', {
+        ...before, followupHook: { ...before.followupHook, wakeLeaseUntil: Date.now() + FOLLOWUP_LEASE_MS },
+      });
+      return getHost(id);
+    }, { times: 1 });
+    assert.equal((await checkpoint()).status, 409);
+    assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
+    await store.mutateWorkOrder('sm', 'wake', () => ({ patch: { followupHook: before.followupHook } }));
+    assert.equal((await checkpoint()).status, 201);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    const retry = await wake(async (target, hostId, envelope, options) => {
+      await target.enqueuePendingTurn(hostId, envelope.turnId, envelope, options);
+      return { sent: await options.beforeSend() };
+    });
+    assert.equal(retry.followupHook.wakeAttempts, 1);
+    assert.equal((await store.getPendingTurn('a', pending.turnId)).envelope.payload.runnerEpoch, 2);
+  });
+}
 
 test('a stale executor cannot publish a work order or release a newer claim for the same order', async () => {
   for (const store of [new MemoryStore(), createAzureStore()]) {
