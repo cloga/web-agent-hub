@@ -4779,7 +4779,7 @@ test('issue-171: remote read-only github-mcp-server ask with projectRepo does no
       memberId: 'owner',
     });
 
-    // 1. Remote read-only github-mcp-server with projectRepo (no workspaceId) proceeds without workspace_unavailable
+    // 1. Remote read-only github-mcp-server with requireLocalWorkspace=false proceeds without workspace_unavailable
     const remoteRes = await handleSuperMasterAsk(makeReq({
       method: 'POST',
       url: 'http://localhost/api/super-master/ask',
@@ -4791,13 +4791,14 @@ test('issue-171: remote read-only github-mcp-server ask with projectRepo does no
         question: '列出开放 PR',
         requiredMcp: 'github-mcp-server',
         projectRepo: 'example/project',
+        requireLocalWorkspace: false,
         async: true,
       },
     }));
     assert.equal(remoteRes.status, 200);
     assert.equal(remoteRes.jsonBody.run.results[0].status, 'pending');
 
-    // 2. Without remote read-only MCP, missing local checkout still fails closed with workspace error
+    // 2. Default (requireLocalWorkspace omitted/true) still fails closed with workspace error even with github-mcp-server
     const localRes = await handleSuperMasterAsk(makeReq({
       method: 'POST',
       url: 'http://localhost/api/super-master/ask',
@@ -4807,6 +4808,7 @@ test('issue-171: remote read-only github-mcp-server ask with projectRepo does no
         sourceMessageId: userMsg.messageId,
         targets: ['node_remote_mcp'],
         question: '检查本地代码',
+        requiredMcp: 'github-mcp-server',
         projectRepo: 'example/project',
         async: true,
       },

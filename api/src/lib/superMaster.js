@@ -1463,6 +1463,7 @@ function validateSuperMasterAskPayload(body = {}) {
     return { ok: false, status: 400, code: 'INVALID_REASONING_EFFORT', error: 'Invalid Super Master ask reasoningEffort.' };
   }
   const asyncMode = body.async === true;
+  const requireLocalWorkspace = body.requireLocalWorkspace !== false;
   const waitMode = body.waitMode;
   if (waitMode !== undefined && (!asyncMode || !['fast', 'background'].includes(waitMode))) {
     return { ok: false, status: 400, code: 'INVALID_ASK_WAIT_MODE', error: 'Invalid asynchronous ask wait mode.' };
@@ -1479,6 +1480,7 @@ function validateSuperMasterAskPayload(body = {}) {
     requiredMcp,
     projectRepo,
     workspaceId,
+    requireLocalWorkspace,
     ...(reasoningEffort !== 'auto' && reasoningEffort !== 'adaptive' ? { reasoningEffort } : {}),
     sourceDomain,
     targetDomain,

@@ -107,7 +107,13 @@ const REMOTE_READONLY_MCP_SERVERS = new Set(['github-mcp-server']);
 
 function isRemoteReadonlyMcpWithoutLocalWorkspace(validated, waitMode) {
   const mcp = String(validated?.requiredMcp || '').trim().toLowerCase();
-  return Boolean(mcp && REMOTE_READONLY_MCP_SERVERS.has(mcp) && !validated?.workspaceId && waitMode !== 'background');
+  return Boolean(
+    validated?.requireLocalWorkspace === false
+    && mcp
+    && REMOTE_READONLY_MCP_SERVERS.has(mcp)
+    && !validated?.workspaceId
+    && waitMode !== 'background',
+  );
 }
 
 function resolveAskTargetWorkspace(merged, { projectRepo = '', workspaceId = '' } = {}) {
