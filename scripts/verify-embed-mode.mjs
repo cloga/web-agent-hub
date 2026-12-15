@@ -1,5 +1,5 @@
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
-export async function verifyEmbedMode(evaluate, appJs, queueJs) {
+export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs) {
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -102,6 +102,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs) {
         return new win.Response(JSON.stringify(payload), { status });
       };
       win.alert = (message) => { throw new Error(message); };
+      win.eval(${JSON.stringify(i18nJs)});
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
@@ -120,10 +121,13 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs) {
       check(doc.body.classList.contains('embed-mode'), 'embed URL activates shared engine');
       check(!doc.getElementById('sidebar').classList.contains('open'), 'sidebar starts closed');
       check(doc.querySelectorAll('.room-list .tree-session-row').length === 1, 'project room uses main sidebar');
+      check(win.getComputedStyle(doc.querySelector('.room-section')).borderBottomWidth === '0px', 'no trailing room divider');
       check(doc.getElementById('model-select').options.length >= 2, 'host models inherited');
-      for (const selector of ['.super-master-section', '.game-room-nav-section', '.sidebar-footer-actions']) {
+      for (const selector of ['.super-master-section', '.game-room-nav-section', '#devices-btn', '#logout-btn']) {
         check(win.getComputedStyle(doc.querySelector(selector)).display === 'none', 'hide global entry ' + selector);
       }
+      check(doc.getElementById('sidebar-language-btn').getBoundingClientRect().width > 0,
+        'repo-scoped drawer still offers its language switch');
       let rejected = false;
       try { await f.selectSession('unrelated-repo'); } catch { rejected = true; }
       check(rejected, 'reject out-of-scope deep link');

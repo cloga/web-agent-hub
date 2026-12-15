@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
+export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -112,12 +112,14 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
     }
     const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
     assert.ok(appJs.includes(boot), 'Fixture must replace the real bootstrap, never authenticate or call remote APIs.');
+    await evaluate(i18nJs);
+    await evaluate(`window.SidebarI18n.setLanguage('zh-CN')`);
     await evaluate(queueJs);
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      refreshSessionsStatus, deleteWebSession,
+      refreshSessionsStatus, deleteWebSession, currentFavorites,
       renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
@@ -163,6 +165,8 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         { sessionId: host.hostId + '-loose', hostId: host.hostId, title, updatedAt },
       ]);
       state.sessions.push({ sessionId: 'room', kind: 'room', title: '完整群聊名称 Group Chat', participants: [], updatedAt });
+      state.gameRoom.games = [{ gameId: 'fixture-match', gameType: 'undercover', phase: 'playing', round: 1 }];
+      state.gameRoom.expandedGameTypes.add('undercover');
       state.selectedHostId = 'host-0';
       state.workspaceExpandPref = Object.fromEntries(state.hosts.slice(0, 2).flatMap((host) => [
         [host.hostId + ':repo', true], [host.hostId + ':__web_loose__', true],
@@ -208,23 +212,26 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
         }
         const rows = [...document.querySelectorAll('.workspace-sessions .tree-session-row')];
         const title = rows[0].querySelector('.tree-session-title');
-        const icon = q('.sidebar-section-icon').getBoundingClientRect();
-        const guide = q('.game-entity-list').getBoundingClientRect();
         const topIcons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon')].map((el) => el.getBoundingClientRect().x);
         const topLabels = [...document.querySelectorAll('.sm-entry-label, .sidebar-section-title')].map((el) => el.getBoundingClientRect().x);
+        const guidesMatch = (selectors, expected) => selectors.every((selector) => {
+          const lists = [...document.querySelectorAll(selector)].filter((el) => el.getBoundingClientRect().height > 0);
+          return lists.length > 0 && lists.every((el) => (parseFloat(getComputedStyle(el).borderLeftWidth) > 0) === expected);
+        });
         return {
           viewport: innerWidth, sidebar: q('.sidebar').getBoundingClientRect().width, touch: ${touch},
           widths: rows.map((row) => row.querySelector('.tree-session-title').getBoundingClientRect().width),
           titleX: title.getBoundingClientRect().x,
-          topIcons, topLabels, guideAxisError: Math.abs(guide.x + 0.5 - icon.x - icon.width / 2),
-          allGuidesCentered: [...document.querySelectorAll('.game-entity-list, .room-list, .machine-list')].every((list) => {
-            const parentIcon = list.parentElement.querySelector('.sidebar-section-icon').getBoundingClientRect();
-            return Math.abs(list.getBoundingClientRect().x + 0.5 - parentIcon.x - parentIcon.width / 2) < 0.1;
-          }),
+          topIcons, topLabels,
+          sectionDividers: [...document.querySelectorAll('.session-list > .sidebar-section')]
+            .map((el) => parseFloat(getComputedStyle(el).borderBottomWidth)),
+          offlineDivider: getComputedStyle(q('.offline-agents-section')).borderTopStyle,
+          noTopGuides: guidesMatch(['.game-entity-list', '.room-list', '.machine-list'], false),
+          nestedGuides: guidesMatch(['.machine-children', '.agent-children', '.workspace-sessions', '.game-match-sublist'], true),
           sidebarVisible: Math.abs(q('.sidebar').getBoundingClientRect().x) < 0.1,
-          trailingDisclosures: [...document.querySelectorAll('.agent-toggle, .workspace-toggle')].every((toggle) => {
-            const chevron = toggle.querySelector('.tree-chevron');
-            return !chevron || chevron === toggle.lastElementChild;
+          leadingDisclosures: ['.sidebar-section-title-wrap', '.machine-toggle', '.agent-toggle', '.workspace-toggle'].every((selector) => {
+            const toggles = [...document.querySelectorAll('button' + selector + '[aria-expanded]')];
+            return toggles.length > 0 && toggles.every((toggle) => toggle.firstElementChild?.matches('svg.sidebar-section-chev, svg.machine-chevron, svg.tree-chevron'));
           }),
           overflow: [...document.querySelectorAll('.session-list, .machine-list, .machine-children, .agent-children, .workspace-sessions, .tree-session-item, .tree-session-row')]
             .some((el) => el.scrollWidth > el.clientWidth + 1),
@@ -419,6 +426,10 @@ export async function measureSidebarLayout({ html, css, appJs, queueJs, azureJs,
             await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
             await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
           } else {
+            // A real pointer enters the row before pressing a hover-revealed action.
+            await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+            assert.ok(await evaluate(`document.querySelector(${JSON.stringify(selector)}).contains(document.elementFromPoint(${point.x}, ${point.y}))`),
+              `Favorites control is not hit-testable after hover: ${selector}`);
             await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
             await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
           }

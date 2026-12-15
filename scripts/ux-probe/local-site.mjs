@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../../web/', import.meta.url));
 const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
 const seam = `window.uxFixture = {
   state, embedState, showLogin, showApp, renderHosts, renderSessions, renderMessages, renderExecutionModes,
-  handleHubEvent, loadMessages, loadEarlierMessages,
+  handleHubEvent, loadMessages, loadEarlierMessages, currentFavorites,
   syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
   renderPendingAttachments, renderReplyQuoteBanner
 }; showLogin(false);`;
@@ -21,6 +21,8 @@ export async function serveLocalSite() {
   const server = http.createServer(async (req, res) => {
     try {
       const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+      // Chromium may request its default favicon even when no icon link points here.
+      if (pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
       const name = pathname === '/' ? 'index.html' : pathname.slice(1);
       const file = path.resolve(root, name);
       if (!file.startsWith(`${path.resolve(root)}${path.sep}`)) {

@@ -27,25 +27,6 @@ test('sidebar mounts Favorites after Super Master without changing the order of 
     ['favoritesSection', 'empty', 'section', 'offlineSection']);
 });
 
-test('sidebar dividers separate main sections without a trailing solid line', () => {
-  const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
-  const rules = Array.from(css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g));
-  const declarations = (selector) => rules
-    .filter(([, selectors]) => selectors.split(',').some((item) => item.trim() === selector))
-    .map(([, , body]) => body).join('\n');
-  for (const selector of ['.super-master-section', '.machines-section', '.room-section']) {
-    const body = declarations(selector);
-    assert.match(body, /border-bottom: 1px solid var\(--border\);/);
-    assert.match(body, /padding-bottom: 8px;/);
-    assert.match(body, selector === '.super-master-section' ? /margin-bottom: 10px;/ : /margin-bottom: 2px;/);
-  }
-  assert.doesNotMatch(declarations('.game-room-nav-section'), /(?:border|padding|margin)-bottom:/);
-  assert.match(declarations('.offline-agents-section'), /border-top: 1px dashed var\(--border\);/);
-  for (const property of ['border', 'padding', 'margin']) {
-    assert.match(declarations('body.embed-mode .room-section'), new RegExp(`${property}-bottom: 0;`));
-  }
-});
-
 test('host status shows only connectivity and the active turn count', () => {
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),
