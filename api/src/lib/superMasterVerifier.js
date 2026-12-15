@@ -26,6 +26,7 @@ const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
 
 const VERIFIER_ROLE = 'super_master_verifier';
+const MISSING_REVIEW_INPUTS_MARKER = '[CRITIC_MISSING_REQUIRED_INPUTS]';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
 const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][\w.-]*\/[a-z0-9][\w.-]*)\/pull\/([1-9]\d*)(?:\/.*)?$/i;
 const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
@@ -812,6 +813,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       '<verification_task>',
       `[工单交付待验收] 请按下列范围独立只读验收，并调用 verify_task（显式传入 roomId="${roomId}", workOrderId="${marked.workOrderId}"）落盘完整可核验证据。`,
       ...reviewInstructions,
+      `If only required inputs are missing (such as the actual diff or concrete verification outputs), return rejected (VERDICT: BLOCK) with evidence starting "${MISSING_REVIEW_INPUTS_MARKER} " and name the missing inputs. Do not grade missing inputs as defects or use this marker for a concrete defect or failed check. Supplying the inputs, even at the same SHA, resumes the same review round without advancing the reviewed baseline.`,
       'P0/P1 (blocking): correctness or logic regressions on a real execution path, unmet explicit acceptance criteria, contract or persistence mismatches, security/privacy/ACL flaws, or deterministic check failures. Return rejected (VERDICT: BLOCK) for any open P0/P1.',
       'On BLOCK, lead the evidence with concise headlines for all open blockers so the stored review summary carries them into re-review.',
       'P2 (non-blocking): style nits, low-risk hardening, or theoretical edge cases that require multiple stacked rare or adversarial prerequisites and neither violate explicit acceptance criteria nor break a security boundary.',
@@ -1198,7 +1200,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
 }
 
 module.exports = {
-  VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, verifiedPremergePr, evaluatePremergeFindings,
+  VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, verifiedPremergePr, evaluatePremergeFindings,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

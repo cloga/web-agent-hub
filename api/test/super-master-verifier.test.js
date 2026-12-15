@@ -3612,3 +3612,64 @@ test('Critic Round 2+ uses a verifiable repair patch when the latest Critic reje
   assert.deepEqual(packet.priorCriticRejection, { evidence });
   assert.deepEqual(packet.reviewScope, { mode: 'repair_patch', fallbackReason: 'missing_persisted_baseline' });
 });
+
+for (const hasReviewedBaseline of [false, true]) {
+  test(`Critic missing inputs preserve ${hasReviewedBaseline ? 'the prior BLOCK baseline' : 'Round 1'} after same-SHA resubmission`, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    const headSha = hasReviewedBaseline ? NEXT_SHA : SHA;
+    const priorHistory = hasReviewedBaseline ? [{
+      verdict: 'rejected', isolatedVerifier: true, reviewedSha: SHA, evidence: '[P1] Fix duplicate writes.',
+    }] : [];
+    await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+      patch: {
+        resultPreview: `Commit ${headSha}; PR #123`,
+        verificationHistory: priorHistory,
+        verificationAttempts: priorHistory.length,
+      },
+    }));
+    const reviewOptions = { isAncestor: (base, head) => base === SHA && head === NEXT_SHA };
+    const started = await f.start(reviewOptions);
+    const evidence = '[CRITIC_MISSING_REQUIRED_INPUTS] Exact-head test output is not available.';
+    const blocked = await f.verify(started, { verdict: 'rejected', evidence });
+    assert.equal(blocked.status, 200);
+    assert.equal(blocked.jsonBody.verdict, 'rejected');
+    const saved = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.equal(saved.verificationAttempts, priorHistory.length, 'Missing inputs do not consume the rejection budget');
+    assert.deepEqual(saved.verificationHistory, priorHistory, 'Missing inputs do not write a reviewed baseline');
+    assert.equal(saved.verificationEvidence, evidence);
+    assert.ok(saved.appends.length, 'The worker receives a request to supplement the evidence');
+
+    const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, (latest) => ({
+      patch: {
+        status: 'completed',
+        nodes: { worker: { ...latest.nodes.worker, status: 'completed' } },
+        appends: latest.appends.map((append) => ({
+          ...append, status: 'completed', resultPreview: `Commit ${headSha}; tests PASSED`,
+        })),
+      },
+    }));
+    const resumed = await f.start({ ...reviewOptions, workOrder });
+    assert.ok(resumed?.verifierSession);
+    assert.equal(resumed.workOrder.headSha, headSha);
+    const { prompt } = f.dispatched.at(-1).envelope.payload;
+    assert.match(prompt, hasReviewedBaseline ? /Round 2\+: Scope freeze/ : /Round 1: Review the full delivery diff/);
+    if (hasReviewedBaseline) assert.ok(prompt.includes(`${SHA}..${NEXT_SHA}`));
+    else assert.doesNotMatch(prompt, /Round 2\+:/);
+    assert.match(prompt, /actual diff or concrete verification outputs.*CRITIC_MISSING_REQUIRED_INPUTS/);
+  });
+}
+
+test('Critic missing-input marker cannot hide a concrete gate failure', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  const blocked = await f.verify(started, {
+    verdict: 'rejected',
+    evidence: '[CRITIC_MISSING_REQUIRED_INPUTS] The browser trace is missing, but CI failed on the exact SHA.',
+  });
+  assert.equal(blocked.status, 200);
+  const saved = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(saved.verificationAttempts, 1);
+  assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA);
+  assert.equal(saved.verificationHistory.at(-1).effectiveSeverity, 'P0');
+});
