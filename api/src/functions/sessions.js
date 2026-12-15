@@ -144,7 +144,7 @@ const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require(
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
-const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
+const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
@@ -1700,12 +1700,15 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           && (b.kind === 'worker_batch' || (b.kind === 'all_discussion' && c.autoSummarizeAll))
         );
 
-        const summaryTurnId = shouldSummarize ? `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}` : '';
+        const summaryTurnId = shouldSummarize ? roomSummaryTurnId(sessionId, c) : '';
         const nextBatch = {
           ...b,
           tasks: nextTasks,
           summaryTriggered: Boolean(b.summaryTriggered || shouldSummarize),
-          ...(summaryTurnId ? { summaryTurnId, summaryDeadlineAt: new Date(Date.now() + resolveLeadSummaryTimeoutMs(timeoutMs)).toISOString() } : {}),
+          ...(summaryTurnId ? {
+            summaryTurnId, summaryDispatchedAt: '', summaryDispatchHostId: '',
+            summaryDeadlineAt: new Date(Date.now() + resolveLeadSummaryTimeoutMs(timeoutMs)).toISOString(),
+          } : {}),
         };
         const nextSummaryTurnIds = { ...(c.summaryTurnIds || {}) };
         if (summaryTurnId) {
