@@ -5,9 +5,10 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.96';
+export const RUNTIME_VERSION = '0.2.97';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -46,7 +47,7 @@ const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
 
 export function stripSystemInjections(text) {
-  let cleaned = String(text || '').replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  let cleaned = stripHostTaskContexts(text).replace(SYSTEM_INJECTION_BLOCK_RE, '');
   if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
     return '';
   }
@@ -94,6 +95,7 @@ export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
             messageId: String(ev.data.id || `u_${out.length}`),
             role: 'user',
             content: text,
+            hostTaskContextChecked: true,
             createdAt: ev.time ? new Date(ev.time).toISOString() : '',
           });
         }
@@ -1210,6 +1212,7 @@ export function startRuntime(ctx, opts = {}) {
               messageId: String(event.data.id || `app_u_${Date.now()}`),
               role: 'user',
               content: text,
+              hostTaskContextChecked: true,
               createdAt: event.time ? new Date(event.time).toISOString() : new Date().toISOString(),
             },
           });

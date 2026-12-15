@@ -9,8 +9,8 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
 
-const attachCompletedTraces = vm.runInNewContext(`${source.slice(
-  source.indexOf('  function attachCompletedExecutionTraces('),
+const attachCompletedTraces = vm.runInNewContext(`const EXECUTION_TRACE_LIMIT = 80;${source.slice(
+  source.indexOf('  function executionStepLabel('),
   source.indexOf('  function startFrontendVersionChecks('),
 )}\nattachCompletedExecutionTraces`);
 
@@ -47,6 +47,488 @@ test('completed traces honor non-empty reply and steered turn IDs on non-optimis
     ['reply', 'reply-trace', 'steer', 'steer-trace', 'opt']);
   assert.equal(entries[1]._traceAnchorMessage, reply);
   assert.equal(entries[3]._traceAnchorMessage, steer);
+});
+
+// 2026-12-15: Host logs can contain the execution prompt; the API keeps the member's original.
+const hostGitHubSuffix = [
+  '[Host GitHub task context - command scoping required; not a security sandbox]',
+  'Profile: example; hostname: github.com; expected login: example.',
+  'Active GH_CONFIG_DIR="/example/gh". Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.',
+  'Verify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.',
+  'Never change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.',
+  '[/Host GitHub task context]',
+].join('\n');
+
+const windowsGitHubSuffix = hostGitHubSuffix.replace('/example/gh', JSON.stringify('C:\\Users\\demo\\repo').slice(1, -1));
+const azureSuffix = [
+  '[Host Azure task context - explicit command scoping required; not a security sandbox]',
+  'Profile: example',
+  `Set AZURE_CONFIG_DIR=${JSON.stringify('C:\\example\\workspace')} on EACH Azure CLI child command; never change the parent process environment.`,
+  'No target subscription supplied; do not assume or change the global default.',
+  '',
+  'NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.',
+  '[/Host Azure task context]',
+].join('\n');
+
+test('issue-117: native user cleanup recognizes the host suffix but preserves examples', async () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const prompt = 'Keep\n  my indentation';
+  const { annotateGitHubPrompt } = await import('../../adapters/shared/githubAuth.mjs');
+  for (const profileId of ['example', 'default']) {
+    const content = annotateGitHubPrompt(prompt, { profileId, login: 'example' }, { homeDir: root, env: {} });
+    assert.equal(clean({ role: 'user', content }).content, prompt, `current ${profileId} envelope`);
+  }
+  const examples = [
+    `${prompt}\n\n[Host GitHub task context]\nMy example\n[/Host GitHub task context]`,
+    `${prompt}\n\n\`\`\`text\n${hostGitHubSuffix}\n\`\`\``,
+  ];
+  for (const suffix of [hostGitHubSuffix, azureSuffix, `${azureSuffix}\n\n${windowsGitHubSuffix}`.replace(/\n/g, '\r\n'),
+    windowsGitHubSuffix.replace(/\n/g, '\r'), hostGitHubSuffix.replace(/\n/g, '\r\n'),
+    windowsGitHubSuffix.replace(' - command scoping required; not a security sandbox', ''),
+    `${azureSuffix}\n\n${windowsGitHubSuffix.slice(0, windowsGitHubSuffix.indexOf('Users') + 2)}`,
+    hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('Missing authentication') + 8),
+    hostGitHubSuffix.slice(0, hostGitHubSuffix.indexOf('example/gh'))]) {
+    // The old Worker clipped only at 3000, not at arbitrary short lengths.
+    const body = suffix.endsWith('context]') ? prompt : prompt.padStart(3000 - suffix.length - 2, 'Q');
+    const raw = { role: 'user', content: `${body}\n\n${suffix}`, attachments: [{ name: 'file.txt' }] };
+    const cleaned = clean(raw);
+    assert.equal(cleaned.content, body);
+    assert.equal(cleaned.attachments, raw.attachments);
+    assert.ok(raw.content.endsWith(suffix), 'leave the received payload untouched');
+    assert.equal(clean(raw, false), raw, 'leave API-originated user text untouched');
+  }
+  for (const content of examples) assert.deepEqual(clean({ role: 'user', content }), { role: 'user', content });
+});
+
+test('issue-117: old Worker single-envelope replay removes host text at whitespace cuts', async () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const { sanitizeRelayText, stripSystemInjections } = await import('../../adapters/copilot-worker/src/sanitize.mjs');
+  for (const suffix of [windowsGitHubSuffix, azureSuffix]) {
+    for (const eol of ['\n', '\r', '\r\n']) {
+      const raw = eol.repeat(2) + suffix.replaceAll('\n', eol);
+      const pathEnd = raw.indexOf('"', raw.indexOf('CONFIG_DIR="') + 'CONFIG_DIR="'.length) + 1;
+      for (let cut = pathEnd; cut < raw.length; cut++) {
+        if (!/\s/.test(raw[cut - 1])) continue;
+        const prompt = 'Q'.repeat(3000 - cut);
+        const content = stripSystemInjections(sanitizeRelayText(prompt + raw, 3000));
+        const message = { role: 'user', content };
+        assert.ok(clean(message).content === prompt, `${suffix.split('\n')[0]} ${JSON.stringify(eol)} cut ${cut}`);
+        assert.equal(clean(message, false), message, 'the API prompt remains verbatim');
+        const checked = { ...message, hostTaskContextChecked: true };
+        assert.equal(clean(checked), checked, 'the modern display field remains verbatim');
+      }
+    }
+  }
+});
+
+test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', async () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const { annotateAzurePrompt } = await import('../../adapters/shared/azureAuth.mjs');
+  const { annotateGitHubPrompt } = await import('../../adapters/shared/githubAuth.mjs');
+  const options = { homeDir: root, env: {} };
+  for (const newline of ['\n', '\r\n']) {
+    const combined = annotateGitHubPrompt(annotateAzurePrompt('', { profileId: 'example' }, options),
+      { profileId: 'example', login: 'example' }, options).replaceAll('\n', newline);
+    const second = combined.indexOf('[Host GitHub');
+    for (let cut = second; cut <= combined.length; cut++) {
+      const prefix = 'Q'.repeat(3000 - cut);
+      const content = (prefix + combined).slice(0, 3000).trim(); // actual old relay order
+      assert.equal(clean({ role: 'user', content }).content === prefix, true, `second envelope offset ${cut - second}`);
+    }
+  }
+});
+
+test('issue-117: unmarked native history preserves unfenced authored host examples', async () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const clean = vm.runInNewContext(`${source.slice(start, end)}\ncleanNativeUserMessage`);
+  const { stripHostTaskContexts } = await import('../../adapters/shared/hostTaskContext.mjs');
+  const checked = { role: 'user', content: `An exact copy:\n\n${hostGitHubSuffix}`, hostTaskContextChecked: true };
+  assert.equal(clean(checked), checked, 'do not parse a modern worker display field twice');
+  // The missing character would be H, not whitespace discarded by the old relay.
+  const copied = `Unfenced excerpt:\n\n${hostGitHubSuffix.split('EACH')[0]}EAC`.padStart(2999, 'Q');
+  assert.equal(clean({ role: 'user', content: copied }).content, copied);
+  for (const lines of [hostGitHubSuffix.split('\n'), azureSuffix.split('\n')]) {
+    const excerpt = `My example:\n\n${lines.slice(0, 3).join('\n')}`;
+    assert.equal(clean({ role: 'user', content: excerpt }).content, excerpt, 'a short copied template prefix was not clipped');
+    for (const body of ['Profile: my handwritten example', `${lines[1]}\nThese are my instructions.`,
+      `${lines[1]}\n${lines[2]}\nKeep this explanation.\n${lines.at(-1)}`]) {
+      const content = `Explain this example:\n\n${lines[0]}\n${body}`;
+      for (const sample of [content, content.padStart(3000, 'Q')]) {
+        assert.equal(stripHostTaskContexts(sample) === sample, true, 'host reader must not discard authored text');
+        assert.equal(clean({ role: 'user', content: sample }).content === sample, true, 'web fallback must not discard authored text');
+      }
+    }
+  }
+});
+
+function coldDirectHistoryFixture() {
+  const start = source.indexOf('  const confirmedNativeUserIds');
+  const end = source.indexOf('  function reconcileNativeHistory(', start);
+  const ctx = vm.createContext({ normalizeUserTextForMatch: (s) => s, getMessageTimestampMs: (m) => Date.parse(m?.createdAt) || 0,
+    mergeAttachmentFields: (preferred) => preferred, mergePendingSuperMasterRuns: (_paging, rows) => rows,
+    cacheHiddenSuperMasterRuns: () => {} });
+  const merge = vm.runInContext(`${source.slice(start, end)}\nmergePagedMessages`, ctx);
+  const hub = { role: 'user', messageId: 'hub_1', turnId: 'T1', content: 'Continue', createdAt: '2026-12-15T00:00:00Z' };
+  const reply = { role: 'assistant', messageId: 'A', turnId: 'T1', createdAt: '2026-12-15T00:00:01Z' };
+  const first = { role: 'user', messageId: 'N1', content: hub.content, createdAt: hub.createdAt, _nativeHistory: true };
+  const second = { ...first, messageId: 'N2', createdAt: '2026-12-15T00:00:03Z' };
+  return { ctx, merge, hub, reply, first, second };
+}
+
+test('issue-117: cold API page followed by native history binds the first echo only', () => {
+  const { merge, hub, reply, first, second } = coldDirectHistoryFixture();
+  let page = merge([], [hub, reply], { directHistory: true });
+  for (let replay = 0; replay < 2; replay++) {
+    page = merge(page, [first, second], { directHistory: true });
+    assert.deepEqual(Array.from(page, (m) => m.messageId), ['hub_1', 'A', 'N2']);
+  }
+});
+
+test('issue-117: an already visible native alias does not mark a paged view as stale', () => {
+  const { ctx, merge, hub, reply, first, second } = coldDirectHistoryFixture();
+  const visibleStart = source.indexOf('  function mergeVisibleMessages(');
+  const visibleEnd = source.indexOf('  function mergePendingSuperMasterRuns(', visibleStart);
+  const mergeVisible = vm.runInContext(`${source.slice(visibleStart, visibleEnd)}\nmergeVisibleMessages`, ctx);
+  ctx.state = { messages: merge([hub, reply], [first], { directHistory: true }),
+    messagePaging: { viewingOlder: true, hasNewer: false } };
+  mergeVisible([first], { directHistory: true });
+  assert.equal(ctx.state.messagePaging.hasNewer, false, 'N1 already belongs to the displayed Hub row');
+  mergeVisible([second], { directHistory: true });
+  assert.equal(ctx.state.messagePaging.hasNewer, true, 'unknown native ID is still offscreen');
+});
+
+test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const { sanitizeRelayText, stripSystemInjections } = await import('../../adapters/copilot-worker/src/sanitize.mjs');
+  const browser = await launchBrowser();
+  try {
+    const site = await serveLocalSite();
+    try {
+      for (const [width, adapter, historyFirst] of [[360, 'copilot-cli', false], [1280, 'dsh', true]]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+        try {
+          const prompt = 'Review these three files';
+          const example = `Example:\n\n\`\`\`text\n${hostGitHubSuffix}\n\`\`\``;
+          const files = ['alpha.txt', 'beta.txt', 'gamma.txt'];
+          const attachments = files.map((filename) => ({ filename, url: `/files/${filename}` }));
+          const quoted = { messageId: 'original', role: 'assistant', content: 'Original reply', seq: 1,
+            createdAt: '2026-12-12T00:00:00Z' };
+          const first = { messageId: 'hub-first', turnId: 'turn-first', role: 'user', content: prompt, seq: 2,
+            attachments, replyToMessageId: quoted.messageId, createdAt: '2026-12-12T00:01:00Z' };
+          const answer = { messageId: 'answer-first', turnId: first.turnId, role: 'assistant', content: 'Reviewed', seq: 3,
+            createdAt: '2026-12-12T00:01:30Z' };
+          const second = { ...first, messageId: 'hub-second', turnId: 'turn-second', seq: 4, replyToMessageId: '',
+            attachments: [{ filename: 'delta.txt', url: '/files/delta.txt' }], createdAt: '2026-12-12T00:02:00Z' };
+          const stored = [quoted, first, answer, second];
+          const native = (messageId, content) => ({ messageId, role: 'user', content });
+          const requests = [];
+          await page.route('**/api/**', (route) => {
+            const url = new URL(route.request().url());
+            requests.push(`${route.request().method()} ${url.pathname}`);
+            return route.fulfill({ json: url.pathname.endsWith('/messages') ? { messages: stored } : {} });
+          });
+          await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'clipboard', {
+              value: { writeText: async (value) => { window.copiedText = value; } },
+            });
+          });
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate((adapter) => {
+            const { state, renderMessages } = window.uxFixture;
+            state.sessions[0].hostId = adapter === 'dsh' ? 'host-0' : 'host-1';
+            state.messages = [];
+            renderMessages();
+          }, adapter);
+          const replay = (messages) => page.evaluate((messages) => window.uxFixture.handleHubEvent({
+            type: 'session.history', sessionId: 'chat', payload: { messages },
+          }), messages);
+          const load = () => page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+          const earlier = { ...native('earlier-native-turn', prompt), createdAt: '2026-12-11T00:00:00Z' };
+          const history = (suffix) => [
+            native('native-1', prompt + (suffix ? `\n\n${suffix}` : '')),
+            native('native-2', prompt),
+          ];
+          if (historyFirst) await replay([earlier, ...history(hostGitHubSuffix)]);
+          await load();
+          for (const suffix of [hostGitHubSuffix, '', hostGitHubSuffix]) {
+            await replay([earlier, ...history(suffix)]);
+            const rows = page.locator('#messages .msg-row');
+            assert.deepEqual(await rows.evaluateAll((items) => items.map((item) => item.dataset.messageId)),
+              [earlier, ...stored].map((item) => item.messageId), `${adapter}: ordered, distinct rows`);
+            const firstRow = rows.nth(2);
+            assert.deepEqual(await firstRow.locator('.attachment-link').evaluateAll((links) => links.map((link) => link.download)), files);
+            assert.equal(await firstRow.locator('.msg-inline-quote-snippet').textContent(), quoted.content);
+            assert.match(await rows.nth(4).textContent(), /delta\.txt/);
+          }
+          // DSH mirrors individual user/message events without a turn/seq; history
+          // replays the same event.data.id. A new ID is not a replay of a bound row.
+          const ws = (message) => page.evaluate((message) => window.uxFixture.handleHubEvent({
+            type: 'session.message', sessionId: 'chat', hostId: window.uxFixture.state.sessions[0].hostId,
+            turnId: '', payload: { message },
+          }), message);
+          const third = { ...native('native-3', prompt), createdAt: '2026-12-12T00:02:01Z' };
+          const userIds = () => page.locator('#messages .msg-row[data-message-id]').evaluateAll((rows) =>
+            rows.map((row) => row.dataset.messageId).filter((id) => !['original', 'answer-first'].includes(id)));
+          const expected = [earlier.messageId, first.messageId, second.messageId, third.messageId];
+          await ws(third);
+          assert.deepEqual(await userIds(), expected, 'single WS event cannot steal an already bound native ID');
+          // Only an explicit common turn may add another native ID to the same hub row.
+          const alternate = { ...native('native-2-alternate', prompt), turnId: second.turnId };
+          await replay([alternate]);
+          await load();
+          for (const id of ['native-2-alternate', 'native-2', 'native-3']) {
+            await ws(id === third.messageId ? third : native(id, prompt));
+            assert.deepEqual(await userIds(), expected, `incremental replay of ${id}`);
+          }
+          await replay([earlier, ...history(''), alternate, third]);
+          assert.deepEqual(await userIds(), expected, 'history with both confirmed native IDs stays idempotent');
+          await replay([native('standalone', `Native only\n\n${hostGitHubSuffix}`), native('example', example)]);
+          const standalone = page.locator('[data-message-id="standalone"]');
+          assert.equal(await standalone.locator('.msg-bubble').textContent(), 'Native only');
+          await standalone.locator('.msg-action-copy').evaluate((button) => button.click());
+          await page.waitForFunction(() => window.copiedText === 'Native only');
+          await standalone.locator('.msg-action-reply').evaluate((button) => button.click());
+          assert.equal(await page.evaluate(() => window.uxFixture.state.pendingReplyTo.snippet), 'Native only');
+          assert.equal(await page.locator('[data-message-id="example"] .msg-bubble').textContent(), example);
+          assert.equal(requests.filter((request) => !request.startsWith('GET ')).length, 0, 'replay must not send a turn');
+          // A native echo may arrive after submit, before the API replaces the optimistic object.
+          const submitted = 'Check once more';
+          await page.route('**/api/sessions/chat/turns', async (route) => {
+            await ws(native('submitted-native', submitted));
+            const message = { ...native('submitted-hub', submitted), turnId: 'submitted-turn', seq: 5,
+              createdAt: new Date().toISOString() };
+            stored.push(message);
+            if (historyFirst) await load(); // The API poll can also beat the submit receipt.
+            await route.fulfill({ json: { turnId: message.turnId, message } });
+          });
+          await page.locator('#prompt-input').fill(submitted);
+          await page.locator('#prompt-input').evaluate((input) => input.form.requestSubmit());
+          await page.locator('[data-message-id="submitted-hub"]').waitFor();
+          await ws(native('after-submit', submitted));
+          await ws(native('submitted-native', submitted));
+          assert.equal(await page.locator('[data-message-id="submitted-hub"]').count(), 1, 'poll and submit receipt agree');
+          assert.equal(await page.locator('[data-message-id="after-submit"]').count(), 1, 'API receipt retains the optimistic binding');
+          assert.equal(await page.locator('[data-message-id="submitted-native"]').count(), 0, 'original echo is still an alias');
+
+          stored.splice(0, stored.length, first, answer);
+          await page.reload(); // A new realm has no confirmed native IDs.
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate((hostId) => {
+            window.uxFixture.state.sessions[0].hostId = hostId;
+            window.uxFixture.state.messages = [];
+          }, adapter === 'dsh' ? 'host-0' : 'host-1');
+          await load();
+          const cold = [{ ...native('N1', prompt), createdAt: first.createdAt },
+            { ...native('N2', prompt), createdAt: '2026-12-12T00:01:32Z' }];
+          const orderedIds = () => page.locator('#messages .msg-row[data-message-id]').evaluateAll((rows) =>
+            rows.map((row) => row.dataset.messageId));
+          assert.deepEqual(await orderedIds(), [first.messageId, answer.messageId]);
+          for (let i = 0; i < 2; i++) {
+            await replay(cold);
+            assert.deepEqual(await orderedIds(), [first.messageId, answer.messageId, 'N2']);
+          }
+          await page.evaluate(() => Object.assign(window.uxFixture.state.messagePaging, { viewingOlder: true, hasNewer: false }));
+          await replay([cold[0]]);
+          assert.equal(await page.evaluate(() => window.uxFixture.state.messagePaging.hasNewer), false, 'known echo is on this page');
+          await replay([native('offscreen', 'Another prompt')]);
+          assert.equal(await page.evaluate(() => window.uxFixture.state.messagePaging.hasNewer), true, 'unknown message stays offscreen');
+          await page.evaluate(() => { window.uxFixture.state.messagePaging.viewingOlder = false; });
+          const raw = `\n\n${azureSuffix}`.replaceAll('\n', '\r\n');
+          const cut = raw.indexOf('NEVER run az');
+          const clippedPrompt = 'Q'.repeat(3000 - cut);
+          await replay([native('clipped', stripSystemInjections(sanitizeRelayText(clippedPrompt + raw, 3000)))]);
+          assert.equal(await page.locator('[data-message-id="clipped"] .msg-bubble').textContent(), clippedPrompt);
+        } finally {
+          await page.close();
+        }
+      }
+    } finally {
+      await site.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('direct tool-only turns project one disclosure per evidenced user without a live or final text row', async () => {
+  const start = source.indexOf('  function executionStepLabel(');
+  const end = source.indexOf('  function startFrontendVersionChecks(', start);
+  const project = vm.runInNewContext(`const EXECUTION_TRACE_LIMIT = 80;${source.slice(start, end)}\nattachCompletedExecutionTraces`);
+  const prompt = (turnId, seq) => ({ role: 'user', messageId: `u-${turnId}`, turnId, seq, content: 'Go' });
+  const receipt = (turnId, label, count) => ({ role: 'assistant', messageId: `m-${turnId}`, turnId, content: '',
+    toolCallCount: count, toolEvents: [{ label, ordinal: count, revision: 3, status: 'success', at: 1000 }] });
+  const a = prompt('a', 1), b = prompt('b', 2);
+  const history = [receipt('no-prompt', 'unowned', 7), a, receipt('a', 'read', 2),
+    receipt('sub', 'check', 1), b, receipt('unknown', 'foreign', 8), receipt('b', 'list', 3)];
+  history[3].replyToTurnId = 'a';
+  const entries = project(history, [], { directHistory: true });
+  const traces = Array.from(entries.filter((m) => m._completedExecutionTrace), (m) => [m._traceAnchorMessage.messageId,
+    m._completedExecutionTrace.totalCount, Array.from(m._completedExecutionTrace.tools, (s) => s.label).sort()]);
+  assert.deepEqual(traces, [['u-a', 3, ['check', 'read']], ['u-b', 3, ['list']]]);
+  const native = (msg, second) => ({ ...msg, _nativeHistory: true, createdAt: new Date(second * 1000).toISOString() });
+  const older = native({ role: 'user', messageId: 'native-user', content: 'Earlier prompt' }, 1);
+  const nativeSegment = [native(receipt('orphan', 'orphan', 4), 0), older, native(receipt('native-sub', 'read', 7), 2),
+    native({ ...receipt('other', 'foreign', 8), replyToTurnId: 'missing' }, 3), native(b, 5)];
+  const segmented = project(nativeSegment, [], { directHistory: true }).filter((m) => m._completedExecutionTrace);
+  assert.deepEqual(Array.from(segmented, (m) => [m._traceAnchorMessage.messageId, m._completedExecutionTrace.totalCount]),
+    [['native-user', 7]], 'pure native tool segment between two users does not need a visible assistant');
+  const { messages } = await loadToolOnlyTimeline('host-1');
+  const projected = project(messages, [], { directHistory: true });
+  assert.deepEqual(Array.from(projected.filter((m) => m._completedExecutionTrace), (m) =>
+    [m._traceAnchorMessage.messageId, m._completedExecutionTrace.totalCount, m._completedExecutionTrace.tools[0].label]),
+  [['u-one', 5, 'step-one'], ['u-two', 2, 'step-two']]);
+});
+
+async function loadToolOnlyTimeline(hostId) {
+  const { handleAppendMessage, handleListMessages } = require('../src/functions/sessions');
+  const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+  const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+  const keys = ['HUB_SESSION_SECRET', 'HUB_MEMBERS_JSON', 'HUB_HOST_TOKENS_JSON', 'WEB_PUBSUB_CONNECTION_STRING'];
+  const previous = keys.map((key) => [key, process.env[key]]);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  try {
+    process.env.HUB_SESSION_SECRET = 'fixture-local-session-signing-key';
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]);
+    process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ [hostId]: 'fixture-token' });
+    delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    const params = { sessionId: 'chat' };
+    await store.createSession({ ...params, memberId: 'owner', hostId });
+    for (const [turnId, count] of [['one', 5], ['orphan', 8], ['two', 2]]) {
+      if (turnId !== 'orphan') await store.appendMessage('chat', { messageId: `u-${turnId}`, turnId, role: 'user', content: turnId });
+      const saved = await handleAppendMessage({ params, headers: { authorization: 'Bearer fixture-token', 'x-hub-host-id': hostId },
+        async json() { return { role: 'assistant', turnId, content: '', toolCallCount: count, toolEvents: [
+          { label: `step-${turnId}`, revision: 3, ordinal: count, status: 'success', at: 1000 },
+        ] }; } });
+      assert.equal(saved.status, 201);
+    }
+    const cookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+    const list = await handleListMessages({ params, headers: { cookie } });
+    assert.equal(list.status, 200);
+    return list.jsonBody;
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    resetStoreForTest(null);
+  }
+}
+
+test('real browser: direct chat replay stays before the live turn and groups tool-only fragments', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const browser = await launchBrowser();
+  try {
+    const site = await serveLocalSite();
+    try {
+      for (const [width, hostId] of [[360, 'host-1'], [1280, 'host-0']]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+        try {
+          const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
+          const prompt = { role: 'user', messageId: 'hub-prompt', turnId: 'live', seq: 2,
+            content: 'Has the simulated trade started?\nPlease check.', createdAt: at(10) };
+          const prior = { messageId: 'prior', role: 'assistant', content: 'An earlier turn.', seq: 1, createdAt: at(1) };
+          const nativeUser = { role: 'user', messageId: 'native-prompt', createdAt: at(11),
+            content: `${prompt.content}\n\n${azureSuffix}\n\n${windowsGitHubSuffix}`.replace(/\n/g, '\r\n') };
+          const progress = { role: 'assistant', messageId: 'progress', content: 'I will check.', createdAt: at(26) };
+          const fragments = Array.from({ length: 11 }, (_, i) => ({
+            role: 'assistant', messageId: `fragment-${i}`, turnId: `subturn-${i}`, content: ' ',
+            toolCallCount: 2, createdAt: at(12 + i),
+          }));
+          const olderPrompt = { role: 'user', messageId: 'older-prompt', createdAt: at(3), content: 'A separate turn.' };
+          const olderFragment = { ...fragments[0], messageId: 'different-fragment', turnId: 'different-turn',
+            toolCallCount: 7, createdAt: at(4) };
+          const finish = { role: 'assistant', messageId: 'final', turnId: 'live', content: 'The trade is active.',
+            seq: 3, toolCallCount: 1, createdAt: at(30) };
+          let stored = [prior, prompt];
+          await page.route('**/api/**', (route) => route.fulfill({
+            json: new URL(route.request().url()).pathname.endsWith('/messages') ? { messages: stored } : {},
+          }));
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate((hostId) => {
+            const { state, renderMessages } = window.uxFixture;
+            state.sessions[0].hostId = hostId;
+            state.messages = [];
+            renderMessages();
+          }, hostId);
+          const emit = (type, payload, turnId, ts) => page.evaluate((env) => window.uxFixture.handleHubEvent(env),
+            { type, payload, turnId, ts, sessionId: 'chat', hostId });
+          const load = () => page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+          const rows = () => page.locator('#messages > .msg-row').evaluateAll((items) => items.map((el) =>
+            el.dataset.messageId || (el.dataset.liveSingleStream ? 'live' : el.dataset.completedTraceTurnId ? 'trace' : 'pending')));
+          const trace = page.locator('#messages details.activity-trace');
+          const step = (label) => ({ label, ordinal: 1, revision: 1, status: 'success' });
+          await page.evaluate(() => { window.uxFixture.state.syncingSessionState = true; });
+          await emit('session.message', { message: nativeUser });
+          await load();
+          assert.deepEqual(await rows(), ['prior', 'hub-prompt', 'pending'], 'WS mirror and API refresh converge on one user row');
+          const snapshot = { active: true, traceRevision: 1, totalCount: 1,
+            traceStartedAt: Date.parse(at(28)), tools: [step('live step')] };
+          await emit('turn.state', snapshot, 'live', at(28));
+          const live = page.locator('[data-live-single-stream]');
+          const liveRow = await live.elementHandle();
+          await live.locator('summary').click();
+          for (const fragment of fragments) {
+            await emit('turn.done', { length: 0, traceRevision: 1, totalCount: 2,
+              tools: [step(fragment.turnId)] }, fragment.turnId, fragment.createdAt);
+          }
+          const replay = [olderPrompt, olderFragment, nativeUser, ...fragments, progress];
+          await emit('session.message', { message: progress });
+          for (let i = 0; i < 2; i++) {
+            await emit('session.history', { messages: replay });
+            assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'live']);
+            assert.ok(await liveRow.evaluate((el) => el.isConnected && el.querySelector('details').open));
+            assert.deepEqual(await trace.locator('summary').allTextContents(), ['执行轨迹（累计 7 次）', '执行轨迹（累计 23 次）']);
+            assert.deepEqual(await live.locator('.trace-step-text').allTextContents(),
+              ['live step', ...fragments.map((fragment) => fragment.turnId).reverse()].map((label) => `${label} · 成功`));
+          }
+          stored = [prior, prompt, finish];
+          await load();
+          assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'final', 'trace']);
+          assert.deepEqual(await trace.locator('summary').allTextContents(), ['执行轨迹（累计 7 次）', '执行轨迹（累计 23 次）']);
+          assert.equal(await trace.last().locator('li').count(), 12);
+          assert.ok(await trace.last().evaluate((el) => el.open), 'the completed trace retains the live disclosure');
+          assert.ok((await page.locator('#messages').textContent()).includes(prompt.content));
+          assert.doesNotMatch(await page.locator('#messages').textContent(), /HOST (?:AZURE|GITHUB) task context|CONFIG_DIR/i);
+          await liveRow.dispose();
+
+          // Full browser reload, with the actual host-completion → member messages response.
+          const listed = await loadToolOnlyTimeline(hostId);
+          await page.route('**/api/sessions/chat/messages**', (route) => route.fulfill({ json: listed }));
+          await page.reload();
+          await page.evaluate(renderLocalState, 'idle');
+          await page.evaluate(() => { window.uxFixture.state.messages = []; });
+          await load();
+          assert.deepEqual(await rows(), ['u-one', 'trace', 'u-two', 'trace']);
+          assert.deepEqual(await trace.locator('summary').allTextContents(), ['执行轨迹（累计 5 次）', '执行轨迹（累计 2 次）']);
+          for (const [index, turnId] of ['one', 'two'].entries()) {
+            const disclosure = trace.nth(index);
+            await disclosure.locator('summary').click();
+            assert.ok(await disclosure.evaluate((node) => node.open));
+            assert.deepEqual(await disclosure.locator('.trace-step-text').allTextContents(), [`step-${turnId} · 成功`]);
+          }
+        } finally {
+          await page.close();
+        }
+      }
+      assert.deepEqual(site.unexpected, []);
+    } finally {
+      await site.close();
+    }
+  } finally {
+    await browser.close();
+  }
 });
 
 // 2026-12-12: native disclosure state and DOM identity are independent of message data.

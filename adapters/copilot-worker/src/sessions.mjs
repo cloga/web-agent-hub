@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
+import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { sanitizeRelayText, stripSystemInjections } from './sanitize.mjs';
 
 const require = createRequire(import.meta.url);
@@ -371,12 +372,21 @@ export function readCopilotSessionHistory(sessionId, {
       };
 
       if (etype === 'user.message') {
-        const content = stripSystemInjections(sanitizeRelayText(data.content || data.text || '', maxMessageChars));
+        // Never relay transformedContent. If the two fields isolate a generated
+        // suffix, content is already the display text (even when it quotes one).
+        // Older Hub turns passed the annotated prompt itself as content.
+        const authored = String(data.content ?? data.text ?? '');
+        const extension = typeof data.transformedContent === 'string' && data.transformedContent.startsWith(authored)
+          ? data.transformedContent.slice(authored.length) : '';
+        const separateScope = /^(?:\r\n?|\n){2}\[Host /.test(extension) && !stripHostTaskContexts(extension);
+        const display = separateScope ? authored : stripHostTaskContexts(authored);
+        const content = stripSystemInjections(sanitizeRelayText(display, maxMessageChars));
         if (content) {
           out.push({
             messageId: String(ev.id || data.messageId || `u_${out.length}`),
             role: 'user',
             content,
+            hostTaskContextChecked: true,
             createdAt: ts,
           });
         }

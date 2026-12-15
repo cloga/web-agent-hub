@@ -12,6 +12,8 @@ import {
 import { DeltaBatcher } from '../../shared/deltaBatcher.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { ToolTrace } from '../../shared/tool-trace.mjs';
+import { annotateAzurePrompt } from '../../shared/azureAuth.mjs';
+import { annotateGitHubPrompt } from '../../shared/githubAuth.mjs';
 import {
   apply,
   collectAvailableModels,
@@ -1991,6 +1993,7 @@ test('collectWorkspaceTree gathers DSH workspaces, ungrouped sessions, and skips
 
 test('readDshSessionHistory extracts user and assistant messages from sessionPersistence', async () => {
   let closed = false;
+  const prompt = annotateAzurePrompt('帮我写个周报', { profileId: 'example' }, { homeDir: process.cwd() });
   const ctx = {
     sessionPersistence: {
       async open(id, mode) {
@@ -2002,7 +2005,7 @@ test('readDshSessionHistory extracts user and assistant messages from sessionPer
               events: [
                 { type: 'user/message', time: 1699999999000, data: { id: 'sys1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: `<system-reminder>\nCurrent working directory: ${'C:\\Example\\Workspace'}\n</system-reminder>` }] } },
                 { type: 'user/message', time: 1699999999500, data: { id: 'sys2', content: [{ type: 'text', text: '<system-reminder>Internal context</system-reminder>' }] } },
-                { type: 'user/message', time: 1700000000000, data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我写个周报' }] } },
+                { type: 'user/message', time: 1700000000000, data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] } },
                 { type: 'tool/call', time: 1700000001000, data: { name: 'read_file' } },
                 { type: 'assistant/message', time: 1700000002000, data: { message: { id: 'a1', content: [{ type: 'text', text: '好的，这是本周周报草稿。' }] } } },
               ],
@@ -2203,10 +2206,12 @@ test('bidirectional interop: attaches new web session to DSH workspace and mirro
   await new Promise((r) => setTimeout(r, 15));
 
   // 2. Simulate a user + streaming assistant turn originating in DSH Desktop App
+  const desktopPrompt = '我在桌面端发的消息';
+  const annotated = annotateGitHubPrompt(desktopPrompt, { profileId: 'example', login: 'example' }, { homeDir: wsDir, env: {} });
   emit('session/event', { id: 'desktop-s-99' }, {
     type: 'user/message',
     time: 1700000000000,
-    data: { id: 'du1', content: [{ type: 'text', text: '我在桌面端发的消息' }] },
+    data: { id: 'du1', content: [{ type: 'text', text: annotated }] },
   });
   emit('agent/assistant-stream', {
     agent: { session: { id: 'desktop-s-99' } },
@@ -2218,11 +2223,9 @@ test('bidirectional interop: attaches new web session to DSH workspace and mirro
     data: { message: { id: 'da1', content: [{ type: 'text', text: '桌面端实时流式回复' }] } },
   });
 
-  const mirrored = sentFrames
-    .filter((f) => f.type === 'sendToGroup' && f.group === 'session:hub_s_1')
-    .map((f) => f.data.type);
-  assert.ok(mirrored.includes('session.message'));
-  assert.ok(mirrored.includes('turn.delta'));
+  const mirrored = sentFrames.filter((f) => f.type === 'sendToGroup' && f.group === 'session:hub_s_1');
+  assert.equal(mirrored.find((f) => f.data.payload?.message?.messageId === 'du1')?.data.payload.message.content, desktopPrompt);
+  assert.ok(mirrored.some((f) => f.data.type === 'turn.delta'));
 
   // 3. Verify web-created session attaches to DSH workspaceRegistry
   const runner = createCordisRunner(ctx);

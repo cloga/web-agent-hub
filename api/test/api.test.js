@@ -1564,7 +1564,7 @@ test('in-session reply quote: single chat, Super Master, and room persist replyT
   }
 });
 
-test('silent/empty assistant messages omit persisted toolCallCount and member listMessages hides hidden system rows', async () => {
+test('direct tool-only completions preserve count and available steps; member listMessages hides hidden system rows', async () => {
   const env = makeEnv();
   const prevEnv = { ...process.env };
   Object.assign(process.env, env);
@@ -1589,14 +1589,14 @@ test('silent/empty assistant messages omit persisted toolCallCount and member li
     });
     assert.equal(hiddenMsg.hidden, true);
 
-    // Persist an empty-content assistant message with toolCallCount > 0 (silent turn)
+    const toolEvents = [{ ordinal: 7, revision: 12, label: 'read', status: 'success', at: 1000, durationMs: 42 }];
     const silentReply = await handleAppendMessage(makeReq({
       headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
       params: { sessionId },
-      body: { turnId: 't_silent_1', role: 'assistant', content: '   ', attachments: [], toolCallCount: 7 },
+      body: { turnId: 't_silent_1', role: 'assistant', content: '   ', attachments: [], toolCallCount: 7, toolEvents },
     }));
     assert.equal(silentReply.status, 201);
-    assert.equal(silentReply.jsonBody.message.toolCallCount, undefined);
+    assert.equal(silentReply.jsonBody.message.toolCallCount, 7);
 
     // Persist a visible assistant message with toolCallCount > 0
     const visibleReply = await handleAppendMessage(makeReq({
@@ -1615,7 +1615,8 @@ test('silent/empty assistant messages omit persisted toolCallCount and member li
     assert.equal(memberList.status, 200);
     assert.equal(memberList.jsonBody.messages.some((m) => m.messageId === hiddenMsg.messageId), false);
     const persistedSilent = memberList.jsonBody.messages.find((m) => m.turnId === 't_silent_1');
-    assert.equal(persistedSilent.toolCallCount, undefined);
+    assert.equal(persistedSilent.toolCallCount, 7);
+    assert.deepEqual(persistedSilent.toolEvents, toolEvents);
     const persistedVisible = memberList.jsonBody.messages.find((m) => m.turnId === 't_visible_1');
     assert.equal(persistedVisible.toolCallCount, 3);
   } finally {
@@ -1623,5 +1624,4 @@ test('silent/empty assistant messages omit persisted toolCallCount and member li
     resetStoreForTest(null);
   }
 });
-
 
