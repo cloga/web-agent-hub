@@ -240,7 +240,7 @@ test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce int
   assert.equal(sent.length, 0);
 
   // At t0 + 60_000ms (fixed deadline anchored to first arrival -> starvation-free despite t0+40s arrival!):
-  // 6 same-repo orders wake in ONE batch, 1 other-repo order wakes in its own isolated batch -> 2 total wakes!
+  // Single-flight dispatches the first ready bucket (6 same-repo orders in ONE batch) and defers the isolated cross-repo bucket until the runner is idle.
   const atWindow = await flushCoalescedFollowupBatches({
     store,
     orders: [...(await store.listWorkOrders(sm.sessionId, 50, { includeAll: true }))],
@@ -249,7 +249,20 @@ test('PR2-AC2 synthetic clock: 6 concurrent same-domain work orders coalesce int
     authorizeRunner: async () => true,
     buildRunnerContext: runnerCtx,
   });
-  assert.equal(atWindow.dispatchedBatches, 2);
+  assert.equal(atWindow.dispatchedBatches, 1);
+  assert.equal(sent.length, 1);
+
+  // Once the first batch turn completes, the isolated cross-repo bucket flushes on the next sweep -> 2 total wakes!
+  await store.updateSession(sm.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  const secondSweep = await flushCoalescedFollowupBatches({
+    store,
+    orders: [...(await store.listWorkOrders(sm.sessionId, 50, { includeAll: true }))],
+    nowMs: t0 + FOLLOWUP_BATCH_WINDOW_MS + 1000,
+    dispatch: makeDispatchRecorder(store, sent),
+    authorizeRunner: async () => true,
+    buildRunnerContext: runnerCtx,
+  });
+  assert.equal(secondSweep.dispatchedBatches, 1);
   assert.equal(sent.length, 2);
 
   // Verify the 6-item batch envelope uses low-risk gemini-4-neon without mutating session.preferredModel
@@ -436,7 +449,7 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
   });
   assert.equal(sent.length, 1);
 
-  // Mark received without disposition
+  // Mark received without disposition (and clear completed active turn as terminal persistence does)
   const enq = await store.getWorkOrder(sm.sessionId, order.workOrderId);
   await reconcileFollowupTurnCompleted(
     store,
@@ -445,6 +458,7 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
     enq.followupHook.wakeTurnId,
     { messageId: 'm_r1', status: 'completed' },
   );
+  await store.updateSession(sm.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
 
   // Patrol at +16m (before 30m cooldown elapses) -> skipped by 30m cooldown!
   const pEarly = await detectAndRedeliverMissedFollowups({
@@ -479,6 +493,7 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
       cur.followupHook.wakeTurnId,
       { messageId: `m_r${expectedAttempt}`, status: 'completed' },
     );
+    await store.updateSession(sm.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
     curTime += FOLLOWUP_REDELIVERY_COOLDOWN_MS + 1000;
   }
 
@@ -495,3 +510,125 @@ test('PR2-AC4 reusable 15m patrol entry: enforces 30m cooldown and shared max 3 
   assert.equal(finalWo.followupHook.status, FOLLOWUP_STATUSES.BLOCKED);
   assert.equal(sent.length, 3);
 });
+
+test('issue-262: shouldDeferBackgroundWake enforces single-flight and user FIFO priority without burning retry budgets', async () => {
+  const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
+  const { wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+  const { handbackIncompleteLeadTriage, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+
+  assert.equal(shouldDeferBackgroundWake({}), false);
+  assert.equal(shouldDeferBackgroundWake({ queuedTurns: [{ itemId: 'u1' }] }), true);
+  assert.equal(shouldDeferBackgroundWake({ queueOutbox: [{ turnId: 't_other' }] }), true);
+  assert.equal(shouldDeferBackgroundWake({ queueOutbox: [{ turnId: 't_self' }] }, { ignoreTurnId: 't_self' }), false);
+  assert.equal(shouldDeferBackgroundWake({ queueDispatch: { turnId: 't_other' } }), true);
+  assert.equal(shouldDeferBackgroundWake({ queueDispatch: { turnId: 't_self' } }, { ignoreTurnId: 't_self' }), false);
+  assert.equal(shouldDeferBackgroundWake({ queueActiveTurns: { t_a: { hostId: 'h1' } } }), true);
+  assert.equal(shouldDeferBackgroundWake({ superMasterActiveTurns: { t_self: { hostId: 'h1' } } }, { ignoreTurnId: 't_self' }), false);
+
+  const { store, sm, orders } = await seedMultiOrderFixture(1);
+  const t0 = 1_797_400_000_000;
+  await registerWorkOrderFollowup(store, sm.sessionId, orders[0].workOrderId, {
+    precondition: { kind: 'verified' },
+    nextGoal: 'Deferred follow-up',
+    wakeOnTerminal: false,
+    ownerMemberId: 'owner',
+    ownerSuperMasterSessionId: sm.sessionId,
+    nowMs: t0,
+  });
+  // Put a queued user turn in FIFO queue -> background wake must defer without consuming wakeAttempts or backoff.
+  await store.updateSession(sm.sessionId, { queuedTurns: [{ itemId: 'user_q1', prompt: 'User priority' }] });
+  const sent = [];
+  const runnerCtx = async () => ({
+    member: { memberId: 'owner', displayName: 'Owner', role: 'owner' },
+    policy: { localEditPolicy: 'orchestrate_only' },
+    superMasterSystemPrompt: '[SM]',
+    handoverContext: '',
+  });
+  const wo0 = await store.getWorkOrder(sm.sessionId, orders[0].workOrderId);
+  const deferred = await wakeWorkOrderFollowup({
+    store, order: wo0, nowMs: t0 + 1000,
+    dispatch: makeDispatchRecorder(store, sent),
+    authorizeRunner: async () => true,
+    buildRunnerContext: runnerCtx,
+  });
+  assert.equal(sent.length, 0);
+  assert.equal(deferred.followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+  assert.equal(deferred.followupHook.wakeAttempts, 0);
+  assert.equal(Number(deferred.followupHook.fallbackBackoffUntil || 0), 0);
+
+  // Lead triage handback also defers when user queue is non-empty without burning handoffRecovery.retryCount.
+  const triageWo = await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_triage_defer',
+    roomId: sm.sessionId,
+    title: 'Triage defer test',
+    status: 'failed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    ownerKind: 'super_master',
+    targetHostIds: ['host_a'],
+  });
+  const triageDeferred = await handbackIncompleteLeadTriage({
+    store, order: triageWo, reason: 'incomplete', nowMs: t0 + 1000,
+    dispatch: makeDispatchRecorder(store, sent),
+    authorizeRunner: async () => true,
+    buildRunnerContext: runnerCtx,
+  });
+  assert.equal(sent.length, 0);
+  assert.equal(Number(triageDeferred.handoffRecovery?.retryCount || 0), 0);
+  assert.equal(Number(triageDeferred.triageParentHandbackLeaseUntil || 0), 0);
+});
+
+test('issue-262: room sweep coalesces backlogged legacy wakeOnTerminal=false follow-ups into one batch with session-default model fallback', async () => {
+  const { createRoomBatchReconciler } = require('../src/lib/roomBatchReconciler');
+  const { store, sm, orders } = await seedMultiOrderFixture(3);
+  const t0 = 1_797_500_000_000;
+  // Clear host live models so resolveAutoWakeModelRouting returns allowed=false, verifying legacy-only session-default fallback.
+  await store.upsertHost({ hostId: 'host_sm_live', online: true, models: [], modelsSource: 'static' });
+  for (const wo of orders) {
+    await registerWorkOrderFollowup(store, sm.sessionId, wo.workOrderId, {
+      precondition: { kind: 'verified' },
+      nextGoal: `Legacy follow-up ${wo.workOrderId}`,
+      wakeOnTerminal: false,
+      ownerMemberId: 'owner',
+      ownerSuperMasterSessionId: sm.sessionId,
+      nowMs: t0,
+    });
+  }
+  const sent = [];
+  const runnerCtx = async () => ({
+    member: { memberId: 'owner', displayName: 'Owner', role: 'owner' },
+    policy: { localEditPolicy: 'orchestrate_only' },
+    superMasterSystemPrompt: '[SM]',
+    handoverContext: '',
+  });
+  let singleReconcileCalls = 0;
+  const reconciler = createRoomBatchReconciler({
+    loadMembers: () => [{ memberId: 'owner', role: 'owner', displayName: 'Owner' }],
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map(), nodeMap: new Map() }),
+    isHostOnline: () => true,
+    reconcileWorkOrderLiveness: async (_store, _rid, wo) => wo,
+    reconcileMergeReceipt: async ({ order }) => order,
+    reconcileVerificationRun: async () => {},
+    triggerSuperMasterWorkOrderVerification: async () => {},
+    notifyVerificationEscalation: async () => {},
+    returnVerifierRework: async () => {},
+    wakeTriage: async () => {},
+    sendToGroup: async () => ({ sent: true }),
+    reconcileFollowup: async () => { singleReconcileCalls += 1; },
+    flushFollowupBatches: async (s, batchOrders, nowMs) => flushCoalescedFollowupBatches({
+      store: s, orders: batchOrders, nowMs,
+      dispatch: makeDispatchRecorder(s, sent),
+      authorizeRunner: async () => true,
+      buildRunnerContext: runnerCtx,
+    }),
+  });
+
+  await reconciler.reconcileAllExpiredRoomBatches(store, t0 + FOLLOWUP_BATCH_WINDOW_MS + 1000);
+  assert.equal(singleReconcileCalls, 0, 'backlogged legacy follow-ups should coalesce rather than firing individually');
+  assert.equal(sent.length, 1, '3 same-scope legacy follow-ups should coalesce into 1 batch turn');
+  assert.match(sent[0].envelope.turnId, /^t_followup_batch_/);
+  assert.equal(sent[0].envelope.payload.model, undefined, 'legacy-only bucket should fall back to session default model');
+  assert.equal(sent[0].envelope.payload.autoWakeModelRouting.fallbackToSessionDefault, true);
+});
+

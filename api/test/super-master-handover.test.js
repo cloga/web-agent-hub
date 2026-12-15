@@ -831,10 +831,17 @@ test('Super Master: a durable ACK suppresses redelivery even when pending deleti
 
 test('Super Master: settling a sibling does not overwrite a split ACK or delete a replacement row', async (t) => {
   const { store, submit, reply } = await fixture(t);
-  const user = (await submit('Sibling')).jsonBody.turnId;
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const wakeActive = (await store.getSession('sm')).superMasterActiveTurns[wakeTurnId];
+  // Simulate a sibling user turn arriving while a background wake is already in flight.
+  await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  const user = (await submit('Sibling')).jsonBody.turnId;
   const active = (await store.getSession('sm')).queueActiveTurns;
-  await store.updateSession('sm', { queueActiveTurns: { [user]: active[user] } });
+  const smActive = (await store.getSession('sm')).superMasterActiveTurns;
+  await store.updateSession('sm', {
+    queueActiveTurns: { [user]: active[user] },
+    superMasterActiveTurns: { ...smActive, [wakeTurnId]: wakeActive },
+  });
   const append = store.appendMessage.bind(store);
   t.mock.method(store, 'appendMessage', async (...args) => {
     const saved = await append(...args);
@@ -996,7 +1003,18 @@ for (const batch of [false, true]) {
     const first = await submit('Previous long turn');
     await reply(first.jsonBody.turnId, 'a', 'Context ready', 'sm', { nativeContext: true, externalSessionId: 'native-session' });
     const longTurn = await submit('Long turn after binding');
+    const savedActive = {
+      queueActiveTurns: (await store.getSession('sm')).queueActiveTurns,
+      superMasterActiveTurns: (await store.getSession('sm')).superMasterActiveTurns,
+    };
+    // Simulate a wake already acknowledged before longTurn finished and rotated native context.
+    await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: {} });
     const { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending } = await enqueueHiddenWake(store, { batch });
+    const withWake = await store.getSession('sm');
+    await store.updateSession('sm', {
+      queueActiveTurns: { ...savedActive.queueActiveTurns, ...withWake.queueActiveTurns },
+      superMasterActiveTurns: { ...savedActive.superMasterActiveTurns, ...withWake.superMasterActiveTurns },
+    });
     await reply(longTurn.jsonBody.turnId, 'a', 'Finished without verified compaction');
     assert.equal((await store.getSession('sm')).nativeContextNeedsCheckpoint, true);
     const report = () => reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
@@ -1790,4 +1808,61 @@ test('handleSubmitTurn waits briefly for the Super Master lease and still reject
   assert.match(busy.jsonBody.error, /输入框/);
   assert.equal((await store.getSession('sm')).superMasterLease.token, heldLease.token);
 });
+
+
+test('issue-262: failed native_context receipts for hidden follow-ups and hidden triage handbacks stay hidden and localized in Chinese', async (t) => {
+  const { store, reply } = await fixture(t);
+  // Seed a hidden follow-up wake whose native replay cannot run (e.g. session already needs checkpoint with replay blocked via paused queue).
+  const followupTrigger = await store.appendMessage('sm', {
+    messageId: 'm_followup_hidden_nc',
+    role: 'system',
+    senderType: 'system',
+    content: '重点工单跟进唤醒',
+    hidden: true,
+    superMasterVerificationMeta: {
+      kind: 'work_order_followup',
+      roomId: 'sm',
+      workOrderId: 'wo_hidden_nc',
+      followupId: 'fu_hidden_nc',
+    },
+  });
+  const triageTrigger = await store.appendMessage('sm', {
+    messageId: 'm_triage_hidden_nc',
+    role: 'system',
+    senderType: 'system',
+    content: '内部自治分诊接管',
+    hidden: true,
+    superMasterVerificationMeta: {
+      kind: 'lead_triage_handback',
+      roomId: 'sm',
+      workOrderId: 'wo_triage_nc',
+      triageAttempts: 1,
+    },
+  });
+  await store.updateSession('sm', {
+    queuePaused: { reason: 'native_context', interruptedTurnId: 't_prev' },
+    superMasterActiveTurns: {
+      t_followup_hidden_nc: { hostId: 'a', sourceMessageId: followupTrigger.messageId, runnerEpoch: 1 },
+      t_triage_handback_hidden_nc: { hostId: 'a', sourceMessageId: triageTrigger.messageId, runnerEpoch: 1 },
+    },
+  });
+
+  const followupRes = await reply('t_followup_hidden_nc', 'a', 'Raw English SDK native_context error', 'sm', nativeContextLoss);
+  assert.equal(followupRes.status, 201);
+  assert.equal(followupRes.jsonBody.message.hidden, true);
+  assert.match(followupRes.jsonBody.message.content, /后台跟进未能恢复上下文/);
+
+  const triageRes = await reply('t_triage_handback_hidden_nc', 'a', 'Raw English SDK native_context error', 'sm', nativeContextLoss);
+  assert.equal(triageRes.status, 201);
+  assert.equal(triageRes.jsonBody.message.hidden, true);
+  assert.match(triageRes.jsonBody.message.content, /后台分诊接管未能恢复上下文/);
+  assert.doesNotMatch(triageRes.jsonBody.message.content, /Raw English/);
+
+  // Both receipts remain durably persisted for audit/reconciliation while hidden from member chat transcripts.
+  const persistedFollowup = await store.getMessage('sm', followupRes.jsonBody.message.messageId);
+  const persistedTriage = await store.getMessage('sm', triageRes.jsonBody.message.messageId);
+  assert.equal(persistedFollowup?.hidden, true);
+  assert.equal(persistedTriage?.hidden, true);
+});
+
 

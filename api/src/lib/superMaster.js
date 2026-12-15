@@ -68,6 +68,17 @@ function hasUserRecovery(session) {
     || Object.values(session?.queueActiveTurns || {}).some((turn) => turn.nativeReplayMessageId));
 }
 
+function shouldDeferBackgroundWake(session, { ignoreTurnId = '' } = {}) {
+  if (!session) return false;
+  const otherKeys = (map) => Object.keys(map || {}).some((id) => !ignoreTurnId || id !== ignoreTurnId);
+  return hasUserRecovery(session)
+    || (Array.isArray(session.queuedTurns) && session.queuedTurns.length > 0)
+    || (Array.isArray(session.queueOutbox) && session.queueOutbox.some((entry) => !ignoreTurnId || entry?.turnId !== ignoreTurnId))
+    || Boolean(session.queueDispatch && (!ignoreTurnId || session.queueDispatch.turnId !== ignoreTurnId))
+    || otherKeys(session.queueActiveTurns)
+    || otherKeys(session.superMasterActiveTurns);
+}
+
 function advanceHostWatermark(session, hostId, message, now = new Date().toISOString()) {
   const entries = Object.entries(session.hostWatermarks || {}).filter(([id]) => id !== hostId)
     .map(([id, value]) => [sanitizeId(id), {
@@ -1677,6 +1688,7 @@ module.exports = {
   isBackgroundWake,
   nativeWakeOutboxId,
   hasUserRecovery,
+  shouldDeferBackgroundWake,
   advanceHostWatermark,
   buildCompactCheckpoint,
   contextPressure,
