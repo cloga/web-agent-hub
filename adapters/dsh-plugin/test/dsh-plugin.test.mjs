@@ -2613,6 +2613,41 @@ test('shared heartbeats separate SSH Git push and GitHub PR readiness on both ad
   }
 });
 
+test('newer CLI authentication supersedes a missing binary but does not prove API readiness', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let payload;
+    const api = { ok: false, reason: 'gh_unavailable' };
+    const at = new Date(7000).toISOString();
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token',
+      getToolchains: () => ({ gh: null, ghPrOwners: [], githubCheckedAt: 6000, probes: { githubApi: api } }),
+      githubBindings: { 'example-owner/*': 'release' },
+      getWorkspaceTree: () => [{ workspaceId: 'repo', git: { repo: 'example-owner/project', remoteHost: 'github.com',
+        pushTransport: 'https', pushHealth: 'ok', canGitPush: true } }],
+      githubAuthController: { getCached: () => ({ cliAvailable: true, checkedAt: at,
+        profiles: [{ profileId: 'release', status: 'authenticated', login: 'example-owner', checkedAt: at }] }), dispose() {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      fetchImpl: async (_url, init) => { payload = JSON.parse(init.body); return { ok: true }; },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    assert.equal(payload.controlPlane.toolchains.gh, 'auth:example-owner');
+    assert.deepEqual(payload.controlPlane.probes.githubApi, { ok: false, reason: 'github_probe_pending' });
+    assert.equal(payload.controlPlane.canCreatePr, false);
+    assert.equal(api.reason, 'gh_unavailable', 'do not mutate the cached probe');
+    assert.equal(payload.workspaceTree[0].git.pushHealthReason, 'github_probe_pending');
+    api.reason = 'github_etimedout';
+    await bridge.sendHeartbeat();
+    assert.deepEqual(payload.controlPlane.probes.githubApi, api, 'authentication does not supersede a real API timeout');
+    assert.equal(payload.controlPlane.canCreatePr, false);
+    bridge.getToolchains = () => ({ gh: 'auth:example-owner', ghPrOwners: ['example-owner'],
+      ghActiveProfiles: { release: 'example-owner' }, githubCheckedAt: 8000, probes: { githubApi: { ok: true } } });
+    await bridge.sendHeartbeat();
+    assert.equal(payload.workspaceTree[0].git.canCreatePr, true);
+    assert.equal(payload.workspaceTree[0].git.pushHealth, 'ok');
+  }
+});
+
 test('both adapters refresh PR readiness on an unchanged workspace tree after named login', async (t) => {
   for (const adapterType of ['dsh', 'copilot-cli']) {
     let payload;

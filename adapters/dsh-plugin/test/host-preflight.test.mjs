@@ -5,7 +5,77 @@ import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { applyGitHubHttpsReadiness } from '../../shared/gitRepo.mjs';
-import { runTurnPreflight } from '../../shared/hostPreflight.mjs';
+import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
+
+const timeoutError = () => Object.assign(new Error('private diagnostic'), { code: 'ETIMEDOUT' });
+
+function boundTurn(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cold-preflight-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configDir = path.join(root, '.web-agent-hub', 'gh-profiles', 'work');
+  fs.mkdirSync(configDir, { recursive: true });
+  const githubTaskContext = { profileId: 'work', repo: 'example-owner/project' };
+  return { input: { taskType: 'implementation', workspaceDir: root, githubTaskContext, githubProfileOptions: { homeDir: root } },
+    expected: { ok: true, githubTaskContext: { ...githubTaskContext, configDir } },
+    env: { WEB_AGENT_HUB_GIT_BIN: process.execPath } }; // All subprocess calls use a stub.
+}
+
+test('standalone pipe and API probes allow bounded cold starts', () => {
+  let pipeTimeout, apiTimeout;
+  const pipe = probeSpawnPipe({ execFileSyncImpl(_file, _args, options) {
+    pipeTimeout = options.timeout;
+    if (pipeTimeout < 2500) throw timeoutError();
+    return 'ok';
+  } });
+  const api = probeGitHubApi({ ghBinary: 'fixture-gh', env: {}, execFileSyncImpl(_file, _args, options) {
+    apiTimeout = options.timeout;
+    if (apiTimeout < 4500) throw timeoutError();
+    return 'HTTP/2.0 200 OK';
+  } });
+  assert.deepEqual(pipe, { ok: true });
+  assert.deepEqual(api, { ok: true });
+  assert.ok(pipeTimeout <= 5000 && apiTimeout <= 5000);
+});
+
+test('bound turn shares one five-second deadline across cold pipe, git and gh', async (t) => {
+  const { input, expected, env } = boundTurn(t);
+  let clock = 0;
+  t.mock.method(Date, 'now', () => clock);
+  const timeouts = [];
+  const result = await runTurnPreflight(input, { env, execFileSyncImpl(_file, _args, { timeout }) {
+    const index = timeouts.push(timeout) - 1;
+    const cost = [2500, 1000, 1000][index];
+    if (timeout < cost) throw timeoutError();
+    clock += cost;
+    return ['ok', 'git version 2.47.0', 'gh version 2.62.0'][index];
+  } });
+  assert.deepEqual(result, expected);
+  assert.equal(timeouts.length, 3);
+  for (const [index, limit] of [5000, 2500, 1500].entries()) assert.ok(timeouts[index] <= limit);
+});
+
+test('bound turn reports missing gh only for a missing executable, never for a timeout or denied launch', async (t) => {
+  const { input, env } = boundTurn(t);
+  for (const [code, reason] of [['ENOENT', 'gh_unavailable'], ['ETIMEDOUT', 'github_etimedout'],
+    ['EPERM', 'github_eperm'], ['EACCES', 'github_eacces'], ['UNKNOWN', 'github_api_failed']]) {
+    const result = await runTurnPreflight(input, { env, execFileSyncImpl(_file, args, options) {
+      if (args[0] === '-e') return 'ok';
+      if (!options.env.GH_CONFIG_DIR) return 'git version 2.47.0';
+      throw Object.assign(new Error('private diagnostic'), { code, stderr: 'private path or credentials' });
+    } });
+    assert.deepEqual(result, { ok: false, reason });
+  }
+});
+
+test('API launch failures and GitHub network errors retain distinct, safe reasons', () => {
+  for (const [error, reason] of [[{ code: 'ENOENT' }, 'github_enoent'], [{ code: 'ETIMEDOUT' }, 'github_etimedout'],
+    [{ stderr: 'dial tcp: i/o timeout' }, 'github_etimedout'], [{ stderr: 'dial tcp: lookup api.github.com: no such host' }, 'github_dns_failed']]) {
+    const result = probeGitHubApi({ ghBinary: 'fixture-gh', env: {}, execFileSyncImpl() {
+      throw Object.assign(new Error('private diagnostic'), { ...error, stderr: `${error.stderr || ''}\nprivate credentials` });
+    } });
+    assert.deepEqual(result, { ok: false, reason });
+  }
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: a GitHub context with no bindings still requires that profile locally`, async (t) => {
