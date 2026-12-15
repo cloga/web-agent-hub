@@ -45,11 +45,23 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
     const restore = setSuperMasterTestHooks({
       // Capture navigation without opening a realtime connection. Keep its origin
       // so subsequent renders can distinguish a favorite from the original row.
-      selectSession: async (id, opts) => {
+      selectSession: async (id, opts, originalSelectSession) => {
         fixture.opened.push({ id, opts });
+        if (fixture.useRealSelectSession) return originalSelectSession(id, opts);
         layoutFixture.currentFavorites().selectedKey = opts.favoriteSource;
       },
       api: async (route, options) => {
+        if (route === '/api/pubsub/negotiate') {
+          if (fixture.delayRealtime) await fixture.delayRealtime.promise;
+          return { mode: 'polling' };
+        }
+        if (route.startsWith('/api/sessions/') && route.includes('/queue')) {
+          return { queuedTurns: [], queueVersion: 0 };
+        }
+        if (route.startsWith('/api/sessions/') && route.includes('/messages')) {
+          if (fixture.delayMessages) await fixture.delayMessages.promise;
+          return { messages: [{ messageId: 'fav-msg-1', seq: 1, role: 'assistant', content: 'Loaded favorite history', createdAt: new Date().toISOString() }], hasMore: false };
+        }
         if (route === '/api/sessions' && !options) {
           if (fixture.delayList) {
             const delayList = fixture.delayList;
@@ -75,17 +87,23 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
           return {};
         }
         const body = JSON.parse(options.body);
-        if (route === '/api/sessions' && [west.key, east.key, westPeer.key].includes(body.favoriteKey) && body.favoriteMemberId === state.member.memberId) {
+        const extra2Key = JSON.stringify(['extra-2']);
+        if (route === '/api/sessions' && [west.key, east.key, westPeer.key, extra2Key].includes(body.favoriteKey) && body.favoriteMemberId === state.member.memberId) {
           if (fixture.delayedNotFound?.key === body.favoriteKey) {
             await fixture.delayedNotFound.promise;
             throw Object.assign(new Error('Unavailable'), { status: 404 });
           }
           if (fixture.rejectNextOpen) {
+            const status = fixture.rejectNextOpenStatus || 404;
+            const message = status === 403 ? 'Forbidden' : 'Unavailable';
             fixture.rejectNextOpen = false;
-            throw Object.assign(new Error('Unavailable'), { status: 404 });
+            fixture.rejectNextOpenStatus = 0;
+            throw Object.assign(new Error(message), { status });
           }
           if (fixture.delayOpen && (!fixture.delayOpenKey || fixture.delayOpenKey === body.favoriteKey)) await fixture.delayOpen.promise;
-          const targetSession = body.favoriteKey === west.key ? sessions[0] : (body.favoriteKey === westPeer.key ? sessions[2] : sessions[1]);
+          const targetSession = body.favoriteKey === west.key ? sessions[0]
+            : (body.favoriteKey === westPeer.key ? sessions[2]
+              : (body.favoriteKey === extra2Key ? sessions.find((entry) => entry.sessionId === 'extra-2') : sessions[1]));
           return { session: targetSession };
         }
         if (route !== '/api/session-favorites' || body.memberId !== state.member.memberId || body.revision !== revision) {
@@ -113,7 +131,14 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
         return { favorites: result };
       },
     });
-    fixture.restore = () => { restore(); Object.assign(state, savedState); layoutFixture.renderSessions(); };
+    fixture.restore = () => {
+      if (state.fallbackPollTimer) { clearInterval(state.fallbackPollTimer); state.fallbackPollTimer = null; }
+      if (state.loadingSessionTimer) { clearTimeout(state.loadingSessionTimer); state.loadingSessionTimer = null; }
+      restore();
+      Object.assign(state, savedState);
+      layoutFixture.renderSessions();
+      layoutFixture.renderMessages();
+    };
     Object.assign(state, {
       member: { memberId: 'synthetic-member' }, hosts, sessions: [], activeSessionId: null,
       selectedHostId: hosts[0].hostId, collapsedMachines: new Set(), collapsedAgents: new Set(),
@@ -396,12 +421,102 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       }
       favoritesProbe.reverseReads = null;
     })()`);
+    // Issue #158: clicking a Favorite main row (title/subtitle/time) must immediately collapse the mobile drawer
+    // once the target session is authorized and activated, without waiting for realtime connect or history fetch.
+    const peerPrimary = `${peerItem} .favorite-open`;
+    const extra2Item = `.favorite-item:has([data-favorite-control$='["extra-2"]'])`;
+    await evaluate(`(async () => {
+      favoritesProbe.useRealSelectSession = true;
+      favoritesProbe.opened.length = 0;
+      layoutFixture.state.activeSessionId = 'extra-2';
+      document.querySelector('.sidebar').classList.add('open');
+      document.getElementById('sidebar-backdrop').classList.remove('hidden');
+      document.querySelector('.session-list').scrollTop = 0;
+    })()`);
+    // Secondary '>' and star buttons must never trigger main-row navigation or close the drawer.
+    await activate(`${peerItem} .favorite-more`);
+    await check(`favoritesProbe.opened.length === 0
+      && layoutFixture.state.activeSessionId === 'extra-2'
+      && document.querySelector('.sidebar').classList.contains('open')
+      && document.querySelector(${JSON.stringify(`${peerItem} .favorite-details`)})`,
+      'clicking > expands details without triggering main-row navigation or closing the drawer');
+    await evaluate(`favoritesProbe.fail = true`);
+    await activate(`${peerItem} .favorite-star`);
+    await check(`favoritesProbe.opened.length === 0
+      && layoutFixture.state.activeSessionId === 'extra-2'
+      && document.querySelector('.sidebar').classList.contains('open')`,
+      'clicking Favorite star never triggers main-row navigation or closes the drawer');
+    await evaluate(`favoritesProbe.fail = false`);
+    // Clicking title, subtitle, or time with delayed realtime + history fetch must collapse the drawer immediately.
+    for (const [partName, subSelector, targetId, expectedTitle] of [
+      ['title', `${peerPrimary} .tree-session-title`, 'synthetic-peer', 'Same session title'],
+      ['subtitle', `${extra2Item} .favorite-open .favorite-source`, 'extra-2', 'Saved fixture 2'],
+      ['time', `${peerPrimary} .tree-session-meta`, 'synthetic-peer', 'Same session title'],
+    ]) {
+      await evaluate(`(() => {
+        favoritesProbe.delayRealtime = Promise.withResolvers();
+        favoritesProbe.delayMessages = Promise.withResolvers();
+        document.querySelector('.sidebar').classList.add('open');
+        document.getElementById('sidebar-backdrop').classList.remove('hidden');
+        document.querySelector('.session-list').scrollTop = 0;
+      })()`);
+      await activate(subSelector);
+      await evaluate(`new Promise((resolve) => setTimeout(resolve, 20))`);
+      await check(`layoutFixture.state.activeSessionId === ${JSON.stringify(targetId)}
+        && !document.querySelector('.sidebar').classList.contains('open')
+        && document.getElementById('sidebar-backdrop').classList.contains('hidden')
+        && layoutFixture.state.loadingSession === true
+        && document.getElementById('chat-title').textContent.includes(${JSON.stringify(expectedTitle)})
+        && (${viewport} <= 390
+          ? document.querySelector('.sidebar').getBoundingClientRect().right <= 1
+          : document.querySelector('.sidebar').getBoundingClientRect().width >= 200)`,
+        `clicking Favorite ${partName} immediately collapses drawer and shows chat loading state before realtime/history finish`);
+      await evaluate(`(async () => {
+        favoritesProbe.delayRealtime.resolve();
+        favoritesProbe.delayMessages.resolve();
+        favoritesProbe.delayRealtime = null;
+        favoritesProbe.delayMessages = null;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      })()`);
+      await check(`layoutFixture.state.loadingSession === false
+        && document.getElementById('messages').textContent.includes('Loaded favorite history')`,
+        `delayed history renders in chat page after Favorite ${partName} open`);
+    }
+    // Unauthorized (403) and unavailable (404) Favorite opens must keep current session, keep drawer open, and show alert.
+    await evaluate(`(() => {
+      document.querySelector('.sidebar').classList.add('open');
+      document.getElementById('sidebar-backdrop').classList.remove('hidden');
+      favoritesProbe.rejectNextOpen = true;
+      favoritesProbe.rejectNextOpenStatus = 403;
+    })()`);
+    await activate(`${extra2Item} .favorite-open`);
+    await evaluate(`new Promise((resolve) => setTimeout(resolve, 20))`);
+    await check(`layoutFixture.state.activeSessionId === 'synthetic-peer'
+      && document.querySelector('.sidebar').classList.contains('open')
+      && Boolean(document.querySelector('.favorite-notice[role="alert"]')?.textContent.trim())`,
+      '403 unauthorized Favorite does not jump sessions and shows explicit error feedback');
+    await evaluate(`(async () => {
+      favoritesProbe.useRealSelectSession = false;
+      await layoutFixture.refreshSessionsStatus();
+      document.querySelector('.sidebar').classList.add('open');
+      document.getElementById('sidebar-backdrop').classList.remove('hidden');
+      favoritesProbe.rejectNextOpen = true;
+      favoritesProbe.rejectNextOpenStatus = 404;
+      favoritesProbe.recovery404 = favoritesProbe.delayList = Promise.withResolvers();
+    })()`);
+    await activate(`${extra2Item} .favorite-open`);
+    await evaluate(`new Promise((resolve) => setTimeout(resolve, 20))`);
+    await check(`layoutFixture.state.activeSessionId === 'synthetic-peer'
+      && document.querySelector('.sidebar').classList.contains('open')
+      && Boolean(document.querySelector('.favorite-notice[role="alert"]')?.textContent.trim())`,
+      '404 unavailable Favorite does not jump sessions and shows explicit error feedback');
+    await evaluate(`favoritesProbe.recovery404.resolve(); favoritesProbe.recovery404 = null; new Promise((resolve) => setTimeout(resolve, 20))`);
     await evaluate(`Object.defineProperty(navigator, 'onLine', { configurable: true, value: false }); window.dispatchEvent(new Event('offline'))`);
     await check(`!document.querySelector('${visible}') && document.querySelector('.favorite-notice').textContent.includes('离线')`, 'offline hides stale results with an explanation');
     await evaluate(`delete navigator.onLine; layoutFixture.state.member = { memberId: 'different-member' }; layoutFixture.renderSessions()`);
     await check(`!document.querySelector('${visible}')`, 'another member cannot see the previous snapshot');
     console.log(`[verify-web-mobile] Favorites ${viewport}px: visible provenance, direct open/locate, reordering, unstar, write failure, offline and account switch.`);
   } finally {
-    await evaluate(`delete navigator.onLine; favoritesProbe.restore(); delete window.favoritesProbe`);
+    await evaluate(`delete navigator.onLine; favoritesProbe.delayRealtime?.resolve(); favoritesProbe.delayMessages?.resolve(); favoritesProbe.restore(); delete window.favoritesProbe`);
   }
 }
