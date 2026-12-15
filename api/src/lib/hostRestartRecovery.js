@@ -4,6 +4,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { compareHostCapacity } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { redact } = require('./anomalyInbox');
+const { sameOrder } = require('./workOrderContinuation');
 const {
   LEAD_TRIAGE,
   TRIAGE_DEADLINE_MS,
@@ -79,6 +80,23 @@ function isEligibleForHostRestartRecovery(order) {
     ? order.hostRestartRecoveryAttempts : 0;
   if (attempts <= 0 || attempts > maxRecoveries) return false;
   return true;
+}
+
+function matchesRecoveryLease(order, lease) {
+  return Boolean(lease?.token && order?.triageWakeLeaseToken === lease.token
+    && order.triageWakeLeaseUntil === lease.until && order.triageWakeLeaseSeq === lease.seq);
+}
+
+function ownsRecoveryLease(order, attempt, lease) {
+  return matchesRecoveryLease(order, lease) && lease.until > Date.now()
+    && !order.stoppedAt && isEligibleForHostRestartRecovery(order)
+    && (triageWakeOrdinal(order) || 1) === attempt && Number(order.triageDeliveredAttempt || 0) < attempt;
+}
+
+function isHostRestartContinuationAuthorized(order, meta, lease, replacement) {
+  return sameOrder(order, meta.source) && ownsRecoveryLease(order, meta.attempt, lease)
+    && (!replacement || (order.continuationReservation?.key === `${HOST_RESTART_CONTINUATION}:${meta.dispatchKey}`
+      && sameOrder(order.continuationReservation.replacement, replacement)));
 }
 
 function readHandoverSnapshotHint(order, targetHostId) {
@@ -190,13 +208,14 @@ async function tryDeterministicHostRestartRecovery({
   }
 
   const attempt = triageWakeOrdinal(order) || 1;
-  const leaseUntil = nowMs + HOST_RESTART_LEASE_MS;
+  const leaseNow = Date.now();
+  const leaseUntil = leaseNow + HOST_RESTART_LEASE_MS;
   const leaseToken = randomUUID();
   const claimed = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
     if (!isEligibleForHostRestartRecovery(latest)
       || (triageWakeOrdinal(latest) || 1) !== attempt
       || Number(latest.triageDeliveredAttempt || 0) >= attempt
-      || Number(latest.triageWakeLeaseUntil || 0) > nowMs) {
+      || Number(latest.triageWakeLeaseUntil || 0) > leaseNow) {
       return { abort: true };
     }
     const leaseSeq = Number(latest.triageWakeLeaseSeq || 0) + 1;
@@ -212,20 +231,10 @@ async function tryDeterministicHostRestartRecovery({
   if (!claimed.result?.claimed) {
     return { handled: true, outcome: 'lease_busy_or_completed', workOrder: claimed.workOrder };
   }
-  const leaseSeq = claimed.result.leaseSeq;
-  const ownsLease = (latest) => Boolean(
-    latest
-    && isEligibleForHostRestartRecovery(latest)
-    && (triageWakeOrdinal(latest) || 1) === attempt
-    && latest.triageWakeLeaseUntil === leaseUntil
-    && Number(latest.triageWakeLeaseSeq || 0) === leaseSeq
-    && latest.triageWakeLeaseToken === leaseToken
-    && !(Number(latest.triageDeliveredAttempt || 0) >= attempt),
-  );
+  const recoveryLease = { until: leaseUntil, seq: claimed.result.leaseSeq, token: leaseToken };
+  const ownsLease = (latest) => ownsRecoveryLease(latest, attempt, recoveryLease);
   const releaseLease = () => store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
-    latest?.triageWakeLeaseUntil === leaseUntil
-      && Number(latest?.triageWakeLeaseSeq || 0) === leaseSeq
-      && latest?.triageWakeLeaseToken === leaseToken
+    matchesRecoveryLease(latest, recoveryLease)
       ? { patch: { triageWakeLeaseUntil: 0, triageWakeLeaseToken: '' } }
       : { abort: true }
   ));
@@ -265,7 +274,7 @@ async function tryDeterministicHostRestartRecovery({
         const appendId = resumed.appendId || resumed.jsonBody?.append?.appendId || '';
         const nowIso = new Date(nowMs).toISOString();
         const finalized = await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
-          if (latest?.triageWakeLeaseToken !== leaseToken) return { abort: true };
+          if (latest.stoppedAt || !matchesRecoveryLease(latest, recoveryLease)) return { abort: true };
           return {
             patch: {
               triageState: '',
@@ -282,6 +291,7 @@ async function tryDeterministicHostRestartRecovery({
             result: true,
           };
         });
+        if (!finalized.result) return { handled: true, outcome: 'lease_lost', workOrder: finalized.workOrder };
         completed = true;
         return {
           handled: true,
@@ -331,6 +341,13 @@ async function tryDeterministicHostRestartRecovery({
         const dispatchKey = `host_restart_${createHash('sha256').update(`${current.roomId}/${current.workOrderId}/${attempt}`).digest('hex').slice(0, 32)}`;
         const prompt = buildHostRestartReassignPrompt(current, targetHostId);
         if (prompt.length <= 24000) {
+          const automationMeta = {
+            kind: HOST_RESTART_CONTINUATION,
+            root: reference(root),
+            source,
+            dispatchKey,
+            attempt,
+          };
           const reassigned = await reassignOrder({
             store,
             order: current,
@@ -341,20 +358,16 @@ async function tryDeterministicHostRestartRecovery({
             dispatchKey,
             prompt,
             attempt,
-            automationMeta: {
-              kind: HOST_RESTART_CONTINUATION,
-              root: reference(root),
-              source,
-              dispatchKey,
-              attempt,
-            },
+            automationMeta,
+            recoveryLease,
             nowMs,
           });
           const replacement = reassigned?.replacement || reassigned?.jsonBody?.workOrder || null;
           if (reassigned && reassigned.ok !== false && !(reassigned.status >= 400) && replacement?.workOrderId) {
             const nowIso = new Date(nowMs).toISOString();
             const retired = await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
-              if (latest?.triageWakeLeaseToken !== leaseToken || latest.supersededBy) return { abort: true };
+              if (!isHostRestartContinuationAuthorized(latest, automationMeta, recoveryLease, replacement)
+                || latest.supersededBy) return { abort: true };
               return {
                 patch: {
                   supersededBy: reference(replacement),
@@ -378,6 +391,7 @@ async function tryDeterministicHostRestartRecovery({
                 result: true,
               };
             });
+            if (!retired.result) return { handled: true, outcome: 'lease_lost', workOrder: retired.workOrder };
             completed = true;
             return {
               handled: true,
@@ -386,6 +400,8 @@ async function tryDeterministicHostRestartRecovery({
               replacement,
             };
           }
+          const latest = await store.getWorkOrder(source.roomId, source.workOrderId);
+          if (!ownsLease(latest)) return { handled: true, outcome: 'lease_lost', workOrder: latest };
           if (reassigned?.status === 403 || reassigned?.code === 'FORBIDDEN') {
             return { handled: false, fallback: 'close_only', reason: '同仓库备选节点改派未通过 ACL 授权校验。' };
           }
@@ -420,6 +436,7 @@ module.exports = {
   latestHostRestartTriageEntry,
   hasHostRestartBoundary,
   isEligibleForHostRestartRecovery,
+  isHostRestartContinuationAuthorized,
   buildHostRestartResumePrompt,
   buildHostRestartReassignPrompt,
   pickBestAlternateHost,

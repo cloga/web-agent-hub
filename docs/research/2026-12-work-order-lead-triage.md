@@ -40,6 +40,14 @@ The regression tests enforce the allowlist, directory proof, replay/concurrency
 ownership and the absence of an action card for internal triage. An external
 orchestrator, new table, and generic failure-to-alert fallback are out of scope.
 
+**2026-12-15 — Host restart reassignment (Path B).** Register an active
+follow-up on the replacement through the normal `nextGoal` / `dedupeKey`
+contract. The same source recovery lease must still own the reservation, the
+realtime send, and the archive mutation. Stopping the source revokes that
+lease; a polling host may only claim the initial turn after the source records
+the exact replacement. `api/test/super-master-verifier.test.js` exercises
+real creation and deterministic stop races at enqueue, routing, and archival.
+
 ## Appends after acceptance
 
 An append binds to its target execution session and has its own turn, receipt and result; it does not

@@ -152,6 +152,7 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriage
   authorizeLeadTriageHandback, needsLeadTriageHandback, resolveLeadTriageParent,
   canAccessLeadTriage } = require('../lib/leadTriage');
 const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
+const { HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized } = require('../lib/hostRestartRecovery');
 
 const HOST_ONLINE_TTL_MS = 90 * 1000;
 const ROOM_TIMELINE_LIST_LIMIT = 500;
@@ -159,6 +160,7 @@ const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
+  authorizeTransport,
   dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
@@ -208,8 +210,9 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
   if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
   const delivery = envelope.payload?.queuePressure
-    ? sendToUser({ userId: `host:${safeHostId}`, message: envelope })
-    : sendToGroup({ group: hostGroup(safeHostId), message: envelope });
+    ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
+    : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });
+  if (authorizeTransport) return delivery;
   return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
 }
 
@@ -4296,7 +4299,7 @@ async function handleCreateWorkOrder(request) {
   return createWorkOrder(request);
 }
 
-async function createWorkOrder(request, { automaticActor = null, store = getStore() } = {}) {
+async function createWorkOrder(request, { automaticActor = null, recoveryLease, store = getStore() } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
@@ -4349,10 +4352,11 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   }
   const leadContinuation = automaticActor && body.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
     ? body.automationMeta : null;
-  const continuationRevoked = { status: 409, jsonBody: {
-    code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
-  } };
-  if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) return continuationRevoked;
+  const restartContinuation = automaticActor && body.automationMeta?.kind === HOST_RESTART_CONTINUATION
+    ? body.automationMeta : null;
+  if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
+    return continuationRevokedResponse(false);
+  }
 
   const roomHostIds = session.kind === 'room' ? getRoomHostIds(session) : [];
   const roomParticipants = session.kind === 'room' && Array.isArray(session.participants) ? session.participants : [];
@@ -4394,6 +4398,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   } catch (error) {
     return { status: 400, jsonBody: { code: 'INVALID_CONTINUATION', error: error.message } };
   }
+  if (restartContinuation && !sameOrder(continuationOf, restartContinuation.source)) return continuationRevokedResponse(true);
   if (continuationOf) {
     const sourceSession = await store.getSession(continuationOf.roomId);
     if (!sourceSession || !canMemberAccessSession(member, sourceSession, nodeMap.get(sourceSession.hostId) || null, nodeMap)) {
@@ -4658,8 +4663,17 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
       return continuationForbidden;
     }
     if (legacy) workOrderId = legacy.workOrderId;
-    const replacement = await reserveWorkOrderContinuation(store, continuationOf, key, { roomId: sessionId, workOrderId });
-    if (!replacement || replacement.roomId !== sessionId) return continuationConflict;
+    const authorizeReservation = restartContinuation
+      ? (latest) => isHostRestartContinuationAuthorized(latest, restartContinuation, recoveryLease) : undefined;
+    const replacement = await reserveWorkOrderContinuation(
+      store, continuationOf, key, { roomId: sessionId, workOrderId }, authorizeReservation,
+    );
+    if (!replacement || replacement.roomId !== sessionId) {
+      if (authorizeReservation && !authorizeReservation(await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId))) {
+        return continuationRevokedResponse(true);
+      }
+      return continuationConflict;
+    }
     workOrderId = replacement.workOrderId;
     let existing = await store.getWorkOrder(sessionId, workOrderId);
     if (existing && !automaticActor) {
@@ -5229,7 +5243,13 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
     }
     if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
       await discardExecutionSessions();
-      return continuationRevoked;
+      return continuationRevokedResponse(false);
+    }
+    if (restartContinuation && !isHostRestartContinuationAuthorized(
+      await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId), restartContinuation, recoveryLease, workOrder,
+    )) {
+      await discardExecutionSessions();
+      return continuationRevokedResponse(true);
     }
     const saved = await store.createWorkOrder(sessionId, workOrder, { ifAbsent: true });
     if (!saved) {
@@ -5385,7 +5405,15 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
   };
 }
 
-async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body }) {
+function continuationRevokedResponse(hostRestart) {
+  return { status: 409, jsonBody: {
+    code: hostRestart ? 'HOST_RESTART_CONTINUATION_REVOKED' : 'LEAD_TRIAGE_CONTINUATION_REVOKED',
+    error: hostRestart ? 'The bound host restart recovery lease is no longer active.'
+      : 'The bound lead triage reservation is no longer active.',
+  } };
+}
+
+async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, recoveryLease }) {
   const actor = {
     ok: true, actorType: 'host', member, delegatedBySuperMaster: true,
     superMasterSessionId: ownerSession.isSuperMaster ? ownerSession.sessionId : body.superMasterSessionId,
@@ -5393,9 +5421,11 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
   };
   const response = await createWorkOrder({
     params: { sessionId: ownerSession.sessionId }, json: async () => ({ ...body, explicitApproval: false }),
-  }, { automaticActor: actor, store });
+  }, { automaticActor: actor, recoveryLease, store });
   const order = response.jsonBody?.workOrder;
   if (response.status >= 400 || !order || order.automationDispatchComplete) return response;
+  const meta = order.automationMeta;
+  const hostRestart = meta?.kind === HOST_RESTART_CONTINUATION;
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const infos = buildParticipantInfos(order.targetHostIds, hostMap, nodeMap, ownerSession.participantConfigs, {
     projectRepo: order.configSnapshot?.projectRepo, member,
@@ -5429,14 +5459,19 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
     if (node.status !== 'running' || !node.execSessionId || !node.turnId) continue;
     const authorizeDispatch = order.continuationOf ? async () => {
       const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
-      return await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
-        { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order)
-        && (order.automationMeta?.kind !== LEAD_TRIAGE_CONTINUATION
-          || await leadContinuationAuthorized(store, order.automationMeta, node.hostId, order));
+      if (!await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
+        { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order)) return false;
+      if (hostRestart) {
+        const source = await store.getWorkOrder(order.continuationOf.roomId, order.continuationOf.workOrderId);
+        return isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
+      }
+      return meta?.kind !== LEAD_TRIAGE_CONTINUATION || leadContinuationAuthorized(store, meta, node.hostId, order);
     } : undefined;
-    if (authorizeDispatch && !await authorizeDispatch()) return { status: 409, jsonBody: {
-      code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
-    } };
+    const revoked = async () => {
+      if (hostRestart) await authorizeWorkOrderTurnDispatch(store, order.continuationOf, node, () => true);
+      return continuationRevokedResponse(hostRestart);
+    };
+    if (authorizeDispatch && !await authorizeDispatch()) return revoked();
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
     const snapshot = order.configSnapshot.nodes[node.hostId];
@@ -5460,10 +5495,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
       },
     }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) }),
-    { requireDurability: true, authorizeDispatch });
-    if (authorizeDispatch && delivered.reason === 'already_delivered') return { status: 409, jsonBody: {
-      code: 'LEAD_TRIAGE_CONTINUATION_REVOKED', error: 'The bound lead triage reservation is no longer active.',
-    } };
+    { requireDurability: true, authorizeDispatch, ...(hostRestart ? { authorizeTransport: authorizeDispatch } : {}) });
+    if (authorizeDispatch && delivered.reason === 'already_delivered') return revoked();
   }
   const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({
     patch: { automationDispatchComplete: true },
@@ -6650,6 +6683,15 @@ async function handleStopWorkOrder(request) {
         ],
       };
     }
+    const revokedContinuations = {};
+    for (const field of ['leadTriageContinuation', 'timeoutContinuation']) {
+      const reservation = latest[field];
+      if (reservation?.state === 'preparing') {
+        revokedContinuations[field] = {
+          ...reservation, state: 'blocked', reason: 'work_order_stopped', leaseId: '', leaseUntil: 0,
+        };
+      }
+    }
     return {
       patch: {
         nodes: nextNodes,
@@ -6657,6 +6699,14 @@ async function handleStopWorkOrder(request) {
         ...(nextFollowupHook ? { followupHook: nextFollowupHook } : {}),
         status: nextStatus,
         stoppedAt: nowIso,
+        triageState: '',
+        triageWakeLeaseUntil: 0,
+        triageWakeLeaseToken: '',
+        triageParentHandbackLeaseUntil: 0,
+        ...revokedContinuations,
+        continuationReservation: null,
+        continuationDispatchPending: false,
+        continuationDispatchLease: null,
         verificationStatus: 'stopped',
         verificationAlertPending: false,
         verificationLeaseUntil: '',

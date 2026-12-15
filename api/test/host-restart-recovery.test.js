@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/store');
+const { reserveWorkOrderContinuation } = require('../src/lib/workOrderContinuation');
 const {
   LEAD_TRIAGE,
   LEAD_TRIAGE_INCOMPLETE,
@@ -205,6 +206,9 @@ test('host_restart + original host offline past grace window deterministically r
     ],
     reassignOrder: async (payload) => {
       capturedReassign = payload;
+      const reservation = await reserveWorkOrderContinuation(store, payload.source,
+        `${HOST_RESTART_CONTINUATION}:${payload.dispatchKey}`, { roomId: 'sm_parent', workOrderId: 'wo_2' });
+      assert.ok(reservation);
       const replacement = await store.createWorkOrder('sm_parent', {
         workOrderId: 'wo_2',
         status: 'running',

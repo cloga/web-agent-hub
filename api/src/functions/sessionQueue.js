@@ -2,6 +2,8 @@
 
 const { findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
+const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
+const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
@@ -245,14 +247,23 @@ async function filterQueuePendingTurns(store, records) {
       if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
-    if (record.envelope?.payload?.workOrderAppendId && session?.workOrderId && session.workOrderRoomId) {
+    if (session?.workOrderId && session.workOrderRoomId) {
       const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-      const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
-      if (append?.appendId !== record.envelope.payload.workOrderAppendId || !isActiveAppend(append)) {
-        await store.ackPendingTurn(record.hostId, record.turnId);
-        continue;
+      const appendId = record.envelope?.payload?.workOrderAppendId;
+      if (appendId) {
+        const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
+        if (append?.appendId !== appendId || !isActiveAppend(append)) {
+          await store.ackPendingTurn(record.hostId, record.turnId);
+          continue;
+        }
+        if (await findStoredAppendReceipt(store, order, append)) continue;
+      } else if (order?.automationMeta?.kind === HOST_RESTART_CONTINUATION
+        && order.nodes?.[record.hostId]?.turnId === record.turnId) {
+        // Pollers can see the enqueue before the recovery commits the handoff on the source.
+        const ref = order.continuationOf;
+        const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
+        if (!source || source.stoppedAt || !sameOrder(source.supersededBy, order)) continue;
       }
-      if (await findStoredAppendReceipt(store, order, append)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);

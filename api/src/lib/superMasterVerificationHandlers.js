@@ -261,24 +261,23 @@ function createSuperMasterVerificationHandlers({
               }] : [];
           });
         },
-        reassignOrder: async ({ store: s, order: current, parent, targetHost, source, dispatchKey, prompt, automationMeta }) => {
+        reassignOrder: async ({ store: s, order: current, parent, targetHost, source, dispatchKey, prompt, automationMeta, recoveryLease }) => {
           const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
           const ownerSession = await s.getSession(current.roomId);
           if (!member || !ownerSession) return { ok: false, status: 403, code: 'FORBIDDEN' };
           const activeFollowup = current.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(current.followupHook.status)
             ? {
               precondition: current.followupHook.precondition,
-              nextSummary: current.followupHook.nextSummary,
-              ...(current.followupHook.nextAction ? { nextAction: current.followupHook.nextAction } : {}),
-              ...(current.followupHook.projectRepo ? { projectRepo: current.followupHook.projectRepo } : {}),
-              ...(current.followupHook.wakeOnTerminal ? { wakeOnTerminal: true } : {}),
-              ...(current.followupHook.batchKey ? { batchKey: current.followupHook.batchKey } : {}),
+              nextGoal: current.followupHook.nextGoal,
+              dedupeKey: current.followupHook.dedupeKey,
+              wakeOnTerminal: current.followupHook.wakeOnTerminal,
             }
             : null;
           return dispatchAutomaticWorkOrder({
             store: s,
             ownerSession,
             member,
+            recoveryLease,
             body: {
               title: `[重启改派] ${current.title || current.workOrderId}`,
               prompt,
@@ -292,7 +291,7 @@ function createSuperMasterVerificationHandlers({
               dispatchKey,
               superMasterSessionId: current.dispatchedBySuperMasterSessionId,
               automationMeta,
-              ...(activeFollowup ? { followup: activeFollowup, ...(activeFollowup.wakeOnTerminal ? { wakeOnTerminal: true } : {}) } : {}),
+              ...(activeFollowup ? { followup: activeFollowup, wakeOnTerminal: activeFollowup.wakeOnTerminal } : {}),
             },
           });
         },
