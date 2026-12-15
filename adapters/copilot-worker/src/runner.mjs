@@ -2106,9 +2106,9 @@ export function createCopilotRunner({
       };
       effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
-      const pendingCompactions = new Set();
+      const pendingCompactions = new Map();
       const readNativeCompactionState = async (probe) => {
-        const pendingAtRead = new Set(pendingCompactions);
+        const pendingAtRead = new Map(pendingCompactions);
         try {
           const { events, cursorStatus } = await probe(() => session.rpc.eventLog.read({
             direction: 'backward', max: 1, agentScope: 'primary',
@@ -2116,14 +2116,22 @@ export function createCopilotRunner({
           }));
           if (cursorStatus !== 'ok' || !Array.isArray(events)) return 'journal_unverified';
           const last = events.at(-1);
+          if (last?.type === 'session.compaction_start') {
+            const attemptId = last.data?.compactionAttemptId || '';
+            if (!pendingCompactions.has(attemptId)) pendingCompactions.set(attemptId, last);
+          }
           if (last?.type === 'session.compaction_complete') {
+            const attemptId = last.data?.compactionAttemptId || '';
+            const start = pendingAtRead.get(attemptId);
+            // An older anonymous completion or a read that raced a new start is not proof.
+            const matches = start && start === pendingCompactions.get(attemptId)
+              && (attemptId || (start.id && last.parentId === start.id)
+                || Date.parse(last.timestamp) > Date.parse(start.timestamp));
             if (last.data?.success !== true) nativeCompactionFailed = true;
-            else if (last.data.compactionAttemptId && pendingAtRead.has(last.data.compactionAttemptId)) {
-              pendingCompactions.delete(last.data.compactionAttemptId);
-            }
+            else if (matches) pendingCompactions.delete(attemptId);
           }
           if (nativeCompactionFailed) return 'compaction_failed';
-          if (last?.type === 'session.compaction_start' || pendingCompactions.size > 0) return 'compaction_pending';
+          if (pendingCompactions.size > 0) return 'compaction_pending';
           return !last || last.type === 'session.compaction_complete' ? '' : 'journal_unverified';
         } catch {
           return 'journal_read_failed';
@@ -2133,11 +2141,12 @@ export function createCopilotRunner({
         const stage = verifyThreshold ? 'closeout' : 'resume';
         const reject = (reason) => {
           if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}.`);
-          return false;
+          return reason;
         };
         if (typeof session.rpc?.eventLog?.read !== 'function') return reject('journal_unsupported');
         if (verifyThreshold && typeof session.rpc?.metadata?.contextInfo !== 'function') return reject('threshold_unsupported');
-        const deadline = verifyThreshold ? performance.now() + 2000 : Infinity;
+        const startedAt = performance.now();
+        let deadline = startedAt + (verifyThreshold ? 2000 : 6500);
         const delays = verifyThreshold ? [0, 200, 400, 800] : [0, 200, 200];
         const probe = (read) => {
           const timeout = Math.floor(Math.min(2000, deadline - performance.now()));
@@ -2145,12 +2154,14 @@ export function createCopilotRunner({
           return withBoundedTimeout(withAbortSignal(read, ctx.signal), timeout, 'SDK native context probe timed out.');
         };
         let thresholdVerified = !verifyThreshold;
+        let waitingForCompaction = false;
         let reason = 'threshold_unverified';
         // The journal and live events can straddle background compaction. Retry
         // missing evidence, but never override a known failure in this session.
-        for (const delay of delays) {
+        for (let attempt = 0; waitingForCompaction || attempt < delays.length; attempt++) {
+          const delay = waitingForCompaction ? 500 : delays[attempt];
           if (nativeCompactionFailed || ctx.signal?.aborted || performance.now() + delay >= deadline) break;
-          if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+          if (delay) await sleepAbortable(delay, ctx.signal);
           if (nativeCompactionFailed || ctx.signal?.aborted) break;
           if (!thresholdVerified) {
             try {
@@ -2171,10 +2182,15 @@ export function createCopilotRunner({
           if (thresholdVerified && !nativeCompactionFailed && !ctx.signal?.aborted) {
             reason = await readNativeCompactionState(probe);
             if (!reason && !nativeCompactionFailed && pendingCompactions.size === 0
-              && !ctx.signal?.aborted && performance.now() < deadline) return true;
+              && !ctx.signal?.aborted && performance.now() < deadline) return '';
+          }
+          if (pendingCompactions.size && !waitingForCompaction) {
+            waitingForCompaction = true;
+            deadline = startedAt + 15_000;
           }
         }
-        return reject(nativeCompactionFailed ? 'compaction_failed' : (reason || 'probe_budget_exhausted'));
+        if (nativeCompactionFailed) return reject('compaction_failed');
+        return reject(waitingForCompaction ? 'compaction_pending' : (reason || 'probe_budget_exhausted'));
       };
       const mcpMeta = { servers: new Map() };
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
@@ -2202,7 +2218,7 @@ export function createCopilotRunner({
               askLifecycle.terminal('cancelled');
               confirmAskAbort();
             }
-            if (evType === 'session.compaction_start') pendingCompactions.add(evData.compactionAttemptId || '');
+            if (evType === 'session.compaction_start') pendingCompactions.set(evData.compactionAttemptId || '', ev);
             if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
               if (evData.success !== true) nativeCompactionFailed = true;
@@ -2260,7 +2276,7 @@ export function createCopilotRunner({
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
         if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
-        if (nativeContextSessionId && !await verifyNativeContext()) {
+        if (nativeContextSessionId && await verifyNativeContext()) {
           if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
           throw Object.assign(new Error('SDK compaction is pending, failed, or unverified; a checkpoint is needed.'), {
             failurePhase: 'native_context', zeroSideEffect: true,
@@ -2283,6 +2299,7 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
+        stopLease();
         interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
@@ -2294,15 +2311,18 @@ export function createCopilotRunner({
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
           ? state.observedModel
           : (eventsModel || state.observedModel || '');
-        const nativeContext = nativeContextEligible && session.sessionId
-          && await verifyNativeContext({ verifyThreshold: true });
-        nativeContextVerified = Boolean(nativeContext);
+        const canVerifyNativeContext = nativeContextEligible && Boolean(session.sessionId);
+        const nativeContextIssue = canVerifyNativeContext ? await verifyNativeContext({ verifyThreshold: true }) : '';
+        ctx.signal?.throwIfAborted();
+        nativeContextVerified = canVerifyNativeContext && !nativeContextIssue;
+        const nativeContextCheckpointRequired = ['compaction_failed', 'compaction_pending', 'threshold_mismatch'].includes(nativeContextIssue);
         healthy = true;
         return {
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
-          ...(nativeContext ? { nativeContext: true } : {}),
+          ...(nativeContextVerified ? { nativeContext: true } : {}),
+          ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
@@ -2542,10 +2562,10 @@ export function createCopilotRunner({
       }
       if (engine === 'sdk' || restricted) {
         try {
-          const result = await runViaSdk(effectiveCtx);
+          const { nativeContextCheckpointRequired, ...result } = await runViaSdk(effectiveCtx);
           if (nativeEligible && result.nativeContext) {
             if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
-          } else if (needsNativeResume) writeNativeBinding(bindingKey, '!checkpoint');
+          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
           return attachModel(result);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {

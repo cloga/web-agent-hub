@@ -8,7 +8,7 @@ const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
 const {
   buildSuperMasterHandoverContext, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
-  isOrdinarySuperMaster, isInteractiveSuperMasterSession,
+  isOrdinarySuperMaster, isInteractiveSuperMasterSession, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
@@ -87,6 +87,7 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
   activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+  const adapterType = target.adapterType || nodeMap.get(target.hostId)?.adapterType;
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
@@ -99,6 +100,7 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
     dshSessionId: '',
     nativeContextSessionId: '',
     nativeContextNeedsCheckpoint: false,
+    nativeContextBootstrapEpoch: isOrdinarySuperMaster(session) && adapterType === 'copilot-cli' ? epoch : 0,
   };
 }
 
@@ -282,7 +284,9 @@ async function retireCheckpointWakes(store, hostId, pending) {
   }
 }
 
-async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages, activeWorkOrders } = {}) {
+async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
+  automatic = false, background = false, messages, activeWorkOrders,
+} = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
   const nativeSession = (host?.workspaceTree || []).flatMap((ws) => ws.sessions || [])
@@ -298,10 +302,15 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));
-  const nativeContext = isOrdinarySuperMaster(session) && Boolean(session.nativeContextSessionId)
+  const bootstrapping = isNativeContextBootstrap(session);
+  const needsCheckpoint = isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint;
+  // Give an empty replacement one turn to bind before reverting to legacy pressure.
+  const awaitingFirstCloseout = bootstrapping && !Object.values(session.superMasterCompletedTurns || {})
+    .some((turn) => turn.hostId === session.hostId && turn.runnerEpoch === runnerEpoch(session));
+  const nativeContext = isOrdinarySuperMaster(session) && (Boolean(session.nativeContextSessionId) || awaitingFirstCloseout)
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
-  if (automatic && !(isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint)
-    && !contextPressure(session, messages, { nativeContext })) return { session };
+  if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
+  if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
     if (!ownsRunnerLease(session, latest)) throw new Error('Super Master lost its runner lease before checkpoint.');
     const unsettledTurns = Object.entries(latest.queueActiveTurns || {})

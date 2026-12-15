@@ -21,7 +21,7 @@ const {
   handleListMessages, handleStopSession,
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
-const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
+const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
 const { handleAckPendingTurn } = require('../src/functions/hosts');
 const {
@@ -333,6 +333,26 @@ test('native context passes the old pressure boundary, preserves the transcript,
 });
 
 const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
+
+test('native context gives the replacement epoch a turn before applying legacy pressure', async (t) => {
+  const { store, submit, reply, rollover, sent } = await fixture(t);
+  const initial = await submit('Bind the original runner');
+  await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-original' });
+  assert.equal((await rollover()).jsonBody.runnerEpoch, 2);
+  for (let i = 0; i < 41; i++) {
+    await store.appendMessage('sm', msg(`transition-${i}`, 'assistant', 'x'.repeat(2048)));
+  }
+  const fresh = await submit('Bind the replacement');
+  assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.runnerEpoch, 2);
+  assert.equal((await store.listMessages('sm')).filter((message) => message.compactMeta).length, 1);
+  assert.equal((await reply(initial.jsonBody.turnId, 'a', 'Late', 'sm', {
+    nativeContext: true, externalSessionId: 'native-original',
+  })).status, 409);
+
+  await reply(fresh.jsonBody.turnId, 'a', 'Ready without SDK proof');
+  await submit('Legacy path after the first unverified closeout');
+  assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.runnerEpoch, 3);
+});
 
 async function registerBackgroundTurn(store, turnId, hidden = true) {
   const source = await store.appendMessage('sm', {
@@ -721,6 +741,7 @@ async function prepareHiddenWake(store, {
 }
 
 async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+  const epoch = (await store.getSession('sm')).runnerEpoch || 1;
   const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
@@ -733,7 +754,7 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
   const { wakeTurnId, wakeMessageId } = currentOrders[0].followupHook;
   assert.ok(currentOrders.every(({ followupHook }) => followupHook.status === 'enqueued' && followupHook.wakeTurnId === wakeTurnId));
   const pending = await store.getPendingTurn('a', wakeTurnId);
-  assert.equal(pending.envelope.payload.runnerEpoch, 1);
+  assert.equal(pending.envelope.payload.runnerEpoch, epoch);
   // The host ACKs on receipt, before a queued turn ever runs.
   if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
@@ -912,6 +933,36 @@ test('native context: delayed wake activation cannot restore a checkpointed runn
   const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
   assert.equal(retried.followupHook.wakeAttempts, 1);
   assert.equal((await store.getPendingTurn('a', retried.followupHook.wakeTurnId)).envelope.payload.runnerEpoch, 2);
+});
+
+test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {
+  const { store, reply, submit, rollover, sent } = await fixture(t);
+  const first = await submit('Previous turn');
+  await reply(first.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-original' });
+  assert.equal((await rollover()).jsonBody.runnerEpoch, 2);
+  const { wakeTurnId } = await enqueueHiddenWake(store, { batch: true });
+
+  const rejected = await reply(wakeTurnId, 'a', 'SDK rejects the unbound epoch', 'sm', nativeContextLoss);
+  assert.equal(rejected.jsonBody.nativeContextReplayed, undefined);
+  assert.equal(rejected.jsonBody.message.recoveryMeta.canResume, false);
+  const failed = await store.getSession('sm');
+  assert.equal(failed.runnerEpoch, 2);
+  assert.equal(failed.nativeContextNeedsCheckpoint, true);
+  assert.equal(sent.some((event) => event.turnId?.startsWith('t_native_wake_')), false);
+
+  const member = { memberId: 'owner', role: 'owner' };
+  const hostMap = new Map([['a', { adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } }]]);
+  const compact = () => withSuperMasterLease(store, 'sm', (runner) =>
+    compactSuperMaster(store, runner, member, new Map(), hostMap, { automatic: true, background: true }));
+  const followup = await compact();
+  assert.equal(followup.session.runnerEpoch, 2);
+  assert.equal(followup.session.nativeContextNeedsCheckpoint, true, 'background must defer, not send to the failed epoch');
+  assert.equal((await store.listMessages('sm')).filter((message) => message.compactMeta).length, 1);
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(failed.lastCompactedAt) + 120_000 });
+  const recovered = await compact();
+  assert.equal(recovered.session.runnerEpoch, 3);
+  assert.equal(recovered.session.nativeContextNeedsCheckpoint, false);
 });
 
 test('Super Master: polling a split pending wake restores only the authorized matching command', async (t) => {

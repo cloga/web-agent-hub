@@ -5,7 +5,10 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch } = require('./superMaster');
+const {
+  isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch,
+  shouldDeferNativeBackgroundCheckpoint,
+} = require('./superMaster');
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
@@ -846,7 +849,8 @@ function createQueueService({
         || latest.queuePaused) return { abort: true };
       const source = await store.getMessage(sessionId, active.sourceMessageId);
       const visible = isNativeReplaySource(source);
-      if (visible ? queuedActive.pageContextFree !== true : !queuedActive.nativeWakeOutboxId) return { abort: true };
+      if (visible ? queuedActive.pageContextFree !== true
+        : !queuedActive.nativeWakeOutboxId || shouldDeferNativeBackgroundCheckpoint(latest)) return { abort: true };
       const wake = !visible && (await store.getQueueOutbox(sessionId, queuedActive.nativeWakeOutboxId))?.nativeWake;
       if (!visible && (!wake || wake.turnId !== turnId || wake.hostId !== hostId || wake.sessionId !== sessionId
         || wake.runnerEpoch !== epoch || wake.sourceMessageId !== source?.messageId || !wake.prompt)) return { abort: true };
