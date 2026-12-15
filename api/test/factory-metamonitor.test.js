@@ -151,27 +151,50 @@ test('independent heartbeat stop on each control plane is detected <=5m with uni
     assert.equal(anomaliesAfterFirst[0].sessionId, '', 'Control-plane anomaly must omit top-level sessionId');
 
     // Regression: P0 metamonitor anomaly within the live 24h window must never crash scanSuperMasterProactive / runSuperMasterCadence.
-    const liveNowMs = Date.now();
-    await store.upsertHost({
-      hostId: 'h1', displayName: 'h1', adapterType: 'copilot-cli', online: true, health: 'healthy',
-      lastSeenAt: new Date(liveNowMs).toISOString(),
-      capabilities: { readonly: true, github: true, superMaster: true },
-      controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, readonlyCapable: true },
-      workspaceTree: [{ workspaceId: 'ws', path: '/isolated/h1/repo', git: { repo: 'org/repo' } }],
-      mcpServers: [],
-    });
-    const origLoad = Module._load;
-    Module._load = function (name) {
-      if (name === '@azure/functions') return { app: { http() {}, timer() {}, hook: {} } };
-      return origLoad.apply(this, arguments);
-    };
-    try {
-      const scan = await scanSuperMasterProactive({ store, member: MEMBERS[0], nowMs: liveNowMs });
-      assert.equal(scan.mode, 'scan_only');
-      const cadenceRes = await runSuperMasterCadence({ store, members: [MEMBERS[0]], nowMs: liveNowMs });
-      assert.equal(cadenceRes.mode, 'active');
-    } finally {
-      Module._load = origLoad;
+    // Anchor an isolated store to liveNowMs so daily_proactive is deterministically due and weekly_dreaming is not, on any host date.
+    {
+      const liveNowMs = Date.now();
+      const { store: liveStore, sm: liveSm } = await seedHealthyFactory(liveNowMs);
+      await liveStore.mutateSession(liveSm.sessionId, (latest) => ({
+        patch: {
+          superMasterCadence: {
+            ...latest.superMasterCadence,
+            tasks: {
+              daily_proactive: { enabled: true, lastSuccessAt: new Date(liveNowMs - 2 * DAY_MS).toISOString() },
+              weekly_dreaming: { enabled: true, lastSuccessAt: new Date(liveNowMs - DAY_MS).toISOString() },
+            },
+          },
+        },
+      }));
+      await liveStore.upsertHost({
+        hostId: 'h1', displayName: 'h1', adapterType: 'copilot-cli', online: true, health: 'healthy',
+        lastSeenAt: new Date(liveNowMs).toISOString(),
+        capabilities: { readonly: true, github: true, superMaster: true },
+        controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, readonlyCapable: true },
+        workspaceTree: [{ workspaceId: 'ws', path: '/isolated/h1/repo', git: { repo: 'org/repo' } }],
+        mcpServers: [],
+      });
+      // Force a live P0 metamonitor anomaly stamped at wall-clock Date.now().
+      liveStore.roomBatchSweepNotBefore = liveNowMs - 4 * MINUTE_MS;
+      const liveAlertRes = await runFactoryMetamonitor({
+        store: liveStore, members: MEMBERS, nowMs: liveNowMs, env: ENV, persist: true,
+      });
+      assert.equal(liveAlertRes.openedAlerts.length, 2);
+      const origLoad = Module._load;
+      Module._load = function (name) {
+        if (name === '@azure/functions') return { app: { http() {}, timer() {}, hook: {} } };
+        return origLoad.apply(this, arguments);
+      };
+      try {
+        const afterAnomalyMs = Date.now();
+        const scan = await scanSuperMasterProactive({ store: liveStore, member: MEMBERS[0], nowMs: afterAnomalyMs });
+        assert.equal(scan.mode, 'scan_only');
+        const cadenceRes = await runSuperMasterCadence({ store: liveStore, members: [MEMBERS[0]], nowMs: afterAnomalyMs });
+        assert.equal(cadenceRes.mode, 'active');
+        assert.equal(cadenceRes.completed, 1, 'daily_proactive must actually execute scanSuperMasterProactive without throwing');
+      } finally {
+        Module._load = origLoad;
+      }
     }
 
     // Second check while still silent -> deduplicated! No new alert, no deadline drift, no duplicate anomaly.
