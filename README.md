@@ -438,10 +438,12 @@ The reply identifies a candidate, not a CI result. Before pre-merge review the
 Hub independently reads GitHub for the bound repository and verifies an open,
 non-draft PR at the exact head SHA and all five required GitHub Actions checks
 from its `CI` pull-request run as completed/success. Unavailable PR or CI data
-fails closed. To avoid anonymous rate limits or read a private repository,
-configure `HUB_GITHUB_PREMERGE_READ_REPO` (`owner/repo`) and
-`HUB_GITHUB_PREMERGE_READ_TOKEN` (a repository-scoped token with read-only
-Pull Requests, Actions and Checks permissions) in the Hub service environment.
+fails closed. Set `HUB_GITHUB_PREMERGE_READ_REPO` (`owner/repo`) in the Hub
+service environment to enable unified pre-merge negotiation for that repository.
+Unbound orders and orders targeting any other repository use `legacy_dual`.
+Set `HUB_GITHUB_PREMERGE_READ_TOKEN` to a repository-scoped token with read-only
+Pull Requests, Actions and Checks permissions to avoid anonymous rate limits
+or to read that repository when it is private.
 
 ### Super Master escalation and self-healing (2026-12-12)
 

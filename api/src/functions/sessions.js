@@ -5378,6 +5378,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const verificationStrategy = isSuperMasterDispatch
     ? negotiateVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, executionMode, targetHosts: targetHostRecords,
+      projectRepo: effectiveProjectRepo?.repo,
       parallelVerification: superMasterPolicy?.parallelVerification !== false,
     })
     : '';
@@ -7266,6 +7267,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
     const verificationStrategy = smOrder && negotiateVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, executionMode: execMode, targetHosts: [chosen.host],
+      projectRepo: targetRepo?.repo,
       parallelVerification: (await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
     });
     const reasoningEffort = smOrder ? resolveDerivedRoleReasoningEffort('dispatch_task', {

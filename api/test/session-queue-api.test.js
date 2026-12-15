@@ -445,6 +445,7 @@ test('createWorkOrder runs strict delegation policy before dedup, atomically blo
 
 async function singleRepoFixture(t) {
   const { store, events } = await fixture(t, 'copilot-cli');
+  process.env.HUB_GITHUB_PREMERGE_READ_REPO = 'sample/first';
   await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
   for (const hostId of ['worker', 'legacy']) {
     await store.upsertHost({
@@ -497,7 +498,9 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
   assert.ok(starts.length > 0 && starts.every((event) => event.sessionId === executor
     && event.payload.verificationStrategy === 'hub_unified_premerge'));
   assert.equal((await store.listWorkOrders('s', 50)).length, 1);
-  assert.equal((await dispatch({ projectRepo: 'sample/other' })).status, 201);
+  const other = await dispatch({ projectRepo: 'sample/other' });
+  assert.equal(other.status, 201);
+  assert.equal(other.jsonBody.workOrder.verificationStrategy, 'legacy_dual');
   assert.equal((await dispatch({ independentTask: true, prompt: 'Independent parallel change.' })).status, 201);
   const next = await store.appendMessage('s', { role: 'user', content: 'A different feature.' });
   const issue = await dispatch({
@@ -513,19 +516,25 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
 
 test('native dependencies keep their own executor and negotiate delivery when a worker is selected', async (t) => {
   const { store, dispatch, events } = await singleRepoFixture(t);
-  const parent = (await dispatch()).jsonBody.workOrder;
-  const dependsOn = [parent.workOrderId];
-  const queued = (await dispatch({ dependsOn, prompt: 'Child requiring verification.' })).jsonBody.workOrder;
-  assert.equal(queued.status, 'queued_blocked');
-  await store.mutateWorkOrder('s', parent.workOrderId, () => ({
-    patch: { status: 'completed', verificationStatus: 'verified' },
-  }));
-  const promoted = await promoteQueuedBlockedWorkOrder(store, 's', queued.workOrderId);
-  assert.equal(promoted.state, 'dispatched');
-  const payload = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === queued.workOrderId).payload;
-  assert.equal(payload.verificationStrategy, 'hub_unified_premerge');
-  assert.equal(payload.reasoningEffort, 'high');
-  assert.equal((await dispatch({ dependsOn, prompt: 'Another ready dependency.' })).status, 201);
+  for (const [projectRepo, strategy] of [['sample/first', 'hub_unified_premerge'], ['sample/other', 'legacy_dual']]) {
+    const parent = await dispatch({ projectRepo });
+    assert.equal(parent.status, 201);
+    const dependsOn = [parent.jsonBody.workOrder.workOrderId];
+    const child = await dispatch({ dependsOn, projectRepo, prompt: 'Child requiring verification.' });
+    assert.equal(child.status, 201);
+    const queued = child.jsonBody.workOrder;
+    assert.equal(queued.status, 'queued_blocked');
+    await store.mutateWorkOrder('s', dependsOn[0], () => ({
+      patch: { status: 'completed', verificationStatus: 'verified' },
+    }));
+    const promoted = await promoteQueuedBlockedWorkOrder(store, 's', queued.workOrderId);
+    assert.equal(promoted.state, 'dispatched');
+    assert.equal(promoted.workOrder.verificationStrategy, strategy);
+    const payload = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === queued.workOrderId).payload;
+    assert.equal(payload.verificationStrategy, strategy === 'hub_unified_premerge' ? strategy : undefined);
+    assert.equal(payload.reasoningEffort, 'high');
+    assert.equal((await dispatch({ dependsOn, projectRepo, prompt: 'Another ready dependency.' })).status, 201);
+  }
 });
 
 test('identical child instructions keep distinct repositories and prerequisites before and after dequeue', async (t) => {
