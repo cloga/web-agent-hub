@@ -548,7 +548,7 @@ async function recoverHostQueues(store, hostId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
               });
-              receipts.set(turnId, receipt);
+              if (receipt) receipts.set(turnId, receipt);
             }
           }
         }
@@ -648,6 +648,7 @@ async function recoverHostQueues(store, hostId, {
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
           });
+          if (!receipt) continue;
           receipts.set(turnId, receipt);
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },

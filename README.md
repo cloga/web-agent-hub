@@ -376,11 +376,17 @@ scoped MCP target and continues to reject that request.
 Primary and appended work-order turns carry the work-order ID. On completion,
 both adapters post `status: completed` and `deliveryState: has_result`. The Hub
 also accepts a standalone `pr_ready` JSON object or a fenced JSON block in an
-older worker's final assistant receipt without those markers, but only for the
-authenticated host's exact work-order execution session and turn. Blocked,
-failed, timed-out, waiting, or conflicting receipts cannot supply evidence.
-Stage-1 still checks the bound repository and required CI runs for the exact PR
-head SHA before pre-merge review.
+older worker's final `assistant` receipt with `durationMs` and no status or
+lifecycle markers. The authenticated host, execution session and turn must match
+the assignment, and any supplied work-order ID must match before settlement or
+append receipt storage. Failed, stopped, blocked or waiting replies cannot
+supply PR-ready evidence.
+
+The reply identifies a candidate, not a CI result. Before pre-merge review the
+Hub independently reads GitHub for the bound repository and verifies an open,
+non-draft PR at the exact head SHA and all five required GitHub Actions checks
+from its `CI` pull-request run as completed/success. Repositories or CI records
+not readable by the Hub's public GitHub reader fail closed.
 
 ### Super Master escalation and self-healing (2026-12-12)
 

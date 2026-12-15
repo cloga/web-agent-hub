@@ -3341,6 +3341,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
           body: {
             turnId: devNode.turnId,
             role: 'assistant',
+            durationMs: 42,
             content: '已完成改动，commit abc1234，所有测试通过。',
           },
         }),
@@ -3443,7 +3444,7 @@ test('Phase A: Opt-in permission guardrails (default-allow -> deny/confirm gates
       const finished = await handleAppendMessage(makeReq({
         headers: { authorization: `Bearer ${devRawToken}`, 'x-hub-host-id': 'host-dev' },
         params: { sessionId: devNode.execSessionId },
-        body: { turnId: append.jsonBody.append.turnId, content },
+        body: { turnId: append.jsonBody.append.turnId, role: 'assistant', durationMs: 42, content },
       }));
       assert.equal(finished.status, 201);
       const order = await store.getWorkOrder(room.sessionId, wo.workOrderId);
@@ -3641,6 +3642,7 @@ test('Workspace Git/Push health reporting in global directory & Work Order block
         body: {
           role: 'assistant',
           turnId: node.turnId,
+          durationMs: 42,
           content: '**前置条件未满足，未开始修改。** 当前 origin 指向第三方代理 ghfast.top，TLS 证书吊销检查失败，无法安全验证推送权限。工作区未修改。',
         },
       }),
@@ -4332,6 +4334,7 @@ test('Super Master direct work order (decoupled from room): enforces projectRepo
         body: {
           role: 'assistant',
           turnId: initialTurnId,
+          durationMs: 42,
           content: '已完成修复，commit deadbeef，测试全绿。',
         },
       }),
@@ -4345,6 +4348,7 @@ test('Super Master direct work order (decoupled from room): enforces projectRepo
         body: {
           role: 'assistant',
           turnId: appendTurnId,
+          durationMs: 42,
           content: '回归测试也已补充并通过。',
         },
       }),
@@ -4540,6 +4544,7 @@ test('Super Master explicit roomId dispatch, completion receipt, and verify do n
         body: {
           role: 'assistant',
           turnId: wo.nodes['host-worker'].turnId,
+          durationMs: 42,
           content: '已修复完毕。',
         },
       }),

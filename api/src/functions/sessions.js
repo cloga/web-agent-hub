@@ -3,7 +3,7 @@
 const {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
 } = require('../lib/workOrderAppendLifecycle');
-const { extractWorkOrderDeliveryEvidence } = require('../lib/workOrderDeliveryEvidence');
+const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -1520,12 +1520,17 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
       ...(executionPhase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
         ? { status: 'failed' } : {}),
+      ...(executionPhase === 'has_result' && !entry.status && [body.deliveryState, body.executionState?.phase].includes('has_result')
+        ? { status: 'completed' } : {}),
       ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
       ...(body.executionState ? { executionState: body.executionState } : {}),
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
       ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
       ...(body.eventId ? { eventId: body.eventId } : {}),
     }, persistedMessage, body);
+    if (!message) return { status: 409, jsonBody: {
+      error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
+    } };
   } else message = persistedMessage || await store.appendMessage(sessionId, entry);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -2166,21 +2171,19 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const node = nodes[hostAuth.hostId];
         if (!node) return { abort: true };
         const matched = findBoundAppend(latest, hostAuth.hostId, sessionId, body.turnId);
-        if (matched) return settleAppend(latest, matched, {
+        if (matched) return settleAppend(latest, matched, message.workOrderWait ? {
           ...message,
           ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
           ...(body.executionState ? { executionState: body.executionState } : {}),
           ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
           ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
           ...(body.eventId ? { eventId: body.eventId } : {}),
-        }, hostAuth.hostId, sessionId, body);
+        } : message, hostAuth.hostId, sessionId, body);
 
-        if (node.execSessionId !== sessionId || (body.turnId && node.turnId && node.turnId !== body.turnId)) {
+        if (node.execSessionId !== sessionId || !matchesExecutionReceipt(body, latest, sessionId, node.turnId)) {
           return { abort: true };
         }
-        const canHealOffline = node.status === WORK_ORDER_NODE_STATUSES.OFFLINE
-          && Boolean(node.turnId)
-          && (!body.turnId || body.turnId === node.turnId);
+        const canHealOffline = node.status === WORK_ORDER_NODE_STATUSES.OFFLINE;
         if (node.status !== WORK_ORDER_NODE_STATUSES.RUNNING && !canHealOffline) {
           return { abort: true };
         }
@@ -2213,7 +2216,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             result: { shouldPostSummary: false, inFlightWait: true },
           };
         }
-        if (trustedState.isDuplicate) return { abort: true };
+        if (trustedState.isDuplicate || (message.workOrderWait && trustedState.phase !== 'failed_or_timed_out')) return { abort: true };
 
         const appends = Array.isArray(latest.appends) ? [...latest.appends] : [];
         const nextQueuedIdx = appends.findIndex((a) => a && a.status === WORK_ORDER_APPEND_STATUSES.QUEUED
@@ -2236,7 +2239,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
         const deliveryEvidence = resolvedNodeStatus === WORK_ORDER_NODE_STATUSES.COMPLETED && !resolvedNodeError
           ? extractWorkOrderDeliveryEvidence(body, latest, {
-            sessionId, turnId: node.turnId, allowLegacyCompletion: !persistedMessage,
+            sessionId, turnId: node.turnId,
           }) : null;
         const nextNode = {
           ...node,

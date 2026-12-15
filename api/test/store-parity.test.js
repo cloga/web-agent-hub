@@ -175,17 +175,17 @@ async function startEvidenceOrder(store, { append = false } = {}) {
       targetHostId: 'worker', execSessionId: 'execution',
     }] : [],
   });
-  return async (turnId, fields) => {
+  return async (turnId, fields, expectedStatus = 201, hostId = 'worker') => {
     const response = await handleAppendMessage({
       params: { sessionId: 'execution' },
       json: async () => ({ role: 'assistant', status: 'completed', turnId, ...fields }),
-    }, { authenticatedHost: { hostId: 'worker' }, store });
-    assert.equal(response.status, 201);
+    }, { authenticatedHost: { hostId }, store });
+    assert.equal(response.status, expectedStatus, JSON.stringify(response.jsonBody?.error));
     return store.getWorkOrder('room', 'evidence');
   };
 }
 
-test('long original and append callbacks persist exact-SHA evidence for Stage-1 on both stores', async () => {
+test('long original and append callbacks persist exact-SHA candidates, not independently verified evidence', async () => {
   for (const store of [new MemoryStore(), createAzureStore()]) {
     const complete = await startEvidenceOrder(store);
     const original = prReady();
@@ -197,7 +197,8 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
     assert.ok(!order.nodes.worker.resultPreview.includes('pr_ready'));
     assert.deepEqual(order.deliveryEvidence, original);
     const originalPrecheck = runStage1DeterministicPrecheck(order);
-    assert.equal(originalPrecheck.passed, true, originalPrecheck.blockers.join('\n'));
+    assert.equal(originalPrecheck.passed, false);
+    assert.match(originalPrecheck.shortCircuitReason, /Independent GitHub/);
 
     await store.mutateWorkOrder('room', 'evidence', () => ({
       patch: { appends: [{
@@ -216,12 +217,13 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
     assert.ok(!afterAppend.appends[0].resultPreview.includes('pr_ready'));
     assert.deepEqual(afterAppend.appends[0].deliveryEvidence, followup);
     const appendPrecheck = runStage1DeterministicPrecheck(afterAppend);
-    assert.equal(appendPrecheck.passed, true, appendPrecheck.blockers.join('\n'));
+    assert.equal(appendPrecheck.passed, false);
+    assert.match(appendPrecheck.shortCircuitReason, /Independent GitHub/);
     assert.equal(appendPrecheck.headSha, followup.headSha);
   }
 });
 
-test('real bridge receipts pass Stage-1 for primary and append deliveries during a rolling update', async (t) => {
+test('both adapters supply primary and append candidates during a rolling bridge update, but cannot pass Stage-1 alone', async (t) => {
   const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
   const root = mkdtempSync(join(tmpdir(), 'wah-evidence-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -266,12 +268,14 @@ test('real bridge receipts pass Stage-1 for primary and append deliveries during
             assert.equal(receipt.role, 'assistant');
             const order = await complete(turnId, { status: undefined, ...receipt });
             const precheck = runStage1DeterministicPrecheck(order);
-            assert.equal(precheck.passed, true, precheck.blockers.join('\n'));
+            assert.equal(precheck.passed, false);
+            assert.match(precheck.shortCircuitReason, /Independent GitHub/);
             assert.equal(precheck.headSha, headSha);
             assert.deepEqual(isAppend ? order.appends[0].deliveryEvidence : order.deliveryEvidence, evidence);
             if (legacy) {
               assert.equal(receipt.status, undefined);
               assert.equal(receipt.deliveryState, undefined);
+              assert.ok(Number.isInteger(receipt.durationMs));
             } else {
               assert.equal(receipt.status, 'completed');
               assert.equal(receipt.deliveryState, 'has_result');
@@ -289,21 +293,22 @@ test('append receipt crash replay preserves direct Stage-1 delivery evidence on 
   const failure = { ...success, tests: { passed: false } };
   const fence = (value) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
   for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
-    for (const [label, fields, expected, passed] of [
-      ['explicit conflict', { content: fence(success), deliveryEvidence: failure, deliveryEvidenceResolved: true }, null, false],
-      ['result conflict', { content: fence(success), result: fence(failure) }, null, false],
-      ['explicit failure', { content: fence(prReady()), deliveryEvidence: failure }, failure, false],
-      ['explicit success', { content: 'Rework complete.', deliveryEvidence: success }, success, true],
-      ['legacy completion', { status: undefined, content: fence(success) }, success, true],
+    for (const [label, fields, expected] of [
+      ['explicit conflict', { content: fence(success), deliveryEvidence: failure, deliveryEvidenceResolved: true }, null],
+      ['result conflict', { content: fence(success), result: fence(failure) }, null],
+      ['explicit failure', { content: fence(prReady()), deliveryEvidence: failure }, failure],
+      ['explicit success', { content: 'Rework complete.', deliveryEvidence: success }, success],
+      ['legacy completion', { status: undefined, durationMs: 42, content: fence(success) }, success],
       ['result success with large message', {
         status: undefined, deliveryState: 'has_result', content: 'Rework complete.\n'.repeat(22_000), result: fence(success),
-      }, success, true],
+      }, success],
     ]) {
       await t.test(`${name}: ${label}`, async (t) => {
         const verify = (order) => {
           assert.equal(order.appends[0].status, 'completed');
           const precheck = runStage1DeterministicPrecheck(order);
-          assert.equal(precheck.passed, passed, precheck.blockers.join('\n'));
+          assert.equal(precheck.passed, false);
+          assert.equal(precheck.prReady?.headSha, expected?.headSha);
           assert.deepEqual(order.appends[0].deliveryEvidence, expected);
         };
         const direct = await startEvidenceOrder(create(), { append: true });
@@ -404,7 +409,7 @@ test('fence markers inside JSON strings cannot hide conflicting exact-head failu
   }
 });
 
-test('complementary exact-head required checks merge and pass Stage-1 after both stores read them back', async () => {
+test('complementary model-reported checks are not independent GitHub evidence', async () => {
   const evidence = prReady();
   const api = evidence.checkRuns[0];
   const web = { ...api, name: 'Web' };
@@ -425,7 +430,8 @@ test('complementary exact-head required checks merge and pass Stage-1 after both
     const order = await complete('original', { deliveryEvidence, content, result: content });
     assert.deepEqual(order.deliveryEvidence?.checkRuns, [api, web]);
     const precheck = runStage1DeterministicPrecheck(order);
-    assert.equal(precheck.passed, true, precheck.blockers.join('\n'));
+    assert.equal(precheck.passed, false);
+    assert.match(precheck.shortCircuitReason, /Independent GitHub/);
   }
 });
 
@@ -483,28 +489,21 @@ test('a closing fence accepts the exact body size limit but rejects one characte
   }
 });
 
-test('original and append callbacks do not persist PR evidence for unsuccessful or invalid receipts', async () => {
+test('bound unsuccessful or conflicting receipts cannot supply PR evidence for primary or append delivery', async () => {
   const evidence = prReady();
   for (const invalid of [
-    { status: undefined }, { status: 'aborted' }, { status: 'blocked' }, { status: 'cancelled' },
-    { status: 'aborted', deliveryState: 'has_result' },
-    { status: 'timed_out' }, { role: 'system' }, { timedOut: true },
-    { error: 'execution error' }, { executionError: 'execution error' },
+    { status: undefined, durationMs: 42 }, { status: 'blocked' }, { status: 'cancelled' },
+    { status: 'timed_out' }, { role: 'system', status: 'failed' }, { status: 'stopped' },
     { result: `${'long reply\n'.repeat(250)}[WORK_ORDER_BLOCKED]` },
     { result: `${'long reply\n'.repeat(250)}[work_order_blocked]` },
     { content: 'Implementation notes\n[Work_Order_Blocked]' },
     { deliveryEvidence: { ...evidence, headSha: 'bad-sha' } },
     ...[
-      { role: undefined }, { role: 'system' }, { timedOut: true },
-      { error: 'execution error' }, { executionError: 'execution error' },
-      { status: 'in_progress' }, { executionState: { phase: 'in_flight' } }, { executionState: 'in_flight' },
       { content: `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\`\n[WORK_ORDER_BLOCKED]` },
       { content: JSON.stringify({ ...evidence, prUrl: 'https://github.com/cloga/other/pull/145', repo: 'cloga/other' }) },
       { content: JSON.stringify({ ...evidence, headSha: 'bad-sha' }) },
-      { deliveryBinding: { workOrderId: 'another-order' } },
-      { deliveryBinding: { sessionId: 'another-execution' } },
       { deliveryEvidence: { ...evidence, checkRuns: [{ ...evidence.checkRuns[0], conclusion: 'failure' }] } },
-    ].map((fields) => ({ status: undefined, deliveryEvidence: undefined, content: JSON.stringify(evidence), ...fields })),
+    ].map((fields) => ({ status: undefined, durationMs: 42, deliveryEvidence: undefined, content: JSON.stringify(evidence), ...fields })),
   ]) {
     const store = new MemoryStore();
     const complete = await startEvidenceOrder(store, { append: true });
@@ -513,23 +512,51 @@ test('original and append callbacks do not persist PR evidence for unsuccessful 
     assert.equal(order.deliveryEvidence ?? null, null);
     const afterAppend = await complete('followup', fields);
     assert.notEqual(afterAppend.appends[0].status, 'running');
+    if (['failed', 'stopped'].includes(fields.status)) {
+      assert.equal(order.nodes.worker.status, 'failed');
+      assert.equal(afterAppend.appends[0].status, 'failed');
+    }
     assert.equal(afterAppend.appends[0].deliveryEvidence ?? null, null);
     assert.equal(runStage1DeterministicPrecheck(afterAppend).passed, false);
   }
 });
 
-test('bound legacy waits and receipts missing the exact turn cannot supply Stage-1 evidence', async () => {
+test('wrong or invalid callbacks cannot settle the turn or reserve the canonical append receipt on either store', async () => {
+  for (const create of [() => new MemoryStore(), createAzureStore]) {
+    for (const append of [false, true]) {
+      const store = create();
+      const complete = await startEvidenceOrder(store, { append });
+      if (append) await complete('original', { content: 'Initial delivery.' });
+      const turnId = append ? 'followup' : 'original';
+      const content = JSON.stringify(prReady());
+      const assertStillRunning = async (order) => {
+        assert.equal(append ? order.appends[0].status : order.nodes.worker.status, 'running');
+        if (append) assert.equal(await findStoredAppendReceipt(store, order, order.appends[0]), null);
+      };
+      await assertStillRunning(await complete(turnId, { content }, 403, 'other-worker'));
+      for (const fields of [
+        { turnId: undefined }, { turnId: 'another-turn' }, { workOrderId: 'another-order' },
+        { deliveryBinding: { workOrderId: 'another-order' } }, { deliveryBinding: { turnId: 'another-turn' } },
+        { deliveryBinding: { sessionId: 'another-execution' } }, { status: 'in_progress' },
+        { status: undefined }, { status: undefined, role: 'system', durationMs: 42 },
+        { deliveryState: 'in_flight', backgroundWait: {
+          kind: 'ci', ref: 'fixture-check', deliveryBinding: { workOrderId: 'another-order' },
+        } },
+      ]) {
+        await assertStillRunning(await complete(turnId, { content, ...fields }, 409));
+      }
+      const order = await complete(turnId, { status: undefined, durationMs: 42, content });
+      assert.equal(append ? order.appends[0].status : order.nodes.worker.status, 'completed');
+      assert.deepEqual(append ? order.appends[0].deliveryEvidence : order.deliveryEvidence, prReady());
+      if (append) assert.equal((await findStoredAppendReceipt(store, order, order.appends[0])).turnId, turnId);
+    }
+  }
+});
+
+test('bound legacy waits cannot supply Stage-1 evidence', async () => {
   for (const append of [false, true]) {
-    const store = new MemoryStore();
-    const complete = await startEvidenceOrder(store, { append });
-    if (append) await complete('original', { content: 'Initial delivery.' });
     const turnId = append ? 'followup' : 'original';
     const content = JSON.stringify(prReady());
-    for (const mismatchedTurnId of ['unbound-turn', undefined]) {
-      const order = await complete(turnId, { turnId: mismatchedTurnId, status: undefined, content });
-      assert.equal(order.deliveryEvidence ?? null, null);
-      assert.equal(order.appends[0]?.deliveryEvidence ?? null, null);
-    }
     const waitStore = new MemoryStore();
     const send = await startEvidenceOrder(waitStore, { append });
     if (append) await send('original', { content: 'Initial delivery.' });

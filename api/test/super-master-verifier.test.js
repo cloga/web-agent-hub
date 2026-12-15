@@ -3171,7 +3171,7 @@ test('stale dispatched rework intent from r1 cannot create another implementatio
     headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
     params: { sessionId: f.execution.sessionId },
     body: {
-      messageId: 'r1_rework_completed', turnId: originalAppend.turnId, role: 'assistant',
+      messageId: 'r1_rework_completed', turnId: originalAppend.turnId, role: 'assistant', durationMs: 42,
       content: `Reworked commit ${NEXT_SHA}; all acceptance criteria checked; regression tests PASSED.`,
     },
   }));
@@ -3245,7 +3245,7 @@ test('max-length shared-prefix work-order IDs route distinct durable verifier ro
     const finished = await sessions.handleAppendMessage(request({
       headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
       params: { sessionId: execution.sessionId },
-      body: { turnId: append.turnId, content: `Reworked commit ${NEXT_SHA}; all regression tests PASSED.` },
+      body: { turnId: append.turnId, role: 'assistant', durationMs: 42, content: `Reworked commit ${NEXT_SHA}; all regression tests PASSED.` },
     }));
     assert.equal(finished.status, 201);
     const second = await f.store.getWorkOrder(order.roomId, workOrderId);

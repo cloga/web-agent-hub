@@ -22,6 +22,8 @@ const {
 } = require('./workOrders');
 const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE } = require('./workOrderDeliveryEvidence');
+const { normalizeRepo } = require('./githubAuth');
+const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
@@ -50,17 +52,11 @@ function normalizePrReadyEvidence(workOrder) {
   const prUrlMatch = PR_URL_RE.exec(prUrl);
   const repoFromUrl = prUrlMatch ? prUrlMatch[1] : '';
   const prNumberFromUrl = prUrlMatch ? Number(prUrlMatch[2]) : 0;
-  const boundRepo = String(workOrder?.configSnapshot?.projectRepo?.repo || workOrder?.projectRepo?.repo || '').trim();
-  const repo = String(structured.repo || repoFromUrl || boundRepo).trim();
+  const boundRepo = normalizeRepo(workOrder?.configSnapshot?.projectRepo?.repo || workOrder?.projectRepo?.repo);
+  const repo = normalizeRepo(structured.repo || repoFromUrl);
   const headSha = normalizeFullSha(structured.headSha || structured.commitSha || '');
   const riskTierRaw = String(structured.riskTier || workOrder?.riskTier || '').trim().toUpperCase();
   const riskTier = RISK_TIERS.has(riskTierRaw) ? riskTierRaw : '';
-  const checkRuns = Array.isArray(structured.checkRuns)
-    ? structured.checkRuns
-    : (Array.isArray(structured.checks) ? structured.checks : []);
-  const requiredChecks = Array.isArray(structured.requiredChecks)
-    ? structured.requiredChecks.filter((name) => typeof name === 'string').map((name) => name.trim()).filter(Boolean)
-    : [];
   return {
     state: String(structured.state || structured.status || '').trim().toLowerCase(),
     prNumber,
@@ -73,9 +69,36 @@ function normalizePrReadyEvidence(workOrder) {
     headSha,
     riskTier,
     requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
-    checkRuns,
-    requiredChecks,
   };
+}
+
+function boundPrCandidate(workOrder) {
+  const candidate = isUnifiedPremergeOrder(workOrder) && normalizePrReadyEvidence(workOrder);
+  if (!candidate || candidate.state !== 'pr_ready' || !candidate.boundRepo || candidate.repo !== candidate.boundRepo
+    || normalizeRepo(candidate.repoFromUrl) !== candidate.boundRepo || !candidate.prNumber
+    || candidate.prNumber !== candidate.prNumberFromUrl || !candidate.headSha) return null;
+  return candidate;
+}
+
+function samePrBinding(left, right) {
+  return Boolean(left && right && left.repo === right.repo && left.prNumber === right.prNumber && left.headSha === right.headSha);
+}
+
+function hasPassingGitHubChecks(verification) {
+  return verification?.status === 'passed' && Number.isSafeInteger(verification.runId) && verification.runId > 0
+    && Array.isArray(verification.checkRuns)
+    && PREMERGE_REQUIRED_CHECKS.every((name) => verification.checkRuns.some((check) => check?.name === name
+      && check.headSha === verification.headSha && check.status === 'completed' && check.conclusion === 'success'));
+}
+
+function verifiedPremergePr(workOrder) {
+  const precheck = workOrder.verificationPrecheck;
+  const candidate = boundPrCandidate(workOrder);
+  if (!precheck?.passed || precheck.inFlight
+    || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
+    || !samePrBinding(candidate, precheck.prReady) || !samePrBinding(candidate, precheck.githubVerification)
+    || !hasPassingGitHubChecks(precheck.githubVerification)) return null;
+  return precheck.prReady;
 }
 
 function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
@@ -169,7 +192,7 @@ function detectPrematureBackgroundCriticHandoff(text = '') {
   return PREMATURE_CRITIC_WAIT_RE.test(raw);
 }
 
-function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [] } = {}) {
+function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null } = {}) {
   const text = deliveryText(workOrder);
   const structured = structuredDeliveryEvidence(workOrder);
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
@@ -196,13 +219,9 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     : (Array.isArray(structured?.checks) ? structured.checks : []);
   const unified = isUnifiedPremergeOrder(workOrder);
   const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
-  const requiredNames = new Set(prReady?.requiredChecks.map((name) => name.toLowerCase()));
-  const checkRuns = !unified ? reportedChecks : reportedChecks.filter((check) => {
-    const reportedSha = check?.headSha || check?.head_sha || check?.commitSha;
-    const checkSha = typeof reportedSha === 'string' && reportedSha.length === 40 ? normalizeFullSha(reportedSha) : '';
-    return checkSha && checkSha === prReady?.headSha
-      && requiredNames.has(String(check?.name || '').trim().toLowerCase());
-  });
+  const boundCandidate = unified ? boundPrCandidate(workOrder) : null;
+  const verifiedGitHub = samePrBinding(boundCandidate, githubVerification) ? githubVerification : null;
+  const checkRuns = unified ? [] : reportedChecks;
   const failedChecks = checkRuns.filter((check) => {
     if (!check || typeof check !== 'object') return false;
     const status = String(check.status || '').trim().toLowerCase();
@@ -215,7 +234,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   });
   const structuredCiStatus = String(structured?.ciStatus || '').trim().toLowerCase();
   const structuredState = String(structured?.state || structured?.status || '').trim().toLowerCase();
-  let unifiedPendingRequired = false;
+  const unifiedPendingRequired = verifiedGitHub?.status === 'pending';
   if (unified) {
     if (!prReady) {
       blockers.push('Unified pre-merge delivery requires structured pr_ready evidence.');
@@ -225,39 +244,14 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
       if (prReady.prNumber && prReady.prNumberFromUrl && prReady.prNumber !== prReady.prNumberFromUrl) {
         blockers.push(`PR number #${prReady.prNumber} does not match prUrl #${prReady.prNumberFromUrl}.`);
       }
-      if (prReady.boundRepo && prReady.repoFromUrl && prReady.boundRepo.toLowerCase() !== prReady.repoFromUrl.toLowerCase()) {
-        blockers.push(`PR repository ${prReady.repoFromUrl} does not match bound repository ${prReady.boundRepo}.`);
+      if (!prReady.boundRepo || normalizeRepo(prReady.repoFromUrl) !== prReady.boundRepo || prReady.repo !== prReady.boundRepo) {
+        blockers.push('PR repository does not match the bound repository.');
       }
+      if (prReady.state !== 'pr_ready') blockers.push('Unified pre-merge delivery requires the pr_ready state.');
       if (!prReady.headSha) blockers.push('Unified pre-merge delivery requires a full 40-character headSha.');
       if (!prReady.riskTier) blockers.push('Unified pre-merge delivery requires a valid riskTier (L1/L2/L3).');
-      const passedNames = new Set();
-      const pendingNames = new Set();
-      for (const check of checkRuns) {
-        if (!check || typeof check !== 'object') continue;
-        const name = String(check.name || '').trim();
-        const status = String(check.status || '').trim().toLowerCase();
-        const conclusion = String(check.conclusion || '').trim().toLowerCase();
-        if (IN_FLIGHT_CI_STATUSES.has(status)) {
-          if (name) pendingNames.add(name.toLowerCase());
-        } else if (status === 'completed' && PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
-          if (name) passedNames.add(name.toLowerCase());
-        } else if (status !== 'completed') {
-          blockers.push(`CI check ${name || 'unknown'} has unrecognized status ${status || 'missing'}.`);
-        }
-      }
-      if (!requiredNames.size) {
-        blockers.push('Unified pre-merge delivery is missing required CI check names.');
-      } else if (checkRuns.length === 0) {
-        blockers.push('Unified pre-merge delivery is missing PR CI check runs for the exact head SHA.');
-      }
-      for (const reqName of prReady.requiredChecks) {
-        const key = reqName.toLowerCase();
-        if (passedNames.has(key)) continue;
-        if (pendingNames.has(key)) {
-          unifiedPendingRequired = true;
-        } else {
-          blockers.push(`Required CI check ${reqName} has not passed for headSha.`);
-        }
+      if (!unifiedPendingRequired && !hasPassingGitHubChecks(verifiedGitHub)) {
+        blockers.push(`Independent GitHub PR and CI check verification is required. ${verifiedGitHub?.reason || ''}`.trim());
       }
     }
   }
@@ -336,9 +330,10 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
         headSha: prReady.headSha,
         riskTier: prReady.riskTier,
         requiresHumanApproval: prReady.requiresHumanApproval,
-        requiredChecks: prReady.requiredChecks,
+        requiredChecks: PREMERGE_REQUIRED_CHECKS,
       },
     } : {}),
+    ...(hasPassingGitHubChecks(verifiedGitHub) ? { githubVerification: verifiedGitHub } : {}),
   };
 }
 
@@ -565,6 +560,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const host = offlineExecution ? null : selectVerifierHost({ workOrder, hosts, preferredHostId: smSession.hostId });
+  const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
+  const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
+  const observedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const now = new Date().toISOString();
   const claim = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
     if (preparationGuard && !preparationGuard(latest)) return { abort: true };
@@ -573,7 +571,11 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified') return { abort: true };
     const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
-    const precheck = runStage1DeterministicPrecheck({ ...latest, verificationHostSnapshot: hostSnapshot });
+    const currentCandidate = latest.status === 'completed' && !offlineExecution ? boundPrCandidate(latest) : null;
+    if (deliveryKey !== observedDeliveryKey || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))) {
+      return { abort: true };
+    }
+    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
@@ -922,21 +924,22 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
   if (['running', 'queued', 'retrying'].includes(workOrder.status)) {
     return { eligible: false, reason: 'work_order_active' };
   }
+  const existingMerge = workOrder.mergeState || null;
+  if (existingMerge?.status === 'stale_head') {
+    return { eligible: false, reason: 'stale_head' };
+  }
   const precheck = workOrder.verificationPrecheck || runStage1DeterministicPrecheck(workOrder);
   if (!precheck || precheck.inFlight || !precheck.passed) {
     return { eligible: false, reason: precheck?.inFlight ? 'ci_in_flight' : 'stage1_not_passed' };
   }
-  const prReady = precheck.prReady || normalizePrReadyEvidence(workOrder);
+  const prReady = verifiedPremergePr(workOrder);
+  if (!prReady) return { eligible: false, reason: 'github_premerge_unverified' };
   const currentHeadSha = normalizeFullSha(workOrder.headSha || prReady?.headSha || '');
   const prUrlOk = Boolean(prReady?.prUrl && PR_URL_RE.test(prReady.prUrl));
   if (!prReady || !prReady.prNumber || !prUrlOk || !prReady.repo || !currentHeadSha || !prReady.riskTier) {
     return { eligible: false, reason: 'invalid_pr_ready_evidence' };
   }
   if (prReady.headSha && prReady.headSha !== currentHeadSha) {
-    return { eligible: false, reason: 'stale_head' };
-  }
-  const existingMerge = workOrder.mergeState || null;
-  if (existingMerge?.status === 'stale_head') {
     return { eligible: false, reason: 'stale_head' };
   }
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
@@ -1191,7 +1194,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
 }
 
 module.exports = {
-  VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, normalizePrReadyEvidence, evaluatePremergeFindings,
+  VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, verifiedPremergePr, evaluatePremergeFindings,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

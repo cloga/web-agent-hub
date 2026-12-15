@@ -12,6 +12,36 @@ const sha = (value) => typeof value === 'string' && value.length === 40 && /^[a-
 const hasValue = (value) => value != null && value !== '';
 const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || value.status === 'pr_ready');
 
+function matchesExecutionReceipt(receipt, order, sessionId, turnId) {
+  if (!order?.workOrderId || !sessionId || !turnId || receipt.turnId !== turnId) return false;
+  const expected = { workOrderId: order.workOrderId, roomId: order.roomId, workOrderRoomId: order.roomId, sessionId, turnId };
+  return [receipt, receipt.deliveryBinding, receipt.backgroundWait?.deliveryBinding].every((binding) => binding == null
+    || (isObject(binding) && Object.entries(expected).every(([key, value]) => !Object.hasOwn(binding, key) || binding[key] === value)));
+}
+
+function isLegacyAssistantCompletion(receipt) {
+  // dsh-plugin-v0.2.89 (Copilot 0.2.91), shared/bridge.mjs:5004-5025, 4484-4490:
+  // the authenticated success POST carries assistant + durationMs; failure carries system + failed.
+  return receipt.role === 'assistant' && receipt.status == null && receipt.deliveryState == null
+    && receipt.executionState == null && receipt.backgroundWait == null && !receipt.workOrderWait
+    && Number.isInteger(receipt.durationMs) && receipt.durationMs >= 0 && receipt.durationMs <= 86400000
+    && (receipt.timedOut == null || receipt.timedOut === false) && !hasValue(receipt.error) && !hasValue(receipt.executionError);
+}
+
+function isTerminalExecutionReceipt(receipt) {
+  if ((receipt.role != null && !['assistant', 'system'].includes(receipt.role)) || receipt.workOrderWait
+    || receipt.backgroundWait != null || (receipt.executionState != null && !isObject(receipt.executionState))) return false;
+  const phases = [receipt.deliveryState, receipt.executionState?.phase].filter((value) => value != null);
+  if (new Set(phases).size > 1 || phases.some((phase) => !['has_result', 'failed', 'timed_out', 'failed_or_timed_out'].includes(phase))) {
+    return false;
+  }
+  if (['failed', 'timed_out', 'cancelled', 'stopped'].includes(receipt.status)
+    || phases.some((phase) => phase !== 'has_result')) return true;
+  return receipt.role !== 'system' && (isLegacyAssistantCompletion(receipt)
+    || ((receipt.status === 'completed' || receipt.status === 'blocked' || (receipt.status == null && phases.includes('has_result')))
+      && (receipt.timedOut == null || receipt.timedOut === false) && !hasValue(receipt.error) && !hasValue(receipt.executionError)));
+}
+
 function parseEvidenceJson(body) {
   let quoted = false;
   // Unicode line breaks are fence separators, but literal characters in JSON strings must survive.
@@ -129,22 +159,17 @@ function normalizeEvidence(value, boundRepo) {
   };
 }
 
-function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId, allowLegacyCompletion = false }) {
+function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId }) {
   const phases = [receipt.deliveryState, receipt.executionState?.phase];
   const completed = receipt.status === 'completed' || (receipt.status == null && phases.includes('has_result'));
-  // Older bridges POST the final assistant text without either completion marker.
-  const legacyCompletion = allowLegacyCompletion && receipt.status == null
-    && receipt.deliveryState == null && receipt.executionState == null;
-  if (!sessionId || !turnId || receipt.turnId !== turnId || receipt.role !== 'assistant'
+  const legacyCompletion = isLegacyAssistantCompletion(receipt);
+  if (!matchesExecutionReceipt(receipt, order, sessionId, turnId) || receipt.role !== 'assistant'
     || (!completed && !legacyCompletion) || (receipt.timedOut != null && receipt.timedOut !== false)
     || hasValue(receipt.error) || hasValue(receipt.executionError)
     || hasValue(receipt.backgroundWait) || receipt.workOrderWait === true
     || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
   const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
   const binding = receipt.deliveryBinding;
-  if (binding != null && (!isObject(binding) || [
-    ['workOrderId', order.workOrderId], ['roomId', order.roomId], ['sessionId', sessionId], ['turnId', turnId],
-  ].some(([key, expected]) => hasValue(binding[key]) && binding[key] !== expected))) return null;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
   if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
   const fromText = textEvidence(sources);
@@ -190,4 +215,4 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId, a
   };
 }
 
-module.exports = { extractWorkOrderDeliveryEvidence, WORK_ORDER_BLOCKED_RE };
+module.exports = { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE };

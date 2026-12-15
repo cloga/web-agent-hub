@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -80,6 +81,18 @@ function makeUnifiedOrder(overrides = {}) {
     verificationHistory: [],
     ...overrides,
   };
+}
+
+function githubVerification(headSha = SHA_A, status = 'passed') {
+  return {
+    repo: 'cloga/web-agent-hub', prNumber: 145, headSha, status, runId: 123,
+    checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha, status: 'completed', conclusion: 'success' })),
+  };
+}
+
+function passingStage1(overrides) {
+  const order = makeUnifiedOrder(overrides);
+  return verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(order.headSha) });
 }
 
 test('strategy negotiation: enables hub_unified_premerge only for capable Super Master non-readonly work orders', () => {
@@ -258,106 +271,21 @@ for (const [supportsCas, adapterType] of [[true, 'copilot-cli'], [false, 'dsh']]
 }
 
 test('Stage-1 precheck for hub_unified_premerge enforces exact-SHA PR CI fail-closed and preserves in_flight', () => {
-  const passing = verifier.runStage1DeterministicPrecheck(makeUnifiedOrder(), {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  });
+  const passing = passingStage1();
   assert.equal(passing.passed, true);
   assert.equal(passing.inFlight, false);
   assert.equal(passing.prReady?.prNumber, 145);
   assert.equal(passing.prReady?.headSha, SHA_A);
-
-  // Pending CI stays in_flight (no rejection budget consumed)
-  const pendingOrder = makeUnifiedOrder({
-    deliveryEvidence: {
-      state: 'pr_ready',
-      prNumber: 145,
-      prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
-      headSha: SHA_A,
-      riskTier: 'L2',
-      checkRuns: [
-        { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: 'success', headSha: SHA_A },
-        { name: 'Web Mobile + Guardrails', status: 'in_progress', conclusion: '', headSha: SHA_A },
-      ],
-      requiredChecks: ['API + Adapter Unit Tests', 'Web Mobile + Guardrails'],
-    },
-  });
-  const pendingRes = verifier.runStage1DeterministicPrecheck(pendingOrder, {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  });
-  assert.equal(pendingRes.inFlight, true);
-  assert.equal(pendingRes.passed, false);
-
-  // completed without passing conclusion must fail closed
-  const completedNoConclusion = makeUnifiedOrder({
-    deliveryEvidence: {
-      state: 'pr_ready',
-      prNumber: 145,
-      prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
-      headSha: SHA_A,
-      riskTier: 'L2',
-      requiredChecks: ['API + Adapter Unit Tests'],
-      checkRuns: [
-        { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: '', headSha: SHA_A },
-      ],
-    },
-  });
-  const noConclusionRes = verifier.runStage1DeterministicPrecheck(completedNoConclusion, {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  });
-  assert.equal(noConclusionRes.passed, false);
-  assert.equal(noConclusionRes.inFlight, false);
-
-  // CI check bound to different headSha fails closed
-  const wrongShaCheck = makeUnifiedOrder({
-    deliveryEvidence: {
-      state: 'pr_ready',
-      prNumber: 145,
-      prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
-      headSha: SHA_A,
-      riskTier: 'L2',
-      requiredChecks: ['API + Adapter Unit Tests'],
-      checkRuns: [
-        { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: 'success', headSha: SHA_B },
-      ],
-    },
-  });
-  const wrongShaRes = verifier.runStage1DeterministicPrecheck(wrongShaCheck, {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  });
-  assert.equal(wrongShaRes.passed, false);
-  assert.ok(wrongShaRes.blockers.some((b) => /head SHA/i.test(b)));
-
-  // Missing checkRuns fails closed
-  const missingChecks = makeUnifiedOrder({
-    deliveryEvidence: {
-      state: 'pr_ready',
-      prNumber: 145,
-      prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
-      headSha: SHA_A,
-      riskTier: 'L2',
-      requiredChecks: ['API + Adapter Unit Tests'],
-      checkRuns: [],
-    },
-  });
-  assert.equal(verifier.runStage1DeterministicPrecheck(missingChecks, {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  }).passed, false);
-
-  // Cross-repo PR URL fails closed
-  const wrongRepo = makeUnifiedOrder({
-    deliveryEvidence: {
-      state: 'pr_ready',
-      prNumber: 145,
-      prUrl: 'https://github.com/evil/other-repo/pull/145',
-      headSha: SHA_A,
-      riskTier: 'L2',
-      requiredChecks: ['API'],
-      checkRuns: [{ name: 'API', status: 'completed', conclusion: 'success', headSha: SHA_A }],
-    },
-  });
-  assert.equal(verifier.runStage1DeterministicPrecheck(wrongRepo, {
-    hostSnapshot: [{ hostId: 'host-a', online: true }],
-  }).passed, false);
+  const order = makeUnifiedOrder();
+  const pending = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(SHA_A, 'pending') });
+  assert.equal(pending.inFlight, true);
+  assert.equal(pending.passed, false);
+  const stale = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(SHA_B) });
+  assert.equal(stale.passed, false);
+  assert.equal(stale.inFlight, false);
+  order.deliveryEvidence.prUrl = 'https://github.com/other/project/pull/145';
+  const crossRepo = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() });
+  assert.match(crossRepo.shortCircuitReason, /bound repository/);
 });
 
 test('Stage-1 rejects explicit CI failure while an exact-head required check is queued', () => {
@@ -366,7 +294,7 @@ test('Stage-1 rejects explicit CI failure while an exact-head required check is 
   evidence.checkRuns[0] = { ...evidence.checkRuns[0], status: 'queued', conclusion: '' };
   for (const status of ['failure', 'error', 'cancelled', 'timed_out']) {
     evidence.ciStatus = status;
-    const result = verifier.runStage1DeterministicPrecheck(order);
+    const result = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(SHA_A, 'pending') });
     assert.equal(result.passed, false);
     assert.equal(result.inFlight, false, status);
     assert.match(result.shortCircuitReason, new RegExp(`Structured CI status reports ${status}`));
@@ -386,7 +314,7 @@ test('Stage-1 does not wait for CI after an explicit test or terminal order fail
       order.deliveryEvidence.checkRuns[0] = {
         ...order.deliveryEvidence.checkRuns[0], status: 'queued', conclusion: '',
       };
-      const result = verifier.runStage1DeterministicPrecheck(order);
+      const result = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(SHA_A, 'pending') });
       assert.equal(result.passed, false);
       assert.equal(result.inFlight, false);
       assert.match(result.shortCircuitReason, reason);
@@ -394,7 +322,7 @@ test('Stage-1 does not wait for CI after an explicit test or terminal order fail
   }
 });
 
-test('Stage-1 considers only required checks bound to the delivered SHA', () => {
+test('Stage-1 uses the fixed required checks, independent of check names reported by the model', () => {
   const order = makeUnifiedOrder();
   const evidence = order.deliveryEvidence;
   evidence.ciStatus = 'queued';
@@ -403,30 +331,16 @@ test('Stage-1 considers only required checks bound to the delivered SHA', () => 
     { name: 'Optional failure', status: 'completed', conclusion: 'failure', headSha: SHA_A },
     { ...evidence.checkRuns[0], status: 'in_progress', conclusion: '', headSha: SHA_B },
   );
-  const result = verifier.runStage1DeterministicPrecheck(order);
+  const trusted = githubVerification();
+  const result = verifier.runStage1DeterministicPrecheck(order, { githubVerification: trusted });
   assert.equal(result.inFlight, false);
   assert.equal(result.passed, true, result.blockers.join('\n'));
 
-  evidence.checkRuns[0] = { ...evidence.checkRuns[0], headSha: undefined };
-  const missingSha = verifier.runStage1DeterministicPrecheck(order);
-  assert.equal(missingSha.inFlight, false);
-  assert.equal(missingSha.passed, false);
-  assert.match(missingSha.blockers.join('\n'), /has not passed for headSha/);
-});
-
-test('Stage-1 requires nonempty named required checks instead of any passing check', () => {
-  const order = makeUnifiedOrder();
-  order.deliveryEvidence.checkRuns = [
-    { name: 'Optional', status: 'completed', conclusion: 'success', headSha: SHA_A },
-    { name: 'API + Adapter Unit Tests', status: 'completed', conclusion: 'success', headSha: SHA_B },
-  ];
-  for (const requiredChecks of [undefined, [], [' ', 42]]) {
-    order.deliveryEvidence.requiredChecks = requiredChecks;
-    const result = verifier.runStage1DeterministicPrecheck(order);
-    assert.equal(result.passed, false);
-    assert.equal(result.inFlight, false);
-    assert.match(result.blockers.join('\n'), /required CI check names/);
-  }
+  trusted.checkRuns.pop();
+  const incomplete = verifier.runStage1DeterministicPrecheck(order, { githubVerification: trusted });
+  assert.equal(incomplete.passed, false);
+  assert.equal(incomplete.inFlight, false);
+  assert.match(incomplete.shortCircuitReason, /Independent GitHub/);
 });
 
 test('P0/P1/P2 findings grading blocks on P0/P1 and allows advisory-only P2', () => {
@@ -448,9 +362,7 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
   const store = new storeModule.MemoryStore();
   const baseOrder = makeUnifiedOrder({
     verificationStatus: 'verified',
-    verificationPrecheck: verifier.runStage1DeterministicPrecheck(makeUnifiedOrder(), {
-      hostSnapshot: [{ hostId: 'host-a', online: true }],
-    }),
+    verificationPrecheck: passingStage1(),
     verificationHistory: [{
       verdict: 'verified',
       isolatedVerifier: true,
@@ -467,6 +379,8 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
     return { sent: true };
   };
   const hosts = [makeCapableHost('host-a', 'copilot-cli')];
+  const { githubVerification: _untrusted, ...unverifiedPrecheck } = baseOrder.verificationPrecheck;
+  assert.equal(verifier.planHostPrMerge({ ...baseOrder, verificationPrecheck: unverifiedPrecheck }).reason, 'github_premerge_unverified');
 
   // First dispatch succeeds with zero LLM turns
   const first = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts, send });
@@ -510,9 +424,7 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
     workOrderId: 'wo_drifted',
     headSha: SHA_B,
     deliveryEvidence: { ...baseOrder.deliveryEvidence, headSha: SHA_B },
-    verificationPrecheck: verifier.runStage1DeterministicPrecheck(makeUnifiedOrder({ headSha: SHA_B }), {
-      hostSnapshot: [{ hostId: 'host-a', online: true }],
-    }),
+    verificationPrecheck: passingStage1({ headSha: SHA_B }),
   };
   const driftPlan = verifier.planHostPrMerge(driftedOrder);
   assert.equal(driftPlan.eligible, false);
@@ -524,9 +436,7 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
     workOrderId: 'wo_l3',
     riskTier: 'L3',
     deliveryEvidence: { ...baseOrder.deliveryEvidence, riskTier: 'L3', requiresHumanApproval: true },
-    verificationPrecheck: verifier.runStage1DeterministicPrecheck(makeUnifiedOrder({ riskTier: 'L3' }), {
-      hostSnapshot: [{ hostId: 'host-a', online: true }],
-    }),
+    verificationPrecheck: passingStage1({ riskTier: 'L3' }),
   };
   const l3NoApproval = verifier.planHostPrMerge(l3Order);
   assert.equal(l3NoApproval.eligible, false);
@@ -603,9 +513,7 @@ test('recordHostPrMergeResult invalidates L3 approval on STALE_HEAD and rejects 
 test('non-isolated verified work order cannot pass planHostPrMerge without independent isolated review', () => {
   const nonIsolatedOrder = makeUnifiedOrder({
     verificationStatus: 'verified',
-    verificationPrecheck: verifier.runStage1DeterministicPrecheck(makeUnifiedOrder(), {
-      hostSnapshot: [{ hostId: 'host-a', online: true }],
-    }),
+    verificationPrecheck: passingStage1(),
     mergeState: {
       status: 'merge_eligible',
       repo: 'cloga/web-agent-hub',
