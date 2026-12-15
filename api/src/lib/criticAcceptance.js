@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { readInternalDesignReview } = require('./superMaster');
+const { readInternalDesignReview, evaluateStrictVerificationGate } = require('./superMaster');
 const { latestDeliveryAppend } = require('./workOrders');
 
 const MAX_PROGRESS_CHECKPOINTS = 5;
@@ -296,6 +296,51 @@ function isDiagnosticPrecheckCurrent(workOrder, { currentHeadSha = '', currentDe
   return true;
 }
 
+// Only an explicitly introduced, delimited example is non-asserting. Never drop
+// the rest of the line: a real failure or admission may follow the example.
+function withoutReviewExamples(text) {
+  return text.replace(/(?:\b(?:counterexample|example)|反例|示例)[ \t]*[:：][ \t]*(?:`[^`\r\n]*`|"[^"\r\n]*"|'[^'\r\n]*'|“[^”\r\n]*”|「[^」\r\n]*」)/gi, ' ');
+}
+
+// Canonical request fields; text-only reporters can put the same object on a
+// leading reviewEvidence: JSON line immediately after the optional verdict.
+function readCriticEvidence(report) {
+  const missing = new Set();
+  function collect(fields) {
+    if (Object.hasOwn(fields, 'evidenceComplete') && fields.evidenceComplete !== true) missing.add('evidenceComplete');
+    if (!Object.hasOwn(fields, 'missingEvidence')) return;
+    if (!Array.isArray(fields.missingEvidence)) { missing.add('missingEvidence'); return; }
+    for (const item of fields.missingEvidence) {
+      missing.add(typeof item === 'string' && item.trim() ? item.trim() : 'missingEvidence');
+    }
+  }
+  collect(report);
+  const raw = String(report.evidence || '').trim();
+  const body = raw.replace(/^VERDICT:[ \t]*PASS[ \t]*(?:\r?\n|$)/i, '');
+  const header = /^reviewEvidence:[ \t]*([^\r\n]*)(?:\r?\n|$)/i.exec(body);
+  if (header) {
+    try {
+      const fields = JSON.parse(header[1]);
+      if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw new TypeError();
+      collect(fields);
+    } catch { missing.add('reviewEvidence'); }
+  }
+  const evidence = body.slice(header?.[0].length || 0);
+  const claims = withoutReviewExamples(evidence);
+  // Legacy reports: look for an admission about the artifact, not the mere
+  // presence of words like "missing" somewhere in a paragraph about the diff.
+  const admissions = [
+    /\b(?:cannot|can't|could not|couldn't|unable to|did not|didn't|have not|haven't|never)\s+(?:read|see|view|inspect|review|verify|check|access)\s+(?:(?:the|actual|exact-head|required|PR)\s+)*[`"']?(diff|CI)\b/gi,
+    /\b(diff|CI)\s+(?:(?:is|was|were|has been)\s+)?(?:missing|unavailable|unverified|not (?:been )?(?:read|inspected|reviewed|verified|checked))\b/gi,
+    /(?:未(?:能)?|没有|无法)(?:查看|读取|检视|审查|验证|检查|核验)\s*(?:实际|本次|该)?\s*[`"']?(diff|CI)/gi,
+    /(?:^|[.;!。；\n])\s*(?:missing|缺少|缺失)\s*(?:the\s+)?(diff|CI)(?=[\s.;!。；，,]|$)/gi,
+  ];
+  for (const pattern of admissions) {
+    for (const [, artifact] of claims.matchAll(pattern)) missing.add(artifact.toLowerCase());
+  }
+  return { missingEvidence: [...missing], evidence, hasHeader: body !== raw || Boolean(header) };
+}
+
 function evidenceIndicatesGateFailure(evidence, workOrder, {
   currentHeadSha = '', currentDeliveryKey = '', missingInputsReported = false,
 } = {}) {
@@ -366,7 +411,8 @@ function readEvidenceSeverityMarker(evidence) {
 function evaluateCriticSeverity({ verdict, evidence, severity, findings, workOrder, missingInputsReported = false } = {}) {
   const rawFindings = Array.isArray(findings) ? findings.map(normalizeCriticFinding).filter(Boolean) : [];
   const declaredSeverity = normalizeSeverityLevel(severity) || readEvidenceSeverityMarker(evidence);
-  const gateFailureDetected = evidenceIndicatesGateFailure(evidence, workOrder, { missingInputsReported });
+  const gateFailureDetected = evidenceIndicatesGateFailure(verdict === 'verified'
+    ? withoutReviewExamples(String(evidence || '')) : evidence, workOrder, { missingInputsReported });
 
   const normalizedFindings = [...rawFindings];
   if (declaredSeverity && !normalizedFindings.some((f) => severityRank(f.severity) <= severityRank(declaredSeverity))) {
@@ -664,6 +710,19 @@ function validateDeliveryBindingMatch({
     }
   }
 
+  // This is the verify request boundary that receives the original structured
+  // body. A completeness declaration can veto a PASS, never grant one.
+  if (String(body.verdict || '').trim().toLowerCase() === 'verified') {
+    const { missingEvidence, evidence, hasHeader } = readCriticEvidence(body);
+    if (missingEvidence.length) return { allowed: false, status: 409, code: 'CRITIC_EVIDENCE_INCOMPLETE',
+      error: 'Critic review is missing required evidence.', missingEvidence };
+    if (hasHeader) {
+      // The verdict word PASS and JSON metadata are not verification anchors.
+      const gate = evaluateStrictVerificationGate({ policy: { verificationMode: 'strict' }, workOrder,
+        verdict: 'verified', evidence, isSuperMasterSession: true });
+      if (!gate.allowed) return gate;
+    }
+  }
   return { allowed: true };
 }
 
@@ -714,6 +773,9 @@ function evaluateTrustedCriticEvidenceReuse({
     || String(candidateEvidence.verdict || '').trim().toUpperCase() !== 'PASS') {
     return deny('UNTRUSTED_EVIDENCE', 'Critic evidence must be trusted, isolated readonly, and VERDICT: PASS.');
   }
+
+  const { missingEvidence } = readCriticEvidence(candidateEvidence);
+  if (missingEvidence.length) return { ...deny('CRITIC_EVIDENCE_INCOMPLETE', 'Critic review is incomplete.'), missingEvidence };
 
   const normalizedRisk = String(riskTier || 'L2').trim().toUpperCase();
   const normalizedChanged = (Array.isArray(changedFiles) ? changedFiles : []).map(normalizePath).filter(Boolean);

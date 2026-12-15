@@ -253,6 +253,56 @@ test('critic severity: P0/P1 blocks verified, pure P2 does not hard-block or aut
   assert.equal(gateFailDowngradeAttempt.effectiveSeverity, 'P0');
 });
 
+test('verified reports: structured gaps and actual omissions block; examples and negative findings do not', async (t) => {
+  const { store, smSession, workOrder } = await createIntegrationFixture(t);
+  await store.saveSuperMasterPolicy('owner', { parallelVerification: false, verificationMode: 'strict' });
+  const params = { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId };
+  await store.mutateWorkOrder(params.sessionId, params.workOrderId, () => ({ patch: { status: 'completed' } }));
+  const anchor = `Reviewed ${SHA_A}; 5/5 checks passed.`;
+  const verify = (evidence, fields = {}) => sessions.handleVerifyWorkOrder(makeReq({
+    params, headers: { cookie: ownerCookie() }, body: { verdict: 'verified', evidence, ...fields },
+  }));
+  for (const [evidence, fields, missing] of [
+    [anchor, { evidenceComplete: true, missingEvidence: ['diff', 'ci'] }, ['diff', 'ci']],
+    [anchor, { evidenceComplete: false }, ['evidenceComplete']],
+    [anchor, { missingEvidence: 'diff' }, ['missingEvidence']],
+    [`VERDICT: PASS\nreviewEvidence: {"missingEvidence":["job log"]}\n${anchor}`, {}, ['job log']],
+    [`reviewEvidence: {bad json}\n${anchor}`, {}, ['reviewEvidence']],
+    [`${anchor} Missing diff.`, {}, ['diff']],
+    [`${anchor} I could not inspect the actual diff.`, {}, ['diff']],
+    [`${anchor} 未核验 CI。`, { evidenceComplete: true }, ['ci']],
+    [`${anchor} Example: "missing diff"; CI was not verified.`, {}, ['ci']],
+  ]) {
+    const res = await verify(evidence, fields);
+    assert.equal(res.status, 409, evidence);
+    assert.equal(res.jsonBody.code, 'CRITIC_EVIDENCE_INCOMPLETE');
+    assert.deepEqual(res.jsonBody.missingEvidence, missing);
+  }
+  assert.equal((await verify('Reviewed without an independently checkable reference')).jsonBody.code,
+    'STRICT_VERIFICATION_EVIDENCE_INSUFFICIENT');
+  assert.equal((await verify('VERDICT: PASS\nreviewEvidence: {"evidenceComplete":true}\nNo supporting references provided')).jsonBody.code,
+    'STRICT_VERIFICATION_EVIDENCE_INSUFFICIENT');
+  assert.equal((await verify(`${anchor} Example: "CI failed"; CI failed on api-unit.`)).jsonBody.effectiveSeverity, 'P0');
+  const ok = await verify(`VERDICT: PASS\n${anchor} 未发现缺失，无需补充。反例：“missing diff”；example: \`CI failed\`.`,
+    { missingEvidence: [], evidenceComplete: true });
+  assert.equal(ok.status, 200);
+});
+
+test('a quoted failure example is not an observed gate failure', () => {
+  assert.equal(evaluateCriticSeverity({ verdict: 'verified',
+    evidence: `VERDICT: PASS\n${SHA_A}; 5/5 passed. 反例：\`CI failed\`。无需补充。`,
+  }).allowed, true);
+});
+
+test('a trusted PASS cannot be reused when the report declares missing evidence', () => {
+  const candidateEvidence = { trusted: true, isolatedReadonly: true, verdict: 'PASS', headSha: SHA_A,
+    criteriaDigest: computeCriteriaDigest([]), coveredPaths: ['api/test/'], missingEvidence: ['diff'] };
+  const result = evaluateTrustedCriticEvidenceReuse({ candidateEvidence, workOrder: {}, currentHeadSha: SHA_A,
+    changedFiles: ['api/test/example.js'] });
+  assert.equal(result.reusable, false);
+  assert.deepEqual(result.missingEvidence, ['diff']);
+});
+
 test('progress-aware budget: max 5 non-rejection checkpoints with new objective evidence, dedupes repeats, rejects no-progress', () => {
   assert.equal(MAX_PROGRESS_CHECKPOINTS, 5);
   let state = null;
