@@ -42,6 +42,7 @@ const {
 } = require('./superMasterSessions');
 const {
   VERIFIER_ROLE,
+  MISSING_REVIEW_INPUTS_MARKER,
   normalizeFullSha,
   isUnifiedPremergeOrder,
   verifiedPremergePr,
@@ -1052,12 +1053,15 @@ function createSuperMasterVerificationHandlers({
         allowHeadAdvance: false,
       });
       if (!bindingCheck.allowed) return { abort: true, result: { strictGate: bindingCheck } };
+      const missingInputsReported = rawVerdict === 'rejected' && Boolean(actor.verifierSession)
+        && evidence.startsWith(`${MISSING_REVIEW_INPUTS_MARKER} `);
       const severityEval = evaluateCriticSeverity({
         verdict: rawVerdict,
         evidence,
         severity: body.severity,
         findings: body.findings,
         workOrder: latest,
+        missingInputsReported,
       });
       if (!severityEval.allowed) return { abort: true, result: { strictGate: severityEval } };
       let directoryEvidence = {};
@@ -1095,11 +1099,14 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
+      const missingReviewInputs = missingInputsReported
+        && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
+      const reviewedRejection = rawVerdict === 'rejected' && !missingReviewInputs;
       const prevAttempts = Number(latest.verificationAttempts || 0);
       let nextAttempts = prevAttempts;
       let effectiveVerdict = rawVerdict;
       let escalatedByCircuitBreaker = false;
-      const internalDesignReview = rawVerdict === 'rejected' ? readInternalDesignReview(evidence) : null;
+      const internalDesignReview = reviewedRejection ? readInternalDesignReview(evidence) : null;
       let boundedPivot = false;
       let rootPivot = latest.boundedPivot;
       if (rawVerdict === 'rejected' && internalDesignReview) {
@@ -1139,7 +1146,7 @@ function createSuperMasterVerificationHandlers({
           } else rootPivot = pivot;
         }
       }
-      if (rawVerdict === 'rejected') {
+      if (reviewedRejection) {
         nextAttempts = prevAttempts + 1;
         if (nextAttempts >= MAX_VERIFICATION_REJECTIONS && !boundedPivot) {
           effectiveVerdict = 'escalated';
@@ -1239,7 +1246,7 @@ function createSuperMasterVerificationHandlers({
               ? `[Bounded Pivot 1/1] Replace the internal design: ${internalDesignReview.alternative}\nPreserve all five lossless invariants; full local/cloud tests and independent readonly Critic VERDICT: PASS are required before delivery.\n${evidence}`
               : evidence,
           } : {}),
-          verificationHistory: [...(latest.verificationHistory || []), {
+          verificationHistory: missingReviewInputs ? (latest.verificationHistory || []) : [...(latest.verificationHistory || []), {
             verdict: unifiedNeedsL3Approval ? 'verified' : effectiveVerdict,
             evidence: evidence.slice(0, 600), attempt: nextAttempts,
             verificationRunId: latest.verificationRunId || '', at: nowIso,
