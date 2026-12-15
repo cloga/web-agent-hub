@@ -278,13 +278,32 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
         && (typeof git.canGitPush === 'boolean' ? git.canGitPush : git.pushHealth === 'ok');
       const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
       const binding = resolveGithubBindingForRepo(githubConfig, git.repo);
-      const profileReady = binding ? hb?.githubAuth?.profiles?.some((profile) =>
+      const profileReady = binding ? hb?.githubAuth?.cliAvailable === true && hb.githubAuth.profiles?.some((profile) =>
         profile.profileId === binding.profileId && profile.status === 'authenticated'
         && profile.login?.toLowerCase() === owner) === true : git.githubProfileReady !== false;
+      if (binding) git.githubProfileReady = profileReady;
+      const probes = controlPlane?.probes;
+      const profileProbe = binding ? probes?.githubApi?.profiles?.[binding.profileId] : null;
+      const failed = probes?.spawnPipe?.ok === false ? probes.spawnPipe
+        : probes?.githubApi?.ok === false ? probes.githubApi
+          : profileProbe?.ok === false ? profileProbe : null;
       git.canCreatePr = controlPlane?.canCreatePr === true && Boolean(owner)
         && git.remoteHost === 'github.com'
-        && profileReady
-        && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner);
+        && profileReady && !failed
+        && (Boolean(binding) || ((!probes || ws.git.canCreatePr !== false)
+          && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner)));
+      if (git.remoteHost === 'github.com' && git.pushTransport === 'https' && git.pushHealth !== 'blocked') {
+        if (failed || !profileReady) {
+          git.pushHealth = 'warning';
+          git.pushHealthReason = failed ? failed.reason || 'host_probe_failed' : 'github_profile_not_authenticated';
+          git.canGitPush = false;
+        } else if (binding && git.pushHealth === 'warning'
+          && git.pushHealthReason === 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻') {
+          git.pushHealth = 'ok';
+          git.canGitPush = true;
+          delete git.pushHealthReason;
+        }
+      }
       const reasons = (git.pushHealthReason || '').split('; ').filter((r) => r && r !== 'ssh_push_only_no_gh_pr');
       if (githubSsh && git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
       if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
@@ -315,7 +334,11 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     workspaceTree: filteredTree,
     mcpServers,
     scheduledTasks,
-    controlPlane,
+    controlPlane: member?.role !== ROLES.OWNER && controlPlane?.probes?.githubApi?.profiles
+      ? { ...controlPlane, probes: { ...controlPlane.probes, githubApi: {
+        ok: controlPlane.probes.githubApi.ok,
+        ...(controlPlane.probes.githubApi.reason ? { reason: controlPlane.probes.githubApi.reason } : {}),
+      } } } : controlPlane,
     roles: Array.isArray(node?.roles) ? node.roles : [],
     mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
     capabilities: {

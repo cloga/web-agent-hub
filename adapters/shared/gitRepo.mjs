@@ -261,6 +261,7 @@ async function detectGhAuthUser(execFileSyncImpl, { timeoutMs = 1000, cacheTtlMs
   if (useSharedCache && ghAuthCache.ts > 0 && (now - ghAuthCache.ts) < cacheTtlMs) {
     return ghAuthCache.value;
   }
+
   if (useSharedCache && ghAuthInflight) {
     return ghAuthInflight;
   }
@@ -297,6 +298,26 @@ async function detectGhAuthUser(execFileSyncImpl, { timeoutMs = 1000, cacheTtlMs
     return await task;
   } finally {
     if (ghAuthInflight === task) ghAuthInflight = null;
+  }
+}
+
+const GH_HTTPS_AUTH_WARNING = 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻';
+
+export function applyGitHubHttpsReadiness(git, { profileId, profileReady, probes } = {}) {
+  if (git.remoteHost !== 'github.com' || git.pushTransport !== 'https' || git.pushHealth === 'blocked') return;
+  const githubApi = profileId && profileId !== 'default' ? probes?.githubApi?.profiles?.[profileId] : null;
+  const failed = probes?.spawnPipe?.ok === false ? probes.spawnPipe
+    : probes?.githubApi?.ok === false ? probes.githubApi
+      : githubApi?.ok === false ? githubApi : null;
+  if (failed || profileReady === false) {
+    git.pushHealth = 'warning';
+    git.pushHealthReason = failed ? failed.reason || 'host_probe_failed' : 'github_profile_not_authenticated';
+    git.canGitPush = false;
+    git.canCreatePr = false;
+  } else if (profileReady === true && git.pushHealth === 'warning' && git.pushHealthReason === GH_HTTPS_AUTH_WARNING) {
+    git.pushHealth = 'ok';
+    git.canGitPush = true;
+    delete git.pushHealthReason;
   }
 }
 
@@ -596,7 +617,7 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealthReason = '无法确认推送远端可用性';
     } else if (githubWebPush && !ghUser) {
       pushHealth = 'warning';
-      pushHealthReason = 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻';
+      pushHealthReason = GH_HTTPS_AUTH_WARNING;
     } else if (webPush && !githubWebPush && classifyPushUrl(remoteUrl) === 'ssh') {
       pushHealth = 'warning';
       pushHealthReason = '拉取使用 SSH，无法确认 HTTP(S) 推送凭据';

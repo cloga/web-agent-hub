@@ -53,6 +53,44 @@ async function start(store, body = {}, memberId = 'owner') {
 }
 const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
 
+test('heartbeat probes are bounded and the bound HTTPS profile clears only the global gh auth warning', async (t) => {
+  const { store } = setup(t);
+  const githubConfig = { bindings: { 'octocat/repo': { profileId: 'work' } } };
+  const checkedAt = new Date().toISOString();
+  const legacy = 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻';
+  const cleanProbes = { checkedAt, spawnPipe: { ok: true }, playwrightBrowser: { ok: false, reason: 'browser_binary_missing' },
+    githubApi: { ok: true, profiles: { default: { ok: false, reason: 'github_unauthorized' }, work: { ok: true } } } };
+  for (const [probes, status, expected, extraGit] of [
+    [undefined, 'authenticated', undefined],
+    [cleanProbes, 'authenticated', undefined],
+    [{ ...cleanProbes, githubApi: { ok: true, reason: 'rate_limited' } }, 'authenticated', undefined],
+    [{ ...cleanProbes, spawnPipe: { ok: false, reason: 'spawn_eperm' } }, 'authenticated', 'spawn_eperm'],
+    [{ ...cleanProbes, githubApi: { ok: false, reason: 'github_dns_failed' } }, 'authenticated', 'github_dns_failed'],
+    [{ ...cleanProbes, githubApi: { ok: true, profiles: { work: { ok: false, reason: 'github_unauthorized' } } } },
+      'authenticated', 'github_unauthorized'],
+    [cleanProbes, 'auth_required', 'github_profile_not_authenticated'],
+    [cleanProbes, 'authenticated', 'proxy_rewrite', { pushHealth: 'blocked', pushHealthReason: 'proxy_rewrite' }],
+  ]) {
+    const response = await handleHostHeartbeat(hostRequest({
+      githubAuth: { cliAvailable: true, profiles: [{ ...profile(), status }] },
+      controlPlane: { ghPrOwners: ['octocat'], canCreatePr: true, ...(probes ? { probes: {
+        ...probes, unknown: 'do not persist', githubApi: { ...probes.githubApi, token: 'do not persist',
+          ...(probes.githubApi.profiles ? { profiles: { ...probes.githubApi.profiles, ghp_secret: { ok: true } } } : {}) },
+      } } : {}) },
+      workspaceTree: [{ workspaceId: 'repo', git: { repo: 'octocat/repo', remoteHost: 'github.com',
+        pushTransport: 'https', pushHealth: 'warning', canGitPush: false, pushHealthReason: legacy, ...extraGit } }],
+    }));
+    assert.equal(response.status, 200);
+    const hb = await store.getHost('pc');
+    assert.deepEqual(hb.controlPlane.probes, probes);
+    const { git } = mergeAgentWithHeartbeat(null, hb, Date.now(), { role: 'owner' }, githubConfig).workspaceTree[0];
+    assert.equal(git.pushHealth, extraGit?.pushHealth || (expected ? 'warning' : 'ok'));
+    assert.equal(git.canGitPush, !expected);
+    assert.equal(git.pushHealthReason, expected);
+    if (!extraGit) assert.equal(git.canCreatePr, !expected);
+  }
+});
+
 test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
   setup(t);
   for (const handler of [handlers.handleGetGithubConfig, handlers.handlePutGithubBindings, handlers.handleGithubLogin,

@@ -147,7 +147,7 @@ export function resolveMemberWorkspace(workspaceKey, workspacesMap = {}, baseRoo
     return path.resolve(explicit);
   }
   if (!baseRoot) {
-    throw new Error(`No workspace configured for member "${key}".`);
+    throw Object.assign(new Error(`No workspace configured for member "${key}".`), { code: 'ENOENT' });
   }
   const rootResolved = path.resolve(baseRoot);
   const candidate = path.resolve(rootResolved, key);
@@ -190,13 +190,16 @@ export function validateRequestedWorkspacePath(requestedPath, { role = 'family',
     throw new Error('无效的工作目录路径。');
   }
   const resolved = path.resolve(raw);
-  if (!fs.existsSync(resolved)) {
-    throw new Error(`指定的工作目录不存在：${resolved}`);
+  let realPath;
+  try {
+    realPath = fs.realpathSync(resolved);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    throw Object.assign(new Error(`指定的工作目录不存在：${resolved}`), { code: 'ENOENT' });
   }
-  const realPath = fs.realpathSync(resolved);
   const stat = fs.statSync(realPath);
   if (!stat.isDirectory()) {
-    throw new Error(`指定路径不是文件夹：${realPath}`);
+    throw Object.assign(new Error(`指定路径不是文件夹：${realPath}`), { code: 'ENOTDIR' });
   }
   if (isSensitiveWorkspacePath(realPath)) {
     throw new Error(`安全策略拦截：禁止将系统或凭据目录设为工作区（${realPath}）。`);

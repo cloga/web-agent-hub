@@ -4,6 +4,7 @@ const { sanitizeId } = require('./protocol');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
 const { askElapsed } = require('./superMasterSourceAttempt');
+const { sanitizeHostProbes } = require('./store');
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
@@ -832,6 +833,8 @@ function normalizeEscalationMeta({ blockerCategory, checkedControlPlanes, whyNot
 function normalizeControlPlaneTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const telemetry = {};
+  const probes = sanitizeHostProbes(raw.probes);
+  if (probes) telemetry.probes = probes;
   const tools = raw.toolchains;
   if (tools && typeof tools === 'object' && !Array.isArray(tools)) {
     const toolchains = {};
@@ -857,6 +860,9 @@ function normalizeControlPlaneTelemetry(raw) {
   } else if (/^auth:/.test(telemetry.toolchains?.gh || '')) {
     telemetry.ghPrOwners = [telemetry.toolchains.gh.slice(5)];
     telemetry.canCreatePr = raw.canCreatePr !== false;
+  }
+  if (telemetry.canCreatePr && (probes?.spawnPipe?.ok === false || probes?.githubApi?.ok === false)) {
+    telemetry.canCreatePr = false;
   }
   if (['http-release', 'local-checkout'].includes(raw.runtimeMode)) telemetry.runtimeMode = raw.runtimeMode;
   if (typeof raw.autoUpdateEnabled === 'boolean') telemetry.autoUpdateEnabled = raw.autoUpdateEnabled;
