@@ -305,12 +305,14 @@ test('bulk cleanup shows candidate count, batch limit, and exclusion reasons bef
     { roomId: 'sm', workOrderId: 'ok_1', status: 'completed', bucket: 'completed_digest', verificationStatus: 'verified', staleEligible: false },
   ];
   inbox.render(orders);
+  assert.equal(list.children.some((child) => child.className === 'inbox-cleanup'), false,
+    'Stale-only cleanup does not appear on the decision tab');
+  inbox.selected = 'completed_digest';
+  inbox.render(orders);
   const cleanupBar = list.children.find((child) => child.className === 'inbox-cleanup');
-  assert.ok(cleanupBar, 'cleanup bar rendered');
+  assert.ok(cleanupBar, 'eligible history exposes cleanup in the digest');
   assert.match(cleanupBar.textContent, /可清理 125 条/);
-  assert.match(cleanupBar.textContent, /单批上限 100 条/);
-  assert.match(cleanupBar.textContent, /待人工拍板 2/);
-  assert.match(cleanupBar.textContent, /活跃任务 1/);
+  assert.match(cleanupBar.textContent, /不处理待拍板项/);
 
   await inbox.bulkResolve();
   assert.equal(confirmPrompts.length, 1);
@@ -318,6 +320,8 @@ test('bulk cleanup shows candidate count, batch limit, and exclusion reasons bef
   assert.match(confirmPrompts[0], /单批上限 100 条/);
   assert.match(confirmPrompts[0], /本批预计处理 100 条/);
   assert.match(confirmPrompts[0], /未纳入 4 条/);
+  assert.match(confirmPrompts[0], /待人工拍板 2/);
+  assert.match(confirmPrompts[0], /活跃任务 1/);
 
   assert.match(inbox.bulkMessage, /已关闭 100 条历史项/);
   assert.match(inbox.bulkMessage, /另有 2 条此前已归档/);

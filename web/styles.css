@@ -9583,6 +9583,10 @@ body.msg-sheet-open {
 }
 .inbox-cleanup-button:not(:disabled):hover { background: var(--surface); border-color: var(--accent); }
 .inbox-cleanup-button:disabled { opacity: 0.6; cursor: not-allowed; }
+.inbox-decision-bulk { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.inbox-decision-bulk button { min-width: 0; max-width: 100%; min-height: 36px; white-space: normal; }
+.inbox-select { display: inline-grid; flex: 0 0 36px; min-height: 36px; place-items: center; cursor: pointer; }
+.inbox-select input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 .inbox-details { font: 14px/1.65 var(--font-sans); color: var(--text); border-left-color: var(--border); }
 .inbox-disclosure { min-width: 0; }
 .inbox-disclosure:not(.inbox-details) { border-top: 1px solid var(--border); }

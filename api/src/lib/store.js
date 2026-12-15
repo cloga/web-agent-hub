@@ -667,10 +667,20 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 1;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
   return value.length <= maxChars ? value : value.slice(0, maxChars);
+}
+
+function compactPrIdentity(source) {
+  const { repo, prNumber, prUrl } = source || {};
+  return {
+    ...(repo != null ? { repo: typeof repo === 'string' ? repo.trim().toLowerCase() : repo } : {}),
+    ...(prNumber != null ? { prNumber } : {}),
+    ...(prUrl != null ? { prUrl } : {}),
+  };
 }
 
 function buildWorkOrderListSummary(record) {
@@ -700,6 +710,7 @@ function buildWorkOrderListSummary(record) {
     ...(target?.hostId ? { hostId: target.hostId } : {}),
     ...(target?.workspaceId ? { workspaceId: target.workspaceId } : {}),
     ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
+    ...(target?.status ? { status: target.status } : {}),
     ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
   })) : [];
   const appends = Array.isArray(record.appends) ? record.appends.map((append) => ({
@@ -711,6 +722,8 @@ function buildWorkOrderListSummary(record) {
     ...(append?.completedAt ? { completedAt: append.completedAt } : {}),
     ...(append?.finishedAt ? { finishedAt: append.finishedAt } : {}),
     ...(append?.error ? { error: truncateSummaryText(append.error, 300) } : {}),
+    ...(append?.deliveryEvidence && !append.isolatedFailure
+      ? { deliveryEvidence: compactPrIdentity(append.deliveryEvidence) } : {}),
   })) : [];
   const cfg = record.configSnapshot && typeof record.configSnapshot === 'object' ? record.configSnapshot : null;
   const compactCfgNodes = cfg && cfg.nodes && typeof cfg.nodes === 'object'
@@ -721,6 +734,8 @@ function buildWorkOrderListSummary(record) {
     : undefined;
   const compactCfg = cfg ? {
     ...(cfg.projectRepo ? { projectRepo: cfg.projectRepo } : {}),
+    ...(cfg.deliveryContract?.state === 'pr_merged'
+      ? { deliveryContract: { state: 'pr_merged', ...compactPrIdentity(cfg.deliveryContract) } } : {}),
     ...(cfg.executionMode ? { executionMode: cfg.executionMode } : {}),
     ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
     ...(cfg.taskType ? { taskType: cfg.taskType } : {}),
@@ -760,9 +775,19 @@ function buildWorkOrderListSummary(record) {
       typeof item === 'string' ? truncateSummaryText(item, 200) : item
     ))
     : [];
-  return {
+  const summary = {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
+    inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
+    ...compactPrIdentity(record),
+    ...(record.verificationPrecheck?.prReady ? { verificationPrecheck: {
+      prReady: compactPrIdentity(record.verificationPrecheck.prReady),
+    } } : {}),
+    ...(record.acceptedDelivery ? { acceptedDelivery: {
+      ...compactPrIdentity(record.acceptedDelivery),
+      ...(record.acceptedDelivery.precheck?.prReady
+        ? { precheck: { prReady: compactPrIdentity(record.acceptedDelivery.precheck.prReady) } } : {}),
+    } } : {}),
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
@@ -839,9 +864,9 @@ function buildWorkOrderListSummary(record) {
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
-      repo: record.mergeState.repo, prNumber: record.mergeState.prNumber, mergedAt: record.mergeState.mergedAt,
+      ...compactPrIdentity(record.mergeState),
+      mergedAt: record.mergeState.mergedAt,
     } } : {}),
-    ...(record.prNumber ? { prNumber: record.prNumber } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
     ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),
@@ -865,6 +890,15 @@ function buildWorkOrderListSummary(record) {
     ...(Array.isArray(record.handoverSnapshotSeenEventIds) && record.handoverSnapshotSeenEventIds.length
       ? { handoverSnapshotSeenEventIds: record.handoverSnapshotSeenEventIds.slice(-32) } : {}),
   };
+  for (const key of ['releaseEvidence', 'deliveryEvidence']) {
+    const evidence = summary[key];
+    if (evidence?.repo != null) summary[key] = { ...evidence, ...compactPrIdentity(evidence) };
+  }
+  const merged = summary.releaseStatus?.merged;
+  if (merged?.repo != null) summary.releaseStatus = {
+    ...summary.releaseStatus, merged: { ...merged, ...compactPrIdentity(merged) },
+  };
+  return summary;
 }
 
 function serializeWorkOrderListSummary(record) {
@@ -3535,7 +3569,11 @@ class AzureStorageStore {
   async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
-        return JSON.parse(entity.listSummaryJson);
+        const summary = JSON.parse(entity.listSummaryJson);
+        if (allowBlobRead && summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) {
+          summary.legacyInboxSummary = true;
+        }
+        return summary;
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);

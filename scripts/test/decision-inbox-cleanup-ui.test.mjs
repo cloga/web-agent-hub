@@ -122,6 +122,7 @@ test('cleanup stays recognizable and refreshes through ledger drift on desktop a
           const orders = Array.from({ length: 234 }, (_, i) => ({
             workOrderId: `order-${i}`, roomId: 'sm', title: `Task ${i}`,
             status: 'blocked', bucket: i < 2 ? 'needs_decision' : 'completed_digest',
+            staleEligible: i === 2 || i === 3,
           }));
           const requests = [];
           let cleaned = false, drift = true, completePost;
@@ -142,12 +143,14 @@ test('cleanup stays recognizable and refreshes through ledger drift on desktop a
             assert.equal(route.request().postDataJSON().scope, 'stale');
             await postPending;
             cleaned = true;
-            await route.fulfill({ json: { workOrders: [], resolvedCount: 1, remainingCount: 0 } });
+            orders[2] = { ...orders[2], staleEligible: false, humanResolvedAt: new Date().toISOString() };
+            await route.fulfill({ json: { workOrders: [orders[2]], resolvedCount: 1, remainingCount: 1 } });
           });
           await page.goto(site.url);
           await page.evaluate(renderLocalState, 'idle');
           await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
           await page.locator('#sm-ledger-btn').click();
+          await page.locator('#inbox-tab-completed_digest').click();
           const cleanup = page.locator('[data-bulk-resolve="stale"]');
           await cleanup.waitFor();
           for (const theme of ['tech', 'business', 'playful']) {
@@ -198,6 +201,135 @@ test('cleanup stays recognizable and refreshes through ledger drift on desktop a
           assert.equal(posts, 1);
           assert.deepEqual(requests, [[100, 0], [100, 100], [100, 0], [100, 100], [100, 200]]);
           console.log(`[decision-inbox-cleanup] ${width}px: three themes and POST → drift → refresh passed`);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await site.close();
+  }
+});
+
+test('confirmed decision abandonment selects exact IDs and reconciles badges at 1280, 360 and 390px', async () => {
+  const site = await serveLocalSite();
+  try {
+    const browser = await launchBrowser();
+    try {
+      for (const width of [1280, 360, 390]) {
+        const mobile = width < 768;
+        const context = await browser.newContext({
+          viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+        });
+        try {
+          const page = await context.newPage();
+          const initialCount = mobile ? 4 : 103;
+          const orders = Array.from({ length: initialCount + 1 }, (_, index) => {
+            const active = index === initialCount;
+            return { workOrderId: `decision-${index}`, roomId: 'sm', title: `Decision ${index}`,
+              status: active ? 'running' : 'completed', verificationStatus: active ? 'verifying' : 'escalated',
+              verificationAttempts: 2, bucket: active ? 'in_flight' : 'needs_decision', decisionAbandonEligible: !active };
+          });
+          let allowLedger;
+          let ledgerGate;
+          await page.route('**/api/super-master/work-orders?*', async (route) => {
+            await ledgerGate;
+            const offset = Number(new URL(route.request().url()).searchParams.get('offset'));
+            const workOrders = orders.slice(offset, offset + 100);
+            await route.fulfill({ json: { workOrders, offset, total: orders.length, hasMore: offset + workOrders.length < orders.length } });
+          });
+          const posts = [];
+          await page.route('**/api/super-master/work-orders/bulk-resolve', async (route) => {
+            assert.equal(route.request().method(), 'POST');
+            const body = route.request().postDataJSON();
+            posts.push(body);
+            assert.equal(body.scope, 'needs_decision');
+            assert.match(body.idempotencyKey, /^bulk_/);
+            assert.equal(body.workOrderIds.length, new Set(body.workOrderIds).size);
+            assert.ok(body.workOrderIds.length > 0 && body.workOrderIds.length <= 100);
+            if (posts.length === 1) {
+              assert.deepEqual(body.workOrderIds, ['decision-0', 'decision-1']);
+              Object.assign(orders[1], { status: 'running', bucket: 'in_flight', decisionAbandonEligible: false });
+              await route.fulfill({ status: 409, json: { code: 'WORK_ORDER_STILL_ACTIVE', refreshRequired: true } });
+              return;
+            }
+            if (posts.length === 2) {
+              assert.deepEqual(body.workOrderIds, ['decision-0']);
+              assert.notEqual(body.idempotencyKey, posts[0].idempotencyKey);
+              ledgerGate = new Promise((resolve) => { allowLedger = resolve; });
+            }
+            const workOrders = body.workOrderIds.map((id) => {
+              const row = orders.find((order) => order.workOrderId === id);
+              assert.equal(row.decisionAbandonEligible, true, id);
+              Object.assign(row, { bucket: 'completed_digest', decisionAbandonEligible: false, humanResolvedAt: new Date().toISOString() });
+              return row;
+            });
+            await route.fulfill({
+              json: { workOrders, resolvedCount: workOrders.length, remainingCount: orders.filter((o) => o.decisionAbandonEligible).length },
+            });
+          });
+          await page.goto(site.url);
+          await page.evaluate(renderLocalState, 'idle');
+          await page.locator('#sm-ledger-btn').evaluate((button) => button.classList.remove('hidden'));
+          await page.locator('#sm-ledger-btn').click();
+          const list = page.locator('#sm-ledger-list');
+          const needs = page.locator('#inbox-tab-needs_decision');
+          const badge = page.locator('#sm-ledger-badge');
+          const count = (value) => needs.getByText(String(value), { exact: true }).waitFor();
+          await count(initialCount);
+          assert.equal(await badge.textContent(), String(initialCount));
+          assert.equal(await list.getByRole('checkbox').count(), initialCount);
+          assert.doesNotMatch(await list.textContent(), /可清理 0 条/);
+          const row = list.getByRole('group', { name: '待拍板批量操作' });
+          assert.ok(await row.evaluate((elm) => elm.scrollWidth <= elm.clientWidth
+            && document.documentElement.scrollWidth <= innerWidth
+            && [...elm.querySelectorAll('button')].every((button) => button.getBoundingClientRect().height >= 36)));
+          await row.getByRole('button', { name: '全选当前列表' }).click();
+          assert.equal(await list.locator('input:checked').count(), initialCount);
+          await row.getByRole('button', { name: '取消全选' }).click();
+          assert.equal(await list.locator('input:checked').count(), 0);
+          await list.getByRole('checkbox', { name: '选择工单：Decision 0', exact: true }).click();
+          await list.getByRole('checkbox', { name: '选择工单：Decision 1', exact: true }).click();
+          const selected = row.getByRole('button', { name: '批量放弃并关闭' });
+          const clickWithConfirmation = async (button, expected, accept) => {
+            let message;
+            page.once('dialog', async (dialog) => {
+              message = dialog.message();
+              if (accept) await dialog.accept(); else await dialog.dismiss();
+            });
+            await (mobile ? button.tap() : button.click());
+            assert.match(message, new RegExp(`${expected} 条待拍板工单`));
+            assert.match(message, /非活跃.*不可恢复/);
+          };
+          await clickWithConfirmation(selected, 2, false);
+          assert.equal(posts.length, 0);
+          await clickWithConfirmation(selected, 2, true);
+          await list.getByRole('status').filter({ hasText: '关闭未完成' }).waitFor();
+          await count(initialCount - 1);
+          assert.match(await selected.textContent(), /已选 1 条/);
+          await clickWithConfirmation(selected, 1, true);
+          await count(initialCount - 2);
+          assert.equal(await badge.textContent(), String(initialCount - 2), 'POST updates the badges while GET reconciliation is held');
+          assert.equal(await list.locator('[data-ledger-wo-id="decision-0"]').count(), 0);
+          allowLedger();
+          const next = row.getByRole('button', { name: '批量关闭全部历史待拍板' });
+          const remaining = initialCount - 2;
+          await clickWithConfirmation(next, Math.min(remaining, 100), true);
+          if (remaining > 100) {
+            await count(remaining - 100);
+            await list.getByRole('status').filter({ hasText: '可继续下一批' }).waitFor();
+            await clickWithConfirmation(next, remaining - 100, true);
+          }
+          await count(0);
+          assert.equal(await badge.textContent(), '0');
+          assert.equal(await list.getByRole('checkbox').count(), 0);
+          await page.locator('#inbox-tab-in_flight').click();
+          assert.equal(await list.locator('[data-ledger-wo-id="decision-1"]').isVisible(), true);
+          assert.equal(await list.locator(`[data-ledger-wo-id="decision-${initialCount}"]`).isVisible(), true);
+          assert.equal(await list.getByRole('checkbox').count(), 0);
+          console.log(`[decision-inbox-abandon] ${width}px: exact confirmed batches, active guard, and count reconciliation passed`);
         } finally {
           await context.close();
         }

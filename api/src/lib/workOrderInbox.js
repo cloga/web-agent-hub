@@ -1,6 +1,7 @@
 'use strict';
 
 const { projectLiveRelease } = require('./liveE2e');
+const { normalizeRepo } = require('./githubAuth');
 
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE } = require('./leadTriage');
@@ -12,7 +13,9 @@ const TERMINAL_STATUSES = new Set([
 const BUCKETS = Object.freeze(['needs_decision', 'in_flight', 'completed_digest']);
 const COUNT_KEYS = { needs_decision: 'needsDecision', in_flight: 'inFlight', completed_digest: 'completedDigest' };
 const FAILURE_STATUSES = new Set(['failed', 'blocked', 'timed_out', 'error']);
+const ACTIVE_STATUSES = new Set(['running', 'queued', 'queued_blocked', 'preparing', 'retrying', 'reworking', 'verifying']);
 const DAY_MS = 24 * 60 * 60 * 1000;
+const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*\/[a-z0-9._-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 
 function isInternalWorkOrder(order) {
   return /^(legacy_sm_verify_|sm_verify_)/.test(order.workOrderId || '')
@@ -20,9 +23,10 @@ function isInternalWorkOrder(order) {
 }
 
 function isWorkOrderActive(order) {
-  const status = String(order.status || 'queued').toLowerCase();
-  return ['running', 'queued', 'preparing', 'retrying', 'reworking', 'verifying'].includes(status)
-    || (order.appends || []).some((append) => ['queued', 'running'].includes(append.status));
+  const active = (item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase());
+  return active({ status: order.status || 'queued' })
+    || (order.appends || []).some(active) || Object.values(order.nodes || {}).some(active)
+    || (order.targets || []).some(active);
 }
 
 function hasPendingMergeReceipt(order) {
@@ -126,7 +130,52 @@ function similarTitle(a, b) {
 }
 
 function isFailedHistory(order) {
-  return FAILURE_STATUSES.has(order.status) || ['failed', 'blocked', 'escalated'].includes(order.verificationStatus);
+  return FAILURE_STATUSES.has(order.status) || ['failed', 'blocked', 'escalated'].includes(order.verificationStatus)
+    || ['failed', 'dispatch_failed', 'inconclusive'].includes(order.mergeState?.status);
+}
+
+function hasConfirmedMerge(order) {
+  return order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged';
+}
+
+function inboxRepo(order) {
+  const snapshot = order.configSnapshot?.projectRepo;
+  const boundRepo = (typeof snapshot === 'string' ? snapshot : snapshot?.repo) || repository(order);
+  return normalizeRepo(typeof boundRepo === 'string' ? boundRepo.trim() : '');
+}
+
+function pullRequestKey(order) {
+  const repo = inboxRepo(order);
+  if (!repo) return '';
+  const contract = order.configSnapshot?.deliveryContract;
+  const refs = [
+    order, order.mergeState, order.releaseStatus?.merged, order.releaseEvidence,
+    order.verificationPrecheck?.prReady, order.acceptedDelivery, order.acceptedDelivery?.precheck?.prReady,
+    order.deliveryEvidence, contract?.state === 'pr_merged' ? contract : null,
+    ...(order.appends || []).filter((append) => !append?.isolatedFailure).map((append) => append?.deliveryEvidence),
+  ];
+  let pr = 0;
+  for (const ref of refs) {
+    if (!ref) continue;
+    const explicitRepo = typeof ref.repo === 'string' ? ref.repo.trim() : ref.repo;
+    // A bare number from another source cannot erase contradictory repository or URL evidence.
+    if (explicitRepo != null && normalizeRepo(explicitRepo) !== repo) return '';
+    const url = typeof ref.prUrl === 'string' ? PR_URL_RE.exec(ref.prUrl.trim()) : null;
+    if (ref.prUrl != null && ref.prUrl !== '' && (!url || normalizeRepo(url[1]) !== repo)) return '';
+    for (const value of [ref.prNumber, url?.[2]]) {
+      if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) continue;
+      const number = Number(value);
+      if (!Number.isSafeInteger(number) || number < 1) continue;
+      if (pr && number !== pr) return '';
+      pr = number;
+    }
+  }
+  return pr ? `${repo}#${pr}` : '';
+}
+
+function isDecisionAbandonEligible(order) {
+  return order?.bucket === 'needs_decision' && TERMINAL_STATUSES.has(order.status)
+    && !hasLiveWork(order) && !order.humanResolvedAt && !order.pendingHumanApproval && !order.pendingApproval;
 }
 
 function buildInboxEntry(order) {
@@ -168,8 +217,13 @@ function createWorkOrderInboxProjector(orders) {
   const byRepoDispatchKey = new Map();
   const byRepoNormTitle = new Map();
   const byRepoEligibleTitle = new Map();
+  const mergedByPr = new Map();
 
   for (const entry of byCreatedDesc) {
+    if (hasConfirmedMerge(entry.order)) {
+      const key = pullRequestKey(entry.order);
+      if (key && !mergedByPr.has(key)) mergedByPr.set(key, entry.order);
+    }
     if (!Number.isFinite(entry.createdMs)) continue;
     const lineage = entry.order.continuationOf;
     if (lineage?.roomId && lineage?.workOrderId) {
@@ -240,11 +294,13 @@ function createWorkOrderInboxProjector(orders) {
   const projectEntry = (entry, now) => {
     const order = entry.order;
     // Projection hints from an older broadcast must never outlive a new execution.
-    const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, inboxLabel, ...raw } = order;
+    const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible,
+      decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
     if (stopped && isFailedHistory(raw)) {
-      const successor = findSuccessor(entry);
+      const merged = !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
+      const successor = merged || findSuccessor(entry);
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
@@ -252,6 +308,7 @@ function createWorkOrderInboxProjector(orders) {
         && !hasHumanBoundary(raw) && Number(now) - failureReferenceTime(raw) > DAY_MS) result.autoArchivedReason = 'stale';
     }
     result.bucket = classifyWorkOrder(result, now);
+    result.decisionAbandonEligible = isDecisionAbandonEligible(result);
     result.staleEligible = stopped && !hasHumanBoundary(raw)
       && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
@@ -387,6 +444,7 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
     autoArchivedReason: projected?.autoArchivedReason || '',
     supersededByWorkOrderId: projected?.supersededByWorkOrderId || '',
     staleEligible: projected?.staleEligible === true,
+    decisionAbandonEligible: projected?.decisionAbandonEligible === true,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
     ...(projected?.bucket === 'in_flight' && order.triageState === LEAD_TRIAGE
@@ -485,6 +543,7 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
+  isFailedHistory, hasConfirmedMerge, inboxRepo,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 };

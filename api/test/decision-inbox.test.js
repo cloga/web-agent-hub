@@ -135,6 +135,153 @@ test('supersession uses creation time, explicit lineage or substantive same-repo
   assert.equal(inbox.projectWorkOrderInbox([{ ...old, createdAt: '', completedAt: '' }], NOW)[0].staleEligible, false, 'Unknown failure time is not proven stale');
 });
 
+test('confirmed same-PR history supersedes stopped failures, not live, unconfirmed or unrelated work', () => {
+  const source = { ...old, title: 'Retry merge', status: 'completed', verificationStatus: 'escalated',
+    verificationAttempts: 2, escalationTier: 'needs_human_decision', projectRepo: 'Example/Hub',
+    mergeState: { status: 'failed', prNumber: 211, repo: 'example/hub' } };
+  const receipt = { workOrderId: 'merged', roomId: 'other', projectRepo: 'example/hub', title: 'Original delivery',
+    status: 'completed', createdAt: '2026-12-09T00:00:00Z' };
+  for (const proof of [
+    { releaseStatus: { merged: { status: 'confirmed', prNumber: 211 } } },
+    { mergeState: { status: 'merged', prNumber: 211 } },
+  ]) {
+    const [closed] = inbox.projectWorkOrderInbox([source, { ...receipt, ...proof }], NOW);
+    assert.equal(closed.bucket, 'completed_digest');
+    assert.equal(closed.autoArchivedReason, 'superseded');
+    assert.equal(closed.supersededByWorkOrderId, 'merged');
+    assert.equal(closed.decisionAbandonEligible, false);
+    assert.equal(closed.staleEligible, false);
+  }
+  const merged = { ...receipt, mergeState: { status: 'merged', prNumber: 211 } };
+  for (const candidate of [
+    { ...merged, projectRepo: 'example/other' },
+    { ...merged, projectRepo: 'invalid' },
+    { ...merged, mergeState: { status: 'merged', prNumber: 212 } },
+    { ...merged, mergeState: { status: 'failed', prNumber: 211 } },
+    { ...merged, prNumber: 212 },
+    { ...merged, workOrderId: 'sm_verify_hidden' },
+  ]) {
+    assert.equal(inbox.projectWorkOrderInbox([source, candidate], NOW)[0].bucket, 'needs_decision');
+  }
+  const [active] = inbox.projectWorkOrderInbox([{ ...source, nodes: { worker: { status: 'running' } } }, merged], NOW);
+  assert.equal(active.bucket, 'in_flight');
+  assert.equal(active.autoArchivedReason, undefined);
+});
+
+test('canonical PR sources and repo conflicts agree between full records and stored list summaries', async (t) => {
+  const blobStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    blobContainer: { getBlockBlobClient: () => ({ uploadData: async () => {} }) },
+  });
+  const asListSummary = async (order) => {
+    const entity = await blobStore._packWorkOrderPayload({ ...order, verificationEvidence: 'x'.repeat(340_000) });
+    assert.ok(entity.listSummaryJson, 'This case must exercise the persisted Blob summary');
+    return blobStore._readWorkOrderPayload(entity, { projection: 'summary' });
+  };
+  const projectRepo = { repo: 'bound/repo' };
+  const pr = { prNumber: 211, repo: ' Bound/Repo ', prUrl: 'https://github.com/Bound/Repo/pull/211' };
+  const foreign = { prNumber: 211, repo: 'Other/Repo' };
+  const receipt = {
+    workOrderId: 'receipt', roomId: 'other', title: 'Original delivery', projectRepo, status: 'completed',
+    mergeState: { status: 'merged', prNumber: 211 },
+  };
+  await t.test('merge receipts retain both canonical PR identity and delivery timing', async () => {
+    const mergedAt = '2026-01-02T03:04:05.000Z';
+    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt } });
+    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt });
+  });
+  const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
+  for (const [name, patch, archived, merged = receipt] of [
+    ['failed merge-only contract', { status: 'completed', mergeState: { status: 'failed' },
+      configSnapshot: { projectRepo, deliveryContract: contract } }, true,
+    { ...receipt, mergeState: { status: 'merged' }, configSnapshot: { projectRepo, deliveryContract: contract } }],
+    ['primary delivery evidence', { deliveryEvidence: pr }, true],
+    ['non-isolated append evidence', { appends: [
+      { status: 'completed', deliveryEvidence: pr },
+      { status: 'failed', isolatedFailure: true, deliveryEvidence: foreign },
+    ] }, true],
+    ['accepted precheck', { acceptedDelivery: { precheck: { prReady: pr } } }, true],
+    ['release evidence URL', { releaseEvidence: { prUrl: pr.prUrl } }, true],
+    ['foreign verification precheck with a bare order number', { prNumber: 211,
+      verificationPrecheck: { prReady: foreign } }, false],
+    ['foreign verification precheck without another source', { verificationPrecheck: { prReady: foreign } }, false],
+    ['invalid explicit precheck repo cannot fall back to the bound repo', {
+      verificationPrecheck: { prReady: { ...pr, repo: '' } },
+    }, false],
+    ['foreign accepted receipt', { acceptedDelivery: foreign }, false],
+    ['foreign accepted precheck', { acceptedDelivery: { precheck: { prReady: foreign } } }, false],
+    ['foreign delivery evidence', { prNumber: 211, deliveryEvidence: foreign }, false],
+    ['foreign non-isolated append evidence', { prNumber: 211,
+      appends: [{ status: 'completed', deliveryEvidence: foreign }] }, false],
+    ['isolated append cannot supply a PR on its own', { appends: [
+      { status: 'failed', isolatedFailure: true, deliveryEvidence: pr },
+    ] }, false],
+    ['URL cannot disagree with an explicit same-repo identity', { deliveryEvidence: {
+      ...pr, prUrl: 'https://github.com/other/repo/pull/211',
+    } }, false],
+    ['same-repo sources disagree on PR number', { prNumber: 212, deliveryEvidence: pr }, false],
+    ['foreign confirmed release is not evidence', { prNumber: 211 }, false, {
+      ...receipt, mergeState: undefined, releaseStatus: { merged: { status: 'confirmed', ...foreign } },
+    }],
+    ['merge reference cannot substitute for a missing binding', {
+      projectRepo: undefined, mergeState: { status: 'failed', ...pr },
+    }, false],
+    ['a newer repository field cannot override the frozen binding', {
+      configSnapshot: { projectRepo: { repo: 'other/repo' } }, projectRepo, deliveryEvidence: pr,
+    }, false],
+  ]) {
+    await t.test(name, async () => {
+      const source = { ...old, title: 'Failed work', projectRepo, verificationStatus: 'escalated',
+        escalationTier: 'needs_human_decision', ...patch };
+      const orders = [source, merged];
+      const compact = await Promise.all(orders.map(asListSummary));
+      for (const [path, pair] of [['full', orders], ['listSummaryJson', compact]]) {
+        const [projected] = inbox.projectWorkOrderInbox(pair, NOW);
+        assert.equal(projected.bucket, archived ? 'completed_digest' : 'needs_decision', path);
+        assert.equal(projected.autoArchivedReason, archived ? 'superseded' : undefined, path);
+        assert.equal(projected.supersededByWorkOrderId, archived ? 'receipt' : undefined, path);
+      }
+    });
+  }
+});
+
+test('merged PR receipts from legacy summaries only supersede orders for members who can see them', async (t) => {
+  const f = await fixture(t);
+  await f.store.saveAgentNode({ agentId: 'shared', allowedMembers: ['kid'] });
+  await f.store.createSession({ sessionId: 'sharedroom', memberId: 'kid', kind: 'room', participants: ['shared'] });
+  const projectRepo = 'example/hub';
+  await f.store.createWorkOrder('sharedroom', {
+    ...old, workOrderId: 'failed_merge', projectRepo, targetHostIds: ['shared'],
+    configSnapshot: { projectRepo: { repo: projectRepo }, deliveryContract: { state: 'pr_merged', prNumber: 211 } },
+    escalationMeta: { blockerCategory: 'self_heal_exhausted' },
+  });
+  await f.store.createWorkOrder('sharedroom', {
+    ...old, workOrderId: 'foreign_precheck', projectRepo, targetHostIds: ['shared'],
+    prNumber: 211, verificationPrecheck: { prReady: { prNumber: 211, repo: 'other/repo' } },
+    escalationMeta: { blockerCategory: 'self_heal_exhausted' },
+  });
+  await f.create({ workOrderId: 'confirmed_merge', projectRepo, configSnapshot: { projectRepo: { repo: projectRepo } },
+    verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 211 } });
+  const blobStore = Object.create(AzureStorageStore.prototype);
+  const list = f.store.listWorkOrders.bind(f.store);
+  t.mock.method(f.store, 'listWorkOrders', async (...args) => Promise.all((await list(...args)).map((row) => {
+    const { configSnapshot, verificationPrecheck, mergeState, ...summary } = row;
+    if (!['failed_merge', 'foreign_precheck', 'confirmed_merge'].includes(row.workOrderId)) return row;
+    return blobStore._readWorkOrderPayload({ listSummaryJson: JSON.stringify({
+      ...summary, inboxPrIdentityIndexed: true,
+      ...(mergeState ? { mergeState: { status: mergeState.status } } : {}),
+      ...(verificationPrecheck ? { verificationPrecheck: { prReady: { prNumber: 211 } } } : {}),
+    }) }, { projection: 'summary' });
+  })));
+  const owner = (await f.ledger()).jsonBody;
+  assert.equal(owner.workOrders.find(({ workOrderId }) => workOrderId === 'failed_merge').autoArchivedReason, 'superseded');
+  assert.equal(owner.workOrders.find(({ workOrderId }) => workOrderId === 'foreign_precheck').bucket, 'needs_decision');
+  assert.equal(owner.counts.needsDecision, 2, 'The foreign precheck and unrelated fixture escalation remain');
+  const kid = (await f.ledger('', { cookie: cookie('kid') })).jsonBody;
+  assert.equal(kid.counts.needsDecision, 2);
+  assert.ok(kid.workOrders.every((order) => !order.supersededByWorkOrderId && order.decisionAbandonEligible));
+});
+
 test('recent escalated failures need an approved tier to remain actionable', () => {
   for (const status of ['failed', 'blocked', 'timed_out', 'error']) {
     for (const verificationAttempts of [1, 2]) {
@@ -234,6 +381,75 @@ test('bulk resolve authenticates, preflights all ids, archives only eligible sto
   assert.equal((await f.store.getWorkOrder('sm', 'stale')).humanDecisionVersion, 1);
   await f.create({ workOrderId: 'live_bulk', status: 'running' });
   assert.equal((await bulk({ scope: 'ids', workOrderIds: ['live_bulk'] })).status, 409);
+});
+
+test('confirmed decision batches close exact IDs, including stopped circuit breakers, without replaying on newer work', async (t) => {
+  const f = await fixture(t);
+  const ids = ['order', ...Array.from({ length: 115 }, (_, i) => `decision_${i}`)];
+  for (const workOrderId of ids.slice(1)) {
+    await f.create({ ...old, workOrderId, verificationStatus: '', verificationAttempts: 0,
+      escalationMeta: { blockerCategory: 'self_heal_exhausted' } });
+  }
+  const bulk = (workOrderIds, idempotencyKey = 'close_decisions') => handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') }, json: async () => ({ scope: 'needs_decision', workOrderIds, idempotencyKey }),
+  }, { error() {}, warn() {} });
+  assert.equal((await bulk()).status, 400);
+  assert.equal((await bulk(ids.slice(0, 101))).status, 400);
+  assert.equal((await f.ledger()).jsonBody.counts.needsDecision, 116);
+  const list = t.mock.method(f.store, 'listWorkOrders');
+  const first = await bulk(ids.slice(0, 100));
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(first.status, 200);
+  assert.equal(first.jsonBody.resolvedCount, 100);
+  assert.equal(first.jsonBody.remainingCount, 16);
+  assert.ok(first.jsonBody.workOrders.every((row) => row.bucket === 'completed_digest' && !row.decisionAbandonEligible));
+  const closed = await f.store.getWorkOrder('sm', 'order');
+  assert.ok(closed.humanResolvedAt);
+  assert.equal(closed.verificationStatus, 'escalated');
+  assert.equal(closed.humanDecisions[0].action, 'resolve');
+  assert.equal(closed.humanDecisions[0].scope, 'needs_decision');
+  assert.equal(closed.humanDecisions[0].memberId, 'owner');
+  assert.equal((await bulk(ids.slice(100))).jsonBody.code, 'IDEMPOTENCY_CONFLICT');
+  const replay = await bulk(ids.slice(0, 100).reverse());
+  assert.equal(replay.jsonBody.resolvedCount, 0);
+  assert.equal(replay.jsonBody.alreadyResolvedCount, 100);
+  assert.equal((await f.store.getWorkOrder('sm', 'order')).humanDecisionVersion, 1);
+  assert.equal((await bulk(ids.slice(100), 'close_next_batch')).jsonBody.remainingCount, 0);
+  assert.equal((await f.ledger()).jsonBody.counts.needsDecision, 0);
+});
+
+test('decision batch preflight and CAS protect approvals and live parents, nodes, and appends', async (t) => {
+  const f = await fixture(t);
+  for (const [id, patch, code] of [
+    ['live', { status: 'running' }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['live_node', { nodes: { worker: { status: 'running' } } }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['live_append', { appends: [{ status: 'queued' }] }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['approval', { pendingHumanApproval: true }, 'APPROVAL_PENDING'],
+    ['history', { verificationStatus: 'verified' }, 'DECISION_NOT_REQUIRED'],
+  ]) {
+    await f.create({ workOrderId: id, ...patch });
+    const result = await handleSuperMasterWorkOrdersBulkResolve({
+      headers: { cookie: cookie('owner') }, json: async () => ({
+        scope: 'needs_decision', workOrderIds: ['order', id], idempotencyKey: `protect_${id}`,
+      }),
+    });
+    assert.equal(result.jsonBody.code, code);
+    assert.equal((await f.store.getWorkOrder('sm', id)).humanResolvedAt, undefined);
+    assert.equal((await f.store.getWorkOrder('sm', 'order')).humanResolvedAt, undefined);
+  }
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    await mutate('sm', 'order', () => ({ patch: { appends: [{ status: 'running' }] } }));
+    return mutate(...args);
+  });
+  const race = await handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') }, json: async () => ({
+      scope: 'needs_decision', workOrderIds: ['order'], idempotencyKey: 'decision_race',
+    }),
+  });
+  assert.equal(race.jsonBody.code, 'WORK_ORDER_STILL_ACTIVE');
+  assert.equal(race.jsonBody.refreshRequired, true);
+  assert.equal((await f.store.getWorkOrder('sm', 'order')).humanResolvedAt, undefined);
 });
 
 test('GET hides internal rows before totals and paging, keeps full folded details and exposes brief/reconciliation schema', async (t) => {
@@ -396,6 +612,10 @@ test('GET, decisions and bulk require every execution target, including the targ
   assert.equal((await f.decide(f.payload('ack', { roomId: 'sharedroom', expectedUpdatedAt: row.updatedAt }), headers, row.workOrderId)).status, 403);
   const bulk = await handleSuperMasterWorkOrdersBulkResolve({ headers, json: async () => ({ scope: 'ids', workOrderIds: ['denied_array'], idempotencyKey: 'bulk_denied' }) });
   assert.equal(bulk.status, 403);
+  const decisionBulk = await handleSuperMasterWorkOrdersBulkResolve({
+    headers, json: async () => ({ scope: 'needs_decision', workOrderIds: ['denied_array'], idempotencyKey: 'decision_denied' }),
+  });
+  assert.equal(decisionBulk.status, 403);
   assert.equal((await f.store.getWorkOrder('sharedroom', row.workOrderId)).humanResolvedAt, undefined);
 });
 

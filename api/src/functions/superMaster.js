@@ -71,6 +71,7 @@ const {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets, summarizeStaleCleanupCandidates,
   workOrderInboxState, validateHumanDecision, humanDecisionStateError,
   isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
+  isFailedHistory, hasConfirmedMerge, inboxRepo,
   failureReferenceTime, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
 const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
@@ -357,21 +358,39 @@ function canAccessWorkOrder(member, order, nodeMap) {
   return workOrderTargetIds(order).every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
 }
 
-async function loadInboxRecords(store, member, nodeMap, { projection = 'full' } = {}) {
+async function loadInboxRecords(store, member, nodeMap, { projection = 'full', unavailableIds } = {}) {
   const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap, null, { projection });
   const records = [];
   const seen = new Set();
   for (const { ownerSession, list } of workOrdersByOwner) {
     for (const wo of list) {
       const key = `${ownerSession.sessionId}/${wo?.workOrderId}`;
-      if (!wo?.workOrderId || seen.has(key) || isInternalWorkOrder(wo) || !canAccessWorkOrder(member, wo, nodeMap)) continue;
+      if (!wo?.workOrderId || seen.has(key)) continue;
+      if (isInternalWorkOrder(wo) || !canAccessWorkOrder(member, wo, nodeMap)) {
+        unavailableIds?.add(wo.workOrderId);
+        continue;
+      }
       seen.add(key);
-      records.push({ ownerSession, order: {
-        ...wo, roomId: ownerSession.sessionId,
-        ownerKind: ownerSession.isSuperMaster || wo.ownerKind === 'super_master' ? 'super_master' : 'room',
-        projectRepo: wo.projectRepo || wo.configSnapshot?.projectRepo || ownerSession.projectRepo || '',
-      } });
+      records.push({ ownerSession, order: normalizeContextualOrder(ownerSession, wo) });
     }
+  }
+  if (projection === 'summary') {
+    // Older Blob summaries can omit both PR references and evidence contradicting the repo binding.
+    const mergedRepos = new Set(records.filter(({ order }) => hasConfirmedMerge(order))
+      .map(({ order }) => inboxRepo(order)).filter(Boolean));
+    const legacy = records.flatMap(({ order }, index) => (
+      order.legacyInboxSummary && (hasConfirmedMerge(order) || isFailedHistory(order)) && mergedRepos.has(inboxRepo(order))
+        ? [index] : []
+    ));
+    for (let offset = 0; offset < legacy.length; offset += 16) {
+      await Promise.all(legacy.slice(offset, offset + 16).map(async (index) => {
+        const { ownerSession, order } = records[index];
+        const full = await store.getWorkOrder(order.roomId, order.workOrderId);
+        records[index] = full && !isInternalWorkOrder(full) && canAccessWorkOrder(member, full, nodeMap)
+          ? { ownerSession, order: normalizeContextualOrder(ownerSession, full) } : null;
+      }));
+    }
+    if (legacy.length) return records.filter(Boolean);
   }
   return records;
 }
@@ -721,7 +740,7 @@ async function handleLedgerIssueLookup(request, context) {
 
 async function broadcastHumanDecision(workOrder, context, memberIds, signal) {
   // Supersession evidence is member-scoped; shared broadcasts must not expose a hidden successor.
-  const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionBrief, ...sharedOrder } = workOrder;
+  const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible, decisionBrief, ...sharedOrder } = workOrder;
   const sessions = new Set([workOrder.roomId, workOrder.dispatchedBySuperMasterSessionId].filter(Boolean));
   const groups = [
     ...[...sessions].map((sessionId) => [sessionGroup(sessionId), sessionId]),
@@ -832,15 +851,17 @@ async function contextualInboxOrder(store, member, nodeMap, session, latest) {
 }
 
 function bulkStateError(order, projection, scope) {
-  if (isInternalWorkOrder(order) || hasLiveWork(order) || !TERMINAL_STATUSES.has(order.status)
-    || (order.humanDecisions || []).some((decision) => decision.status === 'pending')) {
+  if (isInternalWorkOrder(order) || hasLiveWork(order) || !TERMINAL_STATUSES.has(order.status)) {
     return { status: 409, code: 'WORK_ORDER_STILL_ACTIVE', error: 'Only stopped user work orders can be archived.' };
   }
   if (scope === 'stale' && (!projection?.staleEligible || hasHumanBoundary(order))) {
     return { status: 409, code: 'STALE_SCOPE_INELIGIBLE', error: 'This order requires review and cannot be archived as stale.' };
   }
-  if (order.pendingHumanApproval) {
+  if (order.pendingHumanApproval || (scope === 'needs_decision' && order.pendingApproval)) {
     return { status: 409, code: 'APPROVAL_PENDING', error: 'Review the pending approval individually.' };
+  }
+  if (scope === 'needs_decision' && !projection?.decisionAbandonEligible && !order.humanResolvedAt) {
+    return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'Only unresolved orders awaiting your decision can be abandoned.' };
   }
   return null;
 }
@@ -861,13 +882,13 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   if (!body || typeof body !== 'object' || Array.isArray(body)
     || Object.keys(body).some((key) => !['scope', 'workOrderIds', 'note', 'idempotencyKey'].includes(key))
     || typeof body.idempotencyKey !== 'string' || !/^[\w-]{8,128}$/.test(body.idempotencyKey)
-    || !['stale', 'ids'].includes(body.scope)
+    || !['stale', 'ids', 'needs_decision'].includes(body.scope)
     || (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 2000))
     || (body.scope === 'stale' && body.workOrderIds !== undefined)
-    || (body.scope === 'ids' && (!Array.isArray(body.workOrderIds) || body.workOrderIds.length < 1 || body.workOrderIds.length > 100
+    || (body.scope !== 'stale' && (!Array.isArray(body.workOrderIds) || body.workOrderIds.length < 1 || body.workOrderIds.length > 100
       || new Set(body.workOrderIds).size !== body.workOrderIds.length
       || body.workOrderIds.some((id) => typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id))))) {
-    return { status: 400, jsonBody: { error: 'Provide an idempotencyKey (8..128 word characters or hyphens), scope=stale or scope=ids with 1..100 unique workOrderIds, and an optional note of at most 2000 characters.', code: 'INVALID_BULK_RESOLVE' } };
+    return { status: 400, jsonBody: { error: 'Provide an idempotencyKey (8..128 word characters or hyphens), scope=stale or scope=ids/needs_decision with 1..100 unique workOrderIds, and an optional note of at most 2000 characters.', code: 'INVALID_BULK_RESOLVE' } };
   }
   const workOrders = [], notifications = [];
   let resolvedCount = 0, alreadyResolvedCount = 0;
@@ -875,10 +896,19 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   try {
     store = getStore();
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    const rawRecords = await loadInboxRecords(store, member, nodeMap);
+    const unavailableIds = new Set();
+    const rawRecords = await loadInboxRecords(store, member, nodeMap, { unavailableIds });
     const projector = createWorkOrderInboxProjector(rawRecords.map(({ order }) => order));
     const projected = projector.projectAll();
     const records = rawRecords.map((record, index) => ({ ...record, projection: projected[index] }));
+    const recordKey = ({ roomId, workOrderId }) => `${roomId}/${workOrderId}`;
+    const byKey = new Map(records.map((record) => [recordKey(record.order), record]));
+    const byId = new Map();
+    for (const record of records) {
+      const { workOrderId } = record.order;
+      if (byId.has(workOrderId)) unavailableIds.add(workOrderId);
+      byId.set(workOrderId, record);
+    }
     const sessionCache = new Map(records.map(({ ownerSession }) => [ownerSession.sessionId, ownerSession]));
     if (body.scope === 'stale') {
       cleanupSummary = summarizeStaleCleanupCandidates(records.map(({ projection }) => projection), { batchLimit: 100 });
@@ -898,7 +928,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     let selected;
     const reservedNoops = reservation?.selection.filter((entry) => entry.alreadyResolved
       && !replay.some(({ order }) => order.roomId === entry.roomId && order.workOrderId === entry.workOrderId)).length || 0;
-    if (replay.length && body.scope === 'ids' && replay.length + reservedNoops !== body.workOrderIds.length) {
+    if (replay.length && body.scope !== 'stale' && replay.length + reservedNoops !== body.workOrderIds.length) {
       return { status: 409, jsonBody: {
         code: 'BULK_RESOLVE_INCOMPLETE', error: 'The previous batch only partially completed. Refresh and explicitly confirm the remaining records with a new request key.',
         alreadyResolvedCount: replay.length + reservedNoops, remainingCount: body.workOrderIds.length - replay.length - reservedNoops, refreshRequired: true,
@@ -917,17 +947,13 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     else {
       selected = [];
-      let workOrdersByOwner = null;
       for (const id of body.workOrderIds) {
-        const matches = records.filter(({ order }) => order.workOrderId === id);
-        if (matches.length !== 1) {
-          if (!workOrdersByOwner) {
-            ({ workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap));
-          }
-          const denied = workOrdersByOwner.some(({ list }) => list.some((order) => order.workOrderId === id));
+        const record = byId.get(id);
+        if (!record || unavailableIds.has(id)) {
+          const denied = unavailableIds.has(id);
           return { status: denied ? 403 : 404, jsonBody: { code: denied ? 'FORBIDDEN' : 'NOT_FOUND', error: 'A requested work order is unavailable.' } };
         }
-        selected.push(matches[0]);
+        selected.push(record);
       }
     }
     if (selected.length > 100) return { status: 400, jsonBody: { code: 'BULK_LIMIT_EXCEEDED', error: 'Select at most 100 records by id.' } };
@@ -950,13 +976,14 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     selected = [];
     for (const entry of reservation.selection) {
-      const record = records.find(({ order }) => order.roomId === entry.roomId && order.workOrderId === entry.workOrderId);
+      const record = byKey.get(recordKey(entry));
       if (!record) return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'A previously selected work order is no longer accessible.', refreshRequired: true } };
       selected.push({ ...record, reserved: entry });
     }
-    if (body.scope === 'stale') {
-      remainingCount = records.filter(({ projection }) => projection.staleEligible && !projection.humanResolvedAt
-        && !reservation.selection.some((entry) => entry.roomId === projection.roomId && entry.workOrderId === projection.workOrderId)).length;
+    if (body.scope !== 'ids') {
+      const reservedKeys = new Set(reservation.selection.map(recordKey));
+      remainingCount = records.filter(({ projection }) => !projection.humanResolvedAt && !reservedKeys.has(recordKey(projection))
+        && (body.scope === 'stale' ? projection.staleEligible : projection.decisionAbandonEligible)).length;
     }
     for (const { ownerSession, order: reviewed, reserved } of selected) {
       const claim = await store.mutateWorkOrder(reviewed.roomId, reviewed.workOrderId, async (latest) => {
@@ -973,7 +1000,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
           return { abort: true, result: { alreadyResolved: true } };
         }
         if (reserved.alreadyResolved) return { abort: true, result: { alreadyResolved: true } };
-        const projection = body.scope === 'stale' ? projector.projectOne(normalizeContextualOrder(session, latest)) : null;
+        const projection = body.scope !== 'ids' ? projector.projectOne(normalizeContextualOrder(session, latest)) : null;
         const stateError = bulkStateError(latest, projection, body.scope);
         if (stateError) return { abort: true, result: { error: stateError } };
         if (latest.humanResolvedAt) return { abort: true, result: { alreadyResolved: true } };
