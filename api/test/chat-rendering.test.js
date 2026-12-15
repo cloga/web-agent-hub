@@ -244,11 +244,13 @@ test('direct-chat keeps identical assistant text from unrelated turns', () => {
   const user = { role: 'user', messageId: 'native-prompt', content: 'Try the next file',
     createdAt: '2026-12-15T00:00:11Z' };
   const next = { ...hub, messageId: 'native-next', turnId: '', createdAt: '2026-12-15T00:00:12Z' };
+  const delayedHub = { ...hub, createdAt: '2026-12-15T00:00:14Z' };
   const older = { ...next, messageId: 'native-old', createdAt: '2026-12-15T00:00:01Z' };
   const differentTurn = { ...hub, messageId: 'native-different', turnId: 'turn-zero', createdAt: '2026-12-15T00:00:09Z' };
   const unknown = { ...next, messageId: 'native-unknown', createdAt: '' };
   for (const [existing, history, expected] of [
     [[hub], [user, next], ['m_stored', 'native-prompt', 'native-next']],
+    [[delayedHub], [user, next], ['native-prompt', 'native-next', 'm_stored']],
     [[hub], [older], ['native-old', 'm_stored']],
     [[hub], [differentTurn], ['native-different', 'm_stored']],
     [[hub], [unknown], ['native-unknown', 'm_stored']],
@@ -257,6 +259,24 @@ test('direct-chat keeps identical assistant text from unrelated turns', () => {
     ctx.state = { messages: existing, streamingTurnId: 'another-turn' };
     assert.deepEqual(Array.from(merge(ctx.state.messages, reconcile(history, true), { directHistory: true }), (row) => row.messageId),
       expected);
+  }
+});
+
+test('direct-chat uses a matched prompt to merge a delayed, truncated native reply', () => {
+  for (const nativeFirst of [false, true]) {
+    const { ctx, reconcile, merge } = directHistoryFunctions();
+    const hubUser = { role: 'user', messageId: 'hub-prompt', turnId: 'the-turn', content: 'Review',
+      createdAt: '2026-12-15T00:00:00Z' };
+    const hub = { role: 'assistant', messageId: 'hub-final', turnId: nativeFirst ? 'earlier-turn' : hubUser.turnId,
+      ...(nativeFirst ? { steeredTurnIds: [hubUser.turnId] } : {}), content: 'x'.repeat(3008),
+      createdAt: '2026-12-15T00:00:40Z' };
+    const user = { ...hubUser, messageId: 'native-prompt', turnId: '' };
+    const reply = { role: 'assistant', messageId: 'native-final', content: hub.content.slice(0, 3000), contentTruncated: true,
+      createdAt: '2026-12-15T00:00:10Z' };
+    const opts = { directHistory: true };
+    ctx.state = { messages: nativeFirst ? [] : [hubUser, hub] };
+    ctx.state.messages = merge(ctx.state.messages, reconcile([user, reply], true), opts);
+    assert.deepEqual(Array.from(merge(ctx.state.messages, [hubUser, hub], opts)), [hubUser, hub]);
   }
 });
 

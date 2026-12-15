@@ -333,10 +333,12 @@ export function readCopilotSessionHistory(sessionId, {
     let hasReply = false;
     let turnEnded = false;
     let transition = null;
-    const cleanAssistant = (text) => sanitizeRelayText(text || '', maxMessageChars).trim();
+    const cleanAssistant = (text) => sanitizeRelayText(text || '', maxMessageChars + 1);
     const normalizeForDedup = (s) => s.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    const pushAssistant = (content, id, ts, { isTaskCompleteSummary = false } = {}) => {
+    const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false } = {}) => {
+      const content = sanitized.slice(0, maxMessageChars).trim();
       if (!content) return;
+      const contentTruncated = sanitized.length > maxMessageChars;
       hasReply = true;
       const normContent = normalizeForDedup(content);
       const prev = out.length > turnStart ? out[out.length - 1] : null;
@@ -350,11 +352,14 @@ export function readCopilotSessionHistory(sessionId, {
           if (turnJoined.includes(normContent)) return;
           if (normContent.includes(normPrev) && normPrev.length >= 16) {
             prev.content = content;
+            if (contentTruncated) prev.contentTruncated = true;
+            else delete prev.contentTruncated;
             return;
           }
         }
       }
-      out.push({ messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts });
+      out.push({ messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts,
+        ...(contentTruncated ? { contentTruncated } : {}) });
     };
     const finishTurn = () => {
       if (transition && !hasReply) pushAssistant(...transition);
@@ -376,11 +381,15 @@ export function readCopilotSessionHistory(sessionId, {
       const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
       const etype = String(ev.type || '');
       const ts = String(ev.timestamp || ev.ts || '');
-      if (ACTIVE_TURN_EVENT_TYPES.has(etype)) turnEnded = false;
+      if (etype !== 'user.message' && ACTIVE_TURN_EVENT_TYPES.has(etype)) turnEnded = false;
 
       if (etype === 'user.message') {
-        finishTurn();
-        turnStart = out.length;
+        // Immediate steering can log a user message without ending the active turn.
+        if (turnEnded || !transition) {
+          finishTurn();
+          turnStart = out.length;
+        }
+        turnEnded = false;
         // Never relay transformedContent. If the two fields isolate a generated
         // suffix, content is already the display text (even when it quotes one).
         // Older Hub turns passed the annotated prompt itself as content.
@@ -403,7 +412,7 @@ export function readCopilotSessionHistory(sessionId, {
         const content = cleanAssistant(data.content || data.text);
         const id = ev.id || data.messageId;
         if (hasCopilotWorkToolRequests(data.toolRequests)) {
-          if (content) transition = [content, id, ts];
+          if (content.slice(0, maxMessageChars).trim()) transition = [content, id, ts];
         } else {
           pushAssistant(content, id, ts);
         }

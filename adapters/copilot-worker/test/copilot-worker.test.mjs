@@ -1829,7 +1829,10 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
     assert.equal(fallback[1].createdAt, timestamp);
   }
   const nextUser = event('user.message', 'u2', { content: 'Check again' });
-  assert.deepEqual(ids(...steps, nextUser, final, idle), ['u1', 'step2', 'u2', 'final']);
+  assert.deepEqual(ids(...steps, nextUser), ['u1', 'u2'], 'steering is not a terminal event');
+  assert.deepEqual(ids(...steps, nextUser, final, idle), ['u1', 'u2', 'final']);
+  assert.deepEqual(ids(...steps, event('abort', 'abort'), nextUser, final, idle), ['u1', 'step2', 'u2', 'final']);
+  assert.equal(history(user, event('assistant.message', 'long', { content: 'x'.repeat(3001) }))[1].contentTruncated, true);
   assert.deepEqual(ids(...steps, event('session.task_complete', 'continue', { outcome: 'continue', summary: 'Still working' })),
     ['u1']);
   const ask = event('tool.execution_start', 'ask', { toolName: 'ask_user', arguments: { question: 'Which file?' } });

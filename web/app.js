@@ -16322,6 +16322,7 @@
   // Session-local identity evidence, not display data. Carry it across API refreshes
   // without changing render signatures or mutating the received message objects.
   const confirmedNativeMessageIds = new WeakMap();
+  const nativeAssistantPrompts = new WeakMap();
 
   function sameDirectUserId(a, b) {
     return (a.messageId && a.messageId === b.messageId) || (a.turnId && a.turnId === b.turnId)
@@ -16398,9 +16399,21 @@
       if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
       const aliases = confirmedNativeMessageIds.get(hub);
       if (aliases?.has(native.messageId)) return index;
-      if (normalizeAssistantTextForMatch(previous.content) !== content) continue;
+      const previousContent = normalizeAssistantTextForMatch(previous.content);
+      const nativeContent = candidate._nativeHistory ? content : previousContent;
+      const hubContent = candidate._nativeHistory ? previousContent : content;
+      if (!nativeContent || (hubContent !== nativeContent
+        && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) continue;
       if (hub.turnId && hub.turnId === native.turnId) return index;
       if (aliases) continue;
+      const prompt = nativeAssistantPrompts.get(native);
+      if (prompt) {
+        // Prompt identity is stronger than comparing host time with Hub write time.
+        if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
+          && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
+          && sameDirectUserId(row, prompt))) return index;
+        continue;
+      }
       const previousAt = getMessageTimestampMs(previous);
       const distance = Math.abs(previousAt - at);
       // Unkeyed native timestamps can be slightly ahead of or behind Hub persistence,
@@ -16456,6 +16469,9 @@
         if (previous._nativeHistory && previous.messageId) ids.add(previous.messageId);
         if (message._nativeHistory && message.messageId) ids.add(message.messageId);
         if (ids.size) confirmedNativeMessageIds.set(merged[index], ids);
+      } else if (previous && directAssistant) {
+        const prompt = nativeAssistantPrompts.get(message) || nativeAssistantPrompts.get(previous);
+        if (prompt) nativeAssistantPrompts.set(merged[index], prompt);
       }
     }
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
@@ -16464,7 +16480,7 @@
 
   function reconcileNativeHistory(incoming, directHistory) {
     const available = state.messages.slice().reverse();
-    return incoming.slice().reverse().map((message) => {
+    const reconciled = incoming.slice().reverse().map((message) => {
       if (message.superMasterRun) return message;
       if (directHistory && message.role === 'user') return { ...message, _nativeHistory: true };
       let index = message.messageId ? available.findIndex((previous) => previous.messageId === message.messageId) : -1;
@@ -16485,6 +16501,14 @@
       if (index < 0) return { ...message, _nativeHistory: true };
       return mergeAttachmentFields(available.splice(index, 1)[0], message);
     }).reverse();
+    if (directHistory) {
+      let prompt;
+      for (const message of reconciled) {
+        if (message.role === 'user') prompt = message;
+        if (prompt && message.role === 'assistant' && message._nativeHistory) nativeAssistantPrompts.set(message, prompt);
+      }
+    }
+    return reconciled;
   }
 
   function mergeVisibleMessages(incoming, { latestPage = false, directHistory = false } = {}) {
