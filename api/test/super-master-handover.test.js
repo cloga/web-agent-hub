@@ -19,7 +19,7 @@ const {
 const {
   handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleListMessages, handleStopSession,
-  dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches,
+  dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches, flushFollowupBatches,
 } = require('../src/functions/sessions');
 const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
@@ -923,6 +923,23 @@ test('native context: a room sweep retries an interrupted single wake before bat
   for (const id of ['wake_b', 'wake_c']) {
     assert.equal((await store.getWorkOrder('sm', id)).followupHook.wakeTurnId, batch.turnId);
   }
+});
+
+test('a bounded sweep rebuilding a single wake never reads an unrelated room ledger', async (t) => {
+  const { store } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true, ids: ['wake_a', 'wake_b'] });
+  await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+  await store.createSession({ sessionId: 'slow', kind: 'room', memberId: 'owner', hostId: 'a' });
+  const orders = await Promise.all(['wake_a', 'wake_b'].map((id) => store.getWorkOrder('sm', id)));
+  const list = store.listWorkOrders.bind(store);
+  t.mock.method(store, 'listWorkOrders', (id, ...args) => {
+    assert.notEqual(id, 'slow', 'context must use the authorized order, not the live ledger');
+    return list(id, ...args);
+  });
+  const result = await flushFollowupBatches(store, orders, Date.now(), { deferredRooms: new Set(['slow']) });
+  assert.equal(result.dispatchedItems, 1);
+  assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeTurnId, pending.turnId);
+  assert.equal((await store.getWorkOrder('sm', 'wake_b')).followupHook.wakeAttempts, 0);
 });
 
 test('cancellation during packet persistence cannot leave an uncharged registration blocking checkpoints', async (t) => {

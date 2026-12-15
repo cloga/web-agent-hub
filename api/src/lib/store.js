@@ -3078,7 +3078,10 @@ class AzureStorageStore {
         await this.messagesTable.deleteEntity(pk, entity.rowKey, { etag: entity.etag });
         removed += 1;
       } catch (error) {
-        if (error.statusCode !== 404 && error.statusCode !== 412) throw error;
+        if (error.statusCode === 404 || error.statusCode === 412) continue;
+        if (beforeRunnerEpoch) throw error;
+        // Verifier and work-order cancellation must continue even when a pending row cannot be deleted.
+        console.warn('[pending-turns] Session cleanup deferred.', safeSessionId, entity.rowKey, error.statusCode || error.name);
       }
     }
     return removed;

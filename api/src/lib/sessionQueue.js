@@ -891,8 +891,9 @@ function createQueueService({
       const { turnId, inputOutboxId } = claim.reservation;
       const immediate = session.isSuperMaster && inputOutboxId;
       const inputConflict = immediate && error instanceof QueueError && error.status === 409;
-      // Keep the insert receipt: a later transcript scan can miss a temporarily unavailable Blob.
-      const message = immediate ? savedInput || (inputConflict && await store.getInsertedMessage(sessionId, `m_${turnId}`)) : null;
+      const denied = error instanceof QueueError && error.status === 403;
+      // The insert may commit before updating session counters fails. Read its exact row, not the transcript.
+      const message = immediate && !denied ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
       const saved = message?.role === 'user' && message.turnId === turnId && message.messageId === `m_${turnId}`;
       // Once the durable handoff commits, notification and transport errors cannot undo acceptance.
       if (accepted && saved) {
@@ -900,7 +901,7 @@ function createQueueService({
         return acceptedInput(turnId, message);
       }
       // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
-      const release = (error instanceof QueueError && error.status === 403) || (immediate && !saved && !claim.recoveredInput);
+      const release = denied || (immediate && !saved && !claim.recoveredInput);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
         return {

@@ -24,7 +24,7 @@ const {
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
-const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
+const { handleAppendMessage, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
 const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
@@ -167,6 +167,50 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('Azure: a verifier cleanup error does not abort cancellation or skip remaining rows', async (t) => {
+  const store = createAzureStore();
+  for (const turnId of ['first', 'second']) {
+    await store.enqueuePendingTurn('a', turnId, { sessionId: 'verifier', turnId, type: 'turn.start', payload: {} });
+  }
+  t.mock.method(store.messagesTable, 'deleteEntity', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  await store.deletePendingTurnsForSession('a', 'verifier');
+  assert.deepEqual((await store.listPendingTurns('a')).map((row) => row.turnId), ['first']);
+});
+
+test('Azure: a counter failure after inserting the immediate message preserves its receipt before FIFO', async (t) => {
+  const store = createAzureStore();
+  const member = { memberId: 'owner', role: 'owner' };
+  await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+  await store.saveAgentNode({ agentId: 'a', adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+  await store.upsertHost({ hostId: 'a', adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } });
+  const starts = [];
+  const service = createQueueService({
+    store, publish: async () => {}, resolveMember: async () => member, submit: submitTurnForMember,
+    dispatch: async (_store, _host, envelope) => { starts.push(envelope.turnId); return { sent: true }; },
+  });
+  await service.mutate('sm', member, 'POST', '', { prompt: 'Later', clientItemId: 'later' });
+  const update = store.sessionsTable.updateEntity;
+  let failed = false;
+  t.mock.method(store.sessionsTable, 'updateEntity', async (entity, ...args) => {
+    if (!failed && entity.partitionKey === 'session' && JSON.parse(entity.payloadJson).messageCount === 1) {
+      failed = true;
+      throw Object.assign(new Error('Message count update unavailable'), { statusCode: 503 });
+    }
+    return update(entity, ...args);
+  });
+  const result = await service.submitImmediate('sm', member, { prompt: 'First' });
+  assert.equal(failed, true);
+  assert.equal(result.status, 202);
+  const { turnId, message } = result.jsonBody;
+  assert.deepEqual(await store.getInsertedMessage('sm', `m_${turnId}`), message);
+  await service.drain('sm');
+  await service.drain('sm');
+  assert.deepEqual(starts, [turnId]);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns.map((q) => q.prompt), ['Later']);
+});
 
 test('Azure: late host cleanup excludes new epochs and a replacement between read and delete', async (t) => {
   const store = createAzureStore();

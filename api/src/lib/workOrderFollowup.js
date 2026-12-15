@@ -1247,7 +1247,7 @@ async function wakeWorkOrderFollowup({
       return { saved };
     }
     if (existingPending && !await retireUnsent(existingPending)) return {};
-    const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
+    const context = await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: [claimed.workOrder] });
     if (!context) {
       if (shouldDeferNativeBackgroundCheckpoint(runner)) deferredByBusyRunner = true;
       return {};
