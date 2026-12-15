@@ -110,6 +110,16 @@ export function workspacePreflightReason(error) {
     : ['EACCES', 'EPERM'].includes(error?.code) ? 'workspace_unreadable' : '';
 }
 
+export function hasGitWorkspace(workspaceDir) {
+  let directory = path.resolve(workspaceDir);
+  while (!fs.existsSync(path.join(directory, '.git'))) {
+    const parent = path.dirname(directory);
+    if (parent === directory) return false;
+    directory = parent;
+  }
+  return true;
+}
+
 function checkTurnLocally({ workspaceDir, githubTaskContext, repo, githubBindings, githubProfileOptions, deadline },
   execFileSyncImpl, env) {
   try {
@@ -118,19 +128,19 @@ function checkTurnLocally({ workspaceDir, githubTaskContext, repo, githubBinding
   } catch (error) {
     return failure(workspacePreflightReason(error) || 'workspace_unreadable');
   }
-  const options = (timeout) => ({ ...processOptions(Math.max(1, Math.min(timeout, deadline - Date.now()))), cwd: workspaceDir, env });
+  const options = (timeout = PREFLIGHT_MS) => ({ ...processOptions(Math.max(1, Math.min(timeout, deadline - Date.now()))), cwd: workspaceDir, env });
   const pipe = probeSpawnPipe({ execFileSyncImpl, timeoutMs: options(1000).timeout });
   if (!pipe.ok) return pipe;
   let git;
   try {
     git = resolveGitExecutable({ env });
-    if (!/^git version \d+\./.test(execFileSyncImpl(git, ['--version'], options(450)))) return failure('git_unavailable');
+    if (!/^git version \d+\./.test(execFileSyncImpl(git, ['--version'], options()))) return failure('git_unavailable');
   } catch {
     return failure('git_unavailable');
   }
-  if (!repo && !githubTaskContext) {
+  if (!repo && !githubTaskContext && hasGitWorkspace(workspaceDir)) {
     try {
-      repo = String(execFileSyncImpl(git, ['remote', 'get-url', 'origin'], options(350))).trim();
+      repo = String(execFileSyncImpl(git, ['remote', 'get-url', 'origin'], options())).trim();
     } catch (error) {
       // Git exits 2 for no origin and 128 outside a repository.
       if (![2, 128].includes(error.status)) return failure('git_workspace_unavailable');
@@ -153,7 +163,7 @@ function checkTurnLocally({ workspaceDir, githubTaskContext, repo, githubBinding
   try {
     const { command } = resolveGhExecutable({ env });
     if (!/^gh version \d+\./.test(execFileSyncImpl(command, ['--version'], {
-      ...options(350), env: githubChildEnvironment(configDir, env),
+      ...options(), env: githubChildEnvironment(configDir, env),
     }))) return failure('gh_unavailable');
   } catch {
     return failure('gh_unavailable');

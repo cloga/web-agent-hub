@@ -8,7 +8,7 @@ import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, va
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { applyGitHubHttpsReadiness, clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
-import { needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
+import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -1794,14 +1794,7 @@ export class WebAgentHubBridge {
     if (preflightContext === null) return null;
     let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
     if (!repo && workspaceDir) {
-      if (this.inspectGitWorkspace === inspectGitWorkspace) {
-        let directory = path.resolve(workspaceDir);
-        while (!fs.existsSync(path.join(directory, '.git'))) {
-          const parent = path.dirname(directory);
-          if (parent === directory) return null;
-          directory = parent;
-        }
-      }
+      if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
       const workspace = await this.inspectGitWorkspace(workspaceDir);
       if (workspace?.remoteHost && workspace.remoteHost !== 'github.com') return null;
       repo = workspace?.repo || '';
