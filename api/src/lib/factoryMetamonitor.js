@@ -65,6 +65,8 @@ const MAX_RESOLVED_ALERTS = 16;
 const MAX_CAS_RETRIES = 6;
 const MAX_EVIDENCE_ITEMS = 8;
 const MAX_VERIFIED_PR_READS = 8;
+const MAX_PERSISTED_STALL_KEYS = 256;
+const VERIFIED_MERGE_SCAN = Symbol('verifiedMergeScan');
 
 const P0_DETECTION_SLA_MS = 5 * 60_000;
 const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
@@ -608,36 +610,55 @@ function verifiedMergeKey({ roomId, workOrderId, repo, prNumber, headSha, verifi
   return hashId([roomId, workOrderId, repo, prNumber, headSha, verifiedAt]);
 }
 
-async function checkVerifiedMergeCandidates(candidates, { nowMs, signal, env, concurrency, priorStalls }) {
+async function checkVerifiedMergeCandidates(candidates, { signal, env, concurrency, priorScan }) {
   const byPr = new Map();
   for (const candidate of candidates) {
     byPr.set(`${candidate.repo}#${candidate.prNumber}`, candidate);
   }
   const entries = [...byPr.entries()].sort(([a], [b]) => a.localeCompare(b));
-  const batch = Math.floor(nowMs / METAMONITOR_INTERVAL_MS) % Math.max(1, Math.ceil(entries.length / MAX_VERIFIED_PR_READS));
+  const batchCount = Math.max(1, Math.ceil(entries.length / MAX_VERIFIED_PR_READS));
+  const batch = (priorScan?.nextBatch || 0) % batchCount;
   const start = batch * MAX_VERIFIED_PR_READS;
   const results = new Map(await mapWithConcurrency(
     entries.slice(start, start + MAX_VERIFIED_PR_READS), concurrency, async ([key, { repo, prNumber }]) => [
       key, await createGitHubIssueReader(repo, { signal, env }).readPullRequestState(prNumber),
     ],
   ));
-  const previouslyOpen = new Set(Array.isArray(priorStalls) ? priorStalls : []);
+  const previouslyOpen = new Set(Array.isArray(priorScan?.keys) ? priorScan.keys : []);
   const stalledVerifiedMerges = candidates.filter((candidate) => {
     const observed = results.get(`${candidate.repo}#${candidate.prNumber}`);
     if (!observed) return previouslyOpen.has(verifiedMergeKey(candidate));
     return observed.state === 'open' && (!candidate.headSha || candidate.headSha === observed.headSha);
   });
+  const unavailable = [...results.values()].filter((value) => !value).length;
+  const scope = hashId(candidates.map(verifiedMergeKey).sort());
+  let overflow = stalledVerifiedMerges.length > MAX_PERSISTED_STALL_KEYS
+    || (priorScan?.overflow && candidates.length > 0);
+  let clearBatches = 0;
+  if (overflow && !stalledVerifiedMerges.length && !unavailable) {
+    // Untracked stalls are cleared only after a complete conclusive rotation over the same candidates.
+    clearBatches = (priorScan?.scope === scope ? priorScan.clearBatches : 0) + 1;
+    if (clearBatches >= batchCount) {
+      overflow = false;
+      clearBatches = 0;
+    }
+  }
   return {
     stalledVerifiedMerges,
+    scan: {
+      keys: stalledVerifiedMerges.slice(0, MAX_PERSISTED_STALL_KEYS).map(verifiedMergeKey),
+      nextBatch: (batch + 1) % batchCount, scope, overflow: Boolean(overflow), clearBatches,
+    },
     verifiedMergeChecks: {
-      unavailable: [...results.values()].filter((value) => !value).length,
+      unavailable,
       deferred: entries.length - results.size,
+      overflow: Boolean(overflow),
     },
   };
 }
 
 async function evaluateSchedulerFollowupPlane({
-  orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env, priorStalls,
+  orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env, priorScan,
 }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.schedulerStallMs;
@@ -650,7 +671,7 @@ async function evaluateSchedulerFollowupPlane({
     stalledFollowups: [],
     stalledMergeReconciliations: [],
     stalledVerifiedMerges: [],
-    verifiedMergeChecks: { unavailable: 0, deferred: 0 },
+    verifiedMergeChecks: { unavailable: 0, deferred: 0, overflow: false },
     stalledHandbacks: [],
     failedItems: [],
     readError: null,
@@ -908,13 +929,14 @@ async function evaluateSchedulerFollowupPlane({
     }
   }
 
-  const { stalledVerifiedMerges, verifiedMergeChecks } = await checkVerifiedMergeCandidates(verifiedMergeCandidates, {
-    nowMs, signal: readSignal, env, concurrency: thresholds.roomReadConcurrency, priorStalls,
+  const { stalledVerifiedMerges, verifiedMergeChecks, scan } = await checkVerifiedMergeCandidates(verifiedMergeCandidates, {
+    signal: readSignal, env, concurrency: thresholds.roomReadConcurrency, priorScan,
   });
   const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
   const lastSuccessAt = isoOrNull(latestSuccessMs);
   const summary = {
     ...base,
+    [VERIFIED_MERGE_SCAN]: scan,
     lastSuccessAt,
     stalledQueuedBlocked: stalledQueuedBlocked.slice(0, MAX_EVIDENCE_ITEMS),
     stalledFollowups: stalledFollowups.slice(0, MAX_EVIDENCE_ITEMS),
@@ -937,16 +959,17 @@ async function evaluateSchedulerFollowupPlane({
   }
   const totalStalled = stalledQueuedBlocked.length + stalledFollowups.length
     + stalledMergeReconciliations.length + stalledHandbacks.length + stalledVerifiedMerges.length;
-  if (totalStalled > 0 || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
+  if (totalStalled > 0 || scan.overflow || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
     return {
       ...summary,
       state: PLANE_STATES.MISSED_TRIGGER,
       reason: stalledVerifiedMerges.length
         ? `schedulerFollowup has ${totalStalled} overdue item(s), including ${stalledVerifiedMerges.length} verified PR(s) last confirmed open without a merge owner after 15 minutes.`
-        : totalStalled > 0
+        : scan.overflow ? 'Verified PR stall coverage exceeded the ledger budget; awaiting a complete clean GitHub check.'
+          : totalStalled > 0
           ? `schedulerFollowup has ${totalStalled} overdue item(s) not advanced within SLA.`
           : hbOverride.reason,
-      ...(stalledVerifiedMerges.length ? { nextAction: 'inspect_verified_pr_merge_ownership' } : {}),
+      ...(stalledVerifiedMerges.length || scan.overflow ? { nextAction: 'inspect_verified_pr_merge_ownership' } : {}),
       lagMs: hbOverride?.lagMs ?? Math.max(
         0,
         ...stalledQueuedBlocked.map((i) => i.ageMs || 0),
@@ -1604,7 +1627,7 @@ async function evaluateFactoryHealth({
     evaluateSchedulerFollowupPlane({
       orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet,
       planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds, readSignal, env,
-      priorStalls: persistedState?.verifiedMergeStallKeys,
+      priorScan: persistedState?.verifiedMergeScan,
     }),
   ]);
   const verification = evaluateVerificationPlane({
@@ -1708,10 +1731,7 @@ function compactStateForStorage(snapshot, priorState) {
     overallStatus: snapshot.overallStatus,
     ok: snapshot.ok,
     owner: snapshot.owner,
-    verifiedMergeStallKeys: snapshot.planes.schedulerFollowup.readError
-      || snapshot.planes.schedulerFollowup.state === PLANE_STATES.PAUSED
-      ? priorState?.verifiedMergeStallKeys || []
-      : snapshot.planes.schedulerFollowup.stalledVerifiedMerges.map(verifiedMergeKey),
+    verifiedMergeScan: snapshot.planes.schedulerFollowup[VERIFIED_MERGE_SCAN] || priorState?.verifiedMergeScan,
     planeStates: Object.fromEntries(CONTROL_PLANES.map((id) => [id, {
       state: snapshot.planes[id].state,
       lastSuccessAt: snapshot.planes[id].lastSuccessAt,
