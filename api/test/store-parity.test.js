@@ -243,6 +243,21 @@ for (const append of [false, true]) for (const takeoverWins of [false, true]) {
   });
 }
 
+test('protocol probe slot is bounded per host and rejects stale cross-instance receipts', async () => {
+  const a = createAzureStore();
+  const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });
+  const record = { runId: 'original' };
+  assert.equal(await a.getProtocolProbe('host'), null);
+  const creates = await Promise.all([a, b].map(store => store.saveProtocolProbe('host', undefined, record)));
+  assert.deepEqual(creates.sort(), [false, true]);
+  const old = await b.getProtocolProbe('host');
+  assert.deepEqual(old.value, record);
+  assert.equal(await a.saveProtocolProbe('host', old.etag, { runId: 'new' }), true);
+  assert.equal(await b.saveProtocolProbe('host', old.etag, { ...record, status: 'passed' }), false);
+  assert.equal((await b.getProtocolProbe('host')).value.runId, 'new');
+  assert.equal(await a.getProtocolProbe('another'), null);
+});
+
 test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
   const a = createAzureStore();
   const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });
