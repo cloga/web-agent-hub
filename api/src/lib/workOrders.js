@@ -14,6 +14,13 @@ const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
 const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUTO_DEDUP_WINDOW_MS = 60 * 1000;
 const WORK_ORDER_DISPATCH_HEADER = '[群聊派单执行指令]';
+const SUPER_MASTER_DISPATCH_HEADER = '[Super Master 直派执行指令]';
+
+function isWorkOrderDispatchMessage(content) {
+  if (typeof content !== 'string') return false;
+  return content.startsWith(`${WORK_ORDER_DISPATCH_HEADER}\n`)
+    || content.startsWith(`${SUPER_MASTER_DISPATCH_HEADER}\n`);
+}
 const VERIFICATION_STRATEGIES = Object.freeze({
   LEGACY_DUAL: 'legacy_dual',
   HUB_UNIFIED_PREMERGE: 'hub_unified_premerge',
@@ -385,7 +392,7 @@ async function findOriginalNodeResultTime(store, node, appendTurns) {
         if (!receipts.has(turnId)) receipts.set(turnId, createdAt);
       }
       // If an append replaced the node's turn ID, correlate the receipt with its dispatch.
-      if (!originalTurn && role === 'user' && content?.startsWith(`${WORK_ORDER_DISPATCH_HEADER}\n`) && receipts.has(turnId)) {
+      if (!originalTurn && role === 'user' && isWorkOrderDispatchMessage(content) && receipts.has(turnId)) {
         return receipts.get(turnId);
       }
     }
@@ -475,10 +482,11 @@ function executionGuidance(order) {
 function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
+  const isSuperMasterDirect = workOrder?.ownerKind === 'super_master';
   const lines = [
-    WORK_ORDER_DISPATCH_HEADER,
+    isSuperMasterDirect ? SUPER_MASTER_DISPATCH_HEADER : WORK_ORDER_DISPATCH_HEADER,
     '<work_order_context>',
-    `来源群聊：${roomTitle || 'Group Chat'}`,
+    isSuperMasterDirect ? `来源会话：${roomTitle || 'Super Master'}` : `来源群聊：${roomTitle || 'Group Chat'}`,
     `派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `执行模式：${executionModeLabel(execMode)}`,
   ];
@@ -814,10 +822,11 @@ function findDuplicateAppend(appends = [], appendKeyInfo = null, nowMs = Date.no
 function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
+  const isSuperMasterDirect = workOrder?.ownerKind === 'super_master';
   const lines = [
-    `[群聊工单追加指令 #${appendIndex}]`,
+    isSuperMasterDirect ? `[Super Master 工单追加指令 #${appendIndex}]` : `[群聊工单追加指令 #${appendIndex}]`,
     '<work_order_context>',
-    `来源群聊：${roomTitle || 'Group Chat'}`,
+    isSuperMasterDirect ? `来源会话：${roomTitle || 'Super Master'}` : `来源群聊：${roomTitle || 'Group Chat'}`,
     `原派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `工单 ID：${(workOrder && workOrder.workOrderId) || ''}`,
     `沿用执行模式：${executionModeLabel(execMode)}（不可提权）`,
@@ -891,6 +900,7 @@ module.exports = {
   compactWorkOrderStatusList,
   isActiveWorkOrderForStatus,
   executionModeLabel,
+  isWorkOrderDispatchMessage,
   buildWorkOrderPrompt,
   buildWorkOrderAppendPrompt,
   detectBlockedWorkOrderReply,

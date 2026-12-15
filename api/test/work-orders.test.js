@@ -1790,3 +1790,112 @@ test('workOrderPrompt: includes Windows git -h guardrail to prevent browser help
   assert.match(roPrompt, /git <子命令> -h/);
 });
 
+test('issue-160: Super Master direct work orders use Super Master headers and source session while room orders keep group wording', async () => {
+  const {
+    buildWorkOrderPrompt,
+    buildWorkOrderAppendPrompt,
+    isWorkOrderDispatchMessage,
+    compactStoredWorkOrderForStatus,
+  } = require('../src/lib/workOrders');
+  const { MemoryStore } = require('../src/lib/store');
+
+  const smOrder = {
+    workOrderId: 'wo_sm_160',
+    ownerKind: 'super_master',
+    title: '修复直派文案',
+    prompt: '检查直派工单头',
+    configSnapshot: { executionMode: 'autopilot', taskType: 'implementation' },
+  };
+  const smInitial = buildWorkOrderPrompt({ workOrder: smOrder, nodeSnapshot: {}, roomTitle: 'Super Master' });
+  assert.ok(smInitial.startsWith('[Super Master 直派执行指令]\n'));
+  assert.match(smInitial, /来源会话：Super Master/);
+  assert.doesNotMatch(smInitial, /群聊|来源群聊/);
+
+  const smDefault = buildWorkOrderPrompt({ workOrder: smOrder, nodeSnapshot: {}, roomTitle: '' });
+  assert.match(smDefault, /来源会话：Super Master/);
+  assert.doesNotMatch(smDefault, /来源群聊/);
+
+  const smAppend = buildWorkOrderAppendPrompt({
+    workOrder: smOrder,
+    append: { content: '补充回归测试' },
+    appendIndex: 2,
+    nodeSnapshot: {},
+    roomTitle: 'Super Master',
+  });
+  assert.ok(smAppend.startsWith('[Super Master 工单追加指令 #2]\n'));
+  assert.match(smAppend, /来源会话：Super Master/);
+  assert.doesNotMatch(smAppend, /群聊|来源群聊/);
+
+  const roomOrder = {
+    workOrderId: 'wo_room_160',
+    ownerKind: 'room',
+    title: '群聊派单',
+    prompt: '检查群聊工单头',
+    configSnapshot: { executionMode: 'hitl', taskType: 'implementation' },
+  };
+  const roomInitial = buildWorkOrderPrompt({ workOrder: roomOrder, nodeSnapshot: {}, roomTitle: '研发群' });
+  assert.ok(roomInitial.startsWith('[群聊派单执行指令]\n'));
+  assert.match(roomInitial, /来源群聊：研发群/);
+
+  const roomAppend = buildWorkOrderAppendPrompt({
+    workOrder: roomOrder,
+    append: { content: '继续排查' },
+    appendIndex: 1,
+    nodeSnapshot: {},
+    roomTitle: '研发群',
+  });
+  assert.ok(roomAppend.startsWith('[群聊工单追加指令 #1]\n'));
+  assert.match(roomAppend, /来源群聊：研发群/);
+
+  // Both new Super Master and legacy room dispatch prefixes match
+  assert.equal(isWorkOrderDispatchMessage(smInitial), true);
+  assert.equal(isWorkOrderDispatchMessage(roomInitial), true);
+  assert.equal(isWorkOrderDispatchMessage(smAppend), false);
+  assert.equal(isWorkOrderDispatchMessage('ordinary user message'), false);
+
+  // History replay correlation accepts [Super Master 直派执行指令] when an append replaced node.turnId
+  const store = new MemoryStore();
+  const execSession = await store.createSession({
+    memberId: 'owner', hostId: 'h1', title: 'Exec SM',
+  });
+  await store.appendMessage(execSession.sessionId, {
+    turnId: 'turn_orig',
+    role: 'user',
+    content: smInitial,
+    createdAt: '2026-12-15T10:00:00.000Z',
+  });
+  await store.appendMessage(execSession.sessionId, {
+    turnId: 'turn_orig',
+    role: 'assistant',
+    status: 'completed',
+    content: '首单已完成',
+    createdAt: '2026-12-15T10:05:00.000Z',
+  });
+  const compacted = await compactStoredWorkOrderForStatus(store, {
+    workOrderId: 'wo_sm_160',
+    ownerKind: 'super_master',
+    status: 'completed',
+    nodes: {
+      h1: {
+        hostId: 'h1',
+        status: 'completed',
+        execSessionId: execSession.sessionId,
+        turnId: 'turn_append_1',
+        startedAt: '2026-12-15T10:00:00.000Z',
+        completedAt: '2026-12-15T10:06:00.000Z',
+        resultPreview: '首单已完成',
+      },
+    },
+    appends: [{
+      appendId: 'ap_1',
+      turnId: 'turn_append_1',
+      status: 'completed',
+      content: '补充',
+      createdAt: '2026-12-15T10:04:00.000Z',
+      completedAt: '2026-12-15T10:06:00.000Z',
+    }],
+  });
+  assert.equal(compacted.latestResultPreview, '首单已完成');
+});
+
+
