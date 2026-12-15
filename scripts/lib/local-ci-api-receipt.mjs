@@ -26,19 +26,66 @@ export function isCi(env) {
   return Object.keys(env).some((name) => /^(CI|CONTINUOUS_INTEGRATION|GITHUB_ACTIONS|TF_BUILD|JENKINS_URL|TEAMCITY_VERSION)$/i.test(name));
 }
 
+const MAX_GIT_CONFIG_PARAMETERS = 32;
+
+function isSafeGitConfigEntry(rawKey, rawValue) {
+  if (typeof rawKey !== 'string' || typeof rawValue !== 'string') return false;
+  if (/[\0-\x1f\x7f]/.test(rawKey) || /[\0-\x1f\x7f]/.test(rawValue)) return false;
+  const key = rawKey.toLowerCase();
+  const value = rawValue.toLowerCase();
+  if (key === 'core.fsmonitor' && value === 'false') return true;
+  if (key === 'safe.barerepository' && /^(explicit|all)$/.test(value)) return true;
+  if (key === 'credential.interactive' && /^(false|never)$/.test(value)) return true;
+  if (/^credential(?:\.[^=\r\n]+)?\.helper$/.test(key)) return true;
+  return false;
+}
+
+function parseGitConfigParameters(raw) {
+  if (typeof raw !== 'string') return null;
+  const entries = [];
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && raw[i] === ' ') i++;
+    if (i >= len) break;
+    if (raw[i] !== "'") return null;
+    i++;
+    let token = '';
+    let closed = false;
+    while (i < len) {
+      if (raw[i] === "'") {
+        if (raw.slice(i, i + 4) === "'\\''") {
+          token += "'";
+          i += 4;
+          continue;
+        }
+        i++;
+        closed = true;
+        break;
+      }
+      token += raw[i++];
+    }
+    if (!closed || (i < len && raw[i] !== ' ')) return null;
+    const eq = token.indexOf('=');
+    if (eq <= 0) return null;
+    entries.push([token.slice(0, eq), token.slice(eq + 1)]);
+    if (entries.length > MAX_GIT_CONFIG_PARAMETERS) return null;
+  }
+  return entries;
+}
+
 export function hasGitScopeOverride(env) {
   const vars = Object.fromEntries(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]));
   if (Object.keys(vars).some((name) =>
-    /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|REPLACE_REF_BASE|GRAFT_FILE|SHALLOW_FILE|QUARANTINE_PATH|CONFIG_PARAMETERS|CONFIG_GLOBAL|CONFIG_SYSTEM)$/.test(name))) return true;
+    /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|REPLACE_REF_BASE|GRAFT_FILE|SHALLOW_FILE|QUARANTINE_PATH|CONFIG_GLOBAL|CONFIG_SYSTEM)$/.test(name))) return true;
+  if (vars.GIT_CONFIG_PARAMETERS !== undefined) {
+    const parsed = parseGitConfigParameters(vars.GIT_CONFIG_PARAMETERS);
+    if (!parsed || parsed.some(([key, value]) => !isSafeGitConfigEntry(key, value))) return true;
+  }
   const count = vars.GIT_CONFIG_COUNT ?? '0';
   if (!/^(?:[0-9]|1[0-6])$/.test(count)) return true;
   for (let index = 0; index < Number(count); index++) {
-    const key = vars[`GIT_CONFIG_KEY_${index}`]?.toLowerCase();
-    const value = vars[`GIT_CONFIG_VALUE_${index}`]?.toLowerCase();
-    if (key === 'core.fsmonitor' && value === 'false') continue;
-    if (key === 'safe.barerepository' && /^(explicit|all)$/.test(value)) continue;
-    if (key === 'credential.interactive' && /^(false|never)$/.test(value)) continue;
-    return true;
+    if (!isSafeGitConfigEntry(vars[`GIT_CONFIG_KEY_${index}`], vars[`GIT_CONFIG_VALUE_${index}`])) return true;
   }
   return false;
 }
