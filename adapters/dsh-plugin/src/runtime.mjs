@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.98';
+export const RUNTIME_VERSION = '0.2.99';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -744,13 +744,26 @@ export function createCordisRunner(ctx) {
       }
 
       async function execute() {
+        const hadLiveAgent = !isSuperMasterAsk && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
+        const openStartedAt = Date.now();
         const agent = await withAbortSignal(open, isSuperMasterAsk ? signal : undefined).catch((error) => {
           const err = error instanceof Error ? error : new Error(String(error));
           err.externalSessionId = dshSessionId;
           throw err;
         });
+        const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
-          return await runAgentTurn(agent);
+          const res = await runAgentTurn(agent);
+          return {
+            ...res,
+            telemetry: {
+              ...(res?.telemetry || {}),
+              clientStartMs: 0,
+              sessionOpenMs,
+              clientReused: true,
+              sessionReused: hadLiveAgent,
+            },
+          };
         } finally {
           if (askHandle) await withAbortSignal(disposeAsk, AbortSignal.timeout(3000));
         }

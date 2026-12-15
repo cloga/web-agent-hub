@@ -280,6 +280,10 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   const sanitized = sanitizeTurnTelemetry({
     ttftMs: 1234.6,
     durationMs: 4567,
+    prepareMs: 42.4,
+    clientStartMs: 0,
+    sessionOpenMs: 95,
+    persistMs: 18,
     toolCalls: 3,
     toolFailures: 1,
     requestedEffort: 'high',
@@ -290,6 +294,10 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
     rawOutput: 'SECRET_OUTPUT',
   });
   assert.equal(sanitized.ttftMs, 1235);
+  assert.equal(sanitized.prepareMs, 42);
+  assert.equal(sanitized.clientStartMs, 0);
+  assert.equal(sanitized.sessionOpenMs, 95);
+  assert.equal(sanitized.persistMs, 18);
   assert.equal(sanitized.effectiveEffort, 'auto');
   assert.equal(sanitized.effortFallback, true);
   assert.equal(sanitized.delegatedMaxEffort, 'xhigh');
