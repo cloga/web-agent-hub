@@ -346,7 +346,9 @@ test('merged zombie releases path and PR dependencies without granting approval 
         status: id === 'append' ? 'completed' : 'running', startedAt, turnId: id === 'append' ? 't_original' : turnId,
         execSessionId: `execution_${id}`,
         ...(['pending', 'conflicting'].includes(id) ? { backgroundWait: {
-          deliveryBinding: { ...binding, turnId, workOrderId: id, ...(id === 'conflicting' ? { prNumber: 399 } : {}) },
+          deliveryBinding: { ...binding, turnId, workOrderId: id, ...(id === 'conflicting' ? {
+            prNumber: undefined, headSha: sha(399),
+          } : {}) },
         } } : {}),
       } },
       ...(id === 'append' ? { appends: [{

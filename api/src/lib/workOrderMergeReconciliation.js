@@ -124,9 +124,10 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
 function runningMergeScope(order, nowMs) {
   if (order.status !== 'running' || order.stoppedAt || order.supersededBy || order.humanResolvedAt || order.continuationReservation
     || order.verificationStatus === 'stopped' || hasPendingMergeReceipt(order)
-    || order.configSnapshot?.executionMode === 'readonly') return null;
+    || order.configSnapshot?.executionMode === 'readonly'
+    || order.configSnapshot?.deliveryContract?.state === 'issue_created') return null;
   const active = (order.appends || []).filter((append) => isActiveAppend(append) || append?.status === 'retrying');
-  if (active.length > 1 || active.some(({ status }) => status !== 'running')) return null;
+  if (active.length > 1 || active.some(({ status, startedAt }) => status !== 'running' || !Number.isFinite(Date.parse(startedAt)))) return null;
   const append = active[0];
   const project = order.configSnapshot?.projectRepo || order.projectRepo;
   const repo = normalizeRepo(project?.repo || project) || (!append && boundWorkOrderPr(order)?.repo);
@@ -159,11 +160,11 @@ async function executionReceipt(store, order, { record, sessionId, append, hostI
 }
 
 function prBinding(value, repo) {
-  if (!value || (!value.prNumber && !value.prUrl)) return undefined;
+  if (!value || (!value.prNumber && !value.prUrl && !value.headSha && !value.repo)) return undefined;
   const url = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/i.exec(value.prUrl || '');
-  const prNumber = Number(value.prNumber || url?.[2]);
+  const prNumber = Number(value.prNumber || url?.[2] || 0);
   const headSha = String(value.headSha || '').toLowerCase();
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1
+  if (!Number.isSafeInteger(prNumber) || prNumber < 0
     || (value.repo && normalizeRepo(value.repo) !== repo)
     || (value.prUrl && (normalizeRepo(url?.[1]) !== repo || Number(url?.[2]) !== prNumber))
     || (headSha && !/^[a-f0-9]{40}$/.test(headSha))) return null;
@@ -178,9 +179,10 @@ async function observeRunningMerge(store, order, nowMs, readIssueLink) {
   const precheck = !append && order.verificationPrecheck;
   const currentPrecheck = precheck && (precheck.deliveryKey === deliveryKey
     || (!precheck.deliveryKey && deliveryKey === '1:0')) ? precheck : null;
-  const initial = !append && deliveryKey === '1:0';
+  const initial = deliveryKey === '1:0' && !order.appends?.length;
   const current = !append && (initial || currentPrecheck) ? boundWorkOrderPr(order) : null;
-  const sources = [current, currentPrecheck?.prReady, append?.deliveryEvidence];
+  const operation = order.configSnapshot?.deliveryContract;
+  const sources = [current, currentPrecheck?.prReady, append?.deliveryEvidence, operation?.state === 'pr_merged' ? operation : null];
   if (initial) sources.push(order, order.deliveryEvidence, order.releaseEvidence, order.mergeState);
   let settled = true;
   for (const turn of turns) {
@@ -212,15 +214,12 @@ async function observeRunningMerge(store, order, nowMs, readIssueLink) {
     }
   }
   const bindings = sources.map((source) => prBinding(source, repo)).filter((binding) => binding !== undefined);
-  if (bindings.includes(null) || new Set(bindings.map((binding) => binding.prNumber)).size > 1) return null;
+  if (bindings.includes(null)) return null;
+  const numbers = new Set(bindings.map((binding) => binding.prNumber).filter(Boolean));
+  if (numbers.size > 1) return null;
   const heads = new Set(bindings.map((binding) => binding.headSha).filter(Boolean));
-  if (initial && order.headSha) {
-    const head = String(order.headSha).toLowerCase();
-    if (!/^[a-f0-9]{40}$/.test(head)) return null;
-    heads.add(head);
-  }
   if (heads.size > 1) return null;
-  let binding = bindings[0];
+  let binding = bindings.find(({ prNumber }) => prNumber);
   if (!binding && initial && readIssueLink) {
     const link = await store.getWorkOrderIssueLink(repo, order.roomId, order.workOrderId);
     if (link?.sourceCreatedAt === order.createdAt && link.roomId === order.roomId && link.workOrderId === order.workOrderId
