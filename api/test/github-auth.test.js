@@ -16,6 +16,7 @@ const { handleHostHeartbeat, mergeAgentWithHeartbeat, handleListPendingTurns } =
 const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
 const { handleNegotiate } = require('../src/functions/pubsub');
 const { EVENT_TYPES } = require('../src/lib/protocol');
+const { prepareHostEnvelope, authorizeStoredHostEnvelope } = require('../src/lib/authRouting');
 const profile = (profileId = 'work') => ({ profileId, status: 'authenticated', login: 'octocat', host: 'github.com', checkedAt: new Date().toISOString() });
 
 function setup(t) {
@@ -129,7 +130,8 @@ test('default HTTPS uses its own failed API probe, not a healthy managed profile
 test('all GitHub owner routes reject unauthenticated and non-owner callers', async (t) => {
   setup(t);
   for (const handler of [handlers.handleGetGithubConfig, handlers.handlePutGithubBindings, handlers.handleGithubLogin,
-    handlers.handlePutGithubOauthClient, handlers.handleGithubAction, handlers.handleGetGithubOperation, handlers.handleCancelGithubOperation]) {
+    handlers.handlePutGithubOauthClient, handlers.handleAddGithubPersonalBinding, handlers.handleGithubAction,
+    handlers.handleGetGithubOperation, handlers.handleCancelGithubOperation]) {
     for (const [memberId, status] of [[null, 401], ['family', 403]]) {
       const result = await handler(request({}, memberId));
       assert.equal(result.status, status);
@@ -203,6 +205,169 @@ test('bindings normalize names, prefer exact repositories and prohibit paths/nat
     assert.equal((await start(store, { profileId })).status, 400);
   }
   assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'ACME/repo': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
+});
+
+test('one-click personal binding uses verified profile login and never overwrites an explicit wildcard', async (t) => {
+  const { store } = setup(t);
+  const add = (repo = 'OCTOCAT/*', hostId = 'pc') =>
+    handlers.handleAddGithubPersonalBinding(request({ repo, profileId: 'work' }, 'owner', { hostId }));
+  const login = await start(store);
+  await handlers.handleUpdateGithubOperation(opRequest(login.jsonBody.operationId, {
+    status: 'succeeded', profile: { ...profile(), login: 'OctoCat' },
+  }));
+  await store.saveGithubConfig('owner', {
+    oauthClientId: 'Iv1.exampleApp', bindings: { 'octocat/exception': { profileId: 'override' } },
+  });
+  const config = await handlers.handleGetGithubConfig(request());
+  assert.deepEqual(config.jsonBody.hosts[0].personalBindings, [{ repo: 'octocat/*', profileId: 'work' }]);
+  assert.deepEqual((await add('example-org/*')).jsonBody, { error: 'personal_binding_unavailable' });
+  assert.equal((await add('octocat/repo')).status, 400);
+  assert.equal((await add('octocat/*', 'missing')).status, 404);
+  const saved = await add();
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.jsonBody.bindings, {
+    'octocat/exception': { profileId: 'override' },
+    'octocat/*': { profileId: 'work', personal: true },
+  });
+  assert.equal((await add()).status, 200, 'a retried click is idempotent');
+  assert.equal((await store.getGithubConfig('owner')).oauthClientId, 'Iv1.exampleApp');
+  assert.equal(await store.getGithubConfig('owner2'), null);
+  const explicit = { 'octocat/*': { profileId: 'existing' } };
+  await store.patchGithubConfig('owner', { bindings: explicit });
+  assert.equal((await add()).status, 409);
+  assert.deepEqual((await store.getGithubConfig('owner')).bindings, explicit);
+  const full = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`octocat/repo-${i}`, { profileId: 'work' }]));
+  await store.patchGithubConfig('owner', { bindings: full });
+  assert.deepEqual((await add()).jsonBody, { error: 'github_binding_limit' });
+  assert.deepEqual((await store.getGithubConfig('owner')).bindings, full);
+
+  for (const profiles of [
+    [{ ...profile(), status: 'auth_required' }],
+    [{ ...profile(), host: 'enterprise.example' }],
+    [profile(), profile('second')],
+  ]) {
+    await store.upsertHost({ hostId: 'pc', githubAuth: { cliAvailable: true, profiles } });
+    assert.deepEqual((await add()).jsonBody, { error: 'personal_binding_unavailable' });
+    const config = await handlers.handleGetGithubConfig(request());
+    assert.deepEqual(config.jsonBody.hosts[0].personalBindings, []);
+  }
+});
+
+test('one-click personal bindings fail closed on other repos, changed identities and queued reauthorization', async (t) => {
+  const { store } = setup(t);
+  const workspaces = [
+    { workspaceId: 'own', git: { repo: 'octocat/repo', remoteHost: 'github.com' } },
+    { workspaceId: 'org', git: { repo: 'example-org/repo', remoteHost: 'github.com' } },
+    { workspaceId: 'enterprise', git: { repo: 'octocat/repo', remoteHost: 'enterprise.example' } },
+    { workspaceId: 'exact', git: { repo: 'octocat/exception', remoteHost: 'github.com' } },
+  ];
+  const heartbeat = (hostId, p) => store.upsertHost({
+    hostId, workspaceTree: workspaces, githubAuth: { cliAvailable: true, profiles: p },
+  });
+  await heartbeat('pc', [profile()]);
+  await heartbeat('other', [{ ...profile(), login: 'another' }]);
+  const envelope = async (workspaceId, hostId = 'pc', memberId = 'owner') => {
+    const sessionId = [workspaceId, hostId, memberId].join('-');
+    await store.createSession({ sessionId, hostId, memberId, workspaceId });
+    return { type: EVENT_TYPES.TURN_START, hostId, sessionId, payload: {} };
+  };
+  const own = await envelope('own');
+  const prepare = async (e) => (await prepareHostEnvelope(store, e.hostId, { ...e })).payload.githubContext;
+  const reauthorize = async (e) => (await authorizeStoredHostEnvelope(store, e)).payload.githubContext;
+  const unbound = await prepareHostEnvelope(store, 'pc', { ...own });
+  assert.equal(unbound.payload.githubContext, undefined);
+  await store.saveGithubConfig('owner', { bindings: { 'octocat/exception': { profileId: 'override' } } });
+  assert.equal((await handlers.handleAddGithubPersonalBinding(
+    request({ repo: 'octocat/*', profileId: 'work' }, 'owner', { hostId: 'pc' }),
+  )).status, 200);
+  const bound = await prepareHostEnvelope(store, 'pc', { ...own });
+  const context = { repo: 'octocat/repo', profileId: 'work', personal: true };
+  assert.deepEqual(bound.payload.githubContext, context);
+  assert.deepEqual(bound.payload.githubBindings, { 'octocat/repo': 'work' });
+  assert.equal(await reauthorize(unbound), undefined, 'an already queued unbound turn cannot gain a profile');
+  assert.deepEqual(await reauthorize(bound), context);
+  await store.createSession({ sessionId: 'project-room', hostId: 'pc', memberId: 'owner', kind: 'room',
+    projectRepo: { repo: 'octocat/repo', url: 'https://github.com/octocat/repo.git' } });
+  await store.createSession({ sessionId: 'project', hostId: 'pc', memberId: 'owner', workspaceId: 'absent',
+    workOrderRoomId: 'project-room' });
+  assert.deepEqual(await prepare({ ...own, sessionId: 'project' }), context);
+  assert.deepEqual(await prepare(await envelope('exact')), { repo: 'octocat/exception', profileId: 'override' });
+  for (const target of [
+    await envelope('org'), await envelope('enterprise'), await envelope('own', 'other'), await envelope('own', 'pc', 'owner2'),
+  ]) assert.equal(await prepare(target), undefined, target.sessionId);
+  await heartbeat('pc', [{ ...profile(), login: 'another' }]);
+  assert.equal(await prepare(own), undefined);
+  assert.equal(await reauthorize(bound), undefined);
+  await store.patchGithubConfig('owner', { bindings: { 'octocat/*': { profileId: 'work' } } });
+  assert.equal(await reauthorize(bound), undefined, 'same profile ID without its personal identity guard is not equivalent');
+  assert.deepEqual(await prepare(own), { repo: 'octocat/repo', profileId: 'work' }, 'manual cross-account routing remains explicit');
+});
+
+test('delegated verifier personal bindings retain their identity guard with or without a checkout', async (t) => {
+  const { store } = setup(t);
+  const hostId = 'pc', roomId = 'room', workOrderId = 'order', sessionId = 'verifier', verificationRunId = 'review';
+  const repo = 'octocat/repo', headSha = 'a'.repeat(40);
+  const order = {
+    workOrderId, verifierSessionId: sessionId, verifierHostId: hostId, verificationRunId,
+    verificationStatus: 'verifying', verificationStrategy: 'legacy_dual',
+    configSnapshot: { projectRepo: { repo } },
+    verificationPrecheck: {
+      headSha, reviewBase: null, detectedAnchors: { pullRequests: ['PR #12'] },
+      reviewBaseDelegated: { repo, headSha, prNumber: 12, reason: 'cloud_github_repo_inaccessible' },
+    },
+  };
+  await store.createWorkOrder(roomId, order);
+  await store.createSession({
+    sessionId, hostId, memberId: 'owner', isSuperMaster: true, sessionRole: 'super_master_verifier',
+    targetWorkOrderId: workOrderId, targetWorkOrderRoomId: roomId, verificationRunId,
+  });
+  const bindings = { 'octocat/*': { profileId: 'work', personal: true }, 'unrelated/repo': { profileId: 'unrelated' } };
+  const heartbeat = (profiles, withCheckout = false) => store.upsertHost({
+    hostId, githubAuth: { cliAvailable: true, profiles },
+    workspaceTree: [
+      { workspaceId: 'unrelated', git: { repo: 'unrelated/repo', remoteHost: 'github.com' } },
+      ...(withCheckout ? [{ workspaceId: 'matching', git: { repo, remoteHost: 'github.com' } }] : []),
+    ],
+  });
+  const turn = (targetRepo, withCheckout = false) => ({
+    type: EVENT_TYPES.TURN_START, hostId, sessionId,
+    payload: { projectRepo: { repo: targetRepo }, ...(withCheckout ? { workspaceId: 'matching' } : {}) },
+  });
+  const prepare = (targetRepo, withCheckout) => prepareHostEnvelope(store, hostId, turn(targetRepo, withCheckout));
+  const reauthorize = async (e) => (await authorizeStoredHostEnvelope(store, e)).payload;
+  const expected = { repo, profileId: 'work', personal: true };
+  await heartbeat([profile()]);
+  const unbound = await prepare(repo);
+  await store.saveGithubConfig('owner', { bindings });
+  const queued = [];
+  for (const withCheckout of [false, true]) {
+    await heartbeat([profile()], withCheckout);
+    const prepared = await prepare(repo, withCheckout);
+    assert.deepEqual(prepared.payload.githubContext, expected, `matching checkout: ${withCheckout}`);
+    assert.deepEqual(prepared.payload.githubBindings, { [repo]: 'work' });
+    assert.deepEqual((await reauthorize(prepared)).githubContext, expected);
+    assert.equal((await prepare('unrelated/repo', withCheckout)).payload.githubContext, undefined);
+    queued.push(prepared);
+  }
+  assert.equal((await reauthorize(unbound)).githubContext, undefined, 'queued unbound turns cannot acquire a profile');
+  for (const profiles of [
+    [{ ...profile(), login: 'another' }], [{ ...profile(), status: 'auth_required' }],
+    [{ ...profile(), host: 'enterprise.example' }], [profile(), profile('duplicate')],
+  ]) {
+    await heartbeat(profiles, true);
+    assert.equal((await prepare(repo, true)).payload.githubContext, undefined);
+    for (const prepared of queued) {
+      const payload = await reauthorize(prepared);
+      assert.equal(payload.githubContext, undefined);
+      assert.equal(payload.githubBindings, undefined);
+    }
+  }
+  await heartbeat([profile()], true);
+  await store.patchGithubConfig('owner', { bindings: { ...bindings, [repo]: { profileId: 'work' } } });
+  assert.deepEqual((await prepare(repo, true)).payload.githubContext, { repo, profileId: 'work' }, 'manual exact rule wins');
+  assert.equal((await reauthorize(queued[1])).githubContext, undefined, 'queued turns cannot lose their identity guard');
+  await store.createWorkOrder(roomId, { ...order, verificationRunId: 'replacement' });
+  assert.equal((await prepare(repo, true)).payload.githubContext, undefined, 'old verification runs cannot inherit a workspace binding');
 });
 
 test('heartbeat inventory is bounded, allowlisted, persisted and owner-only without displacing live state', async (t) => {
@@ -763,6 +928,34 @@ test('Azure config patches preserve both fields when two tabs write concurrently
   assert.deepEqual(await first.getGithubConfig('owner'), { bindings, oauthClientId });
   await Promise.all([first.patchGithubConfig('owner', { oauthClientId: '' }), second.patchGithubConfig('owner', { bindings: {} })]);
   assert.deepEqual(await second.getGithubConfig('owner'), { bindings: {} });
+});
+
+test('one-click personal binding preserves a concurrently added explicit wildcard after an ETag conflict', async (t) => {
+  const { store: memory } = setup(t);
+  await memory.upsertHost({ hostId: 'pc', githubAuth: { cliAvailable: true, profiles: [profile()] } });
+  const sessionsTable = tableMock();
+  const azure = Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, _ensureInit: async () => {}, getAgentNode: async () => null, listHosts: () => memory.listHosts(),
+  });
+  resetStoreForTest(azure);
+  const explicit = { bindings: { 'octocat/*': { profileId: 'manual' } }, oauthClientId: 'Iv1.exampleApp' };
+  const create = sessionsTable.createEntity;
+  sessionsTable.createEntity = async (entity) => {
+    sessionsTable.createEntity = create;
+    await azure.saveGithubConfig('owner', explicit);
+    return create(entity);
+  };
+  const add = () => handlers.handleAddGithubPersonalBinding(
+    request({ repo: 'octocat/*', profileId: 'work' }, 'owner', { hostId: 'pc' }),
+  );
+  assert.equal((await add()).status, 409);
+  assert.deepEqual(await azure.getGithubConfig('owner'), explicit);
+  await azure.patchGithubConfig('owner', { bindings: {} });
+  assert.equal((await add()).status, 200);
+  assert.deepEqual((await azure.getGithubConfig('owner')).bindings, { 'octocat/*': { profileId: 'work', personal: true } });
+  const row = await sessionsTable.getEntity('github_config', 'owner');
+  assert.deepEqual(github.sanitizeGithubConfig(JSON.parse(row.payloadJson)).bindings, {},
+    'a legacy reader that ignores the separate guarded map sees no wildcard');
 });
 
 test('Azure ignores an invalid stored Client ID and can replace it without losing bindings', async () => {

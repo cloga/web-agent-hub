@@ -39,7 +39,8 @@ async function fixture(width, ...options) {
   }
 }
 
-async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true, remote = false) {
+async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true, remote = false,
+  login = LOGIN) {
   const page = await context.newPage();
   await page.clock.install();
   const errors = [], calls = [];
@@ -73,11 +74,23 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     let response = {}, status = 200;
     if (path.endsWith('/config')) response = { bindings, ...oauthStatus(), hosts: hosts.map((displayName, index) => {
       const hostId = `host-${index}`;
-      return { hostId, displayName, online: index !== 2,
+      const personalBindings = Object.values(profiles.get(hostId) || {})
+        .filter((item) => item.status === 'authenticated').map(({ login, profileId }) => ({ repo: `${login}/*`, profileId }));
+      return { hostId, displayName, online: index !== 2, personalBindings,
         githubAuth: { cliAvailable: true, deviceLoginConfigured, supportsRemoteClientId: remote && index !== 1,
           profiles: Object.values(profiles.get(hostId) || {}) } };
     }) };
     else if (path.endsWith('/bindings')) { bindings = body.bindings; response = { bindings }; }
+    else if (path.endsWith('/personal-binding')) {
+      const item = profiles.get(match[1])?.[body.profileId];
+      if (item?.status !== 'authenticated' || body.repo !== `${item.login}/*` || Object.hasOwn(bindings, body.repo)) {
+        status = 409;
+        response = { error: 'personal_binding_unavailable' };
+      } else {
+        bindings = { ...bindings, [body.repo]: { profileId: body.profileId, personal: true } };
+        response = { bindings };
+      }
+    }
     else if (path.endsWith('/oauth-client')) { oauthClientId = body.oauthClientId; response = oauthStatus(); }
     else if (path.endsWith('/cancel')) {
       if (multiHost) hostStates.set(match[1], 'cancelled');
@@ -115,7 +128,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
       if (current === 'succeeded') {
         const signedIn = action !== 'logout';
         const profile = { profileId: operation.profileId, status: signedIn ? 'authenticated' : 'auth_required',
-          login: signedIn ? LOGIN : '', host: 'github.com' };
+          login: signedIn ? login : '', host: 'github.com' };
         profiles.set(operation.hostId, { ...profiles.get(operation.hostId), [operation.profileId]: profile });
         response.profile = profile;
       }
@@ -366,7 +379,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(await suggestions.allTextContents(), [PROFILE_ID]);
       await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/*');
       await panel.getByLabel('绑定 profile').fill(PROFILE_ID);
-      await panel.getByRole('button', { name: '保存绑定', exact: true }).click();
+      await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
       await panel.getByText(`example-org/* → ${PROFILE_ID}`, { exact: true }).waitFor();
       assert.deepEqual(f.calls.find((call) => call.path.endsWith('/bindings')).body, { bindings: { 'example-org/*': { profileId: PROFILE_ID } } });
       const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
@@ -437,6 +450,56 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
       assert.deepEqual(f.site.unexpected, []);
     } finally { await f.close(); }
+  });
+
+  test('Owner can bind only the signed-in personal wildcard in one click at 360/390/1280', async () => {
+    await Promise.all([360, 390, 1280].map(async (width) => {
+      const login = width === 360 ? 'w'.repeat(39) : LOGIN;
+      const repo = `${login}/*`;
+      const f = await fixture(width, 'personal-slot', false, true, false, login), { page } = f;
+      try {
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-agents').click();
+        const panel = page.locator('#github-auth-panel');
+        const personal = panel.getByRole('button', { name: `一键绑定 ${repo}`, exact: true });
+        await panel.getByText('暂无绑定', { exact: false }).waitFor();
+        await panel.getByText(/owner\/repo.*优先.*owner\/\*/).first().waitFor();
+        assert.equal(await personal.count(), 0);
+        await panel.getByRole('button', { name: '登录', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+        await dialog.locator('.github-device-code').waitFor();
+        f.setState('succeeded');
+        await advancePoll(page);
+        await dialog.getByText('操作成功', { exact: true }).waitFor();
+        await dialog.getByRole('button', { name: '关闭' }).click();
+        await personal.waitFor();
+        assert.equal(await panel.getByRole('button', { name: /一键绑定/ }).count(), 1);
+        assert.equal(f.calls.filter((call) => call.path.endsWith('/personal-binding')).length, 0, 'login alone writes no binding');
+        assert.equal(await personal.evaluate((el) => {
+          const button = el.getBoundingClientRect();
+          const row = el.closest('.azure-profile');
+          const bounds = row.getBoundingClientRect();
+          return button.height >= 36 && button.left >= bounds.left && button.right <= bounds.right
+            && el.scrollWidth <= el.clientWidth + 1
+            && row.scrollWidth <= row.clientWidth + 1;
+        }), true, `${width}px personal action stays within the card`);
+        await personal.click();
+        await panel.getByText(`${repo} → personal-slot`, { exact: false }).waitFor();
+        await panel.getByText('已保存 1 条绑定', { exact: true }).waitFor();
+        assert.equal(await personal.count(), 0);
+        assert.deepEqual(f.calls.filter((call) => call.path.endsWith('/personal-binding')), [{
+          path: '/api/github-auth/hosts/host-0/personal-binding', method: 'POST',
+          body: { repo, profileId: 'personal-slot' },
+        }]);
+        await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/repo');
+        await panel.getByLabel('绑定 profile').fill('manual');
+        await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
+        await panel.getByText('已保存 2 条绑定', { exact: true }).waitFor();
+        assert.deepEqual(f.calls.find((call) => call.path.endsWith('/bindings')).body.bindings, {
+          [repo]: { profileId: 'personal-slot', personal: true }, 'example-org/repo': { profileId: 'manual' },
+        });
+      } finally { await f.close(); }
+    }));
   });
 
   test('Owner auth settings use bounded cards, compact forms and keyboard shortcuts in all themes', async () => {
@@ -635,7 +698,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const panel = page.locator('#github-auth-panel');
         await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/*');
         await panel.getByLabel('绑定 profile').fill(profileId);
-        await panel.getByRole('button', { name: '保存绑定', exact: true }).click();
+        await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
         await panel.getByText(`example-org/* → ${profileId}`, { exact: true }).waitFor();
         f.setState('code_ready');
         await panel.getByRole('button', { name: '登录', exact: true }).click();

@@ -7,6 +7,7 @@ const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
 const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
 const OPERATION_TTL_MS = 10 * 60000;
+const MAX_GITHUB_BINDINGS = 64;
 const ERRORS = new Set(['cli_unavailable', 'cli_upgrade_required', 'auth_required', 'login_failed', 'timeout', 'cancelled',
   'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed',
   'device_login_unconfigured']);
@@ -86,12 +87,13 @@ function isValidOauthClientId(value) {
 }
 function sanitizeGithubConfig(raw) {
   const invalid = () => { throw Object.assign(new Error('Invalid GitHub configuration.'), { code: 'invalid_github_config' }); };
-  if (!isObject(raw) || !isObject(raw.bindings) || Object.keys(raw.bindings).length > 64) return invalid();
+  if (!isObject(raw) || !isObject(raw.bindings) || Object.keys(raw.bindings).length > MAX_GITHUB_BINDINGS) return invalid();
   const bindings = {};
   for (const [name, value] of Object.entries(raw.bindings)) {
     const repo = normalizeRepo(name, true);
     if (!repo || !isObject(value) || !isValidProfileId(value.profileId) || Object.hasOwn(bindings, repo)) return invalid();
-    bindings[repo] = { profileId: value.profileId };
+    if (value.personal === true && !repo.endsWith('/*')) return invalid();
+    bindings[repo] = { profileId: value.profileId, ...(value.personal === true ? { personal: true } : {}) };
   }
   const id = raw.oauthClientId;
   if (id === undefined || (typeof id === 'string' && !id.trim())) return { bindings };
@@ -99,16 +101,43 @@ function sanitizeGithubConfig(raw) {
   return { bindings, oauthClientId: id.trim() };
 }
 function sanitizeStoredGithubConfig(raw) {
-  return sanitizeGithubConfig(isObject(raw) && !isValidOauthClientId(raw.oauthClientId)
-    ? { bindings: raw.bindings } : raw);
+  if (!isObject(raw)) return sanitizeGithubConfig(raw);
+  const { bindings, personalBindings, oauthClientId } = raw;
+  const guarded = isObject(personalBindings) && Object.fromEntries(Object.entries(personalBindings).map(([repo, value]) =>
+    [repo, { profileId: value?.profileId, personal: true }]));
+  return sanitizeGithubConfig({
+    bindings: guarded && isObject(bindings) ? { ...guarded, ...bindings } : bindings,
+    oauthClientId: isValidOauthClientId(oauthClientId) ? oauthClientId : undefined,
+  });
 }
-function resolveGithubBindingForRepo(raw, name) {
+function githubConfigForStorage({ bindings, ...config }) {
+  const manual = {}, personalBindings = {};
+  for (const [repo, binding] of Object.entries(bindings)) {
+    if (binding.personal) personalBindings[repo] = { profileId: binding.profileId };
+    else manual[repo] = binding;
+  }
+  // Older cloud versions ignore the separate map instead of treating guarded bindings as manual.
+  return { ...config, bindings: manual, ...(Object.keys(personalBindings).length ? { personalBindings } : {}) };
+}
+function personalGithubBindings(raw) {
+  const auth = sanitizeGithubAuth(raw);
+  if (!auth?.cliAvailable || auth.probeTimedOut || auth.cliUpgradeRequired) return [];
+  const candidates = auth.profiles.flatMap(({ status, login, profileId }) => {
+    const repo = status === 'authenticated' && normalizeRepo(`${login}/*`, true);
+    return repo ? [{ repo, profileId }] : [];
+  });
+  return candidates.filter(({ repo }) => candidates.filter((candidate) => candidate.repo === repo).length === 1);
+}
+function resolveGithubBindingForRepo(raw, name, githubAuth) {
   const repo = normalizeRepo(name);
   const bindings = isObject(raw?.bindings) ? raw.bindings : raw;
   if (!repo || !isObject(bindings)) return null;
   const key = Object.hasOwn(bindings, repo) ? repo : `${repo.split('/')[0]}/*`;
   if (!Object.hasOwn(bindings, key)) return null;
-  return sanitizeGithubConfig({ bindings: { [key]: bindings[key] } }).bindings[key];
+  const binding = sanitizeGithubConfig({ bindings: { [key]: bindings[key] } }).bindings[key];
+  if (binding.personal && !personalGithubBindings(githubAuth).some(({ repo, profileId }) =>
+    repo === key && profileId === binding.profileId)) return null;
+  return binding;
 }
 function safeOperationStatus(raw, record) {
   if (!isObject(raw) || !OPERATION_STATUSES.has(raw.status)) return null;
@@ -142,5 +171,6 @@ module.exports = {
   configuredPremergeRepos, premergeReadTokenForRepo, hubPremergeReadiness,
   safeLogin: login,
   sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, sanitizeStoredGithubConfig, resolveGithubBindingForRepo,
+  MAX_GITHUB_BINDINGS, personalGithubBindings, githubConfigForStorage,
   PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus,
 };

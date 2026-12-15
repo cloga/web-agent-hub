@@ -7,24 +7,15 @@ const { normalizeRepo, resolveGithubBindingForRepo } = require('./githubAuth');
 const prepared = new WeakMap();
 const routed = (envelope) => envelope && [EVENT_TYPES.TURN_START, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type);
 
-async function githubContextForSession(store, session, hostId, payload, visited = new Set()) {
-  const member = session && findMemberById(session.memberId);
-  if (!member || member.role !== 'owner' || session.kind === 'room' || session.hostId !== hostId
-    || visited.has(session.sessionId)) return null;
-  visited.add(session.sessionId);
-  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
-  const host = hosts.find((item) => item.hostId === hostId);
-  if ((!node && !host) || (node && (node.enabled === false || node.disabled === true))
-    || !canMemberAccessAgentNode(member, hostId, node)) return null;
+async function githubRepoForSession(store, session, payload, host) {
   if (session.sessionRole === 'super_master_verifier' && payload.projectRepo?.repo) {
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (!order || order.verificationRunId !== session.verificationRunId || order.verifierSessionId !== session.sessionId
-      || order.verifierHostId !== hostId || !['preparing', 'verifying'].includes(order.verificationStatus)) return null;
+      || order.verifierHostId !== session.hostId || !['preparing', 'verifying'].includes(order.verificationStatus)) return null;
     // An isolated verifier without a matching checkout must not inherit the host's first workspace profile.
     const delegated = require('./superMasterVerifier').delegatedReviewBase(order);
     if (!delegated || delegated.repo !== payload.projectRepo.repo) return null;
-    const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), delegated.repo);
-    return binding ? { profileId: binding.profileId, repo: delegated.repo } : null;
+    return { repo: delegated.repo, repoHost: 'github.com' };
   }
   const workspaceId = payload.workspaceId || session.workspaceId;
   const workspacePath = payload.workspacePath || session.workspacePath;
@@ -33,15 +24,30 @@ async function githubContextForSession(store, session, hostId, payload, visited 
     || (workspacePath && ws.path === workspacePath)) || (!workspaceId && !workspacePath ? tree[0] : null);
   let project = session.projectRepo;
   const parentId = session.workOrderRoomId || session.sourceSessionId;
-  if (!project && parentId && !visited.has(parentId)) {
+  if (!project && parentId && parentId !== session.sessionId) {
     const parent = await store.getSession(parentId);
-    if (parent?.memberId === member.memberId) project = parent.projectRepo;
+    if (parent?.memberId === session.memberId) project = parent.projectRepo;
   }
-  const repo = normalizeRepo(workspace?.git?.repo)
-    || normalizeRepo(typeof project === 'string' ? project : project?.repo);
+  const workspaceRepo = normalizeRepo(workspace?.git?.repo);
+  const repo = workspaceRepo || normalizeRepo(typeof project === 'string' ? project : project?.repo);
   if (!repo) return null;
-  const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), repo);
-  return binding ? { profileId: binding.profileId, repo } : null;
+  // Canonical project repos use two segments only for GitHub.com.
+  return { repo, repoHost: workspace?.git?.remoteHost || (workspaceRepo ? '' : 'github.com') };
+}
+
+async function githubContextForSession(store, session, hostId, payload) {
+  const member = session && findMemberById(session.memberId);
+  if (!member || member.role !== 'owner' || session.kind === 'room' || session.hostId !== hostId) return null;
+  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
+  const host = hosts.find((item) => item.hostId === hostId);
+  if ((!node && !host) || (node && (node.enabled === false || node.disabled === true))
+    || !canMemberAccessAgentNode(member, hostId, node)) return null;
+  const target = await githubRepoForSession(store, session, payload, host);
+  if (!target) return null;
+  const { repo, repoHost } = target;
+  const binding = resolveGithubBindingForRepo(await store.getGithubConfig(member.memberId), repo,
+    repoHost === 'github.com' ? host?.githubAuth : null);
+  return binding ? { ...binding, repo } : null;
 }
 
 async function projectGithubEnvelope(store, hostId, envelope, stored = false) {
@@ -58,7 +64,8 @@ async function projectGithubEnvelope(store, hostId, envelope, stored = false) {
     && (!actorId || (actor?.role === 'owner' && actor.memberId === session.memberId))) {
     const context = await githubContextForSession(store, session, hostId, payload);
     // A queued task cannot silently switch accounts after an owner changes its binding.
-    if (context && (!stored || (previous?.profileId === context.profileId && previous?.repo === context.repo))) {
+    if (context && (!stored || (previous?.profileId === context.profileId && previous?.repo === context.repo
+      && previous?.personal === context.personal))) {
       payload.githubContext = context;
       payload.githubBindings = { [context.repo]: context.profileId };
     }

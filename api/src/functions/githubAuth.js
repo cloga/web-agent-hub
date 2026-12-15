@@ -9,6 +9,7 @@ const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/
 const { sendToGroup } = require('../lib/webPubSub');
 const {
   isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
+  MAX_GITHUB_BINDINGS, personalGithubBindings,
   PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus, safeLogin,
 } = require('../lib/githubAuth');
 
@@ -114,6 +115,7 @@ async function handleGetGithubConfig(request) {
     hosts.push({
       hostId, displayName: display(node?.displayName || hb?.displayName || hostId, 80),
       online: online(hb), githubAuth: sanitizeGithubAuth(hb?.githubAuth),
+      personalBindings: online(hb) ? personalGithubBindings(hb.githubAuth) : [],
     });
   }
   return response(200, { bindings: config?.bindings || {}, ...oauthClientStatus(config), hosts });
@@ -128,6 +130,29 @@ async function handlePutGithubBindings(request) {
   const saved = await getStore().patchGithubConfig(caller.member.memberId, {
     bindings: config.bindings, ...(Object.hasOwn(body, 'oauthClientId') ? { oauthClientId: config.oauthClientId || '' } : {}),
   });
+  return response(200, { bindings: saved.bindings });
+}
+async function handleAddGithubPersonalBinding(request) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const body = await bodyOf(request);
+  const repo = normalizeRepo(body?.repo, true);
+  if (!repo.endsWith('/*') || !isValidProfileId(body?.profileId)) {
+    return response(400, { error: 'invalid_personal_binding' });
+  }
+  const store = getStore(), host = await hostForOwner(store, caller.member, request.params?.hostId);
+  if (!host) return response(404, { error: 'host_unavailable' });
+  const profileId = body.profileId;
+  if (!online(host.hb) || !personalGithubBindings(host.hb.githubAuth).some((candidate) =>
+    candidate.repo === repo && candidate.profileId === profileId)) {
+    return response(409, { error: 'personal_binding_unavailable' });
+  }
+  const saved = await store.patchGithubConfig(caller.member.memberId, ({ bindings }) =>
+    Object.hasOwn(bindings, repo) || Object.keys(bindings).length >= MAX_GITHUB_BINDINGS
+      ? null : { bindings: { ...bindings, [repo]: { profileId, personal: true } } });
+  const binding = saved.bindings[repo];
+  if (!binding) return response(409, { error: 'github_binding_limit' });
+  if (!binding.personal || binding.profileId !== profileId) return response(409, { error: 'github_binding_exists' });
   return response(200, { bindings: saved.bindings });
 }
 async function handlePutGithubOauthClient(request) {
@@ -412,6 +437,7 @@ async function handleGithubStatus(request) {
 for (const [name, methods, route, handler] of [
   ['githubConfig', ['GET'], 'github-auth/config', handleGetGithubConfig],
   ['githubBindings', ['PUT'], 'github-auth/bindings', handlePutGithubBindings],
+  ['githubPersonalBinding', ['POST'], 'github-auth/hosts/{hostId}/personal-binding', handleAddGithubPersonalBinding],
   ['githubOauthClient', ['PUT'], 'github-auth/oauth-client', handlePutGithubOauthClient],
   ['githubLogin', ['POST'], 'github-auth/hosts/{hostId}/login', handleGithubLogin],
   ['githubAction', ['POST'], 'github-auth/hosts/{hostId}/action', handleGithubAction],
@@ -422,6 +448,7 @@ for (const [name, methods, route, handler] of [
 ]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
 
 module.exports = {
-  handleGetGithubConfig, handlePutGithubBindings, handlePutGithubOauthClient, handleGithubLogin, handleGithubAction,
+  handleGetGithubConfig, handlePutGithubBindings, handleAddGithubPersonalBinding, handlePutGithubOauthClient,
+  handleGithubLogin, handleGithubAction,
   handleGetGithubOperation, handleCancelGithubOperation, handleUpdateGithubOperation, handleGithubStatus,
 };
