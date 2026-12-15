@@ -187,6 +187,7 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
     hostId: 'worker',
     hostToken: 'fixture',
     workspacesBaseRoot: root,
+    runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
     runner: { runTurn: async ({ turnId, hubTools }) => {
       executed += 1;
       await hubTools.find(({ name }) => name === 'submit_pr_ready').execute({
