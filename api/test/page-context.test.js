@@ -207,6 +207,7 @@ test('pageContext: native DSH and Copilot reconstruction strip context, includin
   const { buildPromptWithPageContext, sanitizePageContext, stripPageContextFromHistory } = require('../src/lib/pageContext');
   const { readDshSessionHistory } = await import('../../adapters/dsh-plugin/src/runtime.mjs');
   const { readCopilotSessionHistory } = await import('../../adapters/copilot-worker/src/sessions.mjs');
+  const { formatAttachmentPromptPrefix } = await import('../../adapters/shared/attachments.mjs');
   const fs = require('node:fs');
   const path = require('node:path');
   const root = fs.mkdtempSync(path.join(__dirname, 'page-context-history-'));
@@ -241,6 +242,20 @@ test('pageContext: native DSH and Copilot reconstruction strip context, includin
       assert.equal(JSON.stringify(safeHistory).includes('PRIVATE_NATIVE_CONTEXT'), false);
       assert.deepEqual(safeHistory.map((message) => message.content), ['[attachment prefix]\n\n\noriginal user text']);
     }
+    const prefix = formatAttachmentPromptPrefix([{ filename: 'report.txt', localPath: 'uploads/report.txt' }]);
+    const unusable = `${prefix}<system_reminder>\n${'PRIVATE_INCOMPLETE '.repeat(250)}`;
+    const authored = 'What does the opening tag `<system_reminder>` mean?';
+    const contents = [unusable, authored];
+    const dsh = await readDshSessionHistory({
+      sessionPersistence: { async open() { return {
+        async read() { return { events: contents.map((content) => ({ type: 'user/message', data: { content } })) }; },
+        async close() {},
+      }; } },
+    }, 'test-session');
+    fs.writeFileSync(path.join(root, 'test-session', 'events.jsonl'), contents.map((content) =>
+      JSON.stringify({ type: 'user.message', data: { content } })).join('\n'));
+    assert.deepEqual(dsh.map((message) => message.content), [authored]);
+    assert.deepEqual(readCopilotSessionHistory('test-session', { sessionStateRoot: root }).map((message) => message.content), [authored]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
