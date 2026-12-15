@@ -295,6 +295,73 @@ test('bounded PR rotation retains a confirmed stall until a conclusive check cle
   assert.equal(recovered.resolvedAlerts.some(({ alertId }) => alertId === verifiedStall.alertId), true);
 });
 
+test('stall persistence is not truncated to the eight records shown in a report', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  for (let prNumber = 1; prNumber <= 9; prNumber++) {
+    await seedWorkOrder(store, sm.sessionId, {
+      workOrderId: `work-${prNumber}`, prNumber, headSha, status: 'completed', verificationStatus: 'verified',
+      verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  let closedThrough = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`,
+      state: prNumber <= closedThrough ? 'closed' : 'open',
+      head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset * MINUTE_MS, env: ENV });
+  const first = await tick(0);
+  const alert = first.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+  const second = await tick(1);
+  assert.equal(second.planes.schedulerFollowup.stalledVerifiedMerges.length, 8);
+  closedThrough = 8;
+  const third = await tick(2);
+  assert.deepEqual(third.planes.schedulerFollowup.stalledVerifiedMerges.map(({ prNumber }) => prNumber), [9]);
+  assert.equal(third.alerts.find(({ plane }) => plane === 'schedulerFollowup')?.alertId, alert.alertId);
+  closedThrough = 9;
+  assert.equal((await tick(3)).resolvedAlerts.some(({ alertId }) => alertId === alert.alertId), true);
+});
+
+test('stall ledger overflow waits for a complete clean PR rotation before clearing', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  const otherRoom = await store.createSession({ sessionId: 'other_room', kind: 'room', memberId: 'owner' });
+  for (let i = 0; i < 257; i++) {
+    await seedWorkOrder(store, i < 150 ? sm.sessionId : otherRoom.sessionId, {
+      workOrderId: `work-${i}`, prNumber: i % 9 + 1, headSha,
+      status: 'completed', verificationStatus: 'verified', verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+      configSnapshot: { projectRepo: { repo } },
+    });
+  }
+  let state = 'open';
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`,
+      state, head: { sha: headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset * MINUTE_MS, env: ENV });
+  await tick(0);
+  const overflow = await tick(1);
+  assert.equal(overflow.planes.schedulerFollowup.verifiedMergeChecks.overflow, true);
+  state = 'closed';
+  assert.equal((await tick(2)).planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.equal((await tick(3)).planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  const clean = await tick(4);
+  assert.equal(clean.planes.schedulerFollowup.state, PLANE_STATES.HEALTHY);
+  assert.equal(clean.planes.schedulerFollowup.verifiedMergeChecks.overflow, false);
+});
+
 test('verified merge monitoring binds the accepted append, not the original delivery PR', async (t) => {
   const { store, sm } = await seedHealthyFactory();
   const nowMs = BASE_MS + 30_000;
