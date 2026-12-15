@@ -2743,6 +2743,186 @@ test('Red->Green #10: Atomic root CAS breaker & pivot race, root tamper TOCTOU z
   assert.equal(hdpTgt.blockedAsWork.state, 'awaiting_human_decision');
 });
 
+// ---------------------------------------------------------------------------
+// Test 11: Round-4 Critic Hardening — No Fake L3 Poison on Circuit Breaker,
+// Scoped evidenceId Anti-Flip, humanDecisionPatch Circuit Breaker No-Strand,
+// and Unified Premerge L3 Gate on humanDecisionPatch
+// ---------------------------------------------------------------------------
+
+test('Red->Green #11: No fake L3 poison on continuation circuit breaker/downgrade, scoped evidenceId anti-flip, humanDecisionPatch breaker routing, and unified premerge L3 gate', async () => {
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let nowMs = BASE_MS;
+  const now = () => nowMs;
+  const { humanDecisionPatch, hasHumanBoundary } = require('../src/lib/humanBoundaryGate');
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+
+  const sendToUserCalls = [];
+  let activeActor = null;
+  const handlers = createSuperMasterVerificationHandlers({
+    getStore: () => store,
+    sendToGroup: async () => ({ sent: true }),
+    sendToUser: async (p) => { sendToUserCalls.push(p); return { sent: true }; },
+    loadNodeAndHostMaps: async (s) => ({
+      hostMap: new Map((await s.listHosts()).map((h) => [h.hostId, h])),
+      nodeMap: new Map((await s.listAgentNodes()).map((n) => [n.agentId, n])),
+    }),
+    mergeAgentWithHeartbeat: (node, host) => ({ ...node, ...host }),
+    isWorkOrderOwnerSession: (sess) => Boolean(sess?.isSuperMaster || sess?.kind === 'room'),
+    authenticateWorkOrderActor: async () => activeActor,
+    buildParticipantInfos: () => [],
+    canMemberDispatchHost: () => ({ allowed: true }),
+    resolveWorkOrderNodeWorkspace: () => ({ ready: true }),
+    dispatchAutomaticWorkOrder: async () => ({ status: 201 }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    appendWorkOrder: async () => ({ status: 201, jsonBody: { ok: true } }),
+  });
+
+  const createContChild = async (rid, rootId, cid, runId, extra = {}) => {
+    await store.createWorkOrder(rid, {
+      workOrderId: cid, roomId: rid, title: cid, acceptanceCriteria: [...CRITERIA],
+      status: 'completed', headSha: SHA_1,
+      continuationOf: { roomId: rid, workOrderId: rootId },
+      pivotRoot: { roomId: rid, workOrderId: rootId },
+      targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', workspaceId: 'ws-main', status: 'completed' } },
+      batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: runId,
+      verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+      createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+      configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'dsh-host': { workspaceId: 'ws-main' } } },
+      ...extra,
+    });
+    return store.createSession({
+      sessionId: `vs_${cid}_${runId}`, hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+      sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: rid, targetWorkOrderId: cid, verificationRunId: runId,
+    });
+  };
+
+  // 11a. Non-L3 continuation circuit breaker & downgraded premature escalation MUST NOT poison root/child with fake L3!
+  await seedFixture(store, env, { roomId: 'room-11a', workOrderId: 'wo-11a-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-11a', 'wo-11a-root', () => ({ patch: { verificationAttempts: 1 } }));
+  const vs11a1 = await createContChild('room-11a', 'wo-11a-root', 'wo-11a-c1', 'vrun-11a-1');
+  activeActor = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs11a1, delegatedBySuperMaster: true,
+  };
+  const brk11a = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-11a', workOrderId: 'wo-11a-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Breaker rejection.', evidenceId: 'ev-11a-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(brk11a.status, 200);
+  const root11a = await store.getWorkOrder('room-11a', 'wo-11a-root');
+  const child11a = await store.getWorkOrder('room-11a', 'wo-11a-c1');
+  assert.notEqual(root11a.blockedAsWork.state, 'awaiting_human_decision', 'Lead-triage circuit breaker must not poison root with fake L3');
+  assert.notEqual(child11a.blockedAsWork.state, 'awaiting_human_decision');
+  assert.equal(child11a.blockedAsWork.unblockAction?.requiresL3Approval === true, false);
+  // Subsequent /compensate, /takeover, and /handoff all succeed without fake L3 blocks!
+  const comp11a = await handleExecuteCompensation(makeReq('room-11a', 'wo-11a-c1', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'handoff_recovery_woken', idempotencyKey: 'comp-11a-1', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(comp11a.status, 200);
+  assert.equal(comp11a.jsonBody.executed, true);
+  const take11a = await handleBlockedTakeover(makeReq('room-11a', 'wo-11a-c1', {
+    headers: hostHeaders('dsh-host', env),
+    body: { blockerType: 'ordinary_blocked', reason: 'Continue triage recovery', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(take11a.status, 200);
+  await store.createWorkOrder('room-11a', {
+    workOrderId: 'wo-11a-c2', roomId: 'room-11a', title: 'Recovery child', acceptanceCriteria: [...CRITERIA],
+    status: 'blocked', headSha: SHA_1, pivotRoot: { roomId: 'room-11a', workOrderId: 'wo-11a-c2' },
+    targetHostIds: ['copilot-host'], nodes: { 'copilot-host': { hostId: 'copilot-host', workspaceId: 'ws-main', status: 'blocked' } },
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'copilot-host': { workspaceId: 'ws-main' } } },
+  });
+  const ho11a = await handleHandoffContinuation(makeReq('room-11a', 'wo-11a-c1', {
+    headers: ownerHeaders(env), body: { targetWorkOrderId: 'wo-11a-c2', targetHostId: 'copilot-host' },
+  }), { store, env, now });
+  assert.equal(ho11a.status, 200);
+  assert.equal(hasHumanBoundary(await store.getWorkOrder('room-11a', 'wo-11a-c2')), false);
+
+  // 11b. Reused evidenceId across sibling continuation children MUST return 409 REPLAYED_EVIDENCE_ID (never flip rejected -> verified)!
+  await seedFixture(store, env, { roomId: 'room-11b', workOrderId: 'wo-11b-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  const vs11b1 = await createContChild('room-11b', 'wo-11b-root', 'wo-11b-c1', 'vrun-11b-1');
+  const vs11b2 = await createContChild('room-11b', 'wo-11b-root', 'wo-11b-c2', 'vrun-11b-2');
+  activeActor = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs11b1, delegatedBySuperMaster: true,
+  };
+  const pass11b = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-11b', workOrderId: 'wo-11b-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1} passed all tests.`, evidenceId: 'ev-shared-id', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(pass11b.status, 200);
+  activeActor = { ...activeActor, verifierSession: vs11b2 };
+  const rej11b = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-11b', workOrderId: 'wo-11b-c2' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P0][security] Critical auth bypass.', evidenceId: 'ev-shared-id', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(rej11b.status, 409);
+  assert.equal(rej11b.jsonBody.code, 'REPLAYED_EVIDENCE_ID');
+  assert.equal((await store.getWorkOrder('room-11b', 'wo-11b-c2')).verificationStatus, 'verifying', 'Sibling rejection must never flip to verified');
+
+  // 11c. Continuation child carrying humanDecisionPatch tripping circuit breaker routes cleanly to escalated (never stranded in verifying)!
+  await seedFixture(store, env, { roomId: 'room-11c', workOrderId: 'wo-11c-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-11c', 'wo-11c-root', () => ({ patch: { verificationAttempts: 1 } }));
+  const vs11c = await createContChild('room-11c', 'wo-11c-root', 'wo-11c-c1', 'vrun-11c-1', {
+    ...humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Paid resource.' }),
+    verificationStatus: 'verifying',
+  });
+  activeActor = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs11c, delegatedBySuperMaster: true,
+  };
+  const hdpBrk = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-11c', workOrderId: 'wo-11c-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Second failure.', evidenceId: 'ev-11c-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(hdpBrk.status, 200);
+  assert.equal(hdpBrk.jsonBody.verdict, 'escalated');
+  const saved11c = await store.getWorkOrder('room-11c', 'wo-11c-c1');
+  assert.equal(saved11c.verificationStatus, 'escalated', 'Child with humanDecisionPatch must never be stranded in verifying');
+  assert.equal(saved11c.verificationAttempts, 2);
+
+  // 11d. Unified premerge continuation child whose root carries humanDecisionPatch MUST require L3 approval and NEVER auto-merge!
+  await seedFixture(store, env, { roomId: 'room-11d', workOrderId: 'wo-11d-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-11d', 'wo-11d-root', () => ({
+    patch: humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Requires paid resource.' }),
+  }));
+  const prReady11d = {
+    state: 'pr_ready', repo: REPO, prNumber: 111, prUrl: `https://github.com/${REPO}/pull/111`,
+    headSha: SHA_1, riskTier: 'L2', requiresHumanApproval: false,
+  };
+  const vs11d = await createContChild('room-11d', 'wo-11d-root', 'wo-11d-c1', 'vrun-11d-1', {
+    verificationStrategy: 'hub_unified_premerge',
+    deliveryEvidence: prReady11d,
+    verificationPrecheck: {
+      passed: true, deliveryKey: '1:0', headSha: SHA_1, prReady: prReady11d,
+      githubVerification: {
+        status: 'passed', runId: 54321, repo: REPO, prNumber: 111, headSha: SHA_1,
+        checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha: SHA_1, status: 'completed', conclusion: 'success' })),
+      },
+    },
+  });
+  activeActor = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs11d, delegatedBySuperMaster: true,
+  };
+  const beforeMergeCalls = sendToUserCalls.length;
+  const u11d = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-11d', workOrderId: 'wo-11d-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1}; PR #111 verified.`, evidenceId: 'ev-11d-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(u11d.status, 200);
+  assert.equal(u11d.jsonBody.verdict, 'escalated', 'Unified premerge child under humanDecisionPatch root must escalate for L3 approval');
+  assert.equal(sendToUserCalls.length, beforeMergeCalls, 'Must never dispatch auto-merge across an active human decision gate');
+  assert.equal((await store.getWorkOrder('room-11d', 'wo-11d-c1')).mergeState.status, 'awaiting_l3_approval');
+});
+
+
 
 
 

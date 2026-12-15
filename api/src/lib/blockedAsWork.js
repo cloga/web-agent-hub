@@ -995,6 +995,7 @@ function buildSyncFromHandleVerifyPatch({
   rootPivot = null,
   nextAttempts = 0,
   unifiedNeedsL3Approval = false,
+  isHumanL3Escalation = null,
   escalatedByCircuitBreaker = false,
   generationOverride = null,
   sourceOrderRef = null,
@@ -1211,21 +1212,39 @@ function buildSyncFromHandleVerifyPatch({
     }
   }
 
-  const nextBlockedState = unifiedNeedsL3Approval || effectiveVerdict === 'escalated'
+  const humanL3Active = isHumanL3Escalation !== null
+    ? Boolean(isHumanL3Escalation)
+    : Boolean(unifiedNeedsL3Approval || effectiveVerdict === 'escalated');
+  const isSyncingChildToRoot = Boolean(sourceOrderRef && !sameOrder(sourceOrderRef, latest));
+  const latestHasTopLevelHumanGate = Boolean(
+    latest.pendingHumanApproval === true
+    || latest.pendingApproval === true
+    || latest.escalationTier === HUMAN_TIER,
+  );
+  const preserveExistingL3 = !humanL3Active
+    && (isSyncingChildToRoot || latestHasTopLevelHumanGate)
+    && (state.state === 'awaiting_human_decision' || state.blockerType === 'l3_human_decision');
+  const nextBlockedState = (humanL3Active || preserveExistingL3)
     ? 'awaiting_human_decision'
     : effectiveVerdict === 'verified'
       ? 'resolved'
       : 'auto_claimed';
-  const nextBlockerType = unifiedNeedsL3Approval || effectiveVerdict === 'escalated'
+  const nextBlockerType = (humanL3Active || preserveExistingL3)
     ? 'l3_human_decision'
     : effectiveVerdict === 'verified'
       ? ''
       : (boundedPivot ? 'internal_design_bottleneck' : 'ordinary_blocked');
+  const lockEffectiveVerdict = unifiedNeedsL3Approval ? 'escalated' : effectiveVerdict;
   let nextReceiptIndex = recordReceipt(state.receiptIndex, evidenceId, {
     kind: 'critic_verdict',
+    sourceRoomId: lockOwner.roomId,
+    sourceWorkOrderId: lockOwner.workOrderId,
+    generationKey: generation.generationKey,
+    rawVerdict,
     payloadDigest: canonicalPayloadDigest,
     verdict: entry.verdict,
-    effectiveVerdict: unifiedNeedsL3Approval ? 'escalated' : effectiveVerdict,
+    effectiveVerdict: lockEffectiveVerdict,
+    isHumanL3Escalation: humanL3Active,
     escalatedByCircuitBreaker: Boolean(escalatedByCircuitBreaker),
     nextAttempts: nextCumulative,
     counted: entry.counted,
@@ -1234,17 +1253,21 @@ function buildSyncFromHandleVerifyPatch({
     digest: entry.entryDigest,
     at: nowIso,
   });
-  if (generation.verificationRunId) {
-    nextReceiptIndex = recordReceipt(nextReceiptIndex, `run:${lockOwner.roomId}:${lockOwner.workOrderId}:${generation.generationKey}`, {
-      kind: 'run_verdict_lock',
-      evidenceId,
-      effectiveVerdict: unifiedNeedsL3Approval ? 'escalated' : effectiveVerdict,
-      escalatedByCircuitBreaker: Boolean(escalatedByCircuitBreaker),
-      nextAttempts: nextCumulative,
-      boundedPivotClaimed: Boolean(boundedPivot),
-      at: nowIso,
-    });
-  }
+  nextReceiptIndex = recordReceipt(nextReceiptIndex, `run:${lockOwner.roomId}:${lockOwner.workOrderId}:${generation.generationKey}`, {
+    kind: 'run_verdict_lock',
+    sourceRoomId: lockOwner.roomId,
+    sourceWorkOrderId: lockOwner.workOrderId,
+    generationKey: generation.generationKey,
+    evidenceId,
+    rawVerdict,
+    payloadDigest: canonicalPayloadDigest,
+    effectiveVerdict: lockEffectiveVerdict,
+    isHumanL3Escalation: humanL3Active,
+    escalatedByCircuitBreaker: Boolean(escalatedByCircuitBreaker),
+    nextAttempts: nextCumulative,
+    boundedPivotClaimed: Boolean(boundedPivot),
+    at: nowIso,
+  });
   const nextState = {
     ...state,
     state: nextBlockedState,
@@ -1264,7 +1287,7 @@ function buildSyncFromHandleVerifyPatch({
     criticLedgerTotalCount: Number(state.criticLedgerTotalCount || 0) + 1,
     criticLedger: nextLedger,
     receiptIndex: nextReceiptIndex,
-    ...(nextBlockedState === 'awaiting_human_decision' ? {
+    ...(humanL3Active ? {
       unblockAction: {
         kind: 'await_explicit_l3_approval',
         readonly: true,
@@ -1274,7 +1297,9 @@ function buildSyncFromHandleVerifyPatch({
         attempts: 0,
         status: 'pending_approval',
       },
-    } : {}),
+    } : (!preserveExistingL3 && state.unblockAction?.requiresL3Approval === true ? {
+      unblockAction: pivotDecision?.nextAction || null,
+    } : {})),
     history: appendBounded(state.history, {
       event: 'critic_verdict_synced',
       evidenceId,
@@ -1327,6 +1352,7 @@ async function syncContinuationRootFromHandleVerify(store, {
       rootPivot,
       nextAttempts,
       unifiedNeedsL3Approval,
+      isHumanL3Escalation: Boolean(unifiedNeedsL3Approval || effectiveVerdict === 'escalated'),
       escalatedByCircuitBreaker,
       nowIso,
     });
@@ -1341,11 +1367,31 @@ async function syncContinuationRootFromHandleVerify(store, {
     };
   }
   const childGeneration = resolveWorkOrderGeneration(latest);
-  const childRunLockKey = childGeneration.verificationRunId
-    ? `run:${latest.roomId}:${latest.workOrderId}:${childGeneration.generationKey}`
-    : '';
+  const childRunLockKey = `run:${latest.roomId}:${latest.workOrderId}:${childGeneration.generationKey}`;
   const deterministicEvidenceId = normalizeSafeId(body.evidenceId || body.eventId || '')
     || `cv_${sha256Hex(`${latest.roomId}:${latest.workOrderId}:${childGeneration.generationKey}:${rawVerdict}:${reviewedSha}`).slice(0, 16)}`;
+  const childDesignId = normalizeDesignId(body.designId || internalDesignReview?.design || '');
+  const childEvidenceRefs = normalizeCriticEvidenceRefs(body.evidenceRefs);
+  if (childEvidenceRefs.length === 0 && reviewedSha) {
+    childEvidenceRefs.push({ kind: 'commit', ref: reviewedSha });
+  }
+  const expectedRepo = resolveWorkOrderRepo(root, root.roomId === latest.roomId ? room : null) || resolveWorkOrderRepo(latest, room);
+  const expectedCriteriaDigest = computeCriteriaDigest(
+    Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
+      ? root.acceptanceCriteria
+      : latest.acceptanceCriteria,
+  );
+  const expectedPayloadDigest = canonicalHash({
+    evidenceId: deterministicEvidenceId,
+    verdict: rawVerdict,
+    designId: childDesignId,
+    reviewedSha,
+    criteriaDigest: expectedCriteriaDigest,
+    repo: expectedRepo,
+    generation: childGeneration,
+    evidenceRefs: childEvidenceRefs,
+    internalDesignReview: internalDesignReview || null,
+  });
 
   const rootMut = await store.mutateWorkOrder(root.roomId, root.workOrderId, (original) => {
     const rootIntegrity = verifyBlockedAsWorkIntegrity(original, original.roomId === latest.roomId ? room : null);
@@ -1353,18 +1399,50 @@ async function syncContinuationRootFromHandleVerify(store, {
       return { abort: true, result: { untrusted: rootIntegrity } };
     }
     const originalState = ensureBlockedAsWorkState(original, original, original.roomId === latest.roomId ? room : null);
-    // Idempotency guard: if this exact child run or evidenceId already committed to root (e.g. child CAS retry),
-    // return the already-committed root snapshot without double-counting!
-    const existingLock = (childRunLockKey && originalState.receiptIndex?.[childRunLockKey])
-      || originalState.receiptIndex?.[deterministicEvidenceId]
-      || null;
-    if (existingLock) {
+    // Scoped idempotency guard: only treat an existing lock as alreadyCommitted when it matches
+    // the exact (roomId, workOrderId, generationKey) AND canonical payloadDigest; reject cross-order/altered reuse!
+    const priorRunLock = originalState.receiptIndex?.[childRunLockKey] || null;
+    if (priorRunLock && priorRunLock.kind === 'run_verdict_lock') {
+      if (priorRunLock.payloadDigest && priorRunLock.payloadDigest !== expectedPayloadDigest) {
+        return {
+          abort: true,
+          result: {
+            replayedEvidenceId: true,
+            error: `Verification run "${childGeneration.generationKey}" already committed a different verdict payload.`,
+          },
+        };
+      }
       return {
         abort: true,
         result: {
           alreadyCommitted: true,
           syncedRoot: originalState,
-          lockMeta: existingLock,
+          lockMeta: priorRunLock,
+        },
+      };
+    }
+    const priorById = originalState.receiptIndex?.[deterministicEvidenceId] || null;
+    if (priorById) {
+      const exactSameCommit = priorById.kind === 'critic_verdict'
+        && priorById.sourceRoomId === latest.roomId
+        && priorById.sourceWorkOrderId === latest.workOrderId
+        && priorById.generationKey === childGeneration.generationKey
+        && priorById.payloadDigest === expectedPayloadDigest;
+      if (exactSameCommit) {
+        return {
+          abort: true,
+          result: {
+            alreadyCommitted: true,
+            syncedRoot: originalState,
+            lockMeta: priorById,
+          },
+        };
+      }
+      return {
+        abort: true,
+        result: {
+          replayedEvidenceId: true,
+          error: `evidenceId "${deterministicEvidenceId}" was already used by a different work order, generation, or payload.`,
         },
       };
     }
@@ -1420,6 +1498,13 @@ async function syncContinuationRootFromHandleVerify(store, {
     const canonicalVerdict = unifiedNeedsL3Approval
       ? 'escalated'
       : (liveBreaker ? 'escalated' : rawVerdict);
+    // Separate genuine L3 human-decision escalation from autonomous Lead-Triage routing!
+    const existingHumanBoundary = hasActiveHumanDecisionGate(latest, latest.blockedAsWork, original);
+    const isHumanL3Escalation = Boolean(
+      unifiedNeedsL3Approval
+      || (!liveBreaker && canonicalVerdict === 'escalated' && genuineL3Escalation)
+      || (liveBreaker && existingHumanBoundary),
+    );
 
     const syncedRoot = buildSyncFromHandleVerifyPatch({
       latest: original,
@@ -1438,17 +1523,17 @@ async function syncContinuationRootFromHandleVerify(store, {
       rootPivot: effectiveRootPivot,
       nextAttempts: nextRootAttempts,
       unifiedNeedsL3Approval,
+      isHumanL3Escalation,
       escalatedByCircuitBreaker: liveBreaker,
       generationOverride: childGeneration,
       sourceOrderRef: { roomId: latest.roomId, workOrderId: latest.workOrderId },
       nowIso,
     });
-    const propagateRootL3 = Boolean(unifiedNeedsL3Approval || (canonicalVerdict === 'escalated' && !liveBreaker && genuineL3Escalation));
     return {
       patch: {
         verificationAttempts: nextRootAttempts,
         ...(effectiveRootPivot.count > 0 ? { boundedPivot: effectiveRootPivot } : {}),
-        ...(propagateRootL3 ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
+        ...(isHumanL3Escalation ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
         blockedAsWork: syncedRoot,
       },
       result: {
@@ -1462,6 +1547,9 @@ async function syncContinuationRootFromHandleVerify(store, {
   if (rootMut.result?.untrusted) {
     return { untrusted: rootMut.result.untrusted };
   }
+  if (rootMut.result?.replayedEvidenceId) {
+    return { replayedEvidenceId: true, error: rootMut.result.error };
+  }
   const syncedRoot = rootMut.result?.syncedRoot;
   if (!syncedRoot) {
     return { untrusted: { reasonCode: 'LINEAGE_ROOT_UNAVAILABLE', detail: 'Canonical root work order disappeared during sync.' } };
@@ -1472,6 +1560,7 @@ async function syncContinuationRootFromHandleVerify(store, {
   const authoritativeVerdict = lockMeta?.effectiveVerdict || rawVerdict;
   const authoritativeBreaker = Boolean(lockMeta?.escalatedByCircuitBreaker);
   const authoritativeBoundedPivot = Boolean(lockMeta?.boundedPivotClaimed);
+  const authoritativeHumanL3 = Boolean(lockMeta?.isHumanL3Escalation);
 
   const childBase = buildSyncFromHandleVerifyPatch({
     latest,
@@ -1490,6 +1579,7 @@ async function syncContinuationRootFromHandleVerify(store, {
     rootPivot: authoritativePivot,
     nextAttempts: syncedRoot.cumulativeRejections,
     unifiedNeedsL3Approval,
+    isHumanL3Escalation: authoritativeHumanL3,
     escalatedByCircuitBreaker: authoritativeBreaker,
     nowIso,
   });
@@ -1512,6 +1602,7 @@ async function syncContinuationRootFromHandleVerify(store, {
     authoritativeVerdict,
     authoritativeBreaker,
     authoritativeBoundedPivot,
+    authoritativeHumanL3,
     committedAttempts: authoritativeAttempts,
     alreadyCommitted: rootMut.result?.alreadyCommitted === true,
   };
@@ -4376,6 +4467,8 @@ module.exports = {
   verifyBlockedAsWorkIntegrity,
   resolveTrustedBudgetLineage,
   resolveWorkOrderGeneration,
+  hasActiveHumanDecisionGate,
+  hasActiveL3Boundary,
   buildUntrustedLedgerHoldPatch,
   enterUntrustedLedgerHold,
   buildSyncFromHandleVerifyPatch,

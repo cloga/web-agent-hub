@@ -93,6 +93,8 @@ const {
 } = require('./criticAcceptance');
 const {
   resolveTrustedBudgetLineage,
+  hasActiveHumanDecisionGate,
+  hasActiveL3Boundary,
   buildUntrustedLedgerHoldPatch,
   syncContinuationRootFromHandleVerify,
   buildReworkFailureTakeoverPatch,
@@ -1235,9 +1237,7 @@ function createSuperMasterVerificationHandlers({
       const unifiedNeedsL3Approval = Boolean(
         unifiedOrder && rawVerdict === 'verified' && prReady
         && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
-          || latest.pendingHumanApproval === true || latest.pendingApproval === true
-          || lineageCheck.root?.pendingHumanApproval === true || lineageCheck.root?.pendingApproval === true
-          || String(lineageCheck.root?.riskTier || '').toUpperCase() === 'L3')
+          || hasActiveL3Boundary(latest, latest.blockedAsWork, lineageCheck.root))
         && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
       );
       const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
@@ -1251,13 +1251,39 @@ function createSuperMasterVerificationHandlers({
       let syncedBlockedAsWork = null;
 
       if (lineageCheck.isContinuation && !missingReviewInputs) {
-        const genuineL3Escalation = Boolean(
-          unifiedNeedsL3Approval
-          || (rawVerdict === 'escalated' && evaluateHumanBoundaryGate({
+        const preEscalationGate = rawVerdict === 'escalated'
+          ? evaluateHumanBoundaryGate({
             ...escalationMeta, ...directoryEvidence, order: latest,
             triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts,
-          }).allowed),
-        );
+          })
+          : { allowed: false };
+        // Check deterministic child-side abort conditions BEFORE mutating canonical root!
+        if (rawVerdict === 'escalated' && preEscalationGate.allowed
+          && latest.verificationStatus === 'escalated'
+          && latest.escalationTier === preEscalationGate.escalationTier
+          && latest.escalationMeta?.blockerCategory === escalationMeta.blockerCategory) {
+          return { abort: true, result: { duplicate: true, effectiveVerdict: 'escalated', nextAttempts: prevAttempts } };
+        }
+        const childHasExistingHumanBoundary = hasActiveHumanDecisionGate(latest, latest.blockedAsWork, pivotRootOrder);
+        if (rawVerdict === 'escalated' && !preEscalationGate.allowed && !childHasExistingHumanBoundary) {
+          const previewRouting = planLeadTriage(latest, {
+            failureKey: leadTriageFailureKey(latest, 'verdict'),
+            reason: preEscalationGate.reason,
+            evidence,
+            checkedControlPlanes: escalationMeta.checkedControlPlanes,
+            downgradedFromEscalated: true,
+          });
+          if (!previewRouting) {
+            return { abort: true, result: { effectiveVerdict: latest.verificationStatus, nextAttempts: prevAttempts, escalatedByCircuitBreaker: false } };
+          }
+        }
+        if (reviewedRejection && !childHasExistingHumanBoundary && prevAttempts + 1 >= MAX_VERIFICATION_REJECTIONS
+          && (latest.triageState === LEAD_TRIAGE
+            || (latest.triageHistory || []).some((entry) => entry.failureKey === leadTriageFailureKey(latest, 'verdict')
+              && (!entry.workOrderId || (entry.roomId === latest.roomId && entry.workOrderId === latest.workOrderId))))) {
+          return { abort: true, result: { effectiveVerdict: latest.verificationStatus, nextAttempts: prevAttempts, escalatedByCircuitBreaker: true } };
+        }
+        const genuineL3Escalation = Boolean(unifiedNeedsL3Approval || (rawVerdict === 'escalated' && preEscalationGate.allowed));
         // Perform integrity validation, Bounded Pivot claim, and 2-rejection circuit breaker atomically in ONE root CAS.
         const syncOutcome = await syncContinuationRootFromHandleVerify(store, {
           latest,
@@ -1295,6 +1321,19 @@ function createSuperMasterVerificationHandlers({
             },
           };
         }
+        if (syncOutcome.replayedEvidenceId) {
+          return {
+            abort: true,
+            result: {
+              strictGate: {
+                allowed: false,
+                status: 409,
+                code: 'REPLAYED_EVIDENCE_ID',
+                error: syncOutcome.error,
+              },
+            },
+          };
+        }
         syncedBlockedAsWork = syncOutcome.blockedAsWork;
         nextAttempts = syncOutcome.authoritativeAttempts;
         rootPivot = syncOutcome.authoritativePivot?.count > 0 ? syncOutcome.authoritativePivot : rootPivot;
@@ -1303,13 +1342,7 @@ function createSuperMasterVerificationHandlers({
         effectiveVerdict = syncOutcome.authoritativeVerdict;
       } else {
         if (rawVerdict === 'rejected' && internalDesignReview) {
-          const rootL3Blocked = Boolean(
-            latest.pendingHumanApproval === true
-            || latest.pendingApproval === true
-            || latest.escalationTier === 'needs_human_decision'
-            || String(latest.riskTier || '').toUpperCase() === 'L3'
-            || latest.blockedAsWork?.state === 'awaiting_human_decision',
-          );
+          const rootL3Blocked = hasActiveL3Boundary(latest, latest.blockedAsWork, pivotRootOrder);
           const ownsClaim = rootPivot?.workOrderId === latest.workOrderId && rootPivot?.roomId === latest.roomId
             && rootPivot?.verificationRunId === latest.verificationRunId;
           boundedPivot = !rootL3Blocked && canUseBoundedPivot({
@@ -1336,26 +1369,35 @@ function createSuperMasterVerificationHandlers({
 
       let routing = {};
       if (effectiveVerdict === 'escalated' && !unifiedNeedsL3Approval) {
-        const gate = evaluateHumanBoundaryGate({ ...escalationMeta, ...directoryEvidence, order: latest,
-          triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts });
-        const reason = escalatedByCircuitBreaker ? '连续验收驳回，需先完成自治分诊。' : gate.reason;
-        if (gate.allowed && !reason) {
-          if (latest.verificationStatus === 'escalated' && latest.escalationTier === gate.escalationTier
-            && latest.escalationMeta?.blockerCategory === escalationMeta.blockerCategory) {
-            return { abort: true, result: { duplicate: true, effectiveVerdict: 'escalated', nextAttempts: prevAttempts } };
+        const existingHumanGate = hasActiveHumanDecisionGate(latest, latest.blockedAsWork, pivotRootOrder);
+        if (escalatedByCircuitBreaker && existingHumanGate) {
+          routing = {
+            ...humanDecisionPatch(latest.escalationMeta || pivotRootOrder?.escalationMeta || { blockerCategory: 'l3_human_approval', ...escalationMeta }),
+            pendingHumanApproval: true,
+          };
+          effectiveVerdict = 'escalated';
+        } else {
+          const gate = evaluateHumanBoundaryGate({ ...escalationMeta, ...directoryEvidence, order: latest,
+            triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts });
+          const reason = escalatedByCircuitBreaker ? '连续验收驳回，需先完成自治分诊。' : gate.reason;
+          if (gate.allowed && !reason) {
+            if (latest.verificationStatus === 'escalated' && latest.escalationTier === gate.escalationTier
+              && latest.escalationMeta?.blockerCategory === escalationMeta.blockerCategory) {
+              return { abort: true, result: { duplicate: true, effectiveVerdict: 'escalated', nextAttempts: prevAttempts } };
+            }
+            routing = humanDecisionPatch(escalationMeta);
           }
-          routing = humanDecisionPatch(escalationMeta);
+          else {
+            routing = planLeadTriage(latest, {
+              failureKey: leadTriageFailureKey(latest, 'verdict'), reason, evidence,
+              checkedControlPlanes: escalationMeta.checkedControlPlanes, downgradedFromEscalated: true,
+            });
+            if (!routing) return { abort: true, result: {
+              effectiveVerdict: latest.verificationStatus, nextAttempts: prevAttempts, escalatedByCircuitBreaker,
+            } };
+          }
+          effectiveVerdict = routing.verificationStatus;
         }
-        else {
-          routing = planLeadTriage(latest, {
-            failureKey: leadTriageFailureKey(latest, 'verdict'), reason, evidence,
-            checkedControlPlanes: escalationMeta.checkedControlPlanes, downgradedFromEscalated: true,
-          });
-          if (!routing) return { abort: true, result: {
-            effectiveVerdict: latest.verificationStatus, nextAttempts: prevAttempts, escalatedByCircuitBreaker,
-          } };
-        }
-        effectiveVerdict = routing.verificationStatus;
       } else if (effectiveVerdict === 'verified' && !unifiedNeedsL3Approval) {
         routing = { triageState: '', triageReason: '', escalationTier: '' };
       }
@@ -1434,12 +1476,6 @@ function createSuperMasterVerificationHandlers({
           nowIso,
         });
         syncedBlockedAsWork = singleSync.blockedAsWork;
-      } else if (!unifiedNeedsL3Approval && [LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(effectiveVerdict)) {
-        syncedBlockedAsWork = {
-          ...syncedBlockedAsWork,
-          state: 'auto_claimed',
-          blockerType: 'ordinary_blocked',
-        };
       }
       const finalAttempts = nextAttempts;
       const finalPivot = rootPivot;
