@@ -6,7 +6,7 @@ const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const {
-  isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch,
+  isOrdinarySuperMaster, isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch,
   shouldDeferNativeBackgroundCheckpoint,
 } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
@@ -266,6 +266,9 @@ function createQueueService({
       const now = new Date().toISOString();
       let patch = {};
       if (method === 'POST') {
+        if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) {
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        }
         const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
         if (interactiveSuperMaster && latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may send this session.');
@@ -1521,6 +1524,7 @@ module.exports = {
   queueRoutingBinding,
   isInteractiveHumanSession,
   QueueError,
+  MAX_QUEUE_ITEMS,
   MAX_QUEUE_CHARS,
   MAX_SESSION_CHARS,
   ORPHAN_GRACE_MS,

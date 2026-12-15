@@ -1236,8 +1236,22 @@
           </div>
           <div class="sm-settings-divider"></div>
           <div class="sm-settings-section">
-            <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
-            <p class="mcp-settings-hint">空闲时原地压缩，主线程、历史消息与待办保持不变；旧版历史阶段仍可回看。</p>
+            <div class="sm-phase-actions">
+              <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
+              <button id="sm-reset-btn" type="button" class="btn-danger-outline sm-reset-btn">重置并交接新会话</button>
+            </div>
+            <div id="sm-reset-confirm" class="sm-reset-confirm hidden" role="region" aria-label="确认重置并交接新会话">
+              <p id="sm-reset-confirm-text" class="sm-reset-confirm-text">将归档当前会话、取消残留或运行中的轮次，并开启新会话携带近期摘要与活跃工单继续工作。</p>
+              <label id="sm-reset-carry-wrap" class="sm-reset-carry-label">
+                <input id="sm-reset-carry-checkbox" type="checkbox" checked />
+                <span id="sm-reset-carry-label-text">自动将待发送队列带入新会话继续发送</span>
+              </label>
+              <div class="sm-reset-confirm-actions">
+                <button id="sm-reset-confirm-btn" type="button" class="btn-danger-outline sm-reset-btn">确认重置并交接</button>
+                <button id="sm-reset-cancel-btn" type="button" class="btn-ghost-sm">取消</button>
+              </div>
+            </div>
+            <p class="mcp-settings-hint">空闲时原地压缩，主线程、历史消息与待办保持不变；若队列或上下文卡住，可用「重置并交接新会话」归档旧会话并生成新会话接力。</p>
             <select id="sm-history-select" class="sm-settings-host-select" aria-label="回看 Super Master 历史阶段"></select>
           </div>
           <div class="sm-settings-divider"></div>

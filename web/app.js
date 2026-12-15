@@ -761,6 +761,14 @@
     smPolicyStatus: document.getElementById('sm-policy-status'),
     smPolicySaveBtn: document.getElementById('sm-policy-save-btn'),
     smRolloverBtn: document.getElementById('sm-rollover-btn'),
+    smResetBtn: document.getElementById('sm-reset-btn'),
+    smResetConfirm: document.getElementById('sm-reset-confirm'),
+    smResetConfirmText: document.getElementById('sm-reset-confirm-text'),
+    smResetCarryWrap: document.getElementById('sm-reset-carry-wrap'),
+    smResetCarryCheckbox: document.getElementById('sm-reset-carry-checkbox'),
+    smResetCarryLabelText: document.getElementById('sm-reset-carry-label-text'),
+    smResetConfirmBtn: document.getElementById('sm-reset-confirm-btn'),
+    smResetCancelBtn: document.getElementById('sm-reset-cancel-btn'),
     smHistorySelect: document.getElementById('sm-history-select'),
     mentionPopover: document.getElementById('mention-popover'),
     roomModal: document.getElementById('room-modal'),
@@ -10075,6 +10083,11 @@
     if (!els.smPolicyModal) return;
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     if (els.smPolicyStatus) els.smPolicyStatus.textContent = '';
+    if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
+    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
+    const activeSmForActions = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    const canManageActiveSm = Boolean(activeSmForActions && activeSmForActions.isSuperMaster && !activeSmForActions.archivedAt);
+    if (els.smResetBtn) els.smResetBtn.disabled = !canManageActiveSm;
     renderSuperMasterHostSelect();
     if (els.smHistorySelect) {
       els.smHistorySelect.textContent = '';
@@ -10289,6 +10302,17 @@
   if (els.smRolloverBtn) {
     els.smRolloverBtn.addEventListener('click', () => { rolloverSuperMasterSession(); });
   }
+  if (els.smResetBtn) {
+    els.smResetBtn.addEventListener('click', () => { openSuperMasterResetConfirm(); });
+  }
+  if (els.smResetCancelBtn) {
+    els.smResetCancelBtn.addEventListener('click', () => {
+      if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
+    });
+  }
+  if (els.smResetConfirmBtn) {
+    els.smResetConfirmBtn.addEventListener('click', () => { resetSuperMasterSession(); });
+  }
   if (els.smHistorySelect) {
     els.smHistorySelect.addEventListener('change', () => {
       if (!els.smHistorySelect.value) return;
@@ -10309,7 +10333,7 @@
     });
   }
 
-  function rememberSuperMasterTransition(session, previousSession) {
+  function rememberSuperMasterTransition(session, previousSession, { carryQueue = true } = {}) {
     for (const record of [previousSession, session].filter(Boolean)) {
       const index = state.sessions.findIndex((s) => s.sessionId === record.sessionId);
       const current = index >= 0 ? state.sessions[index] : null;
@@ -10325,11 +10349,80 @@
       else state.sessions.unshift(record);
     }
     if (previousSession && session.sessionId !== previousSession.sessionId) {
-      state.queuedTurns = state.queuedTurns.map((turn) => turn.sessionId === previousSession.sessionId
-        ? { ...turn, sessionId: session.sessionId } : turn);
+      state.queuedTurns = carryQueue
+        ? state.queuedTurns.map((turn) => turn.sessionId === previousSession.sessionId
+          ? { ...turn, sessionId: session.sessionId } : turn)
+        : state.queuedTurns.filter((turn) => turn.sessionId !== previousSession.sessionId);
       state.sessionStreams.delete(previousSession.sessionId);
     }
     renderSessions();
+  }
+
+  function openSuperMasterResetConfirm() {
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    if (!active || !active.isSuperMaster || active.archivedAt || !els.smResetConfirm) return;
+    const queuedCount = state.queuedTurns.filter((item) => item && item.sessionId === active.sessionId).length;
+    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
+    if (els.smResetCarryLabelText) {
+      els.smResetCarryLabelText.textContent = queuedCount > 0
+        ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
+        : '自动将待发送队列带入新会话继续发送';
+    }
+    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    els.smResetConfirm.classList.remove('hidden');
+  }
+
+  async function resetSuperMasterSession({ carryQueue } = {}) {
+    if (els.smResetConfirmBtn?.disabled) return;
+    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+    if (!active || !active.isSuperMaster || active.archivedAt) return;
+    const shouldCarry = typeof carryQueue === 'boolean'
+      ? carryQueue
+      : (els.smResetCarryCheckbox ? els.smResetCarryCheckbox.checked : true);
+    const draft = els.promptInput ? els.promptInput.value : '';
+    if (els.smResetBtn) els.smResetBtn.disabled = true;
+    if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = true;
+    if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = true;
+    if (els.smRolloverBtn) els.smRolloverBtn.disabled = true;
+    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    try {
+      const data = await api('/api/super-master/session/reset', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: active.sessionId, carryQueue: shouldCarry }),
+      });
+      state.sessionStreams.delete(active.sessionId);
+      if (state.activeSessionId === active.sessionId) {
+        state.streamingTurnId = null;
+        state.sendingTurn = false;
+      }
+      state.queuePausedMap?.delete(active.sessionId);
+      state.queueLocks?.delete(active.sessionId);
+      state.queueRecoveryErrors?.delete(active.sessionId);
+      rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: shouldCarry });
+      if (draft && data.session?.sessionId) {
+        saveDraft(data.session.sessionId, draft);
+      }
+      closeSuperMasterPolicyModal();
+      if (data.session?.sessionId) {
+        await selectSession(data.session.sessionId);
+        if (data.queue) applyQueueSnapshot(data.queue);
+      }
+      renderStreamingControls();
+      showTurnRailPreview('Super Master', data.notice || '已重置并交接至新会话。', 5000);
+    } catch (error) {
+      if (els.smPolicyError) {
+        els.smPolicyError.textContent = error.message || '重置并交接失败，请重试。';
+        els.smPolicyError.classList.remove('hidden');
+      }
+    } finally {
+      if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = false;
+      if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = false;
+      if (els.smRolloverBtn) els.smRolloverBtn.disabled = false;
+      const currentActive = state.sessions.find((s) => s.sessionId === state.activeSessionId);
+      if (els.smResetBtn) {
+        els.smResetBtn.disabled = !Boolean(currentActive && currentActive.isSuperMaster && !currentActive.archivedAt);
+      }
+    }
   }
 
   async function rolloverSuperMasterSession() {

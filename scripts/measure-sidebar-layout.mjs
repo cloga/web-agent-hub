@@ -127,7 +127,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       renderQueueBanner, renderStreamingControls,
       serverQueue, queueRequest, beginQueueEdit, finishQueueEdit, enqueueComposerDraft,
       smPanelState, renderSuperMasterLedgerList, renderSuperMasterTopbarBadges,
-      rolloverSuperMasterSession, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
+      rolloverSuperMasterSession, resetSuperMasterSession, openSuperMasterResetConfirm, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
       setSuperMasterTestHooks(hooks) {
         const original = { api, selectSession, showTurnRailPreview };
         api = (path, options) => hooks.api(path, options, original.api);

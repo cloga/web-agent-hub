@@ -219,17 +219,24 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       messagePaging: state.messagePaging, autoScrollPinned: state.autoScrollPinned };
     const modal = document.getElementById('sm-policy-modal');
     const button = document.getElementById('sm-rollover-btn');
+    const resetBtn = document.getElementById('sm-reset-btn');
+    const resetConfirm = document.getElementById('sm-reset-confirm');
+    const resetConfirmBtn = document.getElementById('sm-reset-confirm-btn');
+    const resetCarryCheckbox = document.getElementById('sm-reset-carry-checkbox');
+    const resetCarryLabel = document.getElementById('sm-reset-carry-label-text');
     const input = document.getElementById('prompt-input');
     const old = { sessionId: 'sm-ui-old', isSuperMaster: true, hostId: 'host-0', title: 'Super Master',
       updatedAt: new Date().toISOString() };
     const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
     const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
       superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    const resetNext = { ...old, sessionId: 'sm-ui-reset', previousSessionId: old.sessionId, runnerEpoch: 1 };
+    const resetArchived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: resetNext.sessionId };
     let steerSession;
     const compacted = { ...old, runnerEpoch: 2 };
     const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
       compactMeta: { runnerEpoch: 2 } };
-    let mode = 'busy', release, releaseSelection, calls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
+    let mode = 'busy', release, releaseSelection, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
     const pageRequests = [];
     let historyBarrier = null;
     let releaseSessionList;
@@ -261,6 +268,27 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           if (mode === 'busy') throw new Error('Current turn is still active');
           if (mode === 'defer') await new Promise((resolve) => { release = resolve; });
           return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
+        }
+        if (path === '/api/super-master/session/reset') {
+          resetCalls++;
+          const body = JSON.parse(options.body);
+          check(body.sessionId === old.sessionId && body.carryQueue === true, 'reset submits exact session and carryQueue default');
+          return {
+            session: resetNext,
+            previousSession: resetArchived,
+            carriedQueueCount: 2,
+            notice: '已重置并交接自旧会话，已自动迁移 2 条待发送消息继续执行',
+            queue: {
+              sessionId: resetNext.sessionId,
+              queueVersion: 1,
+              queuedTurns: [
+                { id: 'q_r1', prompt: 'Migrated item 1' },
+                { id: 'q_r2', prompt: 'Migrated item 2' },
+              ],
+              queuePaused: null,
+              queueError: '',
+            },
+          };
         }
         if (path.endsWith('/turns')) {
           if (mode === 'queued-steer') {
@@ -550,16 +578,46 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         'replacement host streams even when it shares the retired attempt turn ID');
       app.renderSessions();
       check(document.querySelectorAll('.sm-entry-btn').length === 1, 'one primary Super Master entry');
-      return { calls, width: innerWidth };
+      // Verify Force Reset & Handover confirmation UI, 3-theme containment, queue migration, and draft preservation.
+      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      state.queuedTurns = [
+        { id: 'q_r1', sessionId: old.sessionId, prompt: 'Migrated item 1' },
+        { id: 'q_r2', sessionId: old.sessionId, prompt: 'Migrated item 2' },
+      ];
+      input.value = 'Draft surviving force reset';
+      await app.openSuperMasterPolicyModal();
+      check(resetConfirm.classList.contains('hidden') && !resetBtn.disabled, 'reset confirmation starts hidden');
+      resetBtn.click();
+      check(!resetConfirm.classList.contains('hidden'), 'clicking reset opens inline confirmation');
+      check(resetCarryCheckbox.checked === true, 'carryQueue defaults to checked');
+      check(resetCarryLabel.textContent.includes('2 条'), 'confirmation shows live queued count');
+      for (const theme of ['tech', 'business', 'playful']) {
+        document.documentElement.dataset.theme = theme;
+        const box = modal.querySelector('.modal-card').getBoundingClientRect();
+        check(box.left >= 0 && box.right <= innerWidth, 'reset confirm modal fits viewport: ' + theme);
+        check(resetBtn.getBoundingClientRect().height >= 32 && resetConfirmBtn.getBoundingClientRect().height >= 32, 'reset touch targets');
+        check(![modal.querySelector('.sm-modal-body'), resetConfirm, resetBtn, resetConfirmBtn].some((node) => node.scrollWidth > node.clientWidth + 1),
+          'no reset confirm horizontal overflow: ' + theme);
+      }
+      await app.resetSuperMasterSession();
+      check(resetCalls === 1 && state.activeSessionId === resetNext.sessionId, 'reset switches to fresh handover session');
+      check(modal.classList.contains('hidden'), 'reset closes settings modal');
+      check(input.value === 'Draft surviving force reset', 'reset preserves composer draft');
+      check(state.queuedTurns.filter((item) => item.sessionId === resetNext.sessionId).length === 2, 'reset migrates queued items to new session');
+      check(state.sessions.some((s) => s.sessionId === old.sessionId && s.archivedAt), 'reset archives old session');
+      check(preview.includes('已自动迁移 2 条待发送消息'), 'reset surfaces handover notice');
+      return { calls, resetCalls, width: innerWidth };
     } finally {
       restore(); Object.assign(state, saved);
       modal.classList.add('hidden');
+      resetConfirm.classList.add('hidden');
       input.value = '';
       document.documentElement.dataset.theme = 'business';
       app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
     }
   })()`);
   assert.equal(result.calls, 2);
+  assert.equal(result.resetCalls, 1);
   assert.equal(result.width, viewport);
   console.log(`[verify-web-mobile] Super Master ${viewport}px: in-place compaction, duplicate/busy guards, draft/queue preservation, legacy-server compatibility, failover and 3-theme containment verified.`);
 }
