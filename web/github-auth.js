@@ -12,7 +12,56 @@
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
   const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
-  const statusError = (error) => String(error || '').includes('device_login_unconfigured') ? LOGIN_SETUP : error;
+  const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
+  const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
+  const formatCountdown = (ms) => {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const minutes = Math.floor(totalSec / 60);
+    const seconds = totalSec % 60;
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  };
+  const isProfileBusyError = (error) => {
+    if (!error) return false;
+    if (typeof error === 'string') return error.includes('profile_busy');
+    return error.data?.error === 'profile_busy' || String(error.message || '').includes('profile_busy');
+  };
+  const parseProfileBusy = (error) => {
+    if (!isProfileBusyError(error)) return null;
+    const data = (error && typeof error === 'object' && error.data && typeof error.data === 'object') ? error.data : {};
+    const rawOp = data.activeOperation && typeof data.activeOperation === 'object' ? data.activeOperation : null;
+    const activeOperation = rawOp && UUID.test(rawOp.operationId || '') && Number.isFinite(Date.parse(rawOp.expiresAt || ''))
+      ? {
+          operationId: rawOp.operationId,
+          action: typeof rawOp.action === 'string' ? rawOp.action : '',
+          status: typeof rawOp.status === 'string' ? rawOp.status : 'pending',
+          expiresAt: rawOp.expiresAt,
+        }
+      : null;
+    let expiresAtMs = Date.parse(data.expiresAt || '');
+    if (!Number.isFinite(expiresAtMs) && activeOperation) expiresAtMs = Date.parse(activeOperation.expiresAt);
+    if (!Number.isFinite(expiresAtMs)) {
+      const retrySec = Number(data.retryAfterSec);
+      if (Number.isFinite(retrySec) && retrySec > 0) expiresAtMs = Date.now() + retrySec * 1000;
+    }
+    return {
+      expiresAtMs,
+      activeOperation,
+      expired: Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now(),
+    };
+  };
+  const busyMessage = (busy, now = Date.now()) => {
+    if (!busy) return '';
+    if (!Number.isFinite(busy.expiresAtMs)) return PROFILE_BUSY_FALLBACK;
+    const remaining = busy.expiresAtMs - now;
+    if (remaining <= 0) return PROFILE_BUSY_EXPIRED;
+    return `该账号当前有进行中的认证操作，约 ${formatCountdown(remaining)} 后自动释放可重试。`;
+  };
+  const statusError = (error) => {
+    const text = String(error || '');
+    if (text.includes('device_login_unconfigured')) return LOGIN_SETUP;
+    if (text.includes('profile_busy')) return PROFILE_BUSY_FALLBACK;
+    return error;
+  };
   function node(tag, text = '', className = '') {
     const element = document.createElement(tag);
     element.textContent = text;
@@ -95,26 +144,47 @@
       const key = this.key({ sessionId, hostId, profileId: payload.profileId });
       let entry = this.entries.get(key);
       const evidenceAt = Date.parse(envelope.ts) || Date.now();
-      if (entry && evidenceAt < (entry.evidenceAt || 0)) return false;
+      const previousEvidenceAt = entry?.evidenceAt || 0;
+      if (entry && evidenceAt < previousEvidenceAt) return false;
+      const authenticated = payload.status === 'authenticated';
+      const interacting = entry?.active || entry?.submitting;
+      if (interacting && (payload.repo !== entry.repo || (!authenticated && evidenceAt <= previousEvidenceAt))) return false;
+      if (authenticated && (interacting || entry?.interactiveSuccess)) {
+        if (payload.repo === entry.repo) entry.evidenceAt = evidenceAt;
+        return true;
+      }
+      const created = !entry;
       if (!entry) {
         if (this.entries.size >= 128) {
-          const removable = [...this.entries].find(([, item]) => !item.active);
+          const removable = [...this.entries].find(([, item]) => !item.active && item.dismissed)
+            || [...this.entries].find(([, item]) => !item.active);
           if (!removable) return false;
           this.entries.delete(removable[0]);
         }
-        entry = { sessionId, hostId, profileId: payload.profileId, status: 'auth_required' };
+        entry = { sessionId, hostId, profileId: payload.profileId, status: authenticated ? 'succeeded' : 'auth_required', dismissed: authenticated };
         this.entries.set(key, entry);
       }
       entry.evidenceAt = evidenceAt;
       entry.displayName = typeof payload.displayName === 'string' ? payload.displayName.slice(0, 80) : this.hostName(hostId);
       if (typeof payload.repo === 'string') entry.repo = payload.repo.slice(0, 140);
-      if (!entry.active && !entry.submitting) {
-        const authenticated = payload.status === 'authenticated';
-        entry.status = authenticated ? 'succeeded' : 'auth_required';
-        entry.login = authenticated && typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
+      if (!authenticated && entry.active && !entry.cancelPending) {
+        this.endOperation(entry, 'auth_required');
+        entry.error = entry.notice = '';
       }
-      if (entry.status === 'auth_required') this.loadCardHosts();
-      this.changed();
+      if (!entry.active && !entry.submitting) {
+        if (authenticated) {
+          entry.status = 'succeeded';
+          entry.login = typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
+          entry.dismissed = true;
+        } else {
+          entry.status = 'auth_required';
+          entry.login = '';
+          entry.interactiveSuccess = false;
+          if (!created && entry.dismissed && evidenceAt > previousEvidenceAt) entry.dismissed = false;
+        }
+      }
+      if (!entry.dismissed && entry.status === 'auth_required') this.loadCardHosts();
+      if (!created || !entry.dismissed) this.changed();
       return true;
     }
     restoreSession(session) {
@@ -183,10 +253,18 @@
           const host = this.hostFor(entry);
           login.disabled = Boolean(entry.submitting) || !this.canDeviceLogin(host);
           if (host && !this.canDeviceLogin(host)) card.append(node('p', this.loginHint(host), 'settings-hint'));
+          if (entry.busy?.activeOperation && !entry.busy.expired) {
+            actions.append(button('取消原操作', () => this.cancelBusy(entry)));
+            actions.append(button('恢复查看原操作', () => this.resumeBusy(entry)));
+          }
           actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
           actions.append(login);
         }
-        if (!entry.active && !entry.submitting) actions.append(button('忽略', () => { entry.dismissed = true; this.changed(); }));
+        if (!entry.active && !entry.submitting) actions.append(button('忽略', () => {
+          entry.dismissed = true;
+          entry.interactiveSuccess = false;
+          this.changed();
+        }));
         card.append(actions);
         if (entry.notice) card.append(node('p', entry.notice, 'settings-hint'));
         if (entry.error) card.append(node('p', entry.error, 'mcp-auth-card-error'));
@@ -195,8 +273,91 @@
       }
     }
     clearCode(entry) { delete entry.userCode; delete entry.verificationUri; }
+    clearBusyTimer(entry) {
+      if (entry?.busyTimer) {
+        clearInterval(entry.busyTimer);
+        entry.busyTimer = null;
+      }
+    }
+    clearBusy(entry) {
+      this.clearBusyTimer(entry);
+      if (entry) delete entry.busy;
+    }
+    updateCardBusyText(entry) {
+      const key = this.key(entry);
+      for (const row of document.querySelectorAll('.mcp-auth-row[data-github-auth-key]')) {
+        if (row.dataset.githubAuthKey !== key) continue;
+        const errEl = row.querySelector('.mcp-auth-card-error');
+        if (errEl && errEl.textContent !== entry.error) errEl.textContent = entry.error;
+      }
+    }
+    startBusyCountdown(entry) {
+      this.clearBusyTimer(entry);
+      if (!entry?.busy || !Number.isFinite(entry.busy.expiresAtMs)) return;
+      if (entry.busy.expiresAtMs <= Date.now()) {
+        entry.busy.expired = true;
+        entry.error = PROFILE_BUSY_EXPIRED;
+        return;
+      }
+      const generation = this.generation;
+      entry.busyTimer = setInterval(() => {
+        if (generation !== this.generation || !this.isOwner() || !entry.busy) {
+          this.clearBusyTimer(entry);
+          return;
+        }
+        const now = Date.now();
+        const expired = entry.busy.expiresAtMs <= now;
+        if (expired) {
+          entry.busy.expired = true;
+          this.clearBusyTimer(entry);
+        }
+        const nextText = busyMessage(entry.busy, now);
+        if (entry.error === nextText && !expired) return;
+        entry.error = nextText;
+        if (entry.settings) {
+          this.updateHostOperation(entry.hostId);
+          if (entry === this.dialogEntry) this.renderDialog();
+        } else if (expired) {
+          this.changed(entry);
+        } else {
+          this.updateCardBusyText(entry);
+        }
+      }, 1000);
+    }
+    async cancelBusy(entry) {
+      const activeOp = entry?.busy?.activeOperation;
+      if (!activeOp || entry.active || entry.submitting || entry.cancelling || !this.isOwner()) return;
+      const generation = this.generation;
+      this.clearBusy(entry);
+      const active = entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt, busyUnlock: true };
+      entry.error = entry.notice = '';
+      await this.cancel(entry);
+      if (generation === this.generation && entry.active === active) void this.poll(entry);
+    }
+    leaveSession(sessionId) {
+      for (const entry of this.entries.values()) {
+        if (entry.sessionId !== sessionId || !entry.active?.busyUnlock) continue;
+        this.endOperation(entry, 'auth_required');
+        entry.error = entry.notice = '';
+      }
+    }
+    resumeBusy(entry, { openDialog = false } = {}) {
+      const activeOp = entry?.busy?.activeOperation;
+      if (!activeOp || entry.active || entry.submitting || !this.isOwner()) return;
+      this.clearBusy(entry);
+      entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt };
+      entry.status = activeOp.status === 'code_ready' ? 'code_ready' : 'pending';
+      entry.error = entry.notice = '';
+      this.changed(entry);
+      if (openDialog && entry.settings) {
+        const host = this.hostFor(entry);
+        if (host) this.openSettingsDialog(host, this.hostAddButtons?.get(host.hostId) || this.root);
+      }
+      void this.poll(entry);
+    }
     endOperation(entry, status) {
       clearTimeout(entry.timer);
+      this.clearBusy(entry);
       entry.active = null;
       entry.cancelPending = false;
       entry.cancelling = false;
@@ -207,6 +368,8 @@
       if (!this.isOwner() || entry.active || entry.submitting) return;
       if (action === 'login' && !this.canDeviceLogin(this.hostFor(entry))) return;
       const generation = this.generation;
+      this.clearBusy(entry);
+      entry.lastAction = action;
       entry.submitting = true;
       entry.status = 'pending';
       entry.error = entry.notice = '';
@@ -222,12 +385,22 @@
         if (generation !== this.generation || !this.isOwner()) return;
         if (!UUID.test(operation.operationId || '') || !Number.isFinite(Date.parse(operation.expiresAt))) throw new Error('无效的登录操作响应');
         entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt };
-        await this.poll(entry);
       } catch (error) {
-        if (generation === this.generation && this.isOwner()) { entry.status = 'failed'; entry.error = statusError(error.message); }
+        if (generation === this.generation && this.isOwner()) {
+          entry.status = 'failed';
+          const busy = parseProfileBusy(error);
+          if (busy) {
+            entry.busy = busy;
+            entry.error = busyMessage(busy);
+            this.startBusyCountdown(entry);
+          } else {
+            entry.error = statusError(error.message);
+          }
+        }
       } finally {
         if (generation === this.generation) { entry.submitting = false; this.changed(entry); }
       }
+      if (entry.active) await this.poll(entry);
     }
     async poll(entry) {
       clearTimeout(entry.timer);
@@ -263,6 +436,7 @@
           this.endOperation(entry, state.status);
           entry.notice = '';
           entry.login = typeof state.profile?.login === 'string' ? state.profile.login : '';
+          if (state.status === 'succeeded' && !entry.settings) entry.interactiveSuccess = true;
           entry.evidenceAt = Math.max(entry.evidenceAt || 0, Date.parse(state.profile?.checkedAt) || Date.now());
           await this.load();
         }
@@ -294,9 +468,18 @@
         if (generation !== this.generation || entry.active !== active) return;
         if (result?.cancelDelivered === false) return;
         this.endOperation(entry, 'cancelled');
-        entry.notice = entry.error = '';
+        entry.error = '';
+        entry.notice = active.busyUnlock ? '已取消原操作，现在可以重试。' : '';
       } catch (error) {
-        if (generation === this.generation && entry.active === active) entry.error = error.message;
+        if (generation === this.generation && entry.active === active) {
+          if (active.busyUnlock && error.status === 409 && String(error.message || '').includes('operation_terminal')) {
+            this.endOperation(entry, 'cancelled');
+            entry.error = '';
+            entry.notice = '原操作已结束，现在可以重试。';
+          } else {
+            entry.error = statusError(error.message);
+          }
+        }
       } finally {
         if (generation === this.generation && (!entry.active || entry.active === active)) {
           entry.cancelling = false;
@@ -463,8 +646,19 @@
         if (this.dialogEntry?.active) this.cancel(this.dialogEntry);
         else dialog.close();
       });
+      this.dialogBusyCancel = button('取消原操作', () => {
+        if (this.dialogEntry?.busy?.activeOperation) void this.cancelBusy(this.dialogEntry);
+      });
+      this.dialogBusyResume = button('恢复查看原操作', () => {
+        if (this.dialogEntry?.busy?.activeOperation) this.resumeBusy(this.dialogEntry);
+      });
+      this.dialogRetry = button('重试', () => {
+        const entry = this.dialogEntry;
+        if (entry && !entry.active && !entry.submitting) void this.begin(entry, entry.lastAction || 'login');
+      }, true);
+      this.dialogBusyCancel.hidden = this.dialogBusyResume.hidden = this.dialogRetry.hidden = true;
       const actions = node('div', '', 'azure-actions');
-      actions.append(this.dialogCancel);
+      actions.append(this.dialogCancel, this.dialogBusyCancel, this.dialogBusyResume, this.dialogRetry);
       dialog.append(heading, this.dialogHost, form, this.dialogStatus, this.dialogDevices,
         node('p', '关闭弹窗不会取消进行中的操作；可从同一节点重新打开。', 'settings-hint'), actions);
       dialog.addEventListener('close', () => {
@@ -483,9 +677,15 @@
       const entry = this.dialogEntry;
       const hasCode = Boolean(entry?.active && deviceState(entry));
       const hideCancel = Boolean(entry && !entry.active);
-      if ((!hasCode && this.dialogDevices.contains(document.activeElement))
-          || ((hideCancel || entry?.cancelling) && document.activeElement === this.dialogCancel)) this.dialogClose.focus();
       const host = this.hosts?.find(({ hostId }) => hostId === this.dialogTarget?.hostId);
+      const hasBusyOp = Boolean(entry && !entry.active && !entry.submitting && entry.busy?.activeOperation && !entry.busy.expired);
+      const canRetry = Boolean(entry && !entry.active && !entry.submitting
+        && (entry.status === 'cancelled' || entry.status === 'timed_out' || (entry.status === 'failed' && (!entry.busy || entry.busy.expired)))
+        && host?.online && ((entry.lastAction || 'login') !== 'login' || this.canDeviceLogin(host)));
+      if ((!hasCode && this.dialogDevices.contains(document.activeElement))
+          || ((hideCancel || entry?.cancelling) && document.activeElement === this.dialogCancel)
+          || (!hasBusyOp && (document.activeElement === this.dialogBusyCancel || document.activeElement === this.dialogBusyResume))
+          || (!canRetry && document.activeElement === this.dialogRetry)) this.dialogClose.focus();
       this.dialogSubmit.disabled = !this.canDeviceLogin(host);
       const status = entry ? [LABELS[entry.status], entry.notice, entry.error].filter(Boolean).join(' · ')
         : host && !this.canDeviceLogin(host) ? this.loginHint(host) : '';
@@ -497,6 +697,9 @@
       else this.dialogLink.removeAttribute('href');
       this.dialogCancel.hidden = hideCancel;
       this.dialogCancel.disabled = Boolean(entry?.cancelling);
+      this.dialogBusyCancel.hidden = !hasBusyOp;
+      this.dialogBusyResume.hidden = !hasBusyOp;
+      this.dialogRetry.hidden = !canRetry;
     }
     openSettingsDialog(host, trigger, profileId, action = 'login') {
       const previous = this.pendingSettingsOperation(host.hostId);
@@ -520,6 +723,7 @@
         this.dialogStatus.textContent = this.loginHint(currentHost);
         return;
       }
+      this.clearBusy(this.settingsEntries.get(host.hostId));
       const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId };
       this.dialogHost.textContent = `${host.displayName || host.hostId} · ${profileId}`;
       this.settingsEntries.set(host.hostId, entry);
@@ -541,8 +745,31 @@
       for (const control of card.querySelectorAll('[data-profile-action]')) control.disabled = pending;
       const notice = card.querySelector('.github-host-notice');
       const failure = !pending && (entry?.status === 'failed' || entry?.status === 'timed_out');
-      const text = failure ? [entry.profileId, LABELS[entry.status], entry.error].filter(Boolean).join(' · ') : '';
+      const unlocked = !pending && entry?.status === 'cancelled' && Boolean(entry?.notice);
+      const text = failure
+        ? [entry.profileId, LABELS[entry.status], entry.error].filter(Boolean).join(' · ')
+        : unlocked
+          ? [entry.profileId, LABELS[entry.status], entry.notice].filter(Boolean).join(' · ')
+          : '';
       if (notice.textContent !== text) notice.textContent = text;
+      const busyActions = card.querySelector('.github-host-busy-actions');
+      if (busyActions) {
+        const activeOp = !pending && entry?.busy?.activeOperation && !entry.busy.expired ? entry.busy.activeOperation : null;
+        if (activeOp) {
+          if (busyActions.dataset.opId !== activeOp.operationId) {
+            busyActions.dataset.opId = activeOp.operationId;
+            busyActions.replaceChildren(
+              button('取消原操作', () => this.cancelBusy(entry)),
+              button('恢复查看原操作', () => this.resumeBusy(entry, { openDialog: true })),
+            );
+          }
+          busyActions.hidden = false;
+        } else {
+          busyActions.hidden = true;
+          delete busyActions.dataset.opId;
+          if (busyActions.childElementCount) busyActions.textContent = '';
+        }
+      }
     }
     async load() {
       if (!this.isOwner()) return;
@@ -610,7 +837,9 @@
         if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
-        section.append(head, notice);
+        const busyActions = node('div', '', 'github-auth-actions github-host-busy-actions');
+        busyActions.hidden = true;
+        section.append(head, notice, busyActions);
         for (const item of accounts) {
           const row = node('div', '', 'azure-profile'), actions = node('div', '', 'github-auth-actions');
           const info = node('div', '', 'auth-item-title auth-profile-info');
@@ -663,7 +892,11 @@
     }
     destroy() {
       this.generation++;
-      for (const entry of [...this.entries.values(), ...this.settingsEntries.values()]) { clearTimeout(entry.timer); this.clearCode(entry); }
+      for (const entry of [...this.entries.values(), ...this.settingsEntries.values()]) {
+        clearTimeout(entry.timer);
+        this.clearBusy(entry);
+        this.clearCode(entry);
+      }
       this.entries.clear();
       this.settingsEntries.clear();
       this.dialog?.remove();

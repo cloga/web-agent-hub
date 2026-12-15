@@ -6,6 +6,7 @@ const PROFILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
 const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
+const OPERATION_TTL_MS = 10 * 60000;
 const ERRORS = new Set(['cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
   'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed',
   'device_login_unconfigured']);
@@ -116,5 +117,5 @@ module.exports = {
   isObject, uuid, display, isValidProfileId, isValidOauthClientId, timestamp, normalizeRepo,
   safeLogin: login,
   sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, sanitizeStoredGithubConfig, resolveGithubBindingForRepo,
-  PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus,
+  PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus,
 };

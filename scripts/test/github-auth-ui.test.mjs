@@ -1,6 +1,7 @@
 import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
@@ -45,6 +46,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   let state = 'code_ready', failure = false, verificationUri = 'https://github.com/login/device', expiryMs = 60000;
   let deviceCode = 'ABCD-1234';
   let cancelFailures = 0, pendingCancellations = 0;
+  let busyResponse = null;
   const operations = new Map(), hostStates = new Map(), profiles = new Map();
   let bindings = {}, oauthClientId = '';
   const oauthStatus = () => ({ oauthClientId, hubDeviceLoginConfigured: Boolean(oauthClientId),
@@ -57,7 +59,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     const text = await response.text();
     assert.ok(text.includes('window.uxFixture = {'));
     await route.fulfill({ response, body: text.replaceAll('window.uxFixture = {',
-      'window.uxFixture = {handleHubEvent,loadMessages,refreshMcpSettings,sendMcpReconnect,sendApprovalDecision,sendQuestionAnswer,openDispatchModal,renderSuperMasterHostSelect,openMcpSettingsModal,openRoomMemberModal,buildRoomParticipantCard,') });
+      'window.uxFixture = {handleHubEvent,loadMessages,selectSession,refreshMcpSettings,sendMcpReconnect,sendApprovalDecision,sendQuestionAnswer,openDispatchModal,renderSuperMasterHostSelect,openMcpSettingsModal,openRoomMemberModal,buildRoomParticipantCard,') });
   });
   await page.route('**/api/**', (route) => {
     calls.push({ path: new URL(route.request().url()).pathname, method: route.request().method(), body: route.request().postDataJSON() });
@@ -83,13 +85,28 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
       status = cancelFailures > 0 ? 503 : 202;
       if (cancelFailures > 0) { cancelFailures--; response = { error: 'cancel_dispatch_failed' }; }
       else if (pendingCancellations > 0) { pendingCancellations--; response = { cancelDelivered: false }; }
+      else { busyResponse = null; response = { cancelRequested: true, cancelDelivered: true }; }
     }
     else if (request.method() === 'POST') {
-      status = failure ? 503 : 202;
-      const operationId = `12345678-1234-1234-1234-${String(operations.size + 1).padStart(12, '0')}`;
-      operations.set(operationId, { operationId, hostId: match[1], profileId: body.profileId, action: body.action || 'login' });
-      response = failure ? { error: 'dispatch_failed' }
-        : { operationId, expiresAt: new Date(await page.evaluate(() => Date.now()) + expiryMs).toISOString() };
+      if (busyResponse) {
+        status = 409;
+        const payload = typeof busyResponse === 'function' ? await busyResponse(await page.evaluate(() => Date.now()), match[1], body) : busyResponse;
+        if (payload.activeOperation?.operationId && !operations.has(payload.activeOperation.operationId)) {
+          operations.set(payload.activeOperation.operationId, {
+            operationId: payload.activeOperation.operationId,
+            hostId: match[1],
+            profileId: body.profileId,
+            action: payload.activeOperation.action || body.action || 'login',
+          });
+        }
+        response = payload;
+      } else {
+        status = failure ? 503 : 202;
+        const operationId = `12345678-1234-1234-1234-${String(operations.size + 1).padStart(12, '0')}`;
+        operations.set(operationId, { operationId, hostId: match[1], profileId: body.profileId, action: body.action || 'login' });
+        response = failure ? { error: 'dispatch_failed' }
+          : { operationId, expiresAt: new Date(await page.evaluate(() => Date.now()) + expiryMs).toISOString() };
+      }
     } else {
       const { action, ...operation } = operations.get(path.split('/').at(-1));
       const current = hostStates.get(operation.hostId) || state;
@@ -116,6 +133,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     setCode: (value) => { deviceCode = value; },
     failCancel: (count) => { cancelFailures = count; },
     deferCancel: (count) => { pendingCancellations = count; },
+    setBusy: (value) => { busyResponse = value; },
     fail: () => { failure = true; },
     close: async () => { await context.close(); assert.deepEqual(errors, []); } };
 }
@@ -715,6 +733,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await card.getByText(SIGNED_IN, { exact: true }).waitFor();
       await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
       await card.getByText(SIGNED_IN, { exact: true }).waitFor();
+      await page.evaluate((event) => window.uxFixture.handleHubEvent({
+        ...event, ts: new Date(Date.now() + 1000).toISOString(),
+        payload: { ...event.payload, status: 'authenticated', repo: 'example-org/other', login: 'other-login' },
+      }), required);
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.getByText(SIGNED_IN, { exact: true }).isVisible(), true);
+      assert.match(await card.locator('.mcp-auth-card-subtitle').textContent(), /example-org\/web-agent-hub$/);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
@@ -742,6 +767,351 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await window.uxFixture.sendApprovalDecision('rejected');
       });
       assert.equal(await page.evaluate(() => window.uxFixture.state.pendingApproval.approvalId), 'retry');
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
+  test('409 profile_busy renders Chinese countdown, supports cancel/resume and legacy fallback across settings and chat', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      const busyOpId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+      // 1) Settings dialog + host card: 409 with expiresAt + activeOperation
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 65000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 65,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const panel = page.locator('#github-auth-panel');
+      const hostCard = panel.locator('.azure-host').first();
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+      await dialog.getByText(/该账号当前有进行中的认证操作，约 01:05 后自动释放可重试/).waitFor();
+      assert.doesNotMatch(await dialog.textContent(), /profile_busy/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), true);
+      assert.equal(await dialog.getByRole('button', { name: '恢复查看原操作', exact: true }).isVisible(), true);
+
+      // Countdown decrements in real time on both dialog and host card notice
+      await page.clock.fastForward(5000);
+      await dialog.getByText(/约 01:00 后自动释放可重试/).waitFor();
+      const hostNotice = hostCard.locator('.github-host-notice');
+      assert.match(await hostNotice.textContent(), /约 01:00 后自动释放可重试/);
+      assert.doesNotMatch(await hostNotice.textContent(), /profile_busy/);
+
+      // Reaching 0 switches to expired hint and hides busy actions
+      await page.clock.fastForward(61000);
+      await dialog.getByText(/原认证锁已到期，现在可以重试/).waitFor();
+      assert.match(await hostNotice.textContent(), /原认证锁已到期，现在可以重试/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), false);
+      assert.equal(await dialog.getByRole('button', { name: '重试', exact: true }).isVisible(), true);
+
+      // Trigger busy again, then cancel original operation and retry immediately
+      await dialog.getByRole('button', { name: '重试', exact: true }).click();
+      await dialog.getByText(/约 01:05 后自动释放可重试/).waitFor();
+      await dialog.getByRole('button', { name: '取消原操作', exact: true }).click();
+      await dialog.getByText(/已取消原操作，现在可以重试/).waitFor();
+      assert.ok(f.calls.some((call) => call.path.endsWith(`/operations/${busyOpId}/cancel`)));
+      f.setState('code_ready');
+      await dialog.getByRole('button', { name: '重试', exact: true }).click();
+      await dialog.locator('.github-device-code').waitFor();
+      assert.equal(await dialog.locator('.github-device-code').textContent(), 'ABCD-1234');
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+      // 2) Resume original operation from host card busy actions
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 45000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 45,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      await dialog.getByText(/约 00:45 后自动释放可重试/).waitFor();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      f.setState('code_ready');
+      await hostCard.getByRole('button', { name: '恢复查看原操作', exact: true }).click();
+      await dialog.locator('.github-device-code').waitFor();
+      assert.equal(await dialog.locator('.github-device-code').textContent(), 'ABCD-1234');
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+      // 3) Legacy fallback: 409 without expiresAt or activeOperation
+      f.setBusy({ error: 'profile_busy' });
+      await hostCard.getByRole('button', { name: '登录', exact: true }).click();
+      await dialog.getByText(/最长 10 分钟后自动释放/).waitFor();
+      assert.doesNotMatch(await dialog.textContent(), /profile_busy/);
+      assert.equal(await dialog.getByRole('button', { name: '取消原操作', exact: true }).isVisible(), false);
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await page.locator('#admin-modal-close').click();
+
+      // 4) Chat card at 360px mobile viewport: countdown + cancel + no horizontal overflow
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 30000).toISOString();
+        return {
+          error: 'profile_busy',
+          expiresAt,
+          retryAfterSec: 30,
+          activeOperation: { operationId: busyOpId, action: 'login', status: 'code_ready', expiresAt },
+        };
+      });
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+      const chatCard = page.locator('#messages .github-auth-card');
+      await chatCard.getByRole('button', { name: '登录 GitHub', exact: true }).click();
+      await chatCard.getByText(/约 00:30 后自动释放可重试/).waitFor();
+      assert.doesNotMatch(await chatCard.textContent(), /profile_busy/);
+      const chatOverflow = await chatCard.evaluate((el) => {
+        const bounds = el.getBoundingClientRect();
+        return [...el.querySelectorAll('button, a[href]')].some((btn) => {
+          const r = btn.getBoundingClientRect();
+          return r.left < bounds.left || r.right > bounds.right || r.height < 30;
+        });
+      });
+      assert.equal(chatOverflow, false, '360px chat card profile_busy buttons must not overflow');
+      await page.clock.fastForward(4000);
+      await chatCard.getByText(/约 00:26 后自动释放可重试/).waitFor();
+      await chatCard.getByRole('button', { name: '取消原操作', exact: true }).click();
+      await chatCard.getByText(/已取消原操作，现在可以重试/).waitFor();
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
+  for (const status of [202, 503]) {
+    test(`profile_busy cancellation polls and recovers after HTTP ${status}`, async () => {
+      const f = await fixture(360), { page } = f;
+      try {
+        const operationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+        const operationPath = `/operations/${operationId}`;
+        f.setBusy((now) => {
+          const expiresAt = new Date(now + 10000).toISOString();
+          return { error: 'profile_busy', expiresAt,
+            activeOperation: { operationId, action: 'login', status: 'code_ready', expiresAt } };
+        });
+        if (status === 202) f.deferCancel(1);
+        else f.failCancel(20);
+        await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+        const card = page.locator('#messages .github-auth-card');
+        const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+        await login.click();
+        const [initial] = await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith(`${operationPath}/cancel`) && r.status() === status),
+          page.waitForResponse((r) => r.url().endsWith(operationPath) && r.request().method() === 'GET', { timeout: 5000 }),
+          card.getByRole('button', { name: '取消原操作', exact: true }).click(),
+        ]);
+        if (status === 202) {
+          assert.deepEqual(await initial.json(), { cancelDelivered: false });
+          await card.getByText('已取消原操作，现在可以重试。', { exact: true }).waitFor();
+          assert.equal(f.calls.filter(({ path }) => path.endsWith(`${operationPath}/cancel`)).length, 2);
+        } else {
+          await card.getByText('正在取消，等待送达…', { exact: true }).waitFor();
+          await page.clock.fastForward(11000);
+          await card.getByText('操作超时，请重试', { exact: true }).waitFor();
+          f.setBusy(null);
+        }
+        f.setState('code_ready');
+        await login.click();
+        await card.locator('.github-device-code').waitFor();
+      } finally { await f.close(); }
+    });
+  }
+
+  test('switching sessions stops the old busy cancellation and restores its login guidance', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      const operationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+      const operationPath = `/operations/${operationId}`;
+      const requests = [];
+      await page.route(`**${operationPath}`, (route) => {
+        requests.push('poll');
+        return route.fulfill({ json: { operationId, hostId: 'host-0', profileId: PROFILE_ID, status: 'pending' } });
+      });
+      f.setBusy((now) => {
+        const expiresAt = new Date(now + 60000).toISOString();
+        return { error: 'profile_busy', expiresAt,
+          activeOperation: { operationId, action: 'login', status: 'code_ready', expiresAt } };
+      });
+      f.deferCancel(20);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+      const card = page.locator('#messages .github-auth-card');
+      const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+      await login.click();
+      await Promise.all([
+        page.waitForResponse((response) => response.url().endsWith(operationPath)),
+        card.getByRole('button', { name: '取消原操作', exact: true }).click(),
+      ]);
+      await card.getByText('正在取消，等待送达…', { exact: true }).waitFor();
+      await page.evaluate(() => window.uxFixture.selectSession('watch', { expandTree: false }));
+      assert.equal(await card.count(), 0);
+      await page.clock.runFor(4500);
+      const pollsWhileAway = requests.length;
+      await page.evaluate(() => window.uxFixture.selectSession('chat', { expandTree: false }));
+      assert.equal(await card.getByText('正在取消，等待送达…', { exact: true }).count(), 0);
+      assert.equal(await login.isEnabled(), true);
+      assert.equal(pollsWhileAway, 1, 'switching away must prevent further polls');
+      assert.equal(f.calls.filter(({ path }) => path.endsWith(`${operationPath}/cancel`)).length, 1);
+      f.setBusy(null);
+      f.setState('code_ready');
+      await login.click();
+      await card.locator('.github-device-code').waitFor();
+    } finally { await f.close(); }
+  });
+
+  test('newer auth_required replaces live login polling and ignores the delayed success response', { timeout: 20000 }, async (t) => {
+    const require = createRequire(import.meta.url);
+    const load = Module._load;
+    const registration = t.mock.method(Module, '_load', function (name, ...args) {
+      return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
+    });
+    const { handleGithubStatus, handleGithubLogin, handleGetGithubOperation, handleUpdateGithubOperation } = require('../../api/src/functions/githubAuth.js');
+    const { signSessionToken } = require('../../api/src/lib/auth.js');
+    const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
+    registration.mock.restore();
+    for (const [name, value] of Object.entries({
+      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]),
+      HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-0': 'test-host-token' }),
+      HUB_SESSION_SECRET: 'github-auth-browser-fixture-secret',
+      WEB_PUBSUB_CONNECTION_STRING: 'Endpoint=https://unit.test;AccessKey=dummy-test-key',
+    })) {
+      const previous = process.env[name];
+      process.env[name] = value;
+      t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    }
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    await store.upsertHost({ hostId: 'host-0', githubAuth: { deviceLoginConfigured: true } });
+    store.sessions.set('chat', { sessionId: 'chat', hostId: 'host-0', memberId: 'owner' });
+    const sent = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (String(url).includes('session%3Achat')) sent.push(JSON.parse(options.body));
+      return { ok: true, status: 202 };
+    });
+    const hostRequest = (body, params = {}) => ({
+      params: { hostId: 'host-0', ...params },
+      headers: new Map([['x-hub-host-id', 'host-0'], ['authorization', 'Bearer test-host-token']]),
+      json: async () => body,
+    });
+    const target = { sessionId: 'chat', profileId: PROFILE_ID, repo: PROJECT_REPO };
+    const report = () => handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
+    const ownerHeaders = new Map([['cookie', `hub_session=${signSessionToken('owner', process.env)}`]]);
+    const pendingPoll = Promise.withResolvers(), releasePoll = Promise.withResolvers();
+    const f = await fixture(390), { page } = f;
+    let operationId;
+    try {
+      await page.route('**/api/github-auth/hosts/host-0/login', async (route) => {
+        const started = await handleGithubLogin({
+          params: { hostId: 'host-0' }, headers: ownerHeaders, json: async () => route.request().postDataJSON(),
+        });
+        assert.equal(started.status, 202);
+        ({ operationId } = started.jsonBody);
+        const device = await handleUpdateGithubOperation(hostRequest({
+          status: 'code_ready', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device',
+        }, { opId: operationId }));
+        assert.equal(device.status, 200);
+        await route.fulfill({ status: started.status, json: started.jsonBody });
+      });
+      let polls = 0;
+      await page.route('**/api/github-auth/operations/*', async (route) => {
+        assert.ok(route.request().url().endsWith(`/operations/${operationId}`));
+        const result = await handleGetGithubOperation({ params: { opId: operationId }, headers: ownerHeaders });
+        if (++polls === 2) {
+          pendingPoll.resolve();
+          await releasePoll.promise;
+        }
+        await route.fulfill({ status: result.status, json: result.jsonBody });
+      });
+      const card = page.locator('#messages .github-auth-card');
+      const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+      assert.equal((await report()).status, 200);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[0]);
+      await login.click();
+      await card.locator('.github-device-code').waitFor();
+      const succeeded = await handleUpdateGithubOperation(hostRequest({
+        status: 'succeeded', profile: { profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, host: 'github.com' },
+      }, { opId: operationId }));
+      assert.equal(succeeded.status, 200);
+      assert.equal(sent.length, 2);
+      await advancePoll(page);
+      await pendingPoll.promise;
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[1]);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[0]);
+      assert.equal(await card.getAttribute('data-status'), 'connecting', 'stale guidance must not interrupt login');
+      assert.deepEqual((await report()).jsonBody, { ok: true, deduped: false });
+      assert.deepEqual((await store.getSession('chat')).githubAuthStatuses, [sent[2]]);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[2]);
+      assert.equal(await card.getAttribute('data-status'), 'auth_required', 'guidance updates before the poll returns');
+      assert.equal(await card.locator('.github-device-code').count(), 0);
+      const response = page.waitForResponse((result) => result.url().endsWith(`/operations/${operationId}`));
+      releasePoll.resolve();
+      assert.equal((await (await response).json()).status, 'succeeded');
+      await page.clock.runFor(4500);
+      assert.equal(await card.getAttribute('data-status'), 'auth_required');
+      assert.equal(await login.isEnabled(), true);
+      assert.equal(await card.getByText(SIGNED_IN, { exact: true }).count(), 0);
+      assert.equal(polls, 2);
+    } finally {
+      releasePoll.resolve();
+      await f.close();
+    }
+  });
+
+  test('authenticated status and session restore never pop up noisy signed-in cards while newer auth_required re-opens', async () => {
+    const f = await fixture(390), { page } = f;
+    try {
+      const card = page.locator('#messages .github-auth-card');
+      // 1) Direct authenticated event with no prior auth_required card must not render any card.
+      const authEvent = {
+        type: 'github.auth_status',
+        hostId: 'host-0',
+        sessionId: 'chat',
+        ts: '2026-12-10T10:00:00.000Z',
+        payload: { profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, repo: PROJECT_REPO, displayName: 'Dev PC' },
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), authEvent);
+      assert.equal(await card.count(), 0);
+
+      // 2) Out-of-order older auth_required must not pop up a card.
+      const staleRequired = {
+        ...required,
+        ts: '2026-12-10T09:59:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), staleRequired);
+      assert.equal(await card.count(), 0);
+
+      // 3) restoreSession via HTTP loadMessages with authenticated snapshot must not render any card.
+      await page.route(/\/api\/sessions\/chat\/messages(\?|$)/, (route) => route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          session: { sessionId: 'chat', hostId: 'host-0', githubAuthStatuses: [authEvent] },
+          messages: [],
+        }),
+      }));
+      await page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+      assert.equal(await card.count(), 0);
+
+      // 4) Newer auth_required timestamp re-opens the login guidance card.
+      const newerRequired = {
+        ...required,
+        ts: '2026-12-10T10:05:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), newerRequired);
+      await card.waitFor();
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.getByRole('button', { name: '登录 GitHub', exact: true }).isVisible(), true);
+
+      // 5) Subsequent background authenticated event auto-dismisses the card without leaving "已登录 + 忽略" noise.
+      const resolvedAuth = {
+        ...authEvent,
+        ts: '2026-12-10T10:06:00.000Z',
+      };
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), resolvedAuth);
+      assert.equal(await card.count(), 0);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });

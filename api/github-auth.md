@@ -44,20 +44,32 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   They emit `github.auth_status` to that session, with the same fields plus `hostId` in payload
   and host/session envelope metadata. Up to 16 safe envelopes persist in `session.githubAuthStatuses`,
   returned by the existing messages-polling API for HTTP fallback. No codes or credentials are broadcast.
-  Bound-session operation success replaces that snapshot, bypassing notification dedup, preserving a
-  validated authenticated `login`; `ts` increases strictly per host/profile/repo even if the clock rolls back.
+  Bound-session operation success replaces that snapshot and the dedup fingerprint, so the next
+  reversal is delivered even within the dedup window. Authenticated `login` is validated;
+  `ts` increases strictly per host/profile/repo even if the clock rolls back.
+  Background authentication clears guidance without rewriting an interactive success confirmation.
   Operations without `sessionId` update heartbeat only; clients still need heartbeat freshness guards.
-- Status dedup is persisted by host/session/profile/repo, 60s after successful delivery;
-  a 10s in-flight lease prevents concurrent sends. Failed delivery releases the lease for retries.
+- Status dedup is persisted by host/session/profile/repo and compares the last status and safe login.
+  Identical evidence is suppressed for 60s after delivery or while its 10s lease is active;
+  changed evidence replaces the lease. A superseded lease cannot write a snapshot or start a broadcast.
+  A bound operation captures the status revision when it transitions to success; retries cannot
+  replace newer evidence. Failed delivery releases only the current lease for retries and keeps
+  the revision. Newer login guidance replaces an active chat poll without changing its terminal
+  operation result or cancelling the host operation.
   Profile metadata updates use ETags and never reset host liveness, models, or active turns.
   Update route/token/record bind omitted body IDs; supplied IDs must match. Host failure states
   `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.
 - Part 1 wire states `awaiting_device_login` and `timeout` normalize to `code_ready` and
   `timed_out`. Browser and cloud accept the same 1–48 character named-profile contract.
-- Success is immutable with a durable pending-projection marker until inventory/session
-  persistence completes. Host success retries and owner operation polls repair interrupted
-  projections; profile slots remain busy during repair until expiry. Browser cancellation
-  retains its retry path when transport fails, even after polling terminal `cancelled`.
+- Success is immutable with a durable pending-projection marker. A bound success commits its
+  session snapshot before patching inventory and rechecks the lease before the inventory write.
+  Host success retries and owner polls can repair an expired lease on the same revision.
+  Newer evidence retires a superseded projection and frees its profile slot without changing the
+  operation result. Browser cancellation retains its retry path when transport fails, even after
+  polling terminal `cancelled`. Switching
+  chats stops tracking cancellation of a busy profile in the previous chat without undoing
+  cancellation already sent to the host.
+  Cancelling an original `profile_busy` operation uses the same polling and stops at expiry.
 - `turn.start` resolves the current session owner's binding using host workspace Git metadata or
   same-owner project provenance, never browser-supplied context. It projects only
   `payload.githubContext:{profileId,repo}` and `payload.githubBindings:{[repo]:profileId}` (strings),

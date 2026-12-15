@@ -15720,6 +15720,7 @@
     exitGameRoomView();
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
+    if (changed && prevSessionId) githubAuth?.leaveSession(prevSessionId);
     if (changed && queueEdit) finishQueueEdit();
     if (changed && els.promptInput && (prevSessionId || els.promptInput.value)) {
       saveDraft(prevSessionId, els.promptInput.value);
