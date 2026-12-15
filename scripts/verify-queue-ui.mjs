@@ -135,6 +135,27 @@ export async function verifyQueueUi(evaluate, viewport) {
         if (el.getClientRects().length) check(el.getBoundingClientRect().height >= 30, 'touch target height');
       }
     }
+    function checkToggle(collapsed) {
+      const label = collapsed ? '展开' : '收起';
+      const toggle = q('.queue-header button[aria-controls="queue-list"]');
+      check(toggle?.textContent === label, 'toggle has a plain text label: ' + label);
+      check(toggle.getAttribute('aria-label') === label + '队列'
+        && toggle.getAttribute('aria-expanded') === String(!collapsed)
+        && document.getElementById(toggle.getAttribute('aria-controls'))?.hidden === collapsed, 'toggle accessible state');
+      const svg = toggle.querySelector('svg[aria-hidden="true"]');
+      const points = collapsed ? '6 9 12 15 18 9' : '18 15 12 9 6 15';
+      check(svg?.namespaceURI === 'http://www.w3.org/2000/svg'
+        && svg.querySelector('polyline')?.getAttribute('points') === points, 'toggle uses a decorative chevron: ' + label);
+      const range = document.createRange();
+      range.selectNodeContents(toggle.lastChild);
+      const [text] = range.getClientRects();
+      const icon = svg.getBoundingClientRect();
+      const bounds = toggle.getBoundingClientRect();
+      check(range.getClientRects().length === 1 && icon.width === 14 && icon.height === 14
+        && icon.left >= bounds.left && text.right <= bounds.right
+        && Math.abs(text.left - icon.right - 4) <= 1
+        && Math.abs((icon.top + icon.bottom - text.top - text.bottom) / 2) <= 1, 'toggle icon and label fit on one centered row');
+    }
     async function measure() {
       const banner = q('#queue-banner');
       const list = q('.queue-list');
@@ -146,9 +167,11 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(parseFloat(getComputedStyle(banner).borderTopWidth) >= 1
         && parseFloat(getComputedStyle(banner).borderTopLeftRadius) > 0, 'rounded card border');
       const header = q('.queue-header').getBoundingClientRect();
+      checkToggle(false);
       const beforeCollapse = requests.length;
       await click('收起队列');
       checkLayout();
+      checkToggle(true);
       check(q('.queue-list').hidden && banner.getBoundingClientRect().height <= 52
         && q('.queue-header').getBoundingClientRect().height === header.height, 'collapsed single-row height');
       const shortcut = q('.queue-header [aria-label="立即插队第 1 条"]');
@@ -157,7 +180,6 @@ export async function verifyQueueUi(evaluate, viewport) {
       checkSteerType(shortcut);
       const arrow = shortcut.querySelector('svg[aria-hidden="true"] path')?.getAttribute('d');
       check(arrow, 'collapsed shortcut uses a decorative SVG arrow');
-      check(q('[aria-controls="queue-list"]').getAttribute('aria-expanded') === 'false', 'collapsed aria state');
       check(q('.queue-preview').clientWidth >= 35, 'next message has visible preview space');
       check(q('.queue-preview').textContent.includes('#1') && q('.queue-preview').textContent.includes('Alex')
         && q('.queue-preview').textContent.includes('1 个附件'), 'next message context');
@@ -168,6 +190,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(q('.queue-list').hidden && q('.queue-header .queue-mini-btn-accent svg path')?.getAttribute('d') === arrow,
         'collapse and shortcut icon survive rerender');
       await click('展开队列');
+      checkToggle(false);
       check(!q('.queue-list').hidden && q('.queue-header').getBoundingClientRect().height === header.height, 'expand restores list only');
       const actions = document.querySelectorAll('.queue-item-actions .queue-mini-btn-accent');
       check(actions.length === server.length && [...actions].every((action) => action.textContent === '立即插队'

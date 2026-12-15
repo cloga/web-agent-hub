@@ -5516,6 +5516,17 @@ body.msg-sheet-open {
   background: var(--surface-muted);
 }
 
+.queue-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.queue-toggle-btn svg {
+  flex-shrink: 0;
+}
+
 .queue-mini-btn-accent {
   display: inline-flex;
   align-items: center;
