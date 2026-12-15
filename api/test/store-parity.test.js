@@ -1363,4 +1363,127 @@ for (const { name, create } of STORE_FACTORIES) {
       lastFailedAt: '2026-12-15T00:01:00.000Z',
     });
   });
+
+  test(`store parity [${name}]: workOrder reviewMetrics and verificationHistory blockingFindings survive round-trip, list summary, and budget trimming`, async () => {
+    const store = create();
+    await store.createSession({
+      sessionId: 'sm_metrics_room',
+      memberId: 'owner',
+      hostId: 'parity-host-1',
+      isSuperMaster: true,
+      sessionRole: 'super_master',
+    });
+
+    const reviewMetrics = {
+      reviewRounds: 2,
+      reviewScopeMode: 'incremental',
+      fallbackReason: '',
+      fullReviewCount: 1,
+      focusedRereviewCount: 1,
+      repeatCategoryBlockCount: 1,
+      lastRoundRepeatCategories: ['boundary'],
+      lastRunId: 'sm_verify_wo_metrics_1_r2',
+    };
+    const verificationHistory = [
+      {
+        verdict: 'rejected',
+        evidence: '[P1][boundary] api/src/lib/workOrders.js:42 missing UTF-8 byte boundary guard',
+        attempt: 1,
+        reviewRound: 1,
+        reviewScopeMode: 'full',
+        verificationRunId: 'sm_verify_wo_metrics_1_r1',
+        at: '2026-12-15T01:00:00.000Z',
+        isolatedVerifier: true,
+        reviewedSha: '1111111111111111111111111111111111111111',
+        blockingFindings: [
+          {
+            severity: 'P1',
+            category: 'boundary',
+            file: 'api/src/lib/workOrders.js',
+            files: ['api/src/lib/workOrders.js'],
+            message: 'Missing UTF-8 byte boundary guard',
+          },
+        ],
+      },
+      {
+        verdict: 'rejected',
+        evidence: '[P1][boundary] api/src/lib/workOrders.js:88 sibling truncation still off-by-one',
+        attempt: 2,
+        reviewRound: 2,
+        reviewScopeMode: 'incremental',
+        verificationRunId: 'sm_verify_wo_metrics_1_r2',
+        at: '2026-12-15T01:05:00.000Z',
+        isolatedVerifier: true,
+        reviewedSha: '2222222222222222222222222222222222222222',
+        blockingFindings: [
+          {
+            severity: 'P1',
+            category: 'boundary',
+            file: 'api/src/lib/workOrders.js',
+            files: ['api/src/lib/workOrders.js'],
+            message: 'Sibling truncation still off-by-one',
+          },
+        ],
+        repeatCategoryBlockCount: 1,
+        repeatCategories: ['boundary'],
+      },
+    ];
+
+    await store.createWorkOrder('sm_metrics_room', {
+      workOrderId: 'wo_metrics_1',
+      ownerKind: 'super_master',
+      taskType: 'implementation',
+      title: 'Metrics Parity Work Order',
+      prompt: 'P'.repeat(16000),
+      dispatchedBySuperMasterSessionId: 'sm_metrics_room',
+      verificationStrategy: 'hub_unified_premerge',
+      verificationStatus: 'rejected',
+      status: 'completed',
+      targetHostIds: ['parity-host-1'],
+      nodes: {
+        'parity-host-1': { status: 'completed', resultPreview: 'R'.repeat(15000) },
+      },
+      configSnapshot: {
+        executionMode: 'autopilot',
+        projectRepo: { repo: 'cloga/web-agent-hub' },
+      },
+      appends: [],
+      reviewMetrics,
+      verificationHistory,
+    });
+
+    const fetched = await store.getWorkOrder('sm_metrics_room', 'wo_metrics_1');
+    assert.ok(fetched);
+    assert.deepEqual(fetched.reviewMetrics, reviewMetrics);
+    assert.deepEqual(fetched.verificationHistory, verificationHistory);
+
+    const listed = await store.listWorkOrders('sm_metrics_room', 10);
+    const listedMatch = listed.find((row) => row.workOrderId === 'wo_metrics_1');
+    assert.ok(listedMatch);
+    assert.deepEqual(listedMatch.reviewMetrics, reviewMetrics);
+
+    const mutated = await store.mutateWorkOrder('sm_metrics_room', 'wo_metrics_1', (latest) => ({
+      patch: {
+        verificationStatus: 'verified',
+        reviewMetrics: {
+          ...latest.reviewMetrics,
+          reviewRounds: 3,
+          reviewScopeMode: 'repair_patch',
+          fallbackReason: 'ancestry_unverifiable',
+          focusedRereviewCount: 2,
+          lastRunId: 'sm_verify_wo_metrics_1_r3',
+        },
+      },
+      result: { ok: true },
+    }));
+    assert.deepEqual(mutated.result, { ok: true });
+    const refetched = await store.getWorkOrder('sm_metrics_room', 'wo_metrics_1');
+    assert.equal(refetched.reviewMetrics.reviewRounds, 3);
+    assert.equal(refetched.reviewMetrics.reviewScopeMode, 'repair_patch');
+    assert.equal(refetched.reviewMetrics.fallbackReason, 'ancestry_unverifiable');
+    assert.equal(refetched.reviewMetrics.fullReviewCount, 1);
+    assert.equal(refetched.reviewMetrics.focusedRereviewCount, 2);
+    assert.equal(refetched.reviewMetrics.repeatCategoryBlockCount, 1);
+    assert.deepEqual(refetched.verificationHistory[0].blockingFindings, verificationHistory[0].blockingFindings);
+  });
 }

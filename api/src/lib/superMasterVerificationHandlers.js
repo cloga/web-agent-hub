@@ -54,6 +54,8 @@ const {
   archiveVerifierSession,
   dispatchHostPrMerge,
   recordHostPrMergeResult,
+  buildCategorySweepReworkEvidence,
+  updateReviewMetrics,
 } = require('./superMasterVerifier');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
@@ -83,6 +85,8 @@ const {
 const {
   isWorkOrderDeliveryInFlight,
   evaluateCriticSeverity,
+  extractStructuredBlockingFindings,
+  countRepeatCategoryBlocks,
   evaluateProgressCheckpoint,
   validateDeliveryBindingMatch,
   isEligibleIsolatedBottleneckBlockedDelivery,
@@ -1287,12 +1291,43 @@ function createSuperMasterVerificationHandlers({
           updatedAt: nowIso,
         }
         : null;
+      const blockingFindings = reviewedRejection
+        ? extractStructuredBlockingFindings({ findings: body.findings, evidence })
+        : [];
+      const priorRejectedEntry = reviewedRejection
+        ? [...(latest.verificationHistory || [])].reverse().find((entry) => (
+          entry && entry.verdict === 'rejected' && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+        ))
+        : null;
+      const priorBlockingFindings = priorRejectedEntry
+        ? extractStructuredBlockingFindings({
+          findings: Array.isArray(priorRejectedEntry.blockingFindings) && priorRejectedEntry.blockingFindings.length
+            ? priorRejectedEntry.blockingFindings : null,
+          evidence: priorRejectedEntry.evidence || '',
+        })
+        : [];
+      const repeatCategoryEval = reviewedRejection
+        ? countRepeatCategoryBlocks(priorBlockingFindings, blockingFindings)
+        : { count: 0, categories: [] };
+      const shouldUpdateReviewMetrics = !missingReviewInputs && (Boolean(actor.verifierSession) || Boolean(latest.reviewMetrics));
+      const nextReviewMetrics = shouldUpdateReviewMetrics
+        ? updateReviewMetrics(latest.reviewMetrics, {
+          runId: latest.verificationRunId || currentDeliveryKeyOf(latest),
+          reviewScopeMode: latest.reviewMetrics?.reviewScopeMode || 'full',
+          fallbackReason: latest.reviewMetrics?.fallbackReason || '',
+          repeatCategoryBlockCount: repeatCategoryEval.count,
+          repeatCategories: repeatCategoryEval.categories,
+          recordRound: Boolean(actor.verifierSession),
+          recordRepeat: reviewedRejection,
+        })
+        : null;
       return {
         patch: {
           verificationStatus: effectiveVerdict,
           verificationAlertPending: effectiveVerdict === 'escalated',
           verificationEvidence: evidence,
           verificationAttempts: nextAttempts,
+          ...(nextReviewMetrics ? { reviewMetrics: nextReviewMetrics } : {}),
           escalationMeta: unifiedNeedsL3Approval ? { blockerCategory: 'l3_human_approval' } : null,
           ...routing,
           verifiedAt: nowIso,
@@ -1312,9 +1347,14 @@ function createSuperMasterVerificationHandlers({
             verificationReworkPending: true, verificationReworkRunId: latest.verificationRunId,
             verificationReworkAppendId: sanitizeId(`app_${latest.verificationRunId}`),
             verificationReworkTurnId: sanitizeId(`tr_${latest.verificationRunId}`),
-            verificationReworkEvidence: boundedPivot
-              ? `[Bounded Pivot 1/1] Replace the internal design: ${internalDesignReview.alternative}\nPreserve all five lossless invariants; full local/cloud tests and independent readonly Critic VERDICT: PASS are required before delivery.\n${evidence}`
-              : evidence,
+            verificationReworkEvidence: missingReviewInputs
+              ? evidence
+              : buildCategorySweepReworkEvidence({
+                evidence,
+                blockingFindings,
+                boundedPivot,
+                internalDesignReview,
+              }),
           } : {}),
           verificationHistory: missingReviewInputs ? (latest.verificationHistory || []) : [...(latest.verificationHistory || []), {
             verdict: unifiedNeedsL3Approval ? 'verified' : effectiveVerdict,
@@ -1322,6 +1362,14 @@ function createSuperMasterVerificationHandlers({
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),
             ...(reviewedSha ? { reviewedSha } : {}),
+            ...(nextReviewMetrics?.reviewRounds ? { reviewRound: nextReviewMetrics.reviewRounds } : {}),
+            ...(nextReviewMetrics ? { reviewScopeMode: nextReviewMetrics.reviewScopeMode || 'full' } : {}),
+            ...(nextReviewMetrics?.fallbackReason ? { fallbackReason: nextReviewMetrics.fallbackReason } : {}),
+            ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
+            ...(repeatCategoryEval.count > 0 ? {
+              repeatCategoryBlockCount: repeatCategoryEval.count,
+              repeatCategories: repeatCategoryEval.categories,
+            } : {}),
             ...(findingSummary ? { findingCounts: findingSummary.counts } : {}),
             ...(unifiedNeedsL3Approval ? { awaitingL3Approval: true } : {}),
             ...(latest.headSha || latest.verificationPrecheck?.headSha ? { headSha: latest.headSha || latest.verificationPrecheck.headSha } : {}),
