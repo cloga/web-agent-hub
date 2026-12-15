@@ -951,6 +951,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 
 function dispatchAddress(roomId, dispatchKey, leaseId) {
   const rid = sanitizeId(roomId);
@@ -979,6 +980,16 @@ async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
 }
 
 class MemoryStore {
+  async getPostMergeDeployBatch() {
+    return structuredClone(this.postMergeDeployBatch || null);
+  }
+
+  async savePostMergeDeployBatch(expectedEtag, value) {
+    if (this.postMergeDeployBatch?.etag !== expectedEtag) return false;
+    this.postMergeDeployBatch = { etag: (expectedEtag || 0) + 1, value: structuredClone(value) };
+    return true;
+  }
+
   async getProtocolProbe(hostId) {
     return structuredClone(this.protocolProbes.get(hostId) || null);
   }
@@ -2276,6 +2287,31 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  async getPostMergeDeployBatch() {
+    await this._ensureInit();
+    try {
+      const { etag, payloadJson } = await this.sessionsTable.getEntity(POST_MERGE_DEPLOY_ROW.partitionKey, POST_MERGE_DEPLOY_ROW.rowKey);
+      if (!etag || etag === '*') throw new Error('Deploy batch requires a storage ETag.');
+      return { etag, value: JSON.parse(payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async savePostMergeDeployBatch(expectedEtag, value) {
+    await this._ensureInit();
+    const row = { ...POST_MERGE_DEPLOY_ROW, payloadJson: JSON.stringify(value) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
+      throw error;
+    }
+  }
+
   // One overwriteable slot per host, shared by all Function instances. No new resource or business record.
   async getProtocolProbe(hostId) {
     await this._ensureInit();

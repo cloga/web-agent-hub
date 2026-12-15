@@ -1423,6 +1423,13 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
 
 function confirmedMergePatch(order, { mergeCommitSha, mergedAt, verifiedAt, source }) {
   const { reconciliation, failedAt, ...merge } = order.mergeState;
+  const releaseStatus = { ...order.releaseStatus };
+  if (releaseStatus.merged?.sha !== mergeCommitSha) {
+    delete releaseStatus.deployed;
+    delete releaseStatus.hostUpdated;
+    delete releaseStatus.deploymentBatch;
+    delete releaseStatus.adapterRollout;
+  }
   return {
     verificationStatus: 'verified',
     pendingHumanApproval: false,
@@ -1434,7 +1441,7 @@ function confirmedMergePatch(order, { mergeCommitSha, mergedAt, verifiedAt, sour
       } } : {}),
     },
     releaseStatus: {
-      ...(order.releaseStatus || {}),
+      ...releaseStatus,
       ...mergedReleaseFields(order.verificationPrecheck?.prReady?.live_e2e?.track),
       merged: { status: 'confirmed', prNumber: merge.prNumber, sha: mergeCommitSha, verifiedAt },
     },
