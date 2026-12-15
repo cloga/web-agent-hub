@@ -386,6 +386,7 @@ for (const adapterType of ['copilot', 'dsh']) {
     const bridge = new WebAgentHubBridge({
       adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'token',
       azureAuthOptions: { homeDir, execute: async () => '[]' }, workspacesMap: { owner: homeDir },
+      runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
       fetchImpl: async () => ({ ok: true, text: async () => '{}', json: async () => ({ azureContext: registered.payload.azureContext, envelope: registered }) }),
       runner: { async runTurn(context) { prompts.push(context); return { text: '' }; } },
     });
