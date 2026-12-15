@@ -2922,6 +2922,257 @@ test('Red->Green #11: No fake L3 poison on continuation circuit breaker/downgrad
   assert.equal((await store.getWorkOrder('room-11d', 'wo-11d-c1')).mergeState.status, 'awaiting_l3_approval');
 });
 
+// ---------------------------------------------------------------------------
+// Test 12: Round-5 Critic Hardening — Cross-Path run_verdict_lock Anti-Flip,
+// planLeadTriage Pre-Check on humanApprovedAt / Existing Human Gate,
+// Cross-Room Digest Parity, L3-Approved Verification Resolution & Live Root L3
+// ---------------------------------------------------------------------------
+
+test('Red->Green #12: Cross-path run_verdict_lock anti-flip, approved-L3 & human-gate no-strand, cross-room CAS retry digest parity, verified L3 resolution & live root L3 routing', async () => {
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let nowMs = BASE_MS;
+  const now = () => nowMs;
+  const { humanDecisionPatch } = require('../src/lib/humanBoundaryGate');
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+
+  let activeActor = null;
+  const handlers = createSuperMasterVerificationHandlers({
+    getStore: () => store,
+    sendToGroup: async () => ({ sent: true }),
+    sendToUser: async () => ({ sent: true }),
+    loadNodeAndHostMaps: async (s) => ({
+      hostMap: new Map((await s.listHosts()).map((h) => [h.hostId, h])),
+      nodeMap: new Map((await s.listAgentNodes()).map((n) => [n.agentId, n])),
+    }),
+    mergeAgentWithHeartbeat: (node, host) => ({ ...node, ...host }),
+    isWorkOrderOwnerSession: (sess) => Boolean(sess?.isSuperMaster || sess?.kind === 'room'),
+    authenticateWorkOrderActor: async () => activeActor,
+    buildParticipantInfos: () => [],
+    canMemberDispatchHost: () => ({ allowed: true }),
+    resolveWorkOrderNodeWorkspace: () => ({ ready: true }),
+    dispatchAutomaticWorkOrder: async () => ({ status: 201 }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    appendWorkOrder: async () => ({ status: 201, jsonBody: { ok: true } }),
+  });
+
+  // 12a. recordCriticVerdictToLedger rejection CANNOT be flipped to verified by handleVerifyWorkOrder on the same run!
+  await seedFixture(store, env, { roomId: 'room-12a', workOrderId: 'wo-12a-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.createWorkOrder('room-12a', {
+    workOrderId: 'wo-12a-c1', roomId: 'room-12a', title: 'Cross-path child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-12a', workOrderId: 'wo-12a-root' },
+    pivotRoot: { roomId: 'room-12a', workOrderId: 'wo-12a-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12a',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12a = await store.createSession({
+    sessionId: 'vs_12a', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12a', targetWorkOrderId: 'wo-12a-c1', verificationRunId: 'vrun-12a',
+  });
+  const rej12a = await handleRecordCriticVerdict(makeReq('room-12a', 'wo-12a-c1', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-12a-1', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-12a' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vs12a.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(rej12a.status, 200);
+  // Reset verificationStatus to 'verifying' as a non-isolated actor attempting to flip the same run to 'verified':
+  await store.mutateWorkOrder('room-12a', 'wo-12a-c1', () => ({ patch: { verificationStatus: 'verifying' } }));
+  activeActor = {
+    ok: true, actorType: 'member', hostId: '',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: null, delegatedBySuperMaster: true,
+  };
+  const flip12a = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12a', workOrderId: 'wo-12a-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1} trying to flip.`, evidenceId: 'ev-12a-other', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(flip12a.status, 409);
+  assert.equal(flip12a.jsonBody.code, 'REPLAYED_EVIDENCE_ID');
+
+  // 12b. (i) Premature escalated on humanDecisionPatch child routes to escalated (no strand); (ii) humanApprovedAt child breaker aborts BEFORE mutating root!
+  await seedFixture(store, env, { roomId: 'room-12b', workOrderId: 'wo-12b-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-12b', 'wo-12b-root', () => ({ patch: { verificationAttempts: 1 } }));
+  await store.createWorkOrder('room-12b', {
+    workOrderId: 'wo-12b-hdp', roomId: 'room-12b', title: 'HDP child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-12b', workOrderId: 'wo-12b-root' },
+    pivotRoot: { roomId: 'room-12b', workOrderId: 'wo-12b-root' },
+    ...humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Paid resource.' }),
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12b-hdp',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12b1 = await store.createSession({
+    sessionId: 'vs_12b1', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12b', targetWorkOrderId: 'wo-12b-hdp', verificationRunId: 'vrun-12b-hdp',
+  });
+  activeActor = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs12b1, delegatedBySuperMaster: true,
+  };
+  const hdpEsc = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12b', workOrderId: 'wo-12b-hdp' }, headers: new Headers(),
+    json: async () => ({
+      verdict: 'escalated', blockerCategory: 'cost_or_cloud_resource',
+      checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Still requires Owner.',
+      evidence: 'Requires Owner decision.', evidenceId: 'ev-12b-hdp', evidenceRefs: EVIDENCE_REFS_1,
+    }),
+  });
+  assert.equal(hdpEsc.status, 200);
+  assert.equal((await store.getWorkOrder('room-12b', 'wo-12b-hdp')).verificationStatus, 'escalated');
+
+  // humanApprovedAt child on 2nd rejection must abort BEFORE mutating canonical root!
+  await seedFixture(store, env, { roomId: 'room-12b2', workOrderId: 'wo-12b2-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-12b2', 'wo-12b2-root', () => ({ patch: { verificationAttempts: 1 } }));
+  await store.createWorkOrder('room-12b2', {
+    workOrderId: 'wo-12b2-app', roomId: 'room-12b2', title: 'Approved L3 child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1, riskTier: 'L3',
+    humanApprovedAt: new Date(nowMs).toISOString(), approvedHeadSha: SHA_1, pendingHumanApproval: false,
+    continuationOf: { roomId: 'room-12b2', workOrderId: 'wo-12b2-root' },
+    pivotRoot: { roomId: 'room-12b2', workOrderId: 'wo-12b2-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12b2',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12b2 = await store.createSession({
+    sessionId: 'vs_12b2', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12b2', targetWorkOrderId: 'wo-12b2-app', verificationRunId: 'vrun-12b2',
+  });
+  activeActor = { ...activeActor, verifierSession: vs12b2 };
+  await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12b2', workOrderId: 'wo-12b2-app' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Defect.', evidenceId: 'ev-12b2', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal((await store.getWorkOrder('room-12b2', 'wo-12b2-root')).verificationAttempts, 1, 'Root must not be mutated when child planLeadTriage aborts');
+
+  // 12c. Cross-room continuation (root lacks projectRepo/acceptanceCriteria) CAS retry preserves exact digest parity!
+  await store.createSession({ sessionId: 'room-12c-r', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true, title: 'Root Room' });
+  await store.createSession({ sessionId: 'room-12c-c', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true, title: 'Child Room', projectRepo: { repo: REPO } });
+  await store.createWorkOrder('room-12c-r', {
+    workOrderId: 'wo-12c-root', roomId: 'room-12c-r', title: 'Minimal root', acceptanceCriteria: [],
+    status: 'completed', headSha: SHA_1, targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    createdBy: { memberId: 'owner' }, configSnapshot: { executionMode: 'autopilot' },
+  });
+  await store.createWorkOrder('room-12c-c', {
+    workOrderId: 'wo-12c-child', roomId: 'room-12c-c', title: 'Cross-room child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-12c-r', workOrderId: 'wo-12c-root' },
+    pivotRoot: { roomId: 'room-12c-r', workOrderId: 'wo-12c-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12c',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12c = await store.createSession({
+    sessionId: 'vs_12c', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12c-c', targetWorkOrderId: 'wo-12c-child', verificationRunId: 'vrun-12c',
+  });
+  let retried12c = false;
+  const origMut12c = store.mutateWorkOrder.bind(store);
+  store.mutateWorkOrder = async (rid, wid, mutator, opts) => origMut12c(rid, wid, async (snap) => {
+    const out = await mutator(snap);
+    if (!retried12c && wid === 'wo-12c-child' && out?.patch?.blockedAsWork) {
+      retried12c = true;
+      await origMut12c(rid, wid, () => ({ patch: { lastProgressAt: new Date(nowMs).toISOString() } }));
+    }
+    return out;
+  }, opts);
+  activeActor = { ...activeActor, verifierSession: vs12c };
+  const c12cRes = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12c-c', workOrderId: 'wo-12c-child' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Cross-room defect.', evidenceId: 'ev-12c-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  store.mutateWorkOrder = origMut12c;
+  assert.equal(retried12c, true);
+  assert.equal(c12cRes.status, 200, 'Cross-room child CAS retry must succeed with identical payloadDigest');
+
+  // 12d. Wildcard Owner L3 approval + verified verdict cleanly resolves blockedAsWork (not stuck in awaiting_human_decision)!
+  const liveNowMs = Date.now();
+  const liveNow = () => liveNowMs;
+  const { verifierSession: vs12d } = await seedFixture(store, env, {
+    roomId: 'room-12d', workOrderId: 'wo-12d', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-12d', verifierHostId: 'dsh-host', nowMs: liveNowMs,
+  });
+  await handleBlockedTakeover(makeReq('room-12d', 'wo-12d', {
+    headers: ownerHeaders(env),
+    body: {
+      blockerType: 'l3_human_decision', blockerCategory: 'new_secret_or_credential',
+      checkedControlPlanes: ['vault'], whyNotSelfHealable: 'Requires Owner secret provisioning.',
+    },
+  }), { store, env, now: liveNow });
+  await handleRecordL3Approval(makeReq('room-12d', 'wo-12d', {
+    headers: ownerHeaders(env), body: { approvedHeadSha: SHA_1, approvedActionKind: '*' },
+  }), { store, env, now: liveNow });
+  activeActor = { ...activeActor, verifierSession: vs12d };
+  const v12d = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12d', workOrderId: 'wo-12d' }, headers: new Headers(),
+    json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1} verified after Owner L3 approval.`, evidenceId: 'ev-12d', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(v12d.status, 200);
+  const wo12d = await store.getWorkOrder('room-12d', 'wo-12d');
+  assert.equal(wo12d.blockedAsWork.state, 'resolved', 'Verified L3-approved order must transition blockedAsWork to resolved');
+  assert.equal(wo12d.blockedAsWork.unblockAction?.requiresL3Approval === true, false);
+
+  // 12e. Live root L3 escalation between lineageCheck and root CAS propagates via authoritativeHumanL3 to child routing!
+  await seedFixture(store, env, { roomId: 'room-12e', workOrderId: 'wo-12e-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-12e', 'wo-12e-root', () => ({ patch: { verificationAttempts: 1 } }));
+  await store.createWorkOrder('room-12e', {
+    workOrderId: 'wo-12e-c1', roomId: 'room-12e', title: 'Race L3 child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-12e', workOrderId: 'wo-12e-root' },
+    pivotRoot: { roomId: 'room-12e', workOrderId: 'wo-12e-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-12e',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vs12e = await store.createSession({
+    sessionId: 'vs_12e', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-12e', targetWorkOrderId: 'wo-12e-c1', verificationRunId: 'vrun-12e',
+  });
+  let escalatedRootDuringSync = false;
+  const origMut12e = store.mutateWorkOrder.bind(store);
+  store.mutateWorkOrder = async (rid, wid, mutator, opts) => {
+    if (!escalatedRootDuringSync && wid === 'wo-12e-root') {
+      escalatedRootDuringSync = true;
+      await origMut12e(rid, wid, () => ({
+        patch: {
+          ...humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Sibling hit L3.' }),
+          pendingHumanApproval: true,
+        },
+      }));
+    }
+    return origMut12e(rid, wid, mutator, opts);
+  };
+  activeActor = { ...activeActor, verifierSession: vs12e };
+  const e12Res = await handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-12e', workOrderId: 'wo-12e-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Second failure.', evidenceId: 'ev-12e', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  store.mutateWorkOrder = origMut12e;
+  assert.equal(e12Res.status, 200);
+  assert.equal(e12Res.jsonBody.verdict, 'escalated', 'Live root L3 escalation during root CAS must route child to escalated');
+  const wo12e = await store.getWorkOrder('room-12e', 'wo-12e-c1');
+  assert.equal(wo12e.escalationTier, 'needs_human_decision');
+  assert.equal(wo12e.pendingHumanApproval, true);
+});
+
+
 
 
 

@@ -999,13 +999,15 @@ function buildSyncFromHandleVerifyPatch({
   escalatedByCircuitBreaker = false,
   generationOverride = null,
   sourceOrderRef = null,
+  repoOverride = '',
+  criteriaDigestOverride = '',
   nowIso = new Date().toISOString(),
 }) {
   const nowMs = Date.parse(nowIso) || Date.now();
   const state = ensureBlockedAsWorkState(latest, root || latest, room);
   const generation = generationOverride || resolveWorkOrderGeneration(latest);
-  const repo = resolveWorkOrderRepo(root || latest, room) || resolveWorkOrderRepo(latest, room);
-  const criteriaDigest = computeCriteriaDigest(
+  const repo = repoOverride || resolveWorkOrderRepo(root || latest, room) || resolveWorkOrderRepo(latest, room);
+  const criteriaDigest = criteriaDigestOverride || computeCriteriaDigest(
     Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
       ? root.acceptanceCriteria
       : latest.acceptanceCriteria,
@@ -1221,7 +1223,16 @@ function buildSyncFromHandleVerifyPatch({
     || latest.pendingApproval === true
     || latest.escalationTier === HUMAN_TIER,
   );
+  const approvedAndVerified = Boolean(
+    !isSyncingChildToRoot
+    && effectiveVerdict === 'verified'
+    && !unifiedNeedsL3Approval
+    && latest.pendingHumanApproval !== true
+    && latest.pendingApproval !== true
+    && isL3ApprovalValid(latest, state, { requiredHeadSha: reviewedSha, requireWildcard: true, nowMs }),
+  );
   const preserveExistingL3 = !humanL3Active
+    && !approvedAndVerified
     && (isSyncingChildToRoot || latestHasTopLevelHumanGate)
     && (state.state === 'awaiting_human_decision' || state.blockerType === 'l3_human_decision');
   const nextBlockedState = (humanL3Active || preserveExistingL3)
@@ -1400,10 +1411,23 @@ async function syncContinuationRootFromHandleVerify(store, {
     }
     const originalState = ensureBlockedAsWorkState(original, original, original.roomId === latest.roomId ? room : null);
     // Scoped idempotency guard: only treat an existing lock as alreadyCommitted when it matches
-    // the exact (roomId, workOrderId, generationKey) AND canonical payloadDigest; reject cross-order/altered reuse!
+    // the exact (roomId, workOrderId, generationKey) AND canonical payloadDigest; fail closed otherwise!
     const priorRunLock = originalState.receiptIndex?.[childRunLockKey] || null;
     if (priorRunLock && priorRunLock.kind === 'run_verdict_lock') {
-      if (priorRunLock.payloadDigest && priorRunLock.payloadDigest !== expectedPayloadDigest) {
+      const linkedReceipt = priorRunLock.evidenceId ? originalState.receiptIndex?.[priorRunLock.evidenceId] : null;
+      const lockDigest = priorRunLock.payloadDigest || linkedReceipt?.payloadDigest || '';
+      const lockRoomId = priorRunLock.sourceRoomId || linkedReceipt?.sourceRoomId || linkedReceipt?.claimRoomId || '';
+      const lockWorkOrderId = priorRunLock.sourceWorkOrderId || linkedReceipt?.sourceWorkOrderId || linkedReceipt?.claimWorkOrderId || '';
+      const lockGenKey = priorRunLock.generationKey || linkedReceipt?.generationKey || '';
+      const lockVerdict = priorRunLock.effectiveVerdict || linkedReceipt?.effectiveVerdict || linkedReceipt?.verdict || '';
+      const exactRunMatch = Boolean(
+        lockDigest && lockDigest === expectedPayloadDigest
+        && lockVerdict
+        && (!lockRoomId || lockRoomId === latest.roomId)
+        && (!lockWorkOrderId || lockWorkOrderId === latest.workOrderId)
+        && (!lockGenKey || lockGenKey === childGeneration.generationKey),
+      );
+      if (!exactRunMatch) {
         return {
           abort: true,
           result: {
@@ -1417,7 +1441,11 @@ async function syncContinuationRootFromHandleVerify(store, {
         result: {
           alreadyCommitted: true,
           syncedRoot: originalState,
-          lockMeta: priorRunLock,
+          lockMeta: {
+            ...(linkedReceipt || {}),
+            ...priorRunLock,
+            effectiveVerdict: lockVerdict,
+          },
         },
       };
     }
@@ -1502,8 +1530,7 @@ async function syncContinuationRootFromHandleVerify(store, {
     const existingHumanBoundary = hasActiveHumanDecisionGate(latest, latest.blockedAsWork, original);
     const isHumanL3Escalation = Boolean(
       unifiedNeedsL3Approval
-      || (!liveBreaker && canonicalVerdict === 'escalated' && genuineL3Escalation)
-      || (liveBreaker && existingHumanBoundary),
+      || (canonicalVerdict === 'escalated' && (existingHumanBoundary || (!liveBreaker && genuineL3Escalation))),
     );
 
     const syncedRoot = buildSyncFromHandleVerifyPatch({
@@ -1527,6 +1554,8 @@ async function syncContinuationRootFromHandleVerify(store, {
       escalatedByCircuitBreaker: liveBreaker,
       generationOverride: childGeneration,
       sourceOrderRef: { roomId: latest.roomId, workOrderId: latest.workOrderId },
+      repoOverride: expectedRepo,
+      criteriaDigestOverride: expectedCriteriaDigest,
       nowIso,
     });
     return {
@@ -1581,6 +1610,8 @@ async function syncContinuationRootFromHandleVerify(store, {
     unifiedNeedsL3Approval,
     isHumanL3Escalation: authoritativeHumanL3,
     escalatedByCircuitBreaker: authoritativeBreaker,
+    repoOverride: expectedRepo,
+    criteriaDigestOverride: expectedCriteriaDigest,
     nowIso,
   });
   const mirrored = {
@@ -3065,10 +3096,19 @@ async function recordCriticVerdictToLedger({
       nextLedger = nextLedger.slice(nextLedger.length - MAX_CRITIC_LEDGER_ENTRIES);
     }
 
+    const isHumanL3 = effectiveVerdict === 'escalated';
     let nextReceiptIndex = recordReceipt(rootState.receiptIndex, evidenceId, {
       kind: 'critic_verdict',
+      sourceRoomId: roomId,
+      sourceWorkOrderId: workOrderId,
+      generationKey: expectedGen.generationKey,
+      rawVerdict,
       payloadDigest: canonicalPayloadDigest,
       verdict: effectiveVerdict,
+      effectiveVerdict,
+      isHumanL3Escalation: isHumanL3,
+      escalatedByCircuitBreaker: circuitBreakerTripped,
+      nextAttempts: nextRejections,
       counted: isCountedRejection,
       rejectionOrdinal: entry.rejectionOrdinal,
       boundedPivotClaimed,
@@ -3078,7 +3118,17 @@ async function recordCriticVerdictToLedger({
     });
     nextReceiptIndex = recordReceipt(nextReceiptIndex, runReplayKey, {
       kind: 'run_verdict_lock',
+      sourceRoomId: roomId,
+      sourceWorkOrderId: workOrderId,
+      generationKey: expectedGen.generationKey,
       evidenceId,
+      rawVerdict,
+      payloadDigest: canonicalPayloadDigest,
+      effectiveVerdict,
+      isHumanL3Escalation: isHumanL3,
+      escalatedByCircuitBreaker: circuitBreakerTripped,
+      nextAttempts: nextRejections,
+      boundedPivotClaimed,
       at: nowIso,
     });
 
