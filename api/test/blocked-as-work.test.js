@@ -6,6 +6,7 @@ const { createHash } = require('node:crypto');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { computeCriteriaDigest } = require('../src/lib/criticAcceptance');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { VERIFIER_ROLE } = require('../src/lib/superMasterVerifier');
 const {
   HANDOFF_COOLDOWN_MS,
@@ -2408,6 +2409,340 @@ test('Red->Green #9: CAS retry idempotency, concurrent continuation sync integri
   assert.equal(verifyBlockedAsWorkIntegrity(await store.getWorkOrder('room-s9h', 'wo-s9h-root')).trusted, true);
   assert.equal(verifyBlockedAsWorkIntegrity(await store.getWorkOrder('room-s9h', 'wo-s9h-c2')).trusted, true);
 });
+
+// ---------------------------------------------------------------------------
+// Test 10: Round-3 Critic Concurrency, Retry Routing & humanDecisionPatch
+// Hardening Regression Matrix
+// ---------------------------------------------------------------------------
+
+test('Red->Green #10: Atomic root CAS breaker & pivot race, root tamper TOCTOU zero-mutation, circuit-breaker/non-isolated/unified-L3 CAS retries, and humanDecisionPatch guards', async () => {
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let nowMs = BASE_MS;
+  const now = () => nowMs;
+  const { humanDecisionPatch, hasHumanBoundary } = require('../src/lib/humanBoundaryGate');
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+
+  const buildHandlers = (s, { getActor, onAppend, onNotifyGroup } = {}) => createSuperMasterVerificationHandlers({
+    getStore: () => s,
+    sendToGroup: async (payload) => { if (onNotifyGroup) onNotifyGroup(payload); return { sent: true }; },
+    sendToUser: async () => ({ sent: true }),
+    loadNodeAndHostMaps: async (st) => ({
+      hostMap: new Map((await st.listHosts()).map((h) => [h.hostId, h])),
+      nodeMap: new Map((await st.listAgentNodes()).map((n) => [n.agentId, n])),
+    }),
+    mergeAgentWithHeartbeat: (node, host) => ({ ...node, ...host }),
+    isWorkOrderOwnerSession: (sess) => Boolean(sess?.isSuperMaster || sess?.kind === 'room'),
+    authenticateWorkOrderActor: async (req) => getActor(req),
+    buildParticipantInfos: () => [],
+    canMemberDispatchHost: () => ({ allowed: true }),
+    resolveWorkOrderNodeWorkspace: () => ({ ready: true }),
+    dispatchAutomaticWorkOrder: async () => ({ status: 201 }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    appendWorkOrder: async (req) => { if (onAppend) onAppend(req.params.workOrderId); return { status: 201, jsonBody: { ok: true } }; },
+  });
+
+  // 10a. Concurrent 2-rejection race on sibling continuations from root.verificationAttempts === 0 trips breaker on 2nd child!
+  await seedFixture(store, env, { roomId: 'room-10a', workOrderId: 'wo-10a-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  const makeChild10 = async (rid, rootId, cid, runId, extra = {}) => {
+    await store.createWorkOrder(rid, {
+      workOrderId: cid, roomId: rid, title: cid, acceptanceCriteria: [...CRITERIA],
+      status: 'completed', headSha: SHA_1,
+      continuationOf: { roomId: rid, workOrderId: rootId },
+      pivotRoot: { roomId: rid, workOrderId: rootId },
+      targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', workspaceId: 'ws-main', status: 'completed' } },
+      batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: runId,
+      verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+      createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+      configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'dsh-host': { workspaceId: 'ws-main' } } },
+      ...extra,
+    });
+    return runId
+      ? store.createSession({
+        sessionId: `vs_${cid}_${runId}`, hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+        sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: rid, targetWorkOrderId: cid, verificationRunId: runId,
+      })
+      : null;
+  };
+  const vs10a1 = await makeChild10('room-10a', 'wo-10a-root', 'wo-10a-c1', 'vrun-10a-1');
+  const vs10a2 = await makeChild10('room-10a', 'wo-10a-root', 'wo-10a-c2', 'vrun-10a-2');
+  const reworks10a = [];
+  const h10a = buildHandlers(store, {
+    getActor: (req) => ({
+      ok: true, actorType: 'host', hostId: 'dsh-host',
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      verifierSession: req.params.workOrderId === 'wo-10a-c1' ? vs10a1 : vs10a2,
+      delegatedBySuperMaster: true,
+    }),
+    onAppend: (wid) => reworks10a.push(wid),
+  });
+  const [res10a1, res10a2] = await Promise.all([
+    h10a.handleVerifyWorkOrder({
+      params: { sessionId: 'room-10a', workOrderId: 'wo-10a-c1' }, headers: new Headers(),
+      json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Defect 1.', evidenceId: 'ev-10a-1', evidenceRefs: EVIDENCE_REFS_1 }),
+    }),
+    h10a.handleVerifyWorkOrder({
+      params: { sessionId: 'room-10a', workOrderId: 'wo-10a-c2' }, headers: new Headers(),
+      json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Defect 2.', evidenceId: 'ev-10a-2', evidenceRefs: EVIDENCE_REFS_1 }),
+    }),
+  ]);
+  assert.equal(res10a1.status, 200);
+  assert.equal(res10a2.status, 200);
+  const breakers10a = [res10a1, res10a2].filter((r) => r.jsonBody.escalatedByCircuitBreaker === true);
+  assert.equal(breakers10a.length, 1, 'Second concurrent rejection must trip the 2-rejection circuit breaker');
+  assert.equal(reworks10a.length, 1, 'Only rejection #1 may dispatch automatic rework');
+
+  // 10b. Concurrent pivot race (root.attempts=1) & root tamper TOCTOU zero-mutation:
+  await seedFixture(store, env, { roomId: 'room-10b', workOrderId: 'wo-10b-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await store.mutateWorkOrder('room-10b', 'wo-10b-root', () => ({
+    patch: {
+      verificationAttempts: 1,
+      verificationHistory: [{
+        verdict: 'rejected', isolatedVerifier: true,
+        internalDesignReview: { finding: 'internal_design_bottleneck', design: DESIGN_A, alternative: 'x'.repeat(24), boundary: [...LOSSLESS_BOUNDARY_INVARIANTS] },
+      }],
+    },
+  }));
+  const vs10b1 = await makeChild10('room-10b', 'wo-10b-root', 'wo-10b-c1', 'vrun-10b-1');
+  const vs10b2 = await makeChild10('room-10b', 'wo-10b-root', 'wo-10b-c2', 'vrun-10b-2');
+  const reworks10b = [];
+  const h10b = buildHandlers(store, {
+    getActor: (req) => ({
+      ok: true, actorType: 'host', hostId: 'dsh-host',
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      verifierSession: req.params.workOrderId === 'wo-10b-c1' ? vs10b1 : vs10b2,
+      delegatedBySuperMaster: true,
+    }),
+    onAppend: (wid) => reworks10b.push(wid),
+  });
+  // Commit c2 first (non-pivot defect -> root attempts=2), then c1 (with DESIGN_EVIDENCE) must NOT claim pivot on 3rd rejection!
+  const res10b2 = await h10b.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10b', workOrderId: 'wo-10b-c2' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Non-pivot defect.', evidenceId: 'ev-10b-2', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(res10b2.jsonBody.escalatedByCircuitBreaker, true);
+  const res10b1 = await h10b.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10b', workOrderId: 'wo-10b-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, evidenceId: 'ev-10b-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(res10b1.jsonBody.escalatedByCircuitBreaker, true, '3rd rejection must not claim a Bounded Pivot');
+  assert.equal((await store.getWorkOrder('room-10b', 'wo-10b-root')).boundedPivot?.count || 0, 0);
+  assert.equal(reworks10b.length, 0);
+
+  // Root tamper TOCTOU: tampering root between lineageCheck and root CAS must fail with 409 UNTRUSTED_LEDGER and leave root.boundedPivot untouched!
+  await seedFixture(store, env, { roomId: 'room-10t', workOrderId: 'wo-10t-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await claimBlockedWorkOrder({ store, roomId: 'room-10t', workOrderId: 'wo-10t-root', blockerType: 'ordinary_blocked', nowMs });
+  await store.mutateWorkOrder('room-10t', 'wo-10t-root', (latest) => ({
+    patch: {
+      verificationAttempts: 1,
+      verificationHistory: [{
+        verdict: 'rejected', isolatedVerifier: true,
+        internalDesignReview: { finding: 'internal_design_bottleneck', design: DESIGN_A, alternative: 'x'.repeat(24), boundary: [...LOSSLESS_BOUNDARY_INVARIANTS] },
+      }],
+      blockedAsWork: { ...latest.blockedAsWork, cumulativeRejections: 1, ledgerDigest: require('../src/lib/blockedAsWork').computeBudgetLedgerDigest({ ...latest.blockedAsWork, cumulativeRejections: 1 }) },
+    },
+  }));
+  const vs10t = await makeChild10('room-10t', 'wo-10t-root', 'wo-10t-c1', 'vrun-10t-1');
+  let tamperedOnSync = false;
+  const origMut10t = store.mutateWorkOrder.bind(store);
+  store.mutateWorkOrder = async (rid, wid, mutator, opts) => {
+    if (!tamperedOnSync && rid === 'room-10t' && wid === 'wo-10t-root') {
+      tamperedOnSync = true;
+      await origMut10t(rid, wid, (r) => ({ patch: { blockedAsWork: { ...r.blockedAsWork, ledgerDigest: '0'.repeat(64) } } }));
+    }
+    return origMut10t(rid, wid, mutator, opts);
+  };
+  const h10t = buildHandlers(store, {
+    getActor: () => ({
+      ok: true, actorType: 'host', hostId: 'dsh-host',
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      verifierSession: vs10t, delegatedBySuperMaster: true,
+    }),
+  });
+  const toctouRes = await h10t.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10t', workOrderId: 'wo-10t-c1' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, evidenceId: 'ev-10t-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  store.mutateWorkOrder = origMut10t;
+  assert.equal(toctouRes.status, 409);
+  assert.equal(toctouRes.jsonBody.code, 'UNTRUSTED_LEDGER');
+  assert.equal((await store.getWorkOrder('room-10t', 'wo-10t-root')).boundedPivot?.count || 0, 0, 'Tampered root must not be mutated with boundedPivot');
+
+  // 10c. Child CAS retries preserve: (i) lead-triage routing on breaker, (ii) no false breaker when verificationRunId==='', (iii) escalated verdict + notification on unifiedNeedsL3Approval!
+  const retryStore = new MemoryStore();
+  await seedFixture(retryStore, env, { roomId: 'room-10c', workOrderId: 'wo-10c-root', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await retryStore.mutateWorkOrder('room-10c', 'wo-10c-root', () => ({ patch: { verificationAttempts: 1 } }));
+  const makeRetryChild = async (cid, runId, extra = {}) => {
+    await retryStore.createWorkOrder('room-10c', {
+      workOrderId: cid, roomId: 'room-10c', title: cid, acceptanceCriteria: [...CRITERIA],
+      status: 'completed', headSha: SHA_1,
+      continuationOf: { roomId: 'room-10c', workOrderId: 'wo-10c-root' },
+      pivotRoot: { roomId: 'room-10c', workOrderId: 'wo-10c-root' },
+      targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', workspaceId: 'ws-main', status: 'completed' } },
+      batchAttempt: 1, appends: [], verificationStatus: runId ? 'verifying' : 'pending_verification', verificationRunId: runId,
+      verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: runId ? 'dsh-host' : '',
+      createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+      configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'dsh-host': { workspaceId: 'ws-main' } } },
+      ...extra,
+    });
+    return runId
+      ? retryStore.createSession({
+        sessionId: `vs_${cid}`, hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+        sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-10c', targetWorkOrderId: cid, verificationRunId: runId,
+      })
+      : null;
+  };
+  const vs10cBreaker = await makeRetryChild('wo-10c-brk', 'vrun-10c-brk');
+  const injectedSet = new Set();
+  const rawMutate = retryStore.mutateWorkOrder.bind(retryStore);
+  retryStore.mutateWorkOrder = async (rid, wid, mutator, opts) => rawMutate(rid, wid, async (snap) => {
+    const out = await mutator(snap);
+    if (!injectedSet.has(wid) && wid !== 'wo-10c-root' && wid !== 'wo-10c-root2' && out?.patch?.blockedAsWork) {
+      injectedSet.add(wid);
+      await rawMutate(rid, wid, () => ({ patch: { lastProgressAt: new Date(nowMs).toISOString() } }));
+    }
+    return out;
+  }, opts);
+
+  const notifications10c = [];
+  let actor10c = null;
+  const h10c = buildHandlers(retryStore, {
+    getActor: () => actor10c,
+    onNotifyGroup: (payload) => notifications10c.push(payload),
+  });
+
+  // (i) Circuit-breaker CAS retry must preserve triageState / triageHistory!
+  actor10c = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs10cBreaker, delegatedBySuperMaster: true,
+  };
+  const brkRes = await h10c.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10c', workOrderId: 'wo-10c-brk' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] Second failure.', evidenceId: 'ev-10c-brk', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(brkRes.status, 200);
+  const brkChild = await retryStore.getWorkOrder('room-10c', 'wo-10c-brk');
+  assert.ok(brkChild.triageHistory.length >= 1, 'Circuit-breaker CAS retry must preserve triageHistory');
+  assert.ok(brkChild.triageReason, 'Circuit-breaker CAS retry must preserve triageReason');
+
+  // (ii) Non-isolated child CAS retry with verificationRunId === '' must NOT trip circuit breaker on rejection #1!
+  await seedFixture(retryStore, env, { roomId: 'room-10c2', workOrderId: 'wo-10c-root2', status: 'completed', verificationStatus: 'pending_delivery', nowMs });
+  await retryStore.createWorkOrder('room-10c2', {
+    workOrderId: 'wo-10c-noniso', roomId: 'room-10c2', title: 'Non-isolated child', acceptanceCriteria: [...CRITERIA],
+    status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-10c2', workOrderId: 'wo-10c-root2' },
+    pivotRoot: { roomId: 'room-10c2', workOrderId: 'wo-10c-root2' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', workspaceId: 'ws-main', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'pending_verification', verificationRunId: '',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  actor10c = {
+    ok: true, actorType: 'member', hostId: '',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: null, delegatedBySuperMaster: true,
+  };
+  const nonIsoRetryRes = await h10c.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10c2', workOrderId: 'wo-10c-noniso' }, headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1][boundary] First non-isolated defect.', evidenceId: 'ev-10c-noniso', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(nonIsoRetryRes.status, 200);
+  assert.equal(nonIsoRetryRes.jsonBody.verdict, 'rejected');
+  assert.equal(nonIsoRetryRes.jsonBody.verificationAttempts, 1);
+  assert.equal(nonIsoRetryRes.jsonBody.escalatedByCircuitBreaker, false, 'Non-isolated CAS retry must not falsely trip circuit breaker');
+
+  // (iii) unifiedNeedsL3Approval child CAS retry must return verdict:'escalated' and send escalation notification!
+  const ul3PrReady = {
+    state: 'pr_ready', repo: REPO, prNumber: 99, prUrl: `https://github.com/${REPO}/pull/99`,
+    headSha: SHA_1, riskTier: 'L3', requiresHumanApproval: true,
+  };
+  const vs10cL3 = await makeRetryChild('wo-10c-ul3', 'vrun-10c-ul3', {
+    verificationStrategy: 'hub_unified_premerge',
+    deliveryEvidence: ul3PrReady,
+    verificationPrecheck: {
+      passed: true,
+      deliveryKey: '1:0',
+      headSha: SHA_1,
+      prReady: ul3PrReady,
+      githubVerification: {
+        status: 'passed',
+        runId: 12345,
+        repo: REPO,
+        prNumber: 99,
+        headSha: SHA_1,
+        checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha: SHA_1, status: 'completed', conclusion: 'success' })),
+      },
+    },
+  });
+  actor10c = {
+    ok: true, actorType: 'host', hostId: 'dsh-host',
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    verifierSession: vs10cL3, delegatedBySuperMaster: true,
+  };
+  const ul3BeforeCount = notifications10c.length;
+  const ul3Res = await h10c.handleVerifyWorkOrder({
+    params: { sessionId: 'room-10c', workOrderId: 'wo-10c-ul3' }, headers: new Headers(),
+    json: async () => ({ verdict: 'verified', evidence: `VERDICT: PASS\nCommit ${SHA_1}; PR #99 verified cleanly.`, evidenceId: 'ev-10c-ul3', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(ul3Res.status, 200);
+  assert.equal(ul3Res.jsonBody.verdict, 'escalated', 'unifiedNeedsL3Approval CAS retry must report escalated');
+  assert.ok(notifications10c.length > ul3BeforeCount, 'unifiedNeedsL3Approval CAS retry must still notify escalation');
+
+  // 10d. humanDecisionPatch (escalationTier='needs_human_decision') blocks Bounded Pivot in recordCriticVerdictToLedger AND propagates in /handoff!
+  const { verifierSession: vs10d1 } = await seedFixture(store, env, {
+    roomId: 'room-10d', workOrderId: 'wo-10d-root', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-10d-1', verifierHostId: 'dsh-host', nowMs,
+  });
+  await store.mutateWorkOrder('room-10d', 'wo-10d-root', () => ({
+    patch: {
+      ...humanDecisionPatch({ blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure'], whyNotSelfHealable: 'Paid resource required.' }),
+      verificationStatus: 'verifying',
+    },
+  }));
+  await handleRecordCriticVerdict(makeReq('room-10d', 'wo-10d-root', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-10d-1', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-10d-1' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vs10d1.sessionId,
+    },
+  }), { store, env, now });
+  nowMs += 60_000;
+  const { verifierSession: vs10d2 } = await advanceDeliveryForRework(store, 'room-10d', 'wo-10d-root', {
+    nextSha: SHA_2, nextRunId: 'vrun-10d-2', verifierHostId: 'dsh-host', nowMs,
+  });
+  const hdpR2 = await handleRecordCriticVerdict(makeReq('room-10d', 'wo-10d-root', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-10d-2', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_2,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:1', verificationRunId: 'vrun-10d-2' },
+      evidenceRefs: EVIDENCE_REFS_2, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vs10d2.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(hdpR2.status, 200);
+  assert.equal(hdpR2.jsonBody.boundedPivotClaimed, false, 'Active humanDecisionPatch must block autonomous Bounded Pivot');
+  assert.equal(hdpR2.jsonBody.pivotDecision.reasonCode, 'L3_APPROVAL_REQUIRED');
+
+  // Handoff from humanDecisionPatch source propagates hasHumanBoundary & awaiting_human_decision!
+  await store.createWorkOrder('room-10d', {
+    workOrderId: 'wo-10d-tgt', roomId: 'room-10d', title: 'Handoff target', acceptanceCriteria: [...CRITERIA],
+    status: 'blocked', headSha: SHA_2, pivotRoot: { roomId: 'room-10d', workOrderId: 'wo-10d-tgt' },
+    targetHostIds: ['copilot-host'], nodes: { 'copilot-host': { hostId: 'copilot-host', workspaceId: 'ws-main', status: 'blocked' } },
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'copilot-host': { workspaceId: 'ws-main' } } },
+  });
+  const hdpHandoff = await handleHandoffContinuation(makeReq('room-10d', 'wo-10d-root', {
+    headers: ownerHeaders(env), body: { targetWorkOrderId: 'wo-10d-tgt', targetHostId: 'copilot-host' },
+  }), { store, env, now });
+  assert.equal(hdpHandoff.status, 200);
+  const hdpTgt = await store.getWorkOrder('room-10d', 'wo-10d-tgt');
+  assert.equal(hasHumanBoundary(hdpTgt), true);
+  assert.equal(hdpTgt.blockedAsWork.state, 'awaiting_human_decision');
+});
+
 
 
 

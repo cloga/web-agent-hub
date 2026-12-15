@@ -93,7 +93,6 @@ const {
 } = require('./criticAcceptance');
 const {
   resolveTrustedBudgetLineage,
-  resolveWorkOrderGeneration,
   buildUntrustedLedgerHoldPatch,
   syncContinuationRootFromHandleVerify,
   buildReworkFailureTakeoverPatch,
@@ -1222,73 +1221,121 @@ function createSuperMasterVerificationHandlers({
           },
         };
       }
-      const childGenForLock = resolveWorkOrderGeneration(latest);
-      const priorCommittedRootLock = lineageCheck.isContinuation && childGenForLock.verificationRunId
-        ? lineageCheck.root?.blockedAsWork?.receiptIndex?.[`run:${latest.roomId}:${latest.workOrderId}:${childGenForLock.generationKey}`] || null
-        : null;
+      if (isStaleSerialTrigger(latest)) {
+        return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
+      }
+      const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
+      const prReady = unifiedOrder ? verifiedPremergePr(latest) : null;
+      if (unifiedOrder && rawVerdict === 'verified' && !prReady) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'GITHUB_PREMERGE_UNVERIFIED',
+          error: 'The current delivery has no verified GitHub PR and CI evidence.',
+        } } };
+      }
+      const unifiedNeedsL3Approval = Boolean(
+        unifiedOrder && rawVerdict === 'verified' && prReady
+        && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
+          || latest.pendingHumanApproval === true || latest.pendingApproval === true
+          || lineageCheck.root?.pendingHumanApproval === true || lineageCheck.root?.pendingApproval === true
+          || String(lineageCheck.root?.riskTier || '').toUpperCase() === 'L3')
+        && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
+      );
+      const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
+      const pivotRootOrder = lineageCheck.root;
       const prevAttempts = Math.max(Number(latest.verificationAttempts || 0), lineageCheck.cumulativeRejections);
-      let nextAttempts = priorCommittedRootLock ? Number(priorCommittedRootLock.nextAttempts || prevAttempts) : prevAttempts;
-      let effectiveVerdict = priorCommittedRootLock?.effectiveVerdict || rawVerdict;
-      let escalatedByCircuitBreaker = priorCommittedRootLock ? Boolean(priorCommittedRootLock.escalatedByCircuitBreaker) : false;
-      let boundedPivot = priorCommittedRootLock ? Boolean(priorCommittedRootLock.boundedPivotClaimed) : false;
-      let pivotRootOrder = lineageCheck.root;
+      let nextAttempts = prevAttempts;
+      let effectiveVerdict = rawVerdict;
+      let escalatedByCircuitBreaker = false;
+      let boundedPivot = false;
       let rootPivot = lineageCheck.boundedPivot.count > 0 ? lineageCheck.boundedPivot : latest.boundedPivot;
-      if (!priorCommittedRootLock && rawVerdict === 'rejected' && internalDesignReview) {
-        const root = pivotRootOrder;
-        const rootL3Blocked = Boolean(
-          root.pendingHumanApproval === true
-          || root.pendingApproval === true
-          || root.escalationTier === 'needs_human_decision'
-          || latest.pendingHumanApproval === true
-          || latest.pendingApproval === true
-          || latest.escalationTier === 'needs_human_decision'
-          || String(root.riskTier || '').toUpperCase() === 'L3'
-          || String(latest.riskTier || '').toUpperCase() === 'L3'
-          || root.blockedAsWork?.state === 'awaiting_human_decision'
-          || latest.blockedAsWork?.state === 'awaiting_human_decision',
+      let syncedBlockedAsWork = null;
+
+      if (lineageCheck.isContinuation && !missingReviewInputs) {
+        const genuineL3Escalation = Boolean(
+          unifiedNeedsL3Approval
+          || (rawVerdict === 'escalated' && evaluateHumanBoundaryGate({
+            ...escalationMeta, ...directoryEvidence, order: latest,
+            triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts,
+          }).allowed),
         );
-        rootPivot = root.boundedPivot;
-        const ownsClaim = rootPivot?.workOrderId === latest.workOrderId && rootPivot?.roomId === latest.roomId
-          && rootPivot?.verificationRunId === latest.verificationRunId;
-        boundedPivot = !rootL3Blocked && canUseBoundedPivot({
-          ...latest,
-          verificationAttempts: prevAttempts,
-          verificationHistory: (latest.verificationHistory && latest.verificationHistory.length > 0)
-            ? latest.verificationHistory
-            : root.verificationHistory,
-          boundedPivot: ownsClaim ? { count: 0 } : rootPivot,
-        }, internalDesignReview, { isolatedVerifier: Boolean(actor.verifierSession) });
-        if (boundedPivot) {
-          const pivot = {
-            count: 1, design: internalDesignReview.design, alternative: internalDesignReview.alternative,
-            at: nowIso, verificationRunId: latest.verificationRunId,
-            roomId: latest.roomId, workOrderId: latest.workOrderId,
+        // Perform integrity validation, Bounded Pivot claim, and 2-rejection circuit breaker atomically in ONE root CAS.
+        const syncOutcome = await syncContinuationRootFromHandleVerify(store, {
+          latest,
+          root: pivotRootOrder,
+          room: session,
+          rawVerdict,
+          evidence,
+          body,
+          actor: { ...actor, adapterType: actorAdapterType },
+          reviewedSha,
+          missingReviewInputs: false,
+          reviewedRejection,
+          internalDesignReview,
+          unifiedNeedsL3Approval,
+          genuineL3Escalation,
+          nowIso,
+        });
+        if (syncOutcome.untrusted) {
+          return {
+            patch: {
+              blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
+                reasonCode: syncOutcome.untrusted.reasonCode,
+                detail: syncOutcome.untrusted.detail,
+                actorId: actor.hostId || actor.member?.memberId || 'verifier',
+                room: session,
+              }),
+            },
+            result: {
+              strictGate: {
+                allowed: false,
+                status: 409,
+                code: 'UNTRUSTED_LEDGER',
+                error: `Cannot synchronize root budget ledger (${syncOutcome.untrusted.reasonCode}); holding in owned pending-audit state.`,
+              },
+            },
           };
-          if (root.roomId !== latest.roomId || root.workOrderId !== latest.workOrderId) {
-            const claimed = await store.mutateWorkOrder(root.roomId, root.workOrderId, (original) => {
-              const existingClaim = original.boundedPivot;
-              if (existingClaim?.count) {
-                return { abort: true, result: {
-                  claimed: existingClaim.roomId === pivot.roomId && existingClaim.workOrderId === pivot.workOrderId
-                    && existingClaim.verificationRunId === pivot.verificationRunId,
-                } };
-              }
-              return { patch: { boundedPivot: pivot }, result: { claimed: true } };
-            });
-            boundedPivot = claimed.result?.claimed === true;
-            rootPivot = claimed.workOrder?.boundedPivot;
-          } else rootPivot = pivot;
+        }
+        syncedBlockedAsWork = syncOutcome.blockedAsWork;
+        nextAttempts = syncOutcome.authoritativeAttempts;
+        rootPivot = syncOutcome.authoritativePivot?.count > 0 ? syncOutcome.authoritativePivot : rootPivot;
+        boundedPivot = syncOutcome.authoritativeBoundedPivot;
+        escalatedByCircuitBreaker = syncOutcome.authoritativeBreaker;
+        effectiveVerdict = syncOutcome.authoritativeVerdict;
+      } else {
+        if (rawVerdict === 'rejected' && internalDesignReview) {
+          const rootL3Blocked = Boolean(
+            latest.pendingHumanApproval === true
+            || latest.pendingApproval === true
+            || latest.escalationTier === 'needs_human_decision'
+            || String(latest.riskTier || '').toUpperCase() === 'L3'
+            || latest.blockedAsWork?.state === 'awaiting_human_decision',
+          );
+          const ownsClaim = rootPivot?.workOrderId === latest.workOrderId && rootPivot?.roomId === latest.roomId
+            && rootPivot?.verificationRunId === latest.verificationRunId;
+          boundedPivot = !rootL3Blocked && canUseBoundedPivot({
+            ...latest,
+            verificationAttempts: prevAttempts,
+            boundedPivot: ownsClaim ? { count: 0 } : rootPivot,
+          }, internalDesignReview, { isolatedVerifier: Boolean(actor.verifierSession) });
+          if (boundedPivot) {
+            rootPivot = {
+              count: 1, design: internalDesignReview.design, alternative: internalDesignReview.alternative,
+              at: nowIso, verificationRunId: latest.verificationRunId,
+              roomId: latest.roomId, workOrderId: latest.workOrderId,
+            };
+          }
+        }
+        if (reviewedRejection) {
+          nextAttempts = prevAttempts + 1;
+          if (nextAttempts >= MAX_VERIFICATION_REJECTIONS && !boundedPivot) {
+            effectiveVerdict = 'escalated';
+            escalatedByCircuitBreaker = true;
+          }
         }
       }
-      if (!priorCommittedRootLock && reviewedRejection) {
-        nextAttempts = prevAttempts + 1;
-        if (nextAttempts >= MAX_VERIFICATION_REJECTIONS && !boundedPivot) {
-          effectiveVerdict = 'escalated';
-          escalatedByCircuitBreaker = true;
-        }
-      }
+
       let routing = {};
-      if (effectiveVerdict === 'escalated') {
+      if (effectiveVerdict === 'escalated' && !unifiedNeedsL3Approval) {
         const gate = evaluateHumanBoundaryGate({ ...escalationMeta, ...directoryEvidence, order: latest,
           triageHistory: latest.triageHistory, maxTriageAttempts: latest.maxTriageAttempts });
         const reason = escalatedByCircuitBreaker ? '连续验收驳回，需先完成自治分诊。' : gate.reason;
@@ -1309,26 +1356,9 @@ function createSuperMasterVerificationHandlers({
           } };
         }
         effectiveVerdict = routing.verificationStatus;
-      } else if (effectiveVerdict === 'verified') {
+      } else if (effectiveVerdict === 'verified' && !unifiedNeedsL3Approval) {
         routing = { triageState: '', triageReason: '', escalationTier: '' };
       }
-      if (isStaleSerialTrigger(latest)) {
-        return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
-      }
-      const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
-      const prReady = unifiedOrder ? verifiedPremergePr(latest) : null;
-      if (unifiedOrder && rawVerdict === 'verified' && !prReady) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'GITHUB_PREMERGE_UNVERIFIED',
-          error: 'The current delivery has no verified GitHub PR and CI evidence.',
-        } } };
-      }
-      const unifiedNeedsL3Approval = Boolean(
-        unifiedOrder && effectiveVerdict === 'verified' && prReady
-        && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
-          || latest.pendingHumanApproval === true || latest.pendingApproval === true)
-        && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
-      );
       if (unifiedNeedsL3Approval) {
         effectiveVerdict = 'escalated';
         routing = {
@@ -1382,52 +1412,39 @@ function createSuperMasterVerificationHandlers({
           recordRepeat: reviewedRejection,
         })
         : null;
-      const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
-      const syncOutcome = await syncContinuationRootFromHandleVerify(store, {
-        latest,
-        root: pivotRootOrder,
-        room: session,
-        rawVerdict,
-        effectiveVerdict,
-        evidence,
-        body,
-        actor: { ...actor, adapterType: actorAdapterType },
-        reviewedSha,
-        missingReviewInputs,
-        reviewedRejection,
-        internalDesignReview,
-        boundedPivot,
-        rootPivot,
-        nextAttempts,
-        unifiedNeedsL3Approval,
-        escalatedByCircuitBreaker,
-        nowIso,
-      });
-      if (syncOutcome.untrusted) {
-        return {
-          patch: {
-            blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
-              reasonCode: syncOutcome.untrusted.reasonCode,
-              detail: syncOutcome.untrusted.detail,
-              actorId: actor.hostId || actor.member?.memberId || 'verifier',
-              room: session,
-            }),
-          },
-          result: {
-            strictGate: {
-              allowed: false,
-              status: 409,
-              code: 'UNTRUSTED_LEDGER',
-              error: `Cannot synchronize root budget ledger (${syncOutcome.untrusted.reasonCode}); holding in owned pending-audit state.`,
-            },
-          },
+      if (!syncedBlockedAsWork) {
+        const singleSync = await syncContinuationRootFromHandleVerify(store, {
+          latest,
+          root: pivotRootOrder,
+          room: session,
+          rawVerdict,
+          effectiveVerdict,
+          evidence,
+          body,
+          actor: { ...actor, adapterType: actorAdapterType },
+          reviewedSha,
+          missingReviewInputs,
+          reviewedRejection,
+          internalDesignReview,
+          boundedPivot,
+          rootPivot,
+          nextAttempts,
+          unifiedNeedsL3Approval,
+          escalatedByCircuitBreaker,
+          nowIso,
+        });
+        syncedBlockedAsWork = singleSync.blockedAsWork;
+      } else if (!unifiedNeedsL3Approval && [LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(effectiveVerdict)) {
+        syncedBlockedAsWork = {
+          ...syncedBlockedAsWork,
+          state: 'auto_claimed',
+          blockerType: 'ordinary_blocked',
         };
       }
-      const syncedBlockedAsWork = syncOutcome.blockedAsWork;
-      const finalAttempts = syncOutcome.authoritativeAttempts;
-      const finalPivot = syncOutcome.authoritativePivot?.count > 0 ? syncOutcome.authoritativePivot : rootPivot;
-      const finalVerdict = syncOutcome.authoritativeVerdict || effectiveVerdict;
-      const finalBreaker = syncOutcome.authoritativeBreaker;
+      const finalAttempts = nextAttempts;
+      const finalPivot = rootPivot;
+      const finalVerdict = effectiveVerdict;
+      const finalBreaker = escalatedByCircuitBreaker;
       return {
         patch: {
           verificationStatus: finalVerdict,
