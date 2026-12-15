@@ -23,6 +23,7 @@ const {
 } = require('../src/functions/sessions');
 const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+const { handleAckPendingTurn } = require('../src/functions/hosts');
 const {
   registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   FOLLOWUP_MISSED_CHECK_MS,
@@ -740,6 +741,121 @@ test('Super Master: polling a split pending wake restores only the authorized ma
   assert.deepEqual(await filterQueuePendingTurns(store, [stale]), []);
   await store.ackPendingTurn('a', wakeTurnId);
   assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+});
+
+const ackWake = (turnId) => handleAckPendingTurn(req({}, {
+  authorization: 'Bearer host-token', 'x-hub-host-id': 'a',
+}, { turnId }));
+
+test('Super Master: an ACK racing the last pending read fences split registration', async (t) => {
+  const { store } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  await store.updateSession('sm', { queueActiveTurns: {} });
+  const getPending = store.getPendingTurn.bind(store);
+  t.mock.method(store, 'getPendingTurn', async (...args) => {
+    const snapshot = await getPending(...args);
+    assert.equal((await ackWake(wakeTurnId)).jsonBody.acked, true);
+    return snapshot;
+  }, { times: 1 });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.equal(await getPending('a', wakeTurnId), null);
+  const current = await store.getSession('sm');
+  assert.deepEqual(current.queueActiveTurns, {});
+  assert.ok(current.superMasterActiveTurns[wakeTurnId]);
+});
+
+test('Super Master: a durable ACK suppresses redelivery even when pending deletion fails', async (t) => {
+  const { store } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { batch: true, ack: false });
+  t.mock.method(store, 'ackPendingTurn', async () => { throw new Error('Deletion interrupted'); }, { times: 1 });
+  await assert.rejects(ackWake(wakeTurnId), /Deletion interrupted/);
+  assert.ok(await store.getPendingTurn('a', wakeTurnId));
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+});
+
+test('Super Master: pending removal during authorization does not resurrect a split wake', async (t) => {
+  const { store } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  await store.updateSession('sm', { queueActiveTurns: {} });
+  const list = store.listHosts.bind(store);
+  t.mock.method(store, 'listHosts', async () => {
+    await store.ackPendingTurn('a', wakeTurnId);
+    return list();
+  }, { times: 1 });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
+});
+
+async function splitNativeWake({ store, reply, sent }) {
+  const { wakeTurnId, currentOrders: [order] } = await enqueueHiddenWake(store);
+  const loss = await reply(wakeTurnId, 'a', 'Checkpoint required', 'sm', nativeContextLoss);
+  assert.equal(loss.jsonBody.nativeContextReplayed, true);
+  const { turnId } = sent.find((event) => event.type === 'turn.start');
+  const session = await store.getSession('sm');
+  const { followupWakeTurnId, ...legacy } = session.superMasterActiveTurns[turnId];
+  // Older replays retain the reverse binding only on the original completion.
+  await store.updateSession('sm', { queueActiveTurns: {}, superMasterActiveTurns: { [turnId]: legacy } });
+  return { turnId, wakeTurnId, order };
+}
+
+test('Super Master: an idle split native replay cannot strand Continue or consume another retry', async (t) => {
+  const env = await fixture(t);
+  const { store, reply, submit, headers, sent } = env;
+  const { turnId, wakeTurnId, order } = await splitNativeWake(env);
+  assert.equal((await ackWake(turnId)).jsonBody.acked, true);
+  const user = (await submit('Interrupted user instruction')).jsonBody;
+  const queued = await queueTwoUserMessages(store, headers);
+  await reply(user.turnId, 'a', 'Checkpoint required', 'sm', nativeContextLoss);
+  const paused = (await store.getSession('sm')).queuePaused;
+  assert.equal(paused.interruptedTurnId, user.turnId);
+  const now = Date.now() + 2 * 3600000;
+  await recoverHostQueues(store, 'a', { idle: true, now });
+  await recoverHostQueues(store, 'a', { idle: true, now: now + 1000 });
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[turnId]);
+  await recoverHostQueues(store, 'a', { idle: true, now: now + 30000 });
+  const healed = await store.getSession('sm');
+  assert.deepEqual(healed.superMasterActiveTurns, {});
+  assert.deepEqual(healed.queuePaused, paused);
+  assert.deepEqual(healed.queuedTurns, queued);
+  assert.equal(healed.superMasterCompletedTurns[turnId].followupWakeTurnId, wakeTurnId);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.auditTrail.at(-1).reason, 'wake_turn_failed');
+  const resume = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: user.turnId },
+    headers, { sessionId: 'sm' }), { operation: 'RECOVER' });
+  assert.equal(resume.status, 200);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts.filter((event) => event.turnId.startsWith('t_native_wake_')).length, 1);
+  assert.equal(starts.at(-1).payload.sourceMessageId, user.message.messageId);
+});
+
+test('Super Master: a split replay poll preserves its one-shot budget and pre-start failure cannot pause users', async (t) => {
+  const env = await fixture(t);
+  const { store, headers, reply } = env;
+  const { turnId, wakeTurnId, order } = await splitNativeWake(env);
+  const pending = await store.getPendingTurn('a', turnId);
+  assert.deepEqual((await filterQueuePendingTurns(store, [pending])).map((row) => row.turnId), [turnId]);
+  const active = (await store.getSession('sm')).queueActiveTurns[turnId];
+  assert.equal(active.followupWakeTurnId, wakeTurnId);
+  assert.equal(active.nativeContextRetries, 1);
+  assert.equal((await ackWake(turnId)).jsonBody.acked, true);
+  const queued = await queueTwoUserMessages(store, headers);
+  const report = () => reply(turnId, 'a', 'SDK unavailable', 'sm', { ...nativeContextLoss, failurePhase: 'pre_start' });
+  const response = await report();
+  assert.equal(response.status, 201);
+  assert.equal((await report()).jsonBody.message.messageId, response.jsonBody.message.messageId);
+  const { followupHook } = await store.getWorkOrder('sm', order.workOrderId);
+  assert.equal(followupHook.receivedMessageId, response.jsonBody.message.messageId);
+  assert.equal(followupHook.auditTrail.at(-1).reason, 'wake_turn_failed');
+  await assertUserQueueContinues(env, queued);
+});
+
+test('Super Master: a real receipt before split replay repair settles the original follow-up', async (t) => {
+  const env = await fixture(t);
+  const { store, reply } = env;
+  const { turnId, wakeTurnId, order } = await splitNativeWake(env);
+  const result = await reply(turnId);
+  assert.equal(result.status, 201);
+  assert.equal((await store.getSession('sm')).superMasterCompletedTurns[turnId].followupWakeTurnId, wakeTurnId);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.receivedMessageId, result.jsonBody.message.messageId);
 });
 
 test('Super Master: terminal saved during the idle scan wins over retirement', async (t) => {

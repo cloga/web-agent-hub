@@ -817,6 +817,7 @@ async function withFollowupWakeDelivery(store, order, nowMs, action) {
     const original = completed[hook.wakeTurnId];
     const replayTurnId = original?.nativeWakeReplayTurnId
       || Object.keys(queueActive).find((id) => queueActive[id].followupWakeTurnId === hook.wakeTurnId)
+      || Object.keys(smActive).find((id) => smActive[id].followupWakeTurnId === hook.wakeTurnId)
       || Object.keys(completed).find((id) => completed[id].followupWakeTurnId === hook.wakeTurnId);
     const turnId = replayTurnId || hook.wakeTurnId;
     const done = completed[turnId];

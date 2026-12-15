@@ -54,6 +54,10 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    in both activity records, including legacy wakes missing from the queue.
    Visible urgent batches are still system turns, not user prompts. Pending
    delivery repairs require the original command, source, epoch and current ACL.
+   ACKs also mark the Super Master record, so a concurrent poll cannot restore
+   an acknowledged command. A native wake replay keeps its original follow-up
+   binding and spent retry even if the queue index is lost. Its failures,
+   including startup failures, never become user recovery actions.
    Only after the idle grace period and two confirmed idle observations may
    a matching, unclaimed wake be retired. Retirement is not a successful
    receipt and never replays a hidden instruction. An existing user pause

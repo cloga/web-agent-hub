@@ -40,8 +40,12 @@ function isInteractiveSuperMasterSession(session) {
     && !session.rolloverTargetId && isOrdinarySuperMaster(session);
 }
 
+function isNativeWakeReplay(turnId) {
+  return /^t_native_wake_/.test(turnId);
+}
+
 function isBackgroundWake(turnId) {
-  return /^t_(?:triage_handback|followup)_/.test(turnId);
+  return /^t_(?:triage_handback|followup)_/.test(turnId) || isNativeWakeReplay(turnId);
 }
 
 function nativeWakeOutboxId(turnId, epoch) {
@@ -1601,6 +1605,7 @@ module.exports = {
   superMasterRunnerPayload,
   isOrdinarySuperMaster,
   isInteractiveSuperMasterSession,
+  isNativeWakeReplay,
   isBackgroundWake,
   nativeWakeOutboxId,
   hasUserRecovery,

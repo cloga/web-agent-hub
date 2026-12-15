@@ -14,7 +14,7 @@ const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol
 const { getStore, sanitizeHostCapabilities } = require('../lib/store');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
-const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
+const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
@@ -544,13 +544,15 @@ async function handleHostHeartbeat(request) {
     : null;
   // An omitted draining session is not an idle session.
   const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
-  const incompleteActivity = (body.draining === true && !body.drainingSessionIds?.length)
-    || (reportedTurns > 0 && (!activeSessionIds?.size || (activeTurnIds?.size || 0) < reportedTurns))
-    || (body.busy === true && !activeSessionIds?.size)
-    || (activeSessionIds && activeSessionIds.size !== body.activeSessionIds.length)
-    || (activeTurnIds && activeTurnIds.size !== body.activeTurnIds.length)
-    || (Array.isArray(body.drainingSessionIds) && (body.drainingSessionIds.length > 200
-      || body.drainingSessionIds.some((id) => !activeSessionIds?.has(sanitizeId(id)))));
+  const incompleteActivity = !activeSessionIds || !activeTurnIds
+    || activeSessionIds.size >= 200 || activeTurnIds.size >= 200
+    || activeSessionIds.size !== body.activeSessionIds.length || activeTurnIds.size !== body.activeTurnIds.length
+    || body.activeSessionIds.some((id) => !activeSessionIds.has(id)) || body.activeTurnIds.some((id) => !activeTurnIds.has(id))
+    || activeTurnIds.size < reportedTurns || (activeTurnIds.size > 0 && !activeSessionIds.size)
+    || ((body.busy === true || body.status === 'busy') && !capacity.draining && !activeTurnIds.size)
+    || (body.draining === true && !body.drainingSessionIds?.length)
+    || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
+      || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))));
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
   if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostAuth.hostId)) {
     const recoveryPromise = Promise.resolve()
@@ -628,11 +630,19 @@ async function handleAckPendingTurn(request) {
     // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
     await store.mutateSession(pending.sessionId, (latest) => {
       const active = latest.queueActiveTurns?.[turnId];
-      return active?.hostId === hostAuth.hostId ? {
-        patch: { queueActiveTurns: {
-          ...latest.queueActiveTurns, [turnId]: { ...active, deliveredAt: new Date().toISOString() },
-        } },
-      } : { abort: true };
+      const deliveredAt = new Date().toISOString();
+      const patch = {};
+      if (active?.hostId === hostAuth.hostId) {
+        patch.queueActiveTurns = { ...latest.queueActiveTurns, [turnId]: { ...active, deliveredAt } };
+      }
+      // Fence a concurrent poll even when the old queue index was lost.
+      const wake = latest.superMasterActiveTurns?.[turnId];
+      if (isBackgroundWake(turnId) && wake?.hostId === hostAuth.hostId && wake.runnerEpoch === runnerEpoch(latest)
+        && pending.envelope?.payload?.runnerEpoch === wake.runnerEpoch
+        && pending.envelope.payload.sourceMessageId === wake.sourceMessageId) {
+        patch.superMasterActiveTurns = { ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt } };
+      }
+      return Object.keys(patch).length ? { patch } : { abort: true };
     });
   }
   const acked = typeof store.ackPendingTurn === 'function'

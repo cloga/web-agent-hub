@@ -1272,7 +1272,7 @@ async function handlePostMessage(request) {
 }
 
 async function handleAppendMessage(request, {
-  authenticatedHost = null, persistedMessage = null, orphanedAt, store = getStore(),
+  authenticatedHost = null, persistedMessage = null, orphanedAt, orphanSnapshot = null, store = getStore(),
 } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
@@ -1433,6 +1433,9 @@ async function handleAppendMessage(request, {
       const completed = latest.superMasterCompletedTurns?.[body.turnId];
       // A heartbeat candidate can become stale while a host holds the terminal-write lease.
       if (orphanRecovery && (completed || latest.hostId !== hostAuth.hostId || latest.archivedAt
+        || (orphanSnapshot && (latest.messageSeq !== orphanSnapshot.messageSeq || latest.messageCount !== orphanSnapshot.messageCount
+          || queuedTurn?.deliveredAt !== orphanSnapshot.queueActiveTurns?.[body.turnId]?.deliveredAt
+          || queuedTurn?.idleObservedAt !== orphanSnapshot.queueActiveTurns?.[body.turnId]?.idleObservedAt))
         || latest.rolloverTargetId || queuedTurn?.hostId !== hostAuth.hostId || queuedTurn.cancelRequestedAt
         || queuedTurn.parentTurnIds?.length
         || latest.queueOutbox?.some((item) => item.hostId === hostAuth.hostId && item.turnId === body.turnId)
@@ -1471,7 +1474,7 @@ async function handleAppendMessage(request, {
       }
       const active = { ...(latest.superMasterActiveTurns || {}) };
       const sourceMessageId = active[body.turnId]?.sourceMessageId;
-      const { isNativeReplaySource, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
+      const { isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
       const source = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
@@ -1496,7 +1499,7 @@ async function handleAppendMessage(request, {
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
-      const followupWakeTurnId = latest.queueActiveTurns?.[body.turnId]?.followupWakeTurnId;
+      const followupWakeTurnId = queuedTurn?.followupWakeTurnId || nativeWakeRegistration(latest, body.turnId)?.followupWakeTurnId;
       const requireFreshPage = visibleRecoverySource && needsPageProof;
       const entryToSave = {
         ...entry,

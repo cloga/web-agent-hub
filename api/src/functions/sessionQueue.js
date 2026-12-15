@@ -19,6 +19,7 @@ const {
   queuePressureSnapshot,
   isInteractiveHumanSession,
   isNativeReplaySource,
+  nativeWakeRegistration,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -28,7 +29,7 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
-  isBackgroundWake, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
+  isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
 const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
@@ -142,10 +143,10 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
     nodeMap.get(targetHostId) || null, nodeMap)) return null;
-  const wakeTurnId = session.queueActiveTurns?.[envelope?.turnId]?.followupWakeTurnId;
-  if (wakeTurnId) {
+  if (isNativeWakeReplay(envelope?.turnId)) {
+    const wakeTurnId = nativeWakeRegistration(session, envelope.turnId)?.followupWakeTurnId;
     const active = session.superMasterActiveTurns?.[envelope.turnId];
-    if (!active || active.runnerEpoch !== runnerEpoch(session) || envelope.payload.runnerEpoch !== active.runnerEpoch
+    if (!wakeTurnId || envelope.payload.runnerEpoch !== active.runnerEpoch
       || envelope.payload.sourceMessageId !== active.sourceMessageId) return null;
     const source = await store.getMessage(session.sessionId, active.sourceMessageId);
     if (!await authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId)) return null;
@@ -288,15 +289,15 @@ async function pendingWakeRegistration(store, session, record) {
   const existing = session.queueActiveTurns?.[turnId];
   const payload = envelope?.payload;
   if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
-    || session.superMasterCompletedTurns?.[turnId] || (existing && existing.hostId !== hostId)
+    || session.superMasterCompletedTurns?.[turnId] || wake.deliveredAt || existing?.deliveredAt
+    || (existing && existing.hostId !== hostId)
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
     || envelope.sessionId !== sessionId || envelope.turnId !== turnId
     || payload?.isSuperMaster !== true || payload.queueManaged !== true
     || payload.executionMode !== 'readonly' || payload.autoApprove !== false
     || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
-  const pending = await store.getPendingTurn(hostId, turnId);
-  if (!pending || pending.createdAt !== record.createdAt || !isDeepStrictEqual(pending.envelope, envelope)) return null;
+  if (isNativeWakeReplay(turnId)) return nativeWakeRegistration(session, turnId);
   const registration = existing || { hostId, createdAt: wake.startedAt };
   if (!isInternalHandbackTurn(turnId)) {
     const member = findMemberById(session.memberId);
@@ -343,25 +344,28 @@ async function filterQueuePendingTurns(store, records) {
     if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
-    const managed = record.envelope?.payload?.queueManaged || ref || active;
+    const managed = record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
     if (managed) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
         const currentActive = current.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
         let restored = null;
-        if (current.isSuperMaster && isBackgroundWake(record.turnId)) {
+        if (isBackgroundWake(record.turnId)) {
           restored = await pendingWakeRegistration(store, current, record);
           if (!restored) return { abort: true, result: 'stale' };
         }
         const liveVerifier = Boolean(current.verificationRunId
           && current.queueActiveTurns?.[record.turnId]?.serverVerifierRunId === current.verificationRunId);
         const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
-        if ((!currentRef && !currentActive && !restored) || currentRef?.deniedAt
-          || current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt || !await resolveQueueMember(store,
+        const permitted = (currentRef || currentActive || restored) && !currentRef?.deniedAt
+          && !current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt && await resolveQueueMember(store,
           currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
-          || (steeredBy && !await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope))) {
-          return { abort: true };
+          && (!steeredBy || await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope));
+        if (restored) {
+          const pending = await store.getPendingTurn(record.hostId, record.turnId);
+          if (!isDeepStrictEqual(pending, record)) return { abort: true, result: 'stale' };
         }
+        if (!permitted) return { abort: true };
         const queueActiveTurns = current.queueActiveTurns || {};
         if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
         return { patch: { queueActiveTurns }, result: true };
@@ -542,7 +546,8 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
       return { abort: true };
     }
     const active = { ...latest.superMasterActiveTurns };
-    const lastActivity = queued ? resolveActiveTurnTimestampMs(turnId, queued) : started;
+    const lastActivity = queued ? resolveActiveTurnTimestampMs(turnId, queued)
+      : (wake.deliveredAt ? Date.parse(wake.deliveredAt) : started);
     if (!idle || !Number.isFinite(lastActivity) || now - lastActivity < graceMs
       || latest.superMasterLease?.expiresAt > Date.now() || latest.queueDispatch
       || (queued && (queued.hostId !== hostId || queued.cancelRequestedAt || queued.parentTurnIds?.length))
@@ -552,6 +557,16 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
       const { idleObservedAt, ...rest } = wake;
       active[turnId] = rest;
       return { patch: { superMasterActiveTurns: active } };
+    }
+    if (isNativeWakeReplay(turnId)) {
+      // Rejoin the existing leased replay receipt path on the next heartbeat.
+      const replay = nativeWakeRegistration(latest, turnId);
+      if (queued || !replay) return { abort: true };
+      const source = await store.getMessage(sessionId, wake.sourceMessageId);
+      if (!source?.hidden || !isFollowupWakeMessage(source)) return { abort: true };
+      return { patch: { queueActiveTurns: {
+        ...latest.queueActiveTurns, [turnId]: { ...replay, idleObservedAt: new Date(now).toISOString() },
+      } } };
     }
     const idleSince = Date.parse(wake.idleObservedAt);
     if (!Number.isFinite(idleSince) || idleSince < lastActivity) {
@@ -623,8 +638,8 @@ async function recoverHostQueues(store, hostId, {
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
     const interactive = isInteractiveSuperMasterSession(session);
-    const wakes = new Set(interactive
-      ? Object.keys(session.superMasterActiveTurns || {}).filter(isBackgroundWake) : []);
+    const wakes = new Set(interactive ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
+      isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
     const hasQueueState = Boolean(
       wakes.size || (session.queuedTurns || []).length
       || (session.queueOutbox || []).length
@@ -795,11 +810,12 @@ async function recoverHostQueues(store, hostId, {
           const idleConfirmed = sessionIdle && (
             !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
-          const hostRestartedPastDrain = Number.isFinite(hostStartedMs)
+          const hostRestartedPastDrain = !(turn.followupWakeTurnId && turn.idleObservedAt)
+            && Number.isFinite(hostStartedMs)
             && Number.isFinite(turnTs)
             && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
             && !sessionListedActive;
-          const stalePastHardLimit = Number.isFinite(turnTs)
+          const stalePastHardLimit = !turn.followupWakeTurnId && Number.isFinite(turnTs)
             && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
           if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
           if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
@@ -847,7 +863,7 @@ async function recoverHostQueues(store, hostId, {
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },
             json: async () => receipt,
-          }, { authenticatedHost: { hostId }, orphanedAt: now, store });
+          }, { authenticatedHost: { hostId }, orphanedAt: now, orphanSnapshot: interactive ? session : null, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           const saved = result.jsonBody?.message;
           if (saved?.failurePhase === 'orphan') {
