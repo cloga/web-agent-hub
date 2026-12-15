@@ -1308,7 +1308,7 @@ export class WebAgentHubBridge {
       const { sessionId, participantId } = state;
       if (!sessionId || !state || !state.turnId) return;
       state.closing = true;
-      const steeredTurnIds = [...state.steeredTurnIds].slice(0, 10);
+      const steeredTurnIds = [...(state.steeredTurnIds || [])].slice(0, 10);
       const partial = String(state.text || '').trim();
       const content = partial
         ? `${partial}\n\n---\n⚠️ ${reason}（已保存中断前的部分输出，可继续追问恢复执行）`

@@ -256,7 +256,8 @@ function belongsToSuperMasterSteer(session, hostId, turnId, parentTurnId) {
     && (!active || (active.hostId === hostId
       && (active.parentTurnIds?.includes(parentTurnId) || (!active.parentTurnIds?.length && steer))))
     && (!steer || (steer.hostId === hostId && (steer.runnerEpoch || 1) === runnerEpoch(session)
-      && steer.steerParentTurnId === parentTurnId))
+      && (steer.steerParentTurnId === parentTurnId
+        || (!steer.steerParentTurnId && steer.parentFailedAt && active?.parentTurnIds?.includes(parentTurnId)))))
     && Boolean(active || steer);
 }
 
