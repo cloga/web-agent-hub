@@ -35,19 +35,31 @@ function azureFixture() {
         conflicts++;
         throw Object.assign(new Error('UpdateConditionNotSatisfied'), { statusCode: 412 });
       }
-      assert.ok(entity.payloadJson.length < 32768, 'session Table property stays below 64KiB UTF-16');
+      if (typeof entity.payloadJson === 'string') {
+        assert.ok(entity.payloadJson.length < 32768, 'session Table property stays below 64KiB UTF-16');
+      }
       rows.set(id, { ...structuredClone(entity), etag: String(++version) });
     },
     async deleteEntity(pk, rk) { rows.delete(key(pk, rk)); },
     async *listEntities({ queryOptions }) {
-      const pk = queryOptions.filter.match(/PartitionKey eq '([^']+)'/)[1];
-      for (const entity of rows.values()) if (entity.partitionKey === pk) yield structuredClone(entity);
+      const filter = String(queryOptions?.filter || '');
+      const eqMatch = filter.match(/PartitionKey eq '([^']+)'/);
+      const geMatch = filter.match(/PartitionKey ge '([^']+)'/);
+      const ltMatch = filter.match(/PartitionKey lt '([^']+)'/);
+      for (const entity of rows.values()) {
+        if (eqMatch && entity.partitionKey !== eqMatch[1]) continue;
+        if (geMatch && entity.partitionKey < geMatch[1]) continue;
+        if (ltMatch && entity.partitionKey >= ltMatch[1]) continue;
+        yield structuredClone(entity);
+      }
     },
   };
   store.sessionsTable = table;
   store.messagesTable = table;
+  const listBlobsPrefixes = [];
   store.blobContainer = {
     async *listBlobsFlat({ prefix }) {
+      listBlobsPrefixes.push(prefix);
       for (const name of blobs.keys()) if (name.startsWith(prefix)) yield {
         name, properties: { lastModified: blobTimes.get(name) },
       };
@@ -63,7 +75,7 @@ function azureFixture() {
       };
     },
   };
-  return { store, rows, blobs, blobTimes, conflicts: () => conflicts };
+  return { store, table, rows, blobs, blobTimes, listBlobsPrefixes, conflicts: () => conflicts };
 }
 
 test('Azure insert-only terminal receipts return the winning payload to concurrent callbacks', async () => {
@@ -319,8 +331,8 @@ for (const backend of ['memory', 'azure']) {
   });
 }
 
-test('failed Table inserts leave aged Blobs discoverable without deleting young uploads or live reservations', async () => {
-  const { store, blobs, blobTimes } = azureFixture();
+test('failed Table inserts leave aged Blobs discoverable without per-session hot-path ListBlobs scans', async () => {
+  const { store, blobs, blobTimes, listBlobsPrefixes } = azureFixture();
   const create = store.messagesTable.createEntity.bind(store.messagesTable);
   store.messagesTable.createEntity = async () => { throw Object.assign(new Error('before insert'), { statusCode: 503 }); };
   await assert.rejects(store.putQueueOutbox('s', 'out', {
@@ -329,17 +341,22 @@ test('failed Table inserts leave aged Blobs discoverable without deleting young 
   assert.equal(blobs.size, 1);
   assert.equal((await store.listQueueOutboxes('s')).length, 0);
   const service = createQueueService({ store });
-  await service.cleanupOutboxes('s', { expiredOnly: true });
+  // Default hot-path cleanupOutboxes must never trigger listBlobsFlat.
+  await service.cleanupOutboxes('s');
+  assert.equal(listBlobsPrefixes.length, 0, 'default cleanupOutboxes must not call listBlobsFlat');
+  assert.equal(blobs.size, 1);
+  // Explicit includeBlobs / global cleanup protects young uploads and live reservations, then reclaims aged orphans.
+  await service.cleanupOutboxes('s', { includeBlobs: true });
   assert.equal(blobs.size, 1, 'young upload protected');
   for (const name of blobs.keys()) blobTimes.set(name, new Date(0));
   await create({
     partitionKey: 'session', rowKey: 's',
     payloadJson: JSON.stringify({ sessionId: 's', queueDispatch: { outboxId: 'out' } }),
   });
-  await service.cleanupOutboxes('s', { expiredOnly: true });
+  await service.cleanupOutboxes('s', { includeBlobs: true });
   assert.equal(blobs.size, 1, 'live reservation protected even when upload is old');
   await store.updateSession('s', { queueDispatch: null });
-  await service.cleanupOutboxes('s', { expiredOnly: true });
+  await service.cleanupOutboxes('s', { includeBlobs: true });
   assert.equal(blobs.size, 0, 'unreferenced failed upload reclaimed');
   store.messagesTable.createEntity = create;
   await store.putQueueOutbox('deleted-session', 'saved', {
@@ -464,37 +481,105 @@ test('flushOutbox backs off after repeated failures and abandons non-denied pois
   assert.equal(await store.getQueueOutbox('s_poison', 'ob_poison'), null);
 });
 
-test('recoverHostQueues throttles global blob cleanup and skips idle stale sessions between sweeps', async () => {
+test('recoverHostQueues throttles global cleanup across sessions and skips per-session scans on idle history', async () => {
   const { recoverHostQueues } = require('../src/functions/sessionQueue');
   const store = new MemoryStore();
-  const oldIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-  await store.createSession({ sessionId: 's_idle_old', memberId: 'owner', hostId: 'h_throttle' });
-  store.sessions.get('s_idle_old').updatedAt = oldIso;
+  const baseNow = Date.now();
+  const oldIso = new Date(baseNow - 60 * 60 * 1000).toISOString();
+  await store.createSession({ sessionId: 's_idle_clean', memberId: 'owner', hostId: 'h_throttle' });
+  await store.createSession({ sessionId: 's_idle_orphan', memberId: 'owner', hostId: 'h_throttle' });
+  store.sessions.get('s_idle_clean').updatedAt = oldIso;
+  store.sessions.get('s_idle_orphan').updatedAt = oldIso;
+  await store.putQueueOutbox('s_idle_orphan', 'ob_stale', { createdAt: oldIso, envelopes: [] });
 
   let globalBlobCleanups = 0;
-  let sessionListOutboxCalls = 0;
+  let perSessionBlobCleanups = 0;
+  let globalOutboxScans = 0;
+  const listedSessions = [];
   store.cleanupQueueOutboxBlobs = async (prefix) => {
     if (!prefix) globalBlobCleanups += 1;
+    else perSessionBlobCleanups += 1;
     return 0;
+  };
+  const origListAll = store.listAllQueueOutboxes.bind(store);
+  store.listAllQueueOutboxes = async (opts) => {
+    globalOutboxScans += 1;
+    return origListAll(opts);
   };
   const origListOutboxes = store.listQueueOutboxes.bind(store);
   store.listQueueOutboxes = async (sid) => {
-    if (sid === 's_idle_old') sessionListOutboxCalls += 1;
+    listedSessions.push(sid);
     return origListOutboxes(sid);
   };
 
-  // First call performs initial global blob cleanup + stale sweep
-  await recoverHostQueues(store, 'h_throttle');
+  // First call runs 1 global outbox table scan + 1 global blob sweep, touching only s_idle_orphan (never s_idle_clean).
+  await recoverHostQueues(store, 'h_throttle', { now: baseNow });
   assert.equal(globalBlobCleanups, 1);
-  assert.equal(sessionListOutboxCalls, 1);
+  assert.equal(perSessionBlobCleanups, 0);
+  assert.equal(globalOutboxScans, 1);
+  assert.deepEqual(listedSessions, ['s_idle_orphan']);
+  assert.equal(await store.getQueueOutbox('s_idle_orphan', 'ob_stale'), null);
 
-  // Immediate second call skips both global blob cleanup and idle stale session scan
-  await recoverHostQueues(store, 'h_throttle');
+  // Subsequent calls within the 1-hour window do zero global or per-session outbox scans.
+  await recoverHostQueues(store, 'h_throttle', { now: baseNow + 30 * 60 * 1000 });
   assert.equal(globalBlobCleanups, 1);
-  assert.equal(sessionListOutboxCalls, 1);
+  assert.equal(perSessionBlobCleanups, 0);
+  assert.equal(globalOutboxScans, 1);
+  assert.deepEqual(listedSessions, ['s_idle_orphan']);
 
-  // Explicit force flags still work on demand
-  await recoverHostQueues(store, 'h_throttle', { forceBlobCleanup: true, forceStaleSweep: true });
+  // After 1 hour elapses, the next scheduled global sweep runs once.
+  await recoverHostQueues(store, 'h_throttle', { now: baseNow + 60 * 60 * 1000 });
   assert.equal(globalBlobCleanups, 2);
-  assert.equal(sessionListOutboxCalls, 2);
+  assert.equal(perSessionBlobCleanups, 0);
+  assert.equal(globalOutboxScans, 2);
+  assert.deepEqual(listedSessions, ['s_idle_orphan']);
+
+  // Explicit force flags still run on demand.
+  await recoverHostQueues(store, 'h_throttle', { now: baseNow + 60 * 60 * 1000 + 1000, forceBlobCleanup: true, forceStaleSweep: true });
+  assert.equal(globalBlobCleanups, 3);
+  assert.equal(perSessionBlobCleanups, 0);
+  assert.equal(globalOutboxScans, 3);
+});
+
+test('Azure durable outbox cleanup lease coordinates across cold-started instances and concurrent heartbeats', async () => {
+  const { recoverHostQueues } = require('../src/functions/sessionQueue');
+  const f = azureFixture();
+  const makeInstance = () => {
+    const inst = Object.create(AzureStorageStore.prototype);
+    inst._ensureInit = async () => {};
+    inst.sessionsTable = f.table;
+    inst.messagesTable = f.table;
+    inst.blobContainer = f.store.blobContainer;
+    return inst;
+  };
+  const instA = makeInstance();
+  const instB = makeInstance();
+  const baseNow = Date.now();
+  const oldIso = new Date(baseNow - 30 * 60 * 1000).toISOString();
+
+  for (let i = 0; i < 20; i += 1) {
+    await instA.createSession({ sessionId: `s_hist_${i}`, memberId: 'owner', hostId: 'h_azure' });
+  }
+  await instA.putQueueOutbox('s_hist_3', 'ob_aged', { createdAt: oldIso, envelopes: [] });
+  await instA.putQueueOutbox('s_hist_4', 'ob_fresh', { createdAt: new Date(baseNow).toISOString(), envelopes: [] });
+
+  // Two cold-started instances racing concurrently: ETag/409 CAS ensures only ONE runs global ListBlobs.
+  await Promise.all([
+    recoverHostQueues(instA, 'h_azure', { now: baseNow }),
+    recoverHostQueues(instB, 'h_azure', { now: baseNow }),
+  ]);
+  assert.deepEqual(f.listBlobsPrefixes, ['queue-outbox/'], 'exactly one global ListBlobs across concurrent cold starts');
+  assert.equal(await instA.getQueueOutbox('s_hist_3', 'ob_aged'), null, 'aged orphan outbox row reclaimed via range scan');
+  assert.ok(await instA.getQueueOutbox('s_hist_4', 'ob_fresh'), 'fresh outbox row protected within orphan grace');
+
+  // A brand-new cold-started instance 10 minutes later honors the durable maintenance row -> zero ListBlobs!
+  const instC = makeInstance();
+  await recoverHostQueues(instC, 'h_azure', { now: baseNow + 10 * 60 * 1000 });
+  assert.deepEqual(f.listBlobsPrefixes, ['queue-outbox/'], 'cold-started instance honors durable 1-hour cooldown');
+
+  // After the 1-hour durable cooldown expires, a fresh instance runs the next single global sweep.
+  const instD = makeInstance();
+  await recoverHostQueues(instD, 'h_azure', { now: baseNow + 60 * 60 * 1000 + 1 });
+  assert.deepEqual(f.listBlobsPrefixes, ['queue-outbox/', 'queue-outbox/']);
+  assert.equal(await instD.getQueueOutbox('s_hist_4', 'ob_fresh'), null, 'previously fresh orphan reclaimed once aged');
 });

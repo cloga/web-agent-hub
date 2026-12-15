@@ -40,22 +40,104 @@ const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } 
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
-const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
-const RECENT_SESSION_WINDOW_MS = ORPHAN_GRACE_MS + 5 * 60 * 1000;
+const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
+const GLOBAL_OUTBOX_SWEEP_LIMIT = 500;
 const recoveryHousekeepingState = new WeakMap();
 
 function getRecoveryHousekeeping(store) {
   let state = recoveryHousekeepingState.get(store);
   if (!state) {
     state = {
-      lastBlobCleanupAt: -Infinity,
-      blobCleanupInFlight: false,
-      lastHostStaleSweepAt: new Map(),
+      nextGlobalOutboxCleanupAt: -Infinity,
+      globalOutboxCleanupInFlight: false,
     };
     recoveryHousekeepingState.set(store, state);
   }
   return state;
+}
+
+async function runGlobalOutboxCleanup(store, now, { forceBlobCleanup = false, forceStaleSweep = false } = {}) {
+  const housekeeping = getRecoveryHousekeeping(store);
+  const forced = Boolean(forceBlobCleanup || forceStaleSweep);
+  const localDue = forced
+    || (!housekeeping.globalOutboxCleanupInFlight && now >= housekeeping.nextGlobalOutboxCleanupAt);
+  if (!localDue) return;
+
+  const prevInFlight = housekeeping.globalOutboxCleanupInFlight;
+  if (!forced) housekeeping.globalOutboxCleanupInFlight = true;
+  let claimedLeaseUntil = null;
+  try {
+    if (!forced && typeof store.claimQueueOutboxCleanup === 'function') {
+      const leaseUntil = now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS;
+      const claim = await store.claimQueueOutboxCleanup(now, leaseUntil);
+      if (!claim?.claimed) {
+        if (Number.isFinite(claim?.notBefore) && claim.notBefore > now) {
+          housekeeping.nextGlobalOutboxCleanupAt = Math.max(housekeeping.nextGlobalOutboxCleanupAt, claim.notBefore);
+        }
+        return;
+      }
+      claimedLeaseUntil = leaseUntil;
+    }
+
+    const before = now - ORPHAN_GRACE_MS;
+    let allSucceeded = true;
+
+    if ((!forced || forceStaleSweep) && typeof store.listAllQueueOutboxes === 'function') {
+      try {
+        const rows = await store.listAllQueueOutboxes({ limit: GLOBAL_OUTBOX_SWEEP_LIMIT });
+        const agedSessionIds = new Set();
+        for (const row of rows) {
+          if (row?.sessionId && Date.parse(row.createdAt) < before) agedSessionIds.add(row.sessionId);
+        }
+        for (const sid of agedSessionIds) {
+          try {
+            await serviceFor(store).cleanupOutboxes(sid, { now });
+          } catch (error) {
+            allSucceeded = false;
+            console.error('[session.queue] Global stale outbox row cleanup failed.', sid, error.message);
+          }
+        }
+      } catch (error) {
+        allSucceeded = false;
+        console.error('[session.queue] Global stale outbox scan failed; will retry after lease.', error.message);
+      }
+    }
+
+    if (!forced || forceBlobCleanup) {
+      try {
+        await store.cleanupQueueOutboxBlobs('', before);
+      } catch (error) {
+        allSucceeded = false;
+        console.error('[session.queue] Abandoned payload Blob cleanup failed; will retry after lease.', error.message);
+      }
+    }
+
+    if (allSucceeded) {
+      const nextAt = now + GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS;
+      if (claimedLeaseUntil !== null && typeof store.finishQueueOutboxCleanup === 'function') {
+        await store.finishQueueOutboxCleanup(claimedLeaseUntil, nextAt);
+      }
+      if (!forced) {
+        housekeeping.nextGlobalOutboxCleanupAt = Math.max(housekeeping.nextGlobalOutboxCleanupAt, nextAt);
+      }
+    } else if (!forced) {
+      housekeeping.nextGlobalOutboxCleanupAt = Math.max(
+        housekeeping.nextGlobalOutboxCleanupAt,
+        claimedLeaseUntil ?? (now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS),
+      );
+    }
+  } catch (error) {
+    console.error('[session.queue] Global outbox cleanup lease check failed; heartbeat continues.', error.message);
+    if (!forced) {
+      housekeeping.nextGlobalOutboxCleanupAt = Math.max(
+        housekeeping.nextGlobalOutboxCleanupAt,
+        now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS,
+      );
+    }
+  } finally {
+    if (!forced) housekeeping.globalOutboxCleanupInFlight = prevInFlight;
+  }
 }
 
 async function publishQueuePressure(session, turnId, hostId) {
@@ -644,20 +726,7 @@ async function recoverHostQueues(store, hostId, {
   forceBlobCleanup = false,
   forceStaleSweep = false,
 } = {}) {
-  const housekeeping = getRecoveryHousekeeping(store);
-  const blobCleanupDue = forceBlobCleanup
-    || (!housekeeping.blobCleanupInFlight && (now - housekeeping.lastBlobCleanupAt) >= GLOBAL_BLOB_CLEANUP_INTERVAL_MS);
-  if (blobCleanupDue) {
-    housekeeping.blobCleanupInFlight = true;
-    try {
-      await store.cleanupQueueOutboxBlobs('', now - ORPHAN_GRACE_MS);
-      housekeeping.lastBlobCleanupAt = now;
-    } catch (error) {
-      console.error('[session.queue] Abandoned payload Blob cleanup failed; heartbeat will retry.', error.message);
-    } finally {
-      housekeeping.blobCleanupInFlight = false;
-    }
-  }
+  await runGlobalOutboxCleanup(store, now, { forceBlobCleanup, forceStaleSweep });
   const activeSessionSet = activeSessionIds instanceof Set
     ? activeSessionIds
     : (Array.isArray(activeSessionIds) ? new Set(activeSessionIds.filter(Boolean).map(String)) : null);
@@ -665,11 +734,8 @@ async function recoverHostQueues(store, hostId, {
     ? activeTurnIds
     : (Array.isArray(activeTurnIds) ? new Set(activeTurnIds.filter(Boolean).map(String)) : null);
   const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
-  const lastHostSweepAt = housekeeping.lastHostStaleSweepAt.get(hostId) ?? -Infinity;
-  const shouldSweepStaleSessions = forceStaleSweep
-    || (now - lastHostSweepAt) >= STALE_OUTBOX_SWEEP_INTERVAL_MS;
+  const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
-  let sweptStaleSessions = true;
   for (const session of sessions) {
     if (isOrdinarySuperMaster(session) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
@@ -685,11 +751,9 @@ async function recoverHostQueues(store, hostId, {
       || session.queueDispatch?.outboxId
       || Object.keys(session.queueActiveTurns || {}).length,
     );
-    const updatedMs = session.updatedAt ? Date.parse(session.updatedAt) : NaN;
-    const isRecentSession = !Number.isFinite(updatedMs) || (now - updatedMs) <= RECENT_SESSION_WINDOW_MS;
-    if (!hasQueueState && !isRecentSession && !shouldSweepStaleSessions) continue;
+    if (!hasQueueState && !legacyPerSessionSweep) continue;
     try {
-      await serviceFor(store).cleanupOutboxes(session.sessionId);
+      await serviceFor(store).cleanupOutboxes(session.sessionId, { now });
       if (hasQueueState) {
         if (session.kind !== 'room' && session.hostId === hostId) {
           const hasForeignActive = Object.values(session.queueActiveTurns || {}).some((turn) => turn?.hostId !== hostId);
@@ -994,12 +1058,8 @@ async function recoverHostQueues(store, hostId, {
         await drainSessionQueue(store, session.sessionId, { now });
       }
     } catch (error) {
-      sweptStaleSessions = false;
       console.error('[session.queue] Host heartbeat recovery failed.', session.sessionId, error.message);
     }
-  }
-  if (shouldSweepStaleSessions && sweptStaleSessions) {
-    housekeeping.lastHostStaleSweepAt.set(hostId, now);
   }
 }
 
