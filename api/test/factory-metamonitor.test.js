@@ -181,16 +181,25 @@ test('metamonitor detects verified PRs without a merge owner strictly after 15 m
     ['wrong-repo', { deliveryEvidence: { repo: 'other/repo', prNumber: 21 } }],
     ['old-head-merge-order', { prNumber: 22, headSha: sha }],
     ['completed-merge-order', { prNumber: 23, headSha: sha }],
+    ['legacy-github-binding', { headSha: sha, verificationPrecheck: {
+      headSha: sha, reviewBase: { repo: 'org/repo', prNumber: 24, sha: 'b'.repeat(40) },
+    } }],
+    ['blocked-merge-order', { prNumber: 25, headSha: sha }],
   ]) await seedWorkOrder(store, sm.sessionId, { ...order, workOrderId, ...overrides });
   await store.createSession({ sessionId: 'merge_room', kind: 'room', memberId: 'owner' });
   for (const [workOrderId, prNumber, headSha, projectRepo] of [
     ['matching', 17, sha, bound.projectRepo],
     ['other-repo', 12, sha, { repo: 'org/other' }],
     ['stale-head', 22, 'b'.repeat(40), bound.projectRepo],
+    ['base-sha-not-reviewed', 24, 'b'.repeat(40), bound.projectRepo],
   ]) {
     await seedWorkOrder(store, 'merge_room', {
       workOrderId, status: 'running',
       configSnapshot: { projectRepo, deliveryContract: { state: 'pr_merged', prNumber, headSha } },
+    });
+    await seedWorkOrder(store, 'merge_room', {
+      workOrderId: 'permanently-blocked', status: 'queued_blocked', dependencyState: { status: 'permanently_blocked' },
+      configSnapshot: { ...bound, deliveryContract: { state: 'pr_merged', prNumber: 25, headSha: sha } },
     });
   }
   await seedWorkOrder(store, 'merge_room', {
@@ -203,7 +212,10 @@ test('metamonitor detects verified PRs without a merge owner strictly after 15 m
   const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
   assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges
     .map(({ workOrderId, repo, prNumber }) => [workOrderId, repo, prNumber]).sort(),
-  [['old-head-merge-order', 'org/repo', 22], ['stranded', 'org/repo', 12]]);
+  [
+    ['blocked-merge-order', 'org/repo', 25], ['legacy-github-binding', 'org/repo', 24],
+    ['old-head-merge-order', 'org/repo', 22], ['stranded', 'org/repo', 12],
+  ]);
   assert.equal(report.alerts.find((item) => item.plane === 'schedulerFollowup').nextAction, 'inspect_verified_pr_merge_ownership');
   assert.equal(report.modelCalls, 0);
   assert.equal(report.sideEffectsDispatched, 0);
