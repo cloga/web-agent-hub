@@ -2154,7 +2154,7 @@ test('force reset archives a stuck Super Master, cancels old turns, migrates que
       t_stopped_ghost: { hostId: 'a', createdAt: new Date().toISOString(), cancelRequestedAt: new Date().toISOString() },
     },
     queueOutbox: [{ outboxId: 'ob_stranded', turnId: 't_stranded_outbox', hostId: 'a', createdAt: new Date().toISOString(), attempts: 2 }],
-    queueDispatch: { itemId: 'q_1', turnId: 't_dispatch_stuck', outboxId: 'ob_dispatch', leaseOwner: 'dead', leaseExpiresAt: new Date(Date.now() + 60000).toISOString() },
+    queueDispatch: { itemId: 'q_carry_1', turnId: 't_q_carry_1', outboxId: 'ob_dispatch', leaseOwner: 'dead', leaseExpiresAt: new Date(Date.now() + 60000).toISOString() },
     queuePaused: { reason: 'native_context', interruptedTurnId: 't_stranded_active', pausedAt: new Date().toISOString() },
     queuedTurns: [
       {
@@ -2209,14 +2209,18 @@ test('force reset archives a stuck Super Master, cancels old turns, migrates que
   const order = await store.getWorkOrder('sm', 'wo_followup_carry');
   assert.equal((await resolveFollowupOwnerSession(store, order))?.sessionId, next.sessionId);
 
-  // Carried item #1 drained immediately with attachment preserved and stale replay metadata stripped; item #2 stayed queued and drains next.
+  // Carried item #1 drained immediately with a freshly minted turnId (never colliding with retired turn.cancel),
+  // attachment preserved, and stale replay metadata stripped; item #2 stayed queued with a fresh ID and drains next.
   const dispatched = sent.filter((event) => event.type === 'turn.start' && event.sessionId === next.sessionId);
   assert.equal(dispatched.length, 1);
+  assert.notEqual(dispatched[0].turnId, 't_q_carry_1');
+  assert.ok(!cancelledTurns.some((c) => c.turnId === dispatched[0].turnId));
   assert.match(dispatched[0].payload.prompt, /\[Super Master Phase Summary\]/);
   assert.match(dispatched[0].payload.prompt, /又来了，一定是有哪里有问题/);
   assert.deepEqual(dispatched[0].payload.attachments, [attachment]);
   assert.equal((await store.getSession(next.sessionId)).queuedTurns.length, 1);
-  assert.equal((await store.getSession(next.sessionId)).queuedTurns[0].id, 'q_carry_2');
+  assert.notEqual((await store.getSession(next.sessionId)).queuedTurns[0].id, 'q_carry_2');
+  assert.equal((await store.getSession(next.sessionId)).queuedTurns[0].clientItemId, 'cid-carry-2');
 
   await reply(dispatched[0].turnId, 'a', '已定位根因', next.sessionId);
   const secondDispatch = sent.filter((event) => event.type === 'turn.start' && event.sessionId === next.sessionId);

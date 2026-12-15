@@ -251,8 +251,11 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
       : [];
     if (!prompt.trim() && !attachments.length) continue;
     const rawId = sanitizeId(raw.id);
-    const id = (rawId && !seenIds.has(rawId)) ? rawId : `q_${crypto.randomBytes(12).toString('hex')}`;
-    seenIds.add(id);
+    if (rawId && seenIds.has(rawId)) continue;
+    if (rawId) seenIds.add(rawId);
+    // Always mint a fresh queue item ID so migrated turnIds (`t_${id}`) can never
+    // collide with retired turn.cancel, pendingTurns, or worker _seenTurnIds.
+    const id = `q_${crypto.randomBytes(12).toString('hex')}`;
     const clientItemId = String(raw.clientItemId || '').slice(0, 100);
     if (clientItemId && seenClientIds.has(clientItemId)) continue;
     if (clientItemId) seenClientIds.add(clientItemId);
