@@ -1006,7 +1006,7 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
   };
 }
 
-async function dispatchHostPrMerge({ store, workOrder, hosts = [], send, nowMs = Date.now() }) {
+async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, nowMs = Date.now() }) {
   const plan = planHostPrMerge(workOrder, { nowMs });
   if (!plan.eligible) {
     return { dispatched: false, ...plan, workOrder };
@@ -1053,17 +1053,21 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], send, nowMs =
   });
   let sent;
   try {
-    sent = await send({ group: hostGroup(targetHost.hostId), message: envelope });
+    sent = await sendToUser({ userId: hostGroup(targetHost.hostId), message: envelope });
   } catch (err) {
     sent = { sent: false, error: err?.message || 'Host merge dispatch failed.' };
   }
   if (sent && sent.sent === false) {
     const failed = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-      if (latest.mergeState?.requestId !== plan.requestId || latest.mergeState?.status !== 'merging') return { abort: true };
+      const state = latest.mergeState;
+      // The request ID stays stable across retries; only the current lease can be cleared.
+      if (state?.requestId !== plan.requestId || state.status !== 'merging' || state.leaseUntil !== leaseUntil) {
+        return { abort: true };
+      }
       return {
         patch: {
           mergeState: {
-            ...latest.mergeState,
+            ...state,
             status: 'dispatch_failed',
             leaseUntil: '',
             error: String(sent.error || sent.reason || 'Host merge command was not delivered.').slice(0, 400),

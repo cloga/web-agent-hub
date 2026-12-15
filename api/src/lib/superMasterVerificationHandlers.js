@@ -109,6 +109,7 @@ async function checkSuperMasterPolicyGate(store, actor, actionKey, explicitAppro
 function createSuperMasterVerificationHandlers({
   getStore,
   sendToGroup,
+  sendToUser,
   loadNodeAndHostMaps,
   mergeAgentWithHeartbeat,
   isWorkOrderOwnerSession,
@@ -1349,7 +1350,7 @@ function createSuperMasterVerificationHandlers({
         store,
         workOrder: updatedWo,
         hosts: accessibleHosts,
-        send: sendToGroup,
+        sendToUser,
       });
       if (mergeDispatch?.workOrder) updatedWo = mergeDispatch.workOrder;
     }

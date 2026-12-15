@@ -358,7 +358,7 @@ test('P0/P1/P2 findings grading blocks on P0/P1 and allows advisory-only P2', ()
   assert.equal(p2Only.counts.P2, 1);
 });
 
-test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-race fail-closed, and L3 approvedHeadSha binding', async () => {
+test('merge lease expiry permits safe redispatch, preserving idempotency and L3 SHA binding', async () => {
   const store = new storeModule.MemoryStore();
   const baseOrder = makeUnifiedOrder({
     verificationStatus: 'verified',
@@ -383,7 +383,8 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
   assert.equal(verifier.planHostPrMerge({ ...baseOrder, verificationPrecheck: unverifiedPrecheck }).reason, 'github_premerge_unverified');
 
   // First dispatch succeeds with zero LLM turns
-  const first = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts, send });
+  const nowMs = Date.parse('2026-12-15T00:00:00Z');
+  const first = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts, sendToUser: send, nowMs });
   assert.equal(first.dispatched, true);
   assert.equal(sentEnvelopes.length, 1);
   assert.equal(sentEnvelopes[0].message.type, 'work_order.merge_pr');
@@ -391,10 +392,30 @@ test('planHostPrMerge and dispatchHostPrMerge enforce L1/L2 idempotency, head-ra
   assert.equal(first.workOrder.mergeState.status, 'merging');
 
   // Duplicate dispatch while lease active is deduplicated
-  const dup = await verifier.dispatchHostPrMerge({ store, workOrder: first.workOrder, hosts, send });
+  const expiry = Date.parse(first.workOrder.mergeState.leaseUntil);
+  const dup = await verifier.dispatchHostPrMerge({ store, workOrder: first.workOrder, hosts, sendToUser: send, nowMs: expiry - 1 });
   assert.equal(dup.dispatched, false);
   assert.equal(dup.duplicate, true);
   assert.equal(sentEnvelopes.length, 1);
+
+  const sendStarted = Promise.withResolvers();
+  const oldDelivery = Promise.withResolvers();
+  const older = verifier.dispatchHostPrMerge({
+    store, workOrder: first.workOrder, hosts, nowMs: expiry,
+    sendToUser: () => { sendStarted.resolve(); return oldDelivery.promise; },
+  });
+  await Promise.race([sendStarted.promise, older.then(() => assert.fail('Expired lease did not dispatch'))]);
+  const olderClaim = await store.getWorkOrder(baseOrder.roomId, baseOrder.workOrderId);
+  const reclaimed = await verifier.dispatchHostPrMerge({
+    store, workOrder: olderClaim, hosts, sendToUser: send, nowMs: Date.parse(olderClaim.mergeState.leaseUntil),
+  });
+  assert.equal(reclaimed.dispatched, true);
+  assert.equal(reclaimed.requestId, first.requestId);
+  assert.equal(sentEnvelopes.length, 2);
+  oldDelivery.resolve({ sent: false, error: 'Late failure from an expired claim' });
+  const failed = await older;
+  assert.equal(failed.reason, 'dispatch_failed');
+  assert.deepEqual(failed.workOrder.mergeState, reclaimed.workOrder.mergeState);
 
   // Record GitHub-confirmed merge result
   const confirmed = await verifier.recordHostPrMergeResult({
@@ -537,14 +558,23 @@ test('non-isolated verified work order cannot pass planHostPrMerge without indep
   assert.equal(plan.reason, 'missing_independent_review');
 });
 
-test('L3 Decision Inbox approve fails closed when body.approvedHeadSha is omitted', async () => {
+test('L3 Decision Inbox approve requires exact SHA and sends the merge to the host user', async (t) => {
   const auth = require('../src/lib/auth');
   const prevSecret = process.env.HUB_SESSION_SECRET;
   const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevPubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
   process.env.HUB_SESSION_SECRET = 'unified-premerge-test-secret';
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
   process.env.HUB_MEMBERS_JSON = JSON.stringify([
     { memberId: 'owner_test', displayName: 'Owner', role: 'owner', pin: '1234' },
   ]);
+  const sends = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).origin, 'https://pubsub.example.test');
+    const envelope = JSON.parse(options.body);
+    if (envelope.type === 'work_order.merge_pr') sends.push({ url, envelope });
+    return { ok: true, status: 202 };
+  });
   try {
     const store = storeModule.getStore();
     const now = new Date().toISOString();
@@ -568,6 +598,7 @@ test('L3 Decision Inbox approve fails closed when body.approvedHeadSha is omitte
       roomId: 'sm_l3_gate',
       dispatchedBySuperMasterSessionId: 'sm_l3_gate',
       riskTier: 'L3',
+      verificationPrecheck: passingStage1({ riskTier: 'L3' }),
       verificationStatus: 'escalated',
       escalationTier: 'needs_human_decision',
       pendingHumanApproval: true,
@@ -595,7 +626,7 @@ test('L3 Decision Inbox approve fails closed when body.approvedHeadSha is omitte
     });
     const saved = await store.createWorkOrder('sm_l3_gate', order);
     const cookie = auth.buildSessionCookie(auth.signSessionToken('owner_test'), { secure: false }).split(';')[0];
-    const res = await superMaster.handleSuperMasterWorkOrderDecision({
+    const approve = (approval = {}) => superMaster.handleSuperMasterWorkOrderDecision({
       params: { workOrderId: 'wo_l3_explicit_sha' },
       headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : '') },
       json: async () => ({
@@ -604,19 +635,30 @@ test('L3 Decision Inbox approve fails closed when body.approvedHeadSha is omitte
         idempotencyKey: 'dec_missing_sha_1',
         expectedUpdatedAt: saved.updatedAt,
         expectedDecisionVersion: 0,
-        note: 'approve without sha',
+        ...approval,
       }),
     }, { log() {}, warn() {}, error() {} });
+    const res = await approve();
     assert.equal(res.status, 409);
     assert.equal(res.jsonBody.code, 'APPROVAL_HEAD_REQUIRED');
     const after = await store.getWorkOrder('sm_l3_gate', 'wo_l3_explicit_sha');
     assert.equal(after.mergeState.status, 'awaiting_l3_approval');
     assert.equal(after.approvedHeadSha || '', '');
+    assert.deepEqual(sends, []);
+
+    const approved = await approve({ approvedHeadSha: SHA_A, idempotencyKey: 'dec_exact_sha' });
+    assert.equal(approved.status, 200);
+    assert.equal(approved.jsonBody.mergeDispatch?.dispatched, true);
+    assert.equal(sends.length, 1);
+    assert.match(new URL(sends[0].url).pathname, /\/users\/host%3Ahost-a\/:send$/);
+    assert.equal(sends[0].envelope.payload.approvedHeadSha, SHA_A);
   } finally {
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
     else process.env.HUB_SESSION_SECRET = prevSecret;
     if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
     else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevPubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = prevPubSub;
   }
 });
 
