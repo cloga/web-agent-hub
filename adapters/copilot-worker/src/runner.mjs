@@ -44,7 +44,9 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
-import { BUILTIN_GITHUB_MCP, resolveAskMcpScope, verifyBuiltinGitHubMcp } from './ask-mcp-scope.mjs';
+import {
+  BUILTIN_GITHUB_MCP, BUILTIN_MCP_NAMES, isBuiltinGitHubMcpName, resolveAskMcpScope, verifyBuiltinGitHubMcp,
+} from './ask-mcp-scope.mjs';
 import { parseCopilotVersion, compareCopilotVersion } from './copilotVersion.mjs';
 import { createMcpController, handleSdkMcpEvent, readDisabledMcpServers } from './mcp.mjs';
 import { extractToolDetail, sanitizeRelayText } from './sanitize.mjs';
@@ -1617,6 +1619,15 @@ export function createCopilotRunner({
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
       const readonly = execMode === 'readonly' || restrictedLocalEdit;
+      const readonlySuperMaster = ctx.isSuperMasterMain === true && !scoped && readonly && !isNoTools;
+      const githubDisabledInSettings = disabledMcpServers.some((name) => isBuiltinGitHubMcpName(name.toLowerCase()));
+      const builtinGitHubRead = scopedBuiltinGitHub
+        || (readonlySuperMaster && !effectiveDisableBuiltinMcps && !githubDisabledInSettings);
+      const sessionDisabledMcps = scoped ? mcpScope.disabledMcpServers : [...new Set([
+        ...disabledMcpServers,
+        ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
+          : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
+      ])];
       const sdkTools = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
         ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly')).map((spec) => ({
           name: spec.name,
@@ -1684,9 +1695,9 @@ export function createCopilotRunner({
           enableFileHooks: false,
           enableSessionStore: persistentScope,
           mcpServers: mcpScope.mcpServers,
-          disabledMcpServers: mcpScope.disabledMcpServers,
-          ...(scopedBuiltinGitHub ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
-        } : disabledMcpServers.length > 0 ? { disabledMcpServers } : {}),
+        } : {}),
+        ...(scoped || sessionDisabledMcps.length > 0 ? { disabledMcpServers: sessionDisabledMcps } : {}),
+        ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
         ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
         ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
         ...((readonly || isNoTools || interactiveWrap) ? {
@@ -1716,7 +1727,7 @@ export function createCopilotRunner({
                 return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
               }
               if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
-                if (isAsk) {
+                if (isAsk || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
                   logAndRecordDenial({
                     phase: 'pre_tool_use',
                     kind: 'pre_tool_use',

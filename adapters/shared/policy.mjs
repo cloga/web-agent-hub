@@ -53,6 +53,7 @@ export function isGitHubMcpTool(name) {
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
+  'list_repo_pull_requests',
   'ask_agents',
   'dispatch_task',
   'append_task',

@@ -33,6 +33,7 @@ const {
   loadGithubReadinessBindings,
   filterWorkspaceTreeForMember,
   resolveBoundedAskCapability,
+  ONLINE_TTL_MS,
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
 const {
@@ -1081,6 +1082,49 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       code: 'HUMAN_DECISION_UNAVAILABLE', retryWithSameKey: true,
     } };
   }
+}
+
+async function handleSuperMasterPullRequests(request) {
+  const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+  const store = getStore();
+  const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true });
+  if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(auth.superMasterSession.sessionRole)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'The PR snapshot is limited to the main Super Master session.' });
+  }
+
+  const params = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
+  const repo = normalizeRepo(params.get('repo'));
+  const state = params.get('state') ?? 'open';
+  const limit = params.get('limit') ?? '20';
+  const includeChecks = params.get('includeChecks') ?? 'true';
+  if (!repo || !['open', 'closed', 'all'].includes(state) || !/^[1-9]\d*$/.test(limit)
+    || !Number.isSafeInteger(Number(limit)) || !['true', 'false'].includes(includeChecks)) {
+    return respond(400, { ok: false, status: 'invalid_request', error: 'Expected a GitHub owner/repo, a valid PR state, a positive integer limit, and a boolean includeChecks.' });
+  }
+
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const onlineSince = Date.now() - ONLINE_TTL_MS;
+  if (!canMemberAccessAgentNode(auth.member, auth.superMasterSession.hostId, nodeMap.get(auth.superMasterSession.hostId))) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'The current member cannot access the Super Master host.' });
+  }
+  const accessible = [...hbMap.values()].some((hb) => {
+    const node = nodeMap.get(hb.hostId);
+    return (node || Date.parse(hb.lastSeenAt) >= onlineSince)
+      && canMemberAccessAgentNode(auth.member, hb.hostId, node)
+      && filterWorkspaceTreeForMember(hb.workspaceTree, auth.member, node).some((ws) => ws?.workspaceId
+        && typeof ws.path === 'string' && ws.path.trim()
+        && ['github.com', 'ssh.github.com'].includes(ws.git?.remoteHost)
+        && normalizeRepo(ws.git.repo) === repo);
+  });
+  if (!accessible) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'This repository is not registered in an accessible GitHub workspace.' });
+  }
+
+  const snapshot = await createGitHubIssueReader(repo).listPullRequests({
+    state, limit: Number(limit), includeChecks: includeChecks === 'true',
+  });
+  return respond(snapshot.ok ? 200 : snapshot.status === 'not_found' ? 404 : 503, snapshot);
 }
 
 async function handleSuperMasterDirectory(request) {
@@ -2387,6 +2431,13 @@ app.http('superMasterDirectory', {
   handler: handleSuperMasterDirectory,
 });
 
+app.http('superMasterPullRequests', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/pull-requests',
+  handler: handleSuperMasterPullRequests,
+});
+
 app.http('superMasterWorkOrders', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -2534,6 +2585,7 @@ module.exports = {
   handleSuperMasterReflection,
   handleSuperMasterPatrolPresets,
   handleSuperMasterDirectory,
+  handleSuperMasterPullRequests,
   handleSuperMasterWorkOrders,
   handleLedgerOrderIssue,
   handleLedgerIssueLookup,

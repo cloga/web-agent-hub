@@ -55,8 +55,8 @@ function runWithTimeout(promise, timeoutMs, label) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.91',
-  'copilot-cli': '0.2.93',
+  dsh: '0.2.92',
+  'copilot-cli': '0.2.94',
 });
 
 function parseSemverTuple(raw) {
