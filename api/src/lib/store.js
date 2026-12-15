@@ -25,6 +25,31 @@ function pendingTurnDigest(record) {
   return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
 
+function canReclaimUnsentTurn(existing, fence) {
+  return existing.retiredUnsent === true && fence.dispatchLeaseSeq > existing.dispatchLeaseSeq;
+}
+
+// Orders and sessions are in separate Table partitions. Pin the order version
+// without changing the ledger payload. The next writer must invalidate the
+// reading session's CAS first, or observe that the checkpoint already won.
+function wakeCheckpointGuard(session) {
+  return {
+    checkpointSessionId: session.sessionId,
+    checkpointLeaseHash: crypto.createHash('sha256')
+      .update(`${session.superMasterLease.token}:${session.runnerEpoch || 1}`).digest('hex'),
+  };
+}
+
+async function invalidateWakeCheckpoint(store, guard, replacement) {
+  if (guard.checkpointLeaseHash === replacement?.checkpointLeaseHash) return;
+  await store.mutateSession(guard.checkpointSessionId, (session) => {
+    const lease = session.superMasterLease;
+    if (!lease?.token || lease.checkpointInvalidated
+      || wakeCheckpointGuard(session).checkpointLeaseHash !== guard.checkpointLeaseHash) return { abort: true };
+    return { patch: { superMasterLease: { ...lease, checkpointInvalidated: true } } };
+  }, { preserveUpdatedAt: true });
+}
+
 function pendingLeaseCompare(existing, fence) {
   const exSeq = Number(existing?.dispatchLeaseSeq || 0);
   const fSeq = Number(fence?.dispatchLeaseSeq || 0);
@@ -1017,6 +1042,7 @@ class MemoryStore {
     this.shares = new Map();
     this.workOrders = new Map();
     this._workOrderVersions = new Map();
+    this._wakeCheckpointGuards = new Map();
     this.workOrderIssueLinks = new Map();
     this.workOrderDispatches = new Map();
     this.bulkResolveRequests = new Map();
@@ -1142,7 +1168,9 @@ class MemoryStore {
       const current = bucket.get(safeTurnId);
       if (current) {
         const cmp = pendingLeaseCompare(current, fence);
-        if (current.ackedAt) return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+        if (current.ackedAt && !canReclaimUnsentTurn(current, fence)) {
+          return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+        }
         if (cmp > 0) return null;
         if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);
       }
@@ -1180,7 +1208,7 @@ class MemoryStore {
     return record && !record.ackedAt && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
   }
 
-  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent = false } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
     if (!safeHostId || !safeTurnId) return false;
@@ -1198,6 +1226,7 @@ class MemoryStore {
         ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
         ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
         ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+        ...(retireUnsent && expectedDigest ? { retiredUnsent: true } : {}),
         ackedAt: new Date().toISOString(),
       });
       return true;
@@ -1417,9 +1446,17 @@ class MemoryStore {
       roomMap = new Map();
       this.workOrders.set(rid, roomMap);
     }
+    const key = `${rid}:${wid}`;
     if (ifAbsent && roomMap.has(wid)) return null;
+    const guard = this._wakeCheckpointGuards.get(key);
+    if (guard) {
+      await invalidateWakeCheckpoint(this, guard);
+      if (this._wakeCheckpointGuards.get(key) !== guard) throw new Error('Concurrent work order replacement conflict.');
+    }
     if (executor && !this._commitExecutor(rid, wid, executor)) return null;
     roomMap.set(wid, JSON.parse(JSON.stringify(record)));
+    this._wakeCheckpointGuards.delete(key);
+    this._workOrderVersions.set(key, (this._workOrderVersions.get(key) || 0) + 1);
     this._bumpLedgerRevision();
     return JSON.parse(JSON.stringify(record));
   }
@@ -1703,13 +1740,20 @@ class MemoryStore {
       const existing = roomMap ? roomMap.get(wid) : null;
       if (!existing) return { workOrder: null, result: null };
       const ver = this._workOrderVersions.get(key) || 0;
+      const guard = this._wakeCheckpointGuards.get(key);
       const snapshot = JSON.parse(JSON.stringify(existing));
       const outcome = await mutator(snapshot);
       if (!outcome || outcome.abort) {
         return { workOrder: JSON.parse(JSON.stringify(existing)), result: outcome ? outcome.result : null };
       }
+      if (guard) await invalidateWakeCheckpoint(this, guard, outcome.checkpointGuard);
       if ((this._workOrderVersions.get(key) || 0) !== ver) {
         continue;
+      }
+      if (outcome.checkpointGuard) {
+        this._wakeCheckpointGuards.set(key, outcome.checkpointGuard);
+        this._workOrderVersions.set(key, ver + 1);
+        return { workOrder: snapshot, result: outcome.result };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
@@ -1717,6 +1761,7 @@ class MemoryStore {
         return { workOrder: structuredClone(existing), result: { staleExecutor: true } };
       }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
+      this._wakeCheckpointGuards.delete(key);
       this._workOrderVersions.set(key, ver + 1);
       this._bumpLedgerRevision();
       return { workOrder: JSON.parse(JSON.stringify(updated)), result: outcome.result !== undefined ? outcome.result : null };
@@ -2754,7 +2799,7 @@ class AzureStorageStore {
       }
       if (leaseExpired()) break;
       if (existing) {
-        if (existing.ackedAt) break;
+        if (existing.ackedAt && !canReclaimUnsentTurn(existing, fence)) break;
         const cmp = pendingLeaseCompare(existing, fence);
         if (cmp > 0) break;
         if (cmp === 0 && Date.parse(existing.expiresAt) > Date.now()) {
@@ -2905,7 +2950,7 @@ class AzureStorageStore {
     return this._readPendingTurnEntity(entity);
   }
 
-  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent = false } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
@@ -2935,6 +2980,7 @@ class AzureStorageStore {
           ...(Number(existing.dispatchLeaseUntil || 0) > 0 ? { dispatchLeaseUntil: Number(existing.dispatchLeaseUntil) } : {}),
           ...(Number(existing.dispatchLeaseSeq || 0) > 0 ? { dispatchLeaseSeq: Number(existing.dispatchLeaseSeq) } : {}),
           ...(existing.dispatchLeaseToken ? { dispatchLeaseToken: String(existing.dispatchLeaseToken) } : {}),
+          ...(retireUnsent && expectedDigest ? { retiredUnsent: true } : {}),
           ackedAt: new Date().toISOString(),
         };
         try {
@@ -3305,25 +3351,30 @@ class AzureStorageStore {
       updatedAt: now,
       ...await this._packWorkOrderPayload(record),
     };
-    if (executor || ifAbsent) {
-      try {
-        if (executor) {
-          if (await this._commitExecutor(rid, executor, ['create', entity])) {
-            this._bumpLedgerRevision();
-            return record;
-          }
-        } else {
-          await this.sessionsTable.createEntity(entity);
-          this._bumpLedgerRevision();
-          return record;
-        }
-      } catch (error) {
-        if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
-      }
+    const discard = async () => {
       if (entity.payloadBlobKey) await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists();
       return null;
+    };
+    try {
+      if (executor) {
+        if (!await this._commitExecutor(rid, executor, ['create', entity])) return discard();
+      } else await this.sessionsTable.createEntity(entity);
+    } catch (error) {
+      if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
+      if (executor || ifAbsent) return discard();
+      // An unconditional upsert could erase a concurrent checkpoint reservation.
+      let writing = false;
+      try {
+        const prior = await this.sessionsTable.getEntity(entity.partitionKey, wid);
+        if (!prior.etag || prior.etag === '*') throw new Error('Work order replacement requires a storage ETag.');
+        if (prior.checkpointSessionId) await invalidateWakeCheckpoint(this, prior);
+        writing = true;
+        await this.sessionsTable.updateEntity(entity, 'Replace', { etag: prior.etag });
+      } catch (conflict) {
+        if (!writing || [404, 412].includes(conflict.statusCode)) await discard();
+        throw conflict;
+      }
     }
-    await this.sessionsTable.upsertEntity(entity, 'Replace');
     this._bumpLedgerRevision();
     return record;
   }
@@ -3883,6 +3934,18 @@ class AzureStorageStore {
       const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
       if (!outcome || outcome.abort) {
         return { workOrder: existing, result: outcome ? outcome.result : null };
+      }
+      if (entity.checkpointSessionId) await invalidateWakeCheckpoint(this, entity, outcome.checkpointGuard);
+      if (outcome.checkpointGuard) {
+        if (!entity.etag || entity.etag === '*') throw new Error('A checkpoint reservation requires a storage ETag.');
+        try {
+          await this.sessionsTable.updateEntity({ partitionKey: pk, rowKey: wid, ...outcome.checkpointGuard },
+            'Merge', { etag: entity.etag });
+          return { workOrder: existing, result: outcome.result };
+        } catch (error) {
+          if (error.statusCode === 412) continue;
+          throw error;
+        }
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
@@ -4968,6 +5031,7 @@ module.exports = {
   sanitizeHostCapabilities,
   sanitizeHostProbes,
   pendingTurnDigest,
+  wakeCheckpointGuard,
   ALLOWED_MIME_TYPES,
   EXTENSION_TO_MIME,
   sanitizeRelativePath,

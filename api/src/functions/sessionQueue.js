@@ -32,7 +32,9 @@ const {
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
   isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
-const { prepareSuperMasterHandover, checkpointPendingWakes, runnerTransitionPatch } = require('../lib/superMasterSessions');
+const {
+  prepareSuperMasterHandover, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch,
+} = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
@@ -206,7 +208,7 @@ function serviceFor(store, overrides = {}) {
       if (!canMemberAccessSession(member, session, nodeMap.get(hostId) || null, nodeMap)) return null;
       const pending = await checkpointPendingWakes(store, session, member, nodeMap, retireTurnId);
       if (!pending) return null;
-      const transition = await runnerTransitionPatch(store, session, session, member, nodeMap, history.messages);
+      const transition = await runnerTransitionPatch(store, session, session, member, nodeMap, history.messages, { pending });
       return session.superMasterLease.expiresAt > Date.now() ? { transition, pending } : null;
     },
     prepareNativeWakeReplay: async (session, member, source, wake, turnId) => {
@@ -322,6 +324,11 @@ async function filterQueuePendingTurns(store, records) {
   const allowed = [];
   for (const record of records) {
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    const retired = checkpointRetirement(session, record);
+    if (retired) {
+      await retireCheckpointWakes(store, record.hostId, [retired]);
+      continue;
+    }
     if (session?.isSuperMaster && record.turnId?.startsWith('t_verify_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
       const meta = source?.superMasterVerificationMeta;

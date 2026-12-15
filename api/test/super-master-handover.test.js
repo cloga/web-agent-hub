@@ -19,7 +19,7 @@ const {
 const {
   handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleListMessages, handleStopSession,
-  triggerSuperMasterWorkOrderVerification,
+  dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
 const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
@@ -934,6 +934,134 @@ test('native context: delayed wake activation cannot restore a checkpointed runn
   assert.equal(retried.followupHook.wakeAttempts, 1);
   assert.equal((await store.getPendingTurn('a', retried.followupHook.wakeTurnId)).envelope.payload.runnerEpoch, 2);
 });
+
+test('native context: a delayed user preparation rebuilds on the checkpointed runner without duplicating the message', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, rollover, sent } = await fixture(t);
+  const { orders: [order], wakeOptions, pending } = await prepareHiddenWake(store, { interrupt: true });
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (...args) => {
+    const message = await append(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+    return message;
+  }, { times: 1 });
+
+  const user = await submit('Save this once');
+  assert.equal(user.status, 202);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [2, 2]);
+  assert.equal(starts[1].turnId, user.jsonBody.turnId);
+  assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user').map((m) => m.messageId),
+    [user.jsonBody.message.messageId]);
+  assert.deepEqual((await store.getSession('sm')).activeRunner, { hostId: 'a', runnerEpoch: 2 });
+  const retry = await store.getPendingTurn('a', pending.turnId);
+  assert.deepEqual(await filterQueuePendingTurns(store, [retry]), [retry]);
+});
+
+test('native context: an expired enqueue cannot overwrite the polling-only retry of the same attempt', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const send = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let replacement;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    // The write committed but the response was lost. The sender retries after takeover.
+    const interrupted = await enqueue(...args);
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    assert.equal(await store.getPendingTurn('a', interrupted.turnId), null);
+    const retry = await send();
+    assert.equal(retry.followupHook.wakeAttempts, 1);
+    replacement = await store.getPendingTurn('a', interrupted.turnId);
+    assert.equal(replacement.envelope.payload.runnerEpoch, 2);
+    return enqueue(...args);
+  }, { times: 1 });
+  await send();
+  assert.deepEqual(await store.getPendingTurn('a', replacement.turnId), replacement);
+  assert.deepEqual(await filterQueuePendingTurns(store, [replacement]), [replacement]);
+});
+
+test('native context: a losing activation cannot unregister the winner after its host ACK', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover, reply } = await fixture(t);
+  const { orders: [order], wakeOptions, pending } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await rollover()).status, 201);
+  const send = () => wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  const mutate = store.mutateSession.bind(store);
+  let takenOver = false;
+  t.mock.method(store, 'mutateSession', async (...args) => {
+    const outcome = await mutate(...args);
+    if (!takenOver && outcome.session?.superMasterActiveTurns?.[pending.turnId]) {
+      takenOver = true;
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      const winner = await send();
+      assert.equal(winner.followupHook.status, 'enqueued');
+      const record = await store.getPendingTurn('a', pending.turnId);
+      assert.deepEqual(await filterQueuePendingTurns(store, [record]), [record]);
+      assert.equal((await ackWake(pending.turnId)).jsonBody.acked, true);
+    }
+    return outcome;
+  });
+  await send();
+  assert.ok(takenOver);
+  assert.equal((await reply(pending.turnId)).status, 201);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 1);
+});
+
+for (const retryVia of ['poll', 'Continue']) {
+  test(`native context: ${retryVia} retries a failed retirement ACK before TTL, independently of patrol`, async (t) => {
+    const { store, submit, reply, sent, headers } = await fixture(t);
+    const user = (await submit('Recover now')).jsonBody;
+    const { pending } = await prepareHiddenWake(store, { interrupt: true });
+    const ack = store.ackPendingTurn.bind(store);
+    let attempts = 0;
+    t.mock.method(store, 'ackPendingTurn', async (hostId, turnId, options) => {
+      if (turnId === pending.turnId && ++attempts === 1) throw new Error('Temporary storage outage');
+      return ack(hostId, turnId, options);
+    });
+    const reject = (id) => reply(id, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+    assert.equal((await reject(user.turnId)).jsonBody.nativeContextReplayed, true);
+    const replay = sent.filter((event) => event.type === 'turn.start').at(-1);
+    await reject(replay.turnId);
+    assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, replay.turnId);
+    if (retryVia === 'poll') {
+      assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+      assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    }
+    const result = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers,
+      { sessionId: 'sm' }), { operation: 'RECOVER' });
+    assert.equal(result.status, 200);
+    assert.equal(attempts, 2);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.deepEqual(sent.filter((event) => event.type === 'turn.start').map((event) => event.payload.runnerEpoch), [1, 2, 3]);
+  });
+}
+
+for (const change of ['new claim', 'pending merge receipt']) {
+  test(`native context: a ${change} before the idle heartbeat invalidates checkpoint eligibility`, async (t) => {
+    const { store, rollover } = await fixture(t);
+    const precondition = { kind: 'pr_merged', repo: 'example/project', prNumber: 7 };
+    const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true, precondition });
+    await store.upsertHost({ hostId: 'a', busy: true, activeTurnsCount: 1 });
+    const getHost = store.getHost.bind(store);
+    t.mock.method(store, 'getHost', async (id) => {
+      await store.mutateWorkOrder('sm', order.workOrderId, (latest) => ({ patch: change === 'new claim'
+        ? { followupHook: { ...latest.followupHook, wakeLeaseUntil: Date.now() + FOLLOWUP_LEASE_MS } }
+        : { verificationStrategy: 'hub_unified_premerge', mergeState: { ...precondition, status: 'merging' } } }));
+      await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+      return getHost(id);
+    }, { times: 1 });
+    assert.equal((await rollover()).status, 409);
+    assert.equal((await store.getSession('sm')).runnerEpoch || 1, 1);
+    assert.deepEqual(await store.getPendingTurn('a', pending.turnId), pending);
+  });
+}
 
 test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {
   const { store, reply, submit, rollover, sent } = await fixture(t);

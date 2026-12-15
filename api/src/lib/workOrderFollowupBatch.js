@@ -473,6 +473,7 @@ async function dispatchBatchBucket({
     for (const order of claimedOrders) {
       await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
         cur.followupHook?.wakeLeaseUntil === leaseUntil && cur.followupHook.followupId === order.followupHook.followupId
+          && cur.followupHook.wakeLeaseSeq === order.followupHook.wakeLeaseSeq
           && cur.followupHook.wakeEventKey === order.followupHook.wakeEventKey
           ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
           : { abort: true }

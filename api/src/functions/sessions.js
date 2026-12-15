@@ -3076,6 +3076,7 @@ async function submitDirectTurn({
 }) {
   const sessionId = session.sessionId;
   let history = session.isSuperMaster ? (await store.listMessagePage(sessionId, { limit: 80 })).messages : [];
+  if (options.preparedUserMessage) history = history.filter((m) => m.messageId !== options.preparedUserMessage.messageId);
   let compactNotice = null;
   if (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE) {
     const compacted = await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history });
@@ -3097,7 +3098,7 @@ async function submitDirectTurn({
   if (options.nativeReplayMessageId && (!isInteractiveSuperMasterSession(session) || replaySource?.role !== 'user' || replaySource.hidden)) {
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
-  const userMessage = replaySource || await store.appendMessage(sessionId, {
+  const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
     ...messageIdentity,
     turnId,
     role: 'user',
@@ -3222,7 +3223,25 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting);
+    const registered = await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, {
+      reasoning: superMasterReasoningRouting, preparationOwner: options.preparationOwner,
+    });
+    if (!registered) {
+      // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
+      const { QueueError } = require('../lib/sessionQueue');
+      const current = await store.getSession(sessionId);
+      if (options.preparedUserMessage || !options.preparationOwner
+        || current?.queueDispatch?.leaseOwner !== options.preparationOwner || current.queueDispatch.turnId !== turnId) {
+        throw new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+      }
+      const retried = await submitTurnForMember(store, current, member, body, {
+        ...options, superMasterLeaseToken: '', preparedUserMessage: userMessage,
+      });
+      if (retried.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+        throw new QueueError(409, 'Super Master is busy; the saved message is retained for retry.');
+      }
+      return retried;
+    }
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,

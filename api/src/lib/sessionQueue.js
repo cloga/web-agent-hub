@@ -721,7 +721,8 @@ function createQueueService({
             },
           } : {}),
           dispatch: async (_store, hostId, envelope) => {
-            const bindingSession = (session.kind !== 'room' && hostId !== session.hostId)
+            const bindingSession = (session.kind !== 'room' && (hostId !== session.hostId
+              || (session.isSuperMaster && envelope.payload.runnerEpoch !== runnerEpoch(session))))
               ? ((await store.getSession(sessionId)) || session)
               : session;
             const bound = await bindWorkOrderTurn(store, bindingSession, hostId, envelope);
