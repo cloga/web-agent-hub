@@ -830,7 +830,7 @@ async function isUnactivatedFollowup(store, session, member, nodeMap, record) {
     || !Number.isSafeInteger(hook.wakeAttempts) || hook.wakeAttempts < 0
     || hook.wakeTurnId === turnId || hook.wakeMessageId === source.messageId
     || hook.auditTrail?.some((event) => event.turnId === turnId)
-    || isOrderStoppedOrSuperseded(order) || shouldDeferToLeadTriage(order)) return false;
+    || !isCurrentFollowupClaim(order, hook, Date.now())) return false;
   // A rearmed hook can still name the previous delivery. Only its exact next
   // attempt is pre-activation; fallback backoff delays retry, not a checkpoint.
   if (wakeAttempt !== hook.wakeAttempts + 1 || wakeAttempt > (hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) return false;

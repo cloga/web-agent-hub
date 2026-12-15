@@ -661,7 +661,9 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
   assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
 }
 
-async function prepareHiddenWake(store, { batch = false, interrupt = false, previousAttempts = 0 } = {}) {
+async function prepareHiddenWake(store, {
+  batch = false, interrupt = false, previousAttempts = 0, precondition = { kind: 'verified' },
+} = {}) {
   const wakeOptions = {
     store,
     authorizeRunner: async () => true,
@@ -684,7 +686,7 @@ async function prepareHiddenWake(store, { batch = false, interrupt = false, prev
       configSnapshot: { projectRepo: { repo: 'example/project' } },
     });
     const reg = await registerWorkOrderFollowup(store, 'sm', id, {
-      precondition: { kind: 'verified' }, nextGoal: 'Reconcile the delivery',
+      precondition, nextGoal: 'Reconcile the delivery',
       ownerSuperMasterSessionId: 'sm', ownerMemberId: 'owner', wakeOnTerminal: batch,
       nowMs: Date.now() - 70_000,
     });
@@ -840,6 +842,17 @@ test('native context: live leases, uncertain follow-ups and unrelated pending de
   assert.ok(await store.getPendingTurn('a', pending.turnId));
   await store.ackPendingTurn('a', 'unrelated');
   assert.equal(await compact(), 201);
+});
+
+test('native context: a pending merge receipt prevents retiring an interrupted PR follow-up', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const precondition = { kind: 'pr_merged', repo: 'example/project', prNumber: 7 };
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true, precondition });
+  await store.mutateWorkOrder('sm', order.workOrderId, () => ({ patch: {
+    verificationStrategy: 'hub_unified_premerge', mergeState: { ...precondition, status: 'merging' },
+  } }));
+  assert.equal((await rollover()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
 });
 
 test('native context: checkpoint cleanup preserves a mismatched epoch, source or persisted wake receipt', async (t) => {
