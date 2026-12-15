@@ -164,4 +164,18 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
   assert.equal(doneEvt.payload.totalCount, persisted[0].toolCallCount);
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
+  assert.equal(persisted[0].toolEvents, undefined, 'visible/super-master completions retain their prior contract');
+
+  runner.runTurn = async ({ onTool }) => {
+    onTool('Reading', { id: 'opaque-id', phase: 'start', name: 'read', at: 1000, args: 'PRIVATE_INPUT' });
+    onTool('Read done', { id: 'opaque-id', phase: 'finish', name: 'read', at: 1030, success: true, result: 'PRIVATE_OUTPUT' });
+    return { text: '' };
+  };
+  await bridge._runTurn({ sessionId: 'direct', turnId: 't-empty', payload: {
+    prompt: 'Check', member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' },
+  } });
+  assert.equal(persisted[1].content, '');
+  assert.equal(persisted[1].toolCallCount, 1);
+  assert.deepEqual(persisted[1].toolEvents, [{ ordinal: 1, revision: 2, label: 'read', status: 'success', at: 1000, durationMs: 30 }]);
+  assert.equal(published.find((e) => e.type === 'turn.done' && e.turnId === 't-empty').payload.length, 0);
 });

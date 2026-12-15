@@ -65,6 +65,20 @@ test('models: validates model IDs and blocks CLI flag injection', () => {
   assert.ok(DEFAULT_COPILOT_MODELS.includes('auto'));
 });
 
+test('history: relay the authored user field, never the transformed model input', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-user-origin-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'session');
+  fs.mkdirSync(dir);
+  // Even a byte-identical copy of a real host template can be authored content.
+  const content = annotateAzurePrompt('Explain this example:', { profileId: 'default' }, { homeDir: root });
+  const transformedContent = annotateGitHubPrompt(content, { profileId: 'default' }, { homeDir: root, env: {} });
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({ type: 'user.message', data: { content, transformedContent } }));
+  const [message] = readCopilotSessionHistory('session', { sessionStateRoot: root });
+  assert.equal(message.content, content);
+  assert.equal(message.hostTaskContextChecked, true, 'the browser must not reinterpret a capped display field as model input');
+});
+
 test('sessions: discovers local sessions, detects busy locks with fail-closed idle check, and redacts history', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-worker-sessions-'));
   try {
@@ -3437,6 +3451,4 @@ test('copilot-worker watcher suppresses intermediate events.jsonl mirroring whil
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
-
-
 

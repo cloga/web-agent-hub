@@ -5081,8 +5081,9 @@ export class WebAgentHubBridge {
       if (activeTurnEntry.reaped) return;
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
+      const runnerText = result?.text || fullText;
       const finalText = [
-        result?.text || fullText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
+        runnerText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
         interactiveWrap?.handoffStatus,
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
@@ -5133,6 +5134,9 @@ export class WebAgentHubBridge {
         ? null
         : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
       const toolTrace = activeState.trace.summary();
+      const directToolOnly = !payload.isRoom && !isSuperMasterTurn && !interactiveWrap?.requested
+        && !interactiveWrap?.handoffStatus && !String(runnerText || '').trim() && !outputAttachments.length && toolTrace.totalCount > 0;
+      const completionText = directToolOnly ? '' : finalText;
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
         durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
@@ -5159,13 +5163,15 @@ export class WebAgentHubBridge {
         role: 'assistant',
         ...(!waiting
           ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
-        content: finalText,
-        ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(finalText)
+        content: completionText,
+        ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(completionText)
           ? { deliveryEvidence } : {}),
         attachments: outputAttachments,
         durationMs,
         ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
         ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
+        // Snapshot rows contain only bounded display metadata, never tool inputs or outputs.
+        ...(directToolOnly ? { toolEvents: activeState.trace.snapshot().tools } : {}),
         turnTelemetry,
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -5183,7 +5189,7 @@ export class WebAgentHubBridge {
         return;
       }
       this.publishToSession(sessionId, 'turn.done', turnId, {
-        length: finalText.length,
+        length: completionText.length,
         attachments: outputAttachments,
         durationMs,
         ...toolTrace,

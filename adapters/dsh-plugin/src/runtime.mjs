@@ -95,6 +95,7 @@ export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
             messageId: String(ev.data.id || `u_${out.length}`),
             role: 'user',
             content: text,
+            hostTaskContextChecked: true,
             createdAt: ev.time ? new Date(ev.time).toISOString() : '',
           });
         }
@@ -1211,6 +1212,7 @@ export function startRuntime(ctx, opts = {}) {
               messageId: String(event.data.id || `app_u_${Date.now()}`),
               role: 'user',
               content: text,
+              hostTaskContextChecked: true,
               createdAt: event.time ? new Date(event.time).toISOString() : new Date().toISOString(),
             },
           });
