@@ -15,6 +15,25 @@ function appendTarget(order, append) {
   return { hostId, sessionId: append.execSessionId || order.nodes?.[hostId]?.execSessionId };
 }
 
+function promoteQueuedAppend(order, appends, hostId, sessionId, startedAt) {
+  const sameExecution = (append) => {
+    const target = appendTarget(order, append);
+    return target.hostId === hostId && target.sessionId === sessionId;
+  };
+  const running = appends.find((append) => append?.status === 'running' && sameExecution(append));
+  if (running) return running;
+  const index = appends.findIndex((append) => append?.status === 'queued' && sameExecution(append));
+  if (index < 0) return null;
+  const queued = appends[index];
+  // Older append requests saved the requester but no durable dispatch intent.
+  const promoted = {
+    ...queued, status: 'running', startedAt: queued.startedAt || startedAt,
+    ...(!queued.dispatchStatus && queued.requestedBy?.memberId ? { dispatchStatus: 'pending' } : {}),
+  };
+  appends[index] = promoted;
+  return promoted;
+}
+
 function reserveAppendRecovery(order, append, attempt, reason, nowMs) {
   const { hostId } = appendTarget(order, append);
   const key = JSON.stringify([order.roomId, order.workOrderId, append.appendId, attempt]);
@@ -243,13 +262,8 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
     seenDeliveryEventIds: trustedState.seenEventIds, ...(isolatedFailure ? { isolatedFailure: true } : {}),
   };
 
-  const sameExecution = (a) => a && appendTarget(order, a).sessionId === sessionId;
-  const queued = appends.findIndex((a) => sameExecution(a) && a.status === 'queued');
-  let running = appends.find((a) => sameExecution(a) && a.status === 'running');
-  if (queued >= 0 && !running && (!targetAppend.execSessionId || node.status !== 'running')) {
-    running = { ...appends[queued], status: 'running', startedAt: appends[queued].startedAt || message.createdAt };
-    appends[queued] = running;
-  }
+  const running = (!targetAppend.execSessionId || node.status !== 'running')
+    ? promoteQueuedAppend(order, appends, hostId, sessionId, message.createdAt) : null;
   // Rows dispatched before append identity was stored still encode the active turn on the node.
   if (!targetAppend.execSessionId && !isolatedFailure) {
     const legacyRunner = running && !running.execSessionId ? running : null;
@@ -286,6 +300,6 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, reserveAppendRecovery,
+  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, promoteQueuedAppend, reserveAppendRecovery,
   settleAppend, verifiedDelivery, workOrderTurnFields,
 };
