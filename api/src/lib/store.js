@@ -3472,7 +3472,9 @@ class AzureStorageStore {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
-        if (summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) summary.legacyInboxSummary = true;
+        if (allowBlobRead && summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) {
+          summary.legacyInboxSummary = true;
+        }
         return summary;
       } catch {}
     }
