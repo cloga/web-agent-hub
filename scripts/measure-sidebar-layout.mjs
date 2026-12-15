@@ -310,6 +310,23 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           document.documentElement.style.setProperty('--sidebar-width', '288px');
           return result;
         })()`);
+        await send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
+        metrics.narrowDesktop = await evaluate(`(() => {
+          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const title = item.querySelector('.tree-session-title').getBoundingClientRect();
+          const star = item.querySelector('.favorite-star').getBoundingClientRect();
+          const actions = item.querySelector('.tree-session-actions');
+          const box = actions.getBoundingClientRect();
+          const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
+            || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
+          return {
+            titleWidth: title.width,
+            clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
+            starClear: separate(star, title) && separate(star, box),
+            starAlignedWithActions: Math.abs(star.top - box.top) <= 1,
+          };
+        })()`);
+        await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: touch });
       }
       await evaluate(`document.querySelector('.session-list').scrollTop = 0`);
       if (artifactDir) {

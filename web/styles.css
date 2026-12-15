@@ -2900,7 +2900,7 @@ body.is-resizing-sidebar {
   right: 27px;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) and (min-width: 769px) {
   @container (min-width: 210px) {
     .has-favorite-star .tree-session-row {
       grid-template-columns: 12px minmax(0, 1fr) 48px;

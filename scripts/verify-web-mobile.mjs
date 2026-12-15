@@ -574,6 +574,12 @@ if (!staticOnly) {
       assert.equal(layout.wideSingleRow.clearOfTitle, true, `${label} wide 340px: actions must not cover title.`);
       assert.equal(layout.wideSingleRow.starClear, true, `${label} wide 340px: star must not cover title or actions.`);
     }
+    if (layout.narrowDesktop) {
+      assert.ok(layout.narrowDesktop.titleWidth >= 110, `${label} narrow desktop 768px: title must retain >= 110px (${layout.narrowDesktop.titleWidth}px).`);
+      assert.equal(layout.narrowDesktop.clearOfTitle, true, `${label} narrow desktop 768px: actions must not cover title.`);
+      assert.equal(layout.narrowDesktop.starClear, true, `${label} narrow desktop 768px: star must not cover title or actions.`);
+      assert.equal(layout.narrowDesktop.starAlignedWithActions, true, `${label} narrow desktop 768px: star must align vertically with actions.`);
+    }
     assert.equal(layout.tooltips, true, `${label}: Agent, workspace, Session and room titles need full tooltips.`);
     assert.equal(layout.idleActions, layout.touch ? '1' : '0', `${label}: touch actions must not depend on hover.`);
     assert.equal(layout.hoverActions, '1', `${label}: hover actions must be visible.`);
