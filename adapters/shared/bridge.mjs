@@ -33,6 +33,12 @@ import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQue
 import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 
+function mainWorkOrderReceiptFields(binding, turnId) {
+  return binding.workOrderId && !binding.workOrderAppendId
+    ? { messageId: `m_wm_${crypto.createHash('sha256').update(turnId).digest('hex').slice(0, 40)}` }
+    : {};
+}
+
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
@@ -1135,6 +1141,7 @@ export class WebAgentHubBridge {
           externalSessionId,
           timedOut: true,
           durationMs,
+          deliveryBinding: entry.deliveryBinding,
         }).catch(() => {});
         const finalizeReapedSession = () => {
           this._reapingSessionLocks.delete(queueKey);
@@ -1985,6 +1992,7 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'turn.cancel') {
+      if (fromHub && env.hostId === this.hostId && env.payload?.reason === 'work_order_stop') this._markTurnSeen(env.turnId);
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
         active.cancel();
@@ -4522,7 +4530,7 @@ export class WebAgentHubBridge {
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs,
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
-    deliveryState = '', deliveryBinding = null,
+    deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -4535,14 +4543,15 @@ export class WebAgentHubBridge {
     const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
+      ...mainWorkOrderReceiptFields(deliveryBinding, turnId),
       turnId,
       role: 'system',
       status: 'failed',
       error: safeMsg,
       content: progress ? tail + suffix : warning,
       timedOut: Boolean(timedOut),
-      ...(deliveryState ? { deliveryState } : {}),
-      ...(deliveryBinding && Object.keys(deliveryBinding).length > 0 ? { deliveryBinding } : {}),
+      deliveryState: timedOut ? 'timed_out' : 'failed_or_timed_out',
+      deliveryBinding,
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
@@ -4640,6 +4649,18 @@ export class WebAgentHubBridge {
 
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
+    const deliveryBinding = normalizeDeliveryBinding({
+      workOrderId: payload.workOrderId,
+      workOrderAppendId: payload.workOrderAppendId,
+      roomId: payload.workOrderRoomId,
+      sessionId,
+      turnId,
+      repo: payload.projectRepo?.repo || payload.repo,
+      prNumber: payload.prNumber,
+      headSha: payload.headSha,
+      deliveryKey: payload.deliveryKey,
+      criteriaDigest: payload.criteriaDigest,
+    });
     const { interactiveWrap } = activeState;
     const queuedAt = activeState.acceptsQueuePressure ? Date.parse(payload.queuedAt) : NaN;
     const interactiveTelemetry = (durationMs) => interactiveWrap ? {
@@ -4686,6 +4707,7 @@ export class WebAgentHubBridge {
       if (payload.reportFailureToHub) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           turnTelemetry: interactiveTelemetry(Date.now() - activeState.startedAt),
+          deliveryBinding,
         });
       }
       return;
@@ -4715,6 +4737,7 @@ export class WebAgentHubBridge {
       sessionId,
       participantId,
       member,
+      deliveryBinding,
       interactiveWrap,
       acceptsQueuePressure: activeState.acceptsQueuePressure,
       cancel: cancelTurn,
@@ -4850,17 +4873,6 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
-      const deliveryBinding = normalizeDeliveryBinding({
-        workOrderId: payload.workOrderId,
-        roomId: payload.workOrderRoomId,
-        sessionId,
-        turnId,
-        repo: payload.projectRepo?.repo || payload.repo,
-        prNumber: payload.prNumber,
-        headSha: payload.headSha,
-        deliveryKey: payload.deliveryKey,
-        criteriaDigest: payload.criteriaDigest,
-      });
       const deliveryLifecycleTracker = createDeliveryLifecycleTracker({
         binding: deliveryBinding,
         onPersistWait: async (waitPayload) => {
@@ -4868,7 +4880,6 @@ export class WebAgentHubBridge {
           await this._persistMessageWithRetry(sessionId, {
             turnId,
             role: 'assistant',
-            status: 'completed',
             content: waitPayload.content,
             deliveryState: 'in_flight',
             backgroundWait: waitPayload.backgroundWait,
@@ -4880,7 +4891,6 @@ export class WebAgentHubBridge {
           });
         },
       });
-      activeState.deliveryLifecycleTracker = deliveryLifecycleTracker;
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
@@ -5056,13 +5066,14 @@ export class WebAgentHubBridge {
         const items = Array.isArray(result.deliveryLifecycle) ? result.deliveryLifecycle : [result.deliveryLifecycle];
         for (const item of items) deliveryLifecycleTracker.observe(item);
       }
-      const deliveryFields = (deliveryBinding.workOrderId || deliveryLifecycleTracker.hasAuthoritativeEvents())
-        ? deliveryLifecycleTracker.buildTerminalDeliveryFields()
-        : {};
+      const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
+      const waiting = deliveryFields.deliveryState === 'in_flight';
       await this._persistMessageWithRetry(sessionId, {
+        ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
         turnId,
         role: 'assistant',
-        ...(deliveryFields.deliveryState === 'has_result' ? { status: 'completed' } : {}),
+        ...(!waiting
+          ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
         content: finalText,
         attachments: outputAttachments,
         durationMs,
@@ -5080,6 +5091,10 @@ export class WebAgentHubBridge {
         ...deliveryFields,
       });
 
+      if (waiting) {
+        this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
+        return;
+      }
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: finalText.length,
         attachments: outputAttachments,
@@ -5121,9 +5136,6 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
-        const failDeliveryFields = activeState?.deliveryLifecycleTracker?.binding?.workOrderId
-          ? activeState.deliveryLifecycleTracker.buildTerminalDeliveryFields({ failed: true, timedOut })
-          : {};
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           partialText,
           externalSessionId: effectiveExternalSessionId,
@@ -5133,7 +5145,7 @@ export class WebAgentHubBridge {
           zeroSideEffect,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
-          ...failDeliveryFields,
+          deliveryBinding,
         });
       }
     } finally {

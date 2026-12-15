@@ -50,6 +50,22 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    Verifier audit sessions reject queue writes and shared submission/recovery.
    Committed outbox retries revalidate the saved author and target permissions.
 
+Work-order starts carry the order ID, room ID, frozen project repository and, for
+a ledger-assigned append, its append ID. Queue recovery and pending-turn polling
+restore missing legacy fields from the execution session and ledger, not the
+prompt. Only the current running primary turn or an active append may be
+dispatched; stopping the order retires its pending deliveries. Transport replay
+retains the assigned turn ID; use work-order retry or append after a settled
+interruption instead of creating a new chat recovery turn.
+
+Both adapters report explicit terminal state and turn binding on completion or
+failure. Each primary turn has an insert-only terminal receipt, so retries and
+heartbeat replay use the original outcome and resolved PR candidate. A runner
+that returns while background work is pending ends local streaming, not the
+work-order turn; idle recovery honors the ledger's wait deadline. Legacy
+assistant completions remain supported; neither a receipt nor a wait replaces
+independent GitHub verification of the exact PR head.
+
 ## Rejected / deferred
 
 - Browser leader election / BroadcastChannel: neither persists across closed pages

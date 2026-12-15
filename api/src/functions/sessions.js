@@ -1,7 +1,9 @@
 'use strict';
 
 const {
-  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+  appendTarget, bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt,
+  isActiveAppend, isStoppedWorkOrder, persistExecutionReceipt,
+  settleAppend, verifiedDelivery, workOrderTurnFields,
 } = require('../lib/workOrderAppendLifecycle');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
@@ -166,6 +168,19 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
   const turnId = envelope && envelope.turnId ? String(envelope.turnId) : '';
+  if (envelope.payload?.workOrderId && envelope.payload?.workOrderRoomId && !envelope.payload?.workOrderAppendId) {
+    const authorizeRoute = authorizeDispatch;
+    authorizeDispatch = async () => {
+      const session = await store.getSession(envelope.sessionId);
+      const bound = await bindWorkOrderTurn(store, session, safeHostId, envelope);
+      if (!bound?.node) {
+        await clearWorkOrderTurnDispatch(store, { hostId: safeHostId, execSessionId: envelope.sessionId, turnId });
+        return false;
+      }
+      return !bound.node.backgroundWait && !await getMainReceipt(store, envelope.sessionId, turnId)
+        && (!authorizeRoute || await authorizeRoute() !== false);
+    };
+  }
   if (requireDurability && (!safeHostId || !turnId || typeof store?.enqueuePendingTurn !== 'function')) {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
@@ -1361,6 +1376,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   }
 
   const content = stripPageContextFromHistory(body.content);
+  const isWorkOrderExecution = !isRoom && session.workOrderId && session.workOrderRoomId;
   const steeredTurnIds = Array.isArray(body.steeredTurnIds)
     ? body.steeredTurnIds.map((id) => sanitizeId(id)).filter(Boolean).slice(0, 10)
     : [];
@@ -1517,20 +1533,21 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         }
       }
     }
-  } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
-    const executionPhase = classifyTrustedDeliveryState(body).phase;
+  } else if (isWorkOrderExecution) {
+    const execution = classifyTrustedDeliveryState(body);
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
-      ...(executionPhase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
+      ...(execution.reason === 'execution_timed_out' ? { status: 'timed_out' }
+        : execution.phase === 'failed_or_timed_out' && !['failed', 'timed_out', 'cancelled', 'stopped'].includes(entry.status)
         ? { status: 'failed' } : {}),
-      ...(executionPhase === 'has_result' && !entry.status && [body.deliveryState, body.executionState?.phase].includes('has_result')
+      ...(execution.phase === 'has_result' && !entry.status && [body.deliveryState, body.executionState?.phase].includes('has_result')
         ? { status: 'completed' } : {}),
       ...(body.deliveryState ? { deliveryState: body.deliveryState } : {}),
       ...(body.executionState ? { executionState: body.executionState } : {}),
       ...(body.backgroundWait ? { backgroundWait: body.backgroundWait } : {}),
       ...(body.deliveryBinding ? { deliveryBinding: body.deliveryBinding } : {}),
       ...(body.eventId ? { eventId: body.eventId } : {}),
-    }, persistedMessage, body);
+    }, { persisted: persistedMessage, rawReceipt: body });
     if (!message) return { status: 409, jsonBody: {
       error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
     } };
@@ -2158,29 +2175,31 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     }
   }
 
-  if (body.turnId) {
-    await require('./sessionQueue').settleSessionQueue(store, sessionId, [
-      body.turnId, ...steeredTurnIds,
-    ], hostAuth.hostId, { receipt: message });
-  }
+  const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
+    body.turnId, ...steeredTurnIds,
+  ], hostAuth.hostId, { receipt: message });
+  if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
-  if (!isRoom && session.workOrderId && session.workOrderRoomId && typeof store.mutateWorkOrder === 'function') {
-    const isFailureReply = body.role === 'system' || body.status === 'failed';
-    const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(content, body.status);
+  if (isWorkOrderExecution) {
+    // A terminal retry may have returned a different, already durable receipt.
+    const receipt = message.workOrderWait ? body : message;
+    const resultText = message.content;
+    const isFailureReply = receipt.role === 'system' || ['failed', 'timed_out', 'cancelled', 'stopped'].includes(receipt.status);
+    const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(resultText, receipt.status);
     const isBlockedReply = Boolean(blockedCheck && blockedCheck.blocked);
     const terminalNodeStatus = isFailureReply
       ? WORK_ORDER_NODE_STATUSES.FAILED
       : (isBlockedReply ? WORK_ORDER_NODE_STATUSES.BLOCKED : WORK_ORDER_NODE_STATUSES.COMPLETED);
     const terminalError = isFailureReply
-      ? String(body.error || content || '执行失败').slice(0, 400)
-      : (isBlockedReply ? String(blockedCheck.reason || content || '前置条件或环境阻塞').slice(0, 400) : '');
+      ? String(receipt.executionError || resultText || '执行失败').slice(0, 400)
+      : (isBlockedReply ? String(blockedCheck.reason || resultText || '前置条件或环境阻塞').slice(0, 400) : '');
     const nowIso = new Date().toISOString();
     const { workOrder: updatedWo, result: woResult } = await store.mutateWorkOrder(
       session.workOrderRoomId,
       session.workOrderId,
       (latest) => {
-        if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
+        if (isStoppedWorkOrder(latest)) return { abort: true };
         const nodes = (latest.nodes && typeof latest.nodes === 'object') ? { ...latest.nodes } : {};
         const node = nodes[hostAuth.hostId];
         if (!node) return { abort: true };
@@ -2208,7 +2227,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           prNumber: latest.verificationPrecheck?.prReady?.prNumber || latest.prNumber || 0,
           headSha: latest.headSha || latest.verificationPrecheck?.headSha || '',
         };
-        const trustedState = classifyTrustedDeliveryState(body, {
+        const trustedState = classifyTrustedDeliveryState(receipt, {
           nowMs: Date.now(),
           priorWaitState: node.backgroundWait || null,
           seenEventIds: node.seenDeliveryEventIds || [],
@@ -2249,12 +2268,11 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const resolvedNodeStatus = waitExpired || trustedState.reason === 'execution_timed_out'
           ? WORK_ORDER_NODE_STATUSES.TIMED_OUT
           : executionFailed ? WORK_ORDER_NODE_STATUSES.FAILED : terminalNodeStatus;
-        const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
-          : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
+        const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' : terminalError;
         const deliveryEvidence = resolvedNodeStatus === WORK_ORDER_NODE_STATUSES.COMPLETED && !resolvedNodeError
-          ? extractWorkOrderDeliveryEvidence(body, latest, {
-            sessionId, turnId: node.turnId,
-          }) : null;
+          ? (message.deliveryEvidenceResolved === true ? message.deliveryEvidence ?? null
+            : extractWorkOrderDeliveryEvidence(receipt, latest, { sessionId, turnId: node.turnId }))
+          : null;
         const nextNode = {
           ...node,
           status: legacyPromotion
@@ -2266,8 +2284,8 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           turnId: legacyPromotion ? promotedAppend.turnId : node.turnId,
           activeAppendId: legacyPromotion ? promotedAppend.appendId : '',
           completedAt: nowIso,
-          effectiveModel: body.effectiveModel ? String(body.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
-          resultPreview: executionFailed ? '' : content.trim().slice(0, 2400),
+          effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
+          resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
           error: resolvedNodeError,
         };
         nodes[hostAuth.hostId] = nextNode;
@@ -2285,11 +2303,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             ...(nextStatus === WORK_ORDER_NODE_STATUSES.COMPLETED ? { verificationPrecheck: null } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
-          result: { shouldPostSummary },
+          result: { shouldPostSummary, waitExpired },
         };
       },
     );
 
+    // Keep the active turn available for heartbeat replay until the ledger has accepted the receipt.
+    if (body.turnId && (!message.workOrderWait || woResult?.waitExpired || woResult?.completedAppend)) await settleQueue();
     if (updatedWo) {
       await sendToGroup({
         group: sessionGroup(session.workOrderRoomId),
@@ -4758,7 +4778,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
-          workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
+          ...workOrderTurnFields(order),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -5355,8 +5375,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         autoApprove: executionMode === 'autopilot',
         ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
         reportFailureToHub: true,
-        workOrderId: workOrder.workOrderId,
-        workOrderRoomId: workOrder.roomId,
+        ...workOrderTurnFields(workOrder),
         member: memberPayload,
       },
       {
@@ -5474,7 +5493,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         await stopWorkOrder(store, binding, source?.stoppedAt || new Date().toISOString(), sourceRef);
       } else if (mayHaveSent) {
         // A cancel sent by stop can arrive before an in-flight start.
-        await cancelWorkOrderTurn(store, node, order.workOrderId, true);
+        await cancelWorkOrderTurn(store, node, order.workOrderId);
       } else {
         await clearWorkOrderTurnDispatch(store, node);
       }
@@ -5515,7 +5534,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
-      workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
+      ...workOrderTurnFields(order),
       ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
         ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
       member: {
@@ -5965,8 +5984,7 @@ async function handleRetryWorkOrder(request) {
         ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
           ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
         reportFailureToHub: true,
-        workOrderId: updatedWo.workOrderId,
-        workOrderRoomId: updatedWo.roomId,
+        ...workOrderTurnFields(updatedWo),
         member: memberPayload,
       },
       {
@@ -5976,11 +5994,7 @@ async function handleRetryWorkOrder(request) {
         sessionGroup: sessionGroup(item.execSessionId),
       },
     );
-    await dispatchTurnStartReliably(store, item.hostId, env, {
-      authorizeDispatch: () => authorizeWorkOrderTurnDispatch(store, updatedWo, item, (latest) =>
-        latest.nodes?.[item.hostId]?.turnId === item.turnId
-        && latest.nodes[item.hostId].execSessionId === item.execSessionId),
-    });
+    await dispatchTurnStartReliably(store, item.hostId, env);
   }
 
   if (mutResult && mutResult.allTerminal) {
@@ -6483,16 +6497,18 @@ const isWorkOrderStopped = (order) => Boolean(order?.stoppedAt || order?.verific
 async function clearWorkOrderTurnDispatch(store, target) {
   await store.ackPendingTurn(target.hostId, target.turnId);
   await store.mutateSession(target.execSessionId, (session) => {
-    if (session.queueActiveTurns?.[target.turnId]?.hostId !== target.hostId) return { abort: true };
+    const outbox = (session.queueOutbox || []).filter((entry) => entry.hostId !== target.hostId || entry.turnId !== target.turnId);
     const active = { ...session.queueActiveTurns };
-    delete active[target.turnId];
-    return { patch: { queueActiveTurns: active } };
+    const activeForHost = active[target.turnId]?.hostId === target.hostId;
+    if (!activeForHost && outbox.length === (session.queueOutbox || []).length) return { abort: true };
+    if (activeForHost) delete active[target.turnId];
+    return { patch: { queueActiveTurns: active, queueOutbox: outbox } };
   });
 }
 
 async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurrent) {
   const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-  if (latest && !isWorkOrderStopped(latest) && isCurrent(latest)) return true;
+  if (latest && !isStoppedWorkOrder(latest) && isCurrent(latest)) return true;
   await clearWorkOrderTurnDispatch(store, target);
   return false;
 }
@@ -6582,9 +6598,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
-      workOrderId: workOrder.workOrderId,
-      workOrderRoomId: workOrder.roomId,
-      workOrderAppendId: append.appendId,
+      ...workOrderTurnFields(workOrder, append),
       member: memberPayload,
     },
     {
@@ -6675,9 +6689,9 @@ async function handleStopWorkOrder(request) {
   };
 }
 
-async function cancelWorkOrderTurn(store, item, workOrderId, clearPending) {
-  const cancel = sendToGroup({
-    group: hostGroup(item.hostId),
+async function cancelWorkOrderTurn(store, item, workOrderId) {
+  const cancel = sendToUser({
+    userId: `host:${item.hostId}`,
     message: buildEnvelope(
       EVENT_TYPES.TURN_CANCEL,
       { reason: 'work_order_stop', workOrderId },
@@ -6689,7 +6703,7 @@ async function cancelWorkOrderTurn(store, item, workOrderId, clearPending) {
     }
   });
   try {
-    if (clearPending) await clearWorkOrderTurnDispatch(store, item);
+    await clearWorkOrderTurnDispatch(store, item);
   } finally {
     await cancel;
   }
@@ -6711,7 +6725,8 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
     for (const hid of targetIds) {
       const n = nextNodes[hid];
       if (!n) continue;
-      if (n.execSessionId && n.turnId && (n.status === WORK_ORDER_NODE_STATUSES.RUNNING || (recoverySource && !ref.hostId))) {
+      if (n.execSessionId && n.turnId
+        && (n.status === WORK_ORDER_NODE_STATUSES.RUNNING || n.stoppedAt || (recoverySource && !ref.hostId))) {
         cancelTargets.push({ hostId: hid, execSessionId: n.execSessionId, turnId: n.turnId });
       }
       if (n.status === WORK_ORDER_NODE_STATUSES.RUNNING) {
@@ -6720,6 +6735,7 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
           status: WORK_ORDER_NODE_STATUSES.FAILED,
           completedAt: nowIso,
           stoppedAt: nowIso,
+          backgroundWait: null,
           error: '已急停终止',
         };
       }
@@ -6728,16 +6744,17 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
     for (let i = 0; i < nextAppends.length; i += 1) {
       const a = nextAppends[i];
       if (!a) continue;
-      if (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING) {
-        const primaryHid = targetIds[0] || '';
-        const primaryNode = primaryHid ? nextNodes[primaryHid] : null;
-        if (primaryNode && primaryNode.execSessionId && a.turnId) {
-          cancelTargets.push({ hostId: primaryHid, execSessionId: primaryNode.execSessionId, turnId: a.turnId });
-        }
+      const { hostId, sessionId: execSessionId } = appendTarget(latest, a);
+      if (hostId && execSessionId && a.turnId && (isActiveAppend(a) || a.stoppedAt)) {
+        cancelTargets.push({ hostId, execSessionId, turnId: a.turnId });
+      }
+      if (isActiveAppend(a)) {
         nextAppends[i] = {
           ...a,
           status: WORK_ORDER_APPEND_STATUSES.FAILED,
           completedAt: nowIso,
+          stoppedAt: nowIso,
+          backgroundWait: null,
           error: '已急停取消',
         };
       }
@@ -6825,7 +6842,7 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
     const key = `${item.hostId}:${item.execSessionId}:${item.turnId}`;
     if (seenCancel.has(key)) continue;
     seenCancel.add(key);
-    await cancelWorkOrderTurn(store, item, workOrderId, updatedWo.automationMeta?.kind === HOST_RESTART_CONTINUATION);
+    await cancelWorkOrderTurn(store, item, workOrderId);
     cancelled.push(item);
   }
 

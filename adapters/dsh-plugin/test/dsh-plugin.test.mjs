@@ -689,6 +689,9 @@ test('WebAgentHubBridge: executes turn, streams deltas, handles approval, and pe
   ]);
   assert.equal(persistedMessages.length, 1);
   assert.equal(persistedMessages[0].content, '收到问题：1+1等于几？');
+  assert.equal(persistedMessages[0].status, 'completed');
+  assert.equal(persistedMessages[0].deliveryState, 'has_result');
+  assert.deepEqual(persistedMessages[0].deliveryBinding, { sessionId: 's_123', turnId: 't_1' });
   assert.equal(persistedMessages[0].externalSessionId, 'dsh-ext-session-123');
   fs.rmSync(wsDir, { recursive: true, force: true });
 });

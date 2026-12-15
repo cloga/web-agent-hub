@@ -1,6 +1,7 @@
 'use strict';
 
-const { findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, findStoredAppendReceipt, getMainReceipt, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
 const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
@@ -247,23 +248,11 @@ async function filterQueuePendingTurns(store, records) {
       if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
-    if (session?.workOrderId && session.workOrderRoomId) {
-      const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-      const appendId = record.envelope?.payload?.workOrderAppendId;
-      if (appendId) {
-        const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
-        if (append?.appendId !== appendId || !isActiveAppend(append)) {
-          await store.ackPendingTurn(record.hostId, record.turnId);
-          continue;
-        }
-        if (await findStoredAppendReceipt(store, order, append)) continue;
-      } else if (order?.automationMeta?.kind === HOST_RESTART_CONTINUATION
-        && order.nodes?.[record.hostId]?.turnId === record.turnId) {
-        // Pollers can see the enqueue before the recovery commits the handoff on the source.
-        const ref = order.continuationOf;
-        const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
-        if (!source || source.stoppedAt || !sameOrder(source.supersededBy, order)) continue;
-      }
+    let bound = await bindWorkOrderTurn(store, session, record.hostId, record.envelope);
+    if (!bound || (bound.order && record.turnId !== bound.envelope.turnId)) {
+      await store.ackPendingTurn(record.hostId, record.turnId);
+      console.warn('[session.queue] Pending turn excluded by invalid or inactive work-order binding.', record.sessionId, record.turnId);
+      continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -274,6 +263,8 @@ async function filterQueuePendingTurns(store, records) {
         if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) continue;
       }
     }
+    if (bound.append && await findStoredAppendReceipt(store, bound.order, bound.append)) continue;
+    if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
     const managed = record.envelope?.payload?.queueManaged || ref || active;
@@ -306,12 +297,27 @@ async function filterQueuePendingTurns(store, records) {
         console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
         continue;
       }
+      if (bound.order) {
+        bound = await bindWorkOrderTurn(store, await store.getSession(record.sessionId), record.hostId, record.envelope);
+        if (!bound) {
+          await store.ackPendingTurn(record.hostId, record.turnId);
+          console.warn('[session.queue] Work-order binding changed during pending authorization.', record.sessionId, record.turnId);
+          continue;
+        }
+        if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
+      }
     }
-    allowed.push(record.envelope?.payload?.turnProfile === 'super_master_interactive' && session
-      ? { ...record, envelope: { ...record.envelope, payload: {
-        ...record.envelope.payload, queuePressure: queuePressureSnapshot(session),
+    if (bound.node && bound.order.automationMeta?.kind === HOST_RESTART_CONTINUATION) {
+      // Pollers can see the enqueue before the recovery commits the handoff on the source.
+      const ref = bound.order.continuationOf;
+      const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
+      if (!source || source.stoppedAt || !sameOrder(source.supersededBy, bound.order)) continue;
+    }
+    allowed.push(bound.envelope?.payload?.turnProfile === 'super_master_interactive' && session
+      ? { ...record, envelope: { ...bound.envelope, payload: {
+        ...bound.envelope.payload, queuePressure: queuePressureSnapshot(session),
       } } }
-      : record);
+      : (bound.envelope === record.envelope ? record : { ...record, envelope: bound.envelope }));
   }
   return allowed;
 }
@@ -386,7 +392,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
     const keepSiblingTurns = current && nativeContextStop && isInteractiveSuperMasterSession(current);
-    if (!keepSiblingTurns && current && current.kind !== 'room' && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
+    if (!keepSiblingTurns && current && current.kind !== 'room' && !current.workOrderId
+      && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
         (current.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
@@ -546,9 +553,17 @@ async function recoverHostQueues(store, hostId, {
           if (pending) await filterQueuePendingTurns(store, [pending]);
         }
         const messages = activeForHost.length ? await store.listMessages(session.sessionId, 500) : [];
+        const workOrderExecution = Boolean(session.workOrderId && session.workOrderRoomId);
         const receipts = new Map(messages
-          .filter((m) => m.workOrderWait !== true && (m.role === 'assistant' || m.role === 'system'))
+          .filter((m) => m.workOrderWait !== true && (m.role === 'assistant' || m.role === 'system')
+            && (!workOrderExecution || isTerminalExecutionReceipt(m)))
           .map((m) => [m.turnId, m]));
+        if (workOrderExecution) {
+          for (const [turnId] of activeForHost) {
+            const canonical = await getMainReceipt(store, session.sessionId, turnId);
+            if (canonical) receipts.set(turnId, canonical);
+          }
+        }
         if (sessionIdle) {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
@@ -643,8 +658,8 @@ async function recoverHostQueues(store, hostId, {
               || current.idleObservedAt !== turn.idleObservedAt
               || await store.getPendingTurn(hostId, turnId)) continue;
           }
-          console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
           if (isInternalHandbackTurn(turnId)) {
+            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
             await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
             continue;
           }
@@ -660,8 +675,11 @@ async function recoverHostQueues(store, hostId, {
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
-          });
+          }, { orphanedAt: now });
           if (!receipt) continue;
+          if (receipt.failurePhase === 'orphan') {
+            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          }
           receipts.set(turnId, receipt);
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },

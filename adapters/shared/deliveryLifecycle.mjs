@@ -16,6 +16,7 @@ function normalizePositiveInt(value) {
 export function normalizeDeliveryBinding(raw) {
   if (!raw || typeof raw !== 'object') return {};
   const workOrderId = String(raw.workOrderId || '').trim().slice(0, 120);
+  const workOrderAppendId = String(raw.workOrderAppendId || '').trim().slice(0, 120);
   const roomId = String(raw.roomId || raw.workOrderRoomId || '').trim().slice(0, 120);
   const sessionId = String(raw.sessionId || '').trim().slice(0, 120);
   const turnId = String(raw.turnId || '').trim().slice(0, 120);
@@ -26,6 +27,7 @@ export function normalizeDeliveryBinding(raw) {
   const criteriaDigest = String(raw.criteriaDigest || '').trim().slice(0, 64);
   return {
     ...(workOrderId ? { workOrderId } : {}),
+    ...(workOrderAppendId ? { workOrderAppendId } : {}),
     ...(roomId ? { roomId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(turnId ? { turnId } : {}),
@@ -101,6 +103,11 @@ export function validateDeliveryLifecycleEvent(event, expectedBinding = {}) {
   }
   if (expected.turnId && binding.turnId && expected.turnId !== binding.turnId) {
     return failClosed('turn_binding_mismatch');
+  }
+  for (const [key, reason] of [['roomId', 'room'], ['sessionId', 'session'], ['workOrderAppendId', 'append']]) {
+    if (expected[key] && binding[key] && expected[key] !== binding[key]) {
+      return failClosed(`${reason}_binding_mismatch`);
+    }
   }
   if (expected.repo && binding.repo && expected.repo.toLowerCase() !== binding.repo.toLowerCase()) {
     return failClosed('repo_binding_mismatch');
