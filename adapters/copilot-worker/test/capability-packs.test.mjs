@@ -81,7 +81,7 @@ test('real SSH fallback refuses a Git URL rewrite back to HTTPS', async (t) => {
     GIT_CONFIG_NOSYSTEM: '1',
   });
   const result = await syncSingleCapabilityPack({
-    workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' }, timeoutMs: 3000,
+    workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' },
   });
   assert.equal(result.errorCode, 'ssh_config');
   assert.equal(result.staleCache, false);
@@ -126,7 +126,7 @@ test('fresh SSH fallback rejects a rewrite scoped to the destination Git directo
   fs.rmSync(packDir, { recursive: true });
 
   const result = await syncSingleCapabilityPack({
-    workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' }, timeoutMs: 3000,
+    workspaceDir, homeDir: workspaceDir, pack: { id: 'pack', repo: 'owner/pack' },
   });
   assert.equal(result.errorCode, 'ssh_config');
   assert.equal(result.staleCache, false);
