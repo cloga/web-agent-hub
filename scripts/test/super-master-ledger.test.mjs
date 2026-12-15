@@ -807,3 +807,38 @@ test('WebPubSub reconnect reconciles only after the current session subscription
   assert.equal(synced, 1);
   assert.deepEqual(queues, ['other']);
 });
+
+test('issue-171: formatLocalDateTime converts UTC ISO to local time and isSuperMasterBatchSuperseded detects superseded preflight failures', () => {
+  const { context: c } = fixture();
+  load(c, 'formatLocalDateTime', 'formatSuperMasterBatchLabel', 'isSuperMasterBatchSuperseded');
+  const iso = '2026-12-15T01:02:03.000Z';
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  const expectedLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  assert.equal(c.formatLocalDateTime(iso), expectedLocal);
+  assert.equal(c.formatSuperMasterBatchLabel({ createdAt: iso }, 0), `第 1 批 · ${expectedLocal}`);
+  assert.equal(c.formatLocalDateTime('not-a-date'), 'not-a-date');
+  assert.equal(c.formatLocalDateTime(''), '');
+
+  const failedBatch = {
+    runId: 'run-1',
+    requiredMcp: 'github-mcp-server',
+    status: 'partial',
+    results: [{ hostId: 'h1', status: 'failed', preflightFailure: 'workspace_unavailable', error: 'no local repo' }],
+    unavailableSources: [{ hostId: 'h1', status: 'failed', preflightFailure: 'workspace_unavailable' }],
+  };
+  const okBatch = {
+    runId: 'run-2',
+    requiredMcp: 'github-mcp-server',
+    status: 'completed',
+    okCount: 1,
+    checkedCount: 1,
+    unavailableCount: 0,
+    results: [{ hostId: 'h2', status: 'ok', answer: 'PR #123 is open' }],
+    unavailableSources: [],
+  };
+  assert.equal(c.isSuperMasterBatchSuperseded([failedBatch, okBatch], 0), true);
+  assert.equal(c.isSuperMasterBatchSuperseded([failedBatch, okBatch], 1), false);
+  assert.equal(c.isSuperMasterBatchSuperseded([failedBatch], 0), false);
+});
+

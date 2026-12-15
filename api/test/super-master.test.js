@@ -4738,3 +4738,85 @@ test('Super Master autonomously decides non-L3 engineering tradeoffs without pol
   assert.deepEqual(auditSuperMasterReplyForNonL3Prompt(report), { ok: true, violations: [] });
   assert.equal(auditSuperMasterReplyForNonL3Prompt('已对比两种方案。你选方案 A 还是 B？').ok, false);
 });
+
+test('issue-171: remote read-only github-mcp-server ask with projectRepo does not fail workspace_unavailable without local checkout', async (t) => {
+  const prevEnv = { ...process.env };
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+  try {
+    process.env.HUB_SESSION_SECRET = 'test-secret-super-master-123456';
+    process.env.HUB_OWNER_GITHUB_LOGIN = 'alice';
+    process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+    const ownerCookie = makeAuthCookie('owner');
+    const now = new Date().toISOString();
+    await store.saveAgentNode({
+      agentId: 'node_remote_mcp',
+      displayName: 'Remote MCP Host',
+      adapterType: 'copilot-cli',
+      allowedMembers: ['owner'],
+      tokenHash: 'hash-remote-mcp-171',
+      enabled: true,
+    });
+    await store.upsertHost({
+      hostId: 'node_remote_mcp',
+      displayName: 'Remote MCP Host',
+      adapterType: 'copilot-cli',
+      version: '0.2.101',
+      capabilities: { readonlyScopedTools: true },
+      mcpServers: [{ serverId: 'github-mcp-server', displayName: 'GitHub MCP', status: 'connected', authenticated: true, checkedAt: now }],
+      workspaces: [{ workspaceId: 'ws-other', path: '/workspace/other', git: { repo: 'example/other' } }],
+    });
+    const sm = await store.createSession({
+      memberId: 'owner',
+      hostId: 'node_remote_mcp',
+      title: 'SM Remote MCP',
+      isSuperMaster: true,
+    });
+    const userMsg = await store.appendMessage(sm.sessionId, {
+      role: 'user',
+      content: '查询 example/project 的开放 PR',
+      memberId: 'owner',
+    });
+
+    // 1. Remote read-only github-mcp-server with projectRepo (no workspaceId) proceeds without workspace_unavailable
+    const remoteRes = await handleSuperMasterAsk(makeReq({
+      method: 'POST',
+      url: 'http://localhost/api/super-master/ask',
+      headers: { cookie: ownerCookie },
+      body: {
+        superMasterSessionId: sm.sessionId,
+        sourceMessageId: userMsg.messageId,
+        targets: ['node_remote_mcp'],
+        question: '列出开放 PR',
+        requiredMcp: 'github-mcp-server',
+        projectRepo: 'example/project',
+        async: true,
+      },
+    }));
+    assert.equal(remoteRes.status, 200);
+    assert.equal(remoteRes.jsonBody.run.results[0].status, 'pending');
+
+    // 2. Without remote read-only MCP, missing local checkout still fails closed with workspace error
+    const localRes = await handleSuperMasterAsk(makeReq({
+      method: 'POST',
+      url: 'http://localhost/api/super-master/ask',
+      headers: { cookie: ownerCookie },
+      body: {
+        superMasterSessionId: sm.sessionId,
+        sourceMessageId: userMsg.messageId,
+        targets: ['node_remote_mcp'],
+        question: '检查本地代码',
+        projectRepo: 'example/project',
+        async: true,
+      },
+    }));
+    assert.equal(localRes.status, 200);
+    assert.equal(localRes.jsonBody.run.results[0].status, 'failed');
+    assert.match(localRes.jsonBody.run.results[0].error, /工作区/);
+  } finally {
+    process.env = prevEnv;
+    resetStoreForTest();
+  }
+});
+
