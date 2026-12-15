@@ -695,6 +695,7 @@ function buildWorkOrderListSummary(record) {
   }
   const targets = Array.isArray(record.targets) ? record.targets.map((target) => ({
     ...(target?.hostId ? { hostId: target.hostId } : {}),
+    ...(target?.workspaceId ? { workspaceId: target.workspaceId } : {}),
     ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
     ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
   })) : [];
@@ -791,6 +792,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.attemptCount !== undefined ? { attemptCount: record.attemptCount } : {}),
     ...(record.batchAttempt !== undefined ? { batchAttempt: record.batchAttempt } : {}),
     ...(record.targetHostId ? { targetHostId: record.targetHostId } : {}),
+    ...(record.targetWorkspaceId ? { targetWorkspaceId: record.targetWorkspaceId } : {}),
     ...(Array.isArray(record.targetHostIds) && record.targetHostIds.length ? { targetHostIds: record.targetHostIds } : {}),
     ...(record.targetDisplayName ? { targetDisplayName: truncateSummaryText(record.targetDisplayName, 80) } : {}),
     ...(record.verifierHostId ? { verifierHostId: record.verifierHostId } : {}),
@@ -834,7 +836,9 @@ function buildWorkOrderListSummary(record) {
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+      repo: record.mergeState.repo, prNumber: record.mergeState.prNumber, mergedAt: record.mergeState.mergedAt,
     } } : {}),
+    ...(record.prNumber ? { prNumber: record.prNumber } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
     ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),
@@ -3430,13 +3434,14 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full' } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         return JSON.parse(entity.listSummaryJson);
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);
+    if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
       ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
@@ -3524,7 +3529,9 @@ class AzureStorageStore {
     }
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
+  async listWorkOrders(roomId, limit = 50, {
+    includeAll = false, sweepAfterId, abortSignal, projection = 'full', allowBlobRead = true,
+  } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
@@ -3535,11 +3542,11 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
-      });
+      }).filter(Boolean);
     }
     const entities = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal })) {
@@ -3548,9 +3555,9 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
     );
-    return out
+    return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
   }

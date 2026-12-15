@@ -131,6 +131,7 @@ const browserTests = new Set([
   'decision-inbox-cleanup-ui.test.mjs',
   authBrowserTest,
   'post-deploy-ux-probe.test.mjs',
+  'pr-metrics-browser.test.mjs',
   'sandbox-rpg-browser.test.mjs',
   'sidebar-navigation-browser.test.mjs',
   'super-master-memory-ui.test.mjs',
