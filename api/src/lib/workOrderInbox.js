@@ -1,5 +1,7 @@
 'use strict';
 
+const { projectLiveRelease } = require('./liveE2e');
+
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE } = require('./leadTriage');
 
@@ -438,7 +440,7 @@ function normalizeReleaseStatus(order = {}) {
   for (const key of RELEASE_STAGE_KEYS) {
     out[key] = normalizeReleaseStage(source[key]);
   }
-  return out;
+  return { ...out, ...projectLiveRelease(order?.releaseStatus) };
 }
 
 module.exports = {

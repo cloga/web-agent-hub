@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeRepo } = require('./githubAuth');
+const { isExemptFileChange } = require('./liveE2e');
 
 const MAX_EVIDENCE_PRS = 4;
 const DEPLOYMENT_LIMIT = 4;
@@ -199,7 +200,7 @@ function createGitHubIssueReader(rawRepo) {
     return blocked('Invalid GitHub operation receipt.');
   }
 
-  async function verifyPremerge({ prNumber, headSha }) {
+  async function verifyPremerge({ prNumber, headSha, live_e2e }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
@@ -246,11 +247,27 @@ function createGitHubIssueReader(rawRepo) {
       }
       requiredRuns.push({ name, headSha, status: matches[0].status, conclusion: matches[0].conclusion });
     }
+    // Only opt-in exemptions incur an additional read. Never use a worker path
+    // list or a truncated page as a substitute for the complete GitHub diff.
+    const exempt = live_e2e?.track === 'exempt';
+    if (exempt) {
+      if (!commitSha(pr.base.sha) || !Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > 100) {
+        return blocked('live_e2e exempt requires a complete nonempty diff (up to 100 files); select a live track otherwise.');
+      }
+      const page = await read(`/pulls/${prNumber}/files?per_page=100`, accessToken);
+      if (page.hasNext || !Array.isArray(page.value) || page.value.length !== pr.changed_files
+        || !page.value.every(isExemptFileChange) || new Set(page.value.map(file => file.filename)).size !== pr.changed_files) {
+        return blocked('live_e2e exempt requires independently verified docs/test-only paths, including rename origins.');
+      }
+    }
     const { value: current } = await getPullRequest(prNumber, accessToken);
     if (current?.head?.sha !== headSha || current.state !== 'open' || current.draft !== false) {
       return blocked('GitHub PR changed or became unavailable while verifying CI.');
     }
-    return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns };
+    if (exempt && (current.base?.sha !== pr.base.sha || current.changed_files !== pr.changed_files)) {
+      return blocked('GitHub PR diff changed while verifying live_e2e exempt.');
+    }
+    return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns, ...(exempt ? { docsTestsOnly: true } : {}) };
   }
 
   async function checks(sha) {
