@@ -431,7 +431,8 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
     const prefix = taskType === 'refactor'
       ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
       : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
-    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据（prNumber、prUrl、headSha、riskTier 与该 SHA 的 CI 检查结果）。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。`;
+    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。
+Call submit_pr_ready before finishing. After it stages the candidate, give a short plain-text summary, not duplicate JSON. Only when the tool is unavailable, return one standalone JSON object with state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns for that SHA.`;
   }
   if (taskType === 'refactor') {
     return '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。';
@@ -446,8 +447,13 @@ const WORK_ORDER_EXECUTION_GUIDANCE = [
   '遇阻换路：遇到普通技术障碍（命令报错、超时、锁文件、工具返回空结果）时，先诊断根因并在当前任务范围与已有权限内切换方案继续推进，不要过早停下。',
   '进度播报：开始前用 1 句话说明执行计划；长耗时操作中每完成关键阶段或约 60 秒给出 1 句简报（说明已有结果与下一步），纯等待无变化时跳过例行播报。',
   '阻塞上报：先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`，并简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。',
-  '同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。',
 ].join('\n');
+
+function executionGuidance(order) {
+  return order?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+    ? WORK_ORDER_EXECUTION_GUIDANCE
+    : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
+}
 
 function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
@@ -483,7 +489,7 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
   lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
-  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+  lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
 
   const criteria = Array.isArray(workOrder && workOrder.acceptanceCriteria)
     ? workOrder.acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean)
@@ -666,6 +672,7 @@ function evaluateDispatchGate({
 
 function computeDispatchKey({
   roomId = '',
+  projectRepo = '',
   dispatchKey = '',
   idempotencyKey = '',
   sourceMessageId = '',
@@ -689,6 +696,7 @@ function computeDispatchKey({
     : [];
   const payload = JSON.stringify({
     roomId: String(roomId || ''),
+    ...(projectRepo ? { projectRepo } : {}),
     sourceMessageId: String(sourceMessageId || ''),
     sourceTurnId: String(sourceTurnId || ''),
     title: String(title || '').trim(),
@@ -776,7 +784,7 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   lines.push('', '<permission_boundary>', workOrderPermissionBoundary(workOrder, execMode, true), '</permission_boundary>');
   const baseline = workOrderDeliveryBaseline(workOrder, execMode);
   if (baseline) lines.push('', '<delivery_baseline>', baseline, '</delivery_baseline>');
-  lines.push('', '<execution_guidance>', WORK_ORDER_EXECUTION_GUIDANCE, '</execution_guidance>');
+  lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }

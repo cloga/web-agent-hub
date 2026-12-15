@@ -273,7 +273,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
             send: () => assert.fail('Budget must not send a second prompt'),
             abort: () => assert.fail('Budget must not abort the current prompt'),
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
-              prompt, instructions: systemMessage.content,
+              prompt, instructions: systemMessage?.content,
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
               boundary: (name = 'view', args = {}, code) => code
@@ -377,6 +377,43 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: a structured PR candidate is scoped to this executor turn, including on resume`, async (t) => {
+    const turns = [];
+    const h = harness(t, adapterType, {
+      runner: interactiveRunner(adapterType, (turn) => turns.push(turn)),
+      runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
+    });
+    t.after(() => turns.forEach((turn) => turn.finish()));
+    const payload = {
+      workOrderId: 'wo', workOrderRoomId: 'sm', verificationStrategy: 'hub_unified_premerge',
+      projectRepo: { repo: 'sample/repo' }, taskType: 'implementation', executionMode: 'autopilot',
+      dshSessionId: 'native', member: { role: 'owner', workspaceKey: 'family' }, reportFailureToHub: true,
+    };
+    const args = { prNumber: 12, headSha: 'c'.repeat(40), riskTier: 'L3', passedChecks: ['api-unit'] };
+    const first = h.start('primary', '', payload);
+    await until(() => turns.length === 1);
+    turns[0].admit?.();
+    const submit = turns[0].tool('submit_pr_ready');
+    assert.equal(JSON.parse(await submit({ ...args, repo: 'wrong/repo' })).ok, false);
+    assert.equal(JSON.parse(await submit({ ...args, headSha: 'abc' })).ok, false);
+    assert.equal(JSON.parse(await submit(args)).staged, true);
+    assert.equal(JSON.parse(await submit(args)).staged, true);
+    assert.equal(h.requests.filter(({ url }) => url.endsWith('/messages')).length, 0);
+    turns[0].finish();
+    await first;
+    const next = h.start('followup', '', { ...payload, workOrderAppendId: 'append' });
+    await until(() => turns.length === 2);
+    turns[1].admit?.();
+    assert.equal(JSON.parse(await submit(args)).code, 'TURN_INACTIVE');
+    turns[1].finish();
+    await next;
+    const receipts = h.requests.filter(({ url }) => url.endsWith('/messages')).map(({ body }) => body);
+    assert.equal(receipts.length, 2);
+    assert.equal(receipts[0].deliveryEvidence.prUrl, 'https://github.com/sample/repo/pull/12');
+    assert.equal(receipts[0].deliveryEvidence.requiresHumanApproval, true);
+    assert.equal(receipts[1].deliveryEvidence, undefined);
+  });
+
   test(`${adapterType}: interactive deadline preserves the in-flight write and drains B/C before background completion`, async (t) => {
     const now = Date.now();
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });

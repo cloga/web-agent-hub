@@ -710,7 +710,7 @@ export function createCordisRunner(ctx) {
       };
       const open = async () => {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
-          interactiveWrap ? signal : undefined);
+          interactiveWrap || effectiveHubTools.some((tool) => tool?.turnBound) ? signal : undefined);
         if (!isSuperMasterAsk) return opened;
         askHandle = opened;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');

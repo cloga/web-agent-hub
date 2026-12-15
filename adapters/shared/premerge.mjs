@@ -24,6 +24,64 @@ export function normalizeFullSha(value) {
   return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
 }
 
+// A candidate belongs to one execution turn. Only the final receipt can publish it.
+export function createPrReadyTool(binding) {
+  const { repo, workOrderId, roomId, sessionId, turnId } = binding;
+  if (!workOrderId || !roomId || !sessionId || !turnId || !REPO_SLUG_RE.test(repo)) return null;
+  let candidate;
+  let closed = false;
+  let conflict = false;
+  const properties = {
+    prNumber: { type: 'integer', minimum: 1 },
+    headSha: { type: 'string', pattern: '^[0-9a-fA-F]{40}$' },
+    riskTier: { type: 'string', enum: [...RISK_TIERS] },
+    passedChecks: {
+      type: 'array', minItems: 1, maxItems: 64, uniqueItems: true,
+      items: { type: 'string', minLength: 1, maxLength: 128 },
+      description: 'Names of checks observed completed/success on this exact head, including all required checks.',
+    },
+    requiresHumanApproval: { type: 'boolean' },
+  };
+  return {
+    name: 'submit_pr_ready',
+    turnBound: true,
+    description: `Stage the final PR candidate for ${repo} after green CI. This does not approve or merge; the Hub independently verifies GitHub.`,
+    parameters: { type: 'object', properties, required: ['prNumber', 'headSha', 'riskTier', 'passedChecks'], additionalProperties: false },
+    execute(args = {}) {
+      if (closed) return { ok: false, code: 'TURN_INACTIVE', error: 'The delivery turn has ended.' };
+      const { prNumber, riskTier, passedChecks, requiresHumanApproval } = args;
+      const headSha = typeof args.headSha === 'string' && normalizeFullSha(args.headSha);
+      if (Object.keys(args).some((name) => !Object.hasOwn(properties, name))
+        || !Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !RISK_TIERS.has(riskTier)
+        || (binding.prNumber && binding.prNumber !== prNumber) || (binding.headSha && binding.headSha !== headSha)
+        || (requiresHumanApproval !== undefined && typeof requiresHumanApproval !== 'boolean')
+        || !Array.isArray(passedChecks) || !passedChecks.length || passedChecks.length > 64
+        || passedChecks.some((name) => typeof name !== 'string' || !name.trim() || name.length > 128)
+        || new Set(passedChecks.map((name) => name.trim().toLowerCase())).size !== passedChecks.length) {
+        return { ok: false, code: 'INVALID_PR_READY', error: 'Provide the bound PR number, full head SHA, risk tier and distinct successful check names.' };
+      }
+      const requiredChecks = passedChecks.map((name) => name.trim()).sort();
+      const next = {
+        state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier,
+        ...(requiresHumanApproval || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
+        requiredChecks,
+        checkRuns: requiredChecks.map((name) => ({ name, headSha, status: 'completed', conclusion: 'success' })),
+      };
+      if (conflict || (candidate && JSON.stringify(candidate) !== JSON.stringify(next))) {
+        conflict = true;
+        return { ok: false, code: 'CONFLICTING_PR_READY', error: 'Conflicting PR candidates in one turn; cannot deliver.' };
+      }
+      candidate = next;
+      return { ok: true, staged: true, prUrl: next.prUrl, headSha };
+    },
+    finish() {
+      closed = true;
+      if (conflict) throw new Error('Conflicting PR candidates in one turn.');
+      return candidate;
+    },
+  };
+}
+
 export function validateMergePrRequest(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'Merge request payload must be an object.' };

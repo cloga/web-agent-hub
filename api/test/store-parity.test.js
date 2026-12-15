@@ -24,7 +24,7 @@ const {
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
-const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
@@ -309,8 +309,9 @@ test('both adapters supply primary and append candidates during a rolling bridge
   const root = mkdtempSync(join(tmpdir(), 'wah-evidence-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [adapterType, storeFactory] of [['copilot-cli', () => new MemoryStore()], ['dsh', createAzureStore]]) {
-    for (const legacy of [true, false]) {
-      await t.test(`${adapterType}: ${legacy ? 'legacy' : 'bound'} envelope`, async (t) => {
+    for (const mode of ['legacy', 'bound', 'structured']) {
+      await t.test(`${adapterType}: ${mode} envelope`, async (t) => {
+        const legacy = mode === 'legacy';
         const store = storeFactory();
         const complete = await startEvidenceOrder(store);
         for (const [turnId, headSha] of [['original', 'a'.repeat(40)], ['followup', 'b'.repeat(40)]]) {
@@ -325,9 +326,17 @@ test('both adapters supply primary and append candidates during a rolling bridge
             const receipts = [];
             const bridge = new WebAgentHubBridge({
               hubUrl: 'https://hub.example', hostId: 'worker', hostToken: 'fixture', adapterType, workspacesBaseRoot: root,
-              runner: { runTurn: async () => ({
-                text: isAppend ? JSON.stringify(evidence, null, 2) : `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\``,
-              }) },
+              runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
+              runner: { runTurn: async ({ hubTools }) => {
+                const tool = hubTools.find((item) => item.name === 'submit_pr_ready');
+                if (mode === 'structured') {
+                  const result = await tool.execute({ prNumber: 145, headSha, riskTier: 'L2', passedChecks: ['API'] });
+                  assert.equal(result.staged, true);
+                  return { text: 'All changes are ready for independent review.' };
+                }
+                assert.equal(tool, undefined);
+                return { text: isAppend ? JSON.stringify(evidence, null, 2) : `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\`` };
+              } },
               fetchImpl: async (url, init) => {
                 if (String(url).endsWith('/messages')) receipts.push(JSON.parse(init.body));
                 return { ok: true, status: 201, json: async () => ({}) };
@@ -335,7 +344,7 @@ test('both adapters supply primary and append candidates during a rolling bridge
               logger: { info() {}, warn() {}, error() {} },
             });
             bridge.publishToSession = () => {};
-            await bridge._runTurn({
+            const envelope = {
               v: '1.0', type: 'turn.start', sessionId: 'execution', turnId, hostId: 'worker',
               payload: {
                 prompt: 'Deliver the PR.', reportFailureToHub: true,
@@ -345,12 +354,15 @@ test('both adapters supply primary and append candidates during a rolling bridge
                 }),
                 member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
               },
-            });
+            };
+            const bound = await bindWorkOrderTurn(store, await store.getSession('execution'), 'worker', envelope);
+            await bridge._runTurn(mode === 'structured' ? bound.envelope : envelope);
             assert.equal(receipts.length, 1);
             const [receipt] = receipts;
             assert.equal(receipt.role, 'assistant');
             assert.equal(receipt.status, 'completed');
             assert.equal(receipt.deliveryState, 'has_result');
+            assert.deepEqual(receipt.deliveryEvidence, mode === 'structured' ? evidence : undefined);
             assert.deepEqual(receipt.deliveryBinding, {
               sessionId: 'execution', turnId,
               ...(legacy ? {} : {
@@ -458,6 +470,7 @@ test('work-order append queue drain and legacy outbox/pending replay preserve th
       const prepared = await store.getQueueOutbox('execution', ref.outboxId);
       const expected = {
         workOrderId: 'evidence', workOrderRoomId: 'room', workOrderAppendId: 'followup',
+        verificationStrategy: 'hub_unified_premerge',
         projectRepo: { repo: 'cloga/web-agent-hub' },
       };
       const assertBinding = (envelope) => {

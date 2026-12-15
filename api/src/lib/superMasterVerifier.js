@@ -914,6 +914,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       : (Array.isArray(marked.configSnapshot?.changedFiles) ? marked.configSnapshot.changedFiles : []));
   const riskTier = structured?.riskTier || marked.riskTier || marked.configSnapshot?.riskTier || '';
   const verifierReasoningEffort = resolveDerivedRoleReasoningEffort('verifier', {
+    taskType: marked.taskType,
     title: marked.title,
     prompt: marked.prompt,
     acceptanceCriteria: marked.acceptanceCriteria,

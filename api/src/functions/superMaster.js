@@ -1246,6 +1246,8 @@ async function handleSuperMasterDirectory(request) {
       ];
       const pointer = Object.fromEntries(pointerKeys.filter((key) => summary[key] !== undefined)
         .map((key) => [key, summary[key]]));
+      if (wo.verificationStrategy) pointer.verificationStrategy = wo.verificationStrategy;
+      if (wo.mergeState?.status) pointer.mergeStatus = wo.mergeState.status;
       pointer.title = Array.from(summary.title).slice(0, 80).join('');
       if (summary.summary) pointer.summary = Array.from(summary.summary).slice(0, 60).join('');
       activeWorkOrders.push(pointer);

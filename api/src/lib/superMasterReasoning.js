@@ -46,6 +46,16 @@ function normalizeConcreteEffort(raw) {
   return CONCRETE_REASONING_EFFORTS.includes(val) ? val : '';
 }
 
+// Remove only routine delivery clauses, not whole criteria: a real risk may follow on the same line.
+function taskScope(text) {
+  return text
+    .replace(/(?:保持|保留|维持|沿用|遵守|通过|不(?:得|要)?(?:降低|放宽|弱化|绕过|跳过))\s*(?:现有|既有|原有|所有|全部)?(?:安全|质量|审批|交付|合并|验收|本地|CI)?(?:门禁|护栏)(?:不变|不降级)?/gi, ' ')
+    .replace(/\b(?:keep|retain|preserve|maintain|respect|do not (?:weaken|bypass|skip))\s+(?:(?:all|the|existing|current|security|quality|CI|approval|merge)\s+){0,5}(?:gates?|guardrails?)\b(?:\s+(?:unchanged|intact))?/gi, ' ')
+    .replace(/^[ \t#*-]*(?:交付|验收|合并)门禁[ \t]*[:：]|\bnode\s+scripts[\\/]verify-repo-guardrails\.mjs\b/gim, ' ')
+    .replace(/(\b(?:ci|checks?|api-unit)\b[ `,，:：]+)adapters-guardrails\b/gi, '$1')
+    .replace(/\b(?:no|do not)\s+(?:deployment|deploy|release)\b|(?:无需|禁止|不得)(?:生产部署|发布|上线)/gi, ' ');
+}
+
 function normalizeSuperMasterEffort(raw) {
   const val = String(raw || '').trim().toLowerCase();
   return SUPER_MASTER_REASONING_EFFORTS.includes(val) ? val : '';
@@ -68,7 +78,7 @@ function minReasoningEffort(a, b) {
 }
 
 function classifySuperMasterTurnEffort(input = {}) {
-  const text = String(input.prompt || '').trim();
+  const text = taskScope(String(input.prompt || '')).trim();
   const attachments = Array.isArray(input.attachments) ? input.attachments : [];
   const historyCount = Math.max(0, Number(input.historyCount) || 0);
   const recentMessages = Array.isArray(input.recentMessages) ? input.recentMessages : [];
@@ -163,6 +173,7 @@ function resolveSuperMasterTurnReasoning({
 function hasHighRiskWorkOrderSignals(text, context = {}) {
   if (Number(context.boundedPivotCount || 0) > 0) return true;
   if (context.isContinuation === true || context.isRework === true) return true;
+  if (context.taskType === 'refactor' || context.riskTier === 'L3') return true;
   if (XHIGH_SECURITY_RE.test(text) || XHIGH_DEPLOY_RE.test(text) || XHIGH_ARCH_RE.test(text)) return true;
   return false;
 }
@@ -206,13 +217,15 @@ function isL1DocsOrTestsOnly(combinedText, context = {}) {
 function resolveDerivedRoleReasoningEffort(role, context = {}) {
   const normalizedRole = String(role || '').trim().toLowerCase();
   const requested = normalizeConcreteEffort(context.requestedEffort);
-  const combinedText = [
+  const taskText = [
     context.title || '',
     context.prompt || '',
     context.question || '',
     context.purpose || '',
     ...(Array.isArray(context.acceptanceCriteria) ? context.acceptanceCriteria : []),
   ].filter(Boolean).join('\n');
+  const combinedText = normalizedRole === 'dispatch_task' || normalizedRole === 'verifier'
+    ? taskScope(taskText) : taskText;
 
   if (normalizedRole === 'dispatch_task') {
     const taskType = String(context.taskType || 'implementation').trim().toLowerCase();

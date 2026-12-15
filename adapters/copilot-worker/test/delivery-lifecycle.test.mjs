@@ -187,8 +187,11 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
     hostId: 'worker',
     hostToken: 'fixture',
     workspacesBaseRoot: root,
-    runner: { runTurn: async ({ turnId }) => {
+    runner: { runTurn: async ({ turnId, hubTools }) => {
       executed += 1;
+      await hubTools.find(({ name }) => name === 'submit_pr_ready').execute({
+        prNumber: 42, headSha: SHA_A, riskTier: 'L2', passedChecks: ['api-unit'],
+      });
       return turnId === 'waiting' ? {
         text: 'Waiting for CI.',
         deliveryLifecycle: {
@@ -216,6 +219,7 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
     type: 'turn.start', sessionId: 'work', turnId, hostId: 'worker', payload: {
       member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
       prompt: 'Complete the work.', reportFailureToHub: true, workOrderId: 'wo', workOrderRoomId: 'room',
+      verificationStrategy: 'hub_unified_premerge', projectRepo: { repo: 'sample/repo' },
     },
   });
   await bridge._runTurn(start('primary'));
@@ -223,10 +227,13 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
     ['has_result', 'has_result', 'has_result', 'failed_or_timed_out']);
   assert.match(receipts[0].messageId, /^m_wm_[a-f0-9]{40}$/);
   assert.ok(receipts.every((receipt) => receipt.messageId === receipts[0].messageId));
+  assert.ok(receipts.slice(0, 3).every((receipt) => receipt.deliveryEvidence?.headSha === SHA_A));
+  assert.equal(receipts.at(-1).deliveryEvidence, undefined);
 
   await bridge._runTurn(start('waiting'));
   const waits = receipts.filter((receipt) => receipt.turnId === 'waiting');
   assert.ok(waits.length && waits.every((receipt) => receipt.deliveryState === 'in_flight' && !receipt.messageId && !receipt.status));
+  assert.ok(waits.every((receipt) => !receipt.deliveryEvidence));
   assert.ok(!events.some((event) => event.turnId === 'waiting' && event.type === 'turn.done'));
   assert.ok(events.some((event) => event.turnId === 'waiting' && event.type === 'turn.state' && event.payload.active === false));
 

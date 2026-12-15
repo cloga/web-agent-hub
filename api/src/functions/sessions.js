@@ -118,6 +118,7 @@ const {
 const {
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
+  VERIFICATION_STRATEGIES,
   TERMINAL_NODE_STATUSES,
   RETRYABLE_NODE_STATUSES,
   isExecutionModeEscalation,
@@ -4708,8 +4709,15 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   const dispatchSource = gate.dispatchSource;
   const detectedHighRiskActions = gate.detectedHighRiskActions || [];
+  const directRepo = actor.delegatedBySuperMaster && sessionId === actor.superMasterSessionId
+    && isInteractiveSuperMasterSession(session) && actor.sourceMessage?.role === 'user'
+    && !automaticActor && !continuationOf && !followupSourceRef
+    ? normalizeRepo(effectiveProjectRepo?.repo) : '';
+  const singleDelivery = directRepo && body.independentTask !== true
+    && ['implementation', 'refactor', 'review'].includes(taskType);
   const dispatchKeyInfo = computeDispatchKey({
     roomId: sessionId,
+    projectRepo: directRepo,
     dispatchKey: body.dispatchKey,
     idempotencyKey: derivedIdempotencyKey,
     sourceMessageId,
@@ -4980,6 +4988,24 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (existingFollowupSuccessorResponse) {
     return existingFollowupSuccessorResponse;
   }
+  const targetHostRecords = targetHostIds.map((hid) => (
+    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
+  ));
+  const verificationStrategy = isSuperMasterDispatch
+    ? negotiateVerificationStrategy({
+      isSuperMasterWorkOrder: true, taskType, executionMode, targetHosts: targetHostRecords,
+      parallelVerification: superMasterPolicy?.parallelVerification !== false,
+    })
+    : '';
+  const existingDelivery = async (owner) => {
+    if (!await canAccessWorkOrderTargets(store, member, owner, nodeMap)) {
+      return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original executor is required.' } };
+    }
+    return { status: 409, jsonBody: {
+      code: 'UNIFIED_DELIVERY_EXISTS', roomId: sessionId, workOrderId: owner.workOrderId,
+      error: `Use get_task_status for ${owner.workOrderId}. The Hub owns independent review, rework and merge. Use append_task for changes to this feature, or independentTask=true only for a distinct objective.`,
+    } };
+  };
   if (!continuationOf && dispatchKeyInfo.key) {
     if (typeof store.listWorkOrders === 'function') {
       const existingList = await store.listWorkOrders(sessionId, 50, { includeAll: Boolean(automaticActor) });
@@ -4993,6 +5019,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
             deduplicated: true,
           },
         };
+      }
+      if (singleDelivery) {
+        const owner = existingList.find((order) => order.sourceMessageId === sourceMessageId
+          && order.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+          && !order.independentTask && !order.continuationOf && !order.followupOf
+          && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === directRepo);
+        if (owner) return existingDelivery(owner);
       }
     }
     if (typeof store.reserveWorkOrderDispatch === 'function') {
@@ -5054,7 +5087,24 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let workOrderReasoningEffort = '';
   let allImmediatelyTerminal = false;
   let isSuperMasterWorkOrder = false;
+  let executorReservation;
   try {
+  // Different prompts and idempotency keys can race for the same feature before either order is visible.
+  if (singleDelivery && verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
+    const key = `executor_${crypto.createHash('sha256').update(JSON.stringify([sourceMessageId, directRepo])).digest('hex')}`;
+    const claim = await store.reserveWorkOrderDispatch(sessionId, key, { workOrderId, createdMs: nowMs }, {
+      allowReplace: async (prior) => nowMs - prior.createdMs > DISPATCH_RESERVATION_TTL_MS
+        && !await store.getWorkOrder(sessionId, prior.workOrderId),
+    });
+    if (!claim.reserved) {
+      const owner = claim.reservation?.workOrderId && await store.getWorkOrder(sessionId, claim.reservation.workOrderId);
+      if (owner) return existingDelivery(owner);
+      return { status: 409, jsonBody: {
+        code: 'WORK_ORDER_DISPATCH_IN_PROGRESS', error: 'This request is already assigning an executor. Check get_task_status.',
+      } };
+    }
+    executorReservation = key;
+  }
   for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
       const conflict = await reserveChild();
@@ -5222,26 +5272,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
-  const smPolicyForStrategy = isSuperMasterWorkOrder ? await loadSuperMasterPolicy(store, member) : null;
-  const targetHostRecords = targetHostIds.map((hid) => (
-    mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, nowMs, member)
-  ));
-  const verificationStrategy = isSuperMasterWorkOrder
-    ? negotiateVerificationStrategy({
-      isSuperMasterWorkOrder,
-      taskType,
-      executionMode,
-      targetHosts: targetHostRecords,
-      parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
-    })
-    : '';
-
   if (isSuperMasterWorkOrder && verificationStrategy === 'legacy_dual') {
     await recordUnifiedPremergeDegradation(store, {
       verificationStrategy,
       isSuperMasterWorkOrder,
       isReadOnly: isReadOnlyWorkOrder({ taskType }, executionMode),
-      parallelVerification: smPolicyForStrategy?.parallelVerification !== false,
+      parallelVerification: superMasterPolicy?.parallelVerification !== false,
       targetHosts: targetHostRecords,
       recommendedVersions: RECOMMENDED_ADAPTER_VERSIONS,
       memberId: member.memberId,
@@ -5274,6 +5310,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       } : {}),
     } : {}),
     ownerKind,
+    ...(directRepo && body.independentTask === true ? { independentTask: true } : {}),
     ...(automaticActor && body.automationMeta ? { automationMeta: body.automationMeta } : {}),
     ...(continuationOf && !automaticActor && plannedDispatches.length ? { continuationDispatchPending: true } : {}),
     ...(dispatchKeyInfo.key ? { dispatchKey: dispatchKeyInfo.key } : {}),
@@ -5398,6 +5435,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     workOrderPersisted = true;
   }
   } finally {
+    if (executorReservation && !workOrderPersisted) {
+      await store.releaseWorkOrderDispatch(sessionId, executorReservation, workOrderId);
+    }
     if (dispatchReserved && !workOrderPersisted && typeof store.releaseWorkOrderDispatch === 'function') {
       await store.releaseWorkOrderDispatch(sessionId, dispatchKeyInfo.key, workOrderId).catch(() => {});
     }

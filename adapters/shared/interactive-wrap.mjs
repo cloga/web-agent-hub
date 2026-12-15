@@ -214,7 +214,12 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
     takeNotice,
     submitDispatch(roomId, body, send) {
       const room = canonicalHubId(roomId);
-      // Unkeyed requests that could deduplicate share a lane; the API owns the full canonical identity.
+      // Let the first direct write publish its receipt before a same-turn review can race it.
+      if (room === canonicalHubId(body.superMasterSessionId) && body.projectRepo
+        && !body.independentTask && !body.followupOf && ['implementation', 'refactor', 'review'].includes(body.taskType)) {
+        const { repo } = canonicalAskScope({ projectRepo: body.projectRepo });
+        return serialize(JSON.stringify(['feature', room, repo.toLowerCase()]), () => send(body));
+      }
       const lane = body.idempotencyKey
         ? ['dispatch-key', room, body.idempotencyKey.slice(0, 120)]
         : ['dispatch', room, canonicalHubId(body.targetHostId), body.prompt.slice(0, 6000).trim()];

@@ -390,9 +390,29 @@ or Actions capabilities are missing or an unapproved tool is present.
 
 ### Super Master work-order delivery evidence
 
-Primary and appended work-order turns carry the work-order ID. On completion,
-both adapters post `status: completed` and `deliveryState: has_result`. The Hub
-also accepts a standalone `pr_ready` JSON object or a fenced JSON block in an
+For a single-repository feature, Super Master prefers one qualified Copilot
+executor. A direct request defaults to one unified delivery per source message
+and repository. Use `append_task` on the original order for corrections and
+`get_task_status` for progress, not a second Critic or merge order. A competing
+dispatch returns `UNIFIED_DELIVERY_EXISTS` with the original order ID once
+persisted. Use `independentTask: true` for a genuinely separate parallel goal;
+other repositories, linked dependencies (`followupOf`), recovery continuations,
+explicit project rooms and legacy delivery retain their own routes. Routine
+instructions to preserve existing gates do not raise reasoning effort by
+themselves. This does not change the risk classifier or approval rules.
+
+Primary and appended work-order turns carry the work-order ID and negotiated
+verification strategy. On `hub_unified_premerge` writes, Copilot SDK and DSH
+expose `submit_pr_ready` for the current turn. Supply `prNumber`, `headSha`,
+`riskTier` and `passedChecks` (names observed successful on that head).
+The bridge derives the URL from the bound repository and stages structured
+`deliveryEvidence` for the successful terminal receipt. A plain-text summary
+is sufficient. Staging is not delivery, approval or permission to merge.
+
+On completion, both adapters post `status: completed` and
+`deliveryState: has_result`. Older hosts and Copilot CLI/ACP without custom
+SDK tools can still send a standalone `pr_ready` JSON object or a fenced JSON block.
+The Hub also accepts these formats in an
 older worker's final `assistant` receipt with `durationMs` and no status or
 lifecycle markers. The authenticated host, execution session and turn must match
 the assignment, and any supplied work-order ID must match before settlement or

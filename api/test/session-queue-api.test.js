@@ -15,7 +15,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
 const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
-const { handleCreateWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+const { handleCreateWorkOrder, handleAppendWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
   reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
 const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
@@ -437,6 +437,59 @@ test('createWorkOrder runs strict delegation policy before dedup, atomically blo
   );
   const recovered = await handleCreateWorkOrder(request({ host: 'home-pc', body: retryBody }));
   assert.equal(recovered.status, 201);
+});
+
+test('a direct single-repo feature keeps one executor and leaves Critic and merge to the Hub', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  await store.upsertHost({
+    hostId: 'worker', adapterType: 'copilot-cli',
+    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+    workspaceTree: ['first', 'other'].map((name) => ({
+      workspaceId: name, path: path.join(os.tmpdir(), name), git: { repo: `sample/${name}` },
+    })),
+  });
+  const trigger = await store.appendMessage('s', { role: 'user', content: 'Implement a feature.' });
+  const base = {
+    targetHostId: 'worker', projectRepo: 'sample/first', executionMode: 'autopilot',
+    superMasterSessionId: 's', sourceMessageId: trigger.messageId,
+    prompt: 'Change the queue icon.', acceptanceCriteria: ['Keep the existing guardrails.'],
+  };
+  const dispatch = (extra) => handleCreateWorkOrder(request({ host: 'home-pc', body: { ...base, ...extra } }));
+  const [a, b] = await Promise.all([dispatch(), dispatch({ prompt: 'Implement the same feature.', idempotencyKey: 'second' })]);
+  const [first, conflict] = [a, b].sort((x, y) => x.status - y.status);
+  assert.equal(first.status, 201, JSON.stringify(first.jsonBody.error));
+  assert.equal(conflict.status, 409);
+  const { workOrder } = first.jsonBody;
+  const { workOrderId } = workOrder;
+  const executor = workOrder.nodes.worker.execSessionId;
+  assert.equal(workOrder.verificationStrategy, 'hub_unified_premerge');
+  assert.equal(workOrder.reasoningEffort, 'high');
+  assert.equal((await dispatch({ acceptanceCriteria: [] })).jsonBody.code, 'STRICT_DELEGATION_DOD_REQUIRED');
+  for (const extra of [
+    { taskType: 'review', executionMode: 'readonly', prompt: 'Run an extra Critic.' },
+    { prompt: 'Open a second order for merging.', idempotencyKey: 'third' },
+  ]) {
+    const attempt = await dispatch(extra);
+    assert.equal(attempt.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+    assert.equal(attempt.jsonBody.workOrderId, workOrderId);
+  }
+  const append = await handleAppendWorkOrder({
+    ...request({ host: 'home-pc', body: {
+      sourceMessageId: trigger.messageId, superMasterSessionId: 's', content: 'Add a focused regression test.',
+    } }),
+    params: { sessionId: 's', workOrderId },
+  });
+  assert.equal(append.status, 200);
+  assert.equal(append.jsonBody.append.execSessionId, executor);
+  const starts = events.filter((event) => event.type === 'turn.start');
+  assert.ok(starts.length > 0 && starts.every((event) => event.sessionId === executor
+    && event.payload.verificationStrategy === 'hub_unified_premerge'));
+  assert.equal((await store.listWorkOrders('s', 50)).length, 1);
+  assert.equal((await dispatch({ projectRepo: 'sample/other' })).status, 201);
+  assert.equal((await dispatch({ independentTask: true, prompt: 'Independent parallel change.' })).status, 201);
+  const next = await store.appendMessage('s', { role: 'user', content: 'A different feature.' });
+  assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
 });
 
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
