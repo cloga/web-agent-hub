@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
@@ -653,12 +654,31 @@ function deploymentEvidence(state, ledger, releaseStatus) {
   if (!(observation.status === 'confirmed' && coversMerge) && observation.status !== 'failed') return recorded;
   return {
     status: observation.status, coversMerge, deployedCommitSha, deployedAt, deploymentTarget: PRODUCTION_TARGET,
+    source: POST_MERGE_DEPLOY_SOURCE,
     environmentKind: 'authorized_live', version: observation.version, manifestSha256: observation.sha256,
   };
 }
 
 function deploymentMatchesMerge(dep, ledger) {
   return Boolean(dep?.status === 'confirmed' && (dep.deployedCommitSha === ledger.mergeCommitSha || dep.coversMerge === true));
+}
+
+function hostReleaseBinding(dep, ledger, release, adapter) {
+  if (dep?.source === POST_MERGE_DEPLOY_SOURCE && deploymentMatchesMerge(dep, ledger)) {
+    const rollout = release?.adapterRollout;
+    const artifact = rollout?.source === POST_MERGE_DEPLOY_SOURCE && rollout.deployedCommitSha === dep.deployedCommitSha
+      ? rollout.targets?.[adapter] : null;
+    return { artifact, commitSha: artifact?.commitSha || '', deployedCommitSha: dep.deployedCommitSha };
+  }
+  return { artifact: null, commitSha: ledger.mergeCommitSha, deployedCommitSha: ledger.mergeCommitSha };
+}
+
+function hostManifestMatches(manifest, binding) {
+  if (!binding.commitSha || manifest.commitSha !== binding.commitSha) return false;
+  if (!binding.artifact) return true;
+  return manifest.version === parseSemver(binding.artifact.version)?.normalized && manifest.sha256 === binding.artifact.sha256
+    && (!binding.artifact.minShellVersion
+      || [0, 1].includes(compareSemver(manifest.minShellVersion, binding.artifact.minShellVersion)));
 }
 
 function extractLedgerPremergeAndMerge(workOrder = {}) {
@@ -1079,6 +1099,7 @@ function evaluateDeliveryGoalGate({
       const recommendedVersion = parseSemver(recVersions?.[adapter])?.normalized || '';
       const requiredVersion = maxSemver(recommendedVersion, hrCfg.requiredVersions?.[adapter] || '');
       const manifest = state.evidence.hostManifests?.[adapter] || null;
+      const binding = hostReleaseBinding(dep, ledger, workOrder.releaseStatus, adapter);
       const adapterMissing = [];
 
       if (!requiredVersion) {
@@ -1095,7 +1116,7 @@ function evaluateDeliveryGoalGate({
         } else {
           const mIssues = [];
           if (manifest.synthetic === true) mIssues.push(`SYNTHETIC_HOST_MANIFEST_${adapter}`);
-          if (manifest.commitSha !== ledger.mergeCommitSha) mIssues.push(`HOST_MANIFEST_SHA_MISMATCH_${adapter}`);
+          if (!hostManifestMatches(manifest, binding)) mIssues.push(`HOST_MANIFEST_SHA_MISMATCH_${adapter}`);
           if (!manifest.publishedAt || Date.parse(manifest.publishedAt) < Date.parse(ledger.mergedAt)) {
             mIssues.push(`HOST_MANIFEST_STALE_${adapter}`);
           }
@@ -1194,7 +1215,7 @@ function evaluateDeliveryGoalGate({
           && receipt.adapterType === adapter
           && receipt.synthetic !== true
           && receipt.interruptedActiveTurn !== true
-          && receipt.deployedCommitSha === ledger.mergeCommitSha
+          && receipt.deployedCommitSha === binding.deployedCommitSha
           && receipt.runningVersion === manifest.version
           && receipt.manifestSha256 === manifest.sha256
           && receipt.effectiveAt && Date.parse(receipt.effectiveAt) >= Date.parse(manifest.publishedAt)
@@ -1856,16 +1877,27 @@ async function handleRegisterGoalGate(req, { store, env = process.env, recommend
       }, MAX_HISTORY_ENTRIES),
     };
     const nextReleaseStatus = { ...(latest.releaseStatus || {}) };
+    if (recheck.dod.deploymentTarget !== PRODUCTION_TARGET
+      && nextReleaseStatus.deployed?.source === POST_MERGE_DEPLOY_SOURCE) {
+      delete nextReleaseStatus.deployed;
+      delete nextReleaseStatus.deploymentBatch;
+      delete nextReleaseStatus.adapterRollout;
+      if (nextReleaseStatus.merged?.status === 'confirmed') Object.assign(nextReleaseStatus, mergedReleaseFields(nextReleaseStatus.probeTrack));
+    }
     if (recheck.dod.profile !== 'host_rollout') {
       nextReleaseStatus.hostUpdated = {
         status: 'not_applicable',
         note: recheck.dod.notApplicableReasons.host_rollout.slice(0, 120),
         verifiedAt: nowIso,
       };
-    } else if (nextReleaseStatus.hostUpdated?.status === 'not_applicable') {
+    } else if (nextReleaseStatus.hostUpdated?.status === 'not_applicable'
+      || !isDeepStrictEqual(gate.dod?.hostRollout, recheck.dod.hostRollout)) {
       nextReleaseStatus.hostUpdated = { status: 'unconfirmed' };
     }
     if (recheck.dod.profile === 'merge_only') {
+      delete nextReleaseStatus.deploymentBatch;
+      delete nextReleaseStatus.adapterRollout;
+      if (nextReleaseStatus.merged?.status === 'confirmed') Object.assign(nextReleaseStatus, mergedReleaseFields(nextReleaseStatus.probeTrack));
       nextReleaseStatus.deployed = {
         status: 'not_applicable',
         note: recheck.dod.notApplicableReasons.deployment.slice(0, 120),
@@ -2390,6 +2422,11 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (!deploymentTarget || (gate.dod.deploymentTarget && deploymentTarget !== gate.dod.deploymentTarget)) {
         return persistRejected(409, 'DEPLOYMENT_TARGET_MISMATCH', `Deployment target "${deploymentTarget}" does not match DoD target "${gate.dod.deploymentTarget}".`);
       }
+      const currentDeployment = deploymentEvidence(gate, ledger, latest.releaseStatus);
+      if (currentDeployment?.source === POST_MERGE_DEPLOY_SOURCE && currentDeployment.status === 'confirmed'
+        && currentDeployment.deployedCommitSha !== ledger.mergeCommitSha) {
+        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', 'A direct merge-SHA receipt cannot replace the observed production batch.');
+      }
       if (!deployedCommitSha || deployedCommitSha !== ledger.mergeCommitSha) {
         return persistRejected(
           409,
@@ -2451,14 +2488,21 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       const sha256 = normalizeHex64(body.sha256 || body.manifestSha256 || '');
       const publishedAt = normalizeIsoTimestamp(body.publishedAt || body.verifiedAt || nowIso);
       const minShellVersion = body.minShellVersion ? (parseSemver(body.minShellVersion)?.normalized || '') : '';
+      const binding = hostReleaseBinding(deploymentEvidence(gate, ledger, latest.releaseStatus), ledger, latest.releaseStatus, adapterType);
       if (body.minShellVersion && !minShellVersion) {
         return persistRejected(400, 'INVALID_MIN_SHELL_VERSION', 'Invalid semver for minShellVersion.');
       }
-      if (!commitSha || commitSha !== ledger.mergeCommitSha) {
-        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Host manifest commit "${commitSha || 'missing'}" does not match confirmed merge commit "${ledger.mergeCommitSha}".`);
+      if (!binding.commitSha) {
+        return persistRejected(409, 'HOST_RELEASE_TARGET_UNCONFIRMED', 'The production adapter artifact is not verified yet.');
+      }
+      if (!commitSha || commitSha !== binding.commitSha) {
+        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Host manifest commit "${commitSha || 'missing'}" does not match the verified adapter target "${binding.commitSha}".`);
       }
       if (!version || !sha256) {
         return persistRejected(400, 'INVALID_HOST_MANIFEST', 'Host manifest requires valid semver version and 64-char sha256 digest.');
+      }
+      if (!hostManifestMatches({ commitSha, version, sha256, minShellVersion }, binding)) {
+        return persistRejected(409, 'HOST_MANIFEST_TARGET_MISMATCH', 'Host manifest does not match verified production version, digest, or shell requirement.');
       }
       if (!publishedAt || isFutureTimestamp(publishedAt, nowMs) || Date.parse(publishedAt) < Date.parse(ledger.mergedAt)) {
         return persistRejected(409, 'STALE_EVIDENCE_TIMESTAMP', 'Host manifest publishedAt must be on or after merge time and not in the future.');
@@ -2529,6 +2573,10 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (!manifest) {
         return persistRejected(409, 'HOST_MANIFEST_MISSING', `No release manifest recorded for "${adapterType}" before host receipt.`);
       }
+      const binding = hostReleaseBinding(deploymentEvidence(gate, ledger, latest.releaseStatus), ledger, latest.releaseStatus, adapterType);
+      if (!hostManifestMatches(manifest, binding)) {
+        return persistRejected(409, 'HOST_MANIFEST_TARGET_MISMATCH', 'Current host manifest does not match the verified release target.');
+      }
       const deployedCommitSha = normalizeFullSha(body.deployedCommitSha || body.commitSha || '');
       const runningVersion = parseSemver(body.runningVersion || body.adapterVersion || '')?.normalized || '';
       const manifestSha256 = normalizeHex64(body.manifestSha256 || '');
@@ -2546,8 +2594,8 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (liveCapacity.busy) {
         return persistRejected(409, 'HOST_ACTIVE_TURN_DEFERRED', `Host "${hostId}" has active turns; rollout must stay deferred until active turns finish.`);
       }
-      if (deployedCommitSha !== ledger.mergeCommitSha) {
-        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Host receipt commit "${deployedCommitSha || 'missing'}" does not match confirmed merge commit "${ledger.mergeCommitSha}".`);
+      if (deployedCommitSha !== binding.deployedCommitSha) {
+        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Host receipt commit "${deployedCommitSha || 'missing'}" does not match the deployment "${binding.deployedCommitSha}".`);
       }
       if (runningVersion !== manifest.version || manifestSha256 !== manifest.sha256) {
         return persistRejected(409, 'HOST_RECEIPT_MANIFEST_MISMATCH', `Host receipt version/digest (${runningVersion}) does not match published manifest (${manifest.version}).`);
@@ -2863,7 +2911,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       recommendedVersions,
       nowMs,
     });
-    if (gate.dod.profile === 'host_rollout') {
+    if (gate.dod.profile === 'host_rollout' && nextReleaseStatus.hostUpdated?.source !== POST_MERGE_DEPLOY_SOURCE) {
       if (evaluation.nodes.host_rollout.status === 'passed') {
         const versionsSummary = gate.dod.hostRollout.applicableAdapters
           .map((adapter) => `${adapter}@${evaluation.auditChain.hostVersions[adapter]?.manifestVersion || ''}`)
@@ -2872,7 +2920,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
           ...nextReleaseStatus,
           hostUpdated: {
             status: 'confirmed',
-            sha: ledger.mergeCommitSha,
+            sha: evaluation.auditChain.deployedCommitSha || ledger.mergeCommitSha,
             verifiedAt: nowIso,
             note: versionsSummary.slice(0, 120),
           },

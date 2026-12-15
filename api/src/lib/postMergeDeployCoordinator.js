@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { mergedReleaseFields } = require('./liveE2e');
+const { compareSemver } = require('./deliveryGoalGate');
 const { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE: SOURCE, createPostMergeDeployReader, sha } = require('./postMergeDeployEvidence');
 
 const BATCH_QUIET_MS = 120_000;
@@ -17,9 +18,10 @@ const orderOfRefs = (a, b) => refTime(a) - refTime(b) || a.prNumber - b.prNumber
 function mergeRef(order) {
   const merge = order?.mergeState;
   const receipt = order?.releaseStatus?.merged;
-  const target = order?.goalGate?.dod?.deploymentTarget;
-  if (!order || order.stoppedAt || order.verificationStatus === 'stopped'
-    || (target && target !== PRODUCTION_TARGET)
+  const dod = order?.goalGate?.dod;
+  if (!order || order.stoppedAt || order.supersededBy || order.verificationStatus === 'stopped'
+    || (dod && (dod.profile === 'merge_only' || dod.deploymentTarget !== PRODUCTION_TARGET))
+    || order.releaseStatus?.deployed?.status === 'not_applicable'
     || merge?.repo !== SOURCE_REPO || merge.status !== 'merged' || merge.reviewerVerified !== true
     || !sha(merge.mergeCommitSha) || !sha(merge.headSha) || merge.reviewedHeadSha !== merge.headSha
     || !Number.isSafeInteger(merge.prNumber) || merge.prNumber < 1 || !Number.isFinite(Date.parse(merge.mergedAt))
@@ -35,7 +37,23 @@ function needsPostMergeReconciliation(order) {
   if (!ref) return false;
   const { deployed, hostUpdated } = order.releaseStatus;
   if (deployed?.mergeCommitSha === ref.mergeCommitSha && deployed.note === 'merge_not_on_production_main') return false;
-  return deployed?.status !== 'confirmed' || !['confirmed', 'not_applicable'].includes(hostUpdated?.status);
+  if (deployed?.status !== 'confirmed' || !hostFinal(hostUpdated, deployed)) return true;
+  return declaredAdapters(order).some((adapter) => !rolloutBinding(order.releaseStatus, deployed)?.targets?.[adapter]);
+}
+
+function declaredAdapters(order) {
+  const dod = order.goalGate?.dod;
+  return dod?.profile === 'host_rollout' ? (dod.hostRollout?.applicableAdapters || []) : [];
+}
+
+function hostFinal(host, deployed) {
+  return host?.status === 'not_applicable' || (host?.status === 'confirmed'
+    && (host.source !== SOURCE || host.deploymentSha === deployed?.sha));
+}
+
+function rolloutBinding(release, deployed) {
+  return deployed?.status === 'confirmed' && release.adapterRollout?.source === SOURCE
+    && release.adapterRollout.deployedCommitSha === deployed.sha ? release.adapterRollout : null;
 }
 
 function currentBatch(order, ref) {
@@ -71,7 +89,7 @@ async function collectBatch(store, orders, reader, nowMs, signal) {
     const open = slot?.value.status === 'collecting' ? slot.value : null;
     const members = new Map((open?.members || []).map((ref) => [key(ref), ref]));
     const additions = orders.map(mergeRef).sort(orderOfRefs)
-      .filter((ref) => !members.has(key(ref))).slice(0, BATCH_LIMIT - members.size);
+      .filter((ref) => refTime(ref) <= nowMs && !members.has(key(ref))).slice(0, BATCH_LIMIT - members.size);
     await Promise.all(additions.map(async (ref) => {
       const latest = await store.getWorkOrder(ref.roomId, ref.workOrderId);
       if (isDeepStrictEqual(mergeRef(latest), ref) && !currentBatch(latest, ref)
@@ -146,9 +164,12 @@ async function deploymentStatus(reader, ref) {
       comparison: relation, ...live };
   }
   const run = await reader.deployRun();
-  if (run.status === 'failed' && covers(await reader.compare(ref.mergeCommitSha, run.sha))) {
+  const failures = (run.failures || []).filter((attempt) => attempt.failedAt >= refTime(ref));
+  const relations = await Promise.all(failures.map((attempt) => reader.compare(ref.mergeCommitSha, attempt.sha)));
+  const failure = failures.find((_, i) => covers(relations[i]));
+  if (failure) {
     return { status: 'failed', source: SOURCE, mergeCommitSha: ref.mergeCommitSha,
-      sha: run.sha, runUrl: run.runUrl, note: 'production_upload_failed' };
+      sha: failure.sha, runUrl: failure.runUrl, failedAt: failure.failedAt, note: 'production_upload_failed' };
   }
   const note = run.status === 'in_progress' ? 'production_deployment_in_progress'
     : !live ? 'production_manifest_unavailable'
@@ -157,6 +178,24 @@ async function deploymentStatus(reader, ref) {
     status: run.status === 'in_progress' || relation ? 'unconfirmed' : 'inconclusive',
     source: SOURCE, mergeCommitSha: ref.mergeCommitSha, ...(live ? { sha: live.sha } : {}), note,
   };
+}
+
+async function adapterRollout(reader, order, ref, targets, deployed) {
+  if (!targets || deployed?.status !== 'confirmed') return null;
+  const previous = rolloutBinding(order.releaseStatus, deployed)?.targets || {};
+  const adapters = [...new Set([...Object.keys(targets || {}), ...declaredAdapters(order)])];
+  if (!adapters.length) return null;
+  const evidence = await Promise.all(adapters.map(async (adapter) => {
+    const target = previous[adapter] || await reader.rolloutTarget(adapter, deployed);
+    if (!target) return [adapter, null];
+    if (Object.hasOwn(targets || {}, adapter)) {
+      const minimum = targets[adapter];
+      const comparison = compareSemver(target.version, minimum);
+      if (comparison === null || comparison < 0 || !covers(await reader.compare(ref.mergeCommitSha, target.commitSha))) return [adapter, null];
+    }
+    return [adapter, target];
+  }));
+  return { source: SOURCE, deployedCommitSha: deployed.sha, targets: Object.fromEntries(evidence.filter(([, target]) => target)) };
 }
 
 function hostStatus(order, targets, hosts, nodes, nowMs, mergedAt) {
@@ -202,20 +241,34 @@ function updateStage(previous, observed, nowMs) {
 }
 
 async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal) {
+  order = await store.getWorkOrder(order.roomId, order.workOrderId);
+  if (!needsPostMergeReconciliation(order)) return;
   const ref = mergeRef(order);
+  if (refTime(ref) > nowMs) return;
   const release = order.releaseStatus;
   const merge = await reader.merge(ref);
   let deployed;
   let hostUpdated;
+  let rollout;
   if (merge.status === 'verified') {
-    const [deployment, targets] = await Promise.all([
+    const [deployment, mergedTargets] = await Promise.all([
       release.deployed?.status === 'confirmed' ? null : deploymentStatus(reader, ref),
-      ['confirmed', 'not_applicable'].includes(release.hostUpdated?.status) ? null : reader.hostTargets(ref, merge),
+      release.hostUpdated?.status === 'not_applicable' && !declaredAdapters(order).length ? null : reader.hostTargets(ref, merge),
     ]);
     deployed = deployment;
-    if (!['confirmed', 'not_applicable'].includes(release.hostUpdated?.status)) {
-      const { hosts, nodes } = targets && Object.keys(targets).length ? await getDirectory() : { hosts: [], nodes: [] };
-      hostUpdated = hostStatus(order, targets, hosts, nodes, nowMs, refTime(ref));
+    const effective = release.deployed?.status === 'confirmed' ? release.deployed : currentBatch(order, ref) ? deployed : null;
+    rollout = await adapterRollout(reader, order, ref, mergedTargets, effective);
+    if (!hostFinal(release.hostUpdated, effective)) {
+      const adapters = [...new Set([...Object.keys(mergedTargets || {}), ...declaredAdapters(order)])];
+      const targets = mergedTargets && Object.fromEntries(adapters.map((adapter) => [adapter,
+        effective?.status === 'confirmed' ? rollout?.targets[adapter]?.version || '' : mergedTargets[adapter] || '',
+      ]));
+      const directory = targets && Object.keys(targets).length ? await getDirectory() : { hosts: [], nodes: [], sampledAt: nowMs };
+      hostUpdated = {
+        ...hostStatus(order, targets, directory.hosts, directory.nodes, directory.sampledAt, refTime(ref)),
+        source: SOURCE, ...(effective?.status === 'confirmed' ? { deploymentSha: effective.sha } : {}),
+        sampledAt: directory.sampledAt,
+      };
     }
   } else {
     deployed = { status: 'inconclusive', source: SOURCE, mergeCommitSha: ref.mergeCommitSha,
@@ -229,20 +282,30 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
     }
     const current = latest.releaseStatus;
     const next = { ...current };
+    if (!isDeepStrictEqual(current.deployed, release.deployed)) return { abort: true };
     if (deployed && (deployed.status !== 'confirmed' || currentBatch(latest, ref)) && current.deployed?.status !== 'confirmed'
+      && (current.deployed?.status !== 'failed' || current.deployed.mergeCommitSha !== ref.mergeCommitSha
+        || deployed.status === 'confirmed' || (deployed.status === 'failed' && deployed.failedAt >= (current.deployed.failedAt ?? -Infinity)))
       && !(Date.parse(current.deployed?.verifiedAt) > nowMs)) {
       next.deployed = updateStage(current.deployed, deployed, nowMs);
       if (deployed.status === 'confirmed') {
         Object.assign(next, mergedReleaseFields(current.probeTrack), { stage: 'deployed', deployedCommit: deployed.sha });
       }
     }
-    if (hostUpdated && !['confirmed', 'not_applicable'].includes(current.hostUpdated?.status)
-      && !(Date.parse(current.hostUpdated?.verifiedAt) > nowMs)) next.hostUpdated = updateStage(current.hostUpdated, hostUpdated, nowMs);
+    if (rollout && rollout.deployedCommitSha === next.deployed?.sha) next.adapterRollout = {
+      ...rollout, targets: { ...rolloutBinding(current, next.deployed)?.targets, ...rollout.targets },
+    };
+    if (hostUpdated && !hostFinal(current.hostUpdated, next.deployed)
+      && isDeepStrictEqual(current.hostUpdated, release.hostUpdated)
+      && !(Date.parse(current.hostUpdated?.verifiedAt) > hostUpdated.sampledAt)) {
+      const { sampledAt, ...observation } = hostUpdated;
+      next.hostUpdated = updateStage(current.hostUpdated, observation, sampledAt);
+    }
     return isDeepStrictEqual(current, next) ? { abort: true } : { patch: { releaseStatus: next } };
   });
 }
 
-async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now(), signal, reader, hosts, nodes }) {
+async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now(), clock = Date.now, signal, reader, hosts, nodes }) {
   reader ||= createPostMergeDeployReader({ signal, nowMs });
   if (!reader.enabled) return;
   orders = orders.filter(needsPostMergeReconciliation);
@@ -254,7 +317,7 @@ async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now()
   await collectBatch(store, waiting, reader, nowMs, signal);
   let directory;
   const getDirectory = () => directory ||= Promise.all([hosts || store.listHosts(), nodes || store.listAgentNodes()])
-    .then(([hosts, nodes]) => ({ hosts, nodes }));
+    .then(([hosts, nodes]) => ({ hosts, nodes, sampledAt: Math.max(nowMs, clock()) }));
   // Use small groups so the sweep's deadline bounds fanout on large ledgers.
   for (let i = 0; i < orders.length; i += 6) {
     signal?.throwIfAborted();

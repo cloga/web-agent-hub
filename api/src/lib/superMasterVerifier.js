@@ -1428,6 +1428,7 @@ function confirmedMergePatch(order, { mergeCommitSha, mergedAt, verifiedAt, sour
     delete releaseStatus.deployed;
     delete releaseStatus.hostUpdated;
     delete releaseStatus.deploymentBatch;
+    delete releaseStatus.adapterRollout;
   }
   return {
     verificationStatus: 'verified',

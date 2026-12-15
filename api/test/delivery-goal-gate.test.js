@@ -290,6 +290,10 @@ function coordinatorReader(overrides = {}) {
     merge: async () => ({ status: 'verified' }),
     compare: async (base, head) => base === head ? 'identical' : base < head ? 'ahead' : 'behind',
     hostTargets: async () => ({}),
+    rolloutTarget: async (adapter, deployed) => ({
+      commitSha: deployed.sha, version: adapter === 'dsh' ? '0.2.100' : '0.2.104',
+      sha256: adapter === 'dsh' ? DSH_MANIFEST_SHA256 : COPILOT_MANIFEST_SHA256,
+    }),
     liveDeployment: async () => null,
     deployRun: async () => ({ status: 'unavailable' }),
     ...overrides,
@@ -301,7 +305,117 @@ function productionManifest(sha) {
     manifestUrl: 'https://ai.cloga.cc/releases/copilot-worker/manifest.json' };
 }
 
+test('merge-only and stale queued orders never acquire a production batch or lose not_applicable', async () => {
+  const store = new MemoryStore();
+  const { roomId, workOrderId, ownerHeaders, opts } = await seedFixture(store, { repo: SOURCE_REPO, liveTrack: '' });
+  const read = () => store.getWorkOrder(roomId, workOrderId);
+  const reader = coordinatorReader({ liveDeployment: async () => productionManifest(MERGE_SHA) });
+  const tick = (order, seconds) => runPostMergeDeployCoordinator({
+    store, orders: [order], reader, nowMs: Date.parse(isoAt(seconds)),
+  });
+  const stale = await read();
+  await tick(stale, 1);
+  const registration = await handleRegisterGoalGate(makeReq(roomId, workOrderId, { headers: ownerHeaders, body: {
+    profile: 'merge_only', notApplicableReasons: {
+      deployment: 'Merge is the only requested delivery', host_rollout: 'No host rollout requested',
+      deployment_probe: 'No live probe requested', independent_scenario: 'No scenario requested',
+    },
+  } }), opts(2));
+  assert.equal(registration.status, 200);
+  await tick(stale, 121);
+  await tick(await read(), 181);
+  const release = (await read()).releaseStatus;
+  assert.equal(release.deployed.status, 'not_applicable');
+  assert.equal(release.hostUpdated.status, 'not_applicable');
+  assert.equal(release.deploymentBatch, undefined);
+  assert.equal(release.stage, 'merged');
+  assert.equal((await store.getPostMergeDeployBatch()).value.members, undefined);
+});
+
+test('a SHA-bound upload failure survives later skipped, unavailable and unrelated in-flight runs', async () => {
+  const store = new MemoryStore();
+  const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
+  const { roomId, workOrderId } = order;
+  await store.createWorkOrder(roomId, order);
+  let run = { status: 'no_failed_upload', failures: [{
+    sha: MERGE_SHA, failedAt: Date.parse(isoAt(1)), runUrl: 'https://github.com/cloga/web-agent-hub-deploy/actions/runs/1/attempts/1',
+  }] };
+  let live = productionManifest('1'.repeat(40));
+  const reader = coordinatorReader({ liveDeployment: async () => live, deployRun: async () => run });
+  const tick = async (seconds) => {
+    await runPostMergeDeployCoordinator({ store, orders: [await store.getWorkOrder(roomId, workOrderId)], reader, nowMs: Date.parse(isoAt(seconds)) });
+    return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus.deployed;
+  };
+  const failed = await tick(1);
+  assert.equal(failed.status, 'failed');
+  for (const [index, status] of ['no_failed_upload', 'unavailable', 'in_progress'].entries()) {
+    run = { status };
+    assert.deepEqual(await tick(121 + 60 * index), failed);
+  }
+  live = productionManifest(MERGE_SHA);
+  assert.equal((await tick(301)).status, 'confirmed');
+});
+
+test('host reconciliation samples time after reading the directory and rejects timestamps still in the future', async () => {
+  const store = new MemoryStore();
+  const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
+  const { roomId, workOrderId } = order;
+  await store.createWorkOrder(roomId, order);
+  const reader = coordinatorReader({ hostTargets: async () => ({ dsh: '0.2.100' }) });
+  const tick = async (seconds, firstHeartbeat) => {
+    await runPostMergeDeployCoordinator({
+      store, orders: [await store.getWorkOrder(roomId, workOrderId)], reader,
+      nowMs: Date.parse(isoAt(seconds)), clock: () => Date.parse(isoAt(seconds + 2)),
+      hosts: [
+        { hostId: 'dsh-live', adapterType: 'dsh', version: '0.2.100', lastSeenAt: isoAt(firstHeartbeat) },
+        { hostId: 'dsh-future', adapterType: 'dsh', version: '0.2.100', lastSeenAt: isoAt(seconds + 60) },
+      ],
+      nodes: [{ agentId: 'dsh-future', adapterType: 'dsh' }],
+    });
+    return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus.hostUpdated;
+  };
+  const observation = await tick(30, 31);
+  assert.equal(observation.status, 'partial');
+  assert.deepEqual(observation.hosts.map(({ status }) => status), ['offline_or_stale', 'confirmed']);
+});
+
 for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure', createAzureStore]]) {
+  test(`${name}: the covering deployment pins the superseding adapter version, not arbitrary newer versions`, async () => {
+    const store = createStore();
+    const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
+    const { roomId, workOrderId } = order;
+    await store.createWorkOrder(roomId, order);
+    const deployedSha = '3'.repeat(40);
+    const targetVersion = '0.2.102';
+    const laterOrder = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO, roomId, workOrderId: 'wo-later', prNumber: 132, mergeCommitSha: deployedSha });
+    await store.createWorkOrder(roomId, laterOrder);
+    const reader = coordinatorReader({
+      hostTargets: async (ref) => ({ dsh: ref.mergeCommitSha === deployedSha ? targetVersion : '0.2.100' }),
+      liveDeployment: async () => productionManifest(deployedSha),
+      rolloutTarget: async (adapter, deployment) => {
+        assert.equal(adapter, 'dsh');
+        assert.equal(deployment.sha, deployedSha);
+        return { commitSha: deployedSha, version: targetVersion, sha256: DSH_MANIFEST_SHA256 };
+      },
+    });
+    const tick = async (seconds, version) => {
+      await runPostMergeDeployCoordinator({
+        store, orders: await Promise.all([workOrderId, laterOrder.workOrderId].map((id) => store.getWorkOrder(roomId, id))),
+        reader, nowMs: Date.parse(isoAt(seconds)),
+        hosts: [{ hostId: 'dsh-host', adapterType: 'dsh', version, lastSeenAt: isoAt(seconds - 1) }], nodes: [],
+      });
+      return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus;
+    };
+    await tick(10, '0.2.100');
+    const stale = await tick(130, '0.2.100');
+    assert.equal(stale.deployed.sha, deployedSha);
+    assert.equal(stale.deploymentBatch.batchId, (await store.getWorkOrder(roomId, laterOrder.workOrderId)).releaseStatus.deploymentBatch.batchId);
+    assert.equal(stale.hostUpdated.status, 'unconfirmed');
+    assert.equal(stale.hostUpdated.targets.dsh, targetVersion);
+    assert.equal((await tick(190, '0.2.103')).hostUpdated.status, 'unconfirmed');
+    assert.equal((await tick(250, targetVersion)).hostUpdated.status, 'confirmed');
+  });
+
   test(`${name}: simultaneous sweeps persist one batch for consecutive merges and confirm exact/ancestor coverage`, async () => {
     const store = createStore();
     const orders = Array.from({ length: 5 }, (_, index) => buildVerifiedMergedWorkOrder({
@@ -399,11 +513,13 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     assert.equal(release.deployed.status, 'unconfirmed');
     assert.equal(release.deployed.note, 'production_deployment_in_progress');
     assert.equal(release.hostUpdated.status, 'partial');
-    run = { status: 'failed', sha: '1'.repeat(40) };
+    run = { status: 'no_failed_upload', failures: [{ sha: '1'.repeat(40), failedAt: Date.parse(isoAt(180)) }] };
     release = await tick(190, { dsh: '0.2.101', 'copilot-cli': '0.2.103' });
     assert.equal(release.deployed.status, 'unconfirmed');
     assert.equal(release.hostUpdated.status, 'unconfirmed');
-    run = { status: 'failed', sha: MERGE_SHA, runUrl: 'https://github.com/cloga/web-agent-hub-deploy/actions/runs/1/attempts/1' };
+    run = { status: 'no_failed_upload', failures: [{
+      sha: MERGE_SHA, failedAt: Date.parse(isoAt(240)), runUrl: 'https://github.com/cloga/web-agent-hub-deploy/actions/runs/1/attempts/1',
+    }] };
     release = await tick(250, targets);
     assert.equal(release.deployed.status, 'failed');
     assert.equal(release.stage, 'merged');
@@ -452,12 +568,14 @@ test('deployment reader verifies the public source, complete adapter diff, and m
   assert.deepEqual(await reader.deployRun(), { status: 'unavailable' });
 });
 
-test('private workflow evidence only reports a failed upload if its public SHA is proven', async () => {
+test('private workflow history skips cooldown runs and only reports a failed upload if its public SHA is proven', async () => {
   const deployRepo = 'cloga/web-agent-hub-deploy';
-  for (const [uploadConclusion, publicSha, expected] of [['failure', MERGE_SHA, 'failed'], ['skipped', MERGE_SHA, 'no_failed_upload'], ['failure', '', 'unavailable']]) {
+  for (const [id, uploadConclusion, publicSha, expected] of [
+    [77, 'failure', MERGE_SHA, 'failed'], [78, 'skipped', MERGE_SHA, 'no_failed_upload'], [79, 'failure', '', 'unavailable'],
+  ]) {
     const reader = createPostMergeDeployReader({
       env: { HUB_PUBLIC_URL: 'https://ai.cloga.cc', HUB_GITHUB_PATROL_TOKENS_JSON: JSON.stringify({ [deployRepo]: 'test-read' }) },
-      nowMs: BASE_TIME,
+      nowMs: Date.parse(isoAt(10)),
       fetchImpl: async (url, opts) => {
         const { hostname, pathname } = new URL(url);
         if (hostname === 'example.blob.core.windows.net') {
@@ -465,21 +583,60 @@ test('private workflow evidence only reports a failed upload if its public SHA i
           return new Response(`${isoAt(2)} Checked out ${SOURCE_REPO}@${publicSha} with detached HEAD.\n`);
         }
         assert.equal(opts.headers.Authorization, 'Bearer test-read');
-        if (pathname.endsWith('/deploy-swa.yml/runs')) return Response.json({ workflow_runs: [{
-          id: 77, run_attempt: 2, head_branch: 'main', path: '.github/workflows/deploy-swa.yml',
-          event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', head_sha: OLD_MERGE_SHA,
-        }] });
-        if (pathname.endsWith('/runs/77/attempts/2/jobs')) return Response.json({ jobs: [{ id: 78, name: 'deploy', steps: [
+        if (pathname.endsWith('/deploy-swa.yml/runs')) {
+          assert.ok(Number(new URL(url).searchParams.get('per_page')) > 1);
+          const common = { head_branch: 'main', path: '.github/workflows/deploy-swa.yml', status: 'completed', head_sha: OLD_MERGE_SHA };
+          return Response.json({ workflow_runs: [
+            { ...common, id: 80, run_attempt: 1, event: 'schedule', conclusion: 'success' },
+            { ...common, id, run_attempt: 2, event: 'workflow_dispatch', conclusion: 'failure' },
+          ] });
+        }
+        if (pathname.endsWith(`/runs/${id}/attempts/2/jobs`)) return Response.json({ total_count: 1, jobs: [{ id: 78, name: 'deploy', status: 'completed', steps: [
           { name: 'Resolve exact public commit', conclusion: 'success', started_at: isoAt(1), completed_at: isoAt(3) },
-          { name: 'Deploy to Azure Static Web Apps', conclusion: uploadConclusion },
+          { name: 'Deploy to Azure Static Web Apps', conclusion: uploadConclusion, completed_at: isoAt(4) },
         ] }] });
         assert.ok(pathname.endsWith('/jobs/78/logs'));
         return Response.redirect('https://example.blob.core.windows.net/logs/78');
       },
     });
     const result = await reader.deployRun();
-    assert.equal(result.status, expected);
-    assert.equal(result.sha, expected === 'failed' ? MERGE_SHA : undefined);
+    assert.equal(result.status, expected === 'failed' ? 'no_failed_upload' : expected);
+    assert.equal(result.failures[0]?.sha, expected === 'failed' ? MERGE_SHA : undefined);
+  }
+});
+
+test('adapter release lookup requires the live artifact version and source to match the covering deployment', async () => {
+  const deployedSha = 'c'.repeat(40);
+  const artifactSha = 'd'.repeat(40);
+  const unrelatedSha = 'e'.repeat(40);
+  for (const [reported, commit, accepted] of [
+    ['0.2.102', artifactSha, true], ['0.2.103', artifactSha, false], ['0.2.102', unrelatedSha, false],
+  ]) {
+    const reader = createPostMergeDeployReader({
+      env: { HUB_PUBLIC_URL: 'https://ai.cloga.cc' }, nowMs: BASE_TIME,
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.includes('/contents/adapters/')) {
+          assert.equal(new URL(url).searchParams.get('ref'), deployedSha);
+          return Response.json({ version: path.includes('/dsh-plugin/') ? '0.2.102' : '0.2.104' });
+        }
+        if (path.endsWith('/dsh-plugin/manifest.json')) return Response.json({
+          format: 'web-agent-hub-dsh-plugin-manifest-v1', commit, version: reported,
+          sha256: DSH_MANIFEST_SHA256, minShellVersion: '0.2.24',
+        });
+        if (path.includes('/compare/')) return Response.json({
+          status: commit === artifactSha ? 'ahead' : 'diverged',
+          base_commit: { sha: commit }, merge_base_commit: { sha: artifactSha },
+        });
+        assert.fail(`Unexpected request: ${path}`);
+      },
+    });
+    const deployed = productionManifest(deployedSha);
+    assert.deepEqual(await reader.rolloutTarget('dsh', deployed), accepted
+      ? { commitSha: artifactSha, version: '0.2.102', sha256: DSH_MANIFEST_SHA256, minShellVersion: '0.2.24' } : null);
+    assert.deepEqual(await reader.rolloutTarget('copilot-cli', deployed),
+      { commitSha: deployedSha, version: '0.2.104', sha256: DEPLOY_MANIFEST_SHA256 });
+    assert.equal(await reader.rolloutTarget('copilot-cli', { ...deployed, version: '0.2.105' }), null);
   }
 });
 
@@ -566,6 +723,11 @@ test('Goal Gate accepts a batch descendant for deployment, but requires a probe 
   assert.equal(evaluation.jsonBody.evaluation.auditChain.mergeCommitSha, MERGE_SHA);
   assert.equal(evaluation.jsonBody.evaluation.auditChain.deployedCommitSha, deployedSha);
   assert.equal(evaluation.jsonBody.evaluation.nodes.deployment_probe.status, 'pending');
+  const staleDeployment = await handleRecordEvidence(request(releaseHeaders, {
+    kind: 'deployment', receiptId: 'batch-replace-with-old', deploymentTarget: 'production-swa',
+    deployedCommitSha: MERGE_SHA, manifestSha256: DEPLOY_MANIFEST_SHA256,
+  }), opts(123));
+  assert.equal(staleDeployment.jsonBody.code, 'EVIDENCE_SHA_MISMATCH');
   const probe = { kind: 'deployment_probe', deploymentTarget: 'production-swa',
     probeTrack: 'api_live', liveVerified: true, probeEvidence: 'Verified production API behavior' };
   const wrong = await handleRecordEvidence(request(releaseHeaders, {
@@ -578,6 +740,64 @@ test('Goal Gate accepts a batch descendant for deployment, but requires a probe 
   assert.equal(actual.status, 200);
   assert.equal(actual.jsonBody.evaluation.nodes.deployment_probe.status, 'passed');
   assert.notEqual(actual.jsonBody.evaluation.nodes.independent_scenario.status, 'passed');
+});
+
+test('Goal Gate accepts a reused DSH artifact from the verified batch with receipts bound to the actual deployment', async () => {
+  const store = new MemoryStore();
+  const f = await seedFixture(store, { repo: SOURCE_REPO, liveTrack: 'api_live' });
+  const { roomId, workOrderId, ownerHeaders, releaseHeaders, dshHostHeaders, opts } = f;
+  const request = (headers, body) => makeReq(roomId, workOrderId, { headers, body });
+  const registration = await handleRegisterGoalGate(request(ownerHeaders, {
+    profile: 'host_rollout', deploymentTarget: 'production-swa',
+    hostRollout: { applicableAdapters: ['dsh'], notApplicableAdapters: { 'copilot-cli': 'Only the DSH adapter changed' } },
+  }), opts(1));
+  assert.equal(registration.status, 200);
+  const deployedSha = '4'.repeat(40);
+  const artifactSha = '3'.repeat(40);
+  const targetVersion = '0.2.100';
+  const reader = coordinatorReader({
+    hostTargets: async () => ({ dsh: '0.2.99' }),
+    liveDeployment: async () => productionManifest(deployedSha),
+    rolloutTarget: async () => ({ commitSha: artifactSha, version: targetVersion, sha256: DSH_MANIFEST_SHA256, minShellVersion: '0.2.24' }),
+  });
+  for (const seconds of [2, 122]) {
+    await runPostMergeDeployCoordinator({
+      store, orders: [await store.getWorkOrder(roomId, workOrderId)], reader, nowMs: Date.parse(isoAt(seconds)),
+    });
+  }
+  const manifest = { kind: 'host_manifest', adapterType: 'dsh', version: targetVersion, sha256: DSH_MANIFEST_SHA256, minShellVersion: '0.2.24' };
+  for (const [label, overrides] of [['old', { commitSha: MERGE_SHA }], ['unproven', { commitSha: deployedSha }],
+    ['digest', { sha256: COPILOT_MANIFEST_SHA256 }], ['shell', { minShellVersion: '0.2.23' }]]) {
+    const response = await handleRecordEvidence(request(releaseHeaders, {
+      ...manifest, commitSha: artifactSha, receiptId: `batch-manifest-${label}`, ...overrides,
+    }), opts(123));
+    assert.equal(response.status, 409);
+  }
+  const acceptedManifest = await handleRecordEvidence(request(releaseHeaders, {
+    ...manifest, commitSha: artifactSha, receiptId: 'batch-manifest-actual',
+  }), opts(124));
+  assert.equal(acceptedManifest.status, 200);
+  const receipt = { kind: 'host_effective_receipt', hostId: 'dsh-host-1', adapterType: 'dsh', runningVersion: targetVersion,
+    manifestSha256: DSH_MANIFEST_SHA256, shellVersion: '0.2.24' };
+  const wrong = await handleRecordEvidence(request(dshHostHeaders, {
+    ...receipt, deployedCommitSha: artifactSha, receiptId: 'batch-host-artifact-sha',
+  }), opts(125));
+  assert.equal(wrong.jsonBody.code, 'EVIDENCE_SHA_MISMATCH');
+  const actual = await handleRecordEvidence(request(dshHostHeaders, {
+    ...receipt, deployedCommitSha: deployedSha, receiptId: 'batch-host-deployed-sha',
+  }), opts(126));
+  assert.equal(actual.status, 200);
+  const evaluation = await handleGetGoalGate(request(ownerHeaders), opts(127));
+  assert.equal(evaluation.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
+  assert.equal(evaluation.jsonBody.evaluation.nodes.deployment_probe.status, 'pending');
+  const scenario = await handleRegisterScenario(request(f.acceptorHeaders, baseScenarioBody()), opts(128));
+  assert.equal(scenario.status, 201);
+  const rejectedScenario = await handleRecordEvidence(request(f.acceptorHeaders, {
+    kind: 'independent_scenario', receiptId: 'batch-scenario-no-versions', deploymentTarget: 'production-swa',
+    deployedCommitSha: deployedSha, scenarioId: scenario.jsonBody.scenario.scenarioId, scenarioVersion: 1,
+    scenarioDigest: scenario.jsonBody.scenario.digest, passed: true, expectationResults: [],
+  }), opts(129));
+  assert.equal(rejectedScenario.jsonBody.code, 'MISSING_OBSERVED_HOST_VERSIONS');
 });
 
 test('same target blocks settlement across merge-no-deploy, deploy SHA mismatch, single-adapter rollout, and probe-pass/scenario-fail before settling once', async () => {

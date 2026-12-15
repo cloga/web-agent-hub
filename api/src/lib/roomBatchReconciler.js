@@ -951,7 +951,6 @@ function createRoomBatchReconciler({
         const budget = AbortSignal.timeout(2500);
         await runPostMergeDeployCoordinator({
           store, orders: [...postMergeOrders.values()], nowMs, signal: abortSignal ? AbortSignal.any([budget, abortSignal]) : budget,
-          hosts: hostMap && [...hostMap.values()], nodes: nodeMap && [...nodeMap.values()],
         });
       } catch (error) {
         if (stopped()) throw error;
