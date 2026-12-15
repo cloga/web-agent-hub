@@ -963,6 +963,63 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     } finally { await f.close(); }
   });
 
+  test('cliUpgradeRequired and cli_upgrade_required render clear Chinese upgrade guidance in host cards and dialog', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+        await page.route('**/api/github-auth/config', (route) => route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({
+            bindings: {},
+            oauthClientId: 'Iv1.exampleApp',
+            hubDeviceLoginConfigured: true,
+            oauthClientIdSource: 'hub_config',
+            hosts: [{
+              hostId: 'host-0',
+              displayName: 'Dev PC',
+              online: true,
+              githubAuth: {
+                cliAvailable: true,
+                cliUpgradeRequired: true,
+                cliVersion: '2.71.2',
+                deviceLoginConfigured: true,
+                supportsRemoteClientId: true,
+                profiles: [{ profileId: PROFILE_ID, status: 'error', host: 'github.com' }],
+              },
+            }],
+          }),
+        }));
+        await page.route('**/api/github-auth/operations/*', (route) => {
+          const opId = new URL(route.request().url()).pathname.split('/').at(-1);
+          return route.fulfill({
+            contentType: 'application/json',
+            body: JSON.stringify({
+              operationId: opId,
+              hostId: 'host-0',
+              profileId: PROFILE_ID,
+              status: 'failed',
+              error: 'cli_upgrade_required',
+              expiresAt: new Date(Date.now() + 60000).toISOString(),
+            }),
+          });
+        });
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-agents').click();
+        const panel = page.locator('#github-auth-panel');
+        const hostCard = panel.locator('.azure-host').first();
+        await hostCard.getByText('GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
+        await hostCard.getByText('需升级 gh', { exact: true }).waitFor();
+        await hostCard.getByText(/winget upgrade --id GitHub\.cli -e/).waitFor();
+        await hostCard.getByRole('button', { name: '刷新', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+        await dialog.getByText(/宿主机 GitHub CLI \(gh\) 版本过旧，不支持 --no-refresh \/ --json/).waitFor();
+        assert.doesNotMatch(await dialog.textContent(), /cli_upgrade_required/);
+        await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+        assert.match(await hostCard.locator('.github-host-notice').textContent(), /版本过旧/);
+        assert.equal(await panel.evaluate((el) => el.scrollWidth > el.clientWidth + 1), false);
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    });
+
   test('newer auth_required replaces live login polling and ignores the delayed success response', { timeout: 20000 }, async (t) => {
     const require = createRequire(import.meta.url);
     const load = Module._load;

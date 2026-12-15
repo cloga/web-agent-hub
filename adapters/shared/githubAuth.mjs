@@ -13,7 +13,10 @@ export { resolveGhExecutable, safeLogin as sanitizeGitHubLogin };
 const PROFILE_ID = /^[a-zA-Z0-9._-]{1,48}$/;
 const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const CLI_VERSION = /^gh version (\d{1,3}\.\d{1,3}\.\d{1,3})(?:[-+\s]|$)/m;
 const caches = new Map();
+export const isGitHubCliUnsupportedFlagError = (text) =>
+  /\bunknown flag:\s*--(?:no-refresh|json|active)\b/i.test(stripVTControlCharacters(String(text || '')));
 const safeLogin = (value) => typeof value === 'string' && LOGIN.test(value)
   && !/^(?:gh[pousr]_|github_pat_)/i.test(value) ? value : '';
 export const validateGitHubProfileId = (id) => typeof id === 'string' && PROFILE_ID.test(id)
@@ -149,9 +152,32 @@ async function executeGitHub(args, configDir, options) {
   }
   // gh returns exit 1 for an invalid account, but still supplies the structured summary.
   if ([0, 1].includes(result.code) && result.stdout?.trim()) return result.stdout;
+  const cleanDiagnostics = stripVTControlCharacters(diagnostics);
   if (result.code === 1 && /^You are not logged into any (?:GitHub hosts\b|accounts on github\.com\s*$)/m
-    .test(stripVTControlCharacters(diagnostics))) return '{"hosts":{}}';
+    .test(cleanDiagnostics)) return '{"hosts":{}}';
+  if (isGitHubCliUnsupportedFlagError(cleanDiagnostics)) {
+    throw Object.assign(new Error('GitHub CLI upgrade required.'), { code: 'GITHUB_CLI_UPGRADE_REQUIRED' });
+  }
   throw new Error('Missing GitHub auth summary.');
+}
+
+async function probeGitHubCliVersion(options) {
+  try {
+    const proc = (options.launch || launchGitHubProcess)(['--version'], {
+      ...(options.executable ? { executable: options.executable } : {}),
+      env: { ...(options.env || process.env), GH_PROMPT_DISABLED: '1' },
+      timeoutMs: 3000,
+      ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
+    options.onProcess?.(proc);
+    const result = await proc.completion;
+    if (result.terminationUnconfirmed || result.cancelled || result.timedOut || result.error || result.code !== 0) return '';
+    const match = CLI_VERSION.exec(stripVTControlCharacters(String(result.stdout || '')));
+    return match ? match[1] : '';
+  } catch {
+    return '';
+  }
 }
 
 export async function probeGitHubAuth(options = {}) {
@@ -176,6 +202,8 @@ export async function probeGitHubAuth(options = {}) {
   }
   cache.pending = (async () => {
     let cliAvailable = true;
+    let cliUpgradeRequired = false;
+    let cliVersion = '';
     const checkedAt = new Date().toISOString();
     const profiles = [];
     for (const profileId of ids) {
@@ -186,17 +214,30 @@ export async function probeGitHubAuth(options = {}) {
           profiles.push({ profileId, status: 'auth_required', host: 'github.com', checkedAt });
           continue;
         }
+        if (cliUpgradeRequired) {
+          profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt });
+          continue;
+        }
         const raw = await (options.execute || ((args, dir) => executeGitHub(args, dir, options)))(
           ['auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts'], configDir);
         profiles.push(profileSummary(raw, profileId, checkedAt));
       } catch (error) {
         if (error.terminationUnconfirmed) throw error;
         if (error.code === 'GITHUB_CLI_UNAVAILABLE') cliAvailable = false;
+        if (error.code === 'GITHUB_CLI_UPGRADE_REQUIRED') cliUpgradeRequired = true;
         profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt });
       }
     }
+    if (cliUpgradeRequired && (!options.execute || options.launch) && !options.shouldCancel?.()) {
+      cliVersion = await probeGitHubCliVersion(options);
+    }
     cache.at = Date.now();
-    cache.value = { cliAvailable, checkedAt, profiles };
+    cache.value = {
+      cliAvailable,
+      ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
+      checkedAt,
+      profiles,
+    };
     return cache.value;
   })();
   try { return await cache.pending; } finally { cache.pending = null; }
@@ -319,6 +360,7 @@ export function createGitHubAuthController(options = {}) {
       observedSnapshot = snapshot;
       const oldProfiles = new Map(previous?.profiles.map((profile) => [profile.profileId, profile]));
       if (previous && (previous.cliAvailable !== snapshot.cliAvailable
+        || Boolean(previous.cliUpgradeRequired) !== Boolean(snapshot.cliUpgradeRequired)
         || snapshot.profiles.some(({ profileId, status, login }) => {
           const old = oldProfiles.get(profileId);
           return old ? old.status !== status || old.login !== login : status === 'authenticated';
@@ -359,6 +401,29 @@ export function createGitHubAuthController(options = {}) {
         if (!isGitHubDeviceLoginConfigured(clientId)) {
           throw Object.assign(new Error('GitHub device login is not configured.'), { code: 'device_login_unconfigured' });
         }
+        if (cache.value?.cliUpgradeRequired) {
+          const precheck = await probe({ profileIds: ['default'], explicitOnly: true, force: true, operation, cache: {} });
+          if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
+          if (precheck.cliUpgradeRequired) {
+            const previous = cache.value;
+            cache.value = {
+              cliAvailable: previous?.cliAvailable || precheck.cliAvailable,
+              cliUpgradeRequired: true,
+              ...(precheck.cliVersion ? { cliVersion: precheck.cliVersion } : previous?.cliVersion ? { cliVersion: previous.cliVersion } : {}),
+              checkedAt: precheck.checkedAt,
+              profiles: previous?.profiles || [],
+            };
+            cache.at = Date.now();
+            observedSnapshot = cache.value;
+            options.onProfileChanged?.();
+            await report(operation, 'cli_upgrade_required');
+            return;
+          }
+          if (precheck.cliAvailable && precheck.profiles.every((item) => item.status !== 'error')) {
+            const { cliUpgradeRequired: _u, cliVersion: _v, ...rest } = cache.value;
+            cache.value = rest;
+          }
+        }
         const timeoutMs = Math.max(1, Math.min(options.loginTimeoutMs ?? 8 * 60000, 15 * 60000));
         const expiresAt = Math.min(Date.now() + timeoutMs, Date.parse(request.expiresAt) || Infinity);
         const timeout = AbortSignal.timeout(Math.max(1, expiresAt - Date.now()));
@@ -383,24 +448,43 @@ export function createGitHubAuthController(options = {}) {
         catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
-      const snapshot = await probe({ profileIds: [request.profileId], explicitOnly: true, force: true, operation, cache: {} });
+      const probeIds = action === 'refresh' && cache.value?.cliUpgradeRequired && request.profileId !== 'default'
+        ? ['default', request.profileId] : [request.profileId];
+      const snapshot = await probe({ profileIds: probeIds, explicitOnly: true, force: true, operation, cache: {} });
       const summary = snapshot.profiles.find((item) => item.profileId === request.profileId);
       await delivery;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
       const previous = cache.value;
       const profiles = [...(previous?.profiles || []).filter((item) => item.profileId !== request.profileId), summary];
-      cache.value = { ...snapshot, cliAvailable: previous?.cliAvailable || snapshot.cliAvailable, profiles };
+      const defaultErrored = probeIds.includes('default')
+        && snapshot.profiles.some((item) => item.profileId === 'default' && item.status === 'error');
+      const keepPreviousUpgrade = Boolean(previous?.cliUpgradeRequired)
+        && (action === 'logout' || summary?.status === 'error' || (summary?.status !== 'authenticated' && defaultErrored));
+      const upgradeState = snapshot.cliUpgradeRequired
+        ? { cliUpgradeRequired: true, ...(snapshot.cliVersion ? { cliVersion: snapshot.cliVersion } : previous?.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
+        : keepPreviousUpgrade
+          ? { cliUpgradeRequired: true, ...(previous.cliVersion ? { cliVersion: previous.cliVersion } : {}) }
+          : {};
+      cache.value = {
+        cliAvailable: previous?.cliAvailable || snapshot.cliAvailable,
+        ...upgradeState,
+        checkedAt: snapshot.checkedAt,
+        profiles,
+      };
       cache.at = previous ? Date.now() : 0;
       observedSnapshot = cache.value;
       options.onProfileChanged?.();
-      await report(operation, summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
-        : !snapshot.cliAvailable ? 'cli_unavailable' : summary?.status === 'error' ? 'login_failed'
+      await report(operation, !snapshot.cliAvailable ? 'cli_unavailable'
+        : snapshot.cliUpgradeRequired && action !== 'logout' ? 'cli_upgrade_required'
+        : action === 'refresh' && defaultErrored && summary?.status !== 'authenticated' ? 'login_failed'
+        : summary?.status === 'auth_required' && action !== 'login' ? 'succeeded'
+        : summary?.status === 'error' ? 'login_failed'
         : action === 'login' && summary?.status !== 'authenticated' ? 'auth_required' : 'succeeded', { profile: summary });
     } catch (error) {
       if (error.terminationUnconfirmed) unsafeDirs.add(operation.configDir);
       await delivery;
       const status = operation.cancelled || disposed ? 'cancelled'
-        : ['timeout', 'cancelled', 'device_login_unconfigured'].includes(error.code) ? error.code : 'login_failed';
+        : ['timeout', 'cancelled', 'device_login_unconfigured', 'cli_upgrade_required'].includes(error.code) ? error.code : 'login_failed';
       await report(operation, status);
     } finally {
       if (!unsafeDirs.has(operation.configDir)) active.delete(operation.operationId);

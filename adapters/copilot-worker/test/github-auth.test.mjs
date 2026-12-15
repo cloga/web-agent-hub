@@ -839,6 +839,97 @@ test('workspace detection, binding overrides and GitHub profile changes prevent 
   assert.equal(bridge.sessionQueues.get('session')?.length, 1);
 });
 
+test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with sanitized version and clear after upgrade', async (t) => {
+  const homeDir = fixture(t), reports = [];
+  const { configDir } = resolveGitHubProfile('example-owner', { homeDir, create: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  let upgraded = false;
+  let transientTimeout = false;
+  let deviceFetchCalls = 0;
+  const fakeLaunch = (args, opts) => {
+    if (args[0] === '--version') {
+      return {
+        cancel() {},
+        completion: Promise.resolve({ code: 0, stdout: 'gh version 2.71.2 (2025-04-24)\nhttps://github.com/cli/cli/releases/tag/v2.71.2\n', error: '' }),
+      };
+    }
+    if (transientTimeout) {
+      return {
+        cancel() {},
+        completion: Promise.resolve({ code: null, stdout: '', error: '', timedOut: true }),
+      };
+    }
+    if (!upgraded) {
+      opts.onData?.('Error: unknown flag: --no-refresh\nSECRET_DIAGNOSTIC');
+      return {
+        cancel() {},
+        completion: Promise.resolve({ code: 1, stdout: '', error: '' }),
+      };
+    }
+    return {
+      cancel() {},
+      completion: Promise.resolve({ code: 0, stdout: summary('example-owner'), error: '' }),
+    };
+  };
+
+  const controller = createGitHubAuthController({
+    homeDir,
+    env: appEnv,
+    launch: fakeLaunch,
+    deviceFetch: async (...args) => { deviceFetchCalls++; return fixtureDeviceFetch()(...args); },
+    deviceWait: async () => {},
+    emit: async (state) => reports.push(state),
+  });
+  t.after(() => controller.dispose());
+
+  // Background probe identifies outdated gh without losing cliAvailable
+  const snap = await controller.probe({ force: true });
+  assert.equal(snap.cliAvailable, true);
+  assert.equal(snap.cliUpgradeRequired, true);
+  assert.equal(snap.cliVersion, '2.71.2');
+  assert.equal(snap.profiles.find((p) => p.profileId === 'example-owner').status, 'error');
+  assert.doesNotMatch(JSON.stringify(snap), /SECRET_DIAGNOSTIC/);
+
+  // Login fast-fails with cli_upgrade_required before running device flow when cached snapshot is outdated
+  await controller.startDeviceCodeLogin({ operationId: 'op-outdated-login', profileId: 'example-owner' });
+  assert.equal(deviceFetchCalls, 0);
+  assert.equal(reports.at(-1).status, 'cli_upgrade_required');
+
+  // Refresh also reports cli_upgrade_required
+  await controller.action({ operationId: 'op-outdated-refresh', profileId: 'example-owner', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'cli_upgrade_required');
+
+  // Refresh on an unauthenticated named profile without hosts.yml still probes gh and keeps cliUpgradeRequired
+  resolveGitHubProfile('empty-profile', { homeDir, create: true });
+  await controller.action({ operationId: 'op-empty-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'cli_upgrade_required');
+  assert.equal(controller.getCached().cliUpgradeRequired, true);
+  assert.equal(controller.getCached().cliVersion, '2.71.2');
+
+  // Transient error on default compatibility probe during unauthenticated refresh preserves cliUpgradeRequired and fails closed
+  transientTimeout = true;
+  await controller.action({ operationId: 'op-empty-timeout-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'login_failed');
+  assert.equal(controller.getCached().cliUpgradeRequired, true);
+  assert.equal(controller.getCached().cliVersion, '2.71.2');
+  transientTimeout = false;
+
+  // Once gh is upgraded on the host, refresh on an unauthenticated profile verifies gh and clears cliUpgradeRequired
+  upgraded = true;
+  await controller.action({ operationId: 'op-empty-upgraded-refresh', profileId: 'empty-profile', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.equal(reports.at(-1).profile.status, 'auth_required');
+  assert.equal(controller.getCached().cliUpgradeRequired, undefined);
+  assert.equal(controller.getCached().cliVersion, undefined);
+
+  // Refresh on the credentialed profile also succeeds cleanly
+  await controller.action({ operationId: 'op-upgraded-refresh', profileId: 'example-owner', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.equal(reports.at(-1).profile.status, 'authenticated');
+  assert.equal(controller.getCached().cliUpgradeRequired, undefined);
+  assert.equal(controller.getCached().cliVersion, undefined);
+});
+
 for (const engine of ['sdk', 'acp', 'cli']) {
   for (const tokenName of ['GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_GITHUB_TOKEN']) {
     test(`GitHub-bound ${engine} preserves ${tokenName} engine authentication in a child-scoped environment`, async (t) => {

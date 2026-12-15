@@ -32,7 +32,7 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   setting unless its request explicitly includes `oauthClientId`. Azure uses ETags
   so concurrent edits to different fields cannot overwrite each other. Invalid IDs
   already in storage are ignored so the fallback and settings repair remain available.
-- Inventory is allowlisted to `{cliAvailable,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
+- Inventory is allowlisted to `{cliAvailable,cliUpgradeRequired?,cliVersion?,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
   at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
 - Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.
   Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never
@@ -58,7 +58,7 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   operation result or cancelling the host operation.
   Profile metadata updates use ETags and never reset host liveness, models, or active turns.
   Update route/token/record bind omitted body IDs; supplied IDs must match. Host failure states
-  `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.
+  `login_failed`, `cli_unavailable`, `cli_upgrade_required`, `auth_required` normalize to `failed` with allowlisted errors.
 - Part 1 wire states `awaiting_device_login` and `timeout` normalize to `code_ready` and
   `timed_out`. Browser and cloud accept the same 1–48 character named-profile contract.
 - Success is immutable with a durable pending-projection marker. A bound success commits its

@@ -377,3 +377,21 @@ test('a full account display still probes isolated profiles for workspace readin
   assert.deepEqual(result.ghPrOwners, accounts);
   assert.deepEqual(result.ghActiveProfiles, { default: 'primary', 'example-owner': 'example-owner' });
 });
+
+test('toolchains probe flags outdated gh CLI rejecting --no-refresh or --json as gh_upgrade_required', (t) => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-gh-outdated-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const { exec } = fakeExec();
+  const result = probeHostToolchains({
+    homeDir, env: {}, cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      if (binary === 'gh' && args[0] === '--version') return 'gh version 2.71.2 (2025-04-24)';
+      if (binary === 'gh' && args[0] === 'auth') {
+        throw Object.assign(new Error('gh failed'), { status: 1, stdout: '', stderr: 'Error: unknown flag: --no-refresh\n' });
+      }
+      return exec(binary, args, options);
+    },
+  });
+  assert.equal(result.gh, 'unauth');
+  assert.deepEqual(result.probes.githubApi, { ok: false, reason: 'gh_upgrade_required' });
+});

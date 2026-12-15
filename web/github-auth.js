@@ -12,6 +12,8 @@
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
   const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
+  const CLI_UPGRADE_REQUIRED = '宿主机 GitHub CLI (gh) 版本过旧，不支持 --no-refresh / --json；请先在宿主机升级 gh（如 winget upgrade --id GitHub.cli -e）后再点「刷新」或重试。';
+  const CLI_UPGRADE_HINT = '请先在宿主机升级 GitHub CLI（如 winget upgrade --id GitHub.cli -e），升级后点击「刷新」即可生效。';
   const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
   const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
   const formatCountdown = (ms) => {
@@ -59,6 +61,7 @@
   const statusError = (error) => {
     const text = String(error || '');
     if (text.includes('device_login_unconfigured')) return LOGIN_SETUP;
+    if (text.includes('cli_upgrade_required')) return CLI_UPGRADE_REQUIRED;
     if (text.includes('profile_busy')) return PROFILE_BUSY_FALLBACK;
     return error;
   };
@@ -253,6 +256,10 @@
           const host = this.hostFor(entry);
           login.disabled = Boolean(entry.submitting) || !this.canDeviceLogin(host);
           if (host && !this.canDeviceLogin(host)) card.append(node('p', this.loginHint(host), 'settings-hint'));
+          else if (host?.online && host.githubAuth?.cliUpgradeRequired) {
+            const ver = host.githubAuth.cliVersion ? `（当前 ${host.githubAuth.cliVersion}）` : '';
+            card.append(node('p', `宿主机 GitHub CLI 版本过旧${ver}，${CLI_UPGRADE_HINT}`, 'settings-hint'));
+          }
           if (entry.busy?.activeOperation && !entry.busy.expired) {
             actions.append(button('取消原操作', () => this.cancelBusy(entry)));
             actions.append(button('恢复查看原操作', () => this.resumeBusy(entry)));
@@ -831,10 +838,17 @@
         const accounts = host.githubAuth?.profiles || [];
         const shared = accounts.filter((item) => item.status === 'authenticated' && signedIn.get(item.profileId) > 1)
           .map((item) => item.profileId);
-        const cli = host.githubAuth ? `GitHub CLI ${host.githubAuth.cliAvailable ? '可用' : '不可用'}` : '尚无 GitHub CLI 状态。';
+        const cli = !host.githubAuth
+          ? '尚无 GitHub CLI 状态。'
+          : !host.githubAuth.cliAvailable
+            ? 'GitHub CLI 不可用'
+            : host.githubAuth.cliUpgradeRequired
+              ? `GitHub CLI 版本过旧${host.githubAuth.cliVersion ? ` (${host.githubAuth.cliVersion})` : ''}，需升级`
+              : 'GitHub CLI 可用';
         head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
           node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
         if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
+        if (host.online && host.githubAuth?.cliUpgradeRequired) head.append(node('p', CLI_UPGRADE_HINT, 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         const busyActions = node('div', '', 'github-auth-actions github-host-busy-actions');
@@ -845,7 +859,8 @@
           const info = node('div', '', 'auth-item-title auth-profile-info');
           const authenticated = item.status === 'authenticated';
           info.append(node('strong', item.profileId),
-            badge(authenticated ? ['已登录', item.login].filter(Boolean).join(' ') : item.status === 'error' ? '探测失败' : '未登录', authenticated));
+            badge(authenticated ? ['已登录', item.login].filter(Boolean).join(' ')
+              : item.status === 'error' ? (host.githubAuth?.cliUpgradeRequired ? '需升级 gh' : '探测失败') : '未登录', authenticated));
           row.append(info);
           for (const [label, action] of [[authenticated ? '重新登录' : '登录', 'login'], ['刷新', 'refresh'], ['退出登录', 'logout']]) {
             const control = button(label, (event) => {

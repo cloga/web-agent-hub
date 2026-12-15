@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { findWindowsPythonExecutables, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
-import { githubChildEnvironment, hasGitHubProfileConfig, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+import { githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedFlagError, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
 import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
@@ -82,6 +82,7 @@ export function probeHostToolchains({
   const cached = probeCache.get(execFileSyncImpl);
   if (cached && cacheTtlMs > 0 && Date.now() - cached.checkedAt < cacheTtlMs) return cached.value;
   const timeout = Math.min(800, Math.max(1, Math.trunc(Number(timeoutMs) || 800)));
+  let ghUpgradeRequired = false;
   const run = (binary, args, commandTimeout = timeout, childEnv = env) => {
     try {
       return String(execFileSyncImpl(binary, args, {
@@ -92,8 +93,11 @@ export function probeHostToolchains({
     } catch (error) {
       if (Number.isInteger(error.status) || error.signal
         || ['ENOENT', 'EACCES', 'EPERM', 'ETIMEDOUT', 'ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code)) {
-        return binary === ghBinary && args[0] === 'auth' && error.status === 1
-          ? String(error.stdout || '').trim() : null;
+        if (binary === ghBinary && args[0] === 'auth') {
+          if (isGitHubCliUnsupportedFlagError(error.stderr)) ghUpgradeRequired = true;
+          if (error.status === 1) return String(error.stdout || '').trim();
+        }
+        return null;
       }
       throw error;
     }
@@ -185,7 +189,8 @@ export function probeHostToolchains({
     result.gh = authenticatedLogin ? `auth:${authenticatedLogin}` : 'unauth';
     const apiChecks = [...apiProfiles.values()];
     const apiHealth = apiChecks.find((check) => check.ok && !check.reason)
-      || apiChecks.find((check) => check.ok) || apiChecks[0] || { ok: false, reason: 'github_auth_required' };
+      || apiChecks.find((check) => check.ok) || apiChecks[0]
+      || { ok: false, reason: ghUpgradeRequired ? 'gh_upgrade_required' : 'github_auth_required' };
     githubApi = { ...apiHealth, ...(apiProfiles.size ? { profiles: Object.fromEntries(apiProfiles) } : {}) };
   }
   const sdks = (run('dotnet', ['--list-sdks']) || '').split(/\r?\n/)
