@@ -14,7 +14,11 @@ const crypto = require('node:crypto');
 const { redact, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
-const { parseChatPreferenceEdits, applyChatPreferenceEdits } = require('../lib/chatPreferences');
+const {
+  parseChatPreferenceEdits,
+  applyChatPreferenceEdits,
+  resolveDirectChatReasoning,
+} = require('../lib/chatPreferences');
 const {
   isPlainObject,
   sanitizePageContext,
@@ -3140,6 +3144,9 @@ async function submitDirectTurn({
   }
 
   const isSuperMasterTurn = Boolean(session.isSuperMaster);
+  const { isInteractiveHumanSession } = require('../lib/sessionQueue');
+  const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
+  let directChatReasoningEffort = '';
   let superMasterSystemPrompt = '';
   let superMasterCapabilityPacks = [];
   let superMasterLocalEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
@@ -3148,6 +3155,27 @@ async function submitDirectTurn({
   let superMasterReasoningRouting = null;
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
+  if (isDirectChatTurn) {
+    const directHostAdapter = hostMap.get(session.hostId)?.adapterType
+      || nodeMap.get(session.hostId)?.adapterType
+      || session.agentType
+      || '';
+    const directResolved = resolveDirectChatReasoning({
+      session,
+      hostAdapterType: directHostAdapter,
+      bodyReasoningEffort: body.reasoningEffort,
+    });
+    if (!directResolved.ok) {
+      return {
+        status: directResolved.status,
+        jsonBody: {
+          error: directResolved.error,
+          code: directResolved.code,
+        },
+      };
+    }
+    directChatReasoningEffort = directResolved.reasoningEffort;
+  }
   if (isSuperMasterTurn) {
     const rawTurnReasoningOverride = body.reasoningEffort !== undefined && body.reasoningEffort !== null
       ? String(body.reasoningEffort).trim().toLowerCase()
@@ -3223,6 +3251,7 @@ async function submitDirectTurn({
       dshSessionId: session.dshSessionId || undefined,
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
+      ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),

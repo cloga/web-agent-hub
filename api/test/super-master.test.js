@@ -3910,6 +3910,138 @@ test('chat preferences reject mixed, invalid and non-interactive writes', async 
   assert.equal((await store.getSession('sm')).preferredModel, 'Legacy/Manual');
 });
 
+test('single chat reasoning effort: Copilot CLI and DSH apply session preference, one-turn override, queue capture; unsupported runtimes fail closed', async (t) => {
+  const { store, create, req, update, sent } = await chatPreferenceFixture(t);
+  await store.upsertHost({
+    hostId: 'legacy-node',
+    adapterType: 'custom-legacy',
+    workspaceTree: [],
+    models: ['Legacy/Model'],
+  });
+  await create('copilot-direct', { hostId: 'worker', agentType: 'copilot-cli' });
+  await create('legacy-direct', { hostId: 'legacy-node', agentType: 'custom-legacy' });
+
+  // 1) Persisted session preference on copilot-cli forwards reasoningEffort on turn.start
+  const pinHigh = await update('copilot-direct', {
+    reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+  });
+  assert.equal(pinHigh.status, 200);
+
+  assert.equal((await handleSubmitTurn(req('copilot-direct', { prompt: 'First direct turn' }))).status, 202);
+  let turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'high');
+
+  // 2) One-turn override (concrete 'low') overrides session preference for one turn only
+  assert.equal((await handleSubmitTurn(req('copilot-direct', { prompt: 'Quick check', reasoningEffort: 'low' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'low');
+
+  // 3) One-turn 'auto' / 'model-default' clears pinned preference for that turn only
+  assert.equal((await handleSubmitTurn(req('copilot-direct', { prompt: 'Use model default', reasoningEffort: 'auto' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, undefined);
+
+  // Next turn without override resumes persisted 'high'
+  assert.equal((await handleSubmitTurn(req('copilot-direct', { prompt: 'Back to pinned' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'high');
+
+  // 4) Resetting session preference to model-default omits reasoningEffort
+  const reset = await update('copilot-direct', {
+    reasoning: { expectedRevision: 1, value: { mode: 'model-default' } },
+  });
+  assert.equal(reset.status, 200);
+  assert.equal((await handleSubmitTurn(req('copilot-direct', { prompt: 'Default again' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, undefined);
+
+  // 5) Invalid reasoningEffort (including Super Master-only 'adaptive') is rejected with 400
+  for (const badEffort of ['adaptive', 'ultra']) {
+    const badRes = await handleSubmitTurn(req('copilot-direct', { prompt: 'Bad effort', reasoningEffort: badEffort }));
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.jsonBody.code, 'INVALID_REASONING_EFFORT');
+  }
+
+  // 6) DSH direct chat (supported since #283) forwards persisted preference and one-turn overrides cleanly
+  const pinDsh = await update('single', {
+    reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+  });
+  assert.equal(pinDsh.status, 200);
+  assert.equal((await handleSubmitTurn(req('single', { prompt: 'DSH pinned' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).hostId, 'desktop');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'high');
+
+  assert.equal((await handleSubmitTurn(req('single', { prompt: 'DSH one-turn medium', reasoningEffort: 'medium' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'medium');
+
+  // 7) Unsupported runtime rejects explicit concrete reasoningEffort fail-closed and ignores saved pins
+  assert.equal((await update('legacy-direct', {
+    reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+  })).status, 200);
+  const legacyExplicit = await handleSubmitTurn(req('legacy-direct', { prompt: 'Legacy explicit', reasoningEffort: 'high' }));
+  assert.equal(legacyExplicit.status, 400);
+  assert.equal(legacyExplicit.jsonBody.code, 'REASONING_EFFORT_UNSUPPORTED');
+  assert.equal((await handleSubmitTurn(req('legacy-direct', { prompt: 'Legacy normal' }))).status, 202);
+  turnStarts = sent.filter((e) => e.type === 'turn.start');
+  assert.equal(turnStarts.at(-1).hostId, 'legacy-node');
+  assert.equal(turnStarts.at(-1).payload.reasoningEffort, undefined);
+
+  // 8) Session queue captures direct chat reasoning intent on both Copilot CLI & DSH, rejecting invalid/unsupported values
+  const { createQueueService } = require('../src/lib/sessionQueue');
+  const queueService = createQueueService({
+    store,
+    submit: async () => ({ status: 202 }),
+    dispatch: async () => ({ sent: true }),
+    publish: async () => {},
+    resolveMember: async () => ({ memberId: 'owner', role: 'owner' }),
+  });
+  const pinXhigh = await update('copilot-direct', {
+    reasoning: { expectedRevision: 2, value: { mode: 'pinned', effort: 'xhigh' } },
+  });
+  assert.equal(pinXhigh.status, 200);
+  await queueService.mutate('copilot-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+    prompt: 'Queued inheriting session pin',
+    clientItemId: 'c_direct_pin',
+  });
+  await queueService.mutate('copilot-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+    prompt: 'Queued with one-turn low override',
+    clientItemId: 'c_direct_low',
+    reasoningEffort: 'low',
+  });
+  await queueService.mutate('copilot-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+    prompt: 'Queued with one-turn model-default override',
+    clientItemId: 'c_direct_auto',
+    reasoningEffort: 'model-default',
+  });
+  const queued = (await store.getSession('copilot-direct')).queuedTurns;
+  assert.deepEqual(queued.map((q) => q.reasoningEffort), ['xhigh', 'low', 'auto']);
+
+  await queueService.mutate('single', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+    prompt: 'DSH queued inheriting session pin',
+    clientItemId: 'c_dsh_pin',
+  });
+  assert.equal((await store.getSession('single')).queuedTurns[0].reasoningEffort, 'high');
+
+  await assert.rejects(
+    queueService.mutate('copilot-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+      prompt: 'Bad queued effort',
+      clientItemId: 'c_direct_bad',
+      reasoningEffort: 'adaptive',
+    }),
+    { status: 400 },
+  );
+  await assert.rejects(
+    queueService.mutate('legacy-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+      prompt: 'Unsupported runtime queued effort',
+      clientItemId: 'c_legacy_bad',
+      reasoningEffort: 'high',
+    }),
+    { status: 400 },
+  );
+});
+
 test('Super Master preferredModel cross-host fallback & capabilityPacks policy validation and prompt injection', async () => {
   const prevEnv = { ...process.env };
   const nodeCrypto = require('node:crypto');

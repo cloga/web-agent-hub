@@ -3,6 +3,9 @@
 const { isPlainObject } = require('./pageContext');
 const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
 
+const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
+const DIRECT_CHAT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
+
 function hasKeys(value, ...keys) {
   return isPlainObject(value) && Object.keys(value).length === keys.length
     && keys.every((key) => Object.hasOwn(value, key));
@@ -41,4 +44,43 @@ function applyChatPreferenceEdits(current, edits) {
   return next;
 }
 
-module.exports = { parseChatPreferenceEdits, applyChatPreferenceEdits };
+function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoningEffort } = {}) {
+  const adapter = String(hostAdapterType || session?.agentType || '').trim().toLowerCase();
+  const rawOverride = bodyReasoningEffort !== undefined && bodyReasoningEffort !== null
+    ? String(bodyReasoningEffort).trim().toLowerCase()
+    : '';
+  if (rawOverride) {
+    if (!DIRECT_CHAT_REASONING_EFFORTS.includes(rawOverride)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_REASONING_EFFORT',
+        error: `单聊推理深度（reasoningEffort）无效（仅支持 ${DIRECT_CHAT_REASONING_EFFORTS.join(' / ')}）。`,
+      };
+    }
+    if (CONCRETE_REASONING_EFFORTS.includes(rawOverride)) {
+      if (adapter && !DIRECT_CHAT_REASONING_ADAPTERS.has(adapter)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'REASONING_EFFORT_UNSUPPORTED',
+          error: '当前宿主机运行时暂不支持调整单聊推理深度。',
+        };
+      }
+      return { ok: true, reasoningEffort: rawOverride, isOneTurnOverride: true, selectedMode: rawOverride };
+    }
+    return { ok: true, reasoningEffort: '', isOneTurnOverride: true, selectedMode: 'auto' };
+  }
+  const pref = session?.chatPreferences?.reasoning?.value;
+  if (DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) && pref && pref.mode === 'pinned' && CONCRETE_REASONING_EFFORTS.includes(pref.effort)) {
+    return { ok: true, reasoningEffort: pref.effort, isOneTurnOverride: false, selectedMode: pref.effort };
+  }
+  return { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' };
+}
+
+module.exports = {
+  DIRECT_CHAT_REASONING_EFFORTS,
+  parseChatPreferenceEdits,
+  applyChatPreferenceEdits,
+  resolveDirectChatReasoning,
+};
