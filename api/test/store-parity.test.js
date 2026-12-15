@@ -1485,5 +1485,23 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(refetched.reviewMetrics.focusedRereviewCount, 2);
     assert.equal(refetched.reviewMetrics.repeatCategoryBlockCount, 1);
     assert.deepEqual(refetched.verificationHistory[0].blockingFindings, verificationHistory[0].blockingFindings);
+
+    // Exercise Blob-overflow + listSummaryJson projection ('summary') across all store implementations.
+    await store.mutateWorkOrder('sm_metrics_room', 'wo_metrics_1', (latest) => ({
+      patch: {
+        appends: [{ appendId: 'app_blob', status: 'completed', content: 'x'.repeat(340_000) }],
+        reviewMetrics: latest.reviewMetrics,
+      },
+    }));
+    if (store instanceof AzureStorageStore) {
+      const entity = await store.sessionsTable.getEntity('wo_sm_metrics_room', 'wo_metrics_1');
+      assert.ok(entity.payloadBlobKey, 'oversized workOrder must offload to Blob');
+      assert.ok(entity.listSummaryJson, 'Blob-backed workOrder must persist listSummaryJson');
+      assert.deepEqual(JSON.parse(entity.listSummaryJson).reviewMetrics, refetched.reviewMetrics);
+    }
+    const summaryList = await store.listWorkOrders('sm_metrics_room', 10, { projection: 'summary' });
+    const summaryMatch = summaryList.find((row) => row.workOrderId === 'wo_metrics_1');
+    assert.ok(summaryMatch);
+    assert.deepEqual(summaryMatch.reviewMetrics, refetched.reviewMetrics);
   });
 }

@@ -443,16 +443,24 @@ function runStage1DeterministicPrecheck(workOrder, {
   };
 }
 
+function isReviewedRejectionEntry(entry) {
+  return Boolean(entry && (entry.verdict === 'rejected' || entry.rawVerdict === 'rejected'));
+}
+
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {}) {
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
   const priorIsolatedCount = history.filter((entry) => (
     entry && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
   )).length;
-  const reviewRound = priorIsolatedCount + 1;
+  const priorMetricsRounds = Number.isSafeInteger(Number(workOrder.reviewMetrics?.reviewRounds))
+    && Number(workOrder.reviewMetrics.reviewRounds) >= 0
+    ? Number(workOrder.reviewMetrics.reviewRounds)
+    : 0;
+  const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
   const priorEntry = history.findLast((entry) => (
-    entry && entry.verdict === 'rejected' && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+    isReviewedRejectionEntry(entry) && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
   ));
-  if (!priorEntry) return { mode: 'full', reviewRound: 1 };
+  if (!priorEntry) return { mode: 'full', reviewRound };
   const reviewedSha = normalizeFullSha(priorEntry.reviewedSha);
   const evidence = String(priorEntry.evidence || '').trim().slice(0, 600);
   const priorCriticRejection = { evidence, ...(reviewedSha ? { reviewedSha } : {}) };
@@ -561,11 +569,11 @@ function updateReviewMetrics(existing, {
     ? Number(prev.repeatCategoryBlockCount) : 0;
   const alreadyCountedRun = Boolean(runId && prev.lastRunId && prev.lastRunId === runId);
   const shouldCountRound = recordRound && !alreadyCountedRun;
-  const shouldCountRepeat = recordRepeat && !alreadyCountedRun;
+  const shouldCountRepeat = recordRepeat && !alreadyCountedRun && (recordRound || Boolean(runId));
   const addRepeat = shouldCountRepeat && Number.isSafeInteger(Number(repeatCategoryBlockCount)) && Number(repeatCategoryBlockCount) > 0
     ? Number(repeatCategoryBlockCount)
     : 0;
-  const nextLastRunId = shouldCountRound && runId
+  const nextLastRunId = (shouldCountRound || shouldCountRepeat) && runId
     ? String(runId).slice(0, 80)
     : (prev.lastRunId ? String(prev.lastRunId).slice(0, 80) : '');
   const updateScopeFields = shouldCountRound || !recordRound || !prev.reviewScopeMode;
@@ -578,7 +586,7 @@ function updateReviewMetrics(existing, {
     repeatCategoryBlockCount: prevRepeatTotal + addRepeat,
     lastRoundRepeatCategories: shouldCountRepeat
       ? (Array.isArray(repeatCategories) ? repeatCategories.map(normalizeFindingCategory).filter(Boolean).slice(0, 12) : [])
-      : (Array.isArray(prev.lastRoundRepeatCategories) ? prev.lastRoundRepeatCategories.slice(0, 12) : []),
+      : (shouldCountRound ? [] : (Array.isArray(prev.lastRoundRepeatCategories) ? prev.lastRoundRepeatCategories.slice(0, 12) : [])),
     ...(nextLastRunId ? { lastRunId: nextLastRunId } : {}),
   };
 }
@@ -627,9 +635,10 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
     boundedPivot: workOrder.boundedPivot || { count: 0 },
     ...(workOrder.pivotRoot ? { pivotRoot: workOrder.pivotRoot } : {}),
     ...(workOrder.continuationOf ? { continuationOf: workOrder.continuationOf } : {}),
-    rejectionHistory: (workOrder.verificationHistory || []).filter((entry) => entry.verdict === 'rejected').slice(-2)
+    rejectionHistory: (workOrder.verificationHistory || []).filter(isReviewedRejectionEntry).slice(-2)
       .map((entry) => ({
         verdict: entry.verdict, evidence: String(entry.evidence || '').slice(0, 600), attempt: entry.attempt, at: entry.at,
+        ...(entry.rawVerdict ? { rawVerdict: entry.rawVerdict } : {}),
         ...(Array.isArray(entry.blockingFindings) && entry.blockingFindings.length ? { blockingFindings: entry.blockingFindings } : {}),
         ...(entry.internalDesignReview ? { internalDesignReview: entry.internalDesignReview } : {}),
       })),
@@ -937,6 +946,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : '没有在线且具备授权的验收节点。';
     const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
     if (!routeHost && !triage) return { abort: true };
+    const claimReviewScope = routeHost ? resolveIncrementalReviewBaseline(latest, precheck.headSha, { isAncestor }) : null;
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
@@ -951,6 +961,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
+        ...(claimReviewScope ? {
+          reviewMetrics: updateReviewMetrics(latest.reviewMetrics, {
+            runId,
+            reviewScopeMode: claimReviewScope.mode || 'full',
+            fallbackReason: claimReviewScope.fallbackReason || '',
+            recordRound: false,
+          }),
+        } : {}),
         ...resetHumanDecisionState(), headSha: precheck.headSha,
         ...triage,
       }, result: { claimed: true },
@@ -1108,16 +1126,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.stoppedAt || latest.verificationRunId !== marked.verificationRunId
       || latest.verificationStatus !== 'preparing') return { abort: true };
     const verificationDispatchedAt = new Date().toISOString();
-    const patch = {
-      verificationStatus: 'verifying',
-      verificationDispatchedAt,
-      reviewMetrics: updateReviewMetrics(latest.reviewMetrics, {
-        runId: latest.verificationRunId,
-        reviewScopeMode: packet.reviewScope?.mode || 'full',
-        fallbackReason: packet.reviewScope?.fallbackReason || '',
-        recordRound: false,
-      }),
-    };
+    const patch = { verificationStatus: 'verifying', verificationDispatchedAt };
     if (latest.verificationAutoRestartPending && latest.verificationRestartOfRunId !== latest.verificationRunId) {
       patch.verificationAutoRestartPending = false;
       if (latest.verificationRestartDispatchKey) patch.proactiveRepairReceipt = {

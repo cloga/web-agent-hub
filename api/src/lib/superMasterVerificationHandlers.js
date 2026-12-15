@@ -1296,7 +1296,8 @@ function createSuperMasterVerificationHandlers({
         : [];
       const priorRejectedEntry = reviewedRejection
         ? [...(latest.verificationHistory || [])].reverse().find((entry) => (
-          entry && entry.verdict === 'rejected' && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+          entry && (entry.verdict === 'rejected' || entry.rawVerdict === 'rejected')
+          && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
         ))
         : null;
       const priorBlockingFindings = priorRejectedEntry
@@ -1306,10 +1307,10 @@ function createSuperMasterVerificationHandlers({
           evidence: priorRejectedEntry.evidence || '',
         })
         : [];
-      const repeatCategoryEval = reviewedRejection
+      const repeatCategoryEval = reviewedRejection && Boolean(actor.verifierSession)
         ? countRepeatCategoryBlocks(priorBlockingFindings, blockingFindings)
         : { count: 0, categories: [] };
-      const shouldUpdateReviewMetrics = !missingReviewInputs && (Boolean(actor.verifierSession) || Boolean(latest.reviewMetrics));
+      const shouldUpdateReviewMetrics = !missingReviewInputs && Boolean(actor.verifierSession);
       const nextReviewMetrics = shouldUpdateReviewMetrics
         ? updateReviewMetrics(latest.reviewMetrics, {
           runId: latest.verificationRunId || currentDeliveryKeyOf(latest),
@@ -1317,7 +1318,7 @@ function createSuperMasterVerificationHandlers({
           fallbackReason: latest.reviewMetrics?.fallbackReason || '',
           repeatCategoryBlockCount: repeatCategoryEval.count,
           repeatCategories: repeatCategoryEval.categories,
-          recordRound: Boolean(actor.verifierSession),
+          recordRound: true,
           recordRepeat: reviewedRejection,
         })
         : null;
@@ -1358,6 +1359,7 @@ function createSuperMasterVerificationHandlers({
           } : {}),
           verificationHistory: missingReviewInputs ? (latest.verificationHistory || []) : [...(latest.verificationHistory || []), {
             verdict: unifiedNeedsL3Approval ? 'verified' : effectiveVerdict,
+            ...(reviewedRejection ? { rawVerdict: 'rejected' } : {}),
             evidence: evidence.slice(0, 600), attempt: nextAttempts,
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),

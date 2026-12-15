@@ -209,6 +209,37 @@ test('updateReviewMetrics separates active scope dispatch from completed rounds 
     lastRoundRepeatCategories: ['boundary'],
     lastRunId: 'run_2',
   });
+
+  // Subsequent passing round resets lastRoundRepeatCategories while retaining cumulative count.
+  const completedR3 = verifier.updateReviewMetrics(completedR2, {
+    runId: 'run_3',
+    reviewScopeMode: 'incremental',
+    recordRound: true,
+    recordRepeat: false,
+  });
+  assert.deepEqual(completedR3.lastRoundRepeatCategories, []);
+  assert.equal(completedR3.repeatCategoryBlockCount, 1);
+  assert.equal(completedR3.focusedRereviewCount, 2);
+
+  // Idempotency when recordRepeat=true, recordRound=false with a runId.
+  const repeatOnce = verifier.updateReviewMetrics(null, {
+    runId: 'run_repeat_only',
+    reviewScopeMode: 'full',
+    recordRound: false,
+    recordRepeat: true,
+    repeatCategoryBlockCount: 2,
+    repeatCategories: ['boundary'],
+  });
+  const repeatTwice = verifier.updateReviewMetrics(repeatOnce, {
+    runId: 'run_repeat_only',
+    reviewScopeMode: 'full',
+    recordRound: false,
+    recordRepeat: true,
+    repeatCategoryBlockCount: 2,
+    repeatCategories: ['boundary'],
+  });
+  assert.equal(repeatOnce.repeatCategoryBlockCount, 2);
+  assert.deepEqual(repeatTwice, repeatOnce);
 });
 
 test('E2E Exhaustive Pass, missing-input non-inflation, category-sweep rework, and repeat-category metrics preserve #190 scope freeze', async (t) => {
@@ -392,4 +423,180 @@ test('E2E Exhaustive Pass, missing-input non-inflation, category-sweep rework, a
   assert.equal(afterPass.reviewMetrics.fullReviewCount, 1);
   assert.equal(afterPass.reviewMetrics.focusedRereviewCount, 2);
   assert.equal(afterPass.reviewMetrics.repeatCategoryBlockCount, 1);
+  assert.deepEqual(afterPass.reviewMetrics.lastRoundRepeatCategories, []);
+});
+
+test('circuit-breaker rejections, preparing-race verdicts, non-isolated callers, and history truncation keep review baseline and metrics accurate', async (t) => {
+  const previousEnv = { ...process.env };
+  process.env.HUB_SESSION_SECRET = 'critic-regression-test-secret';
+  process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner', displayName: 'Owner', allowedHosts: ['*'], passcode: 'fixture-pass' },
+  ]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const store = new storeModule.MemoryStore();
+  storeModule.resetStoreForTest(store);
+  t.after(() => {
+    storeModule.resetStoreForTest(null);
+    process.env = previousEnv;
+  });
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202, async text() { return ''; } }));
+
+  // 1) resolveIncrementalReviewBaseline honors reviewMetrics.reviewRounds past .slice(-4) truncation
+  const truncatedBaseline = verifier.resolveIncrementalReviewBaseline({
+    reviewMetrics: { reviewRounds: 5 },
+    verificationHistory: [
+      { verdict: 'verified', isolatedVerifier: true, stage1ShortCircuit: false },
+    ],
+  }, SHA_R1);
+  assert.deepEqual(truncatedBaseline, { mode: 'full', reviewRound: 6 });
+
+  const token = 'critic-regression-host-token';
+  const tokenHash = `sha256:${createHash('sha256').update(token).digest('hex')}`;
+  for (const hostId of ['sm-host', 'worker', 'reviewer']) {
+    await store.saveAgentNode({ agentId: hostId, displayName: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'], tokenHash });
+    await store.upsertHost({ hostId, displayName: hostId, adapterType: 'copilot-cli' });
+  }
+  const smSession = await store.createSession({
+    sessionId: 'sm_reg', hostId: 'sm-host', memberId: 'owner', isSuperMaster: true, title: 'SM',
+  });
+  const execSession = await store.createSession({
+    sessionId: 'exec_reg', hostId: 'worker', memberId: 'owner', title: 'Exec',
+  });
+  const hosts = ['sm-host', 'worker', 'reviewer'].map((hostId) => ({
+    hostId, displayName: hostId, adapterType: 'copilot-cli', online: true, activeTurnsCount: 0,
+  }));
+  const workOrder = await store.createWorkOrder(smSession.sessionId, {
+    workOrderId: 'wo_reg_1',
+    title: 'Circuit breaker & preparing race regression',
+    prompt: 'Implement safely.',
+    acceptanceCriteria: ['No regressions'],
+    status: 'completed',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: smSession.sessionId,
+    targetHostIds: ['worker'],
+    nodes: { worker: { hostId: 'worker', displayName: 'worker', status: 'completed', execSessionId: execSession.sessionId } },
+    resultPreview: `Committed ${SHA_R1}; 10/10 tests passed.`,
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    verificationStatus: 'pending_verification',
+    appends: [],
+  });
+  const callVerify = async (verifierSessionId, hostId, triggerMessageId, body) => sessions.handleVerifyWorkOrder(makeRequest({
+    headers: { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      superMasterSessionId: verifierSessionId,
+      sourceMessageId: triggerMessageId,
+      ...body,
+    },
+  }));
+  const advanceDelivery = async (resultPreview) => (await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, (latest) => {
+    const appends = Array.isArray(latest.appends) ? latest.appends.map((a) => ({ ...a })) : [];
+    const open = [...appends].reverse().find((a) => a && ['queued', 'running'].includes(a.status));
+    if (open) {
+      open.status = 'completed';
+      open.resultPreview = resultPreview;
+    } else {
+      appends.push({ appendId: `app_${appends.length + 1}`, status: 'completed', targetHostId: 'worker', resultPreview });
+    }
+    return {
+      patch: {
+        status: 'completed',
+        verificationStatus: 'pending_verification',
+        verificationReworkPending: false,
+        triageState: '',
+        escalationTier: '',
+        appends,
+      },
+    };
+  })).workOrder;
+
+  // Round 1: boundary BLOCK
+  const run1 = await verifier.startIsolatedVerification({
+    store, roomId: smSession.sessionId, workOrder, smSession, hosts,
+    policy: { parallelVerification: true, verificationMode: 'strict' },
+    member: { memberId: 'owner', role: 'owner' },
+    dispatch: async () => {},
+    send: async () => ({ sent: true }),
+  });
+  const r1Res = await callVerify(run1.verifierSession.sessionId, run1.verifierSession.hostId, run1.triggerMessageId, {
+    verdict: 'rejected',
+    evidence: `VERDICT: BLOCK\n[P1][boundary] api/src/lib/a.js:10 missing check at ${SHA_R1}`,
+    findings: [{ severity: 'P1', category: 'boundary', file: 'api/src/lib/a.js:10', message: 'Missing check' }],
+  });
+  assert.equal(r1Res.status, 200);
+
+  // Round 2: verdict arrives DURING dispatch (while verificationStatus === 'preparing') and hits circuit breaker (needs_lead_triage)
+  const ready2 = await advanceDelivery(`Fixed boundary at ${SHA_R2}; 11/11 tests passed.`);
+  let raceRes = null;
+  await verifier.startIsolatedVerification({
+    store, roomId: smSession.sessionId, workOrder: ready2, smSession, hosts,
+    policy: { parallelVerification: true, verificationMode: 'strict' },
+    member: { memberId: 'owner', role: 'owner' },
+    isAncestor: (a, b) => a === SHA_R1 && b === SHA_R2,
+    dispatch: async (_store, hostId, envelope) => {
+      raceRes = await callVerify(envelope.sessionId, hostId, envelope.payload.sourceMessageId, {
+        verdict: 'rejected',
+        evidence: `VERDICT: BLOCK\n[P1][concurrency] api/src/lib/b.js:22 lease race at ${SHA_R2}`,
+        findings: [{ severity: 'P1', category: 'concurrency', file: 'api/src/lib/b.js:22', message: 'Lease race' }],
+      });
+    },
+    send: async () => ({ sent: true }),
+  });
+  assert.equal(raceRes.status, 200);
+  const afterR2 = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(afterR2.verificationStatus, 'needs_lead_triage');
+  assert.equal(afterR2.verificationHistory.at(-1).rawVerdict, 'rejected');
+  // Scope was persisted in claim BEFORE dispatch, so Round 2 counted as incremental (focusedRereviewCount=1, fullReviewCount=1)
+  assert.equal(afterR2.reviewMetrics.reviewRounds, 2);
+  assert.equal(afterR2.reviewMetrics.reviewScopeMode, 'incremental');
+  assert.equal(afterR2.reviewMetrics.fullReviewCount, 1);
+  assert.equal(afterR2.reviewMetrics.focusedRereviewCount, 1);
+
+  // Round 3: must resolve baseline against circuit-broken Round 2 (SHA_R2 / concurrency), NOT stale Round 1 (SHA_R1 / boundary)!
+  const ready3 = await advanceDelivery(`Fixed lease race at ${SHA_R3}; 12/12 tests passed.`);
+  const packet3 = verifier.buildVerificationPacket({
+    workOrder: ready3,
+    hostSnapshot: [{ hostId: 'worker', online: true }],
+    isAncestor: (a, b) => a === SHA_R2 && b === SHA_R3,
+  });
+  assert.deepEqual(packet3.reviewScope, { mode: 'incremental', diffRange: `${SHA_R2}..${SHA_R3}` });
+  assert.equal(packet3.priorCriticRejection.reviewedSha, SHA_R2);
+  assert.equal(packet3.priorBlockingFindings[0].category, 'concurrency');
+  assert.equal(packet3.rejectionHistory.at(-1).rawVerdict, 'rejected');
+
+  const run3 = await verifier.startIsolatedVerification({
+    store, roomId: smSession.sessionId, workOrder: ready3, smSession, hosts,
+    policy: { parallelVerification: true, verificationMode: 'strict' },
+    member: { memberId: 'owner', role: 'owner' },
+    isAncestor: (a, b) => a === SHA_R2 && b === SHA_R3,
+    dispatch: async () => {},
+    send: async () => ({ sent: true }),
+  });
+  const r3Res = await callVerify(run3.verifierSession.sessionId, run3.verifierSession.hostId, run3.triggerMessageId, {
+    verdict: 'rejected',
+    evidence: `VERDICT: BLOCK\n[P1][concurrency] api/src/lib/b.js:48 sibling lock race at ${SHA_R3}`,
+    findings: [{ severity: 'P1', category: 'concurrency', file: 'api/src/lib/b.js:48', message: 'Sibling lock race' }],
+  });
+  assert.equal(r3Res.status, 200);
+  const afterR3 = await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  assert.equal(afterR3.reviewMetrics.repeatCategoryBlockCount, 1);
+  assert.deepEqual(afterR3.reviewMetrics.lastRoundRepeatCategories, ['concurrency']);
+
+  // Non-isolated caller (owner cookie auth) rejection must NOT mutate reviewMetrics.
+  const auth = require('../src/lib/auth');
+  const cookie = auth.buildSessionCookie(auth.signSessionToken('owner'), { secure: false }).split(';')[0];
+  const beforeNonIso = (await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId)).reviewMetrics;
+  const nonIsoRes = await sessions.handleVerifyWorkOrder(makeRequest({
+    headers: { cookie },
+    params: { sessionId: smSession.sessionId, workOrderId: workOrder.workOrderId },
+    body: {
+      verdict: 'rejected',
+      evidence: `Manual owner rejection [P1][concurrency] api/src/lib/b.js:48 at ${SHA_R3}`,
+      findings: [{ severity: 'P1', category: 'concurrency', file: 'api/src/lib/b.js:48', message: 'Manual check' }],
+    },
+  }));
+  assert.equal(nonIsoRes.status, 200);
+  const afterNonIso = (await store.getWorkOrder(smSession.sessionId, workOrder.workOrderId)).reviewMetrics;
+  assert.deepEqual(afterNonIso, beforeNonIso);
 });
