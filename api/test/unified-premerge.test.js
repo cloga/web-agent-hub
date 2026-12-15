@@ -32,6 +32,17 @@ try {
 const SHA_A = '1111111111111111111111111111111111111111';
 const SHA_B = '2222222222222222222222222222222222222222';
 const MERGE_SHA = '3333333333333333333333333333333333333333';
+const PREMERGE_REPO = 'cloga/web-agent-hub';
+
+function configurePremergeRepo(t) {
+  const key = 'HUB_GITHUB_PREMERGE_READ_REPO';
+  const previous = process.env[key];
+  process.env[key] = PREMERGE_REPO;
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+}
 
 function makeCapableHost(hostId, adapterType = 'copilot-cli') {
   return {
@@ -178,7 +189,8 @@ test('terminal Issue and squash merge receipts require the exact dispatch and Gi
   assert.throws(() => dispatchDeliveryContract(['deliveryContract: issue_created A', 'deliveryContract: issue_created B']), /Supply one/);
 });
 
-test('strategy negotiation: enables hub_unified_premerge only for capable Super Master non-readonly work orders', () => {
+test('strategy negotiation requires a configured repository and capable Super Master hosts for write work', (t) => {
+  configurePremergeRepo(t);
   const capableDsh = makeCapableHost('dsh-1', 'dsh');
   const capableCopilot = makeCapableHost('cop-1', 'copilot-cli');
   const legacyHost = { hostId: 'old-1', adapterType: 'dsh', online: true, controlPlane: {} };
@@ -189,45 +201,29 @@ test('strategy negotiation: enables hub_unified_premerge only for capable Super 
     controlPlane: { unifiedPremerge: true, unifiedPremergeContractVersion: 0 },
   };
 
-  assert.equal(workOrders.negotiateVerificationStrategy({
+  const negotiate = (overrides = {}) => workOrders.negotiateVerificationStrategy({
     isSuperMasterWorkOrder: true,
     taskType: 'implementation',
     executionMode: 'autopilot',
     targetHosts: [capableDsh, capableCopilot],
     parallelVerification: true,
-  }), 'hub_unified_premerge');
-
-  // Legacy adapter or mixed fleet falls back to legacy_dual
-  assert.equal(workOrders.negotiateVerificationStrategy({
-    isSuperMasterWorkOrder: true,
-    taskType: 'implementation',
-    executionMode: 'autopilot',
-    targetHosts: [capableDsh, legacyHost],
-    parallelVerification: true,
-  }), 'legacy_dual');
-  assert.equal(workOrders.negotiateVerificationStrategy({
-    isSuperMasterWorkOrder: true,
-    taskType: 'implementation',
-    executionMode: 'autopilot',
-    targetHosts: [badVersionHost],
-    parallelVerification: true,
-  }), 'legacy_dual');
-
-  // Non-Super-Master or readonly keeps legacy_dual
-  assert.equal(workOrders.negotiateVerificationStrategy({
-    isSuperMasterWorkOrder: false,
-    taskType: 'implementation',
-    executionMode: 'autopilot',
-    targetHosts: [capableCopilot],
-    parallelVerification: true,
-  }), 'legacy_dual');
-  assert.equal(workOrders.negotiateVerificationStrategy({
-    isSuperMasterWorkOrder: true,
-    taskType: 'research',
-    executionMode: 'readonly',
-    targetHosts: [capableCopilot],
-    parallelVerification: true,
-  }), 'legacy_dual');
+    projectRepo: 'CLOGA/Web-Agent-Hub',
+    ...overrides,
+  });
+  assert.equal(negotiate(), 'hub_unified_premerge');
+  for (const overrides of [
+    { projectRepo: 'cloga/agent-practices' },
+    { projectRepo: '' },
+    { targetHosts: [capableDsh, legacyHost] },
+    { targetHosts: [badVersionHost] },
+    { isSuperMasterWorkOrder: false },
+    { taskType: 'research', executionMode: 'readonly' },
+  ]) {
+    assert.equal(negotiate(overrides), 'legacy_dual', JSON.stringify(overrides));
+  }
+  delete process.env.HUB_GITHUB_PREMERGE_READ_REPO;
+  assert.equal(negotiate(), 'legacy_dual', 'missing Hub repository configuration');
+  assert.equal(negotiate({ projectRepo: '' }), 'legacy_dual', 'missing configuration and repository');
 
   // Prompt baseline reflects unified premerge without local Critic/self-merge
   const unifiedPrompt = workOrders.buildWorkOrderPrompt({
@@ -288,6 +284,7 @@ function makeAzureHostStore(supportsCas) {
 
 for (const [supportsCas, adapterType] of [[true, 'copilot-cli'], [false, 'dsh']]) {
   test(`Azure ${supportsCas ? 'CAS' : 'non-CAS'} heartbeat round trip negotiates unified premerge (${adapterType})`, async (t) => {
+    configurePremergeRepo(t);
     const store = makeAzureHostStore(supportsCas);
     const previousTokens = process.env.HUB_HOST_TOKENS_JSON;
     process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ worker: 'test-worker-token', legacy: 'test-legacy-token' });
@@ -310,6 +307,7 @@ for (const [supportsCas, adapterType] of [[true, 'copilot-cli'], [false, 'dsh']]
       taskType: 'implementation',
       executionMode: 'autopilot',
       targetHosts: records.map((record) => hosts.mergeAgentWithHeartbeat(null, record, Date.now())),
+      projectRepo: PREMERGE_REPO,
     });
     const capabilities = { unifiedPremerge: true, unifiedPremergeContractVersion: 1 };
     const workspaceTree = Array.from({ length: 20 }, (_, i) => ({
