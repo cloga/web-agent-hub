@@ -4826,6 +4826,150 @@ test('a legacy PR with unavailable scope cannot be accepted as a commit-only del
   assert.equal(queued.verificationAttempts || 0, 0);
 });
 
+test('GitHub PR base reads distinguish inaccessible repositories from transient or malformed results', async (t) => {
+  const reader = createGitHubIssueReader(PR_BASE.repo, { env: {
+    HUB_GITHUB_PREMERGE_READ_REPO: PR_BASE.repo, HUB_GITHUB_PREMERGE_READ_TOKEN: 'fixture-read-token',
+  } });
+  let response;
+  t.mock.method(globalThis, 'fetch', () => response());
+  for (const httpStatus of [401, 403, 404]) {
+    response = () => new Response(null, { status: httpStatus });
+    assert.deepEqual(await reader.readPullRequestBase(123, SHA), { status: 'inaccessible', httpStatus, hasToken: true });
+  }
+  for (const failure of [
+    () => new Response(null, { status: 503 }),
+    () => new Response(null, { status: 429 }),
+    () => new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } }),
+    () => Response.json({ message: 'You have exceeded a secondary rate limit.' }, { status: 403 }),
+    () => { throw new DOMException('Timed out', 'TimeoutError'); },
+    () => Response.json({
+      number: 123, html_url: 'https://github.com/example/project/pull/123', state: 'open', draft: false,
+      base: { ref: 'main', sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+    }),
+  ]) {
+    response = failure;
+    assert.equal((await reader.readPullRequestBase(123, SHA)).status, 'unavailable');
+  }
+});
+
+test('private legacy PRs delegate a full review and accept the bound readonly verdict without cloud readback', async (t) => {
+  for (const httpStatus of [404, 403]) await t.test(String(httpStatus), async (t) => {
+    const f = await fixture(t, httpStatus === 403 ? 'dsh' : 'copilot-cli');
+    const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
+      patch: {
+        verificationStrategy: 'legacy_dual',
+        configSnapshot: { ...latest.configSnapshot, baselineRef: 'refs/heads/release' },
+        verificationBaseRetry: { forceFull: httpStatus === 404, notBefore: 0 },
+        verificationHistory: [{ verdict: 'rejected', isolatedVerifier: true, reviewedSha: NEXT_SHA,
+          evidence: '[P1] Add regression coverage.' }],
+      },
+    }));
+    const transport = globalThis.fetch;
+    let githubReads = 0;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      if (new URL(url).hostname !== 'api.github.com') return transport(url, options);
+      assert.match(url, /\/pulls\/123$/);
+      githubReads += 1;
+      return new Response(null, { status: httpStatus });
+    });
+    const authorizedHostId = httpStatus === 403 ? 'sm-host' : 'reviewer';
+    const hosts = f.hosts.map((host) => ({
+      ...host,
+      ...(host.hostId === 'worker' ? {
+        machine: 'executor-machine',
+        workspaceTree: [{ workspaceId: 'exec-workspace', path: 'C:\\project', git: { repo: PR_BASE.repo } }],
+        capabilities: { superMaster: true },
+        controlPlane: { scopedTools: true },
+      } : host.hostId === authorizedHostId ? {
+        machine: 'independent-machine',
+        capabilities: { superMaster: true },
+        ...(httpStatus === 403 ? {
+          githubAuth: { cliAvailable: true, profiles: [
+            { profileId: 'review', host: 'github.com', status: 'authenticated', login: 'Example' },
+          ] },
+          controlPlane: { scopedTools: true, probes: { githubApi: { ok: true, profiles: { review: { ok: true } } } } },
+        } : { controlPlane: { ghPrOwners: ['Example'] } }),
+      } : { mcpServers: [{ serverId: 'github-mcp-server', authenticated: true, status: 'connected' }] }),
+    }));
+    const started = await f.start({ workOrder, hosts, isAncestor: () => assert.fail('No incremental ancestry without a cloud base') });
+    assert.equal(started.verifierSession.hostId, authorizedHostId);
+    assert.equal(started.workOrder.verificationBaseRetry, null);
+    assert.deepEqual(started.workOrder.verificationPrecheck.reviewBaseDelegated, {
+      repo: PR_BASE.repo, prNumber: 123, headSha: SHA, reason: 'cloud_github_repo_inaccessible', httpStatus,
+    });
+    const [packet] = await f.store.listMessages(started.verifierSession.sessionId, 5);
+    assert.deepEqual(JSON.parse(packet.content).reviewScope, { mode: 'full', fallbackReason: 'cloud_github_repo_inaccessible' });
+    const { executionMode, prompt } = f.dispatched[0].envelope.payload;
+    assert.equal(executionMode, 'readonly');
+    const task = prompt.split('<verification_task>')[1];
+    for (const required of ['example/project PR #123', 'baseline branch "release"', SHA, 'required CI', 'full diff']) {
+      assert.ok(task.includes(required), required);
+    }
+    if (httpStatus === 403) {
+      await f.store.saveGithubConfig('owner', { bindings: {
+        'unrelated/project': { profileId: 'other' }, [PR_BASE.repo]: { profileId: 'review' },
+      } });
+      await f.store.upsertHost({ hostId: authorizedHostId, workspaceTree: [
+        { workspaceId: 'unrelated', path: 'C:\\unrelated', git: { repo: 'unrelated/project' } },
+      ] });
+      const { prepareHostEnvelope } = require('../src/lib/authRouting');
+      const prepared = await prepareHostEnvelope(f.store, authorizedHostId, f.dispatched[0].envelope);
+      assert.deepEqual(prepared.payload.githubContext, { repo: PR_BASE.repo, profileId: 'review' });
+    }
+    const wrongPr = await f.verify(started, { prNumber: 124, headSha: SHA });
+    assert.equal(wrongPr.jsonBody.code, 'PR_BINDING_MISMATCH');
+    const result = await f.verify(started, { repo: PR_BASE.repo, prNumber: 123, headSha: SHA });
+    assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.workOrder.verificationStatus, 'verified');
+    assert.equal(result.jsonBody.workOrder.acceptedDelivery.headSha, SHA);
+    assert.equal(result.jsonBody.workOrder.verificationBaseRetry, null);
+    assert.equal(result.jsonBody.workOrder.mergeState, undefined);
+    assert.equal(githubReads, 1, 'Only the claim attempts the cloud read');
+  });
+});
+
+test('private PR routing blocks without repo access and still retries transient or unified read failures', async (t) => {
+  for (const [status, unified] of [[404, false], [503, false], [429, false], [404, true], [403, true]]) {
+    await t.test(`${status} ${unified ? 'unified' : 'legacy'}`, async (t) => {
+      const f = await fixture(t);
+      const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+        patch: {
+          verificationBaseRetry: { notBefore: 0 },
+          ...(unified ? {
+            verificationStrategy: 'hub_unified_premerge',
+            deliveryEvidence: { state: 'pr_ready', prNumber: 123, prUrl: 'https://github.com/example/project/pull/123', headSha: SHA, riskTier: 'L2' },
+          } : { verificationStrategy: 'legacy_dual' }),
+        },
+      }));
+      const transport = globalThis.fetch;
+      t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
+        ? new Response(null, { status }) : transport(url, options));
+      const hosts = f.hosts.map((host) => ({
+        ...host,
+        controlPlane: { ghPrOwners: [unified ? 'example' : 'another-owner'],
+          probes: { githubApi: { ok: true, profiles: { example: { ok: true } } } } },
+        workspaceTree: [{ workspaceId: 'other', path: 'C:\\other', git: { repo: 'another-owner/project' } }],
+        mcpServers: [{ serverId: 'github-mcp-server', status: 'connected', authenticated: true }],
+      }));
+      let triage;
+      const result = await f.start({ workOrder, hosts, wakeTriage: (order) => { triage = order; } });
+      assert.equal(f.dispatched.length, 0);
+      if (status === 404 && !unified) {
+        assert.equal(triage.verificationStatus, 'needs_lead_triage');
+        assert.match(triage.triageReason, /no online readonly verifier host.*example\/project/i);
+        assert.equal(triage.verificationBaseRetry, null);
+      } else {
+        assert.equal(result.workOrder.verificationPrecheck?.reviewBaseDelegated, undefined);
+        assert.equal(verifier.planHostPrMerge(result.workOrder, { nowMs: Date.now() }).eligible, false);
+        if (!unified) {
+          assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+          assert.ok(result.workOrder.verificationBaseRetry.notBefore > Date.now());
+        }
+      }
+    });
+  }
+});
+
 test('a legacy Critic verdict cannot cite a different PR at the reviewed head', async (t) => {
   const f = await fixture(t);
   const started = await f.start();

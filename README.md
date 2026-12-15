@@ -449,6 +449,13 @@ Super Master order uses `legacy_dual` instead of unified pre-merge. Resumed or
 reassigned orders follow their own negotiated strategy: the Hub owns merge only
 for unified pre-merge; otherwise the executor completes ordinary PR delivery
 within the task's authorization and the repository's review and approval gates.
+If GitHub denies the Hub cloud reader access to a legacy PR, the Hub routes a
+full independent review to an online read-only verifier with matching workspace
+or GitHub owner authentication, preferring a separate machine. An authenticated
+GitHub MCP connection alone does not establish repository access. The verifier
+must confirm the exact PR head, target branch, complete diff and required CI
+using its own read access. With no eligible host the order enters lead triage;
+transient GitHub read failures still retry. This fallback cannot authorize a merge.
 `GET /api/health` reports the allowlist count and read-token presence in
 `hubControlPlane` (not token validity). The owner's Super Master directory also
 lists up to eight configured repository names and the metamonitor’s active-alert

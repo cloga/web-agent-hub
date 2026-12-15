@@ -60,7 +60,8 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
       }
       if (!response.ok) {
         const rateLimited = response.status === 429 || (response.status === 403
-          && (response.headers?.get('x-ratelimit-remaining') === '0' || Boolean(response.headers?.get('retry-after'))));
+          && (response.headers?.get('x-ratelimit-remaining') === '0' || Boolean(response.headers?.get('retry-after'))
+            || /(?:secondary rate limit|api rate limit exceeded|abuse detection mechanism)/i.test(await response.text())));
         return { unavailable: true, httpStatus: response.status, rateLimited };
       }
       return { value: await response.json(), hasNext: /;\s*rel="next"/.test(response.headers.get('link') || '') };
@@ -122,12 +123,17 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
 
   async function readPullRequestBase(prNumber, headSha, { allowMerged = false } = {}) {
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return { status: 'unavailable' };
-    const { value: pr } = await getPullRequest(prNumber, repoReadToken());
-    if (!pr) return { status: 'unavailable' };
+    const accessToken = repoReadToken();
+    const { value: pr, httpStatus, rateLimited } = await getPullRequest(prNumber, accessToken);
+    if (httpStatus === 404 || ([401, 403].includes(httpStatus) && !rateLimited)) {
+      return { status: 'inaccessible', httpStatus, hasToken: Boolean(accessToken) };
+    }
+    const base = pullRequestBase(pr);
+    if (!base || !commitSha(pr.head?.sha) || typeof pr.draft !== 'boolean' || !['open', 'closed'].includes(pr.state)) {
+      return { status: 'unavailable' };
+    }
     const reviewable = (pr.state === 'open' || (allowMerged && pr.state === 'closed' && pr.merged === true)) && pr.draft === false;
     if (pr.head?.sha !== headSha || !reviewable) return { status: 'changed' };
-    const base = pullRequestBase(pr);
-    if (!base) return { status: 'unavailable' };
     const merged = pr.state === 'closed' && pr.merged === true
       && hasCompleteMergeReceipt(pr) && Date.parse(pr.merged_at) <= Date.now();
     return {

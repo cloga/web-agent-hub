@@ -49,6 +49,7 @@ const {
   isDeterministicDeliveryOrder,
   runStage1DeterministicPrecheck,
   verifiedPremergePr,
+  delegatedReviewBase,
   evaluatePremergeFindings,
   checkLiveReviewBase,
   samePrScope,
@@ -1121,8 +1122,11 @@ function createSuperMasterVerificationHandlers({
     const escalationMeta = normalizeEscalationMeta({ ...body, evidence });
     const nowIso = new Date().toISOString();
     const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
-    const needsBaseConfirmation = (order) => actor.verifierSession && rawVerdict === 'verified'
-      && order.verificationPrecheck?.reviewBase !== undefined && order.verificationPrecheck.reviewBase !== false;
+    const needsBaseConfirmation = (order) => {
+      const precheck = order.verificationPrecheck;
+      return actor.verifierSession && rawVerdict === 'verified' && !delegatedReviewBase(order)
+        && (precheck?.reviewBaseDelegated || (precheck?.reviewBase !== undefined && precheck.reviewBase !== false));
+    };
     const liveBase = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
       ? await checkLiveReviewBase(existing) : null;
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
