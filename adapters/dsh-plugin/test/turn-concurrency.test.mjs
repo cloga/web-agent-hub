@@ -277,7 +277,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
             send: () => assert.fail('Budget must not send a second prompt'),
             abort: () => assert.fail('Budget must not abort the current prompt'),
             sendAndWait: ({ prompt }) => new Promise((resolve) => started({
-              prompt, resumed, instructions: [systemMessage?.content, hooks.onUserPromptSubmitted?.({ prompt })?.additionalContext]
+              prompt, resumed, instructions: [systemMessage?.content, hooks?.onUserPromptSubmitted?.({ prompt })?.additionalContext]
                 .filter(Boolean).join('\n\n'),
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
