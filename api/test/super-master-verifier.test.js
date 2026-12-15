@@ -4878,6 +4878,95 @@ test('a slow GitHub failure cannot reset a newer active base retry', async (t) =
   assert.equal(f.dispatched.length, 1);
 });
 
+test('unified target scope gates full Round-2 reviews and pre-merge retries', async (t) => {
+  for (const [label, retry, prNumber, ref, requiresApproval] of [
+    ['same-branch rework', false, PR_BASE.prNumber, PR_BASE.ref, false],
+    ['same-branch pre-merge retry', true, PR_BASE.prNumber, PR_BASE.ref, false],
+    ['PR number changed on rework', false, PR_BASE.prNumber + 1, PR_BASE.ref, true],
+    ['base ref changed on rework', false, PR_BASE.prNumber, 'release', true],
+    ['observed pre-merge retarget even if restored before re-review', true, PR_BASE.prNumber, 'release', true],
+  ]) await t.test(label, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    const read = () => f.store.getWorkOrder(roomId, workOrderId);
+    const patch = (update) => f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: update }));
+    const { repo } = PR_BASE;
+    const ready = (number, headSha) => ({
+      state: 'pr_ready', repo, prNumber: number, prUrl: `https://github.com/${repo}/pull/${number}`, headSha, riskTier: 'L2',
+    });
+    let base = PR_BASE, headSha = SHA, ciReads = 0;
+    const transport = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      if (new URL(url).origin !== 'https://api.github.com') return transport(url, options);
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === `/repos/${repo}/pulls/${base.prNumber}`) return Response.json({
+        number: base.prNumber, html_url: ready(base.prNumber, headSha).prUrl, state: 'open', draft: false,
+        head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } },
+      });
+      if (pathname === `/repos/${repo}/actions/workflows/ci.yml/runs`) {
+        assert.equal(searchParams.get('head_sha'), headSha);
+        const id = ++ciReads;
+        return Response.json({ total_count: 1, workflow_runs: [{
+          id, check_suite_id: id, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: headSha,
+          status: 'completed', conclusion: 'success', pull_requests: [{ number: base.prNumber, head: { sha: headSha } }],
+        }] });
+      }
+      if (pathname === `/repos/${repo}/check-suites/${ciReads}/check-runs`) return Response.json({
+        total_count: PREMERGE_REQUIRED_CHECKS.length,
+        check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+          name, head_sha: headSha, app: { id: 15368 }, status: 'completed', conclusion: 'success',
+        })),
+      });
+      assert.equal(pathname, `/repos/${repo}/compare/${base.sha}...${headSha}`, 'No incremental ancestry check after base drift');
+      return Response.json({ merge_base_commit: { sha: base.mergeBaseSha } });
+    });
+
+    await patch({ verificationStrategy: 'hub_unified_premerge', deliveryEvidence: ready(base.prNumber, headSha) });
+    const first = await f.start({ workOrder: await read() });
+    assert.deepEqual(first.workOrder.verificationPrecheck.reviewBase, PR_BASE);
+    const verdict = await f.verify(first, retry
+      ? { evidence: `VERDICT: PASS\n${EVIDENCE}` }
+      : { verdict: 'rejected', evidence: 'VERDICT: BLOCK\n[P1] Add a regression test.' });
+    assert.equal(verdict.status, 200, JSON.stringify(verdict.jsonBody));
+    assert.equal(verdict.jsonBody.workOrder.verificationHistory.at(-1).verdict, retry ? 'verified' : 'rejected');
+
+    base = { ...base, prNumber, ref, sha: 'd'.repeat(40), mergeBaseSha: retry ? base.mergeBaseSha : 'd'.repeat(40) };
+    if (retry) {
+      const result = await verifier.dispatchHostPrMerge({
+        store: f.store, workOrder: await read(),
+        hosts: [{ ...f.hosts[1], controlPlane: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 } }],
+        sendToUser: () => assert.fail('Merge must not dispatch with stale review evidence'),
+      });
+      assert.equal(result.reason, 'stale_review_base');
+      if (requiresApproval) {
+        base = { ...base, ref: PR_BASE.ref };
+        await patch(verifier.retryPrReviewPatch(result.workOrder, { status: 'unavailable' }, Date.now() - 60000));
+      }
+    } else {
+      headSha = NEXT_SHA;
+      await patch({ status: 'completed', verificationStatus: 'pending_verification', verificationReworkPending: false,
+        appends: [{ appendId: 'rework', status: 'completed', deliveryEvidence: ready(prNumber, headSha) }] });
+    }
+
+    const second = await f.start({ workOrder: await read() });
+    assert.equal(ciReads, 2, 'The replacement run must recheck GitHub CI');
+    assert.notEqual(second.verifierSession.sessionId, first.verifierSession.sessionId);
+    assert.deepEqual(second.workOrder.verificationPrecheck.reviewBase, base);
+    assert.equal(second.workOrder.verificationPrecheck.prReady.riskTier, 'L2');
+    assert.equal(second.workOrder.verificationPrecheck.prReady.requiresHumanApproval, false);
+    assert.equal(second.workOrder.reviewMetrics.reviewScopeMode, 'full');
+    assert.equal(second.workOrder.reviewMetrics.fallbackReason, 'review_base_changed_or_unverified');
+    const passed = await f.verify(second, { evidence: `VERDICT: PASS at ${headSha}\n[P2] Optional naming cleanup.` });
+    assert.equal(passed.status, 200, JSON.stringify(passed.jsonBody));
+    const saved = await read();
+    assert.equal(saved.mergeState.advisoryOnlyP2, true);
+    assert.deepEqual(saved.mergeState.findingCounts, { P0: 0, P1: 0, P2: 1 });
+    assert.equal(saved.mergeState.status, requiresApproval ? 'awaiting_l3_approval' : 'merge_eligible');
+    assert.equal(Boolean(saved.verificationScopeRequiresApproval), requiresApproval);
+    assert.equal(verifier.planHostPrMerge(saved).eligible, !requiresApproval);
+  });
+});
+
 test('commit-only legacy rework cannot narrow the PR review scope', async (t) => {
   const f = await fixture(t);
   const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
