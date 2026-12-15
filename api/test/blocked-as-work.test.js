@@ -1655,7 +1655,7 @@ test('Red->Green #7: Cyclic lineage hold, L3 pivot denial, #49 handback coupling
       handoffRecovery: { count: 2 },
     },
   }));
-  // Readonly scope refuses autopilot escalation.
+  // Readonly scope refuses autopilot escalation AND non-readonly compensation kinds even when actionExecutionMode is omitted.
   const scopeEsc = await executeBlockedCompensation({
     store,
     roomId: 'room-49',
@@ -1668,12 +1668,23 @@ test('Red->Green #7: Cyclic lineage hold, L3 pivot denial, #49 handback coupling
   assert.equal(scopeEsc.ok, false);
   assert.equal(scopeEsc.code, 'SCOPE_ESCALATION_BLOCKED');
 
+  const readonlyWriteBlocked = await executeBlockedCompensation({
+    store,
+    roomId: 'room-49',
+    workOrderId: 'wo-49',
+    kind: 'handoff_recovery_woken',
+    idempotencyKey: 'esc-2-no-mode',
+    nowMs,
+  });
+  assert.equal(readonlyWriteBlocked.ok, false);
+  assert.equal(readonlyWriteBlocked.code, 'READONLY_SCOPE_REQUIRED');
+
   // Within #49's 30-min cooldown from triageParentHandbackAt (10m elapsed -> 20m remaining) -> suppressed!
   const under49Cooldown = await executeBlockedCompensation({
     store,
     roomId: 'room-49',
     workOrderId: 'wo-49',
-    kind: 'handoff_recovery_woken',
+    kind: 'readonly_triage_wake',
     idempotencyKey: 'c49-1',
     nowMs,
   });
@@ -1681,24 +1692,27 @@ test('Red->Green #7: Cyclic lineage hold, L3 pivot denial, #49 handback coupling
   assert.equal(under49Cooldown.executed, false);
   assert.equal(under49Cooldown.suppressedBy, 'cooldown_active');
 
-  // After #49 cooldown passes, attempt #3 runs (2 -> 3), then attempt #4 is exhausted!
+  // After #49 cooldown passes, attempt #3 runs (2 -> 3) and syncs handoffRecovery.exhaustedAt; attempt #4 is exhausted!
   nowMs += 25 * 60_000;
   const third49 = await executeBlockedCompensation({
     store,
     roomId: 'room-49',
     workOrderId: 'wo-49',
-    kind: 'handoff_recovery_woken',
+    kind: 'readonly_triage_wake',
     idempotencyKey: 'c49-3',
     nowMs,
   });
   assert.equal(third49.executed, true);
   assert.equal(third49.compensation.attemptNumber, 3);
+  const synced49 = await store.getWorkOrder('room-49', 'wo-49');
+  assert.equal(synced49.handoffRecovery.count, 3);
+  assert.ok(synced49.handoffRecovery.exhaustedAt);
   nowMs += HANDOFF_COOLDOWN_MS + 1000;
   const fourth49 = await executeBlockedCompensation({
     store,
     roomId: 'room-49',
     workOrderId: 'wo-49',
-    kind: 'handoff_recovery_woken',
+    kind: 'readonly_triage_wake',
     idempotencyKey: 'c49-4',
     nowMs,
   });
@@ -1784,4 +1798,329 @@ test('Red->Green #7: Cyclic lineage hold, L3 pivot denial, #49 handback coupling
   assert.equal(heldIntWo.blockedAsWork.state, 'pending_ledger_audit');
   assert.equal(heldIntWo.blockedAsWork.sideEffectsSuspended, true);
 });
+
+// ---------------------------------------------------------------------------
+// Test 8: Critic Security & Contract Regression Matrix (All P0/P1/P2 Hardening)
+// ---------------------------------------------------------------------------
+
+test('Red->Green #8: Critic hardening — L3 disarm block, 3rd rejection pivot block, L3 root inheritance, non-isolated count guard, compensation bypass guards, lineage sync, anti-tamper & self/ancestor handoff block', async () => {
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let nowMs = BASE_MS;
+  const now = () => nowMs;
+  const { buildReworkFailureTakeoverPatch } = require('../src/lib/blockedAsWork');
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+
+  // P0-1: Bound host CANNOT disarm an active unapproved L3 human decision gate via internal_conflict takeover!
+  await seedFixture(store, env, { roomId: 'room-h1', workOrderId: 'wo-h1', nowMs });
+  const l3Open = await handleBlockedTakeover(makeReq('room-h1', 'wo-h1', {
+    headers: ownerHeaders(env),
+    body: {
+      blockerType: 'l3_human_decision',
+      blockerCategory: 'new_secret_or_credential',
+      checkedControlPlanes: ['work-order-ledger'],
+      whyNotSelfHealable: 'Requires Owner to provision a brand new production credential.',
+    },
+  }), { store, env, now });
+  assert.equal(l3Open.status, 200);
+  const hostDisarm = await handleBlockedTakeover(makeReq('room-h1', 'wo-h1', {
+    headers: hostHeaders('dsh-host', env),
+    body: {
+      blockerType: 'internal_conflict',
+      internalConflict: { kind: 'append_conflict', recoverable: true },
+      adapterType: 'dsh',
+    },
+  }), { store, env, now });
+  assert.equal(hostDisarm.status, 403);
+  assert.equal(hostDisarm.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+  const postDisarm = await store.getWorkOrder('room-h1', 'wo-h1');
+  assert.equal(postDisarm.pendingHumanApproval, true);
+  assert.equal(postDisarm.blockedAsWork.state, 'awaiting_human_decision');
+  const postDisarmComp = await handleExecuteCompensation(makeReq('room-h1', 'wo-h1', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'handoff_recovery_woken', idempotencyKey: 'h1-sneak', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(postDisarmComp.status, 403);
+  assert.equal(postDisarmComp.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+
+  // P0-2: 3rd rejection after A -> B -> A MUST NOT claim a fresh Bounded Pivot!
+  const { verifierSession: vsH2a } = await seedFixture(store, env, {
+    roomId: 'room-h2', workOrderId: 'wo-h2', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-h2-1', verifierHostId: 'dsh-host', nowMs,
+  });
+  await handleRecordCriticVerdict(makeReq('room-h2', 'wo-h2', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h2-1', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-h2-1' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsH2a.sessionId,
+    },
+  }), { store, env, now });
+  nowMs += 60_000;
+  const { verifierSession: vsH2b } = await advanceDeliveryForRework(store, 'room-h2', 'wo-h2', {
+    nextSha: SHA_2, nextRunId: 'vrun-h2-2', verifierHostId: 'dsh-host', nowMs,
+  });
+  const h2r2 = await handleRecordCriticVerdict(makeReq('room-h2', 'wo-h2', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h2-2', verdict: 'rejected', designId: DESIGN_B, reviewedSha: SHA_2,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:1', verificationRunId: 'vrun-h2-2' },
+      evidenceRefs: EVIDENCE_REFS_2, evidence: VALID_DESIGN_EVIDENCE.replace(DESIGN_A, DESIGN_B), verifierSessionId: vsH2b.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(h2r2.jsonBody.boundedPivotClaimed, false);
+  assert.equal(h2r2.jsonBody.pivotDecision.reasonCode, 'DESIGN_ID_MISMATCH');
+  nowMs += 60_000;
+  const { verifierSession: vsH2c } = await advanceDeliveryForRework(store, 'room-h2', 'wo-h2', {
+    nextSha: SHA_3, nextRunId: 'vrun-h2-3', verifierHostId: 'dsh-host', nowMs,
+  });
+  const h2r3 = await handleRecordCriticVerdict(makeReq('room-h2', 'wo-h2', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h2-3', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_3,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:2', verificationRunId: 'vrun-h2-3' },
+      evidenceRefs: EVIDENCE_REFS_3, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsH2c.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(h2r3.status, 200);
+  assert.equal(h2r3.jsonBody.boundedPivotClaimed, false, '3rd rejection after A->B->A must never claim a new Bounded Pivot');
+  assert.equal(h2r3.jsonBody.boundedPivot.count, 0);
+  assert.equal(h2r3.jsonBody.circuitBreakerTripped, true);
+  assert.equal(h2r3.jsonBody.pivotDecision.reasonCode, 'PIVOT_BUDGET_EXHAUSTED');
+
+  // P0-3 & P1-5: L3 root restriction cannot be bypassed by continuation child with riskTier:'L2', AND self/ancestor handoff is forbidden!
+  const { verifierSession: vsH3r } = await seedFixture(store, env, {
+    roomId: 'room-h3', workOrderId: 'wo-h3-root', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-h3-root', verifierHostId: 'dsh-host', riskTier: 'L3', nowMs,
+  });
+  await handleRecordCriticVerdict(makeReq('room-h3', 'wo-h3-root', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h3-1', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-h3-root' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsH3r.sessionId,
+    },
+  }), { store, env, now });
+  await store.createWorkOrder('room-h3', {
+    workOrderId: 'wo-h3-child', roomId: 'room-h3', title: 'Child L2 default',
+    acceptanceCriteria: [...CRITERIA], status: 'completed', headSha: SHA_1, riskTier: 'L2',
+    targetHostIds: ['copilot-host'],
+    nodes: { 'copilot-host': { hostId: 'copilot-host', workspaceId: 'ws-main', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-h3-child',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'copilot-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO }, nodes: { 'copilot-host': { workspaceId: 'ws-main' } } },
+  });
+  const vsH3c = await store.createSession({
+    sessionId: 'vs_h3_child', hostId: 'copilot-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-h3', targetWorkOrderId: 'wo-h3-child', verificationRunId: 'vrun-h3-child',
+  });
+  const h3Handoff = await handleHandoffContinuation(makeReq('room-h3', 'wo-h3-root', {
+    headers: ownerHeaders(env), body: { targetWorkOrderId: 'wo-h3-child', targetHostId: 'copilot-host' },
+  }), { store, env, now });
+  assert.equal(h3Handoff.status, 200);
+  assert.equal((await store.getWorkOrder('room-h3', 'wo-h3-child')).riskTier, 'L3', 'L3 riskTier must propagate to continuation child');
+
+  // Ancestor handoff (wo-h3-child -> wo-h3-root) and self-handoff must be rejected with 409 CONTINUATION_CYCLE_FORBIDDEN!
+  const ancestorCycle = await handleHandoffContinuation(makeReq('room-h3', 'wo-h3-child', {
+    headers: ownerHeaders(env), body: { targetWorkOrderId: 'wo-h3-root', targetHostId: 'dsh-host' },
+  }), { store, env, now });
+  assert.equal(ancestorCycle.status, 409);
+  assert.equal(ancestorCycle.jsonBody.code, 'CONTINUATION_CYCLE_FORBIDDEN');
+
+  const h3r2 = await handleRecordCriticVerdict(makeReq('room-h3', 'wo-h3-child', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h3-2', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-h3-child' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsH3c.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(h3r2.status, 200);
+  assert.equal(h3r2.jsonBody.boundedPivotClaimed, false, 'L3 root must block Bounded Pivot on continuation child');
+  assert.equal(h3r2.jsonBody.pivotDecision.reasonCode, 'L3_APPROVAL_REQUIRED');
+
+  // P0-5 & P2-1: Cannot bypass #49 cooldown/cap with kind:'l3_approved_action_executed' without approval or kind:'readonly_evidence_collected', nor run on stopped order!
+  await seedFixture(store, env, { roomId: 'room-h5', workOrderId: 'wo-h5', nowMs });
+  await store.mutateWorkOrder('room-h5', 'wo-h5', () => ({
+    patch: { handoffRecovery: { count: 3, exhaustedAt: new Date(nowMs).toISOString() }, triageParentHandbackAt: new Date(nowMs).toISOString() },
+  }));
+  const fakeL3Kind = await handleExecuteCompensation(makeReq('room-h5', 'wo-h5', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'l3_approved_action_executed', idempotencyKey: 'bypass-l3-kind', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(fakeL3Kind.status, 403);
+  assert.equal(fakeL3Kind.jsonBody.code, 'L3_APPROVAL_REQUIRED');
+  const fakeEvKind = await handleExecuteCompensation(makeReq('room-h5', 'wo-h5', {
+    headers: hostHeaders('dsh-host', env),
+    body: { kind: 'readonly_evidence_collected', idempotencyKey: 'bypass-ev-kind', adapterType: 'dsh' },
+  }), { store, env, now });
+  assert.equal(fakeEvKind.status, 400);
+  assert.equal(fakeEvKind.jsonBody.code, 'USE_EVIDENCE_TASK_ENDPOINT');
+  await store.mutateWorkOrder('room-h5', 'wo-h5', () => ({ patch: { stoppedAt: new Date(nowMs).toISOString(), status: 'stopped' } }));
+  const stoppedComp = await executeBlockedCompensation({
+    store, roomId: 'room-h5', workOrderId: 'wo-h5', kind: 'handoff_recovery_woken', idempotencyKey: 'stopped-c', nowMs,
+  });
+  assert.equal(stoppedComp.status, 409);
+  assert.equal(stoppedComp.code, 'WORK_ORDER_INACTIVE');
+
+  // P1-1: claimBlockedWorkOrder on continuation child with lower top-level counters syncs top-level counters without self-corrupting!
+  await seedFixture(store, env, { roomId: 'room-h6', workOrderId: 'wo-h6-root', nowMs });
+  await store.mutateWorkOrder('room-h6', 'wo-h6-root', () => ({
+    patch: { verificationAttempts: 2, boundedPivot: { count: 1, design: DESIGN_A } },
+  }));
+  await store.createWorkOrder('room-h6', {
+    workOrderId: 'wo-h6-child', roomId: 'room-h6', title: 'Stale counters child',
+    acceptanceCriteria: [...CRITERIA], status: 'blocked', headSha: SHA_1,
+    verificationAttempts: 0, continuationOf: { roomId: 'room-h6', workOrderId: 'wo-h6-root' },
+    pivotRoot: { roomId: 'room-h6', workOrderId: 'wo-h6-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'blocked' } },
+    projectRepo: { repo: REPO }, configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const childEvClaim = await claimBlockedWorkOrder({
+    store, roomId: 'room-h6', workOrderId: 'wo-h6-child', blockerType: 'missing_evidence', missingArtifacts: ['diff'], nowMs,
+  });
+  assert.equal(childEvClaim.ok, true);
+  assert.equal(childEvClaim.workOrder.verificationAttempts, 2);
+  assert.equal(childEvClaim.workOrder.boundedPivot.count, 1);
+  const childEvComplete = await completeReadonlyEvidenceTask({
+    store, roomId: 'room-h6', workOrderId: 'wo-h6-child', taskId: childEvClaim.readonlyEvidenceTask.taskId,
+    evidenceRefs: EVIDENCE_REFS_1, nowMs,
+  });
+  assert.equal(childEvComplete.ok, true, 'Child must remain trusted after claimBlockedWorkOrder sync');
+
+  // P1-3: recordCriticVerdictToLedger rejects unvalidated verdict:'escalated' without genuine L3 boundary!
+  const { verifierSession: vsH7 } = await seedFixture(store, env, {
+    roomId: 'room-h7', workOrderId: 'wo-h7', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-h7', verifierHostId: 'dsh-host', nowMs,
+  });
+  const bogusEsc = await handleRecordCriticVerdict(makeReq('room-h7', 'wo-h7', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h7-bogus-esc', verdict: 'escalated', reviewedSha: SHA_1,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-h7' },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: 'Internal append conflict, escalating to human!',
+      verifierSessionId: vsH7.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(bogusEsc.status, 409);
+  assert.equal(bogusEsc.jsonBody.code, 'L3_BOUNDARY_NOT_MET');
+
+  // P1-4: buildReworkFailureTakeoverPatch NEVER launders tampered ledgers; cleared repo/DoD fails integrity check!
+  const tamperTarget = await store.getWorkOrder('room-h7', 'wo-h7');
+  const claimH7 = await claimBlockedWorkOrder({ store, roomId: 'room-h7', workOrderId: 'wo-h7', blockerType: 'ordinary_blocked', nowMs });
+  const tamperedCopy = structuredClone(claimH7.workOrder);
+  tamperedCopy.blockedAsWork.designRejectionCounts = { forged: 99 };
+  const reworkPatch = buildReworkFailureTakeoverPatch({ latest: tamperedCopy, conflictStatus: 409, errorCode: 'CONFLICT' });
+  assert.equal(reworkPatch.state, 'pending_ledger_audit');
+  assert.equal(reworkPatch.sideEffectsSuspended, true);
+  assert.equal(verifyBlockedAsWorkIntegrity({ ...tamperedCopy, blockedAsWork: reworkPatch }).trusted, false);
+
+  const clearedRepoDoD = structuredClone(claimH7.workOrder);
+  clearedRepoDoD.projectRepo = null;
+  clearedRepoDoD.configSnapshot = { executionMode: 'autopilot' };
+  clearedRepoDoD.acceptanceCriteria = [];
+  assert.equal(verifyBlockedAsWorkIntegrity(clearedRepoDoD).trusted, false);
+  assert.equal(tamperTarget.workOrderId, 'wo-h7');
+
+  // P0-4 & P1-2: Non-isolated handleVerifyWorkOrder rejection does NOT poison designRejectionCounts,
+  // AND isolated handleVerifyWorkOrder on continuation child validates root lineage & syncs root ledger!
+  const { verifierSession: vsH8 } = await seedFixture(store, env, {
+    roomId: 'room-h8', workOrderId: 'wo-h8-root', status: 'completed', verificationStatus: 'verifying',
+    verificationRunId: 'vrun-h8-root', verifierHostId: 'dsh-host', nowMs,
+  });
+  let currentActorVerifier = null;
+  const h8Handlers = createSuperMasterVerificationHandlers({
+    getStore: () => store,
+    sendToGroup: async () => ({ sent: true }),
+    sendToUser: async () => ({ sent: true }),
+    loadNodeAndHostMaps: async (s) => ({
+      hostMap: new Map((await s.listHosts()).map((h) => [h.hostId, h])),
+      nodeMap: new Map((await s.listAgentNodes()).map((n) => [n.agentId, n])),
+    }),
+    mergeAgentWithHeartbeat: (node, host) => ({ ...node, ...host }),
+    isWorkOrderOwnerSession: (s) => Boolean(s?.isSuperMaster || s?.kind === 'room'),
+    authenticateWorkOrderActor: async () => ({
+      ok: true,
+      actorType: currentActorVerifier ? 'host' : 'member',
+      hostId: currentActorVerifier ? 'dsh-host' : '',
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      verifierSession: currentActorVerifier,
+      delegatedBySuperMaster: true,
+    }),
+    buildParticipantInfos: () => [],
+    canMemberDispatchHost: () => ({ allowed: true }),
+    resolveWorkOrderNodeWorkspace: () => ({ ready: true }),
+    dispatchAutomaticWorkOrder: async () => ({ status: 201 }),
+    dispatchTurnStartReliably: async () => ({ sent: true }),
+    appendWorkOrder: async () => ({ status: 201, jsonBody: { ok: true } }),
+  });
+
+  // Non-isolated rejection through handleVerifyWorkOrder must NOT increment designRejectionCounts[DESIGN_A].
+  const nonIsoRej = await h8Handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-h8', workOrderId: 'wo-h8-root' },
+    headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, eventId: 'ev-non-iso-1' }),
+  });
+  assert.equal(nonIsoRej.status, 200);
+  const afterNonIso = await store.getWorkOrder('room-h8', 'wo-h8-root');
+  assert.equal(afterNonIso.blockedAsWork.designRejectionCounts[DESIGN_A] || 0, 0, 'Non-isolated rejection must not increment designRejectionCounts');
+
+  // Fresh order for cross-path (handleVerifyWorkOrder on child -> syncs root -> recordCriticVerdictToLedger #2 sees rejection #1!).
+  await seedFixture(store, env, {
+    roomId: 'room-h9', workOrderId: 'wo-h9-root', status: 'completed', verificationStatus: 'pending_delivery',
+    verificationRunId: 'vrun-h9-0', verifierHostId: 'dsh-host', nowMs,
+  });
+  await store.createWorkOrder('room-h9', {
+    workOrderId: 'wo-h9-child', roomId: 'room-h9', title: 'Child cross-path',
+    acceptanceCriteria: [...CRITERIA], status: 'completed', headSha: SHA_1,
+    continuationOf: { roomId: 'room-h9', workOrderId: 'wo-h9-root' },
+    pivotRoot: { roomId: 'room-h9', workOrderId: 'wo-h9-root' },
+    targetHostIds: ['dsh-host'], nodes: { 'dsh-host': { hostId: 'dsh-host', status: 'completed' } },
+    batchAttempt: 1, appends: [], verificationStatus: 'verifying', verificationRunId: 'vrun-h9-1',
+    verificationLeaseUntil: new Date(nowMs + 20 * 60_000).toISOString(), verifierHostId: 'dsh-host',
+    createdBy: { memberId: 'owner' }, projectRepo: { repo: REPO },
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: REPO } },
+  });
+  const vsH9c1 = await store.createSession({
+    sessionId: 'vs_h9_c1', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-h9', targetWorkOrderId: 'wo-h9-child', verificationRunId: 'vrun-h9-1',
+  });
+  currentActorVerifier = vsH9c1;
+  const isoChildRej1 = await h8Handlers.handleVerifyWorkOrder({
+    params: { sessionId: 'room-h9', workOrderId: 'wo-h9-child' },
+    headers: new Headers(),
+    json: async () => ({ verdict: 'rejected', evidence: VALID_DESIGN_EVIDENCE, evidenceId: 'ev-h9-1', evidenceRefs: EVIDENCE_REFS_1 }),
+  });
+  assert.equal(isoChildRej1.status, 200);
+  const h9RootAfter1 = await store.getWorkOrder('room-h9', 'wo-h9-root');
+  assert.equal(h9RootAfter1.verificationAttempts, 1, 'handleVerifyWorkOrder on continuation child must sync root verificationAttempts');
+  assert.equal(h9RootAfter1.blockedAsWork.designRejectionCounts[DESIGN_A], 1, 'handleVerifyWorkOrder on continuation child must sync root designRejectionCounts');
+
+  // Now Rejection #2 via recordCriticVerdictToLedger sees synced Rejection #1 on root and claims the unique Bounded Pivot!
+  nowMs += 60_000;
+  const { verifierSession: vsH9c2 } = await advanceDeliveryForRework(store, 'room-h9', 'wo-h9-child', {
+    nextSha: SHA_2, nextRunId: 'vrun-h9-2', verifierHostId: 'copilot-host', nowMs,
+  });
+  const isoChildRej2 = await handleRecordCriticVerdict(makeReq('room-h9', 'wo-h9-child', {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-h9-2', verdict: 'rejected', designId: DESIGN_A, reviewedSha: SHA_2,
+      criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:1', verificationRunId: 'vrun-h9-2' },
+      evidenceRefs: EVIDENCE_REFS_2, evidence: VALID_DESIGN_EVIDENCE, verifierSessionId: vsH9c2.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(isoChildRej2.status, 200);
+  assert.equal(isoChildRej2.jsonBody.verificationAttempts, 2);
+  assert.equal(isoChildRej2.jsonBody.boundedPivotClaimed, true, 'Root synced from handleVerifyWorkOrder must connect cleanly to recordCriticVerdictToLedger');
+  assert.equal(vsH8.sessionId.startsWith('vs_'), true);
+});
+
 

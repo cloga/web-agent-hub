@@ -92,9 +92,9 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
 const {
-  verifyBlockedAsWorkIntegrity,
+  resolveTrustedBudgetLineage,
   buildUntrustedLedgerHoldPatch,
-  buildSyncFromHandleVerifyPatch,
+  syncContinuationRootFromHandleVerify,
   buildReworkFailureTakeoverPatch,
 } = require('./blockedAsWork');
 
@@ -1195,17 +1195,16 @@ function createSuperMasterVerificationHandlers({
       const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
       const reviewedRejection = rawVerdict === 'rejected' && !missingReviewInputs;
-      const prevAttempts = Number(latest.verificationAttempts || 0);
-      let nextAttempts = prevAttempts;
-      let effectiveVerdict = rawVerdict;
-      let escalatedByCircuitBreaker = false;
-      const ledgerIntegrity = verifyBlockedAsWorkIntegrity(latest, session);
-      if (!ledgerIntegrity.trusted) {
+      const internalDesignReview = reviewedRejection ? readInternalDesignReview(evidence) : null;
+      const lineageCheck = await resolveTrustedBudgetLineage(store, latest, session);
+      if (!lineageCheck.trusted) {
+        const isMissingPivotRoot = rawVerdict === 'rejected' && Boolean(internalDesignReview)
+          && lineageCheck.reasonCode === 'LINEAGE_ROOT_UNAVAILABLE';
         return {
           patch: {
             blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
-              reasonCode: ledgerIntegrity.reasonCode,
-              detail: ledgerIntegrity.detail,
+              reasonCode: lineageCheck.reasonCode,
+              detail: lineageCheck.detail,
               actorId: actor.hostId || actor.member?.memberId || 'verifier',
               room: session,
             }),
@@ -1214,41 +1213,41 @@ function createSuperMasterVerificationHandlers({
             strictGate: {
               allowed: false,
               status: 409,
-              code: 'UNTRUSTED_LEDGER',
-              error: `Cannot trust persisted Blocked-as-Work budget ledger (${ledgerIntegrity.reasonCode}); holding in owned pending-audit state.`,
+              code: isMissingPivotRoot ? 'PIVOT_LINEAGE_UNAVAILABLE' : 'UNTRUSTED_LEDGER',
+              error: isMissingPivotRoot
+                ? 'Cannot verify the original pivot budget. Restore the source record before reworking.'
+                : `Cannot trust persisted Blocked-as-Work budget lineage (${lineageCheck.reasonCode}); holding in owned pending-audit state.`,
             },
           },
         };
       }
-      const internalDesignReview = reviewedRejection ? readInternalDesignReview(evidence) : null;
+      const prevAttempts = Math.max(Number(latest.verificationAttempts || 0), lineageCheck.cumulativeRejections);
+      let nextAttempts = prevAttempts;
+      let effectiveVerdict = rawVerdict;
+      let escalatedByCircuitBreaker = false;
       let boundedPivot = false;
-      let rootPivot = latest.boundedPivot;
-      let pivotRootOrder = latest;
+      let pivotRootOrder = lineageCheck.root;
+      let rootPivot = lineageCheck.boundedPivot.count > 0 ? lineageCheck.boundedPivot : latest.boundedPivot;
       if (rawVerdict === 'rejected' && internalDesignReview) {
-        let root;
-        try { root = await loadBoundedPivotRoot(store, latest); } catch (error) {
-          console.warn('[super-master] Verification pivot lineage unavailable', error.message);
-          return {
-            patch: {
-              blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
-                reasonCode: 'LINEAGE_ROOT_UNAVAILABLE',
-                detail: error.message || 'Bounded pivot lineage unavailable.',
-                actorId: actor.hostId || actor.member?.memberId || 'verifier',
-                room: session,
-              }),
-            },
-            result: { strictGate: {
-              allowed: false, status: 409, code: 'PIVOT_LINEAGE_UNAVAILABLE',
-              error: 'Cannot verify the original pivot budget. Restore the source record before reworking.',
-            } },
-          };
-        }
-        pivotRootOrder = root;
+        const root = pivotRootOrder;
+        const rootL3Blocked = Boolean(
+          root.pendingHumanApproval === true
+          || latest.pendingHumanApproval === true
+          || String(root.riskTier || '').toUpperCase() === 'L3'
+          || String(latest.riskTier || '').toUpperCase() === 'L3'
+          || root.blockedAsWork?.state === 'awaiting_human_decision'
+          || latest.blockedAsWork?.state === 'awaiting_human_decision',
+        );
         rootPivot = root.boundedPivot;
         const ownsClaim = rootPivot?.workOrderId === latest.workOrderId && rootPivot?.roomId === latest.roomId
           && rootPivot?.verificationRunId === latest.verificationRunId;
-        boundedPivot = canUseBoundedPivot({
-          ...latest, boundedPivot: ownsClaim ? { count: 0 } : rootPivot,
+        boundedPivot = !rootL3Blocked && canUseBoundedPivot({
+          ...latest,
+          verificationAttempts: prevAttempts,
+          verificationHistory: (latest.verificationHistory && latest.verificationHistory.length > 0)
+            ? latest.verificationHistory
+            : root.verificationHistory,
+          boundedPivot: ownsClaim ? { count: 0 } : rootPivot,
         }, internalDesignReview, { isolatedVerifier: Boolean(actor.verifierSession) });
         if (boundedPivot) {
           const pivot = {
@@ -1375,7 +1374,7 @@ function createSuperMasterVerificationHandlers({
         })
         : null;
       const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
-      const syncedBlockedAsWork = buildSyncFromHandleVerifyPatch({
+      const syncedBlockedAsWork = await syncContinuationRootFromHandleVerify(store, {
         latest,
         root: pivotRootOrder,
         room: session,
