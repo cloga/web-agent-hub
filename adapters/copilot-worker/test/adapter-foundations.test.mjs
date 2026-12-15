@@ -468,6 +468,16 @@ test('workspace Git inspection reports only the effective push transport', async
     }
     const { dir, run } = fixtures.get(fixture);
     const settings = config.flatMap((value) => ['-c', value]);
+    const drivePushPath = /^remote\.origin\.pushurl=([a-z]:.*)$/i.exec(config[0] ?? '')?.[1];
+    let gitFailure;
+    const runProbe = (args) => {
+      try {
+        return run([...settings, ...args]);
+      } catch (error) {
+        gitFailure = `${args[2]} ${args[3] ?? ''}: ${error.code ?? error.status ?? error.signal}`;
+        throw error;
+      }
+    };
     const result = await inspectGitWorkspace(dir, {
       cacheTtlMs: 0,
       env: {}, probeSsh: async () => 'example',
@@ -480,7 +490,7 @@ test('workspace Git inspection reports only the effective push transport', async
           }
           if (realHead) {
             try {
-              return run([...settings, ...args]);
+              return runProbe(args);
             } catch (error) {
               if (typeof error.status === 'number') error.code = error.status;
               throw error;
@@ -490,6 +500,13 @@ test('workspace Git inspection reports only the effective push transport', async
         }
         if (args.includes('config') && args.includes('--get')) throw Object.assign(new Error('unset'), { code: 1 });
         if (!args.includes('remote') && !args.includes('--get-regexp')) return '';
+        if (drivePushPath) {
+          // Drive-path classification only needs Git's output framing; URL rewrites still use real Git.
+          if (args.includes('--get-regexp')) return `remote.origin.url\n${fetchUrl}\0remote.origin.pushurl\n${drivePushPath}\0`;
+          if (args.includes('--push')) return `${drivePushPath}\n`;
+          if (args.includes('get-url')) return `${fetchUrl}\n`;
+          return 'origin\n';
+        }
         if (args.includes('--null') && failure === 'config-timeout') {
           throw Object.assign(new Error('config probe timed out'), { code: 'ETIMEDOUT' });
         }
@@ -499,10 +516,10 @@ test('workspace Git inspection reports only the effective push transport', async
             throw Object.assign(new Error(privatePush), { code: failure === 'timeout' ? 'ETIMEDOUT' : 2 });
           }
         }
-        return run([...settings, ...args]);
+        return runProbe(args);
       },
     });
-    assert.equal(result?.pushTransport, expected, name);
+    assert.equal(result?.pushTransport, expected, gitFailure ? `${name} (Git ${gitFailure})` : name);
     if (health) {
       assert.equal(result.pushHealth, health, name);
       assert.equal(result.canGitPush, health === 'ok', name);
