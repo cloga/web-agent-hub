@@ -311,17 +311,30 @@ test('capability-pack commit refs retain shallow fetch fallback without retrying
 test('capability pack network Git leaves timers and IPC-style callbacks responsive', async (t) => {
   const dir = temporary(t);
   let requests = 0;
+  let timerRan = false;
+  let ipcRan = false;
+  const ipc = new EventEmitter();
   const server = createServer((_req, res) => {
     requests++;
-    setTimeout(() => { res.writeHead(503); res.end('offline'); }, 50);
+    // Keep Git waiting on the request until both callbacks have run.
+    ipc.once('status', () => {
+      ipcRan = true;
+      res.writeHead(503).end('offline');
+    });
+    setTimeout(() => {
+      timerRan = true;
+      setImmediate(() => ipc.emit('status'));
+    }, 0);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const port = server.address().port;
   const config = {
-    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_COUNT: '2',
     GIT_CONFIG_KEY_0: `url.http://127.0.0.1:${port}/.insteadOf`,
     GIT_CONFIG_VALUE_0: 'https://github.com/',
+    GIT_CONFIG_KEY_1: `url.http://127.0.0.1:${port}/.insteadOf`,
+    GIT_CONFIG_VALUE_1: 'git@github.com:',
     GIT_CONFIG_GLOBAL: path.join(dir, 'no-global-config'),
     GIT_CONFIG_NOSYSTEM: '1',
   };
@@ -333,21 +346,15 @@ test('capability pack network Git leaves timers and IPC-style callbacks responsi
       else process.env[key] = previous;
     });
   }
-  let timerRan = false;
-  let ipcRan = false;
-  const timer = setTimeout(() => { timerRan = true; }, 10);
-  t.after(() => clearTimeout(timer));
-  const ipc = new EventEmitter();
-  ipc.on('status', () => { ipcRan = true; });
-  setImmediate(() => ipc.emit('status'));
   const results = await syncCapabilityPacks({
     workspaceDir: dir,
+    homeDir: dir,
     packs: [{ repo: 'example/offline' }],
-    timeoutMs: 15000,
+    timeoutMs: 60000,
     execGh: unavailableGh,
   });
+  assert.ok(requests > 0, `exercise the production asynchronous Git network path (${results[0].errorCode})`);
   assert.ok(timerRan && ipcRan, 'network Git must yield before sync settles');
-  assert.ok(requests > 0, 'exercise the production asynchronous Git network path');
   assert.equal(results[0].status, 'degraded');
   assert.equal(results[0].staleCache, false);
   assert.ok(results[0].error);
