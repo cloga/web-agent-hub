@@ -367,6 +367,20 @@ test('a late A-to-B cleanup cannot remove a new polling delivery after returning
   assert.deepEqual(pending.map((row) => [row.turnId, row.envelope.payload.runnerEpoch]), [[accepted.jsonBody.turnId, 3]]);
 });
 
+test('Stop still signals running and pending turns if the pending table is unavailable', async (t) => {
+  const { store, submit, headers, sent } = await fixture(t);
+  const running = (await submit('Already running')).jsonBody.turnId;
+  assert.equal((await ackWake(running)).jsonBody.acked, true);
+  const waiting = (await submit('Waiting for polling')).jsonBody.turnId;
+  t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await handleStopSession(req({}, headers, { sessionId: 'sm' }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.cancel').map((e) => e.turnId).sort(), [running, waiting].sort());
+  assert.deepEqual(await filterQueuePendingTurns(store, await store.listPendingTurns('a')), []);
+});
+
 test('Stop after the failover commit fences both polling and realtime delivery on the backup', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { store, submit, headers, sent } = await fixture(t);
@@ -1129,6 +1143,54 @@ test('native context: delayed wake activation cannot restore a checkpointed runn
   const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
   assert.equal(retried.followupHook.wakeAttempts, 1);
   assert.equal((await store.getPendingTurn('a', retried.followupHook.wakeTurnId)).envelope.payload.runnerEpoch, 2);
+});
+
+for (const cleanup of ['poll', 'checkpoint']) {
+  test(`native context: ${cleanup} retires an unregistered old wake after returning to a host`, async (t) => {
+    const { store, switchHost, submit, reply } = await fixture(t);
+    const { pending, orders: [order], wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+    t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+      throw Object.assign(new Error('Old host scan failed'), { statusCode: 503 });
+    }, { times: 1 });
+    assert.equal((await switchHost('b')).status, 200);
+    assert.ok(await store.getPendingTurn('a', pending.turnId));
+    assert.equal((await switchHost('a')).status, 200);
+    if (cleanup === 'poll') {
+      assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+      assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    }
+    const input = (await submit('Use the new A')).jsonBody;
+    const rejected = await reply(input.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+    assert.equal(rejected.jsonBody.nativeContextReplayed, true);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 0);
+    const active = Object.keys((await store.getSession('sm')).superMasterActiveTurns);
+    assert.equal(active.length, 1);
+    assert.equal((await reply(active[0])).status, 201);
+    const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+    assert.equal(retried.followupHook.wakeTurnId, pending.turnId);
+    assert.equal(retried.followupHook.wakeAttempts, 1);
+  });
+}
+
+test('a failed rebind notice preserves the original receipt before backup activation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  const append = store.appendMessage.bind(store);
+  let saved;
+  t.mock.method(store, 'appendMessage', async (id, message, options) => {
+    if (message.role === 'system') throw Object.assign(new Error('Notice unavailable'), { statusCode: 503 });
+    saved = await append(id, message, options);
+    t.mock.timers.tick(120001);
+    await store.upsertHost({ hostId: 'b', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    return saved;
+  });
+  const result = await submit('Rebuild once');
+  assert.equal(result.status, 202);
+  assert.deepEqual(result.jsonBody.message, saved);
+  await recoverHostQueues(store, 'b', { idle: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', saved.turnId]]);
 });
 
 test('native context: a delayed user preparation rebuilds on the checkpointed runner without duplicating the message', async (t) => {

@@ -232,6 +232,24 @@ async function interruptedWake(t, store) {
 }
 
 for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  test(`${name}: lease veto after packet persistence leaves the inactive wake checkpointable`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = create();
+    const { pending, wake, checkpoint } = await interruptedWake(t, store);
+    const put = store.putQueueOutbox.bind(store);
+    t.mock.method(store, 'putQueueOutbox', async (...args) => {
+      const packet = await put(...args);
+      t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+      return packet;
+    }, { times: 1 });
+    await assert.rejects(wake(() => assert.fail('the interrupted wake is already pending')), /lost its runner lease/);
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await checkpoint()).status, 201);
+    assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+    assert.deepEqual(await store.listQueueOutboxes('sm'), []);
+    assert.equal((await store.getWorkOrder('sm', 'wake')).followupHook.wakeAttempts, 0);
+  });
+
   test(`${name}: expiry between wake registration and charging releases only the unsent attempt`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const store = create();

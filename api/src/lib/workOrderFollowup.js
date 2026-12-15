@@ -897,7 +897,14 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
       },
     });
   }
-  await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true, nativeWakeOutboxId });
+  const registered = await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
+    registerQueueActive: true, nativeWakeOutboxId,
+  });
+  if (!registered) {
+    // A definite veto owns only this claim's packet. An uncertain storage failure must retain the evidence.
+    if (wakeLeaseSeq && nativeWakeOutboxId) await store.deleteQueueOutbox(session.sessionId, nativeWakeOutboxId);
+    throw new Error('Super Master lost its runner lease before activation.');
+  }
   return nativeWakeOutboxId;
 }
 

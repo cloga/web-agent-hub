@@ -9,7 +9,7 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
-const { getStore, pendingTurnDigest } = require('../lib/store');
+const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
@@ -327,11 +327,6 @@ async function filterQueuePendingTurns(store, records) {
     const retired = checkpointRetirement(session, record);
     if (retired) {
       await retireCheckpointWakes(store, record.hostId, [retired]);
-      continue;
-    }
-    if (session?.isSuperMaster && record.envelope?.payload?.runnerEpoch < runnerEpoch(session)
-      && session.superMasterRetiredTurns?.some((turn) => turn.hostId === record.hostId && turn.turnId === record.turnId)) {
-      await store.ackPendingTurn(record.hostId, record.turnId, { expectedDigest: pendingTurnDigest(record) });
       continue;
     }
     if (session?.isSuperMaster && record.turnId?.startsWith('t_verify_')) {

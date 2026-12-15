@@ -3522,7 +3522,13 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
       }
     }
     for (const hId of stopHostIds) {
-      if (hId) await store.deletePendingTurnsForSession(hId, sessionId);
+      if (!hId) continue;
+      try {
+        await store.deletePendingTurnsForSession(hId, sessionId);
+      } catch (error) {
+        // Cancellation is already recorded. Pending cleanup cannot prevent signaling running turns.
+        console.warn('[sessions] Stop pending cleanup deferred.', sessionId, hId, error.message);
+      }
     }
   }
 

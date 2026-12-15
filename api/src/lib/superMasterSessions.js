@@ -217,6 +217,11 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
           ...(latest.superMasterRetiredTurns || []),
           ...retiredIds.map((turnId) => ({ hostId: prevHostId, turnId })),
         ].slice(-50),
+        // The pending table can also contain unregistered rows. Remember the switch boundary even if its scan fails.
+        retiredHostEpochs: [
+          ...(latest.retiredHostEpochs || []).filter((entry) => !foreignHostIds.has(entry.hostId)),
+          ...[...foreignHostIds].map((hostId) => ({ hostId, beforeRunnerEpoch: transition.runnerEpoch })),
+        ].slice(-16),
         superMasterActiveTurns,
         queueActiveTurns: nextQueueActiveTurns,
         queueOutbox: nextQueueOutbox,
@@ -319,10 +324,16 @@ function ownsRunnerLease(session, current) {
 }
 
 function checkpointRetirement(session, record) {
-  const ref = session?.checkpointRetiredWakes?.find((entry) => entry.turnId === record.turnId);
-  return ref && record.sessionId === session.sessionId && record.hostId === session.hostId
-    && record.envelope?.payload?.runnerEpoch < runnerEpoch(session)
-    && ref.expectedDigest === pendingTurnDigest(record) ? ref : null;
+  const epoch = record.envelope?.payload?.runnerEpoch;
+  if (!session?.isSuperMaster || record.sessionId !== session.sessionId || !Number.isSafeInteger(epoch)
+    || epoch < 1 || epoch >= runnerEpoch(session)) return null;
+  if (session.retiredHostEpochs?.some((entry) => entry.hostId === record.hostId && epoch < entry.beforeRunnerEpoch)) {
+    const registered = session.superMasterCompletedTurns?.[record.turnId]
+      || session.superMasterRetiredTurns?.some((turn) => turn.hostId === record.hostId && turn.turnId === record.turnId);
+    return { turnId: record.turnId, expectedDigest: pendingTurnDigest(record), retireUnsent: !registered };
+  }
+  const ref = session.checkpointRetiredWakes?.find((entry) => entry.turnId === record.turnId);
+  return ref && record.hostId === session.hostId && ref.expectedDigest === pendingTurnDigest(record) ? ref : null;
 }
 
 // Called inside the session CAS. Null blocks rotation; an empty list needs no cleanup.
@@ -338,9 +349,7 @@ async function checkpointPendingWakes(store, session, member, nodeMap, retireTur
     || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
     || Object.keys(session.queueActiveTurns || {}).some((id) => id !== retireTurnId)
     || session.queueOutbox?.some((entry) => entry.turnId !== retireTurnId)
-    || refs.some(({ turnId }) => session.queueDispatch?.turnId === turnId
-      || session.superMasterCompletedTurns?.[turnId]
-      || session.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId))) return null;
+    || refs.some(({ turnId }) => session.queueDispatch?.turnId === turnId)) return null;
   const { reserveUnactivatedFollowup } = require('./workOrderFollowup');
   const pending = [];
   let packets;
@@ -353,6 +362,8 @@ async function checkpointPendingWakes(store, session, member, nodeMap, retireTur
       pending.push(retired);
       continue;
     }
+    if (session.superMasterCompletedTurns?.[turnId]
+      || session.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId)) return null;
     // Both legacy and claim-specific packets are evidence of a possibly activated wake.
     packets ??= await store.listQueueOutboxes(sessionId);
     const packetId = nativeWakeOutboxId(turnId, runnerEpoch(session));
@@ -375,9 +386,9 @@ async function checkpointPendingWakes(store, session, member, nodeMap, retireTur
 async function retireCheckpointWakes(store, hostId, pending) {
   // Only after the epoch commits: a retry can otherwise activate the same
   // unchanged row if our lease expires while the conditional ACK is in flight.
-  for (const { turnId, expectedDigest } of pending) {
+  for (const { turnId, expectedDigest, retireUnsent = true } of pending) {
     try {
-      await store.ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent: true });
+      await store.ackPendingTurn(hostId, turnId, { expectedDigest, retireUnsent });
     } catch (error) {
       // The epoch commit retained this digest for polling or the next checkpoint.
       console.warn('[super-master] Deferred old-epoch wake cleanup.', hostId, turnId, error.message);
@@ -473,7 +484,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
     const preparationOwner = reasoningOrOpts?.preparationOwner;
     if (!ownsRunnerLease(session, latest) || (preparationOwner
       && (latest.queueDispatch?.leaseOwner !== preparationOwner || latest.queueDispatch.turnId !== turnId))) {
-      if (preparationOwner) return { abort: true };
+      if (preparationOwner || reasoningOrOpts?.nativeWakeOutboxId) return { abort: true };
       throw new Error('Super Master lost its runner lease before activation.');
     }
     return { patch: {
