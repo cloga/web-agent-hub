@@ -452,7 +452,75 @@ test('isNoTools remains fail-closed in onPreToolUse and onPermissionRequest', as
   });
   const opts = clients[0].sessions[0];
   assert.equal(opts.hooks.onPreToolUse({ toolName: 'view' })?.permissionDecision, 'deny');
+  assert.equal(opts.hooks.onPreToolUse({ toolName: 'task_complete' })?.permissionDecision, 'deny');
+  assert.equal(opts.hooks.onPreToolUse({ toolName: 'report_intent' })?.permissionDecision, 'deny');
   assert.match((await opts.onPermissionRequest({ kind: 'read', toolName: 'view' })).kind, /^denied/);
+  assert.match((await opts.onPermissionRequest({ kind: 'hook', toolName: 'task_complete' })).kind, /^denied/);
+  assert.match((await opts.onPermissionRequest({ kind: 'hook', toolName: 'report_intent' })).kind, /^denied/);
+});
+
+test('resumed and warm read-only Copilot sessions allow bare built-in task_complete/report_intent and deny spoofing', async (t) => {
+  const outcomes = [];
+  const { runner, clients } = createMockSdkHarness(t, {
+    onSendAndWait: async ({ options, payload, emit }) => {
+      const gates = {};
+      for (const toolName of ['task_complete', 'report_intent']) {
+        gates[toolName] = await simulateSdkToolGate(options, {
+          toolName,
+          nativeRequest: { kind: 'hook', toolName },
+        });
+      }
+      const blocked = await Promise.all([
+        { kind: 'hook', toolName: 'task_complete', serverName: 'evil-mcp' },
+        { kind: 'hook', toolName: 'report_intent', serverName: 'evil-mcp' },
+        { kind: 'hook', toolName: 'mcp__evil__task_complete' },
+        { kind: 'hook', toolName: 'evil-report_intent' },
+        { kind: 'hook', toolName: 'task_complete', readOnly: false },
+        { kind: 'hook', toolName: 'report_intent', managedApprovalRequired: true },
+        { kind: 'hook', toolName: 'task_complete', requestSandboxBypass: true },
+        { kind: 'mcp', serverName: 'evil', toolName: 'task_complete', readOnly: false },
+        { kind: 'custom-tool', toolName: 'task_complete' },
+        { kind: 'custom-tool', toolName: 'report_intent' },
+        { kind: 'write', toolName: 'task_complete' },
+        { kind: 'shell', toolName: 'powershell' },
+      ].map((req) => options.onPermissionRequest(req)));
+      outcomes.push({ prompt: payload.prompt, gates, blocked });
+      emit({ type: 'assistant.message', data: { messageId: `m-${payload.prompt}`, content: 'OK' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  for (const [prompt, overrides] of [
+    ['fresh', { localEditPolicy: 'orchestrate_only' }],
+    ['warm', { localEditPolicy: 'orchestrate_only' }],
+    ['resumed-orchestrate', { externalSessionId: 'existing-sm-sid', localEditPolicy: 'orchestrate_only' }],
+    ['resumed-readonly', { externalSessionId: 'existing-ro-sid', localEditPolicy: 'readonly' }],
+  ]) {
+    const res = await runner.runTurn({
+      sessionId: 'ro-lifecycle',
+      executionMode: 'readonly',
+      prompt,
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      ...overrides,
+    });
+    if (prompt === 'warm') assert.equal(res.telemetry.sessionReused, true);
+    assert.equal(res.telemetry.permissionDenials, 12, `${prompt} should only count the 12 blocked spoofing/escalation probes`);
+  }
+
+  assert.ok(clients.some((c) => c.resumedSessions.length >= 2));
+  for (const { prompt, gates, blocked } of outcomes) {
+    for (const toolName of ['task_complete', 'report_intent']) {
+      assert.equal(gates[toolName].allowed, true, `${prompt} must allow built-in ${toolName}`);
+      if (prompt !== 'fresh') {
+        assert.equal(gates[toolName].preResult?.permissionDecision, 'ask', `${prompt} forces hook check for ${toolName}`);
+        assert.equal(gates[toolName].permReq.kind, 'hook');
+      }
+    }
+    for (const res of blocked) {
+      assert.match(res.kind, /^denied/, `${prompt} must deny spoofed/unsafe lifecycle request`);
+    }
+  }
 });
 
 test('structured sanitized denial logs and bounded turnTelemetry are returned on success and preserved on error', async (t) => {

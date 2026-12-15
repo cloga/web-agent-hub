@@ -95,6 +95,7 @@ const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|dis
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
 const READONLY_EXCLUDED_TOOL_SET = new Set(READONLY_EXCLUDED_TOOLS.map((t) => String(t).toLowerCase()));
+const BUILTIN_READONLY_LIFECYCLE_TOOLS = new Set(['task_complete', 'report_intent']);
 const PRE_TOOL_USE_UNSAFE_RE = /(?:^|[-_.:/])(powershell|pwsh|bash|shell|cmd|exec|execute|terminal|write|edit|create|delete|remove|patch|apply|replace|insert|update|push|merge|upload|send|post|do_action)(?:$|[-_.:/])/i;
 const MAX_TELEMETRY_DENIED_ITEMS = 8;
 const MAX_TELEMETRY_TOOL_NAME_LEN = 64;
@@ -148,7 +149,8 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
-  if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !req.serverName;
+  if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !String(req.serverName || '').trim();
+  if (BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerToolName)) return !String(req.serverName || '').trim();
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
@@ -670,6 +672,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.fullText = '';
       onReset?.();
     }
+    state.needsParagraphBreak = false;
   };
   if (etype === 'assistant.message_delta') {
     const chunk = String(data.deltaContent || data.delta || data.text || '');
@@ -677,28 +680,29 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     if (chunk) {
       if (msgId) state.streamedMsgIds.add(msgId);
       if (chunk.trim()) state.textAfterLastWorkTool = true;
-      state.fullText += chunk;
-      onDelta(chunk);
+      let out = chunk;
+      if (state.needsParagraphBreak && state.fullText.trim() && chunk.trim()) {
+        if (!state.fullText.endsWith('\n\n') && !chunk.startsWith('\n\n')) {
+          const sep = state.fullText.endsWith('\n') || chunk.startsWith('\n') ? '\n' : '\n\n';
+          out = sep + chunk;
+        }
+        state.needsParagraphBreak = false;
+      }
+      state.fullText += out;
+      onDelta(out);
     }
   } else if (etype === 'assistant.message') {
     const msgId = String(data.messageId || '');
     const text = String(data.content || data.text || '');
     const normText = text.trim();
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
-    if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
+    if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0 && hasCopilotWorkToolRequests(data.toolRequests)) {
       state.sawToolRound = true;
-      const hasWorkToolReq = hasCopilotWorkToolRequests(data.toolRequests);
       if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
-      if (normText) {
-        state.fullText = text;
-        state.textAfterLastWorkTool = !hasWorkToolReq;
-      } else if (hasWorkToolReq) {
-        state.textAfterLastWorkTool = false;
-      }
-      if (hasWorkToolReq) {
-        state.taskCompleteToolCalled = false;
-        state.taskCompleteSummary = '';
-      }
+      if (normText) state.fullText = text;
+      state.textAfterLastWorkTool = false;
+      state.taskCompleteToolCalled = false;
+      state.taskCompleteSummary = '';
       if (msgId) state.streamedMsgIds.add(msgId);
       archiveTransition();
       return;
@@ -706,7 +710,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
       if (msgId) state.streamedMsgIds.add(msgId);
       if (normText) state.textAfterLastWorkTool = true;
-      const prefix = state.fullText && !state.fullText.endsWith('\n\n') ? '\n\n' : '';
+      const prefix = state.fullText && !state.fullText.endsWith('\n\n')
+        ? (state.fullText.endsWith('\n') ? '\n' : '\n\n')
+        : '';
+      state.needsParagraphBreak = false;
       state.fullText += prefix + text;
       onDelta(prefix + text);
     }
@@ -714,7 +721,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
     if (intent) onTool(intent);
   } else if (etype === 'assistant.turn_start') {
-    archiveTransition();
+    if (state.fullText.trim()) state.needsParagraphBreak = true;
     onTool('正在思考并规划下一步…');
   } else if (etype === 'assistant.reasoning_delta' || etype === 'assistant.reasoning') {
     const now = Date.now();
@@ -723,10 +730,13 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       onTool('正在深度思考…');
     }
   } else if (etype === 'tool.execution_start') {
-    state.sawToolRound = true;
-    archiveTransition();
     const rawName = String(data.toolName || data.name || '');
     const lowerName = rawName.trim().toLowerCase();
+    const isLifecycleTool = BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerName);
+    if (!isLifecycleTool) {
+      state.sawToolRound = true;
+      archiveTransition();
+    }
     const toolName = sanitizeRelayText(rawName, 80);
     const detail = extractToolDetail(rawName || 'tool', data.arguments);
     const label = detail ? `正在调用 ${toolName || 'tool'}：${detail}` : `正在调用 ${toolName || 'tool'}…`;
@@ -805,15 +815,32 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
   state.activeTools?.clear();
   const hasVisibleText = Boolean(state.fullText.trim());
   const summary = String(state.taskCompleteSummary || '').trim();
-  if (!hasVisibleText && state.taskCompleteToolCalled && summary) {
-    if (state.fullText) onReset?.();
-    const trailingVisible = state.textAfterLastWorkTool ? String(state.lastTransitionText || '').trim() : '';
-    if (trailingVisible && !summary.includes(trailingVisible) && !trailingVisible.includes(summary)) {
-      state.fullText = `${trailingVisible}\n\n${summary}`;
-    } else {
-      state.fullText = trailingVisible && trailingVisible.includes(summary) ? trailingVisible : summary;
+  if (state.taskCompleteToolCalled && summary) {
+    if (!hasVisibleText) {
+      if (state.fullText) onReset?.();
+      const trailingVisible = state.textAfterLastWorkTool ? String(state.lastTransitionText || '').trim() : '';
+      if (trailingVisible && !summary.includes(trailingVisible) && !trailingVisible.includes(summary)) {
+        state.fullText = `${trailingVisible}\n\n${summary}`;
+      } else {
+        state.fullText = trailingVisible && trailingVisible.includes(summary) ? trailingVisible : summary;
+      }
+      onDelta(state.fullText);
+      return;
     }
-    onDelta(state.fullText);
+    const visibleTrimmed = state.fullText.replace(/\r\n?/g, '\n').trim();
+    const normSummary = summary.replace(/\r\n?/g, '\n');
+    if (normSummary.includes(visibleTrimmed) && normSummary.length > visibleTrimmed.length
+      && (visibleTrimmed.length >= 16 || normSummary.startsWith(visibleTrimmed))) {
+      onReset?.();
+      state.fullText = summary;
+      onDelta(summary);
+      return;
+    }
+    if (!visibleTrimmed.includes(normSummary)) {
+      const prefix = state.fullText.endsWith('\n\n') ? '' : (state.fullText.endsWith('\n') ? '\n' : '\n\n');
+      state.fullText += prefix + summary;
+      onDelta(prefix + summary);
+    }
     return;
   }
   if (!hasVisibleText && state.lastTransitionText) {
