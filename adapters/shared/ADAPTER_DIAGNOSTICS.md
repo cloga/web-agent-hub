@@ -77,10 +77,13 @@ warning for a direct HTTPS GitHub workspace. A failed pipe or GitHub probe, or a
 unauthenticated bound profile, leaves it ineligible. SSH push authentication is
 independent of `gh`.
 
-Before a write turn starts its runner, the bridge checks workspace readability,
-child-process pipes, and `git --version` within a 1.75-second budget. For a bound
-GitHub delivery it also checks the profile directory and `gh --version` locally,
-without checking the network or creating profile files. Failures are reported
+The bridge initializes the default member workspace on first use. An explicit
+project workspace must already exist; the bridge never creates it or silently
+falls back to the default. Before a write turn starts its runner, the bridge
+checks workspace readability, child-process pipes, and `git --version` within a
+1.75-second budget. For a bound GitHub delivery it also checks the profile
+directory and `gh --version` locally, without checking the network or creating
+profile files. Failures are reported
 as `[INFRA_PREFLIGHT_FAILED]` with a reason code and no runner call. Read-only,
 research, review, no-tools and Super Master Ask turns are exempt.
 The DSH build copies all shared modules into `lib/`, including the worker entry;

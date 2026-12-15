@@ -8,6 +8,44 @@ import { applyGitHubHttpsReadiness } from '../../shared/gitRepo.mjs';
 import { runTurnPreflight } from '../../shared/hostPreflight.mjs';
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: a first write order provisions the default member workspace, not a missing project path`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-default-workspace-'));
+    const memberWorkspace = path.join(root, 'owner');
+    const projectWorkspace = path.join(root, 'missing-project');
+    const runnerWorkspaces = [], errors = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType, workspacesBaseRoot: root,
+      runTurnPreflightImpl(input) {
+        return runTurnPreflight(input, { execFileSyncImpl(_file, args) {
+          if (args[0] === '-e') return 'ok';
+          assert.deepEqual(args, ['--version']);
+          return 'git version 2.47.0';
+        } });
+      },
+      runner: { async runTurn({ workspaceDir }) { runnerWorkspaces.push(workspaceDir); return { text: 'Done' }; } },
+      fetchImpl: async () => ({ ok: true }),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    t.after(() => { bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+    bridge.publishToSession = (_sid, type, _tid, payload) => { if (type === 'turn.error') errors.push(payload); };
+    const turn = (turnId, overrides) => bridge._runTurn({ sessionId: 'hub', turnId, payload: {
+      prompt: 'Task', executionMode: 'autopilot', taskType: 'implementation',
+      member: { role: 'owner', memberId: 'owner' }, ...overrides,
+    } });
+
+    assert.equal(fs.existsSync(memberWorkspace), false);
+    await turn('implicit');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runnerWorkspaces, [memberWorkspace]);
+    assert.ok(fs.statSync(memberWorkspace).isDirectory());
+
+    await turn('explicit', { workspacePath: projectWorkspace, requireWorkspacePath: true });
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].reason, 'workspace_missing');
+    assert.equal(fs.existsSync(projectWorkspace), false);
+    assert.deepEqual(runnerWorkspaces, [memberWorkspace]);
+  });
+
   test(`${adapterType}: a write preflight pipe failure returns before the runner; readonly and Ask still run`, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-bridge-preflight-'));
     const events = [], saved = [], calls = [];
@@ -29,7 +67,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const turn = (turnId, overrides) => bridge._runTurn({ sessionId: 'hub', turnId, payload: {
       prompt: 'Task', reportFailureToHub: true, ...overrides,
     } });
-    await turn('write', { executionMode: 'autopilot', taskType: 'implementation' });
+    await turn('write', { executionMode: 'autopilot', taskType: 'implementation',
+      workOrderId: 'order', workOrderRoomId: 'room', workOrderAppendId: 'append' });
     assert.equal(calls.length, 0);
     assert.equal(bridge.hasActiveWork(), false);
     const error = events.find(({ type }) => type === 'turn.error').payload;
@@ -37,6 +76,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(error.reason, 'spawn_eperm');
     assert.equal(error.zeroSideEffect, true);
     assert.equal(saved[0].failurePhase, 'pre_start');
+    assert.deepEqual(saved[0].deliveryBinding,
+      { workOrderId: 'order', workOrderAppendId: 'append', roomId: 'room', sessionId: 'hub', turnId: 'write' });
     assert.match(saved[0].error, /^\[WORK_ORDER_BLOCKED\] \[INFRA_PREFLIGHT_FAILED\] spawn_eperm:/);
     assert.doesNotMatch(JSON.stringify([saved, events]), /private credentials/);
     await turn('readonly', { executionMode: 'readonly', taskType: 'implementation' });

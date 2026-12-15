@@ -88,7 +88,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.92',
+    version = '0.2.93',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -4694,7 +4694,9 @@ export class WebAgentHubBridge {
         message, code, reason, ...failure, ...(participantId ? { participantId } : {}),
       });
       if (payload.reportFailureToHub) {
-        await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, failure);
+        await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, {
+          ...failure, deliveryBinding,
+        });
       }
     };
     let workspaceDir;
@@ -4722,8 +4724,9 @@ export class WebAgentHubBridge {
         if (requiresPreflight) return reportPreflightFailure('workspace_missing');
         throw new Error('项目讨论室未匹配到本地仓库工作区，已拦截静默降级，请先在群设置中确认初始化。');
       } else {
-        workspaceDir = resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot);
-        if (!requiresPreflight) ensureWorkspaceDir(workspaceDir);
+        workspaceDir = ensureWorkspaceDir(
+          resolveMemberWorkspace(member.workspaceKey || member.memberId, this.workspacesMap, this.workspacesBaseRoot),
+        );
       }
     } catch (err) {
       const reason = workspacePreflightReason(err);
