@@ -3499,12 +3499,12 @@ test('L1 docs/tests-only Stage-1-passing delivery caps verifier reasoningEffort 
 test('Critic Round 1 reviews the full diff and DoD with explicit blocking and advisory severity', async (t) => {
   const f = await fixture(t);
   await f.start();
-  const { prompt, superMasterSystemPrompt } = f.dispatched[0].envelope.payload;
+  const { prompt } = f.dispatched[0].envelope.payload;
   assert.match(prompt, /Round 1:.*full delivery diff.*all DoD.*all concrete P0\/P1/);
   assert.doesNotMatch(prompt, /Round 2\+:/);
-  assert.match(superMasterSystemPrompt, /P0\/P1 \(blocking\):.*real execution path.*explicit acceptance criteria.*contract or persistence.*security\/privacy\/ACL.*deterministic check failures.*rejected.*BLOCK/);
-  assert.match(superMasterSystemPrompt, /P2 \(non-blocking\):.*style nits.*low-risk hardening.*multiple stacked rare or adversarial prerequisites.*explicit acceptance criteria.*security boundary/);
-  assert.match(superMasterSystemPrompt, /Record P2.*residual risks.*follow-up issue.*never reject.*P2 alone/);
+  assert.match(prompt, /P0\/P1 \(blocking\):.*real execution path.*explicit acceptance criteria.*contract or persistence.*security\/privacy\/ACL.*deterministic check failures.*rejected.*BLOCK/);
+  assert.match(prompt, /P2 \(non-blocking\):.*style nits.*low-risk hardening.*multiple stacked rare or adversarial prerequisites.*explicit acceptance criteria.*security boundary/);
+  assert.match(prompt, /Record P2.*residual risks.*follow-up issue.*never reject.*P2 alone/);
 });
 
 test('Critic Round 1 after a Stage-1 short-circuit ignores stale attempt-1 delivery evidence (#85)', async (t) => {
