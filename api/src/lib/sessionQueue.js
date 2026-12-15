@@ -979,6 +979,7 @@ function createQueueService({
     requireSettleConfirm = false,
   }) {
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
+    if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return null;
     if (!isInteractiveHumanSession(latest)) return null;
     const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
     if (handled.includes(safeTurnId)) return null;
@@ -1186,6 +1187,7 @@ function createQueueService({
     const retryItemId = wantsRecovery ? `q_retry_${crypto.randomBytes(10).toString('hex')}` : '';
 
     const result = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const active = { ...(latest.queueActiveTurns || {}) };
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
@@ -1268,7 +1270,8 @@ function createQueueService({
     } else if (wantsRecovery) {
       const latestSession = finalSession || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
+      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+        && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
         if (failureRecovery.receipt?.messageId && typeof store.appendMessage === 'function') {
           const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
             || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
@@ -1319,9 +1322,11 @@ function createQueueService({
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
     const current = await store.getSession(sessionId);
     if (!isInteractiveHumanSession(current)) return null;
+    if (isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return null;
     const messages = await store.listMessages(sessionId, 500);
     const retryItemId = `q_retry_${crypto.randomBytes(10).toString('hex')}`;
     const { session: updated, result: applied } = await store.mutateSession(sessionId, async (latest) => {
+      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const plan = await buildFailureRecoveryPlan(latest, {
         safeTurnId,
         receipt,
@@ -1339,7 +1344,8 @@ function createQueueService({
     if (!applied) {
       const latestSession = updated || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
+      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+        && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
         && receipt.messageId && typeof store.appendMessage === 'function') {
         const persistedReceipt = messages.find((m) => m && m.messageId === receipt.messageId)
           || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === safeTurnId)

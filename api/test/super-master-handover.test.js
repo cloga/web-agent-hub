@@ -2395,3 +2395,71 @@ test('archived Super Master rejects RECOVER/PATCH/DELETE/STEER queue mutations a
   assert.equal(archivedRow.queueError || '', '');
   assert.equal((archivedRow.queueRecoveredTurns || []).length, 0);
 });
+
+test('post-lease settle and failure recovery cannot enqueue retries into an archived Super Master during concurrent reset', async (t) => {
+  const { store, submit, reply, headers } = await fixture(t);
+  const first = await submit('Please deploy');
+  const { turnId } = first.jsonBody;
+  const userMsgId = first.jsonBody.message.messageId;
+  const getMessage = store.getMessage.bind(store);
+  let triggeredReset = false;
+  store.getMessage = async (sid, mid) => {
+    const found = await getMessage(sid, mid);
+    // Fires after handleAppendMessage releases superMasterLease and before settleSessionQueue runs.
+    if (!triggeredReset && sid === 'sm' && mid === userMsgId && !(await store.getSession('sm')).superMasterLease) {
+      triggeredReset = true;
+      const resetRes = await handleSuperMasterReset(req({ sessionId: 'sm', carryQueue: true }, headers));
+      assert.equal(resetRes.status, 201);
+    }
+    return found;
+  };
+
+  const failRes = await reply(turnId, 'a', 'Pre-start disconnect', 'sm', {
+    role: 'system', status: 'failed', failurePhase: 'pre_start', zeroSideEffect: true,
+  });
+  assert.equal(failRes.status, 201);
+  assert.equal(triggeredReset, true);
+  const archivedOld = await store.getSession('sm');
+  assert.ok(archivedOld.archivedAt && archivedOld.nextSessionId);
+  assert.deepEqual(archivedOld.queuedTurns, []);
+  assert.equal((archivedOld.queueRecoveryHandled || []).length, 0);
+  const persistedFail = await getMessage('sm', failRes.jsonBody.message.messageId);
+  assert.equal(persistedFail.recoveryMeta, undefined);
+});
+
+test('compactSuperMaster failedChildren cleanup uses CAS and never resurrects concurrently settled queueActiveTurns', async (t) => {
+  const { store } = await fixture(t);
+  const { settleSessionQueue } = require('../src/functions/sessionQueue');
+  const member = { memberId: 'owner', role: 'owner' };
+  const host = {
+    adapterType: 'copilot-cli', busy: false, activeTurnsCount: 0,
+    lastSeenAt: new Date(Date.now() + 2000).toISOString(),
+    workspaceTree: [{ sessions: [{ sessionId: 'sm', busy: false }] }],
+    controlPlane: { sdkAvailable: true },
+  };
+  const hostMap = new Map([['a', host]]);
+  const nodeMap = new Map([['a', { agentId: 'a', adapterType: 'copilot-cli', enabled: true, ownerMemberId: 'owner' }]]);
+  const failedAt = new Date().toISOString();
+  await store.updateSession('sm', {
+    superMasterActiveTurns: { t_child: { hostId: 'a', parentFailedAt: failedAt } },
+    queueActiveTurns: {
+      t_parent: { hostId: 'a', createdAt: failedAt },
+      t_child: { hostId: 'a', createdAt: failedAt, parentTurnIds: ['t_parent'] },
+    },
+  });
+  const listPending = store.listPendingTurns.bind(store);
+  let settledParent = false;
+  store.listPendingTurns = async (...args) => {
+    const res = await listPending(...args);
+    if (!settledParent) {
+      settledParent = true;
+      await settleSessionQueue(store, 'sm', ['t_parent'], 'a');
+    }
+    return res;
+  };
+
+  const compacted = await compactSuperMaster(store, await store.getSession('sm'), member, nodeMap, hostMap);
+  assert.equal(compacted.status, 201);
+  assert.equal(compacted.session.runnerEpoch, 2);
+  assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
+});

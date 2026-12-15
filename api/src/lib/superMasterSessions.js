@@ -451,22 +451,33 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   if (nativeSession && nativeSession.busy === false && host.busy === false
     && host.activeTurnsCount === 0 && failedChildren.length) {
     const queued = new Set((await store.listPendingTurns(session.hostId, { limit: 50, sessionId: session.sessionId })).map((turn) => turn.turnId));
-    const active = { ...session.superMasterActiveTurns };
-    const queueActive = { ...(session.queueActiveTurns || {}) };
-    let queueActiveChanged = false;
-    for (const [id] of failedChildren) {
-      if (!queued.has(id)) {
-        delete active[id];
-        if (queueActive[id]) {
-          delete queueActive[id];
-          queueActiveChanged = true;
+    const reconciledIds = failedChildren.map(([id]) => id).filter((id) => !queued.has(id));
+    if (reconciledIds.length) {
+      const { session: cleaned } = await store.mutateSession(session.sessionId, (latest) => {
+        const active = { ...(latest.superMasterActiveTurns || {}) };
+        const queueActive = { ...(latest.queueActiveTurns || {}) };
+        let activeChanged = false;
+        let queueActiveChanged = false;
+        for (const id of reconciledIds) {
+          if (active[id]?.parentFailedAt) {
+            delete active[id];
+            activeChanged = true;
+          }
+          if (queueActive[id]) {
+            delete queueActive[id];
+            queueActiveChanged = true;
+          }
         }
-      }
+        if (!activeChanged && !queueActiveChanged) return { abort: true };
+        return {
+          patch: {
+            ...(activeChanged ? { superMasterActiveTurns: active } : {}),
+            ...(queueActiveChanged ? { queueActiveTurns: queueActive } : {}),
+          },
+        };
+      });
+      if (cleaned) session = cleaned;
     }
-    session = await store.updateSession(session.sessionId, {
-      superMasterActiveTurns: active,
-      ...(queueActiveChanged ? { queueActiveTurns: queueActive } : {}),
-    });
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));

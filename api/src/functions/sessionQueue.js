@@ -501,13 +501,14 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   let backgroundWake = isInternalHandbackTurn(parentTurnId);
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
+    if (current && isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return;
     if (current?.queueActiveTurns?.[parentTurnId]) {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = current && isInteractiveSuperMasterSession(current);
-    backgroundWake ||= interactive && isBackgroundWake(parentTurnId);
+    backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
     if (!interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
