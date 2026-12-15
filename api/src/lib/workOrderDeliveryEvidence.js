@@ -2,6 +2,7 @@
 
 const { normalizeRepo } = require('./githubAuth');
 const { parseLiveE2e } = require('./liveE2e');
+const { deliveryAppends } = require('./workOrders');
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
@@ -63,15 +64,24 @@ function boundOperationCandidate(order, evidence) {
 function boundWorkOrderPr(order) {
   const projectRepo = order.configSnapshot?.projectRepo || order.projectRepo;
   const boundRepo = normalizeRepo(projectRepo?.repo || projectRepo);
-  const currentHead = sha(order.headSha);
-  const precheck = order.verificationPrecheck;
+  const appends = deliveryAppends(order.appends);
+  const append = appends.at(-1);
+  const deliveryKey = `${Number(order.batchAttempt || 1)}:${appends.length}`;
+  const accepted = order.acceptedDelivery;
+  if (accepted?.deliveryKey && accepted.deliveryKey !== deliveryKey) return null;
+  const currentPrecheck = order.verificationPrecheck;
+  const acceptedPrecheck = accepted?.deliveryKey === deliveryKey ? accepted.precheck : null;
+  const precheck = append
+    ? (currentPrecheck?.deliveryKey === deliveryKey ? currentPrecheck : acceptedPrecheck)
+    : currentPrecheck;
+  const currentHead = append ? sha(precheck?.headSha) || sha(append.deliveryEvidence?.headSha) : sha(order.headSha);
   const reviewBase = precheck?.reviewBase;
   const legacyBinding = reviewBase && sha(precheck.headSha)
     ? { repo: reviewBase.repo, prNumber: reviewBase.prNumber, headSha: precheck.headSha } : null;
-  for (const candidate of [
-    precheck?.prReady, legacyBinding, order.acceptedDelivery?.precheck?.prReady,
-    order.mergeState, order.deliveryEvidence, order.releaseEvidence, order,
-  ]) {
+  const candidates = append
+    ? [precheck?.prReady, legacyBinding, append.deliveryEvidence]
+    : [precheck?.prReady, legacyBinding, accepted?.precheck?.prReady, order.mergeState, order.deliveryEvidence, order.releaseEvidence, order];
+  for (const candidate of candidates) {
     if (!candidate) continue;
     const url = PR_URL.exec(text(candidate.prUrl));
     const urlRepo = url && normalizeRepo(url[1]);

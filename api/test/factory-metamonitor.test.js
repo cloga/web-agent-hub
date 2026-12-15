@@ -245,7 +245,7 @@ test('metamonitor detects verified open PRs without a merge owner strictly after
   assert.equal(report.sideEffectsDispatched, 0);
 });
 
-test('verified merge lookups rotate a bounded PR budget without reading the same PR twice per tick', async (t) => {
+test('bounded PR rotation retains a confirmed stall until a conclusive check clears it', async (t) => {
   const { store, sm } = await seedHealthyFactory();
   const nowMs = BASE_MS + 30_000;
   const repo = 'org/repo';
@@ -258,24 +258,77 @@ test('verified merge lookups rotate a bounded PR budget without reading the same
     });
   }
   const reads = [];
+  let firstState = 'open';
   t.mock.method(globalThis, 'fetch', async (url) => {
     const prNumber = Number(new URL(url).pathname.split('/').at(-1));
     reads.push(prNumber);
-    if (prNumber === 9) return new Response(null, { status: 503 });
+    if (prNumber === 1 && firstState === 'unavailable') return new Response(null, { status: 503 });
     return Response.json({
-      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: 'closed',
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: prNumber === 1 ? firstState : 'closed',
       head: { sha: headSha }, base: { repo: { full_name: repo } },
     });
   });
+  const tick = (offset) => runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset, env: ENV });
+  let verifiedStall;
   for (const offset of [0, MINUTE_MS]) {
     const before = reads.length;
-    const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: nowMs + offset, env: ENV });
+    const report = await tick(offset);
     assert.ok(reads.length - before <= 8);
-    const scheduler = report.planes.schedulerFollowup;
-    assert.deepEqual(scheduler.stalledVerifiedMerges, []);
-    assert.equal(scheduler.state, reads.slice(before).includes(9) ? PLANE_STATES.UNREADABLE : PLANE_STATES.HEALTHY);
+    if (reads.slice(before).includes(1)) {
+      verifiedStall = report.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+      assert.equal(verifiedStall?.nextAction, 'inspect_verified_pr_merge_ownership');
+    }
   }
   assert.deepEqual(reads.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  firstState = 'unavailable';
+  for (const offset of [2 * MINUTE_MS, 3 * MINUTE_MS]) {
+    const report = await tick(offset);
+    const alert = report.alerts.find(({ plane }) => plane === 'schedulerFollowup');
+    assert.equal(alert?.alertId, verifiedStall.alertId);
+    assert.equal(alert?.deadlineAt, verifiedStall.deadlineAt);
+    assert.equal(report.planes.schedulerFollowup.stalledVerifiedMerges[0]?.prNumber, 1);
+  }
+  firstState = 'closed';
+  await tick(4 * MINUTE_MS);
+  const recovered = await tick(5 * MINUTE_MS);
+  assert.equal(recovered.alerts.some(({ plane }) => plane === 'schedulerFollowup'), false);
+  assert.equal(recovered.resolvedAlerts.some(({ alertId }) => alertId === verifiedStall.alertId), true);
+});
+
+test('verified merge monitoring binds the accepted append, not the original delivery PR', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const nowMs = BASE_MS + 30_000;
+  const repo = 'org/repo';
+  const headSha = 'a'.repeat(40);
+  const original = {
+    status: 'completed', verificationStatus: 'verified',
+    verifiedAt: new Date(nowMs - 16 * MINUTE_MS).toISOString(),
+    headSha: 'b'.repeat(40), configSnapshot: { projectRepo: { repo } },
+    deliveryEvidence: { repo, prNumber: 1, headSha: 'b'.repeat(40) },
+    verificationPrecheck: { deliveryKey: '1:0', headSha: 'b'.repeat(40), reviewBase: { repo, prNumber: 1 } },
+    acceptedDelivery: { deliveryKey: '1:1' },
+  };
+  await seedWorkOrder(store, sm.sessionId, {
+    ...original, workOrderId: 'serial-append',
+    appends: [{ status: 'completed', deliveryEvidence: { repo, prNumber: 2, headSha } }],
+  });
+  await seedWorkOrder(store, sm.sessionId, {
+    ...original, workOrderId: 'serial-append-after-merge',
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 1 } },
+    appends: [{ status: 'completed', deliveryEvidence: { repo, prNumber: 3, headSha } }],
+  });
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const prNumber = Number(new URL(url).pathname.split('/').at(-1));
+    reads.push(prNumber);
+    return Response.json({
+      number: prNumber, html_url: `https://github.com/${repo}/pull/${prNumber}`, state: prNumber === 2 ? 'closed' : 'open',
+      head: { sha: prNumber === 1 ? 'b'.repeat(40) : headSha }, base: { repo: { full_name: repo } },
+    });
+  });
+  const report = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs, env: ENV });
+  assert.deepEqual(reads, [2, 3]);
+  assert.deepEqual(report.planes.schedulerFollowup.stalledVerifiedMerges.map(({ prNumber }) => prNumber), [3]);
 });
 
 test('independent heartbeat stop on each control plane is detected <=5m with unique owner, deadline, bounded nextAction, and alert deduplication', async () => {
