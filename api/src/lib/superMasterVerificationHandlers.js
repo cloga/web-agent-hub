@@ -91,6 +91,12 @@ const {
   validateDeliveryBindingMatch,
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
+const {
+  verifyBlockedAsWorkIntegrity,
+  buildUntrustedLedgerHoldPatch,
+  buildSyncFromHandleVerifyPatch,
+  buildReworkFailureTakeoverPatch,
+} = require('./blockedAsWork');
 
 function isReadonlyReview(order) {
   return (order.taskType || order.configSnapshot?.taskType) === 'review'
@@ -863,6 +869,15 @@ function createSuperMasterVerificationHandlers({
       return { patch: {
         verificationReworkPending: false,
         ...(latest.verificationRunId !== runId ? { verificationReworkSupersededAt: new Date().toISOString() } : {}),
+        ...(failed ? {
+          blockedAsWork: buildReworkFailureTakeoverPatch({
+            latest,
+            needsApproval,
+            conflictStatus: rework.status,
+            errorCode: rework.jsonBody?.code || '',
+            errorMessage: rework.jsonBody?.error || '',
+          }),
+        } : {}),
         ...(needsApproval
           ? { ...humanDecisionPatch(meta), verificationEvidence: evidence, pendingHumanApproval: true }
           : failed ? planLeadTriage(latest, {
@@ -1184,18 +1199,51 @@ function createSuperMasterVerificationHandlers({
       let nextAttempts = prevAttempts;
       let effectiveVerdict = rawVerdict;
       let escalatedByCircuitBreaker = false;
+      const ledgerIntegrity = verifyBlockedAsWorkIntegrity(latest, session);
+      if (!ledgerIntegrity.trusted) {
+        return {
+          patch: {
+            blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
+              reasonCode: ledgerIntegrity.reasonCode,
+              detail: ledgerIntegrity.detail,
+              actorId: actor.hostId || actor.member?.memberId || 'verifier',
+              room: session,
+            }),
+          },
+          result: {
+            strictGate: {
+              allowed: false,
+              status: 409,
+              code: 'UNTRUSTED_LEDGER',
+              error: `Cannot trust persisted Blocked-as-Work budget ledger (${ledgerIntegrity.reasonCode}); holding in owned pending-audit state.`,
+            },
+          },
+        };
+      }
       const internalDesignReview = reviewedRejection ? readInternalDesignReview(evidence) : null;
       let boundedPivot = false;
       let rootPivot = latest.boundedPivot;
+      let pivotRootOrder = latest;
       if (rawVerdict === 'rejected' && internalDesignReview) {
         let root;
         try { root = await loadBoundedPivotRoot(store, latest); } catch (error) {
           console.warn('[super-master] Verification pivot lineage unavailable', error.message);
-          return { abort: true, result: { strictGate: {
-            allowed: false, status: 409, code: 'PIVOT_LINEAGE_UNAVAILABLE',
-            error: 'Cannot verify the original pivot budget. Restore the source record before reworking.',
-          } } };
+          return {
+            patch: {
+              blockedAsWork: buildUntrustedLedgerHoldPatch(latest, {
+                reasonCode: 'LINEAGE_ROOT_UNAVAILABLE',
+                detail: error.message || 'Bounded pivot lineage unavailable.',
+                actorId: actor.hostId || actor.member?.memberId || 'verifier',
+                room: session,
+              }),
+            },
+            result: { strictGate: {
+              allowed: false, status: 409, code: 'PIVOT_LINEAGE_UNAVAILABLE',
+              error: 'Cannot verify the original pivot budget. Restore the source record before reworking.',
+            } },
+          };
         }
+        pivotRootOrder = root;
         rootPivot = root.boundedPivot;
         const ownsClaim = rootPivot?.workOrderId === latest.workOrderId && rootPivot?.roomId === latest.roomId
           && rootPivot?.verificationRunId === latest.verificationRunId;
@@ -1326,12 +1374,33 @@ function createSuperMasterVerificationHandlers({
           recordRepeat: reviewedRejection,
         })
         : null;
+      const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
+      const syncedBlockedAsWork = buildSyncFromHandleVerifyPatch({
+        latest,
+        root: pivotRootOrder,
+        room: session,
+        rawVerdict,
+        effectiveVerdict,
+        evidence,
+        body,
+        actor: { ...actor, adapterType: actorAdapterType },
+        reviewedSha,
+        missingReviewInputs,
+        reviewedRejection,
+        internalDesignReview,
+        boundedPivot,
+        rootPivot,
+        nextAttempts,
+        unifiedNeedsL3Approval,
+        nowIso,
+      });
       return {
         patch: {
           verificationStatus: effectiveVerdict,
           verificationAlertPending: effectiveVerdict === 'escalated',
           verificationEvidence: evidence,
           verificationAttempts: nextAttempts,
+          blockedAsWork: syncedBlockedAsWork,
           ...(nextReviewMetrics ? { reviewMetrics: nextReviewMetrics } : {}),
           escalationMeta: unifiedNeedsL3Approval ? { blockerCategory: 'l3_human_approval' } : null,
           ...routing,
