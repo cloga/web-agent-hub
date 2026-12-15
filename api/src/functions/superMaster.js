@@ -1260,7 +1260,13 @@ async function handleSuperMasterDirectory(request) {
   for (const id of allHostIds) {
     const node = nodeMap.get(id) || null;
     if (!canMemberAccessAgentNode(member, id, node)) continue;
-    const merged = mergeAgentWithHeartbeat(node, hbMap.get(id) || null, now, member, githubConfig);
+    const heartbeat = hbMap.get(id) || null;
+    const merged = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
+    const azureAuth = heartbeat?.azureAuth;
+    const authenticatedProfiles = Array.isArray(azureAuth?.profiles)
+      ? azureAuth.profiles.filter((profile) => profile?.status === 'authenticated').length : 0;
+    const az = azureAuth?.cliAvailable !== true ? null
+      : authenticatedProfiles > 0 ? `auth:${authenticatedProfiles}` : 'installed';
     const workspaces = (Array.isArray(merged.workspaceTree) ? merged.workspaceTree : []).map((ws) => ({
       workspaceId: ws.workspaceId,
       title: ws.title,
@@ -1290,6 +1296,7 @@ async function handleSuperMasterDirectory(request) {
         ghPrOwners: merged.controlPlane?.ghPrOwners || [],
         canCreatePr: merged.controlPlane?.canCreatePr === true,
         ...merged.controlPlane,
+        toolchains: { ...merged.controlPlane?.toolchains, az },
       },
       ...(member.role === 'owner' && merged.azureAuth ? { azureAuth: azureDirectorySummary(merged.azureAuth) } : {}),
       ...(member.role === 'owner' && merged.githubAuth ? { githubAuth: githubDirectorySummary(merged.githubAuth) } : {}),
