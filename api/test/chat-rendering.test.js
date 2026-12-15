@@ -972,7 +972,7 @@ test('real browser: recovery resolves in place and reports evidence-based waits 
   }
 });
 
-test('real browser: completed replies stay visible while persisted history is delayed', async (t) => {
+test('real browser: completed replies stay visible while persisted history is delayed', { timeout: 45000 }, async (t) => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
   const browser = await launchBrowser();
@@ -1032,6 +1032,8 @@ test('real browser: completed replies stay visible while persisted history is de
         assert.deepEqual(await page.evaluate(() => window.replyHandoffGaps), [], 'reply is present before history returns');
         assert.equal(await page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]').count(), 0);
         assert.ok(await page.locator('#stop-btn').isHidden(), 'stop control clears before history returns');
+        assert.ok(await page.getByRole('button', { name: '发送', exact: true }).isVisible(),
+          'send control returns before history returns');
         persisted.resolve();
         await page.locator('[data-message-id="stored-reply"]').waitFor({ state: 'visible' });
         assert.equal(await page.locator('.msg-row.assistant .msg-bubble').getByText(reply, { exact: true }).count(), 1);
