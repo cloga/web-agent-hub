@@ -37,7 +37,7 @@ const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
-const HEARTBEAT_PATROL_RETRY_MS = 60_000;
+const HEARTBEAT_PATROL_RETRY_MS = 30_000;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -70,7 +70,7 @@ function runWithTimeout(promise, timeoutMs, label) {
   });
 }
 
-function startHeartbeatPatrol(store, state, name, intervalMs, deadlineAtMs, tick) {
+function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
   const nowMs = Date.now();
   const budgetMs = deadlineAtMs - nowMs;
   const prior = state.patrols.get(name);
@@ -79,9 +79,7 @@ function startHeartbeatPatrol(store, state, name, intervalMs, deadlineAtMs, tick
   state.patrols.set(name, attempt);
   const work = withRoomSweepDeadline(deadlineAtMs, () => tick({ store, nowMs }))
     .then((result) => {
-      if (!result?.errors?.length && !result?.results?.some(({ reason }) => reason === 'lease_active')) {
-        attempt.nextAt = nowMs + intervalMs;
-      }
+      if (Number.isFinite(result?.nextAtMs) && result.nextAtMs > nowMs) attempt.nextAt = result.nextAtMs;
     })
     .finally(() => { attempt.running = false; });
   return runWithTimeout(work, budgetMs, name).catch((error) => {
@@ -619,9 +617,9 @@ async function handleHostHeartbeat(request) {
     })
     : null;
   const patrols = hasCadenceInFlight ? [] : [
-    startHeartbeatPatrol(store, hbState, 'PR governance patrol', prGovernance.PATROL_INTERVAL_MS,
+    startHeartbeatPatrol(store, hbState, 'PR governance patrol',
       deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
-    startHeartbeatPatrol(store, hbState, 'factory metamonitor', factoryMetamonitor.FACTORY_HEARTBEAT_INTERVAL_MS,
+    startHeartbeatPatrol(store, hbState, 'factory metamonitor',
       deadlineAtMs, factoryMetamonitor.runFactoryMetamonitorTick),
   ];
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();

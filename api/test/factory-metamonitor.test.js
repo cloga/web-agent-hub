@@ -102,7 +102,7 @@ test('scheduled factory checks share a durable five-minute lease and only signal
 
   const first = await Promise.all([tick(0), tick(0)]);
   assert.equal(first.filter((r) => r?.persisted).length, 1);
-  assert.equal(await tick(4), undefined);
+  assert.deepEqual(await tick(4), { skipped: true, reason: 'not_due', nextAtMs: BASE_MS + 5 * MINUTE_MS });
   const heartbeat = await readFactoryMetamonitorHeartbeat({ store, nowMs: BASE_MS + 5 * MINUTE_MS + 10_000 });
   assert.equal(heartbeat.checkCount, 1);
   assert.equal(heartbeat.stale, false);
@@ -111,6 +111,71 @@ test('scheduled factory checks share a durable five-minute lease and only signal
   await tick(10);
   const signals = wake.mock.calls.flatMap(({ arguments: [args] }) => args.findings);
   assert.ok(signals.some(({ kind, plane }) => kind === 'critical_factory_health' && plane === 'roomBatchSweep'));
+});
+
+test('a failed scheduled check does not reserve the next five minutes', async (t) => {
+  const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
+  const { store } = await seedHealthyFactory();
+  const save = store.saveProtocolProbe.bind(store);
+  let fail = false;
+  t.mock.method(store, 'saveProtocolProbe', (key, ...args) => {
+    if (fail && key === METAMONITOR_STATE_KEY) throw new Error('test persistence failure');
+    return save(key, ...args);
+  });
+  const tick = (offsetMs) => runFactoryMetamonitorTick({ store, env: ENV, nowMs: BASE_MS + offsetMs });
+  assert.equal((await tick(0)).persisted, true);
+  fail = true;
+  await assert.rejects(tick(5 * MINUTE_MS), /test persistence failure/);
+  fail = false;
+  const retry = await tick(5 * MINUTE_MS + 30_000);
+  assert.equal(retry.persisted, true);
+  assert.equal(retry.heartbeat.checkCount, 2);
+});
+
+test('a timed-out factory claim can be retried after lease expiry without postponing a newer winner', async (t) => {
+  const { FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
+  const { roomSweepSignal, withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
+  const { store } = await seedHealthyFactory();
+  const get = store.getProtocolProbe.bind(store);
+  const save = store.saveProtocolProbe.bind(store);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: BASE_MS });
+  let blocked;
+  const entered = new Promise((resolve) => { blocked = resolve; });
+  const read = t.mock.method(store, 'getProtocolProbe', (key) => {
+    const signal = roomSweepSignal();
+    if (key !== METAMONITOR_STATE_KEY || !signal) return get(key);
+    signal.throwIfAborted();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      blocked();
+    });
+  });
+  const tick = (nowMs) => runFactoryMetamonitorTick({ store, env: ENV, nowMs });
+  const first = withRoomSweepDeadline(BASE_MS + 4500, () => tick(BASE_MS));
+  const rejected = assert.rejects(first, /deadline reached/);
+  await entered;
+  assert.deepEqual(await tick(BASE_MS + 1000), {
+    skipped: true, reason: 'lease_active', nextAtMs: BASE_MS + FACTORY_TICK_LEASE_MS,
+  });
+  t.mock.timers.tick(4500);
+  await rejected;
+  read.mock.restore();
+  const retryMs = BASE_MS + FACTORY_TICK_LEASE_MS;
+  const winner = await tick(retryMs);
+  assert.equal(winner.persisted, true);
+  assert.equal(winner.heartbeat.checkCount, 1);
+  assert.equal((await tick(retryMs + 1)).nextAtMs, retryMs + 5 * MINUTE_MS);
+
+  // A stale completion cannot replace a claim that beat it to the tick row.
+  const completionMs = retryMs + 5 * MINUTE_MS;
+  t.mock.method(store, 'saveProtocolProbe', async (key, etag, value) => {
+    if (value.lastSuccessAtMs === completionMs && !value.token) {
+      assert.equal(await save(key, etag, { token: 'newer', leaseUntil: completionMs + FACTORY_TICK_LEASE_MS }), true);
+    }
+    return save(key, etag, value);
+  });
+  assert.deepEqual(await tick(completionMs), { skipped: true, reason: 'lease_lost' });
+  assert.equal((await tick(completionMs + 1)).nextAtMs, completionMs + FACTORY_TICK_LEASE_MS);
 });
 
 async function seedWorkOrder(store, roomId, wo) {

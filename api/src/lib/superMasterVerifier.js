@@ -26,6 +26,7 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const {
   EXHAUSTIVE_PASS_CATEGORIES,
   normalizeRepoRelativePath,
@@ -1009,6 +1010,7 @@ async function inspectVerifierExit(store, order) {
 
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
   triggerRework, isAncestor, preparationGuard }) {
+  if (isExternallyMergedDelivery(workOrder)) return { workOrder };
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   if (workOrder.verificationBaseRetry?.notBefore > Date.now()) return { workOrder };
@@ -1073,7 +1075,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (latest.verificationBaseRetry?.notBefore > Date.now()) return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
-    if (latest.verificationStatus === 'verified') return { abort: true };
+    if (latest.verificationStatus === 'verified' || isExternallyMergedDelivery(latest)) return { abort: true };
     const deterministic = isDeterministicDeliveryOrder(latest);
     if (deterministic && (hasHumanBoundary(latest) || latest.pendingApproval || latest.humanResolvedAt || latest.humanApprovedAt)) {
       return { abort: true };

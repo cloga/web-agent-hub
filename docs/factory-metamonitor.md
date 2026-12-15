@@ -59,7 +59,7 @@ Registered automatically by Azure Functions v4 in `api/src/functions/factoryMeta
 - `POST /api/super-master/factory-health/check` — Owner-authenticated manual metamonitor tick. Persists the heartbeat, deduplicated alert ledger, and any bounded dependency-state repairs (`readOnly: false` when a queued order was updated). It does not dispatch work.
 - Timer `factoryMetamonitorSweep` (`30 */1 * * * *`) — Independent 1-minute timer offset 30s from `roomBatchTimeoutSweep` (`0 */1 * * * *`).
 
-> **Managed SWA Hosting Note:** Azure Static Web Apps Free SKU Managed Functions do not execute `app.timer`. Authenticated host heartbeats run the same check about every five minutes within the existing heartbeat maintenance budget and share an Azure Table lease with the native timer. No additional service is needed. An independent probe can still read `GET /api/super-master/factory-health/heartbeat` to detect silence when no hosts are heartbeating.
+> **Managed SWA Hosting Note:** Azure Static Web Apps Free SKU Managed Functions do not execute `app.timer`. Authenticated host heartbeats run the same check about every five minutes within the existing heartbeat maintenance budget and share a 30-second Azure Table lease with the native timer. Only a persisted check advances the schedule. A timeout or lost claim can retry after the short lease instead of skipping a full check interval. A wake failure does not invalidate a persisted health check. No additional service is needed. An independent probe can still read `GET /api/super-master/factory-health/heartbeat` to detect silence when no hosts are heartbeating.
 
 ## Repeatable Isolated Fault-Injection Drill
 

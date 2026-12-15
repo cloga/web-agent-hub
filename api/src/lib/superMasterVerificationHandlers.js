@@ -65,6 +65,7 @@ const {
 } = require('./superMasterVerifier');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
@@ -503,6 +504,7 @@ function createSuperMasterVerificationHandlers({
     if (workOrder?.workOrderId) workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
+    if (isExternallyMergedDelivery(workOrder)) return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
     const readonlyReview = isReadonlyReview(workOrder);
     if (hasAutonomyExhaustionSignal(workOrder)) {
@@ -841,7 +843,8 @@ function createSuperMasterVerificationHandlers({
 
   async function returnVerifierRework(store, workOrder, actor) {
     workOrder = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-    if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return workOrder;
+    if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped'
+      || isExternallyMergedDelivery(workOrder) || !workOrder.verificationReworkPending) return workOrder;
     if (isWorkOrderTimeout(workOrder) && !workOrder.supersededBy) {
       const recovery = await wakeLeadOnTerminal(store, workOrder.roomId, workOrder);
       if (recovery?.handled || ['escalated', LEAD_TRIAGE].includes(recovery?.workOrder?.verificationStatus)) return recovery.workOrder;
@@ -870,6 +873,7 @@ function createSuperMasterVerificationHandlers({
     } }, store);
     const result = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
       if (latest.stoppedAt || latest.verificationStatus === 'stopped'
+        || isExternallyMergedDelivery(latest)
         || latest.verificationReworkRunId !== runId) return { abort: true };
       const failed = latest.verificationRunId === runId && rework.status >= 400;
       const needsApproval = failed && rework.jsonBody.code === 'SUPER_MASTER_POLICY_CONFIRM_REQUIRED';
@@ -981,6 +985,9 @@ function createSuperMasterVerificationHandlers({
       if (actor.expectedRoutedWake && !matchesFollowupWake(latest.followupHook, actor.expectedRoutedWake)) {
         return { status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up wake changed.' };
       }
+      if (isExternallyMergedDelivery(latest)) return {
+        status: 409, code: 'DELIVERY_ALREADY_MERGED', error: 'GitHub already merged this delivery outside Hub verification.',
+      };
       if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
         return { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.' };
       }

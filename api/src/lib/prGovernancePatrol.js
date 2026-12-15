@@ -10,7 +10,7 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { sendToGroup } = require('./webPubSub');
-const { runningMergeCandidate, reconcileRunningMergedOrder } = require('./workOrderMergeReconciliation');
+const { runningMergeScope, reconcileRunningMergedOrder } = require('./workOrderMergeReconciliation');
 const throughputWake = require('./superMasterThroughputWake');
 const { currentInconclusiveState, INCONCLUSIVE_STATUSES, workOrderGeneration } = require('./dueWorkOrderSweep');
 const { hasHumanBoundary, HUMAN_TIER } = require('./humanBoundaryGate');
@@ -20,6 +20,7 @@ const {
 
 const PATROL_INTERVAL_MS = TICK_MS;
 const PATROL_LEASE_MS = 4 * 60 * 1000;
+const COOPERATIVE_PATROL_LEASE_MS = 30_000;
 const READY_GATE_UNHANDLED_MS = 30 * 60 * 1000;
 const DEFAULT_PER_PAGE = 100;
 const DEFAULT_MAX_PAGES_PER_RUN = 50;
@@ -474,11 +475,11 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
       if (!canAccessWorkOrder(member, order, nodeMap)) continue;
       seenOrders.add(orderKey);
       if (member.role === 'owner') {
-        const candidate = runningMergeCandidate(order, nowMs);
-        if (candidate && targetRepoSet.has(candidate.repo)) {
-          const bucket = runningMerges.get(candidate.repo) || [];
-          bucket.push({ order, candidate });
-          runningMerges.set(candidate.repo, bucket);
+        const scope = runningMergeScope(order, nowMs);
+        if (scope && targetRepoSet.has(scope.repo)) {
+          const bucket = runningMerges.get(scope.repo) || [];
+          bucket.push(order);
+          runningMerges.set(scope.repo, bucket);
         }
       }
       const { orderRepo, refs } = extractPrRefsFromOrder(order, ownerSession);
@@ -1399,11 +1400,11 @@ function evaluateCompletePrRecord(prev, pr, linkedOrders, nowMs, base, priorRead
   };
 }
 
-async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSchedule, repoFilter }) {
+async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSchedule, repoFilter, leaseMs }) {
   const runId = crypto.randomUUID();
   const leaseToken = crypto.randomUUID();
   const nowIso = new Date(nowMs).toISOString();
-  const leaseUntil = new Date(nowMs + PATROL_LEASE_MS).toISOString();
+  const leaseUntil = new Date(nowMs + leaseMs).toISOString();
 
   const { written, value, result } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (current) => {
     const cursor = current || {
@@ -1427,7 +1428,7 @@ async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSch
 
     const leaseExpiresMs = cursor.leaseUntil ? Date.parse(cursor.leaseUntil) : NaN;
     if (cursor.leaseToken && Number.isFinite(leaseExpiresMs) && leaseExpiresMs > nowMs) {
-      return { abort: true, result: { skipped: true, reason: 'lease_active', cursor } };
+      return { abort: true, result: { skipped: true, reason: 'lease_active', nextDueAt: cursor.leaseUntil, cursor } };
     }
 
     const interruptedRun = Boolean(cursor.inProgressRunId);
@@ -1476,8 +1477,8 @@ async function hasActivePatrolLease(table, scopeHash, leaseToken, currentLeaseNo
   return isLeaseValid(value, leaseToken, currentLeaseNowMs);
 }
 
-async function renewPatrolLease(table, scopeHash, leaseToken, currentLeaseNowMs) {
-  const leaseUntil = new Date(currentLeaseNowMs + PATROL_LEASE_MS).toISOString();
+async function renewPatrolLease(table, scopeHash, leaseToken, currentLeaseNowMs, leaseMs) {
+  const leaseUntil = new Date(currentLeaseNowMs + leaseMs).toISOString();
   const { written } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
     if (!isLeaseValid(cursor, leaseToken, currentLeaseNowMs)) return { abort: true };
     return { value: { ...cursor, leaseUntil } };
@@ -1485,8 +1486,8 @@ async function renewPatrolLease(table, scopeHash, leaseToken, currentLeaseNowMs)
   return { written };
 }
 
-async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, currentLeaseNowMs, { repoFilter = '' } = {}) {
-  const leaseUntil = new Date(currentLeaseNowMs + PATROL_LEASE_MS).toISOString();
+async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, currentLeaseNowMs, { repoFilter, leaseMs }) {
+  const leaseUntil = new Date(currentLeaseNowMs + leaseMs).toISOString();
   const { written } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
     if (!isLeaseValid(cursor, leaseToken, currentLeaseNowMs)) return { abort: true };
     if (repoFilter) {
@@ -1769,6 +1770,9 @@ async function runPrGovernancePatrol({
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
+  const startWallMs = wallClock();
+  const leaseNowMs = () => nowMs + Math.max(0, wallClock() - startWallMs);
+  const leaseMs = roomSweepSignal() ? COOPERATIVE_PATROL_LEASE_MS : PATROL_LEASE_MS;
 
   const normalizedFilter = repoFilter ? normalizeRepo(repoFilter) : '';
   if (repoFilter && !normalizedFilter) {
@@ -1789,6 +1793,7 @@ async function runPrGovernancePatrol({
     nowMs,
     respectSchedule,
     repoFilter: normalizedFilter,
+    leaseMs,
   });
 
   if (claim.skipped) {
@@ -1816,8 +1821,6 @@ async function runPrGovernancePatrol({
     store, member, accessibleSessions, nodeMap, reposToProcess, nowMs,
   );
 
-  const startWallMs = wallClock();
-  const leaseNowMs = () => nowMs + Math.max(0, wallClock() - startWallMs);
   const nowIso = new Date(nowMs).toISOString();
   const newAlerts = [];
   const mergeStalls = [];
@@ -1851,7 +1854,7 @@ async function runPrGovernancePatrol({
     });
 
     // Atomically verify non-expired lease ownership and extend leaseUntil before any PR/repo writes or deletes.
-    const renewed = await renewPatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs());
+    const renewed = await renewPatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs(), leaseMs);
     if (!renewed.written) {
       leaseLost = true;
       break;
@@ -1866,17 +1869,24 @@ async function runPrGovernancePatrol({
 
     if (result.readbackState === READBACK_STATES.COMPLETE) {
       const seenNumbers = new Set(result.prs.map(({ prNumber }) => prNumber));
-      const closedCandidates = (runningMerges.get(repo) || []).filter(({ candidate }) => !seenNumbers.has(candidate.prNumber));
-      closedCandidates.sort((a, b) => a.order.workOrderId.localeCompare(b.order.workOrderId));
+      const closedCandidates = runningMerges.get(repo) || [];
+      closedCandidates.sort((a, b) => a.roomId.localeCompare(b.roomId) || a.workOrderId.localeCompare(b.workOrderId));
       if (closedCandidates.length) {
         const offset = (Math.floor(nowMs / PATROL_INTERVAL_MS) * MAX_RUNNING_MERGE_READS) % closedCandidates.length;
         const batch = closedCandidates.slice(offset).concat(closedCandidates.slice(0, offset)).slice(0, MAX_RUNNING_MERGE_READS);
-        const stalls = await mapWithBoundedConcurrency(batch, MAX_RUNNING_MERGE_READS, async ({ order, candidate }) => {
+        const stalls = await mapWithBoundedConcurrency(batch, MAX_RUNNING_MERGE_READS, async (order) => {
           if (!await ownsLease()) return null;
           const reader = createGitHubIssueReader(repo, {
             token, fetchImpl, signal: roomSweepSignal(AbortSignal.timeout(Math.min(requestTimeoutMs, 1500))),
           });
-          return reconcileRunningMergedOrder({ store, order, candidate, reader, nowMs, send: sendToGroup });
+          return reconcileRunningMergedOrder({
+            store, order, reader, nowMs, ownsLease, send: sendToGroup, openNumbers: seenNumbers,
+            readIssueLink: typeof store.getWorkOrderIssueLink === 'function',
+          }).catch((error) => {
+            roomSweepSignal()?.throwIfAborted();
+            console.warn('[pr-governance-patrol] Deferred running merge reconciliation.', error.name);
+            return null;
+          });
         });
         mergeStalls.push(...stalls.filter(Boolean));
       }
@@ -1968,7 +1978,7 @@ async function runPrGovernancePatrol({
       repo,
       result.pageCheckpoint,
       leaseNowMs(),
-      { repoFilter: normalizedFilter },
+      { repoFilter: normalizedFilter, leaseMs },
     );
     if (!checkpoint.written) {
       leaseLost = true;
@@ -2087,6 +2097,7 @@ async function runPrGovernancePatrolTick({
         memberId: member.memberId,
         skipped: result.skipped,
         reason: result.reason,
+        nextDueAt: result.nextDueAt,
         runId: result.runId,
         newAlertCount: result.newAlerts?.length || 0,
         newTriageActionCount: result.newTriageActionCount || 0,
@@ -2112,6 +2123,8 @@ async function runPrGovernancePatrolTick({
     runsSkipped,
     errors,
     results,
+    ...(!errors.length && results.length && results.every((entry) => Date.parse(entry.nextDueAt) > nowMs)
+      ? { nextAtMs: Math.min(...results.map((entry) => Date.parse(entry.nextDueAt))) } : {}),
   };
 }
 

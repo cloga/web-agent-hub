@@ -792,6 +792,7 @@ async function evaluateSchedulerFollowupPlane({
         const recoverable = depEval.stallEvidence.recoverable;
         if (recoverable.length && dependencyRepair?.remaining > 0
           && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
+          roomSweepSignal()?.throwIfAborted();
           const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, recoverable });
           if (updated) {
             dependencyRepair.remaining--;
