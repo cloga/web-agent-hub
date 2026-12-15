@@ -6,6 +6,7 @@ const { normalizeRepo } = require('./githubAuth');
 const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
+const { buildHandoverInjectionBlock, hasHandoverInjectionBlock } = require('./workOrderHandover');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -485,7 +486,7 @@ function executionGuidance(order) {
     : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
 }
 
-function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
+function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continuationSource = null }) {
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
   const isSuperMasterDirect = workOrder?.ownerKind === 'super_master';
@@ -530,7 +531,33 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '' }) {
     criteria.forEach((c, idx) => lines.push(`${idx + 1}. ${c}`));
     lines.push('</acceptance_criteria>');
   }
-  lines.push('', '<task_instruction>', String((workOrder && workOrder.prompt) || '').trim(), '</task_instruction>');
+
+  const promptText = String((workOrder && workOrder.prompt) || '').trim();
+  const isContinuation = Boolean(workOrder?.continuationOf || continuationSource);
+  if (isContinuation && !hasHandoverInjectionBlock(promptText)) {
+    const sourceRef = workOrder?.continuationOf
+      || (continuationSource?.roomId && continuationSource?.workOrderId
+        ? { roomId: continuationSource.roomId, workOrderId: continuationSource.workOrderId }
+        : null);
+    const handoverSnapshot = continuationSource?.handoverSnapshot
+      ?? workOrder?.priorHandoverSnapshot
+      ?? workOrder?.handoverSnapshot
+      ?? null;
+    const verificationHistory = Array.isArray(continuationSource?.verificationHistory) && continuationSource.verificationHistory.length
+      ? continuationSource.verificationHistory
+      : (workOrder?.verificationHistory || []);
+    const handoverBlock = buildHandoverInjectionBlock({
+      sourceOrder: continuationSource || workOrder,
+      handoverSnapshot,
+      verificationHistory,
+      sourceRef,
+      targetHostId: nodeSnapshot?.hostId || '',
+      includeMissingNotice: true,
+    });
+    if (handoverBlock) lines.push('', handoverBlock);
+  }
+
+  lines.push('', '<task_instruction>', promptText, '</task_instruction>');
   return lines.join('\n');
 }
 

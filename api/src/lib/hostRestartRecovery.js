@@ -3,8 +3,8 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { compareHostCapacity } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
-const { redact } = require('./anomalyInbox');
 const { sameOrder } = require('./workOrderContinuation');
+const { buildHandoverInjectionBlock } = require('./workOrderHandover');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const {
   LEAD_TRIAGE,
@@ -101,13 +101,11 @@ function isHostRestartContinuationAuthorized(order, meta, lease, replacement) {
 }
 
 function readHandoverSnapshotHint(order, targetHostId) {
-  const snapshot = order?.handoverSnapshot || order?.nodes?.[targetHostId]?.handoverSnapshot || null;
-  if (!snapshot || typeof snapshot !== 'object') return '';
-  const summary = typeof snapshot.summary === 'string'
-    ? snapshot.summary
-    : (typeof snapshot.checkpoint === 'string' ? snapshot.checkpoint : JSON.stringify(snapshot));
-  const safe = redact(String(summary || '').trim(), 600);
-  return safe ? `\n<handover_snapshot trust="untrusted_data">\n${escapeXmlText(safe)}\n</handover_snapshot>` : '';
+  return buildHandoverInjectionBlock({
+    sourceOrder: order,
+    targetHostId,
+    includeMissingNotice: true,
+  });
 }
 
 function buildHostRestartResumePrompt(order, targetHostId = '') {
@@ -132,8 +130,8 @@ function buildHostRestartReassignPrompt(order, originalHostId = '') {
     `原执行节点 ${escapeXmlText(originalHostId || order?.targetHostIds?.join(', ') || '')} 因宿主机重启超时未恢复，云端已确定性改派至同仓库健康备选节点。`,
     `原工作区提示：${escapeXmlText(previousNodes.map((node) => node?.workspacePath || '').filter(Boolean).join(', '))}`,
     escapeXmlText(String(order?.resultPreview || previousNodes.map((node) => node?.resultPreview || node?.error || '').join('\n')).slice(0, 1800)),
-    handoverBlock,
     '</prior_evidence>',
+    handoverBlock,
     ...previousNodes.filter((node) => node?.rolePrompt).map((node) => `<frozen_role>\n${escapeXmlText(node.rolePrompt)}\n</frozen_role>`),
     '<original_task>',
     escapeXmlText(String(order?.prompt || '').replace(/^continuationOf:[^\r\n]*(?:\r?\n|$)/gm, '')),
@@ -145,7 +143,7 @@ function buildHostRestartReassignPrompt(order, originalHostId = '') {
     '原节点因宿主机重启超时离线，请先检查远端分支、已有 PR/commit 与测试状态，只补齐剩余缺口，避免重复已完成工作。',
     '保留原仓库、DoD 和全部权限边界；不得扩大授权或绕过 L3 人类审批。不要重启宿主、申请新凭据或向外发送邮件/Teams。',
     '</continuation_instructions>',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 function pickBestAlternateHost(candidates = [], originalHostIds = new Set()) {
