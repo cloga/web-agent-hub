@@ -816,7 +816,7 @@ class MemoryStore {
   async cleanupQueueOutboxBlobs() {}
 
   async enqueuePendingTurn(hostId, turnId, envelope, {
-    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '', reportAcknowledged = false,
   } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId || (envelope && envelope.turnId));
@@ -850,10 +850,10 @@ class MemoryStore {
       if (fence.dispatchLeaseUntil > 0 && now >= fence.dispatchLeaseUntil) return null;
       const current = bucket.get(safeTurnId);
       if (current) {
-        if (current.ackedAt) return null;
         const cmp = pendingLeaseCompare(current, fence);
+        if (current.ackedAt) return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
         if (cmp > 0) return null;
-        if (cmp === 0) return structuredClone(current);
+        if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);
       }
     }
     bucket.set(safeTurnId, record);
@@ -2339,7 +2339,7 @@ class AzureStorageStore {
   }
 
   async enqueuePendingTurn(hostId, turnId, envelope, {
-    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+    ttlMs = 15 * 60 * 1000, dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '', reportAcknowledged = false,
   } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
@@ -2407,7 +2407,7 @@ class AzureStorageStore {
         if (existing.ackedAt) break;
         const cmp = pendingLeaseCompare(existing, fence);
         if (cmp > 0) break;
-        if (cmp === 0) {
+        if (cmp === 0 && Date.parse(existing.expiresAt) > Date.now()) {
           matchedLease = true;
           break;
         }
@@ -2426,17 +2426,14 @@ class AzureStorageStore {
         } catch (readErr) {
           if (readErr.statusCode === 404) readOk = true;
         }
-        if (readOk && current && pendingLeaseCompare(current, fence) === 0) {
-          if (entity.payloadBlobKey && current.payloadBlobKey !== entity.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
-              .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
-          }
-          if (current.ackedAt) return null;
-          return (await this._readPendingTurnEntity(current)) || record;
-        }
         if (readOk && entity.payloadBlobKey && current?.payloadBlobKey !== entity.payloadBlobKey) {
           await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
             .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
+        }
+        if (current && pendingLeaseCompare(current, fence) === 0) {
+          if (current.ackedAt) return reportAcknowledged ? { acknowledged: true } : null;
+          const committed = await this._readPendingTurnEntity(current);
+          if (committed) return committed;
         }
         throw error;
       }
@@ -2453,12 +2450,13 @@ class AzureStorageStore {
       await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey)
         .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
     }
-    if (matchedLease) {
-      if (!latestEntity || latestEntity.ackedAt || pendingLeaseCompare(latestEntity, fence) !== 0) return null;
-      return this._readPendingTurnEntity(latestEntity);
+    const latestFence = pendingLeaseCompare(latestEntity, fence);
+    if (latestEntity?.ackedAt) return reportAcknowledged && latestFence === 0 ? { acknowledged: true } : null;
+    if (leaseExpired() || latestFence > 0) return null;
+    if (matchedLease && latestFence === 0) {
+      const committed = await this._readPendingTurnEntity(latestEntity);
+      if (committed) return committed;
     }
-    if (leaseExpired()) return null;
-    if (latestEntity && (latestEntity.ackedAt || pendingLeaseCompare(latestEntity, fence) > 0)) return null;
     throw new Error('Concurrent pending turn update conflict exceeded retries.');
   }
 
@@ -2507,13 +2505,13 @@ class AzureStorageStore {
     if (metadataOnly) return this._listPendingTurnRefs(filter, cap, now, deadlineMs);
     await this._ensureInit();
     const out = [];
-    const expiredRowKeys = [];
+    const expiredRows = [];
     for await (const entity of this.messagesTable.listEntities({
       queryOptions: { filter },
     })) {
       const exp = Date.parse(entity.expiresAt || '');
       if (Number.isFinite(exp) && exp <= now) {
-        expiredRowKeys.push(entity.rowKey);
+        expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag });
         continue;
       }
       if (entity.ackedAt) continue;
@@ -2527,7 +2525,7 @@ class AzureStorageStore {
         const parsed = JSON.parse(raw);
         const recExp = Date.parse(parsed.expiresAt || '');
         if (Number.isFinite(recExp) && recExp <= now) {
-          expiredRowKeys.push(entity.rowKey);
+          expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag });
           continue;
         }
         out.push(parsed);
@@ -2535,8 +2533,11 @@ class AzureStorageStore {
         // skip malformed entry
       }
     }
-    for (const rk of expiredRowKeys) {
-      await this.messagesTable.deleteEntity(pk, rk).catch(() => {});
+    for (const { rowKey, etag } of expiredRows) {
+      // Don't delete a new fenced reservation that replaced the expired list result.
+      await this.messagesTable.deleteEntity(pk, rowKey, { etag }).catch((error) => {
+        if (![404, 412].includes(error.statusCode)) console.warn('[pending-turns] Expired row cleanup deferred.', error.statusCode || error.name);
+      });
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
     return out.slice(0, cap);

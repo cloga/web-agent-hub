@@ -142,19 +142,25 @@ function createSuperMasterVerificationHandlers({
   const handbackOptions = (store, { deferredRooms } = {}) => ({
     dispatch: dispatchTurnStartReliably,
     authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
-    buildRunnerContext: async (session, { prepareCheckpoint = false } = {}) => {
+    buildRunnerContext: async (session, { prepareCheckpoint = false, followupOrders } = {}) => {
       const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
       if (!member) return null;
       const [policy, memory, { nodeMap, hostMap }, history] = await Promise.all([
         loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
         loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
       ]);
+      // A sweep already read and authorized this bounded bucket. Don't enumerate the live ledger again.
+      const activeWorkOrders = deferredRooms ? followupOrders : undefined;
       const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
-        ? await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history.messages })
+        ? await compactSuperMaster(store, session, member, nodeMap, hostMap, {
+          automatic: true, messages: history.messages, activeWorkOrders,
+        })
         : { session };
       if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;
       return { runnerSession, member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
-        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages, { deferredRooms }) };
+        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages, {
+          deferredRooms, activeWorkOrders,
+        }) };
     },
   });
 

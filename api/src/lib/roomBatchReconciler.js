@@ -425,6 +425,7 @@ function createRoomBatchReconciler({
         requireDurability: true,
         dispatchLeaseSeq: 1,
         dispatchLeaseToken: summaryTurnId,
+        reportAcknowledged: true,
         authorizeDispatch: async () => {
           checkDeadline();
           return currentIntent(await store.getSession(sessionId));
@@ -432,7 +433,10 @@ function createRoomBatchReconciler({
         beforeSend: markDispatched,
       });
       // A fenced ACK tombstone is also proof of delivery. Otherwise the polling queue survives a lost push.
-      if (dispatch?.reason === 'already_delivered') await markDispatched();
+      if (dispatch?.reason === 'already_acknowledged') await markDispatched();
+      if (dispatch?.reason === 'dispatch_not_reserved') {
+        console.warn('[room.reconciler] Summary queue reservation deferred.', redact(sessionId, 100), redact(summaryTurnId, 100));
+      }
       return { dispatched: Boolean(dispatch?.sent), summaryTurnId, effectiveLeadHostId, isFallbackLead };
     }
     const dispatch = await dispatchTurnStartReliably(store, summaryBackingHostId, summaryEnvelope);
@@ -925,8 +929,8 @@ function createRoomBatchReconciler({
       }
     }
 
+    let flushingRefs = null;
     async function flushCheckpointedFollowups() {
-      checkpoint.flushing = true;
       checkDeadline();
       // Re-read durable hooks on resume. The checkpoint holds only a bounded set of IDs, not payloads.
       const readDeadline = Math.min(deadlineAtMs, Date.now() + ROOM_SWEEP_FOLLOWUP_READ_MS);
@@ -937,14 +941,15 @@ function createRoomBatchReconciler({
           signal.throwIfAborted();
           return order;
         })));
-      checkDeadline();
       const groups = new Map();
       const deferredRooms = new Set(slowRooms.keys());
+      flushingRefs = [];
       for (let i = 0; i < loaded.length; i++) {
         const result = loaded[i];
         const ref = checkpoint.followups[i];
         if (result.status === 'rejected') {
           const [roomId, workOrderId] = ref;
+          flushingRefs.push(ref);
           deferredRooms.add(roomId);
           console.warn('[room.reconciler] Follow-up read deferred to the next room scan.',
             redact(roomId, 100), redact(workOrderId, 100), redact(result.reason?.message || String(result.reason), 240));
@@ -956,18 +961,21 @@ function createRoomBatchReconciler({
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push({ ref, order });
       }
+      checkDeadline();
+      flushingRefs = null;
       for (const items of groups.values()) {
         checkDeadline();
+        flushingRefs = items.map(({ ref }) => ref);
         const orders = items.map(({ order }) => order);
         await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
         checkDeadline();
         if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
         checkDeadline();
-        const finishedRefs = new Set(items.map(({ ref }) => ref));
+        const finishedRefs = new Set(flushingRefs);
         checkpoint.followups = checkpoint.followups.filter((ref) => !finishedRefs.has(ref));
+        flushingRefs = null;
       }
       checkpoint.followups = [];
-      checkpoint.flushing = false;
     }
 
     async function scanOrders(room) {
@@ -994,7 +1002,7 @@ function createRoomBatchReconciler({
                 resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup });
               checkDeadline();
               handoff.afterOrderId = order.workOrderId;
-                handoff.remaining -= 1;
+              handoff.remaining -= 1;
             } else {
               await finishHandoffPage(store, room, nowMs, handoff.afterOrderId);
               checkpoint.handoff = null;
@@ -1079,7 +1087,28 @@ function createRoomBatchReconciler({
     } catch (error) {
       if (!stopped()) throw error;
       interrupted = true;
-      if ((checkpoint.stage === 'batch' || checkpoint.stage === 'orders') && !checkpoint.flushing) {
+      if (flushingRefs) {
+        const stalled = new Set(flushingRefs);
+        const roomIds = new Set(flushingRefs.map(([roomId]) => roomId));
+        for (const roomId of roomIds) {
+          const prior = slowRooms.get(roomId);
+          const timeouts = prior?.stage === 'followups' ? prior.timeouts + 1 : 1;
+          slowRooms.delete(roomId);
+          slowRooms.set(roomId, {
+            roomId, stage: 'followups', afterOrderId: '', timeouts,
+            handoff: checkpoint.roomId === roomId ? checkpoint.handoff : prior?.handoff,
+            retryAtMs: Date.now() + Math.min(WORK_ORDER_RECONCILE_MAX_BACKOFF_MS, ROOM_SWEEP_INTERVAL_MS * (2 ** (timeouts - 1))),
+          });
+          console.warn('[room.reconciler] Backing off a stalled follow-up flush.', redact(roomId, 100), timeouts);
+        }
+        // The hooks remain durable. A fresh room page will rediscover them after cooldown.
+        checkpoint.followups = checkpoint.followups.filter((ref) => !stalled.has(ref));
+        if (checkpoint.stage === 'orders' && roomIds.has(checkpoint.roomId)) {
+          checkpoint.stage = 'rooms';
+          checkpoint.afterOrderId = '';
+          checkpoint.handoff = null;
+        }
+      } else if (checkpoint.stage === 'batch' || checkpoint.stage === 'orders') {
         const { roomId, stage, afterOrderId, handoff } = checkpoint;
         const prior = slowRooms.get(roomId);
         // Reaching a newly persisted summary intent is progress within the batch stage.

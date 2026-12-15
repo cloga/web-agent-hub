@@ -38,12 +38,12 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {
   }
 }
 
-async function loadSuperMasterActiveWorkOrders(store, member, nodeMap, includeRoom = () => true) {
+async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
   const owners = (await store.listSessionsForMember(member.memberId, true)).filter((s) => (
     (s.kind === 'room' || s.isSuperMaster) && !s.hidden && s.sessionRole !== 'super_master_verifier'
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
-  const lists = await Promise.all(owners.filter((owner) => includeRoom(owner.sessionId)).map(async (owner) => (
+  const lists = await Promise.all(owners.map(async (owner) => (
     (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true }))
       .filter((order) => {
         const targets = order.targetHostIds || Object.keys(order.nodes || {});
@@ -69,10 +69,10 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
   return message;
 }
 
-async function runnerTransitionPatch(store, session, target, member, nodeMap, messages) {
+async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, activeWorkOrders) {
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
-  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+  activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
@@ -218,7 +218,7 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   return compactSuperMaster(store, session, member, nodeMap, hostMap);
 }
 
-async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages } = {}) {
+async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages, activeWorkOrders } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
   const nativeSession = (host?.workspaceTree || []).flatMap((ws) => ws.sessions || [])
@@ -247,7 +247,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   if (automatic && !(isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint)
     && !contextPressure(session, messages, { nativeContext })) return { session };
   const updated = await store.updateSession(session.sessionId, {
-    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages),
+    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages, activeWorkOrders),
   });
   const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
   const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
@@ -257,15 +257,12 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   } };
 }
 
-async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms } = {}) {
+async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms, activeWorkOrders } = {}) {
   if (!buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages })) return '';
-  let partial = false;
-  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap, (roomId) => {
-    if (!deferredRooms?.has(roomId)) return true;
-    partial = true;
-    return false;
-  });
-  const note = partial ? '工单摘要未包含暂缓巡检的房间，请按需查询。\n' : '';
+  const note = !activeWorkOrders ? '' : deferredRooms?.size
+    ? '工单摘要未包含暂缓巡检的房间，仅列出本批跟进工单，请按需查询。\n'
+    : '工单摘要仅列出本批跟进工单，请按需查询。\n';
+  activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
   return note + buildSuperMasterHandoverContext({
     session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 - note.length,
   });

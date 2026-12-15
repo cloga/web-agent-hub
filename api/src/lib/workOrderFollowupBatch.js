@@ -246,7 +246,7 @@ async function dispatchBatchBucket({
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
   const resolvedCandidates = candidateHosts.length > 0 ? candidateHosts : allHosts;
   const highestRisk = authorizedOrders.some((o) => classifyFollowupRiskClass(o, o.followupHook) === 'high') ? 'high' : 'low';
-  const contextPreview = await buildRunnerContext(parent);
+  const contextPreview = await buildRunnerContext(parent, { followupOrders: authorizedOrders });
   if (!contextPreview) return { dispatched: false, count: 0 };
 
   const modelRouting = resolveAutoWakeModelRouting({
@@ -362,7 +362,7 @@ async function dispatchBatchBucket({
 
   const { saved } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return { saved: false };
-    const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
+    const context = await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: authorizedOrders });
     if (!context) return { saved: false };
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;

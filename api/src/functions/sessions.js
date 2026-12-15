@@ -161,7 +161,7 @@ const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
   authorizeTransport,
-  dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+  dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '', reportAcknowledged = false,
 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
@@ -200,10 +200,11 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
-      ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken,
+      ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken, reportAcknowledged,
     });
     if (fenced) {
-      if (!pending) return { sent: false, reason: 'already_delivered' };
+      if (reportAcknowledged && pending?.acknowledged) return { sent: false, reason: 'already_acknowledged' };
+      if (!pending) return { sent: false, reason: reportAcknowledged ? 'dispatch_not_reserved' : 'already_delivered' };
       envelope = pending.envelope;
     }
   }

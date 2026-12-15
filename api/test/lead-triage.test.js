@@ -457,8 +457,9 @@ function makeAzurePendingTurnFixture() {
       rows.set(k, saved);
       return { etag: saved.etag };
     },
-    async deleteEntity(pk, rk) {
+    async deleteEntity(pk, rk, { etag } = {}) {
       const k = keyOf(pk, rk);
+      if (etag && rows.get(k)?.etag !== etag) throw Object.assign(new Error('etag mismatch'), { statusCode: 412 });
       if (!rows.delete(k)) throw Object.assign(new Error('not found'), { statusCode: 404 });
     },
     async *listEntities({ queryOptions } = {}) {
@@ -568,6 +569,37 @@ test('AzureStorageStore.enqueuePendingTurn: lost response and retry conflict pre
     const winnerRead = await store.getPendingTurn('host-a', 't_retry_409');
     assert.equal(winnerRead.envelope.payload.prompt, `B:${largePrompt}`, 'winner overflow blob must remain intact');
   }
+});
+
+test('AzureStorageStore renews an expired unacknowledged same-fence summary without replacing a live turn or ACK', async (t) => {
+  const { store, messagesTable } = makeAzurePendingTurnFixture();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const hostId = 'host-a';
+  const turnId = 't_room_summary';
+  const fence = { dispatchLeaseSeq: 1, dispatchLeaseToken: turnId };
+  const enqueue = (prompt) => store.enqueuePendingTurn(hostId, turnId, {
+    type: 'turn.start', sessionId: 'room_summary', turnId, payload: { prompt, isRoomLead: true },
+  }, fence);
+  const first = await enqueue('original');
+  assert.deepEqual(await enqueue('do not replace'), first);
+  t.mock.timers.setTime(now + 15 * 60_000 + 1);
+  assert.equal(await store.getPendingTurn(hostId, turnId), null);
+  let renewed;
+  const deleteExpired = messagesTable.deleteEntity.bind(messagesTable);
+  t.mock.method(messagesTable, 'deleteEntity', async (...args) => {
+    // Another sweep renews the row after polling read the expired version.
+    renewed = await enqueue('reconstructed');
+    return deleteExpired(...args);
+  });
+  const writes = t.mock.method(messagesTable, 'updateEntity');
+  assert.deepEqual(await store.listPendingTurns(hostId), []);
+  assert.equal(renewed?.envelope.payload.prompt, 'reconstructed');
+  assert.ok(writes.mock.calls[0].arguments[2].etag, 'takeover must compare the existing ETag');
+  assert.deepEqual(await store.getPendingTurn(hostId, turnId), renewed);
+  assert.equal(await store.ackPendingTurn(hostId, turnId), true);
+  assert.equal(await enqueue('do not requeue'), null);
+  assert.equal(await store.getPendingTurn(hostId, turnId), null);
 });
 
 test('AzureStorageStore.enqueuePendingTurn: delayed stale write cannot recreate pending row after replacement is acknowledged', async () => {

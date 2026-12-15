@@ -2538,6 +2538,17 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
 
   const [slow, ready] = refs;
   const cold = coldRoomSweepStore(store);
+  await cold.createSession({ sessionId: 'zzz_unmarked_history', kind: 'room', memberId: 'owner' });
+  await cold.updateSession(smSession.sessionId, { nativeContextNeedsCheckpoint: true });
+  let historicalReads = 0;
+  const listOrders = cold.listWorkOrders.bind(cold);
+  t.mock.method(cold, 'listWorkOrders', async (roomId, limit, options) => {
+    if (roomId === 'zzz_unmarked_history' && options?.includeAll) {
+      historicalReads += 1;
+      await waitForRoomSweepAbort(roomSweepSignal());
+    }
+    return listOrders(roomId, limit, options);
+  });
   const read = cold.getWorkOrder.bind(cold);
   let slowReadStarted = false;
   let slowReadAborted = false;
@@ -2558,9 +2569,10 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   t.mock.timers.tick(1_000);
   await new Promise((resolve) => setImmediate(resolve));
   const completedInSlice = slowReadAborted;
-  if (!completedInSlice) t.mock.timers.tick(3_500);
+  if (!completedInSlice || historicalReads) t.mock.timers.tick(3_500);
   const response = await flushing;
   assert.equal(response.status, 200);
+  assert.equal(historicalReads, 0, 'neither wake handover nor native compaction may scan unrelated room history');
   assert.equal(response.jsonBody.pendingTurnCount, 1, 'a slow reread must not consume the whole flush budget');
   assert.ok(completedInSlice, 'the slow storage read was cancelled before the sweep deadline');
   const readyHook = (await read(...ready)).followupHook;
@@ -2574,6 +2586,58 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   assert.equal(slowHook.status, 'enqueued', 'a deferred hook remains recoverable from durable state');
   assert.ok(await recovered.getPendingTurn('sm-host', slowHook.wakeTurnId));
   assert.equal((await recovered.getWorkOrder(...ready)).followupHook.wakeAttempts, 1);
+});
+
+test('a follow-up flush deadline backs off its room across cold sweeps without starving later rooms', async (t) => {
+  const { store, smSession, workOrder: { roomId, workOrderId } } = await fixture(t);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  await store.upsertHost({ hostId: smSession.hostId, models: ['gemini-4-neon'], modelsSource: 'live' });
+  await store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+    taskType: 'review', verificationStatus: '', configSnapshot: { ...order.configSnapshot, executionMode: 'readonly' },
+  } }));
+  assert.ok((await registerWorkOrderFollowup(store, roomId, workOrderId, {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true, ownerMemberId: 'owner',
+    nextGoal: 'Read the readonly review.', nowMs: now,
+  })).ok);
+  const due = now + FOLLOWUP_BATCH_WINDOW_MS;
+  await store.createSession({ sessionId: 'zzz_later', kind: 'room', memberId: 'owner' });
+  await store.updateSession('zzz_later', { activeHopChain: {
+    rootTurnId: 'later_root', phase: 'worker_batch', activeTurns: {},
+    activeBatch: { kind: 'all_discussion', tasks: {}, deadlineAt: new Date(due).toISOString() },
+  } });
+  t.mock.timers.setTime(due);
+  const listHistory = store.listMessagePage.bind(store);
+  let slowReads = 0;
+  t.mock.method(store, 'listMessagePage', async (id, ...args) => {
+    if (id === smSession.sessionId) {
+      slowReads += 1;
+      await waitForRoomSweepAbort(roomSweepSignal());
+    }
+    return listHistory(id, ...args);
+  });
+  const sweep = (target, cursor) => sessions.reconcileAllExpiredRoomBatches(target, Date.now(), {
+    cursor, deadlineAtMs: Date.now() + 100,
+  });
+  const first = sweep(store, { stage: 'orders', roomId, afterOrderId: workOrderId, followups: [[roomId, workOrderId]] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slowReads, 1);
+  t.mock.timers.tick(100);
+  const interrupted = await first;
+  assert.equal(interrupted.interrupted, true);
+  const backoff = interrupted.cursor.slowRooms?.find((entry) => entry.roomId === roomId);
+  assert.ok(backoff?.retryAtMs > Date.now(), 'deadline during flush must persist a positive cooldown');
+  const cold = coldRoomSweepStore(store);
+  const retry = await sweep(cold, interrupted.cursor);
+  assert.equal(retry.interrupted, false);
+  assert.equal((await cold.getSession('zzz_later')).activeHopChain.phase, 'done');
+  assert.notEqual((await cold.getWorkOrder(roomId, workOrderId)).followupHook.status, 'enqueued');
+  t.mock.timers.setTime(backoff.retryAtMs);
+  const recovered = coldRoomSweepStore(cold);
+  await sweep(recovered, retry.cursor);
+  const hook = (await recovered.getWorkOrder(roomId, workOrderId)).followupHook;
+  assert.equal(hook.status, 'enqueued');
+  assert.ok(await recovered.getPendingTurn(smSession.hostId, hook.wakeTurnId));
 });
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -2622,7 +2686,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 }
 
-test('room sweep replays a lead summary interrupted before enqueue and after its first durable write', async (t) => {
+for (const replayState of ['live', 'expired', 'acknowledged', 'superseded']) test(`room sweep replays a lead summary (queue entry: ${replayState})`, async (t) => {
   const { store, network } = await fixture(t);
   const nowMs = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: nowMs });
@@ -2664,12 +2728,30 @@ test('room sweep replays a lead summary interrupted before enqueue and after its
   });
   const second = await sweep(first.cursor);
   assert.ok(firstWrite, 'reconcile the unqueued summary immediately, without waiting for its lead deadline');
+  if (replayState === 'expired') t.mock.timers.setTime(Date.parse(firstWrite.expiresAt) + 1);
+  if (replayState === 'acknowledged') assert.equal(await store.ackPendingTurn('worker', summaryTurnId), true);
+  if (replayState === 'superseded') await enqueue('worker', summaryTurnId, firstWrite.envelope, { dispatchLeaseSeq: 2 });
   const third = await sweep(second.cursor);
   await sweep(third.cursor);
   assert.equal((await batch()).summaryTurnId, summaryTurnId);
+  const pending = await store.getPendingTurn('worker', summaryTurnId);
+  const pushes = network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === summaryTurnId);
+  if (replayState === 'superseded') {
+    assert.equal((await batch()).summaryDispatchedAt, '', 'a rejected reservation is not an ACK');
+    assert.equal(pending?.dispatchLeaseSeq, 2);
+    assert.equal(pushes.length, 0);
+    return;
+  }
   assert.ok((await batch()).summaryDispatchedAt);
-  assert.deepEqual(await store.listPendingTurns('worker'), [firstWrite], 'same row must not be overwritten on replay');
-  assert.equal(network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === summaryTurnId).length, 1);
+  if (replayState === 'acknowledged') {
+    assert.equal(pending, null);
+    assert.equal(pushes.length, 0, 'an ACK settles the intent without another push');
+  } else {
+    assert.ok(pending, 'replay must leave a live polling entry before marking the intent dispatched');
+    if (replayState === 'live') assert.deepEqual(pending, firstWrite, 'live row must not be overwritten on replay');
+    else assert.ok(Date.parse(pending.expiresAt) > Date.parse(firstWrite.expiresAt));
+    assert.equal(pushes.length, 1);
+  }
 });
 
 test('reconciliation does not redispatch verification for a previously completed readonly review', async (t) => {
