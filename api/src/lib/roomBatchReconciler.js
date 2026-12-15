@@ -97,6 +97,7 @@ function createRoomBatchReconciler({
   checkParticipantRepoDispatchReady,
   dispatchTurnStartReliably,
   reconcileWorkOrderLiveness,
+  promoteQueuedBlockedWorkOrder,
   triggerSuperMasterWorkOrderVerification,
   returnVerifierRework,
   wakeTriage,
@@ -840,6 +841,16 @@ function createRoomBatchReconciler({
       }
       try {
         await loadMaps();
+        if (wo.status === 'queued_blocked') {
+          if (typeof promoteQueuedBlockedWorkOrder === 'function') {
+            const promoted = await promoteQueuedBlockedWorkOrder(store, room.sessionId, wo.workOrderId, {
+              nowMs, hostMap, nodeMap,
+            });
+            if (promoted?.changed) workOrdersReconciled += 1;
+          }
+          failureMap.delete(failureKey);
+          return;
+        }
         const next = wo.status === 'running'
           ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
           : wo;
