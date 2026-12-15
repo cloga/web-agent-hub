@@ -1629,3 +1629,84 @@ test('failover on sdkAvailable=false includes the reason, clears old active turn
   assert.match(dispatchedToB[0].payload.prompt, /Drain triggers failover/);
 });
 
+test('aborted room sweep still releases superMasterLease and bounds sweep lease TTL', async (t) => {
+  const { store } = await fixture(t);
+  const { withSuperMasterLease } = require('../src/lib/superMasterSessions');
+  const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+  const origMutate = store.mutateSession.bind(store);
+  // Mirror AzureStorageStore's roomSweepStorageOptions policy.
+  t.mock.method(store, 'mutateSession', async (...args) => {
+    roomSweepSignal()?.throwIfAborted();
+    return origMutate(...args);
+  });
+
+  let observedLeaseTtl = 0;
+  await assert.rejects(
+    withRoomSweepDeadline(Date.now() + 60, () => withSuperMasterLease(store, 'sm', async (session) => {
+      observedLeaseTtl = session.superMasterLease.expiresAt - Date.now();
+      await new Promise((_, reject) => {
+        const sig = roomSweepSignal();
+        if (sig.aborted) reject(sig.reason);
+        else sig.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    })),
+    { name: 'TimeoutError' },
+  );
+  assert.ok(observedLeaseTtl > 0 && observedLeaseTtl <= 20000, `expected bounded sweep TTL, got ${observedLeaseTtl}`);
+  assert.equal((await store.getSession('sm')).superMasterLease, null);
+});
+
+test('aborted claim after lease write releases only its own token and never another holder', async (t) => {
+  const { store } = await fixture(t);
+  const { withSuperMasterLease } = require('../src/lib/superMasterSessions');
+  const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+  const origMutate = store.mutateSession.bind(store);
+  let injected = false;
+  t.mock.method(store, 'mutateSession', async (...args) => {
+    roomSweepSignal()?.throwIfAborted();
+    const res = await origMutate(...args);
+    if (!injected && res.session?.superMasterLease?.token) {
+      injected = true;
+      throw new DOMException('Room sweep deadline reached', 'TimeoutError');
+    }
+    return res;
+  });
+
+  await assert.rejects(
+    withRoomSweepDeadline(Date.now() + 200, () => withSuperMasterLease(store, 'sm', async () => {})),
+    { name: 'TimeoutError' },
+  );
+  assert.equal((await store.getSession('sm')).superMasterLease, null);
+
+  // Another active holder's token must never be disturbed when our claim aborts before writing.
+  await store.updateSession('sm', { superMasterLease: { token: 'other-holder', expiresAt: Date.now() + 60000 } });
+  const busy = await withRoomSweepDeadline(Date.now() + 200, () => withSuperMasterLease(store, 'sm', async () => {}));
+  assert.equal(busy.status, 409);
+  assert.equal((await store.getSession('sm')).superMasterLease.token, 'other-holder');
+});
+
+test('handleAppendMessage returns retryable 503 on transient superMasterLease contention while keeping 409 for stale turns', async (t) => {
+  const { store, submit, reply } = await fixture(t);
+  const submitted = await submit('Persist this completed turn');
+  const { turnId } = submitted.jsonBody;
+  await store.updateSession('sm', { superMasterLease: { token: 'active-transition', expiresAt: Date.now() + 60000 } });
+
+  const contended = await handleAppendMessage(req({ turnId, content: 'Completed answer' }, {
+    authorization: 'Bearer host-token', 'x-hub-host-id': 'a',
+  }, { sessionId: 'sm' }), { leaseWaitMs: 60 });
+  assert.equal(contended.status, 503);
+  assert.equal(contended.headers['Retry-After'], '2');
+  assert.equal(contended.jsonBody.code, 'SUPER_MASTER_TRANSITION_BUSY');
+
+  await store.updateSession('sm', { superMasterLease: null });
+  const saved = await reply(turnId, 'a', 'Completed answer');
+  assert.equal(saved.status, 201);
+  assert.equal(saved.jsonBody.message.content, 'Completed answer');
+
+  // Retired turn still fails closed with 409 (non-retryable).
+  await store.updateSession('sm', { runnerEpoch: 2 });
+  const stale = await reply('t_retired_turn', 'a', 'Stale answer');
+  assert.equal(stale.status, 409);
+  assert.equal(stale.jsonBody.code, 'SUPER_MASTER_STALE_TURN');
+});
+
