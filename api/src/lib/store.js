@@ -550,6 +550,7 @@ const MAX_WORK_ORDER_PAYLOAD_CHARS = 28000;
 
 function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
   if (!record || JSON.stringify(record).length <= maxChars) return record;
+  // handoverSnapshot is already hard-capped at 4,096 UTF-8 bytes and preserved atomically.
   const next = JSON.parse(JSON.stringify(record));
   const trimFields = (roleLimit, previewLimit, promptLimit) => {
     if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
@@ -850,6 +851,11 @@ function buildWorkOrderListSummary(record) {
     ...(record.releaseStatus ? { releaseStatus: record.releaseStatus } : {}),
     ...(record.releaseEvidence ? { releaseEvidence: record.releaseEvidence } : {}),
     ...(record.deliveryEvidence ? { deliveryEvidence: record.deliveryEvidence } : {}),
+    ...(record.handoverSnapshot && typeof record.handoverSnapshot === 'object' ? { handoverSnapshot: record.handoverSnapshot } : {}),
+    ...(record.handoverSnapshotLastRejection && typeof record.handoverSnapshotLastRejection === 'object'
+      ? { handoverSnapshotLastRejection: record.handoverSnapshotLastRejection } : {}),
+    ...(Array.isArray(record.handoverSnapshotSeenEventIds) && record.handoverSnapshotSeenEventIds.length
+      ? { handoverSnapshotSeenEventIds: record.handoverSnapshotSeenEventIds.slice(-32) } : {}),
   };
 }
 
@@ -5045,6 +5051,8 @@ module.exports = {
   packMessagePayloadForTable,
   unpackMessagePayloadFromTable,
   fitHostRecordToBudget,
+  fitWorkOrderRecordToBudget,
+  buildWorkOrderListSummary,
   sanitizeHostCapabilities,
   sanitizeHostProbes,
   pendingTurnDigest,
