@@ -150,8 +150,19 @@ async function fixture(t, adapterType = 'copilot-cli') {
     process.env = previousEnv;
   });
   const network = [];
+  let githubHeadSha = SHA;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (/^https:\/\/api\.github\.com\/repos\/example\/project\/(?:pulls\/\d+|compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1)$/.test(String(url))) {
+    const requestUrl = new URL(url);
+    if (requestUrl.origin === 'https://api.github.com') {
+      const pr = /^\/repos\/example\/project\/pulls\/([1-9]\d*)$/.exec(requestUrl.pathname);
+      if (pr) return Response.json({
+        number: Number(pr[1]), html_url: `https://github.com/example/project/pull/${pr[1]}`, state: 'open', draft: false,
+        head: { sha: githubHeadSha }, base: { ref: PR_BASE.ref, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
+      });
+      if (requestUrl.pathname === `/repos/example/project/compare/${PR_BASE.sha}...${githubHeadSha}`) {
+        return Response.json({ merge_base_commit: { sha: PR_BASE.mergeBaseSha } });
+      }
+      assert.match(requestUrl.pathname, /^\/repos\/example\/project\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/);
       return new Response(null, { status: 404 });
     }
     assert.match(String(url), /^https:\/\/pubsub\.example\.test\//, 'No live cloud or host requests');
@@ -180,14 +191,17 @@ async function fixture(t, adapterType = 'copilot-cli') {
     online: true, activeTurnsCount: hostId === 'sm-host' ? 1 : 0,
   }));
   const dispatched = [], sent = [];
-  const start = (overrides = {}) => verifier.startIsolatedVerification({
-    store, roomId: smSession.sessionId, workOrder, smSession, hosts,
-    policy: { parallelVerification: true, verificationMode: 'light' },
-    member: { memberId: 'owner', role: 'owner' },
-    dispatch: async (_store, hostId, envelope) => { dispatched.push({ hostId, envelope }); },
-    send: async (message) => { sent.push(message); return { sent: true }; },
-    ...overrides,
-  });
+  const start = (overrides = {}) => {
+    githubHeadSha = verifier.runStage1DeterministicPrecheck(overrides.workOrder || workOrder).headSha || SHA;
+    return verifier.startIsolatedVerification({
+      store, roomId: smSession.sessionId, workOrder, smSession, hosts,
+      policy: { parallelVerification: true, verificationMode: 'light' },
+      member: { memberId: 'owner', role: 'owner' },
+      dispatch: async (_store, hostId, envelope) => { dispatched.push({ hostId, envelope }); },
+      send: async (message) => { sent.push(message); return { sent: true }; },
+      ...overrides,
+    });
+  };
   const verify = async (started, body = {}, hostId = started.verifierSession.hostId, orderId = workOrder.workOrderId) => sessions.handleVerifyWorkOrder(request({
     headers: { authorization: `Bearer ${token}`, 'x-hub-host-id': hostId },
     params: { sessionId: smSession.sessionId, workOrderId: orderId },
@@ -222,7 +236,7 @@ test('isolated verification dispatches merge as a server frame and the bridge re
       },
     });
     assert.equal(verificationPrecheck.passed, true);
-    return { patch: { ...patch, verificationPrecheck } };
+    return { patch: { ...patch, verificationPrecheck: { ...verificationPrecheck, reviewBase: PR_BASE } } };
   });
 
   const result = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}` });
@@ -966,6 +980,12 @@ test('concurrent Critic starts across members spread before heartbeats update', 
   const otherRoom = await f.store.createSession({ sessionId: 'other_room', kind: 'room', memberId: 'reader' });
   const otherMaster = await f.store.createSession({
     sessionId: 'other_master', isSuperMaster: true, hostId: f.smSession.hostId, memberId: 'reader',
+  });
+  const unavailableRoom = await f.store.createSession({ sessionId: 'unavailable_room', kind: 'room', memberId: 'reader' });
+  const readOrders = f.store.listWorkOrders.bind(f.store);
+  t.mock.method(f.store, 'listWorkOrders', (roomId, ...args) => {
+    if (roomId === unavailableRoom.sessionId) throw new Error('Ledger partition unavailable');
+    return readOrders(roomId, ...args);
   });
   const otherOrder = await f.store.createWorkOrder(otherRoom.sessionId, {
     ...f.workOrder, workOrderId: 'wo_second', dispatchedBySuperMasterSessionId: otherMaster.sessionId,
@@ -4758,6 +4778,20 @@ test('an isolated progress checkpoint cannot advance the reviewed SHA before rew
   const rejected = await f.verify(first, { verdict: 'rejected', evidence: '[P1] Add a regression test.' });
   assert.equal(rejected.status, 200);
   assert.equal(rejected.jsonBody.workOrder.verificationHistory.at(-1).reviewedSha, SHA);
+});
+
+test('a legacy PR with unavailable scope cannot be accepted as a commit-only delivery', async (t) => {
+  const f = await fixture(t);
+  const transport = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).origin === 'https://api.github.com'
+    ? new Response(null, { status: 503 }) : transport(url, options));
+  const started = await f.start();
+  assert.equal(started.workOrder.verificationPrecheck.reviewBase, null);
+  const result = await f.verify(started);
+  assert.equal(result.jsonBody.code, 'VERIFICATION_BASE_UNAVAILABLE');
+  const queued = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
+  assert.equal(queued.verificationStatus, 'pending_verification');
+  assert.equal(queued.verificationAttempts || 0, 0);
 });
 
 for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [

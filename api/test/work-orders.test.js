@@ -57,11 +57,14 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
     ['missing check', /browser-ux-suites/], ['wrong check SHA', /api-unit/],
     ['non-Actions check', /api-unit/], ['skipped check', /api-unit/], ['failed check', /api-unit/],
     ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'], ['append incremental'],
+    ['retarget after review'], ['base retry unavailable'],
   ]) {
     await t.test(scenario, async (t) => {
       const store = new MemoryStore();
       const incremental = scenario === 'append incremental';
-      const append = scenario === 'append green' || incremental;
+      const retarget = scenario === 'retarget after review';
+      const baseRetry = scenario === 'base retry unavailable';
+      const append = scenario === 'append green' || incremental || retarget;
       const readRepoKey = 'HUB_GITHUB_PREMERGE_READ_REPO';
       const readTokenKey = 'HUB_GITHUB_PREMERGE_READ_TOKEN';
       const priorEnv = { [readRepoKey]: process.env[readRepoKey], [readTokenKey]: process.env[readTokenKey] };
@@ -82,10 +85,12 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         configSnapshot: { projectRepo: { repo } },
         nodes: { worker: { status: append ? 'completed' : 'running', execSessionId: 'execution', turnId: 'primary' } },
         appends: append ? [{ appendId: 'app', status: 'running', turnId: 'append', execSessionId: 'execution', targetHostId: 'worker' }] : [],
-        ...(incremental ? { verificationHistory: [{
+        ...(incremental || retarget ? { verificationHistory: [{
           verdict: 'rejected', isolatedVerifier: true, reviewedSha: newerSha, evidence: '[P1] Add a regression test.',
           reviewedBase: { repo, prNumber: 196, ref: 'main', sha: baseSha, mergeBaseSha },
         }] } : {}),
+        ...(baseRetry ? { verificationStatus: 'pending_verification', verificationAttempts: 1,
+          verificationBaseRetry: { forceFull: false, notBefore: 0 } } : {}),
       });
       const reply = await handleAppendMessage({
         params: { sessionId: 'execution' },
@@ -109,10 +114,10 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         if (path === '/pulls/196') {
           prReads++;
           if (scenario === 'body only') return new Response(null, { status: 404 });
-          if (scenario === 'unavailable') return new Response(null, { status: 503 });
+          if (scenario === 'unavailable' || baseRetry) return new Response(null, { status: 503 });
           return Response.json({
             number: 196, html_url: prUrl, state: scenario === 'closed' ? 'closed' : 'open', draft: scenario === 'draft',
-            base: { ref: 'main', sha: baseSha, repo: { full_name: repo } },
+            base: { ref: retarget ? 'release' : 'main', sha: baseSha, repo: { full_name: repo } },
             head: { sha: scenario === 'wrong head' || (scenario === 'head moved during lookup' && prReads === 2) ? newerSha : sha },
           });
         }
@@ -148,6 +153,14 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         dispatch: async (_store, hostId) => { dispatched.push(hostId); return { sent: true }; },
         send: async () => ({ sent: true }),
       });
+      if (baseRetry) {
+        assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+        assert.equal(result.workOrder.verificationAttempts, 1);
+        assert.equal(result.workOrder.verificationPrecheck, null);
+        assert.ok(result.workOrder.verificationBaseRetry.notBefore > Date.now());
+        assert.deepEqual(dispatched, []);
+        return;
+      }
       const precheck = result.workOrder.verificationPrecheck;
       assert.equal(precheck.passed, !blocker);
       if (blocker) {
@@ -159,6 +172,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         assert.equal(precheck.githubVerification.headSha, sha);
         assert.deepEqual(precheck.githubVerification.checkRuns.map(({ name }) => name), names);
         assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, incremental ? 'incremental' : 'full');
+        if (retarget) assert.equal(result.workOrder.verificationScopeRequiresApproval, true);
         assert.deepEqual(dispatched, ['critic']);
       }
     });

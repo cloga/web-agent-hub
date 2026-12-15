@@ -95,8 +95,9 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
 
   async function getPullRequest(number, accessToken = '') {
     const url = `${web}/pull/${number}`;
-    const { value, unavailable, httpStatus } = await read(`/pulls/${number}`, accessToken);
-    if (unavailable) return { unavailable: true };
+    const page = await read(`/pulls/${number}`, accessToken);
+    const { value, unavailable, httpStatus } = page;
+    if (unavailable) return page;
     if (httpStatus === 404) return { missing: true, httpStatus };
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
@@ -110,11 +111,12 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
       ? { repo, prNumber: pr.number, ref, sha: sha.toLowerCase() } : null;
   }
 
-  async function readPullRequestBase(prNumber, headSha) {
+  async function readPullRequestBase(prNumber, headSha, { allowMerged = false } = {}) {
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return { status: 'unavailable' };
     const { value: pr } = await getPullRequest(prNumber, repoReadToken());
     if (!pr) return { status: 'unavailable' };
-    if (pr.head?.sha !== headSha || pr.state !== 'open' || pr.draft !== false) return { status: 'changed' };
+    const reviewable = (pr.state === 'open' || (allowMerged && pr.state === 'closed' && pr.merged === true)) && pr.draft === false;
+    if (pr.head?.sha !== headSha || !reviewable) return { status: 'changed' };
     const base = pullRequestBase(pr);
     return base ? { status: 'confirmed', base } : { status: 'unavailable' };
   }
@@ -260,24 +262,30 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
 
   async function verifyPremerge({ prNumber, headSha, live_e2e }) {
     const binding = { repo, prNumber, headSha };
-    const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
+    const blocked = (reason, page) => ({
+      ...binding, status: 'blocked', reason,
+      ...(page && (page.httpStatus === 404 || page.rateLimited || (page.unavailable
+        && (!page.httpStatus || page.httpStatus === 408 || page.httpStatus >= 500))) ? { retryable: true } : {}),
+    });
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
       return blocked('Invalid PR number or head SHA.');
     }
     const accessToken = repoReadToken();
-    const { value: pr, unavailable, httpStatus } = await getPullRequest(prNumber, accessToken);
+    const prPage = await getPullRequest(prNumber, accessToken);
+    const { value: pr, unavailable, httpStatus } = prPage;
     if (httpStatus === 404 && !accessToken) {
-      return blocked('GitHub returned 404 without Hub cloud read credentials for this repository. The repository may be private, or the PR may not exist.');
+      return blocked('GitHub returned 404 without Hub cloud read credentials for this repository. The repository may be private, or the PR may not exist.', prPage);
     }
-    if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
+    if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.', prPage);
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
     if (pr.head?.sha !== headSha) return blocked('GitHub PR head SHA does not match the delivery.');
 
-    const { value: workflows, hasNext } = await read(
+    const workflowPage = await read(
       `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`, accessToken,
     );
+    const { value: workflows, hasNext } = workflowPage;
     if (hasNext || !Array.isArray(workflows?.workflow_runs) || workflows.total_count !== workflows.workflow_runs.length) {
-      return blocked('GitHub CI workflow data is unavailable or incomplete.');
+      return blocked('GitHub CI workflow data is unavailable or incomplete.', workflowPage);
     }
     const run = workflows.workflow_runs.filter((item) => item?.path === '.github/workflows/ci.yml'
       && item.event === 'pull_request' && item.head_sha === headSha
@@ -297,7 +305,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     const checks = await read(`/check-suites/${run.check_suite_id}/check-runs?per_page=100&filter=latest`, accessToken);
     const runs = checks.value?.check_runs;
     if (checks.hasNext || !Array.isArray(runs) || checks.value.total_count !== runs.length) {
-      return blocked('GitHub CI check runs are unavailable or incomplete.');
+      return blocked('GitHub CI check runs are unavailable or incomplete.', checks);
     }
     const requiredRuns = [];
     for (const name of PREMERGE_REQUIRED_CHECKS) {
@@ -318,12 +326,13 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
       const page = await read(`/pulls/${prNumber}/files?per_page=100`, accessToken);
       if (page.hasNext || !Array.isArray(page.value) || page.value.length !== pr.changed_files
         || !page.value.every(isExemptFileChange) || new Set(page.value.map(file => file.filename)).size !== pr.changed_files) {
-        return blocked('live_e2e exempt requires independently verified docs/test-only paths, including rename origins.');
+        return blocked('live_e2e exempt requires independently verified docs/test-only paths, including rename origins.', page);
       }
     }
-    const { value: current } = await getPullRequest(prNumber, accessToken);
+    const currentPage = await getPullRequest(prNumber, accessToken);
+    const { value: current } = currentPage;
     if (current?.head?.sha !== headSha || current.state !== 'open' || current.draft !== false) {
-      return blocked('GitHub PR changed or became unavailable while verifying CI.');
+      return blocked('GitHub PR changed or became unavailable while verifying CI.', currentPage);
     }
     if (exempt && (current.base?.sha !== pr.base.sha || current.changed_files !== pr.changed_files)) {
       return blocked('GitHub PR diff changed while verifying live_e2e exempt.');

@@ -51,6 +51,7 @@ const {
   verifiedPremergePr,
   evaluatePremergeFindings,
   checkLiveReviewBase,
+  sameReviewBase,
   retryPrReviewPatch,
   startIsolatedVerification,
   notifyVerificationEscalation,
@@ -1120,7 +1121,7 @@ function createSuperMasterVerificationHandlers({
     const nowIso = new Date().toISOString();
     const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
     const needsBaseConfirmation = (order) => actor.verifierSession && rawVerdict === 'verified'
-      && (order.verificationPrecheck?.reviewBase || (isUnifiedPremergeOrder(order) && order.verificationPrecheck?.reviewBase === null));
+      && order.verificationPrecheck?.reviewBase !== undefined && order.verificationPrecheck.reviewBase !== false;
     const liveBase = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
       ? await checkLiveReviewBase(existing) : null;
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
@@ -1204,8 +1205,13 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
-      if (needsBaseConfirmation(latest) && liveBase !== 'confirmed') {
-        return { patch: retryPrReviewPatch(latest, liveBase || 'unavailable'), result: { retryPrReview: true, liveBase } };
+      if (needsBaseConfirmation(latest)) {
+        const status = liveBase === 'confirmed'
+          && !sameReviewBase(existing.verificationPrecheck?.reviewBase, latest.verificationPrecheck.reviewBase)
+          ? 'changed' : liveBase;
+        if (status !== 'confirmed') {
+          return { patch: retryPrReviewPatch(latest, status || 'unavailable'), result: { retryPrReview: true, liveBase: status } };
+        }
       }
       const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
@@ -1250,6 +1256,7 @@ function createSuperMasterVerificationHandlers({
       const unifiedNeedsL3Approval = Boolean(
         unifiedOrder && rawVerdict === 'verified' && prReady
         && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
+          || latest.verificationScopeRequiresApproval === true
           || hasActiveL3Boundary(latest, latest.blockedAsWork, lineageCheck.root))
         && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
       );
