@@ -303,6 +303,29 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
   for (const file of [tarball, latest]) {
     assert.deepEqual(await readFile(join(outDir, file)), shell);
   }
+
+  // Transient network timeouts and 5xx responses retry up to maxAttempts; deterministic 404 does not.
+  let transientCalls = 0;
+  const flakyFetch = async (url) => {
+    const name = url.slice(`${origin}${prefix}`.length);
+    if (name === 'manifest.json' && transientCalls < 2) {
+      transientCalls++;
+      if (transientCalls === 1) throw new TypeError('fetch failed');
+      return new Response(null, { status: 503 });
+    }
+    const content = files.get(name);
+    return content ? new Response(content) : new Response(null, { status: 404 });
+  };
+  assert.equal(await stageDeployedDshRelease({ ...options, fetchImpl: flakyFetch, retryDelayMs: 0 }), true);
+  assert.equal(transientCalls, 2);
+
+  let notFoundCalls = 0;
+  const missingFetch = async () => { notFoundCalls++; return new Response(null, { status: 404 }); };
+  await assert.rejects(
+    stageDeployedDshRelease({ ...options, fetchImpl: missingFetch, retryDelayMs: 0 }),
+    /HTTP 404/,
+  );
+  assert.equal(notFoundCalls, 1);
 });
 
 test('room toolkit drafts preserve unchanged refs and honor a new origin or transport', () => {
