@@ -4877,7 +4877,7 @@ test('private legacy PRs delegate a full review and accept the bound readonly ve
       ...host,
       ...(host.hostId === 'worker' ? {
         machine: 'executor-machine',
-        workspaceTree: [{ workspaceId: 'exec-workspace', path: 'C:\\project', git: { repo: PR_BASE.repo } }],
+        workspaceTree: [{ workspaceId: 'exec-workspace', path: 'C:\\repo', git: { repo: PR_BASE.repo } }],
         capabilities: { superMaster: true },
         controlPlane: { scopedTools: true },
       } : host.hostId === authorizedHostId ? {
@@ -4910,7 +4910,7 @@ test('private legacy PRs delegate a full review and accept the bound readonly ve
         'unrelated/project': { profileId: 'other' }, [PR_BASE.repo]: { profileId: 'review' },
       } });
       await f.store.upsertHost({ hostId: authorizedHostId, workspaceTree: [
-        { workspaceId: 'unrelated', path: 'C:\\unrelated', git: { repo: 'unrelated/project' } },
+        { workspaceId: 'unrelated', path: 'C:\\repo', git: { repo: 'unrelated/project' } },
       ] });
       const { prepareHostEnvelope } = require('../src/lib/authRouting');
       const prepared = await prepareHostEnvelope(f.store, authorizedHostId, f.dispatched[0].envelope);
@@ -4948,7 +4948,7 @@ test('private PR routing blocks without repo access and still retries transient 
         ...host,
         controlPlane: { ghPrOwners: [unified ? 'example' : 'another-owner'],
           probes: { githubApi: { ok: true, profiles: { example: { ok: true } } } } },
-        workspaceTree: [{ workspaceId: 'other', path: 'C:\\other', git: { repo: 'another-owner/project' } }],
+        workspaceTree: [{ workspaceId: 'other', path: 'C:\\repo', git: { repo: 'another-owner/project' } }],
         mcpServers: [{ serverId: 'github-mcp-server', status: 'connected', authenticated: true }],
       }));
       let triage;
