@@ -348,7 +348,7 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
   const priorCriticRejection = { evidence, ...(reviewedSha ? { reviewedSha } : {}) };
   const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', priorCriticRejection, fallbackReason });
   const currentSha = normalizeFullSha(headSha);
-  const candidateSha = reviewedSha || normalizeFullSha(priorEntry.headSha);
+  const candidateSha = priorEntry.reviewedSha ? reviewedSha : normalizeFullSha(priorEntry.headSha);
   if (!currentSha) return repairPatch('invalid_head_sha');
   if (!candidateSha || !evidence) return repairPatch('missing_persisted_baseline');
   const structured = structuredDeliveryEvidence(workOrder);
