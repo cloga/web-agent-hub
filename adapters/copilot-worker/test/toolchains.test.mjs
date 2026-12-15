@@ -346,7 +346,7 @@ test('Playwright requires an executable matching the installed Chromium revision
   assert.deepEqual(probeHostToolchains(options).probes.playwrightBrowser, { ok: true });
   fs.writeFileSync(path.join(packageDir, 'package.json'), '{broken');
   assert.equal(probeHostToolchains(options).playwright, false);
-  assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/.test(binary)));
+  assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/i.test(path.basename(binary))));
 });
 
 test('ghPrOwners records only successful sanitized accounts, independently of Git transport', () => {
