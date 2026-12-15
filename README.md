@@ -439,17 +439,21 @@ bound attributes but do not by themselves guarantee a whole-response byte limit.
 Previously heartbeat telemetry was discarded and escalation was unchecked.
 API regressions now enforce the category/evidence decision tree, fresh-heartbeat
 contradiction checks, both adapters, legacy markers and telemetry allowlisting.
-The AI directory is a navigation index with an unchanged hard budget below
-25,000 UTF-8 bytes. `activeWorkOrders` contains pointers, titles capped at 80
+The AI directory is a navigation index with a hard budget below
+16,000 UTF-8 bytes, including the tool wrapper. `activeWorkOrders` contains pointers, titles capped at 80
 characters and optional summaries capped at 60. `delegatedWorkOrders` and
 `pendingVerifications` contain only `workOrderId` references and optional
 `verificationStatus`; resolve them through `activeWorkOrders` or `get_task_status`.
-The `get_task_status` progress trace labels an omitted target or the current
-Super Master session as direct dispatch. For unclassified targets it uses a
-generic label without the target ID; the query itself is unchanged.
-Under pressure, all work-order summaries and static policy text are stripped
-before eligible terminal history and discovery previews are trimmed.
-`directoryMetadataTruncated` explicitly flags the last-resort discovery omission.
+`get_task_status` compact lists default to 12 items and share the 16,000-byte
+budget. Each order has flat status fields, including `acceptanceCriteriaCount`,
+node/session pointers, and up to 120 characters of result preview. If shortening
+the previews is not enough, `truncated` reports that the list is a prefix of
+`totalCount` matches. Query by `roomId` and `workOrderId` for unchanged full detail.
+
+The directory omits model inventories and non-Git folders first and flags
+discovery and history omissions. A host card with `workspacesFromHostId` shares
+the exact same compact Git workspace inventory as the referenced card. Very
+large MCP inventories collapse to authentication counts plus the WorkIQ status.
 Live and pending/preparing/verifying orders are never dropped; only an
 irreducible minimum index returns HTTP 413 `DIRECTORY_BUDGET_EXCEEDED`.
 Legacy `?view=ledger` / `compact=1` remain budgeted index aliases, not the Web ledger.

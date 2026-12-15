@@ -1320,7 +1320,7 @@ async function handleSuperMasterDirectory(request) {
       status: 413,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        error: 'Online capabilities and live work-order pointers exceed 25KB; no incomplete directory returned. Use scoped work-order lists or get_task_status.',
+        error: 'Host capabilities and live work-order pointers exceed the 16 KB tool budget; no incomplete directory returned. Use scoped work-order lists or get_task_status.',
         code: 'DIRECTORY_BUDGET_EXCEEDED',
         requiredBytes: Buffer.byteLength(JSON.stringify(jsonBody)),
       },

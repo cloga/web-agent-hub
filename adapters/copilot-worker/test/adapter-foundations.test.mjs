@@ -54,7 +54,7 @@ test('restricted tool policy admits code search and GitHub Actions queries only'
   }
 });
 
-test('get_task_status reports progress without changing the query', async (t) => {
+test('get_task_status reports progress and delegates the compact list default to the API', async (t) => {
   const bridge = new WebAgentHubBridge({ hubUrl: 'https://example.test', hostId: 'test', hostToken: 'test', runner: {} });
   const notices = [];
   const tool = bridge.buildSuperMasterToolSpecs({
@@ -63,8 +63,8 @@ test('get_task_status reports progress without changing the query', async (t) =>
   const request = t.mock.method(bridge, '_hubApiRequest', async (method, path) => ({ ok: true, data: { method, path } }));
   const direct = '正在查询直派工单状态…';
   const cases = [
-    ['omitted target', {}, 's_master/work-orders', { compact: '1', limit: '15' }, direct],
-    ['explicit current target', { roomId: 's_master' }, 's_master/work-orders', { compact: '1', limit: '15' }, direct],
+    ['omitted target', {}, 's_master/work-orders', { compact: '1' }, direct],
+    ['explicit current target', { roomId: 's_master' }, 's_master/work-orders', { compact: '1' }, direct],
     ['whitespace around current target', { roomId: ' s_master ', workOrderId: 'wo_one' }, 's_master/work-orders/wo_one', {}, direct],
     ['unclassified target', { roomId: 's_room', status: 'active', limit: 3 }, 's_room/work-orders',
       { compact: '1', status: 'active', limit: '3' }, '正在查询工单状态…'],

@@ -73,6 +73,10 @@ function makeAuthCookie(memberId) {
   return buildSessionCookie(token, { secure: false }).split(';')[0];
 }
 
+function toolBytes(body) {
+  return Buffer.byteLength(JSON.stringify({ ok: true, httpStatus: 200, ...body }));
+}
+
 test('superMaster pure helpers: validates readonly, cross-domain, and sensitive content guardrails', () => {
   const ok = validateSuperMasterAskPayload({
     sessionId: 'sess_sm',
@@ -806,18 +810,18 @@ test('directory preserves toolchains instead of evicting online capability cards
   const directory = () => handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   const initial = await directory();
   const node = await store.getAgentNode('worker');
-  const paddingBytes = 24960 - Buffer.byteLength(JSON.stringify(initial.jsonBody)) + Buffer.byteLength(node.displayName);
+  const paddingBytes = 15960 - toolBytes(initial.jsonBody) + Buffer.byteLength(node.displayName);
   store.agentNodes.set('worker', {
     ...node, displayName: '中'.repeat(Math.floor(paddingBytes / 3)) + 'a'.repeat(paddingBytes % 3),
   });
   const baseline = await directory();
-  assert.equal(Buffer.byteLength(JSON.stringify(baseline.jsonBody)), 24960);
+  assert.equal(toolBytes(baseline.jsonBody), 15960);
   store.hosts.get('worker').controlPlane = {
     toolchains: { node: '22.14', git: '2.47', python: '3.12', gh: 'auth:alice', secret: 'must not appear' },
   };
   const compact = await directory();
   assert.equal(compact.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(compact.jsonBody)) < 25000);
+  assert.ok(toolBytes(compact.jsonBody) < 16000);
   assert.equal(compact.jsonBody.toolchainsTruncated, undefined);
   assert.equal(compact.jsonBody.agents[0].controlPlane.toolchains.gh, 'auth:alice');
   assert.equal(compact.jsonBody.anomalies24h, undefined);
@@ -827,7 +831,7 @@ test('directory preserves toolchains instead of evicting online capability cards
   store.agentNodes.get('worker').displayName += 'a'.repeat(39);
   const exact = await directory();
   assert.equal(exact.status, 200, 'the optional truncation marker must not cause an unnecessary 413');
-  assert.ok(Buffer.byteLength(JSON.stringify(exact.jsonBody)) < 25000);
+  assert.ok(toolBytes(exact.jsonBody) < 16000);
   assert.equal(exact.jsonBody.toolchainsTruncated, undefined);
   assert.deepEqual(exact.jsonBody.activeWorkOrders, baseline.jsonBody.activeWorkOrders);
   assert.deepEqual(exact.jsonBody.referenceableSessions, baseline.jsonBody.referenceableSessions);
@@ -837,15 +841,15 @@ test('directory budget preserves live work while compacting empty details and ol
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   const initial = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   const node = await store.getAgentNode('worker');
-  const paddingBytes = 24999 - Buffer.byteLength(JSON.stringify(initial.jsonBody)) + Buffer.byteLength(node.displayName);
+  const paddingBytes = 15999 - toolBytes(initial.jsonBody) + Buffer.byteLength(node.displayName);
   const boundaryName = '中'.repeat(Math.floor(paddingBytes / 3)) + 'a'.repeat(paddingBytes % 3);
   store.agentNodes.set('worker', { ...node, displayName: boundaryName });
   const boundary = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(boundary.status, 200);
-  assert.equal(Buffer.byteLength(JSON.stringify(boundary.jsonBody)), 24999);
+  assert.equal(toolBytes(boundary.jsonBody), 15999);
   store.agentNodes.set('worker', { ...node, displayName: boundaryName + 'a' });
   const atLimit = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
-  assert.ok(Buffer.byteLength(JSON.stringify(atLimit.jsonBody)) < 25000);
+  assert.ok(toolBytes(atLimit.jsonBody) < 16000);
   store.agentNodes.set('worker', node);
   for (let i = 0; i < 60; i++) {
     const created = await store.createSession({
@@ -858,7 +862,7 @@ test('directory budget preserves live work while compacting empty details and ol
   });
   const compact = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(compact.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(compact.jsonBody)) < 25000);
+  assert.ok(toolBytes(compact.jsonBody) < 16000);
   assert.equal(compact.jsonBody.referenceableSessionsTruncated, true);
   assert.ok(compact.jsonBody.activeWorkOrders.some((order) => order.workOrderId === 'budget_live'));
   assert.ok(compact.jsonBody.agents.every((agent) => agent.controlPlane));
@@ -872,7 +876,7 @@ test('directory budget preserves live work while compacting empty details and ol
   const oversized = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(oversized.status, 413);
   assert.equal(oversized.jsonBody.code, 'DIRECTORY_BUDGET_EXCEEDED');
-  assert.ok(Buffer.byteLength(JSON.stringify(oversized.jsonBody)) < 25000);
+  assert.ok(toolBytes(oversized.jsonBody) < 16000);
   assert.equal((await store.listWorkOrders(session.sessionId, 200, { includeAll: true })).length, 241);
 });
 
@@ -1181,7 +1185,7 @@ test('ledger view omits discovery and static text while retaining live and recen
     assert.deepEqual(response.jsonBody.scheduledTasks, []);
     assert.equal(response.jsonBody.policyActions, undefined);
     assert.ok(response.jsonBody.policy.actionRules);
-    assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 25000);
+    assert.ok(toolBytes(response.jsonBody) < 16000);
   }
 });
 
@@ -1204,7 +1208,7 @@ test('directory trims reference and scheduled previews before returning a flagge
   assert.equal(skeleton.status, 200);
   assert.equal(skeleton.jsonBody.directoryMetadataTruncated, true);
   assert.equal(skeleton.jsonBody.activeWorkOrders[0].workOrderId, 'kept_live');
-  assert.ok(Buffer.byteLength(JSON.stringify(skeleton.jsonBody)) < 25000);
+  assert.ok(toolBytes(skeleton.jsonBody) < 16000);
 });
 
 test('system prompt requires capability-first routing and bounded parallel autonomous recovery', () => {
@@ -1219,6 +1223,115 @@ test('system prompt requires capability-first routing and bounded parallel auton
     assert.match(prompt, /do not loop or bypass approvals, obtain new credentials or expand permissions/);
     assert.match(prompt, /OAuth\/2FA.*不可逆破坏操作/);
   }
+});
+
+test('six-node tool payloads keep twenty live order pointers below 16,000 UTF-8 bytes', async (t) => {
+  const hosts = Array.from({ length: 6 }, (_, index) => `routing-host-${index}`);
+  const { store, cookie, session } = await createAskFixture(t, hosts);
+  const room = await store.createSession({
+    sessionId: 'routing-project-group', kind: 'room', memberId: 'owner', participants: hosts,
+    title: '项目交付与验收', projectRepo: { repo: 'alice/project', ref: 'main' }, leadHostId: hosts[0],
+  });
+  const preview = '已完成发布前验证，等待本次提交的持续集成与独立验收。'.repeat(20);
+  for (const [index, hostId] of hosts.entries()) {
+    const adapterType = index % 2 ? 'dsh' : 'copilot-cli';
+    await store.saveAgentNode({ ...await store.getAgentNode(hostId), adapterType });
+    await store.upsertHost({
+      hostId, adapterType, version: '0.1.1', activeTurnsCount: index % 2,
+      models: Array.from({ length: 18 }, (_, i) => `provider/production-available-model-variant-${i}`),
+      workspaceTree: [
+        { workspaceId: 'project', title: 'Project', path: 'C:\\Users\\test\\repos\\alice\\project',
+          git: { repo: 'alice/project', remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok', ghUser: 'alice' } },
+        ...Array.from({ length: 4 }, (_, i) => ({
+          workspaceId: `scratch-${i}`, title: '普通目录'.repeat(5), path: `C:\\Users\\test\\Documents\\临时项目与历史实验记录\\${i}`,
+        })),
+      ],
+      controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, scopedTools: true,
+        toolchains: { node: '22.14', git: '2.47', gh: 'auth:alice' },
+        probes: { githubApi: { ok: true }, githubWrite: { ok: true } } },
+      mcpServers: [{ serverId: 'workiq', displayName: 'WorkIQ', status: 'auth_required', authenticated: false }],
+    });
+  }
+  store.hosts.get(hosts[5]).lastSeenAt = new Date(Date.now() - ONLINE_TTL_MS * 2).toISOString();
+  for (let i = 0; i < 20; i++) {
+    const hostId = hosts[i % (hosts.length - 1)];
+    await store.createWorkOrder(room.sessionId, {
+      workOrderId: `wo_routing_${i}`, roomId: room.sessionId, title: `发布前验证与交付回执第 ${i} 批`,
+      status: i % 2 ? 'running' : 'completed', verificationStatus: i % 2 ? 'pending_delivery' : 'pending_verification',
+      createdAt: new Date(Date.UTC(2026, 11, 15, 8, i)).toISOString(),
+      dispatchedBySuperMasterSessionId: session.sessionId, targetHostIds: [hostId],
+      acceptanceCriteria: [preview], appends: [{ status: 'completed', resultPreview: preview }],
+      nodes: { [hostId]: { hostId, status: i % 2 ? 'running' : 'completed', execSessionId: `exec_routing_${i}`,
+        displayName: '开发与验证节点', resultPreview: preview } },
+      ...(i === 0 ? { prNumber: 123, prUrl: 'https://github.com/alice/project/pull/123', headSha: 'a'.repeat(40),
+        followupHook: { followupId: 'routing-followup', status: 'waiting', nextGoal: preview },
+        pivotRoot: { roomId: room.sessionId, workOrderId: 'wo_routing_root' } } : {}),
+    });
+  }
+  const headers = { cookie };
+  const params = { sessionId: room.sessionId };
+  const list = await handleListWorkOrders(makeReq({ headers, params, query: new URLSearchParams('compact=true&status=active&limit=20') }));
+  const directory = await handleSuperMasterDirectory(makeReq({ headers }));
+  const listBytes = toolBytes(list.jsonBody);
+  const directoryBytes = toolBytes(directory.jsonBody);
+  t.diagnostic(`compact list: ${listBytes} bytes; global directory: ${directoryBytes} bytes (including bridge fields)`);
+  assert.equal(list.status, 200);
+  assert.equal(directory.status, 200);
+  assert.ok(listBytes < 16000 && directoryBytes < 16000, `over budget: list=${listBytes}, directory=${directoryBytes}`);
+  assert.equal(list.jsonBody.totalCount, 20);
+  assert.equal(list.jsonBody.truncated, false);
+  assert.equal(list.jsonBody.workOrders.length, 20);
+  for (const order of list.jsonBody.workOrders) {
+    assert.equal(order.roomId, room.sessionId);
+    assert.ok(order.verificationStatus);
+    assert.ok(order.nodes[order.targetHostIds[0]].execSessionId);
+    assert.ok(Array.from(order.latestResultPreview || '').length <= 120);
+    assert.equal(order.summary, undefined);
+  }
+  const ready = list.jsonBody.workOrders.find((order) => order.workOrderId === 'wo_routing_0');
+  assert.equal(ready.prUrl, 'https://github.com/alice/project/pull/123');
+  assert.equal(ready.followup.followupId, 'routing-followup');
+  assert.equal(ready.pivotRoot.workOrderId, 'wo_routing_root');
+  const detail = await handleGetWorkOrder(makeReq({ headers, params: { ...params, workOrderId: ready.workOrderId } }));
+  assert.deepEqual(detail.jsonBody.summary.acceptanceCriteria, [preview]);
+  assert.equal(detail.jsonBody.workOrder.appends[0].resultPreview, preview);
+  const { agents, groups, activeWorkOrders, pendingVerifications } = directory.jsonBody;
+  assert.equal(agents.length, 6);
+  assert.equal(directory.jsonBody.agentModelsTruncated, true);
+  assert.equal(activeWorkOrders.length, 20);
+  assert.equal(pendingVerifications.length, 10);
+  assert.deepEqual(new Set(pendingVerifications.map(({ workOrderId }) => workOrderId)),
+    new Set(activeWorkOrders.filter(({ verificationStatus }) => verificationStatus === 'pending_verification').map(({ workOrderId }) => workOrderId)));
+  assert.equal(groups.find((group) => group.sessionId === room.sessionId).projectRepo.repo, 'alice/project');
+  for (const [index, hostId] of hosts.entries()) {
+    const card = agents.find((agent) => agent.hostId === hostId);
+    assert.equal(card.online, index !== 5);
+    assert.equal(card.activeTurnsCount, index % 2);
+    assert.equal(card.busy, index % 2 === 1);
+    assert.equal(card.version, '0.1.1');
+    assert.equal(typeof card.updateAvailable, 'boolean');
+    assert.equal(card.controlPlane.toolchains.gh, 'auth:alice');
+    assert.equal(card.controlPlane.probes.githubApi.ok, true);
+    assert.equal(card.controlPlane.canCreatePr, true);
+    assert.deepEqual(card.controlPlane.ghPrOwners, ['alice']);
+    assert.equal(card.mcpServers.find((server) => server.serverId === 'workiq').authenticated, false);
+    const workspace = card.workspaces.find((ws) => ws.workspaceId === 'project');
+    assert.equal(workspace.git.repo, 'alice/project');
+    assert.equal(workspace.git.pushHealth, 'ok');
+  }
+  for (let i = 20; i < 50; i++) {
+    await store.createWorkOrder(room.sessionId, {
+      workOrderId: `wo_routing_${i}`, roomId: room.sessionId, title: preview, status: 'running',
+      createdAt: new Date(Date.UTC(2026, 11, 15, 8, i)).toISOString(),
+      targetHostIds: [hosts[0]], nodes: { [hosts[0]]: { status: 'running', execSessionId: `exec_routing_${i}` } },
+    });
+  }
+  const largeList = await handleListWorkOrders(makeReq({ headers, params, query: new URLSearchParams('compact=1&limit=50') }));
+  assert.equal(largeList.status, 200);
+  assert.ok(toolBytes(largeList.jsonBody) < 16000);
+  assert.equal(largeList.jsonBody.totalCount, 50);
+  assert.equal(largeList.jsonBody.truncated, true);
+  assert.equal(largeList.jsonBody.workOrders[0].workOrderId, 'wo_routing_49');
 });
 
 test('24 live orders preserve every online capability card under heavy metadata and terminal history pressure', async (t) => {
@@ -1252,9 +1365,10 @@ test('24 live orders preserve every online capability card under heavy metadata 
     });
   }
   const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
-  assert.equal(response.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(response.jsonBody)) < 25000);
+  assert.equal(response.status, 200, `minimum directory: ${response.jsonBody.requiredBytes} bytes`);
+  assert.ok(toolBytes(response.jsonBody) < 16000);
   assert.equal(response.jsonBody.agentCapabilitiesCompacted, true);
+  assert.ok(response.jsonBody.agents.some((agent) => agent.workspacesFromHostId));
   assert.deepEqual(new Set(response.jsonBody.agents.map((agent) => agent.hostId)), new Set(hosts));
   assert.equal(response.jsonBody.activeWorkOrders.length, 24);
   assert.equal(response.jsonBody.pendingVerifications.length, 12);
@@ -1269,8 +1383,11 @@ test('24 live orders preserve every online capability card under heavy metadata 
     assert.equal(card.controlPlane.canCreatePr, true);
     assert.deepEqual(card.roles, ['verifier', 'ci']);
     assert.deepEqual(card.mutedDefects, ['gh_unauth:alice']);
-    assert.equal(card.workspaces.length, 5);
-    assert.ok(card.workspaces.every((ws) => ws.git.canGitPush && ws.git.canCreatePr));
+    const workspaces = card.workspacesFromHostId
+      ? response.jsonBody.agents.find((agent) => agent.hostId === card.workspacesFromHostId).workspaces
+      : card.workspaces;
+    assert.equal(workspaces.length, 5);
+    assert.ok(workspaces.every((ws) => ws.git.canGitPush && ws.git.canCreatePr && ws.git.pushHealth === 'ok'));
     assert.equal(card.mcpSummary.total, 20);
     assert.equal(card.busy, card.activeTurnsCount > 0);
     assert.equal(Object.hasOwn(card, 'loadState'), false);

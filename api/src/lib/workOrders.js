@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { TERMINAL_STATUSES } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
+const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 
 const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
@@ -301,6 +302,47 @@ async function compactStoredWorkOrderForStatus(store, wo) {
     if (resultAt) originalResultTimes.set(id, resultAt);
   }
   return compactWorkOrderForStatus(wo, originalResultTimes);
+}
+
+async function compactWorkOrderStatusList(store, page, totalCount) {
+  const clip = (value, limit) => Array.from(String(value || '').replace(/\s+/g, ' ').trim()).slice(0, limit).join('');
+  const workOrders = await Promise.all(page.map(async (wo) => {
+    const { summary, nodes, followup, mergeState, ...order } = await compactStoredWorkOrderForStatus(store, wo);
+    const pr = wo.verificationPrecheck?.prReady || mergeState || wo.deliveryEvidence || wo;
+    return {
+      ...order,
+      title: clip(order.title, 80),
+      acceptanceCriteriaCount: summary.acceptanceCriteriaCount,
+      headSha: order.headSha || pr.headSha,
+      prNumber: pr.prNumber || wo.prNumber,
+      prUrl: pr.prUrl || wo.prUrl,
+      ...(mergeState ? { mergeState: {
+        status: mergeState.status, riskTier: mergeState.riskTier, reviewerVerified: mergeState.reviewerVerified,
+      } } : {}),
+      ...(followup ? { followup: {
+        followupId: followup.followupId, status: followup.status, preconditionSatisfied: followup.preconditionSatisfied,
+        successorWorkOrder: followup.successorWorkOrder, disposition: followup.disposition,
+      } } : {}),
+      latestResultPreview: clip(order.latestResultPreview, 120),
+      latestError: clip(order.latestError, 80),
+      nodes: Object.fromEntries(Object.entries(nodes).map(([id, node]) => [id, {
+        status: node.status, execSessionId: node.execSessionId,
+      }])),
+    };
+  }));
+  const body = { workOrders, totalCount, truncated: totalCount > workOrders.length, compact: true };
+  for (const limit of [40, 0]) {
+    if (isWithinSuperMasterToolBudget(body)) break;
+    for (const order of workOrders) {
+      order.latestResultPreview = clip(order.latestResultPreview, limit);
+      order.latestError = clip(order.latestError, limit);
+    }
+  }
+  while (!isWithinSuperMasterToolBudget(body)) {
+    workOrders.pop();
+    body.truncated = true;
+  }
+  return body;
 }
 
 async function findOriginalNodeResultTime(store, node, appendTurns) {
@@ -791,6 +833,7 @@ module.exports = {
   summarizeWorkOrder,
   compactWorkOrderForStatus,
   compactStoredWorkOrderForStatus,
+  compactWorkOrderStatusList,
   isActiveWorkOrderForStatus,
   executionModeLabel,
   buildWorkOrderPrompt,

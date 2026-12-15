@@ -2879,7 +2879,7 @@ export class WebAgentHubBridge {
     return [
       {
         name: 'get_global_directory',
-        description: '查询全局实时导航索引（25 KB 预算内，含全部在线 Agent 能力名片/toolchains/Git pushHealth/MCP 登录态、已有 Group、定时任务产物、活跃工单摘要指针 ≤60 字与待验收索引；完整工单详情请调用 get_task_status）。',
+        description: '查询全局实时导航索引（16 KB 以内，含 Agent 在线态、toolchains、Git pushHealth、MCP 登录态、活跃 Group 与待验收指针；完整工单详情请调用 get_task_status）。',
         parameters: {
           type: 'object',
           properties: {},
@@ -3106,7 +3106,7 @@ export class WebAgentHubBridge {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；省略则查询当前 Super Master 直派工单' },
             workOrderId: { type: 'string', description: '可选：指定工单 ID；留空查询列表' },
             status: { type: 'string', enum: ['active', 'terminal', 'all'], description: '可选：列表模式下按状态过滤（active=活跃/待验收，terminal=已结束，all=全部）' },
-            limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：列表模式返回条数上限（默认 15，最大 50）' },
+            limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：列表模式返回条数上限（轻量默认 12，完整默认 15，最大 50；轻量列表受字节预算限制）' },
             compact: { type: 'boolean', description: '可选：是否返回轻量摘要（列表模式默认 true；指定 workOrderId 默认 false 返回完整详情）' },
           },
           required: [],
@@ -3121,7 +3121,7 @@ export class WebAgentHubBridge {
             sessionId: targetSid,
             workOrderId,
             status: args.status,
-            limit: args.limit ?? 15,
+            limit: args.limit ?? (args.compact === false ? 15 : undefined),
             compact: args.compact ?? !workOrderId,
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
