@@ -378,6 +378,82 @@ test('turnPool overflows to ephemeral client when all slots are busy and transpa
   assert.equal(clients[2].resumes.length, 1, 'reconnected client resumes original session');
 });
 
+test('default runner keeps the session warm for 10 minutes and the client for 15 minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { root, clients, runner } = makeSdkFixture(t);
+  await runner.runTurn({
+    sessionId: 'default-ttl', executionMode: 'autopilot', workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' }, prompt: 'hi', onDelta() {},
+  });
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await tick(599_999);
+  assert.equal(clients[0].disconnected.length, 0);
+  await tick(1);
+  assert.equal(clients[0].disconnected.length, 1);
+  assert.equal(runner.getPoolStats().sessionIdleDetaches, 1);
+  await tick(299_999);
+  assert.equal(clients[0].stops, 0);
+  await tick(1);
+  assert.equal(clients[0].stops, 1);
+  assert.equal(runner.getPoolStats().clientIdleRetires, 1);
+});
+
+test('runner clamps the session TTL override to the client TTL override', async (t) => {
+  for (const [key, value] of Object.entries({
+    COPILOT_WORKER_SESSION_IDLE_MS: '200',
+    COPILOT_WORKER_CLIENT_IDLE_MS: '100',
+  })) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { root, clients, runner } = makeSdkFixture(t);
+  await runner.runTurn({
+    sessionId: 'clamped-ttl', executionMode: 'autopilot', workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' }, prompt: 'hi', onDelta() {},
+  });
+  t.mock.timers.tick(99);
+  assert.equal(runner.getPoolStats().warmSessions, 1);
+  t.mock.timers.tick(1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(clients[0].disconnected.length, 1);
+  assert.equal(clients[0].stops, 1);
+  assert.equal(runner.getPoolStats().sessionIdleDetaches, 1);
+  assert.equal(runner.getPoolStats().clientIdleRetires, 1);
+});
+
+test('pool stats distinguish session reuse, client reuse, cold overflow and capacity eviction', async (t) => {
+  const pool = createTurnClientPool({ max: 1, destroyClient: async () => {}, disconnectSession: async () => {} });
+  t.after(() => pool.stop());
+  const warm = { sessionId: 'sid', sessionKey: 'config', session: { disconnect() {} } };
+  const acquire = (poolKey, { sessionId, sessionKey } = {}) =>
+    pool.acquire({ poolKey, sessionId, sessionKey, createClient: () => ({}) });
+
+  const cold = await acquire('first', warm);
+  await cold.release({ healthy: true, warmSession: warm });
+  const exact = await acquire('first', warm);
+  const overflow = await acquire('first', warm);
+  assert.equal(overflow.pooled, false);
+  await overflow.release();
+  await exact.release({ healthy: true, warmSession: warm });
+  const clientOnly = await acquire('first');
+  await clientOnly.release({ healthy: true });
+  const replacement = await acquire('second');
+  await replacement.release({ healthy: true });
+  await pool.invalidateIdle();
+  assert.deepEqual(pool.stats(), {
+    total: 0, live: 0, busy: 0, idle: 0, warmSessions: 0,
+    sessionHits: 1, clientHits: 1, coldStarts: 3, evictions: 1, sessionIdleDetaches: 0, clientIdleRetires: 0,
+  });
+});
+
 test('warm session and pooled client expire on idle TTLs and release immediately on bridge.startDraining()', async (t) => {
   const { root, clients, runner } = makeSdkFixture(t, {
     runnerOptions: { turnSessionIdleMs: 40, turnClientIdleMs: 120 },
@@ -392,7 +468,7 @@ test('warm session and pooled client expire on idle TTLs and release immediately
   };
 
   await runner.runTurn(base);
-  assert.deepEqual(runner.getPoolStats(), { total: 1, live: 1, busy: 0, idle: 1, warmSessions: 1 });
+  assert.equal(runner.getPoolStats().warmSessions, 1);
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(clients[0].disconnected.length, 1, 'warm session must disconnect after sessionIdleMs');
   assert.equal(clients[0].stops, 0, 'client stays warm until clientIdleMs');
@@ -416,6 +492,9 @@ test('warm session and pooled client expire on idle TTLs and release immediately
   assert.equal(drained, true);
   assert.equal(clients2[0].stops, 1, 'startDraining must stop idle pooled clients immediately');
   assert.equal(runner2.getPoolStats().live, 0);
+  assert.equal(runner2.getPoolStats().evictions, 0);
+  assert.equal(runner2.getPoolStats().sessionIdleDetaches, 0);
+  assert.equal(runner2.getPoolStats().clientIdleRetires, 0);
 });
 
 test('bridge emits prepareMs/clientStartMs/sessionOpenMs/persistMs telemetry and caches getWorkspaceTree with miss fallback', async (t) => {

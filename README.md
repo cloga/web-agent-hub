@@ -52,6 +52,17 @@ node scripts/pair-copilot-worker.mjs --hub https://<your-hub> --code <pairingCod
 
 See **[`SETUP_BY_AGENT.md`](SETUP_BY_AGENT.md)** for the full non-interactive runbook (including prerequisites, Free Tier & Storage cost boundaries, smoke checks, and cleanup).
 
+### Copilot SDK turn pool
+
+Worker 0.2.115 keeps up to four SDK clients in the turn pool (`COPILOT_WORKER_TURN_POOL_MAX`).
+Idle sessions detach after 10 minutes (`COPILOT_WORKER_SESSION_IDLE_MS`), while clients
+retire after 15 minutes (`COPILOT_WORKER_CLIENT_IDLE_MS`). A session TTL above the
+client TTL is reduced to the client TTL.
+
+Local `runner.getPoolStats()` counts each lease as a session hit, a client-only hit,
+or a cold start (including overflow). It counts capacity evictions separately from
+idle timer detachments and retirements. These counters are not sent in host heartbeats.
+
 ## Local Verification and PR CI
 
 Attachment names are allocated case-insensitively (`image.png`, `image-2.png`, ...).

@@ -1,17 +1,34 @@
 import { withAbortSignal } from '../../shared/abortable.mjs';
 
+export const DEFAULT_TURN_POOL_MAX = 4;
+export const DEFAULT_TURN_SESSION_IDLE_MS = 600_000;
+export const DEFAULT_TURN_CLIENT_IDLE_MS = 900_000;
+
+function nonNegativeInt(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : fallback;
+}
+
 export function createTurnClientPool({
   destroyClient,
   disconnectSession,
-  clientIdleMs = 300_000,
-  sessionIdleMs = 90_000,
-  max = 4,
+  clientIdleMs = DEFAULT_TURN_CLIENT_IDLE_MS,
+  sessionIdleMs = DEFAULT_TURN_SESSION_IDLE_MS,
+  max = DEFAULT_TURN_POOL_MAX,
   logger = console,
 } = {}) {
-  const safeMax = Number.isFinite(Number(max)) ? Math.max(0, Math.floor(Number(max))) : 4;
-  const safeClientIdleMs = Number.isFinite(Number(clientIdleMs)) ? Math.max(0, Math.floor(Number(clientIdleMs))) : 300_000;
-  const safeSessionIdleMs = Number.isFinite(Number(sessionIdleMs)) ? Math.max(0, Math.floor(Number(sessionIdleMs))) : 90_000;
+  const safeMax = nonNegativeInt(max, DEFAULT_TURN_POOL_MAX);
+  const safeClientIdleMs = nonNegativeInt(clientIdleMs, DEFAULT_TURN_CLIENT_IDLE_MS);
+  const safeSessionIdleMs = Math.min(nonNegativeInt(sessionIdleMs, DEFAULT_TURN_SESSION_IDLE_MS), safeClientIdleMs);
   const entries = new Set();
+  const counts = {
+    sessionHits: 0,
+    clientHits: 0,
+    coldStarts: 0,
+    evictions: 0,
+    sessionIdleDetaches: 0,
+    clientIdleRetires: 0,
+  };
   let stopped = false;
   let draining = false;
 
@@ -121,6 +138,7 @@ export function createTurnClientPool({
           entry.warmSession = stored;
           stored.timer = setTimeout(() => {
             if (!entry.busy && !entry.closing && entry.warmSession === stored) {
+              counts.sessionIdleDetaches += 1;
               void detachWarmSession(entry).then((ok) => {
                 if (!ok && !entry.busy && !entry.closing) void retireEntry(entry, true);
               });
@@ -143,7 +161,10 @@ export function createTurnClientPool({
         }
         if (safeClientIdleMs > 0) {
           entry.clientTimer = setTimeout(() => {
-            if (!entry.busy && !entry.closing) void retireEntry(entry, false);
+            if (!entry.busy && !entry.closing) {
+              counts.clientIdleRetires += 1;
+              void retireEntry(entry, false);
+            }
           }, safeClientIdleMs);
           if (typeof entry.clientTimer.unref === 'function') entry.clientTimer.unref();
         } else {
@@ -168,8 +189,13 @@ export function createTurnClientPool({
 
   return {
     async acquire({ poolKey, sessionId = '', sessionKey = '', createClient, signal } = {}) {
+      const createColdHandle = () => {
+        const handle = createClient();
+        counts.coldStarts += 1;
+        return handle;
+      };
       if (stopped || draining || !poolKey || safeMax <= 0 || signal?.aborted) {
-        return createEphemeralLease(createClient());
+        return createEphemeralLease(createColdHandle());
       }
 
       // Priority 1: idle entry with matching poolKey AND matching warm session
@@ -185,6 +211,7 @@ export function createTurnClientPool({
           exact.busy = true;
           exact.lastUsedAt = Date.now();
           await detachDuplicateWarmSessions(sessionId, exact);
+          counts.sessionHits += 1;
           return makePooledLease(exact, { clientReused: true, sessionReused: true, warmSession: ws });
         }
       }
@@ -193,7 +220,7 @@ export function createTurnClientPool({
       if (sessionId) {
         await withAbortSignal(() => detachDuplicateWarmSessions(sessionId), signal);
         signal?.throwIfAborted();
-        if (stopped || draining) return createEphemeralLease(createClient());
+        if (stopped || draining) return createEphemeralLease(createColdHandle());
       }
 
       // Priority 2: idle entry with matching poolKey (prefer one without another session's warm cache)
@@ -213,11 +240,12 @@ export function createTurnClientPool({
           detachOk = await withAbortSignal(() => detachWarmSession(candidate), signal).catch(() => false);
         }
         if (detachOk && !candidate.closing && !stopped && !draining && !signal?.aborted) {
+          counts.clientHits += 1;
           return makePooledLease(candidate, { clientReused: true, sessionReused: false, warmSession: null });
         }
         void retireEntry(candidate, true);
         signal?.throwIfAborted();
-        if (stopped || draining) return createEphemeralLease(createClient());
+        if (stopped || draining) return createEphemeralLease(createColdHandle());
       }
 
       // Priority 3: allocate a new pooled slot (evict oldest idle entry if at capacity; overflow to ephemeral if all busy)
@@ -225,14 +253,15 @@ export function createTurnClientPool({
       if (live.length >= safeMax) {
         const idleAny = live.filter((e) => !e.busy).sort((a, b) => a.lastUsedAt - b.lastUsedAt);
         if (!idleAny.length || entries.size >= safeMax * 2) {
-          return createEphemeralLease(createClient());
+          return createEphemeralLease(createColdHandle());
         }
+        counts.evictions += 1;
         void retireEntry(idleAny[0], false);
       }
 
       const entry = {
         key: poolKey,
-        handle: createClient(),
+        handle: createColdHandle(),
         busy: true,
         closing: null,
         detaching: null,
@@ -294,7 +323,7 @@ export function createTurnClientPool({
         if (entry.busy) busy += 1;
         if (entry.warmSession) warmSessions += 1;
       }
-      return { total: entries.size, live, busy, idle: live - busy, warmSessions };
+      return { total: entries.size, live, busy, idle: live - busy, warmSessions, ...counts };
     },
   };
 }
