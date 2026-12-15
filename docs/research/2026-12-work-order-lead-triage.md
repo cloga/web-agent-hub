@@ -44,11 +44,15 @@ orchestrator, new table, and generic failure-to-alert fallback are out of scope.
 follow-up on the replacement through the normal `nextGoal` / `dedupeKey`
 contract. The same source recovery lease must still own the reservation, the
 realtime send, and the archive mutation. Immediately before publishing, an
-ETag-conditional write confirms the lease on the source row. If a stop has
-already committed, the stale snapshot cannot authorize the send. A polling
-host may only claim the initial turn after the source records the exact
-replacement. `api/test/super-master-verifier.test.js` exercises real creation
-and deterministic stop races at enqueue, routing, lease confirmation, and archival.
+ETag-conditional write binds the replacement order, host, execution session,
+and turn on the source row. Stopping the source also stops its reserved or
+bound replacement, removes the pending turn, and sends `turn.cancel`.
+Dispatch checks the replacement before publishing and checks both orders
+afterward. If a stop raced the POST, dispatch sends another cancel for the
+same turn and does not archive the source. A polling host may only claim the
+initial turn after the source is superseded by the exact replacement.
+`api/test/super-master-verifier.test.js` exercises the stop races before and
+after the binding commits, including a cancel overtaken by an in-flight start.
 
 ## Appends after acceptance
 

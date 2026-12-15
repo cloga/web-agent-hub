@@ -409,10 +409,17 @@ for (const [adapterType, boundary] of [['copilot-cli', 'enqueue'], ['dsh', 'tran
       const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
       assert.ok(source.triageWakeLeaseToken);
       assert.ok(source.continuationReservation);
-      assert.equal((await f.stop()).status, 200);
       const pending = await f.store.listPendingTurns('reviewer');
-      assert.equal(pending.length, 1, 'Exercise the pending row before the sender resumes');
+      assert.equal(pending.length, 1, 'Stop must race a real pending row');
+      assert.equal((await f.stop()).status, 200);
+      assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+      // A poll that read the row before stop must also reject it.
       assert.deepEqual(await sessionQueue.filterQueuePendingTurns(f.store, pending), []);
+      const { replacement } = source.continuationReservation;
+      const child = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      assert.ok(child.stoppedAt);
+      assert.equal(child.verificationStatus, 'stopped');
+      assert.ok(f.network.some(({ envelope }) => envelope.type === 'turn.cancel' && envelope.turnId === pending[0].turnId));
       stopped = true;
     };
     if (boundary === 'enqueue') {
@@ -478,24 +485,77 @@ test('Path B: stop invalidates the source snapshot already read for transport co
   assert.equal(Boolean(workOrder.supersededBy || workOrder.archivedAt), false);
 });
 
-test('Path B: a stop after transport starts still prevents source archival', async (t) => {
-  const f = await hostRestartPathB(t, 'copilot-cli');
-  const send = globalThis.fetch;
-  let stopped = false;
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    const response = await send(url, options);
-    if (JSON.parse(options.body).type === 'turn.start') {
+for (const [adapterType, boundary, expected] of [
+  ['copilot-cli', 'after the source ETag commit, before POST', ['turn.cancel']],
+  ['dsh', 'with the POST in flight, before it reaches the host', ['turn.cancel', 'turn.start', 'turn.cancel']],
+  ['copilot-cli', 'after the host receives the POST', ['turn.start', 'turn.cancel', 'turn.cancel']],
+]) {
+  test(`Path B: ${adapterType} stop ${boundary} leaves no live recovery turn or archive`, async (t) => {
+    const f = await hostRestartPathB(t, adapterType, { withFollowup: true });
+    const mutate = f.store.mutateWorkOrder.bind(f.store);
+    const send = globalThis.fetch;
+    let binding, publishedBinding;
+    const stop = async () => {
+      const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+      const { replacement } = source.continuationReservation;
+      const child = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      const { hostId, execSessionId, turnId } = child.nodes.reviewer;
+      binding = { ...replacement, hostId, execSessionId, turnId };
+      publishedBinding = source.hostRestartReplacement;
+      assert.ok(await f.store.getPendingTurn(hostId, turnId));
       assert.equal((await f.stop()).status, 200);
-      stopped = true;
+      const stoppedChild = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      assert.equal(stoppedChild.verificationStatus, 'stopped', 'stop_task itself must stop the replacement');
+      assert.equal(stoppedChild.followupHook.status, 'cancelled');
+      assert.equal(await f.store.getPendingTurn(hostId, turnId), null);
+    };
+    if (expected.length === 1) {
+      t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+        const [roomId, workOrderId] = args;
+        const outcome = await mutate(...args);
+        // Pause after the store commits, but before dispatch receives the successful CAS result.
+        if (!binding && roomId === f.source.roomId && workOrderId === f.source.workOrderId
+          && outcome.result === true && outcome.workOrder.continuationReservation) {
+          assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start'), false);
+          await stop();
+        }
+        return outcome;
+      });
+    } else {
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (JSON.parse(options.body).type !== 'turn.start') return send(url, options);
+        if (expected[0] === 'turn.cancel') await stop();
+        const response = await send(url, options);
+        if (expected[0] === 'turn.start') await stop();
+        return response;
+      });
     }
-    return response;
+
+    await f.recover();
+    assert.ok(binding, 'Stop must run at the selected transport boundary');
+    assert.deepEqual(publishedBinding, binding);
+    const { roomId, workOrderId, hostId, execSessionId, turnId } = binding;
+    const commands = f.network.filter(({ envelope }) => envelope.turnId === turnId);
+    assert.deepEqual(commands.map(({ envelope }) => envelope.type), expected);
+    for (const { url, envelope } of commands) {
+      assert.match(url, /\/groups\/host%3Areviewer\/:send\?/);
+      assert.equal(envelope.hostId, hostId);
+      assert.equal(envelope.sessionId, execSessionId);
+      if (envelope.type === 'turn.cancel') assert.equal(envelope.payload.workOrderId, workOrderId);
+    }
+    const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    assert.ok(source.stoppedAt);
+    assert.equal(source.verificationStatus, 'stopped');
+    assert.equal(source.supersededBy, undefined);
+    assert.equal(source.archivedAt, undefined);
+    const child = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.ok(child.stoppedAt);
+    assert.equal(child.verificationStatus, 'stopped');
+    assert.equal(child.automationDispatchComplete, undefined);
+    assert.deepEqual(await f.store.listPendingTurns(hostId), []);
+    assert.equal((await f.store.getSession(execSessionId)).queueActiveTurns?.[turnId], undefined);
   });
-  const { workOrder } = await f.recover();
-  assert.equal(stopped, true);
-  assert.equal(workOrder.verificationStatus, 'stopped');
-  assert.equal(Boolean(workOrder.supersededBy || workOrder.archivedAt), false);
-  assert.deepEqual(await sessionQueue.filterQueuePendingTurns(f.store, await f.store.listPendingTurns('reviewer')), []);
-});
+}
 
 for (const boundary of ['append', 'enqueue']) {
     test(`stop racing automatic rework ${boundary} prevents a new turn and pending delivery`, async (t) => {

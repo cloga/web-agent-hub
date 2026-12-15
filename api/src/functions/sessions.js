@@ -5423,9 +5423,11 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     params: { sessionId: ownerSession.sessionId }, json: async () => ({ ...body, explicitApproval: false }),
   }, { automaticActor: actor, recoveryLease, store });
   const order = response.jsonBody?.workOrder;
-  if (response.status >= 400 || !order || order.automationDispatchComplete) return response;
+  if (response.status >= 400 || !order) return response;
   const meta = order.automationMeta;
   const hostRestart = meta?.kind === HOST_RESTART_CONTINUATION;
+  if (hostRestart && isWorkOrderStopped(order)) return continuationRevokedResponse(true);
+  if (order.automationDispatchComplete) return response;
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const infos = buildParticipantInfos(order.targetHostIds, hostMap, nodeMap, ownerSession.participantConfigs, {
     projectRepo: order.configSnapshot?.projectRepo, member,
@@ -5457,6 +5459,27 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.
   for (const node of Object.values(order.nodes || {})) {
     if (node.status !== 'running' || !node.execSessionId || !node.turnId) continue;
+    const binding = {
+      roomId: order.roomId, workOrderId: order.workOrderId,
+      hostId: node.hostId, execSessionId: node.execSessionId, turnId: node.turnId,
+    };
+    const readReplacement = () => store.getWorkOrder(order.roomId, order.workOrderId);
+    const reconcileStoppedRestart = async (mayHaveSent) => {
+      const sourceRef = order.continuationOf;
+      const [source, replacement] = await Promise.all([
+        store.getWorkOrder(sourceRef.roomId, sourceRef.workOrderId), readReplacement(),
+      ]);
+      if (source && !isWorkOrderStopped(source) && replacement && !isWorkOrderStopped(replacement)) return false;
+      if (replacement && !isWorkOrderStopped(replacement)) {
+        await stopWorkOrder(store, binding, source?.stoppedAt || new Date().toISOString(), sourceRef);
+      } else if (mayHaveSent) {
+        // A cancel sent by stop can arrive before an in-flight start.
+        await cancelWorkOrderTurn(store, node, order.workOrderId, true);
+      } else {
+        await clearWorkOrderTurnDispatch(store, node);
+      }
+      return true;
+    };
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
       const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
       if (!await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
@@ -5465,18 +5488,18 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         const { roomId, workOrderId } = order.continuationOf;
         const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
         if (!confirmLease) return ownsLease(await store.getWorkOrder(roomId, workOrderId));
-        // Confirm on the same row that stop updates, without changing the lease or reservation.
+        // Publish the exact cancellation target on the row that stop updates.
         const { result } = await store.mutateWorkOrder(roomId, workOrderId, (source) =>
-          ownsLease(source) ? { patch: {}, result: true } : { abort: true });
-        return result === true;
+          ownsLease(source) ? { patch: { hostRestartReplacement: binding }, result: true } : { abort: true });
+        const replacement = result && await readReplacement();
+        return Boolean(replacement && !isWorkOrderStopped(replacement));
       }
       return meta?.kind !== LEAD_TRIAGE_CONTINUATION || leadContinuationAuthorized(store, meta, node.hostId, order);
     } : undefined;
-    const revoked = async () => {
-      if (hostRestart) await authorizeWorkOrderTurnDispatch(store, order.continuationOf, node, () => true);
+    if (authorizeDispatch && !await authorizeDispatch()) {
+      if (hostRestart) await reconcileStoppedRestart(false);
       return continuationRevokedResponse(hostRestart);
-    };
-    if (authorizeDispatch && !await authorizeDispatch()) return revoked();
+    }
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
     const snapshot = order.configSnapshot.nodes[node.hostId];
@@ -5486,7 +5509,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       role: 'user', content: prompt, senderType: 'member', senderId: member.memberId,
       senderName: member.displayName || member.memberId,
     });
-    const delivered = await dispatchTurnStartReliably(store, node.hostId, buildEnvelope(EVENT_TYPES.TURN_START, {
+    const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       prompt, attachments: [], ...(snapshot.model ? { model: snapshot.model } : {}),
       ...(snapshot.workspacePath ? { workspacePath: snapshot.workspacePath } : {}),
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
@@ -5499,17 +5522,22 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         memberId: member.memberId, displayName: member.displayName, role: member.role,
         workspaceKey: member.workspaceKey, approvalPolicy: member.approvalPolicy, systemPromptHint: member.systemPromptHint,
       },
-    }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) }),
-    {
-      requireDurability: true,
-      authorizeDispatch,
-      ...(hostRestart && authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
-    });
-    if (authorizeDispatch && delivered.reason === 'already_delivered') return revoked();
+    }, { sessionId: node.execSessionId, turnId: node.turnId, hostId: node.hostId, sessionGroup: sessionGroup(node.execSessionId) });
+    let delivered, stopped;
+    try {
+      delivered = await dispatchTurnStartReliably(store, node.hostId, envelope, {
+        requireDurability: true,
+        authorizeDispatch,
+        ...(hostRestart && authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
+      });
+    } finally {
+      if (hostRestart) stopped = await reconcileStoppedRestart(delivered?.reason !== 'already_delivered');
+    }
+    if (stopped || (authorizeDispatch && delivered.reason === 'already_delivered')) return continuationRevokedResponse(hostRestart);
   }
-  const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({
-    patch: { automationDispatchComplete: true },
-  }));
+  const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) =>
+    hostRestart && isWorkOrderStopped(latest) ? { abort: true } : { patch: { automationDispatchComplete: true } });
+  if (hostRestart && (!marked.workOrder || isWorkOrderStopped(marked.workOrder))) return continuationRevokedResponse(true);
   response.jsonBody.workOrder = marked.workOrder;
   return response;
 }
@@ -6450,9 +6478,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   };
 }
 
-async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurrent) {
-  const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
-  if (latest && !latest.stoppedAt && latest.verificationStatus !== 'stopped' && isCurrent(latest)) return true;
+const isWorkOrderStopped = (order) => Boolean(order?.stoppedAt || order?.verificationStatus === 'stopped');
+
+async function clearWorkOrderTurnDispatch(store, target) {
   await store.ackPendingTurn(target.hostId, target.turnId);
   await store.mutateSession(target.execSessionId, (session) => {
     if (session.queueActiveTurns?.[target.turnId]?.hostId !== target.hostId) return { abort: true };
@@ -6460,6 +6488,12 @@ async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurren
     delete active[target.turnId];
     return { patch: { queueActiveTurns: active } };
   });
+}
+
+async function authorizeWorkOrderTurnDispatch(store, workOrder, target, isCurrent) {
+  const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  if (latest && !isWorkOrderStopped(latest) && isCurrent(latest)) return true;
+  await clearWorkOrderTurnDispatch(store, target);
   return false;
 }
 
@@ -6627,10 +6661,49 @@ async function handleStopWorkOrder(request) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
 
-  const nowIso = new Date().toISOString();
-  const cancelled = [];
-  const cancelTargets = [];
-  const { workOrder: updatedWo } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const { workOrder: updatedWo, cancelled } = await stopWorkOrder(store, existing, new Date().toISOString());
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      stopped: true,
+      immediate: true,
+      workOrderId,
+      workOrder: updatedWo || existing,
+      cancelled,
+    },
+  };
+}
+
+async function cancelWorkOrderTurn(store, item, workOrderId, clearPending) {
+  const cancel = sendToGroup({
+    group: hostGroup(item.hostId),
+    message: buildEnvelope(
+      EVENT_TYPES.TURN_CANCEL,
+      { reason: 'work_order_stop', workOrderId },
+      { sessionId: item.execSessionId, turnId: item.turnId, hostId: item.hostId },
+    ),
+  }).catch((error) => ({ sent: false, error: error.message })).then((delivery) => {
+    if (!delivery.sent) {
+      console.error('[work-order] Stop cancel delivery failed.', item.execSessionId, delivery.error || delivery.reason || delivery.status);
+    }
+  });
+  try {
+    if (clearPending) await clearWorkOrderTurnDispatch(store, item);
+  } finally {
+    await cancel;
+  }
+}
+
+async function stopWorkOrder(store, ref, nowIso, recoverySource) {
+  const { roomId: sessionId, workOrderId } = ref;
+  const { workOrder: updatedWo, result } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+    if (recoverySource && (latest.automationMeta?.kind !== HOST_RESTART_CONTINUATION
+      || !sameOrder(latest.continuationOf, recoverySource))) return { abort: true };
+    const cancelTargets = [];
+    if (recoverySource && ref.hostId && ref.execSessionId && ref.turnId) {
+      cancelTargets.push({ hostId: ref.hostId, execSessionId: ref.execSessionId, turnId: ref.turnId });
+    }
     const nextNodes = { ...(latest.nodes || {}) };
     const nextAppends = Array.isArray(latest.appends) ? latest.appends.map((a) => ({ ...a })) : [];
     const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nextNodes);
@@ -6638,7 +6711,7 @@ async function handleStopWorkOrder(request) {
     for (const hid of targetIds) {
       const n = nextNodes[hid];
       if (!n) continue;
-      if (n.execSessionId && n.turnId && n.status === WORK_ORDER_NODE_STATUSES.RUNNING) {
+      if (n.execSessionId && n.turnId && (n.status === WORK_ORDER_NODE_STATUSES.RUNNING || (recoverySource && !ref.hostId))) {
         cancelTargets.push({ hostId: hid, execSessionId: n.execSessionId, turnId: n.turnId });
       }
       if (n.status === WORK_ORDER_NODE_STATUSES.RUNNING) {
@@ -6701,6 +6774,9 @@ async function handleStopWorkOrder(request) {
         };
       }
     }
+    const reservation = latest.continuationReservation;
+    const replacement = latest.hostRestartReplacement
+      || (reservation?.key?.startsWith(`${HOST_RESTART_CONTINUATION}:`) ? reservation.replacement : null);
     return {
       patch: {
         nodes: nextNodes,
@@ -6713,6 +6789,7 @@ async function handleStopWorkOrder(request) {
         triageWakeLeaseToken: '',
         triageParentHandbackLeaseUntil: 0,
         ...revokedContinuations,
+        ...(replacement ? { hostRestartReplacement: replacement } : {}),
         continuationReservation: null,
         continuationDispatchPending: false,
         continuationDispatchLease: null,
@@ -6722,10 +6799,17 @@ async function handleStopWorkOrder(request) {
         verificationReworkPending: false,
         verificationAutoRestartPending: false,
       },
-      result: { stopped: true },
+      result: { cancelTargets, replacement },
     };
   });
 
+  const cancelled = [];
+  if (!result) return { workOrder: updatedWo, cancelled };
+  if (result.replacement) {
+    // Keep the binding after clearing the reservation so a repeated stop can retry child cleanup.
+    const child = await stopWorkOrder(store, result.replacement, nowIso, updatedWo);
+    cancelled.push(...child.cancelled);
+  }
   if (updatedWo?.verifierSessionId) {
     await store.updateSession(updatedWo.verifierSessionId, { hidden: true, archivedAt: nowIso });
     await store.deletePendingTurnsForSession(updatedWo.verifierHostId, updatedWo.verifierSessionId);
@@ -6737,18 +6821,11 @@ async function handleStopWorkOrder(request) {
 
   // Deduplicate cancel signals and send immediately (never queued)
   const seenCancel = new Set();
-  for (const item of cancelTargets) {
+  for (const item of result.cancelTargets) {
     const key = `${item.hostId}:${item.execSessionId}:${item.turnId}`;
     if (seenCancel.has(key)) continue;
     seenCancel.add(key);
-    await sendToGroup({
-      group: hostGroup(item.hostId),
-      message: buildEnvelope(
-        EVENT_TYPES.TURN_CANCEL,
-        { reason: 'work_order_stop', workOrderId },
-        { sessionId: item.execSessionId, turnId: item.turnId, hostId: item.hostId },
-      ),
-    }).catch((error) => console.error('[work-order] Stop cancel delivery failed.', item.execSessionId, error.message));
+    await cancelWorkOrderTurn(store, item, workOrderId, updatedWo.automationMeta?.kind === HOST_RESTART_CONTINUATION);
     cancelled.push(item);
   }
 
@@ -6763,17 +6840,7 @@ async function handleStopWorkOrder(request) {
     }).catch(() => {});
   }
 
-  return {
-    status: 200,
-    headers: { 'Cache-Control': 'no-store' },
-    jsonBody: {
-      stopped: true,
-      immediate: true,
-      workOrderId,
-      workOrder: updatedWo || existing,
-      cancelled,
-    },
-  };
+  return { workOrder: updatedWo, cancelled };
 }
 
 async function handleGetWorkOrderFollowup(request) {
