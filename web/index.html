@@ -8,6 +8,7 @@
     <title>Web Agent Hub</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/pr-metrics.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -1198,6 +1199,7 @@
           </div>
         </div>
         <div class="sm-modal-body">
+          <section id="sm-pr-metrics-strip" class="pr-metrics-strip" aria-label="PR 交付耗时监控"></section>
           <form id="sm-ledger-issue-search" class="ledger-issue-controls">
             <input id="sm-ledger-issue-query" type="text" aria-label="按 GitHub Issue 反查" placeholder="owner/repo#123"
               maxlength="170" autocomplete="off" autocapitalize="none" spellcheck="false" required />
@@ -1357,6 +1359,7 @@
     <script src="/github-auth.js" defer></script>
     <script src="/decision-inbox.js" defer></script>
     <script src="/ledger-issue.js" defer></script>
+    <script src="/pr-metrics.js" defer></script>
     <script src="/super-master-source-failure.js" defer></script>
     <script src="/i18n.js" defer></script>
     <script src="/app.js" defer></script>

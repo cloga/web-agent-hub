@@ -1,10 +1,11 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
-const { bindWorkOrderTurn, findStoredAppendReceipt, getMainReceipt, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
+const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
-const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
+const { HOST_RESTART_CONTINUATION, appendOrphanReason } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
@@ -39,22 +40,104 @@ const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } 
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
-const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
-const RECENT_SESSION_WINDOW_MS = ORPHAN_GRACE_MS + 5 * 60 * 1000;
+const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
+const GLOBAL_OUTBOX_SWEEP_LIMIT = 500;
 const recoveryHousekeepingState = new WeakMap();
 
 function getRecoveryHousekeeping(store) {
   let state = recoveryHousekeepingState.get(store);
   if (!state) {
     state = {
-      lastBlobCleanupAt: -Infinity,
-      blobCleanupInFlight: false,
-      lastHostStaleSweepAt: new Map(),
+      nextGlobalOutboxCleanupAt: -Infinity,
+      globalOutboxCleanupInFlight: false,
     };
     recoveryHousekeepingState.set(store, state);
   }
   return state;
+}
+
+async function runGlobalOutboxCleanup(store, now, { forceBlobCleanup = false, forceStaleSweep = false } = {}) {
+  const housekeeping = getRecoveryHousekeeping(store);
+  const forced = Boolean(forceBlobCleanup || forceStaleSweep);
+  const localDue = forced
+    || (!housekeeping.globalOutboxCleanupInFlight && now >= housekeeping.nextGlobalOutboxCleanupAt);
+  if (!localDue) return;
+
+  const prevInFlight = housekeeping.globalOutboxCleanupInFlight;
+  if (!forced) housekeeping.globalOutboxCleanupInFlight = true;
+  let claimedLeaseUntil = null;
+  try {
+    if (!forced && typeof store.claimQueueOutboxCleanup === 'function') {
+      const leaseUntil = now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS;
+      const claim = await store.claimQueueOutboxCleanup(now, leaseUntil);
+      if (!claim?.claimed) {
+        if (Number.isFinite(claim?.notBefore) && claim.notBefore > now) {
+          housekeeping.nextGlobalOutboxCleanupAt = Math.max(housekeeping.nextGlobalOutboxCleanupAt, claim.notBefore);
+        }
+        return;
+      }
+      claimedLeaseUntil = leaseUntil;
+    }
+
+    const before = now - ORPHAN_GRACE_MS;
+    let allSucceeded = true;
+
+    if ((!forced || forceStaleSweep) && typeof store.listAllQueueOutboxes === 'function') {
+      try {
+        const rows = await store.listAllQueueOutboxes({ limit: GLOBAL_OUTBOX_SWEEP_LIMIT });
+        const agedSessionIds = new Set();
+        for (const row of rows) {
+          if (row?.sessionId && Date.parse(row.createdAt) < before) agedSessionIds.add(row.sessionId);
+        }
+        for (const sid of agedSessionIds) {
+          try {
+            await serviceFor(store).cleanupOutboxes(sid, { now });
+          } catch (error) {
+            allSucceeded = false;
+            console.error('[session.queue] Global stale outbox row cleanup failed.', sid, error.message);
+          }
+        }
+      } catch (error) {
+        allSucceeded = false;
+        console.error('[session.queue] Global stale outbox scan failed; will retry after lease.', error.message);
+      }
+    }
+
+    if (!forced || forceBlobCleanup) {
+      try {
+        await store.cleanupQueueOutboxBlobs('', before);
+      } catch (error) {
+        allSucceeded = false;
+        console.error('[session.queue] Abandoned payload Blob cleanup failed; will retry after lease.', error.message);
+      }
+    }
+
+    if (allSucceeded) {
+      const nextAt = now + GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS;
+      if (claimedLeaseUntil !== null && typeof store.finishQueueOutboxCleanup === 'function') {
+        await store.finishQueueOutboxCleanup(claimedLeaseUntil, nextAt);
+      }
+      if (!forced) {
+        housekeeping.nextGlobalOutboxCleanupAt = Math.max(housekeeping.nextGlobalOutboxCleanupAt, nextAt);
+      }
+    } else if (!forced) {
+      housekeeping.nextGlobalOutboxCleanupAt = Math.max(
+        housekeeping.nextGlobalOutboxCleanupAt,
+        claimedLeaseUntil ?? (now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS),
+      );
+    }
+  } catch (error) {
+    console.error('[session.queue] Global outbox cleanup lease check failed; heartbeat continues.', error.message);
+    if (!forced) {
+      housekeeping.nextGlobalOutboxCleanupAt = Math.max(
+        housekeeping.nextGlobalOutboxCleanupAt,
+        now + GLOBAL_OUTBOX_CLEANUP_LEASE_MS,
+      );
+    }
+  } finally {
+    if (!forced) housekeeping.globalOutboxCleanupInFlight = prevInFlight;
+  }
 }
 
 async function publishQueuePressure(session, turnId, hostId) {
@@ -99,6 +182,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   const { canAccessContinuation } = require('../lib/workOrderContinuation');
   let triageOrder = null;
   let workOrder = null;
+  const appendId = envelope?.payload?.workOrderAppendId;
   if (session.sessionRole === LEAD_TRIAGE_ROLE) {
     if (session.archivedAt || !session.isSuperMaster || envelope?.turnId !== `t_${session.sessionId}`
       || envelope?.payload?.executionMode !== 'readonly' || envelope.payload.autoApprove !== false
@@ -128,6 +212,22 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!member) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  // Some older rework execution sessions lack backlink fields. In that case,
+  // require the envelope to match an actual append in the referenced ledger.
+  const appendOrder = workOrder || (appendId && targetHostId && envelope.payload.workOrderRoomId
+    && envelope.payload.workOrderId && await store.getWorkOrder(envelope.payload.workOrderRoomId, envelope.payload.workOrderId));
+  const append = appendOrder && findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId);
+  if (append || appendId) {
+    if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)
+      || ((append.requestedBy?.memberId || append.orphanRecoveryAttempts)
+        && append.requestedBy?.memberId !== member.memberId)
+      || (append.orphanRecoveryAttempts && (!canRecoverRunningAppend(workOrder)
+        || session.workOrderId !== workOrder.workOrderId || session.workOrderRoomId !== workOrder.roomId))) return null;
+    const room = await store.getSession(appendOrder.roomId);
+    if (!room || room.archivedAt || (room.kind !== 'room' && !room.isSuperMaster)
+      || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
+      || await isReadonlyWatchSession(store, room)) return null;
+  }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
     const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);
     if (!isLeadTriageHandbackMessage(source)) return null;
@@ -370,7 +470,7 @@ async function filterQueuePendingTurns(store, records) {
         const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
         const permitted = (currentRef || currentActive || restored) && !currentRef?.deniedAt
           && !current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt && await resolveQueueMember(store,
-          currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
+          currentRef?.memberId || bound.envelope?.payload?.member?.memberId, current, record.hostId, bound.envelope, liveVerifier)
           && (!steeredBy || await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope));
         if (restored) {
           if (permitted && await findWakeReceipt(store, record.sessionId, record.turnId, record.envelope.payload.sourceMessageId)) {
@@ -626,20 +726,7 @@ async function recoverHostQueues(store, hostId, {
   forceBlobCleanup = false,
   forceStaleSweep = false,
 } = {}) {
-  const housekeeping = getRecoveryHousekeeping(store);
-  const blobCleanupDue = forceBlobCleanup
-    || (!housekeeping.blobCleanupInFlight && (now - housekeeping.lastBlobCleanupAt) >= GLOBAL_BLOB_CLEANUP_INTERVAL_MS);
-  if (blobCleanupDue) {
-    housekeeping.blobCleanupInFlight = true;
-    try {
-      await store.cleanupQueueOutboxBlobs('', now - ORPHAN_GRACE_MS);
-      housekeeping.lastBlobCleanupAt = now;
-    } catch (error) {
-      console.error('[session.queue] Abandoned payload Blob cleanup failed; heartbeat will retry.', error.message);
-    } finally {
-      housekeeping.blobCleanupInFlight = false;
-    }
-  }
+  await runGlobalOutboxCleanup(store, now, { forceBlobCleanup, forceStaleSweep });
   const activeSessionSet = activeSessionIds instanceof Set
     ? activeSessionIds
     : (Array.isArray(activeSessionIds) ? new Set(activeSessionIds.filter(Boolean).map(String)) : null);
@@ -647,11 +734,8 @@ async function recoverHostQueues(store, hostId, {
     ? activeTurnIds
     : (Array.isArray(activeTurnIds) ? new Set(activeTurnIds.filter(Boolean).map(String)) : null);
   const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
-  const lastHostSweepAt = housekeeping.lastHostStaleSweepAt.get(hostId) ?? -Infinity;
-  const shouldSweepStaleSessions = forceStaleSweep
-    || (now - lastHostSweepAt) >= STALE_OUTBOX_SWEEP_INTERVAL_MS;
+  const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
-  let sweptStaleSessions = true;
   for (const session of sessions) {
     if (isOrdinarySuperMaster(session) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
@@ -667,11 +751,9 @@ async function recoverHostQueues(store, hostId, {
       || session.queueDispatch?.outboxId
       || Object.keys(session.queueActiveTurns || {}).length,
     );
-    const updatedMs = session.updatedAt ? Date.parse(session.updatedAt) : NaN;
-    const isRecentSession = !Number.isFinite(updatedMs) || (now - updatedMs) <= RECENT_SESSION_WINDOW_MS;
-    if (!hasQueueState && !isRecentSession && !shouldSweepStaleSessions) continue;
+    if (!hasQueueState && !legacyPerSessionSweep) continue;
     try {
-      await serviceFor(store).cleanupOutboxes(session.sessionId);
+      await serviceFor(store).cleanupOutboxes(session.sessionId, { now });
       if (hasQueueState) {
         if (session.kind !== 'room' && session.hostId === hostId) {
           const hasForeignActive = Object.values(session.queueActiveTurns || {}).some((turn) => turn?.hostId !== hostId);
@@ -857,6 +939,26 @@ async function recoverHostQueues(store, hostId, {
             && !sessionListedActive;
           const stalePastHardLimit = !turn.followupWakeTurnId && Number.isFinite(turnTs)
             && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
+          if (workOrderExecution && (idleConfirmed || hostRestartedPastDrain || stalePastHardLimit
+            || (activeTurnSet && !incompleteActivity))) {
+            const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+            const append = findBoundAppend(order, hostId, session.sessionId, turnId);
+            if (isActiveAppend(append) && !append.backgroundWait) {
+              // Retire only the stale queue registration. The append ledger owns replay and its retry budget.
+              if (!incompleteActivity && appendOrphanReason(append, await store.getHost(hostId), now)) {
+                await store.mutateSession(session.sessionId, async (latest) => {
+                  const current = latest.queueActiveTurns?.[turnId];
+                  if (latest.archivedAt || latest.hostId !== hostId || !isDeepStrictEqual(current, turn)
+                    || latest.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === turnId)
+                    || await store.getPendingTurn(hostId, turnId)
+                    || await findStoredAppendReceipt(store, order, append)) return { abort: true };
+                  const { [turnId]: retired, ...queueActiveTurns } = latest.queueActiveTurns;
+                  return { patch: { queueActiveTurns } };
+                });
+              }
+              continue;
+            }
+          }
           if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
           if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
             const observedMs = Date.parse(turn.idleObservedAt || '');
@@ -956,12 +1058,8 @@ async function recoverHostQueues(store, hostId, {
         await drainSessionQueue(store, session.sessionId, { now });
       }
     } catch (error) {
-      sweptStaleSessions = false;
       console.error('[session.queue] Host heartbeat recovery failed.', session.sessionId, error.message);
     }
-  }
-  if (shouldSweepStaleSessions && sweptStaleSessions) {
-    housekeeping.lastHostStaleSweepAt.set(hostId, now);
   }
 }
 

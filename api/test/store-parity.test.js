@@ -59,6 +59,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
     listEntities({ queryOptions, abortSignal } = {}) {
       const filter = String(queryOptions?.filter || '');
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
+      const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
+      const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
       const after = /RowKey gt '([^']*)'/.exec(filter);
@@ -68,6 +70,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
         for (const row of candidates) {
           abortSignal?.throwIfAborted();
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
+          if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
+          if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
           if (after && row.rowKey <= after[1]) continue;
@@ -620,6 +624,7 @@ test('ledger projections keep a missing merge receipt in flight even when the or
 });
 
 async function startEvidenceOrder(store, { append = false } = {}) {
+  await store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room', participants: ['worker'] });
   await store.createSession({
     sessionId: 'execution', memberId: 'owner', hostId: 'worker',
     workOrderId: 'evidence', workOrderRoomId: 'room',
@@ -1281,6 +1286,7 @@ for (const { name, create } of STORE_FACTORIES) {
       busy: false,
       activeTurnsCount: 0,
       queuedTurnsCount: 1,
+      activeTurnIds: ['t_queued'],
       version: RECOMMENDED_ADAPTER_VERSIONS['copilot-cli'],
       machine: 'win-box',
       startedAt: '2026-12-14T10:00:00.000Z',
@@ -1337,6 +1343,7 @@ for (const { name, create } of STORE_FACTORIES) {
     for (const record of [written, fetched, listed[0]]) {
       assert.equal(record.hostId, 'parity-host-1');
       assert.equal(record.adapterType, 'copilot-cli');
+      assert.deepEqual(record.activeTurnIds, ['t_queued']);
       assert.equal(record.version, RECOMMENDED_ADAPTER_VERSIONS['copilot-cli']);
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,
@@ -1499,7 +1506,8 @@ for (const { name, create } of STORE_FACTORIES) {
       prompt: 'Implement parity contract',
       acceptanceCriteria: ['Store parity passes', 'No field loss'],
       dispatchedBySuperMasterSessionId: 'sm_wo_room',
-      verificationStrategy: 'hub_unified_premerge',
+      verificationStrategy: 'legacy_dual',
+      verificationFallbackReason: 'premerge_repo_unconfigured',
       verificationStatus: 'pending_delivery',
       status: 'running',
       targetHostIds: ['parity-host-1'],
@@ -1514,7 +1522,8 @@ for (const { name, create } of STORE_FACTORIES) {
     });
 
     assert.equal(created.workOrderId, 'wo_parity_1');
-    assert.equal(created.verificationStrategy, 'hub_unified_premerge');
+    assert.equal(created.verificationStrategy, 'legacy_dual');
+    assert.equal(created.verificationFallbackReason, 'premerge_repo_unconfigured');
 
     const mutated = await store.mutateWorkOrder('sm_wo_room', 'wo_parity_1', (latest) => ({
       patch: {
@@ -1538,7 +1547,10 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(fetched.ownerKind, 'super_master');
     assert.equal(fetched.taskType, 'implementation');
     assert.equal(fetched.status, 'completed');
-    assert.equal(fetched.verificationStrategy, 'hub_unified_premerge');
+    assert.equal(fetched.verificationStrategy, 'legacy_dual');
+    assert.equal(fetched.verificationFallbackReason, 'premerge_repo_unconfigured');
+    const [listed] = await store.listWorkOrders('sm_wo_room', 5, { projection: 'summary' });
+    assert.equal(listed.verificationFallbackReason, 'premerge_repo_unconfigured');
     assert.equal(fetched.verificationStatus, 'verified');
     assert.equal(fetched.verificationEvidence, 'PR #166 CI green');
     assert.deepEqual(fetched.acceptanceCriteria, ['Store parity passes', 'No field loss']);
@@ -1739,6 +1751,8 @@ for (const { name, create } of STORE_FACTORIES) {
       patch: {
         appends: [{ appendId: 'app_blob', status: 'completed', content: 'x'.repeat(340_000) }],
         reviewMetrics: latest.reviewMetrics,
+        verificationStrategy: 'legacy_dual',
+        verificationFallbackReason: 'premerge_repo_unconfigured',
       },
     }));
     if (store instanceof AzureStorageStore) {
@@ -1751,5 +1765,6 @@ for (const { name, create } of STORE_FACTORIES) {
     const summaryMatch = summaryList.find((row) => row.workOrderId === 'wo_metrics_1');
     assert.ok(summaryMatch);
     assert.deepEqual(summaryMatch.reviewMetrics, refetched.reviewMetrics);
+    assert.equal(summaryMatch.verificationFallbackReason, 'premerge_repo_unconfigured');
   });
 }

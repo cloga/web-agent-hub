@@ -695,6 +695,7 @@ function buildWorkOrderListSummary(record) {
   }
   const targets = Array.isArray(record.targets) ? record.targets.map((target) => ({
     ...(target?.hostId ? { hostId: target.hostId } : {}),
+    ...(target?.workspaceId ? { workspaceId: target.workspaceId } : {}),
     ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
     ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
   })) : [];
@@ -791,6 +792,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.attemptCount !== undefined ? { attemptCount: record.attemptCount } : {}),
     ...(record.batchAttempt !== undefined ? { batchAttempt: record.batchAttempt } : {}),
     ...(record.targetHostId ? { targetHostId: record.targetHostId } : {}),
+    ...(record.targetWorkspaceId ? { targetWorkspaceId: record.targetWorkspaceId } : {}),
     ...(Array.isArray(record.targetHostIds) && record.targetHostIds.length ? { targetHostIds: record.targetHostIds } : {}),
     ...(record.targetDisplayName ? { targetDisplayName: truncateSummaryText(record.targetDisplayName, 80) } : {}),
     ...(record.verifierHostId ? { verifierHostId: record.verifierHostId } : {}),
@@ -805,6 +807,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
+    ...(record.verificationFallbackReason ? { verificationFallbackReason: record.verificationFallbackReason } : {}),
     ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),
     ...(record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
     ...(record.verificationRunId ? { verificationRunId: record.verificationRunId } : {}),
@@ -833,7 +836,9 @@ function buildWorkOrderListSummary(record) {
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+      repo: record.mergeState.repo, prNumber: record.mergeState.prNumber, mergedAt: record.mergeState.mergedAt,
     } } : {}),
+    ...(record.prNumber ? { prNumber: record.prNumber } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
     ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),
@@ -996,6 +1001,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-outbox-cleanup' };
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 
 function dispatchAddress(roomId, dispatchKey, leaseId) {
@@ -1056,6 +1062,19 @@ class MemoryStore {
     if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
     this.roomBatchSweepNotBefore = nextAt;
     this.roomBatchSweepCursor = structuredClone(cursor);
+    return true;
+  }
+
+  async claimQueueOutboxCleanup(nowMs, leaseUntil) {
+    const notBefore = Number(this.queueOutboxCleanupNotBefore || 0);
+    if (notBefore > nowMs) return { claimed: false, notBefore };
+    this.queueOutboxCleanupNotBefore = leaseUntil;
+    return { claimed: true, notBefore: leaseUntil };
+  }
+
+  async finishQueueOutboxCleanup(leaseUntil, nextAt) {
+    if (this.queueOutboxCleanupNotBefore !== leaseUntil) return false;
+    this.queueOutboxCleanupNotBefore = nextAt;
     return true;
   }
 
@@ -1151,6 +1170,7 @@ class MemoryStore {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      activeTurnIds: host.activeTurnIds ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
@@ -1196,6 +1216,16 @@ class MemoryStore {
   async listQueueOutboxes(sessionId) {
     return [...this.queueOutboxes.values()].filter((r) => r.sessionId === sessionId)
       .map(({ outboxId, createdAt }) => ({ outboxId, createdAt }));
+  }
+
+  async listAllQueueOutboxes({ limit = 500 } = {}) {
+    const out = [];
+    const max = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 500)));
+    for (const r of this.queueOutboxes.values()) {
+      out.push({ sessionId: r.sessionId, outboxId: r.outboxId, createdAt: r.createdAt });
+      if (out.length >= max) break;
+    }
+    return out;
   }
 
   async deleteQueueOutbox(sessionId, outboxId) {
@@ -2432,6 +2462,54 @@ class AzureStorageStore {
     }
   }
 
+  async _getQueueOutboxCleanupEntity() {
+    await this._ensureInit();
+    try {
+      return await this.sessionsTable.getEntity(
+        QUEUE_OUTBOX_CLEANUP_ROW.partitionKey,
+        QUEUE_OUTBOX_CLEANUP_ROW.rowKey,
+      );
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async claimQueueOutboxCleanup(nowMs, leaseUntil) {
+    const previous = await this._getQueueOutboxCleanupEntity();
+    const prevNotBefore = Date.parse(previous?.notBefore || '');
+    if (Number.isFinite(prevNotBefore) && prevNotBefore > nowMs) {
+      return { claimed: false, notBefore: prevNotBefore };
+    }
+    const entity = { ...QUEUE_OUTBOX_CLEANUP_ROW, notBefore: new Date(leaseUntil).toISOString() };
+    try {
+      if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
+      else await this.sessionsTable.createEntity(entity);
+      return { claimed: true, notBefore: leaseUntil };
+    } catch (error) {
+      if (error.statusCode === (previous ? 412 : 409)) {
+        const latest = await this._getQueueOutboxCleanupEntity().catch(() => null);
+        const latestNotBefore = Date.parse(latest?.notBefore || '');
+        return { claimed: false, notBefore: Number.isFinite(latestNotBefore) ? latestNotBefore : leaseUntil };
+      }
+      throw error;
+    }
+  }
+
+  async finishQueueOutboxCleanup(leaseUntil, nextAt) {
+    const previous = await this._getQueueOutboxCleanupEntity();
+    if (Date.parse(previous?.notBefore || '') !== leaseUntil) return false;
+    try {
+      await this.sessionsTable.updateEntity({
+        ...QUEUE_OUTBOX_CLEANUP_ROW, notBefore: new Date(nextAt).toISOString(),
+      }, 'Replace', { etag: previous.etag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 412) return false;
+      throw error;
+    }
+  }
+
   async _getSessionFavoritesEntity(memberId) {
     await this._ensureInit();
     try { return await this.sessionsTable.getEntity('session-favorites', memberId); }
@@ -2605,6 +2683,7 @@ class AzureStorageStore {
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        activeTurnIds: host.activeTurnIds ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
@@ -2785,6 +2864,28 @@ class AzureStorageStore {
     return out;
   }
 
+  async listAllQueueOutboxes({ limit = 500 } = {}) {
+    await this._ensureInit();
+    const out = [];
+    const max = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 500)));
+    for await (const entity of this.messagesTable.listEntities({
+      queryOptions: {
+        filter: "PartitionKey ge 'queueOutbox:' and PartitionKey lt 'queueOutbox;'",
+        select: ['partitionKey', 'rowKey', 'createdAt'],
+      },
+    })) {
+      const pk = String(entity.partitionKey || '');
+      if (!pk.startsWith('queueOutbox:')) continue;
+      out.push({
+        sessionId: pk.slice('queueOutbox:'.length),
+        outboxId: entity.rowKey,
+        createdAt: entity.createdAt,
+      });
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+
   async deleteQueueOutbox(sessionId, outboxId) {
     await this._ensureInit();
     const pk = `queueOutbox:${sanitizeId(sessionId)}`;
@@ -2813,6 +2914,7 @@ class AzureStorageStore {
     for await (const blob of this.blobContainer.listBlobsFlat({ prefix })) {
       if (!(Date.parse(blob.properties?.lastModified) < before)) continue;
       const [, sid, outboxId] = blob.name.split('/');
+      if (!sid || !outboxId) continue;
       const session = await this.getSession(sid);
       if (session?.queueDispatch?.outboxId === outboxId
         || session?.queueDispatch?.inputOutboxId === outboxId
@@ -3427,13 +3529,14 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full' } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         return JSON.parse(entity.listSummaryJson);
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);
+    if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
       ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
@@ -3521,7 +3624,9 @@ class AzureStorageStore {
     }
   }
 
-  async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
+  async listWorkOrders(roomId, limit = 50, {
+    includeAll = false, sweepAfterId, abortSignal, projection = 'full', allowBlobRead = true,
+  } = {}) {
     await this._ensureInit();
     const rid = sanitizeId(roomId);
     const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
@@ -3532,11 +3637,11 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
-      });
+      }).filter(Boolean);
     }
     const entities = [];
     for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal })) {
@@ -3545,9 +3650,9 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
     );
-    return out
+    return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
   }

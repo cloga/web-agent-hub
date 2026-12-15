@@ -1558,6 +1558,7 @@ function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = 
     '[Super Master 跨来源只读询问 / Read-Only Query]',
     '<readonly_contract>',
     '本轮仅执行只读信息查询与汇总，不修改任何代码/文件、不发送邮件/消息、不创建或修改定时任务、不执行写命令或扩大权限。',
+    '若核查依赖 Shell/CLI（如 az、本机进程或系统配置），明确回复：当前只读 ask_agents 通道出于安全策略禁用命令行执行，因此未查证，不代表本机未安装该工具；需通过 dispatch_task 在具备该工具链的节点查证。',
     '输出要求：直接给出带时间与来源证据的简洁结论；若所需 MCP（如 WorkIQ）未登录、不可用或权限受限，如实说明“未查到及原因”，不要编造或笼统回复“无紧急事项”。',
     '</readonly_contract>',
     ...(meta.length ? ['<query_metadata>', ...meta, '</query_metadata>'] : []),

@@ -10,6 +10,30 @@ const { handleToolkitCatalog } = require('../src/functions/auth');
 const { handleHealth } = require('../src/functions/health');
 const { handleAdminListAgents, handleAdminRotateAgentToken } = require('../src/functions/hosts');
 
+test('public health reports presence and repo count without disclosing credentials or repo names', async () => {
+  const previous = process.env;
+  const token = 'sample-private-read-token';
+  process.env = {
+    NODE_ENV: 'test',
+    HUB_GITHUB_PREMERGE_READ_REPO: ' Example/First, example/SECOND, example/first, invalid ',
+    HUB_GITHUB_PREMERGE_READ_TOKEN: token,
+  };
+  try {
+    const { jsonBody } = await handleHealth();
+    assert.deepEqual(jsonBody.hubControlPlane, {
+      premergeRepoConfigured: true, githubReadTokenConfigured: true, configuredPremergeRepoCount: 2,
+    });
+    assert.doesNotMatch(JSON.stringify(jsonBody), /sample-private-read-token|example\/first|example\/second/i);
+    process.env.HUB_GITHUB_PREMERGE_READ_REPO = 'invalid,  ';
+    process.env.HUB_GITHUB_PREMERGE_READ_TOKEN = '  ';
+    assert.deepEqual((await handleHealth()).jsonBody.hubControlPlane, {
+      premergeRepoConfigured: false, githubReadTokenConfigured: false, configuredPremergeRepoCount: 0,
+    });
+  } finally {
+    process.env = previous;
+  }
+});
+
 test('toolkits are opt-in and invalid configuration fails explicitly', () => {
   assert.deepEqual(getPresetToolkits({}), []);
   for (const raw of [

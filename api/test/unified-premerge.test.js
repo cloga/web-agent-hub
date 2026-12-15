@@ -252,6 +252,53 @@ test('strategy negotiation requires a configured repository and capable Super Ma
   assert.doesNotMatch(legacyPrompt, /hub_unified_premerge/);
 });
 
+test('pre-merge negotiation reports why the unified strategy was not selected', () => {
+  const capable = { capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 } };
+  const input = {
+    isSuperMasterWorkOrder: true, taskType: 'implementation', executionMode: 'autopilot',
+    projectRepo: 'Example/Second', targetHosts: [capable],
+    env: { HUB_GITHUB_PREMERGE_READ_REPO: ' Example/First, example/SECOND, example/first, invalid ' },
+  };
+  assert.deepEqual(workOrders.explainVerificationStrategy(input), {
+    verificationStrategy: 'hub_unified_premerge', verificationFallbackReason: null,
+  });
+  for (const [overrides, reason] of [
+    [{ env: { HUB_GITHUB_PREMERGE_READ_REPO: 'invalid, , example/*' } }, 'premerge_repo_unconfigured'],
+    [{ projectRepo: 'example/third' }, 'repo_out_of_scope'],
+    [{ targetHosts: [capable, {}], env: {} }, 'host_legacy'],
+    [{ targetHosts: [] }, 'no_target_hosts'],
+    [{ parallelVerification: false }, 'parallel_verification_disabled'],
+    [{ taskType: 'review' }, 'readonly_order'],
+  ]) {
+    const args = { ...input, ...overrides };
+    assert.deepEqual(workOrders.explainVerificationStrategy(args), {
+      verificationStrategy: 'legacy_dual', verificationFallbackReason: reason,
+    });
+    assert.equal(workOrders.negotiateVerificationStrategy(args), 'legacy_dual');
+  }
+});
+
+test('continuation merge responsibility follows the active strategy, not the predecessor', () => {
+  for (const strategy of ['legacy_dual', 'hub_unified_premerge']) {
+    const predecessor = makeUnifiedOrder({
+      verificationStrategy: strategy === 'legacy_dual' ? 'hub_unified_premerge' : 'legacy_dual',
+    });
+    const workOrder = makeUnifiedOrder({
+      verificationStrategy: strategy, continuationOf: { roomId: 'sm', workOrderId: 'prior' },
+    });
+    const prompt = workOrders.buildWorkOrderPrompt({ workOrder, continuationSource: predecessor });
+    assert.match(prompt, /Previous delivery and merge instructions are historical/);
+    if (strategy === 'legacy_dual') {
+      assert.match(prompt, /legacy_dual.*You own PR closeout/);
+      assert.doesNotMatch(prompt, /不要自行合入 PR|submit_pr_ready/);
+    } else {
+      assert.match(prompt, /不要自行合入 PR.*由 Hub/);
+      assert.match(prompt, /submit_pr_ready/);
+      assert.doesNotMatch(prompt, /You own PR closeout/);
+    }
+  }
+});
+
 function makeAzureHostStore(supportsCas) {
   const rows = new Map();
   let revision = 0;

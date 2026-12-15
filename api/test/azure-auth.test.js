@@ -328,37 +328,67 @@ test('Azure work-order fanout resolves the targeted host execution session', asy
   assert.deepEqual(event.payload.azureContext, { profileId: 'account-b' });
 });
 
-test('Azure directory tiny owner summaries stay below strict UTF-8 budget without evicting active work', async () => {
+test('Azure directory preserves private-data-free CLI readiness through capability compaction', async (t) => {
   const store = setup();
   const inventory = summary();
-  inventory.profiles = Array.from({ length: 64 }, (_, index) => ({
-    ...summary().profiles[0], profileId: `profile-${index}`, subscriptionName: '订阅'.repeat(30),
-    subscriptions: Array.from({ length: 40 }, () => summary().profiles[0].subscriptions[0]),
-  }));
-  for (let index = 0; index < 18; index++) {
+  const tenantId = '98765432-4321-4321-4321-210987654321';
+  const profile = { ...inventory.profiles[0], profileId: 'azure-private-profile', tenantId };
+  const signedOut = { profileId: 'signed-out', status: 'auth_required' };
+  const states = [
+    { az: 'auth:2', azureAuth: { ...inventory, profiles: [profile, { ...profile, profileId: 'team' }, signedOut] } },
+    { az: 'installed', azureAuth: { cliAvailable: true, profiles: [signedOut, { profileId: 'failed', status: 'error' }] } },
+    { az: null, azureAuth: { cliAvailable: false, profiles: [] } },
+    { az: null },
+  ];
+  const expected = new Map();
+  const privateValues = [UUID, tenantId, profile.user, profile.profileId, inventory.accessToken];
+  async function addHost(index) {
     const hostId = `pc-${index}`;
-    await store.saveAgentNode({ agentId: hostId, allowedMembers: ['*'] });
-    await store.upsertHost({ hostId, azureAuth: inventory });
+    const { az, azureAuth } = states[index % states.length];
+    expected.set(hostId, az);
+    const adapterType = Math.floor(index / states.length) % 2 ? 'copilot-cli' : 'dsh';
+    await store.saveAgentNode({ agentId: hostId, adapterType, allowedMembers: ['*'] });
+    await store.upsertHost({
+      hostId, adapterType,
+      ...(azureAuth ? { azureAuth } : {}),
+      controlPlane: { toolchains: { az: '2.67' } },
+      workspaceTree: [{
+        workspaceId: 'project', path: `/fixtures/${'项目目录/'.repeat(55)}${hostId}`, git: { repo: 'owner/project' },
+      }],
+    });
   }
+  function assertReadiness(directory, { includeAzureMetadata = false } = {}) {
+    assert.equal(directory.status, 200);
+    const { agents } = directory.jsonBody;
+    assert.deepEqual(new Map(agents.map((agent) => [agent.hostId, agent.controlPlane.toolchains.az])), expected);
+    if (!includeAzureMetadata) assert.ok(agents.every((agent) => !Object.hasOwn(agent, 'azureAuth')));
+    const publicData = includeAzureMetadata ? agents.map((agent) => agent.controlPlane.toolchains) : directory.jsonBody;
+    const serialized = JSON.stringify(publicData);
+    for (const value of privateValues) assert.ok(!serialized.includes(value), `Azure metadata leaked: ${value}`);
+    const bytes = Buffer.byteLength(JSON.stringify({ ok: true, httpStatus: 200, ...directory.jsonBody }));
+    assert.ok(bytes < 16000, `directory tool response is ${bytes} UTF-8 bytes`);
+    return bytes;
+  }
+
+  for (let index = 0; index < states.length; index++) await addHost(index);
+  const full = await handleSuperMasterDirectory(request());
+  assertReadiness(full, { includeAzureMetadata: true });
+  assert.equal(full.jsonBody.azureMetadataTruncated, undefined);
+  const { azureAuth } = full.jsonBody.agents.find((agent) => agent.hostId === 'pc-0');
+  assert.deepEqual(Object.keys(azureAuth).sort(), ['checkedAt', 'cliAvailable', 'profiles']);
+  assert.deepEqual(Object.keys(azureAuth.profiles[0]).sort(), ['profileId', 'status', 'subscriptionId', 'subscriptionName', 'tenantId', 'user']);
+
+  for (let index = states.length; index < 18; index++) await addHost(index);
   const room = await store.createSession({ memberId: 'owner', hostId: 'pc-0', kind: 'room', participants: ['pc-0'] });
   await store.createWorkOrder(room.sessionId, { workOrderId: 'active', status: 'running', title: 'Active', ownerKind: 'super_master', nodes: {}, configSnapshot: {} });
   const ownerDirectory = await handleSuperMasterDirectory(request());
-  assert.equal(ownerDirectory.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) < 25000);
+  const bytes = assertReadiness(ownerDirectory);
+  assert.equal(ownerDirectory.jsonBody.azureMetadataTruncated, true);
+  assert.equal(ownerDirectory.jsonBody.agentCapabilitiesCompacted, true);
   assert.ok(ownerDirectory.jsonBody.activeWorkOrders.some((item) => item.workOrderId === 'active'));
   assert.ok(ownerDirectory.jsonBody.delegatedWorkOrders.some((item) => item.workOrderId === 'active'));
-  for (const agent of ownerDirectory.jsonBody.agents) {
-    if (!agent.azureAuth) continue;
-    assert.deepEqual(Object.keys(agent.azureAuth).sort(), ['checkedAt', 'cliAvailable', 'profiles']);
-    for (const profile of agent.azureAuth.profiles) {
-      assert.deepEqual(Object.keys(profile).sort(), ['profileId', 'status', 'subscriptionId', 'subscriptionName', 'tenantId', 'user']);
-    }
-  }
-  for (const memberId of ['family', 'kid']) {
-    const directory = await handleSuperMasterDirectory(request({}, memberId));
-    assert.equal(directory.status, 200);
-    assert.ok(directory.jsonBody.agents.every((agent) => !Object.hasOwn(agent, 'azureAuth')));
-  }
+  for (const memberId of ['family', 'kid']) assertReadiness(await handleSuperMasterDirectory(request({}, memberId)));
+  t.diagnostic(`compacted owner directory: ${bytes} UTF-8 bytes (including bridge fields)`);
 });
 
 test('Azure table heartbeat persistence sanitizes inventory and preserves it when omitted', async () => {

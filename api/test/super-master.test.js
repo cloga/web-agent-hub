@@ -19,6 +19,7 @@ const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
   buildCollabRunSummary,
+  buildSuperMasterAskPrompt,
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
@@ -128,6 +129,14 @@ test('superMaster pure helpers: validates readonly, cross-domain, and sensitive 
   const sysPrompt = buildSuperMasterSystemPrompt({ displayName: 'Master' });
   assert.match(sysPrompt, /Super Master/);
   assert.match(sysPrompt, /严禁/);
+});
+
+test('readonly ask prompt distinguishes a Shell policy restriction from a missing CLI', () => {
+  const prompt = buildSuperMasterAskPrompt({ question: 'Check Azure CLI readiness.' });
+  const contract = prompt.match(/<readonly_contract>\n([\s\S]*?)\n<\/readonly_contract>/)?.[1] || '';
+  assert.match(contract, /只读 ask_agents 通道出于安全策略禁用命令行执行/);
+  assert.match(contract, /不代表本机未安装该工具/);
+  assert.match(contract, /通过 dispatch_task 在具备该工具链的节点查证/);
 });
 
 test('MCP source diagnostics do not promote missing inventory, legacy flags or reply prose to actionable states', () => {
@@ -592,6 +601,28 @@ test('directory reports counts without limits and Super Master placement accepts
   }
 });
 
+test('Super Master directory exposes bounded, non-secret Hub readiness in both views', async (t) => {
+  const { store, cookie } = await createAskFixture(t, ['sm']);
+  const { METAMONITOR_STATE_KEY } = require('../src/lib/factoryMetamonitor');
+  process.env.HUB_GITHUB_PREMERGE_READ_REPO = ' Example/First, example/SECOND, example/first, invalid ';
+  process.env.HUB_GITHUB_PREMERGE_READ_TOKEN = 'sample-private-read-token';
+  await store.saveProtocolProbe(METAMONITOR_STATE_KEY, undefined, {
+    lastCheckedAt: new Date().toISOString(), alerts: { active: [{ reason: 'internal alert detail' }] },
+  });
+  for (const view of ['', '?view=ledger']) {
+    const response = await handleSuperMasterDirectory(makeReq({
+      headers: { cookie }, url: `http://localhost/api/super-master/directory${view}`,
+    }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.jsonBody.hubControlPlane, {
+      premergeRepoConfigured: true, githubReadTokenConfigured: true, configuredPremergeRepoCount: 2,
+      configuredPremergeRepos: ['example/first', 'example/second'], factoryHealthAlertCount: 1,
+    });
+    assert.doesNotMatch(JSON.stringify(response.jsonBody), /sample-private-read-token|internal alert detail/);
+    assert.ok(toolBytes(response.jsonBody) < 16000);
+  }
+});
+
 test('directory controlPlane uses server-derived capabilities and allowlisted heartbeat telemetry for both adapters', async (t) => {
   const { store, cookie } = await createAskFixture(t, ['worker-dsh', 'worker-copilot', 'legacy', 'other']);
   const directory = () => handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
@@ -626,6 +657,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
     assert.deepEqual(card.controlPlane, {
       autoUpdateCapable: true, canDispatchSelfHeal: true, runningVersion: '0.1.0',
       recommendedVersion: RECOMMENDED_ADAPTER_VERSIONS[adapterType], updateAvailable: true, ...expected,
+      toolchains: { ...expected.toolchains, az: null },
     });
     assert.ok(Buffer.byteLength(JSON.stringify(card.controlPlane)) < 500);
     store.hosts.get(hostId).lastSeenAt = '2000-01-01T00:00:00Z';

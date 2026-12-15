@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession, loadMembers } = require('./auth');
-const { normalizeRepo } = require('./githubAuth');
+const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -307,9 +307,8 @@ async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now(
 function defaultResolveRepoToken(repo, env = process.env) {
   const target = normalizeRepo(repo);
   if (!target) return '';
-  if (normalizeRepo(env.HUB_GITHUB_PREMERGE_READ_REPO) === target && typeof env.HUB_GITHUB_PREMERGE_READ_TOKEN === 'string') {
-    return env.HUB_GITHUB_PREMERGE_READ_TOKEN.trim();
-  }
+  const premergeToken = premergeReadTokenForRepo(target, env);
+  if (premergeToken) return premergeToken;
   const rawMap = String(env.HUB_GITHUB_PATROL_TOKENS_JSON || '').trim();
   if (rawMap) {
     try {
@@ -1568,6 +1567,7 @@ async function readPrGovernanceSnapshot({
   member,
   nowMs = Date.now(),
   repoFilter = '',
+  openPrAgesOnly = false,
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
   const { repos: authorizedRepos, accessibleSessions, nodeMap } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
@@ -1584,7 +1584,7 @@ async function readPrGovernanceSnapshot({
   const table = await openGovernanceTable(store);
 
   const [{ value: cursor }, storedRepoRows] = await Promise.all([
-    readJsonEntity(table, 'pr_gov_cursor', scopeHash),
+    openPrAgesOnly ? {} : readJsonEntity(table, 'pr_gov_cursor', scopeHash),
     listJsonEntities(table, repoPartitionKey(scopeHash)),
   ]);
   const storedReposByName = new Map(storedRepoRows.map(({ value }) => [value.repo, value]));
@@ -1609,9 +1609,18 @@ async function readPrGovernanceSnapshot({
     repos.push(repoState);
     const prRows = await listJsonEntities(table, prPartitionKey(scopeHash, repo));
     for (const { value } of prRows) {
-      if (value && value.repo === repo) pullRequests.push(value);
+      if (value?.repo !== repo) continue;
+      if (openPrAgesOnly) {
+        const { prNumber, prCreatedAt, lastObservedAt } = value;
+        pullRequests.push({ repo, prNumber, prCreatedAt, lastObservedAt });
+      } else {
+        pullRequests.push(value);
+      }
     }
   }
+
+  // The aggregate does not need linked-order hydration, triage, or the cursor.
+  if (openPrAgesOnly) return { repos, pullRequests };
 
   pullRequests.sort((a, b) => a.repo.localeCompare(b.repo) || a.prNumber - b.prNumber);
 
@@ -2052,6 +2061,7 @@ module.exports = {
   READBACK_STATES,
   GOVERNANCE_POLICY,
   discoverAuthorizedVisibleRepos,
+  filterWorkspacesForMember,
   fetchRepoOpenPullRequests,
   readPrGovernanceSnapshot,
   runPrGovernancePatrol,

@@ -2,7 +2,7 @@
 
 const { execFileSync } = require('node:child_process');
 const { isDeepStrictEqual } = require('node:util');
-const { normalizeRepo } = require('./githubAuth');
+const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { escapeXmlText } = require('./superMaster');
 const { redact } = require('./anomalyInbox');
 const { sanitizeId } = require('./protocol');
@@ -944,9 +944,7 @@ async function verifyGitHubRemoteBranchSha({
   if (!shaCheck.ok) return shaCheck;
 
   const encodedBranch = branchCheck.value.split('/').map(encodeURIComponent).join('/');
-  const token = normalizeRepo(env.HUB_GITHUB_PREMERGE_READ_REPO) === normalizedRepo
-    ? String(env.HUB_GITHUB_PREMERGE_READ_TOKEN || '').trim()
-    : '';
+  const token = premergeReadTokenForRepo(normalizedRepo, env);
   try {
     const res = await fetchImpl(`https://api.github.com/repos/${normalizedRepo}/git/ref/heads/${encodedBranch}`, {
       method: 'GET',

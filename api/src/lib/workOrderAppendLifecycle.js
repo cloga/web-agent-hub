@@ -15,6 +15,26 @@ function appendTarget(order, append) {
   return { hostId, sessionId: append.execSessionId || order.nodes?.[hostId]?.execSessionId };
 }
 
+function reserveAppendRecovery(order, append, attempt, reason, nowMs) {
+  const { hostId } = appendTarget(order, append);
+  const key = JSON.stringify([order.roomId, order.workOrderId, append.appendId, attempt]);
+  const recovery = {
+    ...append,
+    turnId: `t_append_recovery_${createHash('sha256').update(key).digest('hex').slice(0, 32)}`,
+    startedAt: new Date(nowMs).toISOString(),
+    route: 'resume',
+    dispatchStatus: 'pending',
+    orphanRecoveryAttempts: attempt,
+    orphanRecoveryReason: reason,
+  };
+  const node = order.nodes?.[hostId];
+  return {
+    appends: order.appends.map((a) => a === append ? recovery : a),
+    ...(!append.execSessionId && node?.turnId === append.turnId
+      ? { nodes: { ...order.nodes, [hostId]: { ...node, turnId: recovery.turnId } } } : {}),
+  };
+}
+
 function findBoundAppend(order, hostId, sessionId, turnId) {
   return turnId && order?.appends?.find((append) => {
     if (append?.turnId !== turnId) return false;
@@ -266,5 +286,6 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, settleAppend, verifiedDelivery, workOrderTurnFields,
+  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, reserveAppendRecovery,
+  settleAppend, verifiedDelivery, workOrderTurnFields,
 };

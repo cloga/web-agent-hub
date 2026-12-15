@@ -9,6 +9,7 @@ const {
   DEFAULT_REGULAR_ACTIVE_BUDGET,
   INCONCLUSIVE_STATUSES,
   WORK_ORDER_SWEEP_STATES,
+  canRecoverRunningAppend,
   classifyDueWorkOrder,
   classifyWorkOrderSweepState,
   collectDuePriorityCandidates,
@@ -959,7 +960,13 @@ function createRoomBatchReconciler({
       delete checkpoint.postMergeRefs;
       postMergeOrders.clear();
     };
-    async function reconcileOrder(room, wo) {
+    const reconcileAppends = async (room, order) => {
+      const next = await reconcileWorkOrderLiveness(store, room.sessionId, order, nowMs, { hostMap, appendOnly: true });
+      const advanced = workOrderGeneration(next).key !== workOrderGeneration(order).key;
+      if (advanced) workOrdersReconciled += 1;
+      return { next, advanced };
+    };
+    async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
       queuePostMerge(wo);
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
@@ -972,6 +979,11 @@ function createRoomBatchReconciler({
       }
       try {
         await loadMaps();
+        if (appendOnly) {
+          await reconcileAppends(room, wo);
+          failureMap.delete(failureKey);
+          return;
+        }
         if (wo.status === 'queued_blocked') {
           if (typeof promoteQueuedBlockedWorkOrder === 'function') {
             const promoted = await promoteQueuedBlockedWorkOrder(store, room.sessionId, wo.workOrderId, {
@@ -1001,7 +1013,9 @@ function createRoomBatchReconciler({
             }
           }
         };
-        if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
+        if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
+          workOrdersReconciled += 1;
+        }
         if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
           await wakeTriage(store, next, { nowMs });
         } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
@@ -1404,6 +1418,13 @@ function createRoomBatchReconciler({
               effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
             }
           }
+          if (canRecoverRunningAppend(current)) {
+            const { next, advanced } = await reconcileAppends(room, current);
+            current = next;
+            checkDeadline();
+            if (advanced) continue;
+            effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
+          }
           // Let deterministic verifier deadline timeout run when verifier host is online before SLA backstop probes.
           if (!isPausedByInconclusive(current)
             && current.verificationStatus === 'verifying'
@@ -1547,7 +1568,9 @@ function createRoomBatchReconciler({
           checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {
             if (isPausedByInconclusive(order) || isHandledBySlaRecovery(order)) {
-              if (order.mergeState) {
+              if (canRecoverRunningAppend(order)) {
+                await reconcileOrder(room, order, { appendOnly: true });
+              } else if (order.mergeState) {
                 await runIsolatedMergeReceipt(order);
               }
             } else {

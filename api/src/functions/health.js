@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const { getAuthConfig } = require('../lib/auth');
 const { isDeployed, allowDevDefaults } = require('../lib/deploymentEnvironment');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
+const { hubPremergeReadiness } = require('../lib/githubAuth');
 const pkg = require('../../package.json');
 
 async function handleHealth(request, context) {
@@ -38,6 +39,7 @@ async function handleHealth(request, context) {
       storageConfigured,
       pubsubConfigured,
       sessionSecretConfigured: sessionSecretConfigured || dev,
+      hubControlPlane: hubPremergeReadiness(),
       ...(auth ? { auth } : {}),
       timestamp: new Date().toISOString(),
     },

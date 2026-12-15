@@ -1784,6 +1784,95 @@ test('dedup: readCopilotSessionHistory avoids duplicate assistant bubbles for ov
   }
 });
 
+test('Copilot history strips system context before bounding the active prompt', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-prompt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sid = 'active-prompt';
+  const dir = path.join(root, sid);
+  fs.mkdirSync(dir);
+  const reminder = (tag) => `<${tag}>${'PRIVATE_CONTEXT '.repeat(250)}</${tag}>`;
+  const prompts = [
+    `${reminder('system_reminder')}\n\nWhat should I check next?`,
+    `${reminder('system-reminder')}\n\nAPI_KEY=not-a-real-fixture-key ${'x'.repeat(3000)}`,
+    `${reminder('system_notification')}\n${reminder('current_datetime')}\nKeep this too.`,
+    `\x1b[31m<system_reminder>${'PRIVATE_INCOMPLETE '.repeat(250)}`,
+    `[attachment prefix]\n<system-reminder>\n[Page context: untrusted read-only data]\n${'PRIVATE_PAGE '.repeat(250)}`,
+  ];
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), prompts.map((content, i) =>
+    JSON.stringify({ type: 'user.message', id: `u${i}`, data: { content } })).join('\n'));
+
+  const messages = readCopilotSessionHistory(sid, { sessionStateRoot: root });
+  assert.deepEqual(messages.map(({ messageId, content, contentTruncated }) => [messageId, content, contentTruncated]), [
+    ['u0', 'What should I check next?', undefined],
+    ['u1', `[REDACTED] ${'x'.repeat(2989)}`, true],
+    ['u2', 'Keep this too.', undefined],
+  ]);
+});
+
+test('Copilot history hides work-tool progress and only falls back at a turn boundary', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-history-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'session'));
+  const eventsPath = path.join(root, 'session', 'events.jsonl');
+  const timestamp = '2026-12-15T00:00:10Z';
+  const event = (type, id, data = {}, fields = {}) => ({ type, id, data, timestamp, ...fields });
+  const progress = (id, content, toolRequests = [{ name: 'report_intent' }, { toolName: ' Read ' }]) =>
+    event('assistant.message', id, { content, toolRequests });
+  const user = event('user.message', 'u1', { content: 'Check the files' });
+  const steps = [
+    user,
+    progress('step1', 'Reading the files'),
+    event('assistant.turn_end', 'round-end'),
+    event('assistant.turn_start', 'next-round'),
+    progress('step2', 'Checking the results'),
+    progress('no-text', ''),
+    event('session.idle', 'subagent-idle', {}, { agentId: 'child' }),
+  ];
+  const history = (...events) => {
+    fs.writeFileSync(eventsPath, events.map((ev) => JSON.stringify(ev)).join('\n'));
+    return readCopilotSessionHistory('session', { sessionStateRoot: root });
+  };
+  const ids = (...events) => history(...events).map((row) => row.messageId);
+  const final = event('assistant.message', 'final', { content: 'The files are good.' });
+  const summary = event('session.task_complete', 'summary', { summary: final.data.content });
+  const idle = event('session.idle', 'idle');
+  assert.deepEqual(ids(...steps.slice(0, 3)), ['u1'], 'a model round ending is not the end of the turn');
+  assert.deepEqual(ids(...steps), ['u1'], 'an in-flight turn does not expose pending text');
+  assert.deepEqual(ids(...steps, final, summary, idle), ['u1', 'final']);
+  assert.deepEqual(ids(...steps, summary, idle), ['u1', 'summary']);
+  const resume = event('assistant.turn_start', 'resumed');
+  assert.deepEqual(ids(...steps, idle, resume), ['u1']);
+  assert.deepEqual(ids(...steps, idle, resume, final, idle), ['u1', 'final']);
+  assert.deepEqual(ids(...steps, progress('terminal-text', 'All done.', [{ name: 'task_complete' }]), idle),
+    ['u1', 'terminal-text']);
+
+  for (const boundary of [idle, event('abort', 'abort'), event('session.shutdown', 'shutdown'),
+    event('session.task_complete', 'complete-without-summary')]) {
+    const fallback = history(...steps, boundary);
+    assert.deepEqual(fallback.map((row) => row.messageId), ['u1', 'step2']);
+    assert.equal(fallback[1].content, 'Checking the results');
+    assert.equal(fallback[1].createdAt, timestamp);
+  }
+  const nextUser = event('user.message', 'u2', { content: 'Check again' });
+  assert.deepEqual(ids(...steps, nextUser), ['u1', 'u2'], 'steering is not a terminal event');
+  assert.deepEqual(ids(...steps, nextUser, final, idle), ['u1', 'u2', 'final']);
+  assert.deepEqual(ids(...steps, event('abort', 'abort'), nextUser, final, idle), ['u1', 'step2', 'u2', 'final']);
+  assert.equal(history(user, event('assistant.message', 'long', { content: 'x'.repeat(3001) }))[1].contentTruncated, true);
+  assert.equal(history(event('user.message', 'long-prompt', { content: 'x'.repeat(3001) }))[0].contentTruncated, true);
+  const preTool = event('assistant.message', 'intro', { content: 'Checking connectivity' });
+  const workRequest = progress('empty-work-request', '', [{ name: 'get_ping' }]);
+  const workStart = event('tool.execution_start', 'work-start', { toolName: 'get_ping' });
+  assert.deepEqual(ids(user, preTool, workRequest, workStart), ['u1']);
+  assert.deepEqual(ids(user, preTool, workRequest, workStart, summary, idle), ['u1', 'summary']);
+  assert.deepEqual(ids(user, preTool, nextUser, workRequest, workStart, final, idle), ['u1', 'u2', 'final']);
+  assert.deepEqual(ids(user, preTool, workStart, idle), ['u1', 'intro']);
+  assert.deepEqual(ids(...steps, event('session.task_complete', 'continue', { outcome: 'continue', summary: 'Still working' })),
+    ['u1']);
+  const ask = event('tool.execution_start', 'ask', { toolName: 'ask_user', arguments: { question: 'Which file?' } });
+  const plan = event('tool.execution_start', 'plan', { toolName: 'exit_plan_mode', arguments: { summary: 'Read the file' } });
+  assert.deepEqual(ids(...steps, ask, plan, idle), ['u1', 'ask', 'plan']);
+});
+
 test('runner (SDK): resolves and forwards skillDirectories to createSession and resumeSession', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-skills-'));
   const defaultSkills = path.join(tmpRoot, '.copilot', 'skills');
