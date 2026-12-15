@@ -33,6 +33,12 @@ import { askProjectRepoInput, canonicalAskScope, createInteractiveWrap, newerQue
 import { UNIFIED_PREMERGE_CONTRACT_VERSION, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 
+function mainWorkOrderReceiptFields(binding, turnId) {
+  return binding.workOrderId && !binding.workOrderAppendId
+    ? { messageId: `m_wm_${crypto.createHash('sha256').update(turnId).digest('hex').slice(0, 40)}` }
+    : {};
+}
+
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
@@ -81,7 +87,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.91',
+    version = '0.2.92',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -1986,6 +1992,7 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'turn.cancel') {
+      if (fromHub && env.hostId === this.hostId && env.payload?.reason === 'work_order_stop') this._markTurnSeen(env.turnId);
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
         active.cancel();
@@ -4506,6 +4513,7 @@ export class WebAgentHubBridge {
     const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     await this._persistMessageWithRetry(sessionId, {
+      ...mainWorkOrderReceiptFields(deliveryBinding, turnId),
       turnId,
       role: 'system',
       status: 'failed',
@@ -4842,7 +4850,6 @@ export class WebAgentHubBridge {
           await this._persistMessageWithRetry(sessionId, {
             turnId,
             role: 'assistant',
-            status: 'completed',
             content: waitPayload.content,
             deliveryState: 'in_flight',
             backgroundWait: waitPayload.backgroundWait,
@@ -5028,10 +5035,12 @@ export class WebAgentHubBridge {
         for (const item of items) deliveryLifecycleTracker.observe(item);
       }
       const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
+      const waiting = deliveryFields.deliveryState === 'in_flight';
       await this._persistMessageWithRetry(sessionId, {
+        ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
         turnId,
         role: 'assistant',
-        ...(deliveryFields.deliveryState !== 'in_flight'
+        ...(!waiting
           ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
         content: finalText,
         attachments: outputAttachments,
@@ -5050,6 +5059,10 @@ export class WebAgentHubBridge {
         ...deliveryFields,
       });
 
+      if (waiting) {
+        this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
+        return;
+      }
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: finalText.length,
         attachments: outputAttachments,

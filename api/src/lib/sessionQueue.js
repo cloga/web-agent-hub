@@ -7,7 +7,7 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { bindWorkOrderTurn, isActiveAppend } = require('./workOrderAppendLifecycle');
+const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -372,6 +372,9 @@ function createQueueService({
               throw new QueueError(403, 'Queued turn is no longer dispatchable.');
             }
             if (!ref || ref.leaseOwner !== owner) throw new QueueError(409, 'Outbox handoff lease changed; recovery will reconcile.');
+            if (!await bindWorkOrderTurn(store, current, entry.hostId, prepared.envelope)) {
+              throw new QueueError(403, 'Queued work-order binding is no longer valid.');
+            }
             if (!await resolveMember(ref.memberId || record.memberId, current, entry.hostId, prepared.envelope)) {
               throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
             }
@@ -387,7 +390,7 @@ function createQueueService({
         if (active && !active.cancelRequestedAt && !active.deliveredAt
           && !await store.getPendingTurn(entry.hostId, entry.turnId)) {
           const bound = await bindWorkOrderTurn(store, latest, entry.hostId, prepared.envelope);
-          if (!bound || (bound.append && !isActiveAppend(bound.append))) {
+          if (!bound) {
             throw new QueueError(403, 'Queued work-order binding is no longer valid.');
           }
           const envelope = bound.envelope.payload?.turnProfile === 'super_master_interactive'

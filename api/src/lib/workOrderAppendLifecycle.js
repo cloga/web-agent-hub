@@ -7,6 +7,8 @@ const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
+const isStoppedWorkOrder = (order) => order.stoppedAt || order.status === 'stopped'
+  || order.verificationStatus === 'stopped' || order.supersededBy;
 
 function appendTarget(order, append) {
   const hostId = append.targetHostId || (order.targetHostIds || Object.keys(order.nodes || {}))[0];
@@ -21,6 +23,11 @@ function findBoundAppend(order, hostId, sessionId, turnId) {
   });
 }
 
+function findBoundMainNode(order, hostId, sessionId, turnId) {
+  const node = order?.nodes?.[hostId];
+  return turnId && node?.turnId === turnId && node.execSessionId === sessionId ? node : null;
+}
+
 function workOrderTurnFields(order, append) {
   const projectRepo = order.configSnapshot?.projectRepo || order.projectRepo;
   return {
@@ -32,59 +39,76 @@ function workOrderTurnFields(order, append) {
 }
 
 async function bindWorkOrderTurn(store, session, hostId, envelope) {
-  if (envelope?.type !== EVENT_TYPES.TURN_START || !session?.workOrderId || !session.workOrderRoomId) return { envelope };
-  if (session.hostId !== hostId || envelope.sessionId !== session.sessionId) return null;
-  const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-  if (order?.workOrderId !== session.workOrderId || order.roomId !== session.workOrderRoomId) return null;
-  const append = findBoundAppend(order, hostId, session.sessionId, envelope.turnId);
-  const fields = workOrderTurnFields(order, append);
+  if (envelope?.type !== EVENT_TYPES.TURN_START) return { envelope };
   const payload = envelope.payload || {};
+  if (!session?.workOrderId && !session?.workOrderRoomId && !payload.workOrderId && !payload.workOrderRoomId) return { envelope };
+  if (!session?.workOrderId || !session.workOrderRoomId || session.archivedAt
+    || session.hostId !== hostId || envelope.sessionId !== session.sessionId) return null;
+  const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+  if (order?.workOrderId !== session.workOrderId || order.roomId !== session.workOrderRoomId || isStoppedWorkOrder(order)) return null;
+  const append = findBoundAppend(order, hostId, session.sessionId, envelope.turnId);
+  const node = append ? null : findBoundMainNode(order, hostId, session.sessionId, envelope.turnId);
+  if (append ? !isActiveAppend(append) : (order.status !== 'running' || node?.status !== 'running' || node.stoppedAt)) return null;
+  const fields = workOrderTurnFields(order, append);
   for (const key of ['workOrderId', 'workOrderRoomId', 'workOrderAppendId']) {
     if (payload[key] && payload[key] !== fields[key]) return null;
   }
   if (payload.projectRepo?.repo && fields.projectRepo?.repo
     && String(payload.projectRepo.repo).toLowerCase() !== String(fields.projectRepo.repo).toLowerCase()) return null;
-  return { order, append, envelope: { ...envelope, payload: { ...payload, ...fields } } };
+  return { order, append, node, envelope: { ...envelope, payload: { ...payload, ...fields } } };
 }
 
-function appendReceiptId(turnId) {
-  return `m_wa_${createHash('sha256').update(turnId).digest('hex').slice(0, 40)}`;
+function executionReceiptId(turnId, append) {
+  return `m_w${append ? 'a' : 'm'}_${createHash('sha256').update(turnId).digest('hex').slice(0, 40)}`;
 }
 
-function getAppendReceipt(store, sessionId, turnId) {
-  return store.getInsertedMessage(sessionId, appendReceiptId(turnId));
+function getMainReceipt(store, sessionId, turnId) {
+  return store.getInsertedMessage(sessionId, executionReceiptId(turnId, false));
 }
 
 async function findStoredAppendReceipt(store, order, append) {
   const { sessionId } = appendTarget(order, append);
-  const isReceipt = (message) => message && matchesExecutionReceipt(message, order, sessionId, append.turnId)
-    && isTerminalExecutionReceipt(message);
-  const rawCanonical = await getAppendReceipt(store, sessionId, append.turnId);
-  const canonical = isReceipt(rawCanonical) ? rawCanonical : null;
+  const stored = await store.getInsertedMessage(sessionId, executionReceiptId(append.turnId, true));
+  const canonical = stored && matchesExecutionReceipt(stored, order, sessionId, append.turnId)
+    && isTerminalExecutionReceipt(stored) ? stored : null;
   if (canonical || append.execSessionId || !isActiveAppend(append)) return canonical;
-  const earliest = append.createdAt || append.startedAt || '';
+  return findLegacyReceipt(store, order, sessionId, append.turnId, append.createdAt || append.startedAt || '');
+}
+
+async function findLegacyReceipt(store, order, sessionId, turnId, earliest, { preferSuccess = false } = {}) {
   let before = '';
   let receipt = null;
   for (;;) {
     const page = await store.listMessagePage(sessionId, { limit: 100, before });
-    if (!page) throw new Error('Legacy append receipt cursor is missing.');
+    if (!page) throw new Error('Legacy work-order receipt cursor is missing.');
     for (const message of [...page.messages].reverse()) {
-      if (isReceipt(message)) receipt = message;
+      if (!matchesExecutionReceipt(message, order, sessionId, turnId) || !isTerminalExecutionReceipt(message)) continue;
+      if (preferSuccess && message.role === 'assistant' && classifyTrustedDeliveryState(message).phase === 'has_result') return message;
+      receipt = message;
     }
     if (!page.hasMore || page.messages[0]?.createdAt < earliest) return receipt;
-    if (!page.nextBeforeCursor || page.nextBeforeCursor === before) throw new Error('Legacy append receipt cursor did not advance.');
+    if (!page.nextBeforeCursor || page.nextBeforeCursor === before) throw new Error('Legacy work-order receipt cursor did not advance.');
     before = page.nextBeforeCursor;
   }
 }
 
-async function persistExecutionReceipt(store, session, hostId, message, persisted = null, rawReceipt = message) {
+async function persistExecutionReceipt(store, session, hostId, message, { persisted, rawReceipt = message, orphanedAt } = {}) {
   const { sessionId, workOrderRoomId, workOrderId } = session;
   if (!workOrderRoomId || !workOrderId) return persisted || store.appendMessage(sessionId, message);
   const order = message.turnId ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
   const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  const node = order?.nodes?.[hostId];
-  const turnId = append?.turnId || (node?.execSessionId === sessionId ? node.turnId : '');
-  if (order?.workOrderId !== workOrderId || !matchesExecutionReceipt(rawReceipt, order, sessionId, turnId)) return null;
+  const node = append ? null : findBoundMainNode(order, hostId, sessionId, message.turnId);
+  const turnId = append?.turnId || node?.turnId;
+  if (order?.workOrderId !== workOrderId || order.roomId !== workOrderRoomId
+    || !matchesExecutionReceipt(rawReceipt, order, sessionId, turnId)) return null;
+  if (orphanedAt !== undefined && isStoppedWorkOrder(order)) return null;
+  const deadlineMs = Date.parse((append || node).backgroundWait?.deadlineAt || '');
+  if (orphanedAt !== undefined && Number.isFinite(deadlineMs)) {
+    if (orphanedAt < deadlineMs) return null;
+    message = {
+      ...message, status: 'timed_out', content: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。',
+    };
+  }
   const expectedBinding = {
     workOrderId: order.workOrderId,
     turnId,
@@ -92,10 +116,11 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     prNumber: order.verificationPrecheck?.prReady?.prNumber || order.prNumber || 0,
     headSha: order.headSha || order.verificationPrecheck?.headSha || '',
   };
-  const receiptId = append ? appendReceiptId(turnId) : '';
-  const messageId = /^m_wa_[a-f0-9]{40}$/.test(message.messageId) ? undefined : message.messageId;
+  const receiptId = executionReceiptId(turnId, append);
+  const messageId = /^m_w[am]_[a-f0-9]{40}$/.test(message.messageId) ? undefined : message.messageId;
+  const mainReceipt = append ? null : await getMainReceipt(store, sessionId, turnId);
   if (isTrustedInFlightWaitPayload(rawReceipt, expectedBinding)) {
-    return persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
+    return mainReceipt || persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
   }
   if (!isTerminalExecutionReceipt(rawReceipt)) return null;
   const resolveReceipt = () => ({
@@ -103,10 +128,10 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     deliveryEvidenceResolved: true,
     deliveryEvidence: extractWorkOrderDeliveryEvidence(rawReceipt, order, { sessionId, turnId }),
   });
-  if (!append) return persisted || store.appendMessage(sessionId, { ...resolveReceipt(), messageId });
-  if (classifyTrustedDeliveryState(rawReceipt, { seenEventIds: append.seenDeliveryEventIds }).isDuplicate) return null;
-  const prior = await findStoredAppendReceipt(store, order, append);
-  if (prior?.messageId === receiptId) return prior;
+  if (append && classifyTrustedDeliveryState(rawReceipt, { seenEventIds: append.seenDeliveryEventIds }).isDuplicate) return null;
+  const prior = append ? await findStoredAppendReceipt(store, order, append)
+    : mainReceipt || await findLegacyReceipt(store, order, sessionId, turnId, node.startedAt || order.createdAt || '', { preferSuccess: true });
+  if (prior && (!append || prior.messageId === receiptId)) return prior;
   return store.appendMessage(sessionId, {
     ...(prior || persisted || resolveReceipt()),
     messageId: receiptId,
@@ -240,5 +265,5 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  bindWorkOrderTurn, persistExecutionReceipt, settleAppend, verifiedDelivery, workOrderTurnFields,
+  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, settleAppend, verifiedDelivery, workOrderTurnFields,
 };

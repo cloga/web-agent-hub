@@ -1,6 +1,6 @@
 {
   "name": "copilot-web-agent-hub-worker",
-  "version": "0.2.93",
+  "version": "0.2.94",
   "private": true,
   "description": "Outbound-only local GitHub Copilot CLI/SDK worker for Web Agent Hub.",
   "type": "module",

@@ -208,12 +208,38 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         verificationAlertPending: true, verificationReworkPending: true,
         nodes: { worker: { hostId: 'worker', status: 'running', execSessionId: 'exec_delivery', turnId: 'exec_turn' } },
       } }));
+      const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+      const main = {
+        type: 'turn.start', sessionId: 'exec_delivery', turnId: 'exec_turn', hostId: 'worker',
+        payload: { member: { memberId: 'owner' } },
+      };
+      await f.store.updateSession('exec_delivery', {
+        workOrderId: 'wo_delivery', workOrderRoomId: 'sm_parent',
+        queueActiveTurns: { exec_turn: { hostId: 'worker' } },
+      });
+      await f.store.enqueuePendingTurn('worker', 'exec_turn', main);
+      const pendingMain = await f.store.getPendingTurn('worker', 'exec_turn');
+      assert.equal((await filterQueuePendingTurns(f.store, [pendingMain])).length, 1);
+      const superseded = { ...main, turnId: 'older_turn' };
+      await f.store.enqueuePendingTurn('worker', superseded.turnId, superseded);
+      const stale = await f.store.getPendingTurn('worker', superseded.turnId);
+      assert.deepEqual(await filterQueuePendingTurns(f.store, [stale]), [], 'Superseded turn cannot replay a running order');
       const stopped = await sessions.handleStopWorkOrder(request({
         headers: { cookie: cookie() }, params: { sessionId: 'sm_parent', workOrderId: 'wo_delivery' },
       }));
       assert.equal(stopped.status, 200);
       const saved = stopped.jsonBody.workOrder;
       assert.ok(saved.stoppedAt);
+      assert.equal(await f.store.getPendingTurn('worker', 'exec_turn'), null, 'Stop removes the undelivered primary before returning');
+      assert.equal((await f.store.getSession('exec_delivery')).queueActiveTurns?.exec_turn, undefined);
+      assert.deepEqual(await filterQueuePendingTurns(f.store, [pendingMain]), [], 'A polled pre-stop snapshot is not replayable');
+      await sessions.dispatchTurnStartReliably(f.store, 'worker', {
+        ...main, payload: { ...main.payload, workOrderId: 'wo_delivery', workOrderRoomId: 'sm_parent' },
+      });
+      assert.equal(await f.store.getPendingTurn('worker', 'exec_turn'), null, 'A delayed initial dispatch cannot enqueue again');
+      assert.ok(f.network.some(({ url, envelope }) => url.includes('/users/host%3Aworker')
+        && envelope.type === 'turn.cancel' && envelope.turnId === 'exec_turn'));
+      assert.ok(!f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === 'exec_turn'));
       assert.equal(saved.verificationStatus, 'stopped');
       assert.equal(saved.verificationAlertPending, false);
       assert.equal(saved.verificationReworkPending, false);
@@ -411,6 +437,8 @@ for (const [adapterType, boundary] of [['copilot-cli', 'enqueue'], ['dsh', 'tran
       assert.ok(source.continuationReservation);
       const pending = await f.store.listPendingTurns('reviewer');
       assert.equal(pending.length, 1, 'Stop must race a real pending row');
+      assert.deepEqual(await sessionQueue.filterQueuePendingTurns(f.store, pending), [], 'Polling waits for the source handoff');
+      assert.ok(await f.store.getPendingTurn('reviewer', pending[0].turnId), 'An uncommitted handoff is not acknowledged');
       assert.equal((await f.stop()).status, 200);
       assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
       // A poll that read the row before stop must also reject it.
@@ -538,7 +566,7 @@ for (const [adapterType, boundary, expected] of [
     const commands = f.network.filter(({ envelope }) => envelope.turnId === turnId);
     assert.deepEqual(commands.map(({ envelope }) => envelope.type), expected);
     for (const { url, envelope } of commands) {
-      assert.match(url, /\/groups\/host%3Areviewer\/:send\?/);
+      assert.match(url, envelope.type === 'turn.cancel' ? /\/users\/host%3Areviewer\/:send\?/ : /\/groups\/host%3Areviewer\/:send\?/);
       assert.equal(envelope.hostId, hostId);
       assert.equal(envelope.sessionId, execSessionId);
       if (envelope.type === 'turn.cancel') assert.equal(envelope.payload.workOrderId, workOrderId);

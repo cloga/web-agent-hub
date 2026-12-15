@@ -422,7 +422,68 @@ test('work-order append queue drain and legacy outbox/pending replay preserve th
   }
 });
 
-test('heartbeat replays primary receipts after a crash without dropping evidence or treating waits as terminal', async (t) => {
+test('outbox recovery cannot dispatch a primary turn once stoppedAt is set', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const store = new MemoryStore();
+  await startEvidenceOrder(store);
+  const now = new Date().toISOString();
+  await store.mutateWorkOrder('room', 'evidence', (order) => ({
+    patch: { nodes: { worker: { ...order.nodes.worker, turnId: 't_primary' } } },
+  }));
+  await store.updateSession('execution', {
+    queuedTurns: [{ id: 'primary', prompt: 'Run the work order.', createdBy: 'owner', createdAt: now }],
+  });
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  const interrupted = new Error('Pending handoff interrupted');
+  const dispatch = t.mock.fn(async (_store, hostId, envelope) => enqueue(hostId, envelope.turnId, envelope));
+  const queue = createQueueService({
+    store, publish: async () => {}, resolveMember: async () => ({ memberId: 'owner' }),
+    submit: async (_store, session, _member, body, options) => {
+      await options.dispatch(store, session.hostId, {
+        type: 'turn.start', sessionId: session.sessionId, turnId: options.turnId, payload: { prompt: body.prompt },
+      });
+      return { status: 202 };
+    },
+    dispatch,
+  });
+  t.mock.method(store, 'getPendingTurn', async () => { throw interrupted; }, { times: 1 });
+  await assert.rejects(queue.drain('execution'), interrupted);
+  assert.equal((await store.getSession('execution')).queueOutbox.length, 1);
+  await store.mutateWorkOrder('room', 'evidence', () => ({ patch: { stoppedAt: now } }));
+  await queue.drain('execution');
+  assert.equal(dispatch.mock.callCount(), 0);
+  assert.deepEqual((await store.getSession('execution')).queueOutbox, []);
+});
+
+test('a late primary failure settles the durable success, even after the initial ledger update crashed', async (t) => {
+  for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
+    await t.test(name, async (t) => {
+      const store = create();
+      const complete = await startEvidenceOrder(store);
+      const evidence = prReady();
+      const crash = new Error('Interrupted after success was written');
+      t.mock.method(store, 'mutateWorkOrder', async () => { throw crash; }, { times: 1 });
+      await assert.rejects(complete('original', { content: 'Delivered.', deliveryEvidence: evidence }), crash);
+      const [success] = await store.listMessages('execution');
+      assert.match(success.messageId, /^m_wm_[a-f0-9]{40}$/);
+      assert.equal((await store.getWorkOrder('room', 'evidence')).nodes.worker.status, 'running');
+
+      const envelope = { type: 'turn.start', sessionId: 'execution', turnId: 'original', payload: {} };
+      await store.enqueuePendingTurn('worker', 'original', envelope);
+      const pending = await store.getPendingTurn('worker', 'original');
+      assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [pending]), [], 'Durable success fences replay before ledger settlement');
+      const failure = { role: 'system', status: 'failed', content: 'Receipt POST timed out.', messageId: 'm_late_failure' };
+      const order = await complete('original', failure);
+      assert.equal(order.nodes.worker.status, 'completed');
+      assert.equal(order.nodes.worker.resultPreview, 'Delivered.');
+      assert.deepEqual(order.deliveryEvidence, evidence);
+      await complete('original', { ...failure, messageId: success.messageId });
+      assert.deepEqual(await store.listMessages('execution'), [success]);
+    });
+  }
+});
+
+test('heartbeat replays primary receipts after a crash and honors the background wait deadline', async (t) => {
   const membersJson = process.env.HUB_MEMBERS_JSON;
   const pubSubConnection = process.env.WEB_PUBSUB_CONNECTION_STRING;
   t.after(() => {
@@ -438,15 +499,19 @@ test('heartbeat replays primary receipts after a crash without dropping evidence
   for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
     for (const [outcome, terminal] of [
       ['orphan', null],
+      ['wait-deadline', null],
       ['completed', { role: 'assistant', status: 'completed' }],
       ['failed', { role: 'system', status: 'failed' }],
       ['timed_out', { role: 'system', status: 'timed_out' }],
     ]) {
       await t.test(`${name}: ${outcome}`, async (t) => {
         const store = create();
-        const complete = await startEvidenceOrder(store);
+        const complete = await startEvidenceOrder(store, { append: true });
         const now = Date.now();
         await store.upsertHost({ hostId: 'worker', lastSeen: new Date(now).toISOString() });
+        await store.mutateWorkOrder('room', 'evidence', (order) => ({
+          patch: { appends: [{ ...order.appends[0], turnId: 't_next' }] },
+        }));
         await store.updateSession('execution', {
           queueActiveTurns: { original: { hostId: 'worker', createdAt: new Date(now - 3600000).toISOString() } },
           queuedTurns: [{ id: 'next', prompt: 'Run the next turn', createdBy: 'owner', createdAt: new Date(now).toISOString() }],
@@ -460,25 +525,30 @@ test('heartbeat replays primary receipts after a crash without dropping evidence
           content: 'Waiting on CI.', deliveryState: 'in_flight',
           backgroundWait: { kind: 'ci', ref: 'ci-run', status: 'in_progress' },
         };
-        const waiting = await complete('original', waitPayload);
-        assert.equal(waiting.nodes.worker.deliveryPhase, 'in_flight');
-        const [wait] = await store.listMessages('execution');
-        assert.equal(wait.workOrderWait, true);
-        assert.equal(wait.deliveryState, undefined);
-        assert.equal(wait.backgroundWait, undefined);
-
         const errors = t.mock.method(console, 'error', () => {});
-        await sessionQueue.recoverHostQueues(store, 'worker', { now, activeTurnIds: ['original'] });
-        assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
-        assert.ok((await store.getSession('execution')).queueActiveTurns.original);
-        assert.equal((await store.getWorkOrder('room', 'evidence')).nodes.worker.status, 'running');
+        const idleHost = { activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now).toISOString() };
+        let deadline = now;
+        if (outcome !== 'orphan') {
+          const waiting = await complete('original', waitPayload);
+          assert.equal(waiting.nodes.worker.deliveryPhase, 'in_flight');
+          const [wait] = await store.listMessages('execution');
+          assert.equal(wait.workOrderWait, true);
+          deadline = Date.parse(waiting.nodes.worker.backgroundWait.deadlineAt);
+          await sessionQueue.recoverHostQueues(store, 'worker', { ...idleHost, now: deadline - 1 });
+          assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
+          assert.ok((await store.getSession('execution')).queueActiveTurns.original);
+          assert.equal((await store.getWorkOrder('room', 'evidence')).nodes.worker.status, 'running');
+          assert.deepEqual(await store.listMessages('execution'), [wait]);
+        }
 
         const evidence = prReady();
         if (terminal) await interrupt({ ...terminal, content: 'CI finished.', deliveryEvidence: evidence });
         // A late wait must not mask a persisted terminal receipt.
-        if (outcome === 'completed') await interrupt(waitPayload);
+        if (outcome === 'completed') await store.appendMessage('execution', {
+          ...waitPayload, turnId: 'original', role: 'assistant', status: 'completed', workOrderWait: true,
+        });
         await sessionQueue.recoverHostQueues(store, 'worker', {
-          now, activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now).toISOString(),
+          ...idleHost, now: outcome === 'wait-deadline' ? deadline : now,
         });
         assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
         const session = await store.getSession('execution');
@@ -486,10 +556,10 @@ test('heartbeat replays primary receipts after a crash without dropping evidence
         assert.deepEqual(session.queuedTurns, []);
         assert.ok(await store.getPendingTurn('worker', 't_next'));
         const order = await store.getWorkOrder('room', 'evidence');
-        assert.equal(order.nodes.worker.status, terminal ? outcome : 'failed');
+        assert.equal(order.nodes.worker.status, outcome === 'wait-deadline' ? 'timed_out' : (terminal ? outcome : 'failed'));
         if (outcome === 'completed') assert.deepEqual(order.deliveryEvidence, evidence);
         if (!terminal) {
-          const orphan = (await store.listMessages('execution')).find((m) => m.messageId === 'm_orphan_original');
+          const orphan = (await store.listMessages('execution')).find((m) => m.turnId === 'original' && m.role === 'system');
           assert.equal(orphan?.failurePhase, 'orphan');
         }
       });
