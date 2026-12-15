@@ -395,11 +395,15 @@ executor. A direct request defaults to one unified delivery per source message
 and repository. Use `append_task` on the original order for corrections and
 `get_task_status` for progress, not a second Critic or merge order. A competing
 dispatch returns `UNIFIED_DELIVERY_EXISTS` with the original order ID once
-persisted. Use `independentTask: true` for a genuinely separate parallel goal;
+persisted. An append associates its source message with that same executor.
+The Hub also checks merge-only requests against independently confirmed
+PR numbers and full head SHAs, including linked follow-ups.
+Use `independentTask: true` for a genuinely separate parallel goal;
 other repositories, linked dependencies (`followupOf`), recovery continuations,
 explicit project rooms and legacy delivery retain their own routes. Routine
 instructions to preserve existing gates do not raise reasoning effort by
-themselves. This does not change the risk classifier or approval rules.
+themselves. This changes the Hub's requested effort, not the risk classifier
+or approval rules. DSH still selects reasoning depth in its own runtime.
 
 Primary and appended code turns carry the work-order ID and unified strategy
 when negotiated. For `hub_unified_premerge` code delivery, Copilot SDK and DSH

@@ -4395,7 +4395,7 @@ function directFeatureRepo(session, actor, projectRepo) {
 function ownsFeatureSource(order, sourceMessageId, repo) {
   return isUnifiedPremergeOrder(order) && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === repo
     && ((!order.independentTask && !order.continuationOf && !order.followupOf && order.sourceMessageId === sourceMessageId)
-      || order.appends?.some((append) => append.sourceMessageId === sourceMessageId));
+      || order.appends?.some((append) => append?.sourceMessageId === sourceMessageId));
 }
 
 async function existingDelivery(store, member, nodeMap, owner) {
@@ -4421,6 +4421,15 @@ async function reserveFeatureExecutor(store, member, nodeMap, { roomId, sourceMe
   if (ownsFeatureSource(owner, sourceMessageId, repo)) {
     if (owner.workOrderId === workOrderId) return {};
     return { error: await existingDelivery(store, member, nodeMap, owner) };
+  }
+
+  async function releaseFeatureExecutor(store, roomId, key, workOrderId) {
+    try {
+      await store.releaseWorkOrderDispatch(roomId, key, workOrderId);
+    } catch (error) {
+      // A transient cleanup failure must not strand an already persisted turn before dispatch.
+      console.warn('[work-order] Executor reservation cleanup deferred to expiry.', workOrderId, error.message);
+    }
   }
   return { error: { status: 409, jsonBody: {
     code: 'WORK_ORDER_DISPATCH_IN_PROGRESS', error: 'This request is already assigning an executor. Check get_task_status.',
@@ -5474,7 +5483,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       await store.releaseWorkOrderDispatch(sessionId, dispatchKeyInfo.key, workOrderId).catch(() => {});
     }
     if (executorReservation && (!workOrderPersisted || verificationStrategy !== VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE)) {
-      await store.releaseWorkOrderDispatch(sessionId, executorReservation, workOrderId);
+      await releaseFeatureExecutor(store, sessionId, executorReservation, workOrderId);
     }
   }
 
@@ -6603,7 +6612,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     committed = await commitAppend();
   } finally {
     if (claim?.key && !ownsFeatureSource(committed?.workOrder, sourceMessageId, repo)) {
-      await store.releaseWorkOrderDispatch(sessionId, claim.key, workOrderId);
+      await releaseFeatureExecutor(store, sessionId, claim.key, workOrderId);
     }
   }
   const { workOrder: updatedWo, result: mutRes } = committed;
