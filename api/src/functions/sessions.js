@@ -1284,7 +1284,7 @@ async function handlePostMessage(request) {
 }
 
 async function handleAppendMessage(request, {
-  authenticatedHost = null, persistedMessage = null, orphanedAt, orphanSnapshot = null, store = getStore(),
+  authenticatedHost = null, persistedMessage = null, orphanedAt, orphanSnapshot = null, store = getStore(), leaseWaitMs = 10000,
 } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
@@ -1582,7 +1582,14 @@ async function handleAppendMessage(request, {
       if (!committed) return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
       if (!backgroundWake) await store.ackPendingTurn(hostAuth.hostId, body.turnId);
       return { status: 201, jsonBody: { message: saved }, sourceMessageId, followupWakeTurnId };
-    }, { waitMs: 5000 });
+    }, { waitMs: orphanRecovery ? 500 : leaseWaitMs });
+    if (persisted.status === 409 && persisted.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+      return {
+        status: 503,
+        headers: { 'Cache-Control': 'no-store', 'Retry-After': '2' },
+        jsonBody: persisted.jsonBody,
+      };
+    }
     if (persisted.status !== 201) return persisted;
     if (persisted.jsonBody.nativeContextReplayed) {
       await require('./sessionQueue').continueNativeContextReplay(store, sessionId, hostAuth.hostId, body.turnId, persisted.completedOutboxId);

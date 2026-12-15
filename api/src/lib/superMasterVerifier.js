@@ -23,6 +23,7 @@ const {
 } = require('./workOrders');
 const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
+const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
@@ -604,13 +605,15 @@ async function notifyVerificationEscalation(store, workOrder, send) {
     }
     delivered = true;
   } finally {
-    await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => (
+    await withRoomSweepCleanup(() => store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => (
       latest.verificationAlertLease?.id === lease.id ? { patch: {
         verificationAlertLease: null,
         ...(delivered && eligible(latest) && latest.verificationRunId === workOrder.verificationRunId
           ? { verificationAlertPending: false, verificationAlertDeliveredAt: new Date().toISOString() } : {}),
       } } : { abort: true }
-    ));
+    ))).catch((err) => {
+      console.error('[super-master] Failed to release verification alert lease:', workOrder.workOrderId, err?.message || err);
+    });
   }
 }
 

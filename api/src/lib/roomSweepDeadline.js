@@ -11,7 +11,8 @@ async function withRoomSweepDeadline(deadlineAtMs, action) {
   const remainingMs = deadlineAtMs - Date.now();
   if (remainingMs <= 0) abort();
   const timer = remainingMs > 0 ? setTimeout(abort, remainingMs) : null;
-  const scope = { signal: controller.signal, requests: new Set() };
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  const scope = { signal: controller.signal, deadlineAtMs, requests: new Set() };
   try {
     return await sweepScope.run(scope, action, scope.signal);
   } finally {
@@ -24,6 +25,19 @@ async function withRoomSweepDeadline(deadlineAtMs, action) {
 function roomSweepSignal(signal) {
   const current = sweepScope.getStore()?.signal;
   return current && signal && signal !== current ? AbortSignal.any([current, signal]) : current || signal;
+}
+
+function roomSweepRemainingMs() {
+  const scope = sweepScope.getStore();
+  if (!scope || !Number.isFinite(scope.deadlineAtMs)) return Infinity;
+  return Math.max(0, scope.deadlineAtMs - Date.now());
+}
+
+// Run lease release or similar cleanup in a fresh bounded scope so an already-aborted
+// parent sweep AbortSignal cannot prevent releasing a persisted lease.
+async function withRoomSweepCleanup(action, timeoutMs = 2000) {
+  if (!sweepScope.getStore()) return action();
+  return withRoomSweepDeadline(Date.now() + Math.max(250, Number(timeoutMs) || 2000), action);
 }
 
 // Scope cancellation to SDK requests made by this sweep, including retries and nested store operations.
@@ -50,4 +64,10 @@ const roomSweepStorageOptions = {
   }],
 };
 
-module.exports = { roomSweepSignal, withRoomSweepDeadline, roomSweepStorageOptions };
+module.exports = {
+  roomSweepSignal,
+  roomSweepRemainingMs,
+  withRoomSweepDeadline,
+  withRoomSweepCleanup,
+  roomSweepStorageOptions,
+};

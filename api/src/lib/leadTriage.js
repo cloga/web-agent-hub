@@ -7,6 +7,7 @@ const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBounda
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { redact } = require('./anomalyInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
+const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 
 const LEAD_TRIAGE = 'needs_lead_triage';
 const LEAD_TRIAGE_ROLE = 'super_master_lead_triage';
@@ -722,7 +723,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     return (await store.getWorkOrder(order.roomId, order.workOrderId));
   } finally {
     if (!delivered) {
-      await releaseLease().catch(() => {});
+      await withRoomSweepCleanup(() => releaseLease()).catch(() => {});
     }
   }
 }
