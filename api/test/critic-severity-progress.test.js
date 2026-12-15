@@ -829,6 +829,151 @@ test('legacy append reconciliation ignores persisted background waits and keeps 
   assert.match(settled.appends[0].resultPreview, new RegExp(SHA_B));
 });
 
+async function orphanAppendFixture(t, { restarted = false, startedAgoMs = 120_000 } = {}) {
+  const { store, smSession, execSession, workOrder } = await createIntegrationFixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const originalHostStartedAt = new Date(Date.now() - 600_000).toISOString();
+  const hostStartedAt = restarted ? new Date(Date.now() - 20_000).toISOString() : originalHostStartedAt;
+  const appends = [1, 2].map((n) => ({
+    appendId: `append_${n}`, turnId: `t_append_${n}`, targetHostId: 'worker', execSessionId: execSession.sessionId,
+    content: `Follow-up ${n}`, idempotencyKey: `request_${n}`, requestedBy: { memberId: 'owner' },
+    status: n === 1 ? 'running' : 'queued', route: n === 1 ? 'resume' : 'queue',
+    createdAt: new Date(Date.now() - startedAgoMs).toISOString(),
+    startedAt: n === 1 ? new Date(Date.now() - startedAgoMs).toISOString() : '',
+  }));
+  await store.mutateWorkOrder(smSession.sessionId, workOrder.workOrderId, (latest) => ({
+    patch: {
+      nodes: { worker: { ...latest.nodes.worker, status: 'completed' } },
+      appends, verificationStatus: '', dispatchedBySuperMasterSessionId: '',
+    },
+  }));
+  const load = () => store.getWorkOrder(smSession.sessionId, workOrder.workOrderId);
+  const heartbeat = (activeTurnIds = [], patch = {}) => store.upsertHost({
+    hostId: 'worker', adapterType: 'copilot-cli', startedAt: hostStartedAt, activeTurnIds, ...patch,
+  });
+  await heartbeat();
+  const reconcile = async () => sessions.reconcileWorkOrderLiveness(store, smSession.sessionId, await load());
+  const finish = (turnId) => sessions.handleAppendMessage(makeReq({
+    params: { sessionId: execSession.sessionId },
+    body: { turnId, role: 'assistant', status: 'completed', content: `Follow-up commit ${SHA_B}; tests passed.` },
+  }), { authenticatedHost: { hostId: 'worker' }, store });
+  return { store, execSession, load, heartbeat, reconcile, finish, appends };
+}
+
+test('host restart replays the running append once and the sweep unblocks a successor whose delivery was also lost', async (t) => {
+  const { store, load, heartbeat, finish, appends } = await orphanAppendFixture(t, { restarted: true });
+  const stale = await load();
+  await Promise.all(Array.from({ length: 4 }, () => sessions.reconcileWorkOrderLiveness(store, stale.roomId, stale)));
+  const [first, second] = (await load()).appends;
+  assert.equal(first.orphanRecoveryReason, 'host_restart');
+  assert.equal(first.orphanRecoveryAttempts, 1);
+  assert.equal(first.appendId, appends[0].appendId);
+  assert.equal(first.idempotencyKey, appends[0].idempotencyKey);
+  assert.notEqual(first.turnId, appends[0].turnId);
+  assert.equal(second.status, 'queued');
+  const [dispatch] = await store.listPendingTurns('worker');
+  assert.equal((await store.listPendingTurns('worker')).length, 1);
+  assert.equal(dispatch.turnId, first.turnId);
+  assert.equal(dispatch.envelope.sessionId, first.execSessionId);
+  assert.match(dispatch.envelope.payload.prompt, /已有成果直接报告/);
+  await finish(appends[0].turnId);
+  assert.equal((await load()).appends[0].status, 'running', 'a late old-generation receipt cannot settle the replay');
+  assert.equal((await finish(first.turnId)).status, 201);
+  assert.deepEqual((await load()).appends.map((a) => a.status), ['completed', 'running']);
+
+  t.mock.timers.tick(90_000);
+  await heartbeat();
+  await sessions.runRoomBatchSweepTick(store);
+  const successor = (await load()).appends[1];
+  assert.equal(successor.appendId, second.appendId);
+  assert.equal((await store.getPendingTurn('worker', successor.turnId)).turnId, successor.turnId);
+  assert.equal((await finish(successor.turnId)).status, 201);
+  assert.deepEqual((await load()).appends.map((a) => a.status), ['completed', 'completed']);
+});
+
+test('an orphaned append settles the stored receipt instead of replaying an already completed delivery', async (t) => {
+  const { store, load, reconcile, appends, execSession } = await orphanAppendFixture(t, { restarted: true });
+  const receiptId = `m_wa_${createHash('sha256').update(appends[0].turnId).digest('hex').slice(0, 40)}`;
+  await store.appendMessage(execSession.sessionId, {
+    messageId: receiptId, turnId: appends[0].turnId, role: 'assistant', status: 'completed',
+    content: `Follow-up commit ${SHA_B}; tests passed.`,
+  }, { insertOnly: true });
+  await reconcile();
+  const [first, second] = (await load()).appends;
+  assert.equal(first.status, 'completed');
+  assert.equal(first.receiptMessageId, receiptId);
+  assert.equal(first.turnId, appends[0].turnId);
+  assert.equal(second.status, 'running');
+  assert.deepEqual(await store.listPendingTurns('worker'), []);
+});
+
+test('absence on an online host only triggers append recovery after grace and with no active evidence', async (t) => {
+  const { store, execSession, appends, heartbeat, reconcile } = await orphanAppendFixture(t, { startedAgoMs: 89_999 });
+  const { turnId } = appends[0];
+  assert.equal((await reconcile()).appends[0].turnId, turnId, 'startup grace');
+  t.mock.timers.tick(1);
+  await heartbeat([turnId]);
+  assert.equal((await reconcile()).appends[0].turnId, turnId, 'host reports the turn active');
+  await heartbeat(null);
+  assert.equal((await reconcile()).appends[0].turnId, turnId, 'activity evidence is incomplete');
+  await heartbeat();
+  await store.mutateSession(execSession.sessionId, () => ({
+    patch: { queueActiveTurns: { [turnId]: { hostId: 'worker', createdAt: appends[0].startedAt } } },
+  }));
+  assert.equal((await reconcile()).appends[0].turnId, turnId, 'session still reports the turn active');
+  assert.deepEqual(await store.listPendingTurns('worker'), []);
+  await require('../src/functions/sessionQueue').recoverHostQueues(store, 'worker', {
+    idle: true, activeSessionIds: [], activeTurnIds: [], now: Date.now(),
+  });
+  const { probeWorkOrderEvidence, workOrderGeneration } = require('../src/lib/dueWorkOrderSweep');
+  const order = await store.getWorkOrder(execSession.workOrderRoomId, execSession.workOrderId);
+  const observation = await probeWorkOrderEvidence({
+    store, order, generation: workOrderGeneration(order), nowMs: Date.now(),
+    hostMap: new Map([['worker', await store.getHost('worker')]]), isHostOnline: () => true,
+  });
+  assert.ok(observation.checkedSources.some((source) => source.detail === 'append_orphaned:host_turn_absent'));
+  assert.notEqual(observation.verdict, 'confirmed_not_executed');
+  const recovered = (await reconcile()).appends[0];
+  assert.equal(recovered.orphanRecoveryReason, 'host_turn_absent');
+  assert.notEqual(recovered.turnId, turnId);
+  assert.equal(recovered.status, 'running');
+});
+
+test('two orphan recoveries are the limit and exhaustion unblocks the next append', async (t) => {
+  const { store, load, heartbeat, reconcile } = await orphanAppendFixture(t);
+  for (const attempt of [1, 2]) {
+    const recovered = (await reconcile()).appends[0];
+    assert.equal(recovered.orphanRecoveryAttempts, attempt);
+    assert.ok(await store.getPendingTurn('worker', recovered.turnId));
+    await store.ackPendingTurn('worker', recovered.turnId);
+    await store.mutateSession(recovered.execSessionId, () => ({ patch: { queueActiveTurns: {} } }));
+    t.mock.timers.tick(90_000);
+    await heartbeat();
+  }
+  const exhausted = (await reconcile()).appends[0];
+  assert.equal(exhausted.status, 'failed');
+  assert.match(exhausted.error, /exhausted after 2 retries/);
+  assert.equal(exhausted.orphanRecoveryAttempts, 2);
+  assert.equal((await load()).appends[1].status, 'running');
+  assert.deepEqual(await store.listPendingTurns('worker'), []);
+  assert.deepEqual((await reconcile()).appends[0], exhausted);
+});
+
+test('failed durable enqueue reuses the reserved append attempt without spending another recovery', async (t) => {
+  const { store, load, reconcile } = await orphanAppendFixture(t);
+  const enqueue = t.mock.method(store, 'enqueuePendingTurn', async () => { throw new Error('Injected enqueue failure'); });
+  await assert.rejects(reconcile(), /Injected enqueue failure/);
+  const reserved = (await load()).appends[0];
+  assert.equal(reserved.dispatchStatus, 'pending');
+  enqueue.mock.restore();
+  const recovered = (await reconcile()).appends[0];
+  assert.equal(recovered.turnId, reserved.turnId);
+  assert.equal(recovered.orphanRecoveryAttempts, 1);
+  assert.ok(await store.getPendingTurn('worker', reserved.turnId));
+  const messages = await store.listMessages(reserved.execSessionId);
+  assert.equal(messages.filter((m) => m.turnId === reserved.turnId && m.role === 'user').length, 1);
+});
+
 test('a failed latest delivery append goes to triage even if the original node was blocked', async (t) => {
   const { store, smSession, workOrder } = await createIntegrationFixture(t);
   const { sessionId } = smSession;

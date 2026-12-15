@@ -1151,6 +1151,7 @@ class MemoryStore {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      activeTurnIds: host.activeTurnIds ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
@@ -2605,6 +2606,7 @@ class AzureStorageStore {
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        activeTurnIds: host.activeTurnIds ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),

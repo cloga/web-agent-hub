@@ -6,11 +6,12 @@ const { redact } = require('./anomalyInbox');
 const { canMemberAccessSession, loadMembers } = require('./auth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
+const { appendOrphanReason } = require('./hostRestartRecovery');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
 const { isMissedHandoffDue } = require('./missedHandoffs');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
-const { findStoredAppendReceipt, getMainReceipt, isActiveAppend } = require('./workOrderAppendLifecycle');
+const { appendTarget, findStoredAppendReceipt, getMainReceipt, isActiveAppend } = require('./workOrderAppendLifecycle');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const { deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
@@ -205,6 +206,12 @@ function activeExecutionStage(order) {
   const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
   if (appends.some((append) => ['queued', 'running', 'retrying'].includes(append.status))) return 'append';
   return 'main';
+}
+
+function canRecoverRunningAppend(order) {
+  return !isClosedForSweep(order) && activeExecutionStage(order) === 'append' && !hasHumanBoundary(order)
+    && !order.humanDecisions?.some((decision) => decision?.status === 'pending')
+    && Boolean(order.appends?.some((append) => append?.status === 'running'));
 }
 
 function collectCurrentGenerationTurnIds(order) {
@@ -1502,6 +1509,7 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
     return { status: 'ok', signal: 'not_executed', zeroSideEffect: true, detail: 'stage_action_not_dispatched_to_host' };
   }
   const stage = activeExecutionStage(order);
+  const runningAppend = stage === 'append' ? (order.appends || []).find((a) => a?.status === 'running') : null;
   let hostId = primaryTargetHostId(order);
   let execSessionId = order.nodes?.[hostId]?.execSessionId || '';
   if (stage === 'verifying') {
@@ -1511,9 +1519,8 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
     hostId = String(order.verificationSerial?.hostId || (room?.isSuperMaster ? room.hostId : '') || '');
     execSessionId = String(order.verificationSerial?.sessionId || '');
   } else if (stage === 'append') {
-    const activeAppend = (order.appends || []).find((a) => isActiveAppend(a));
-    if (activeAppend?.targetHostId) hostId = String(activeAppend.targetHostId);
-    execSessionId = String(activeAppend?.execSessionId || order.nodes?.[hostId]?.execSessionId || '');
+    const activeAppend = runningAppend || (order.appends || []).find(isActiveAppend);
+    if (activeAppend) ({ hostId, sessionId: execSessionId } = appendTarget(order, activeAppend));
   } else if (stage === 'triage') {
     hostId = String(order.triageParentHostId || (room?.isSuperMaster ? room.hostId : '') || '');
     execSessionId = order.verificationStatus === LEAD_TRIAGE_INCOMPLETE
@@ -1529,11 +1536,16 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
     return { status: 'unreadable', signal: 'unknown', detail: `host_offline:${adapterType}`, hostId, adapterType };
   }
 
-  const turnId = generation.activeTurnIds[0] || '';
+  const turnId = runningAppend?.turnId || generation.activeTurnIds[0] || '';
   if (execSessionId && turnId && typeof store.getSession === 'function') {
     const execSession = await store.getSession(execSessionId);
     if (execSession && (execSession.queueActiveTurns?.[turnId] || execSession.superMasterActiveTurns?.[turnId])) {
       return { status: 'ok', signal: 'in_flight', detail: `host_turn_active:${adapterType}`, hostId, adapterType };
+    }
+    if (execSession && runningAppend) {
+      const reason = appendOrphanReason(runningAppend, host, nowMs);
+      // A lost turn may already have produced side effects; this is not proof of non-execution.
+      if (reason) return { status: 'ok', signal: 'unknown', detail: `append_orphaned:${reason}`, hostId, adapterType };
     }
   }
   if (Array.isArray(host.activeTurnIds) && turnId && host.activeTurnIds.includes(turnId)) {
@@ -2794,6 +2806,7 @@ async function persistDueSweepState(store, room, patch, nowMs) {
 }
 
 module.exports = {
+  canRecoverRunningAppend,
   DUE_SWEEP_PAGE_SIZE,
   DEFAULT_RESERVED_DUE_CAPACITY,
   DEFAULT_MAX_DUE_PER_TICK,

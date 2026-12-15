@@ -1,10 +1,10 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
-const { bindWorkOrderTurn, findStoredAppendReceipt, getMainReceipt, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
-const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
+const { HOST_RESTART_CONTINUATION, appendOrphanReason } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
@@ -857,6 +857,26 @@ async function recoverHostQueues(store, hostId, {
             && !sessionListedActive;
           const stalePastHardLimit = !turn.followupWakeTurnId && Number.isFinite(turnTs)
             && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
+          if (workOrderExecution && (idleConfirmed || hostRestartedPastDrain || stalePastHardLimit
+            || (activeTurnSet && !incompleteActivity))) {
+            const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+            const append = findBoundAppend(order, hostId, session.sessionId, turnId);
+            if (isActiveAppend(append) && !append.backgroundWait) {
+              // Retire only the stale queue registration. The append ledger owns replay and its retry budget.
+              if (!incompleteActivity && appendOrphanReason(append, await store.getHost(hostId), now)) {
+                await store.mutateSession(session.sessionId, async (latest) => {
+                  const current = latest.queueActiveTurns?.[turnId];
+                  if (latest.archivedAt || latest.hostId !== hostId || !isDeepStrictEqual(current, turn)
+                    || latest.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === turnId)
+                    || await store.getPendingTurn(hostId, turnId)
+                    || await findStoredAppendReceipt(store, order, append)) return { abort: true };
+                  const { [turnId]: retired, ...queueActiveTurns } = latest.queueActiveTurns;
+                  return { patch: { queueActiveTurns } };
+                });
+              }
+              continue;
+            }
+          }
           if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
           if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
             const observedMs = Date.parse(turn.idleObservedAt || '');
