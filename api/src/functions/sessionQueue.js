@@ -1163,7 +1163,10 @@ function errorResponse(error) {
   return {
     status: error instanceof QueueError ? error.status : 503,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { error: error instanceof QueueError ? error.message : 'Queue operation could not complete; refresh and retry with the same clientItemId.' },
+    jsonBody: {
+      error: error instanceof QueueError ? error.message : 'Queue operation could not complete; refresh and retry with the same clientItemId.',
+      ...(error instanceof QueueError && error.code ? { code: error.code } : {}),
+    },
   };
 }
 
@@ -1183,7 +1186,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
         throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
       }
       if (session.archivedAt || session.rolloverTargetId) {
-        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。', 'SUPER_MASTER_ARCHIVED');
       }
     }
     const itemId = sanitizeId(request.params?.itemId);

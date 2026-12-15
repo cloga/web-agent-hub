@@ -66,7 +66,8 @@ const {
 } = require('../lib/superMaster');
 const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
+  recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
@@ -176,7 +177,7 @@ const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
-const { selectPhaseHandover } = require('../lib/superMasterHandover');
+const { isPrimaryPhase, selectPhaseHandover } = require('../lib/superMasterHandover');
 const { canWatchOrder, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake, watchReceiptId } = require('../lib/watchBatch');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
@@ -3124,9 +3125,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     }
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
       if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
-      if (latest.archivedAt || latest.rolloverTargetId) {
-        return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
-      }
+      if (latest.archivedAt) return rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
+      if (latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
       const submit = async (target) => {
         if (target.memberId !== member.memberId
           || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
@@ -3160,6 +3160,22 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
         return result;
       };
+      if (options.queueIngress && isPrimaryPhase(latest) && deliveryMode === 'normal' && !body.replyToMessageId) {
+        const phase = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
+        if (phase.status >= 400) return phase;
+        if (phase.status === 201) {
+          const { session: next, previousSession } = phase.jsonBody;
+          return withSuperMasterLease(store, next.sessionId, async (current) => {
+            if (current.archivedAt || current.rolloverTargetId) return archivedSuperMasterResponse(current);
+            const result = await submit(current);
+            if (result.status < 300) {
+              result.jsonBody.session ??= current;
+              result.jsonBody.previousSession = previousSession;
+            }
+            return result;
+          });
+        }
+      }
       return submit(latest);
     }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
     if (options.preparationOwner && session.queueDispatch?.inputOutboxId && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
@@ -3612,7 +3628,7 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   };
 }
 
-async function handleSuperMasterRollover(request) {
+async function handleSuperMasterPhaseAction(request, { compact = false } = {}) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   let body;
@@ -3630,24 +3646,27 @@ async function handleSuperMasterRollover(request) {
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
-  if (!session.isSuperMaster || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
+  if (!isPrimaryPhase(session)) {
     return { status: 400, jsonBody: { error: 'Only a primary Super Master can open a new phase.' } };
   }
   return withSuperMasterLease(store, session.sessionId, async (latest) => {
-    const result = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
-    if (result.status === 201) {
-      result.jsonBody.notice = `已原地压缩上下文 · 第 ${result.jsonBody.session.runnerEpoch} 轮，历史消息与队列完整保留`;
+    if (latest.memberId !== member.memberId || !isPrimaryPhase(latest)
+      || !canMemberAccessSession(member, latest, nodeMap.get(latest.hostId) || null, nodeMap)) {
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
     }
-    return result;
+    if (!compact) return rolloverSuperMaster(store, latest, member, nodeMap, hostMap);
+    if (latest.archivedAt || latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
+    return compactSuperMaster(store, latest, member, nodeMap, hostMap);
   });
 }
 
+const handleSuperMasterRollover = (request) => handleSuperMasterPhaseAction(request);
 app.http('superMasterSessionRollover', {
   methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/rollover',
   handler: handleSuperMasterRollover,
 });
 
-const handleSuperMasterCompact = handleSuperMasterRollover;
+const handleSuperMasterCompact = (request) => handleSuperMasterPhaseAction(request, { compact: true });
 app.http('superMasterSessionCompact', {
   methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/compact',
   handler: handleSuperMasterCompact,

@@ -1273,7 +1273,8 @@
           <div class="sm-settings-divider"></div>
           <div class="sm-settings-section">
             <div class="sm-phase-actions">
-              <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
+              <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">开启新阶段</button>
+              <button id="sm-compact-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
               <button id="sm-reset-btn" type="button" class="btn-danger-outline sm-reset-btn">重置并交接新会话</button>
             </div>
             <div id="sm-reset-confirm" class="sm-reset-confirm hidden" role="region" aria-label="确认重置并交接新会话">
@@ -1287,7 +1288,7 @@
                 <button id="sm-reset-cancel-btn" type="button" class="btn-ghost-sm">取消</button>
               </div>
             </div>
-            <p class="mcp-settings-hint">空闲时原地压缩，主线程、历史消息与待办保持不变；若队列或上下文卡住，可用「重置并交接新会话」归档旧会话并生成新会话接力。</p>
+            <p class="mcp-settings-hint">空闲时可归档旧阶段并携带摘要继续，或原地压缩以保留当前会话。若队列或上下文卡住，可使用「重置并交接新会话」。</p>
             <select id="sm-history-select" class="sm-settings-host-select" aria-label="回看 Super Master 历史阶段"></select>
           </div>
           <div class="sm-settings-divider"></div>
