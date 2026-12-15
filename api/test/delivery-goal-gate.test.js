@@ -1,0 +1,1565 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
+const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { projectLiveRelease } = require('../src/lib/liveE2e');
+const { normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
+const {
+  computeScenarioDigest,
+  verifyScenarioIntegrity,
+  evaluateDeliveryGoalGate,
+  handleRegisterGoalGate,
+  handleGetGoalGate,
+  handleRegisterScenario,
+  handleRecordEvidence,
+  handleSettleGoalGate,
+} = require('../src/lib/deliveryGoalGate');
+
+const REPO = 'example/web-agent-hub';
+const PR_NUMBER = 131;
+const PR_HEAD_SHA = '1'.repeat(40);
+const MERGE_SHA = '2'.repeat(40);
+const OLD_MERGE_SHA = '9'.repeat(40);
+const DSH_MANIFEST_SHA256 = 'a'.repeat(64);
+const COPILOT_MANIFEST_SHA256 = 'b'.repeat(64);
+const DEPLOY_MANIFEST_SHA256 = 'c'.repeat(64);
+const RECOMMENDED = Object.freeze({ dsh: '0.2.99', 'copilot-cli': '0.2.103' });
+
+const BASE_TIME = Date.now() + 5_000;
+const isoAt = (offsetSec) => new Date(BASE_TIME + offsetSec * 1000).toISOString();
+
+function createMockTableClient({ supportsCas = true } = {}) {
+  const rows = new Map();
+  let version = 0;
+  const makeError = (statusCode) => Object.assign(new Error(`MockTable ${statusCode}`), { statusCode });
+  const keyOf = (pk, rk) => `${pk}\u0000${rk}`;
+
+  const table = {
+    async getEntity(pk, rk) {
+      const row = rows.get(keyOf(pk, rk));
+      if (!row) throw makeError(404);
+      return structuredClone(row);
+    },
+    async upsertEntity(entity) {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    },
+    async deleteEntity(pk, rk, opts) {
+      const key = keyOf(pk, rk);
+      const current = rows.get(key);
+      if (!current) throw makeError(404);
+      if (opts?.etag && current.etag !== opts.etag) throw makeError(412);
+      rows.delete(key);
+    },
+    listEntities({ queryOptions } = {}) {
+      const filter = String(queryOptions?.filter || '');
+      const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
+      const scan = async function* () {
+        for (const row of rows.values()) {
+          if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
+          yield structuredClone(row);
+        }
+      };
+      return Object.assign(scan(), {
+        async *byPage({ maxPageSize }) {
+          let page = [];
+          for await (const row of scan()) {
+            page.push(row);
+            if (page.length === maxPageSize) {
+              yield page;
+              page = [];
+            }
+          }
+          if (page.length) yield page;
+        },
+      });
+    },
+  };
+
+  if (supportsCas) {
+    table.createEntity = async (entity) => {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      if (rows.has(key)) throw makeError(409);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    };
+    table.updateEntity = async (entity, _mode, { etag } = {}) => {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      const current = rows.get(key);
+      if (!current) throw makeError(404);
+      if (etag && current.etag !== etag) throw makeError(412);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    };
+  }
+  return { table, rows };
+}
+
+function createMockBlobContainer() {
+  const blobs = new Map();
+  return {
+    getBlockBlobClient(key) {
+      return {
+        async uploadData(buf) {
+          blobs.set(key, Buffer.isBuffer(buf) ? Buffer.from(buf) : Buffer.from(String(buf), 'utf8'));
+        },
+        async downloadToBuffer() {
+          if (!blobs.has(key)) throw Object.assign(new Error('BlobNotFound'), { statusCode: 404 });
+          return Buffer.from(blobs.get(key));
+        },
+        async deleteIfExists() {
+          blobs.delete(key);
+        },
+      };
+    },
+  };
+}
+
+function createAzureStore({ hostsSupportsCas = true } = {}) {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  store.authTable = createMockTableClient().table;
+  store.hostsTable = createMockTableClient({ supportsCas: hostsSupportsCas }).table;
+  store.sessionsTable = createMockTableClient({ supportsCas: true }).table;
+  store.messagesTable = createMockTableClient({ supportsCas: true }).table;
+  store.blobContainer = createMockBlobContainer();
+  return store;
+}
+
+function makeEnv() {
+  return {
+    HUB_SESSION_SECRET: 'test-delivery-goal-gate-session-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { memberId: 'owner', role: 'owner' },
+      { memberId: 'reader', role: 'family' },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'dsh-host-1': 'dsh-token-1',
+      'copilot-host-1': 'copilot-token-1',
+      'rogue-host': 'rogue-token',
+    }),
+    HUB_GOAL_GATE_ACCEPTOR_TOKEN: 'acceptor-secret-token',
+    HUB_GOAL_GATE_RELEASE_TOKEN: 'release-secret-token',
+  };
+}
+
+function makeReq(roomId, workOrderId, { headers = {}, body = {} } = {}) {
+  return {
+    headers: new Headers(headers),
+    params: { roomId, workOrderId },
+    json: async () => body,
+  };
+}
+
+function buildVerifiedMergedWorkOrder({
+  roomId = 'room-1',
+  workOrderId = 'wo-131',
+  riskTier = 'L2',
+  liveTrack = 'protocol_live',
+  docsTestsOnly = false,
+  merged = true,
+  approvedHeadSha = '',
+  humanApprovedAt = '',
+  pendingHumanApproval = false,
+  isolatedCritic = true,
+  ciComplete = true,
+  prHeadSha = PR_HEAD_SHA,
+  mergeCommitSha = MERGE_SHA,
+} = {}) {
+  const prUrl = `https://github.com/${REPO}/pull/${PR_NUMBER}`;
+  const prReady = {
+    state: 'pr_ready',
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    prUrl,
+    headSha: prHeadSha,
+    riskTier,
+    requiresHumanApproval: riskTier === 'L3',
+    ...(liveTrack ? { live_e2e: { track: liveTrack } } : {}),
+  };
+  const checkRuns = PREMERGE_REQUIRED_CHECKS.map((name, idx) => ({
+    name,
+    headSha: prHeadSha,
+    status: 'completed',
+    conclusion: ciComplete || idx > 0 ? 'success' : 'failure',
+  }));
+  return {
+    workOrderId,
+    roomId,
+    title: 'Delivery Goal Gate End-to-End Target',
+    status: 'completed',
+    headSha: prHeadSha,
+    riskTier,
+    targetHostIds: ['copilot-host-1'],
+    nodes: {
+      'copilot-host-1': { hostId: 'copilot-host-1', execSessionId: 'exec-session-1', status: 'completed' },
+    },
+    projectRepo: { repo: REPO },
+    configSnapshot: { projectRepo: { repo: REPO } },
+    verificationStrategy: 'hub_unified_premerge',
+    verificationRunId: 'sm_verify_wo_131_r1',
+    verificationStatus: pendingHumanApproval ? 'escalated' : 'verified',
+    pendingHumanApproval,
+    ...(approvedHeadSha ? { approvedHeadSha } : {}),
+    ...(humanApprovedAt ? { humanApprovedAt } : {}),
+    deliveryEvidence: prReady,
+    verificationPrecheck: {
+      passed: ciComplete,
+      inFlight: false,
+      deliveryKey: '1:0',
+      prReady,
+      githubVerification: {
+        status: ciComplete ? 'passed' : 'blocked',
+        repo: REPO,
+        prNumber: PR_NUMBER,
+        headSha: prHeadSha,
+        runId: 8801,
+        docsTestsOnly,
+        checkRuns,
+      },
+    },
+    verificationHistory: isolatedCritic
+      ? [{
+        verdict: 'verified',
+        isolatedVerifier: true,
+        stage1ShortCircuit: false,
+        reviewedSha: prHeadSha,
+        verificationRunId: 'sm_verify_wo_131_r1',
+        at: isoAt(-30),
+      }]
+      : [{
+        verdict: 'verified',
+        isolatedVerifier: false,
+        stage1ShortCircuit: true,
+        reviewedSha: prHeadSha,
+        verificationRunId: 'sm_verify_wo_131_r1',
+        at: isoAt(-30),
+      }],
+    mergeState: merged
+      ? {
+        repo: REPO,
+        prNumber: PR_NUMBER,
+        prUrl,
+        headSha: prHeadSha,
+        riskTier,
+        hostId: 'copilot-host-1',
+        status: 'merged',
+        dispatchedAt: isoAt(-10),
+        mergedAt: isoAt(0),
+        mergeCommitSha,
+        reviewerVerified: isolatedCritic,
+        reviewedHeadSha: prHeadSha,
+        ...(approvedHeadSha ? { approvedHeadSha } : {}),
+      }
+      : {
+        repo: REPO,
+        prNumber: PR_NUMBER,
+        prUrl,
+        headSha: prHeadSha,
+        riskTier,
+        hostId: 'copilot-host-1',
+        status: 'merging',
+        dispatchedAt: isoAt(-10),
+        reviewerVerified: isolatedCritic,
+        reviewedHeadSha: prHeadSha,
+      },
+    ...(merged ? {
+      releaseStatus: {
+        merged: { status: 'confirmed', prNumber: PR_NUMBER, sha: mergeCommitSha, verifiedAt: isoAt(0) },
+        stage: 'merged',
+        deployedCommit: '',
+        liveVerified: false,
+        probeTrack: liveTrack || '',
+        probeEvidence: '',
+        checkedAt: '',
+      },
+    } : {}),
+    createdAt: isoAt(-120),
+    updatedAt: isoAt(0),
+  };
+}
+
+async function seedFixture(store, orderOverrides = {}, { dshBusy = false, dshShellVersion = '0.2.24' } = {}) {
+  const env = makeEnv();
+  const roomId = orderOverrides.roomId || 'room-1';
+  const workOrderId = orderOverrides.workOrderId || 'wo-131';
+  await store.createSession({ sessionId: roomId, hostId: 'copilot-host-1', memberId: 'owner', isSuperMaster: true });
+  await store.saveAgentNode({ agentId: 'dsh-host-1', displayName: 'DSH Host', adapterType: 'dsh', enabled: true, allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'copilot-host-1', displayName: 'Copilot Host', adapterType: 'copilot-cli', enabled: true, allowedMembers: ['owner'] });
+  await store.upsertHost({
+    hostId: 'dsh-host-1',
+    adapterType: 'dsh',
+    version: '0.2.99',
+    shellVersion: dshShellVersion,
+    activeTurnsCount: dshBusy ? 1 : 0,
+    busy: dshBusy,
+    lastSeenAt: isoAt(5),
+  });
+  await store.upsertHost({
+    hostId: 'copilot-host-1',
+    adapterType: 'copilot-cli',
+    version: '0.2.103',
+    activeTurnsCount: 0,
+    busy: false,
+    lastSeenAt: isoAt(5),
+  });
+  const order = buildVerifiedMergedWorkOrder({ roomId, workOrderId, ...orderOverrides });
+  await store.createWorkOrder(roomId, order);
+
+  const ownerCookie = buildSessionCookie(signSessionToken('owner', env)).split(';')[0];
+  const readerCookie = buildSessionCookie(signSessionToken('reader', env)).split(';')[0];
+  return {
+    env,
+    roomId,
+    workOrderId,
+    ownerHeaders: { cookie: ownerCookie },
+    readerHeaders: { cookie: readerCookie },
+    acceptorHeaders: { 'x-hub-acceptor-token': 'acceptor-secret-token', 'x-hub-acceptor-id': 'qa-acceptor' },
+    releaseHeaders: { 'x-hub-release-token': 'release-secret-token', 'x-hub-verifier-id': 'swa-release-bot' },
+    dshHostHeaders: { 'x-hub-host-id': 'dsh-host-1', 'x-hub-host-token': 'dsh-token-1' },
+    copilotHostHeaders: { 'x-hub-host-id': 'copilot-host-1', 'x-hub-host-token': 'copilot-token-1' },
+    opts: (offsetSec = 60) => ({ store, env, recommendedVersions: RECOMMENDED, now: () => BASE_TIME + offsetSec * 1000 }),
+  };
+}
+
+function baseScenarioBody(overrides = {}) {
+  return {
+    scenarioId: 'scn_live_rollout',
+    version: 1,
+    title: 'End-to-end user delivery flow on deployed Hub and hosts',
+    description: 'Verifies live production deployment and both adapters execute a real user flow.',
+    targetProfile: 'host_rollout',
+    steps: [
+      { id: 'step_open', action: 'Open production Hub session', target: 'production-swa' },
+      { id: 'step_run', action: 'Run live turn on DSH and Copilot hosts', target: 'dsh+copilot-cli' },
+    ],
+    expectations: [
+      { id: 'exp_manifest_match', description: 'Production manifest commit matches merge SHA', required: true },
+      { id: 'exp_user_reply', description: 'Live user turn completes without error on both adapters', required: true },
+    ],
+    registeredBy: 'qa-acceptor',
+    ...overrides,
+  };
+}
+
+test('same target blocks settlement across merge-no-deploy, deploy SHA mismatch, single-adapter rollout, and probe-pass/scenario-fail before settling once', async () => {
+  const store = new MemoryStore();
+  const f = await seedFixture(store);
+  const { roomId, workOrderId } = f;
+
+  // Register host_rollout DoD covering both DSH and Copilot
+  const reg = await handleRegisterGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: {
+      profile: 'host_rollout',
+      deploymentTarget: 'production-swa',
+      recheckIntervalSec: 120,
+      hostRollout: {
+        applicableAdapters: ['dsh', 'copilot-cli'],
+        requiredVersions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+        targetHostIds: { dsh: ['dsh-host-1'], 'copilot-cli': ['copilot-host-1'] },
+      },
+      implementerIds: ['dev-implementer'],
+    },
+  }), f.opts(10));
+  assert.equal(reg.status, 200);
+
+  // Register independent versioned Scenario v1
+  const scnRes = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody(),
+  }), f.opts(15));
+  assert.equal(scnRes.status, 201);
+  const scenario = scnRes.jsonBody.scenario;
+  assert.equal(verifyScenarioIntegrity(scenario).valid, true);
+
+  // Failure 1: Merge confirmed, but deployment NOT triggered
+  const settle1 = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-try-1' },
+  }), f.opts(20));
+  assert.equal(settle1.status, 409);
+  assert.equal(settle1.jsonBody.code, 'GOAL_GATE_NOT_READY');
+  assert.equal(settle1.jsonBody.settled, false);
+  assert.equal(settle1.jsonBody.evaluation.nodes.merge.status, 'passed');
+  assert.equal(settle1.jsonBody.evaluation.nodes.deployment.status, 'pending');
+  assert.ok(settle1.jsonBody.evaluation.missingItems.some((m) => m.code === 'DEPLOYMENT_NOT_TRIGGERED'));
+  let persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(persisted.goalGate.tracking.settled, false);
+  assert.equal(persisted.goalGate.tracking.owner, 'release_pipeline');
+  assert.equal(persisted.goalGate.tracking.nextCheckAt, isoAt(140));
+  assert.ok(persisted.goalGate.tracking.missingItems.some((m) => m.code === 'DEPLOYMENT_NOT_TRIGGERED'));
+
+  // Workflow trigger alone does NOT establish deployment
+  const wfOnly = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'dep-triggered-1',
+      status: 'triggered',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      deployedAt: isoAt(25),
+    },
+  }), f.opts(30));
+  assert.equal(wfOnly.status, 409);
+  assert.equal(wfOnly.jsonBody.code, 'DEPLOYMENT_WORKFLOW_ONLY_NOT_CONFIRMED');
+  assert.equal(wfOnly.jsonBody.evaluation.nodes.deployment.status, 'pending');
+
+  // Failure 2: Deployment SHA mismatch (PR head SHA instead of merge SHA, and old SHA)
+  for (const [receiptId, badSha] of [['dep-bad-head', PR_HEAD_SHA], ['dep-bad-old', OLD_MERGE_SHA]]) {
+    const badDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+      headers: f.releaseHeaders,
+      body: {
+        kind: 'deployment',
+        receiptId,
+        status: 'confirmed',
+        environmentKind: 'authorized_live',
+        deploymentTarget: 'production-swa',
+        deployedCommitSha: badSha,
+        version: '1.0.1',
+        manifestSha256: DEPLOY_MANIFEST_SHA256,
+        deployedAt: isoAt(35),
+      },
+    }), f.opts(40));
+    assert.equal(badDep.status, 409);
+    assert.equal(badDep.jsonBody.code, 'EVIDENCE_SHA_MISMATCH');
+    assert.equal(badDep.jsonBody.evaluation.settled, false);
+  }
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.ok(persisted.goalGate.rejectedEvidence.some((r) => r.code === 'EVIDENCE_SHA_MISMATCH'));
+  assert.equal(persisted.goalGate.tracking.owner, 'release_pipeline');
+  assert.ok(persisted.goalGate.tracking.nextCheckAt);
+
+  // Record valid authorized live deployment for exact MERGE_SHA
+  const goodDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'dep-live-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(45),
+    },
+  }), f.opts(50));
+  assert.equal(goodDep.status, 200);
+  assert.equal(goodDep.jsonBody.evaluation.nodes.deployment.status, 'passed');
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(projectLiveRelease(persisted.releaseStatus).stage, 'deployed');
+  assert.equal(projectLiveRelease(persisted.releaseStatus).deployedCommit, MERGE_SHA);
+
+  // Failure 3: Host rollout only ONE adapter side (DSH) converges; Copilot still missing
+  const dshMan = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'man-dsh-1',
+      adapterType: 'dsh',
+      commitSha: MERGE_SHA,
+      version: '0.2.100',
+      sha256: DSH_MANIFEST_SHA256,
+      publishedAt: isoAt(55),
+    },
+  }), f.opts(60));
+  assert.equal(dshMan.status, 200);
+
+  const dshRcpt = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'rcpt-dsh-1',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(65),
+    },
+  }), f.opts(70));
+  assert.equal(dshRcpt.status, 200);
+  assert.equal(dshRcpt.jsonBody.evaluation.nodes.host_rollout.status, 'pending');
+  assert.equal(dshRcpt.jsonBody.evaluation.auditChain.hostVersions.dsh.converged, true);
+  assert.equal(dshRcpt.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].converged, false);
+  assert.equal(dshRcpt.jsonBody.evaluation.settled, false);
+  const settleSingleSide = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-try-single-host' },
+  }), f.opts(72));
+  assert.equal(settleSingleSide.status, 409);
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(persisted.releaseStatus.hostUpdated.status, 'pending');
+  assert.ok(persisted.goalGate.tracking.missingItems.some((m) => m.code === 'HOST_MANIFEST_MISSING_copilot-cli'));
+  assert.ok(persisted.goalGate.tracking.nextCheckAt);
+
+  // Converge second adapter side (Copilot)
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'man-copilot-1',
+      adapterType: 'copilot-cli',
+      commitSha: MERGE_SHA,
+      version: '0.2.104',
+      sha256: COPILOT_MANIFEST_SHA256,
+      publishedAt: isoAt(75),
+    },
+  }), f.opts(80))).status, 200);
+
+  const copRcpt = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.copilotHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'rcpt-copilot-1',
+      hostId: 'copilot-host-1',
+      adapterType: 'copilot-cli',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.104',
+      manifestSha256: COPILOT_MANIFEST_SHA256,
+      effectiveAt: isoAt(85),
+    },
+  }), f.opts(90));
+  assert.equal(copRcpt.status, 200);
+  assert.equal(copRcpt.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(persisted.releaseStatus.hostUpdated.status, 'confirmed');
+
+  // Seed matching #247 protocol_live server probe slot and record passing deployment_probe
+  await store.saveProtocolProbe('dsh-host-1', undefined, {
+    runId: 'probe-run-131',
+    track: 'protocol_live',
+    dryRun: true,
+    targetDeploymentCommit: MERGE_SHA,
+    hostId: 'dsh-host-1',
+    adapterType: 'dsh',
+    adapterVersion: '0.2.100',
+    status: 'passed',
+    receivedAt: isoAt(95),
+  });
+  const probePass = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment_probe',
+      receiptId: 'probe-live-1',
+      environmentKind: 'authorized_live',
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      probeTrack: 'protocol_live',
+      probeHostId: 'dsh-host-1',
+      probeRunId: 'probe-run-131',
+      liveVerified: true,
+      probeEvidence: 'protocol_live dryRun loopback passed on dsh-host-1 (latency=42ms)',
+      checkedAt: isoAt(96),
+    },
+  }), f.opts(100));
+  assert.equal(probePass.status, 200);
+  assert.equal(probePass.jsonBody.evaluation.nodes.deployment_probe.status, 'passed');
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(projectLiveRelease(persisted.releaseStatus).stage, 'live_verified');
+  assert.equal(normalizeReleaseStatus(persisted).liveVerified, true);
+
+  // Failure 4: Probe passed, BUT independent user Scenario FAILED
+  const scnFail = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'scn-run-fail-1',
+      environmentKind: 'authorized_live',
+      scenarioId: scenario.scenarioId,
+      scenarioVersion: scenario.version,
+      scenarioDigest: scenario.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      observedHostVersions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+      passed: false,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: false, detail: 'Live turn timed out on DSH' },
+      ],
+      evidenceSummary: 'Scenario failed on exp_user_reply',
+      executedAt: isoAt(110),
+    },
+  }), f.opts(115));
+  assert.equal(scnFail.status, 200);
+  assert.equal(scnFail.jsonBody.observationPassed, false);
+  assert.equal(scnFail.jsonBody.evaluation.nodes.deployment_probe.status, 'passed');
+  assert.equal(scnFail.jsonBody.evaluation.nodes.independent_scenario.status, 'failed');
+  assert.equal(scnFail.jsonBody.evaluation.settled, false);
+
+  const settleProbeOnly = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-try-scn-failed' },
+  }), f.opts(120));
+  assert.equal(settleProbeOnly.status, 409);
+  assert.equal(settleProbeOnly.jsonBody.code, 'GOAL_GATE_NOT_READY');
+  persisted = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(persisted.goalGate.tracking.settled, false);
+  assert.equal(persisted.goalGate.tracking.owner, 'independent_acceptor');
+  assert.equal(persisted.goalGate.tracking.nextAction, 'remediate_failed_scenario');
+  assert.ok(persisted.goalGate.tracking.missingItems.some((m) => m.code === 'INDEPENDENT_SCENARIO_FAILED'));
+
+  // Now independent acceptor records authorized live Scenario PASS
+  const scnPass = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'scn-run-pass-1',
+      environmentKind: 'authorized_live',
+      scenarioId: scenario.scenarioId,
+      scenarioVersion: scenario.version,
+      scenarioDigest: scenario.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      observedHostVersions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+      ],
+      evidenceSummary: 'Both expectations verified in authorized live environment',
+      executedAt: isoAt(130),
+    },
+  }), f.opts(135));
+  assert.equal(scnPass.status, 200);
+  assert.equal(scnPass.jsonBody.observationPassed, true);
+  assert.equal(scnPass.jsonBody.evaluation.readyToSettle, true);
+  assert.equal(scnPass.jsonBody.evaluation.settled, false);
+
+  // Settle ONCE and verify complete distinguishable audit chain
+  const settled = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-final-1', note: 'Verified live rollout and scenario acceptance.' },
+  }), f.opts(140));
+  assert.equal(settled.status, 200);
+  assert.equal(settled.jsonBody.settled, true);
+  assert.equal(settled.jsonBody.deduplicated, false);
+  const chain = settled.jsonBody.evaluation.auditChain;
+  assert.equal(chain.prHeadSha, PR_HEAD_SHA);
+  assert.equal(chain.mergeCommitSha, MERGE_SHA);
+  assert.notEqual(chain.prHeadSha, chain.mergeCommitSha);
+  assert.equal(chain.deploymentTarget, 'production-swa');
+  assert.equal(chain.deployedCommitSha, MERGE_SHA);
+  assert.equal(chain.hostVersions.dsh.manifestVersion, '0.2.100');
+  assert.equal(chain.hostVersions['copilot-cli'].manifestVersion, '0.2.104');
+  assert.equal(chain.scenario.scenarioId, 'scn_live_rollout');
+  assert.equal(chain.scenario.scenarioVersion, 1);
+  assert.equal(chain.scenario.scenarioDigest, scenario.digest);
+  assert.equal(chain.settlement.status, 'settled');
+  assert.ok(chain.settlement.settlementDigest);
+
+  // Same idempotencyKey returns deduplicated 200; second distinct settlement is rejected 409
+  const retrySame = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-final-1' },
+  }), f.opts(145));
+  assert.equal(retrySame.status, 200);
+  assert.equal(retrySame.jsonBody.deduplicated, true);
+  assert.equal(retrySame.jsonBody.settlement.settlementId, settled.jsonBody.settlement.settlementId);
+
+  const secondSettle = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-final-2' },
+  }), f.opts(150));
+  assert.equal(secondSettle.status, 409);
+  assert.equal(secondSettle.jsonBody.code, 'GOAL_GATE_ALREADY_SETTLED');
+});
+
+test('scenario tampering, weakening, implementer self-registration, replay, and synthetic-only evidence cannot bypass Goal Gate', async () => {
+  const store = new MemoryStore();
+  const f = await seedFixture(store, { liveTrack: 'api_live' });
+  const { roomId, workOrderId } = f;
+
+  assert.equal((await handleRegisterGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: {
+      profile: 'cloud_deploy',
+      deploymentTarget: 'production-swa',
+      notApplicableReasons: { host_rollout: 'Cloud API change only; no adapter packaging modified.' },
+      implementerIds: ['dev-bot'],
+    },
+  }), f.opts(10))).status, 200);
+
+  // Host execution path or implementer identity cannot register a Scenario
+  assert.equal((await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.copilotHostHeaders,
+    body: baseScenarioBody({ targetProfile: 'cloud_deploy' }),
+  }), f.opts(12))).status, 403);
+
+  const implReg = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody({ targetProfile: 'cloud_deploy', registeredBy: 'dev-bot' }),
+  }), f.opts(13));
+  assert.equal(implReg.status, 403);
+  assert.equal(implReg.jsonBody.code, 'IMPLEMENTER_CANNOT_REGISTER_SCENARIO');
+
+  const implRole = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: baseScenarioBody({ targetProfile: 'cloud_deploy', actorRole: 'implementer' }),
+  }), f.opts(14));
+  assert.equal(implRole.status, 403);
+
+  // Valid Scenario v1 registration by independent acceptor
+  const v1Res = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody({ targetProfile: 'cloud_deploy' }),
+  }), f.opts(15));
+  assert.equal(v1Res.status, 201);
+  const v1 = v1Res.jsonBody.scenario;
+
+  // Cannot replace scenarioId or weaken required expectations without explicit supersedeReason
+  const replaceAttempt = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody({ scenarioId: 'scn_easy_swap', version: 2, targetProfile: 'cloud_deploy' }),
+  }), f.opts(16));
+  assert.equal(replaceAttempt.status, 409);
+  assert.equal(replaceAttempt.jsonBody.code, 'SCENARIO_REPLACEMENT_REJECTED');
+
+  const weakenAttempt = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody({
+      version: 2,
+      targetProfile: 'cloud_deploy',
+      expectations: [{ id: 'exp_manifest_match', description: 'Only manifest check', required: true }],
+    }),
+  }), f.opts(17));
+  assert.equal(weakenAttempt.status, 409);
+  assert.equal(weakenAttempt.jsonBody.code, 'SCENARIO_WEAKENING_REJECTED');
+
+  // Synthetic deployment / probe / scenario CANNOT satisfy cloud_deploy live goal
+  const synthDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'synth-dep-1',
+      status: 'confirmed',
+      synthetic: true,
+      environmentKind: 'synthetic',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(20),
+    },
+  }), f.opts(25));
+  assert.equal(synthDep.status, 409);
+  assert.equal(synthDep.jsonBody.code, 'SYNTHETIC_EVIDENCE_NOT_LIVE');
+  assert.equal(synthDep.jsonBody.evaluation.nodes.deployment.status, 'pending');
+
+  // Pre-merge stale deployment timestamp is rejected
+  const staleDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'stale-dep-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(-60),
+    },
+  }), f.opts(26));
+  assert.equal(staleDep.status, 409);
+  assert.equal(staleDep.jsonBody.code, 'STALE_EVIDENCE_TIMESTAMP');
+
+  // Valid live deployment + live probe
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'live-dep-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(30),
+    },
+  }), f.opts(35))).status, 200);
+
+  // Replaying receiptId with different payload is rejected; identical retry is idempotent
+  const replayId = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'live-dep-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.99',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(30),
+    },
+  }), f.opts(36));
+  assert.equal(replayId.status, 409);
+  assert.equal(replayId.jsonBody.code, 'REPLAYED_EVIDENCE_ID');
+
+  const idempotentDep = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'live-dep-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(30),
+    },
+  }), f.opts(37));
+  assert.equal(idempotentDep.status, 200);
+  assert.equal(idempotentDep.jsonBody.deduplicated, true);
+
+  // Pre-deployment probe timestamp rejected
+  const staleProbe = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment_probe',
+      receiptId: 'stale-probe-1',
+      environmentKind: 'authorized_live',
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      probeTrack: 'api_live',
+      liveVerified: true,
+      probeEvidence: 'old green probe before deploy',
+      checkedAt: isoAt(20),
+    },
+  }), f.opts(40));
+  assert.equal(staleProbe.status, 409);
+  assert.equal(staleProbe.jsonBody.code, 'STALE_EVIDENCE_TIMESTAMP');
+
+  // Valid live probe
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'deployment_probe',
+      receiptId: 'live-probe-1',
+      environmentKind: 'authorized_live',
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      probeTrack: 'api_live',
+      liveVerified: true,
+      probeEvidence: 'GET /api/health returned 200 on deployed commit',
+      checkedAt: isoAt(45),
+    },
+  }), f.opts(50))).status, 200);
+
+  // Synthetic scenario pass cannot settle live cloud_deploy target
+  const synthScn = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'synth-scn-1',
+      synthetic: true,
+      environmentKind: 'synthetic',
+      scenarioId: v1.scenarioId,
+      scenarioVersion: v1.version,
+      scenarioDigest: v1.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+      ],
+      executedAt: isoAt(55),
+    },
+  }), f.opts(60));
+  assert.equal(synthScn.status, 409);
+  assert.equal(synthScn.jsonBody.code, 'SYNTHETIC_EVIDENCE_NOT_LIVE');
+
+  // Inline expectation override or tampered digest is rejected
+  const inlineOverride = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'inline-override-1',
+      environmentKind: 'authorized_live',
+      scenarioId: v1.scenarioId,
+      scenarioVersion: v1.version,
+      scenarioDigest: v1.digest,
+      expectations: [{ id: 'exp_fake', description: 'trivial', required: true }],
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      passed: true,
+      expectationResults: [{ id: 'exp_manifest_match', passed: true }, { id: 'exp_user_reply', passed: true }],
+      executedAt: isoAt(56),
+    },
+  }), f.opts(61));
+  assert.equal(inlineOverride.status, 409);
+  assert.equal(inlineOverride.jsonBody.code, 'SCENARIO_INLINE_OVERRIDE_REJECTED');
+
+  // Upgrade Scenario to v2 (adding a third expectation) -> old v1 receipt cannot replay against v2
+  const v2Res = await handleRegisterScenario(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: baseScenarioBody({
+      version: 2,
+      targetProfile: 'cloud_deploy',
+      expectations: [
+        { id: 'exp_manifest_match', description: 'Production manifest commit matches merge SHA', required: true },
+        { id: 'exp_user_reply', description: 'Live user turn completes without error on both adapters', required: true },
+        { id: 'exp_audit_chain', description: 'Audit chain exposes distinct PR head and merge commit', required: true },
+      ],
+    }),
+  }), f.opts(65));
+  assert.equal(v2Res.status, 201);
+  const v2 = v2Res.jsonBody.scenario;
+
+  const replayOldV1 = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'replay-v1-1',
+      environmentKind: 'authorized_live',
+      scenarioId: v1.scenarioId,
+      scenarioVersion: v1.version,
+      scenarioDigest: v1.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+      ],
+      executedAt: isoAt(68),
+    },
+  }), f.opts(70));
+  assert.equal(replayOldV1.status, 409);
+  assert.equal(replayOldV1.jsonBody.code, 'SCENARIO_VERSION_OR_DIGEST_MISMATCH');
+
+  // Simulate direct storage tampering of Scenario expectations without matching digest
+  await store.mutateWorkOrder(roomId, workOrderId, (latest) => ({
+    patch: {
+      goalGate: {
+        ...latest.goalGate,
+        scenario: {
+          ...latest.goalGate.scenario,
+          expectations: latest.goalGate.scenario.expectations.map((e) => ({ ...e, description: 'tampered expectation' })),
+        },
+      },
+    },
+  }));
+  const tamperedRead = await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.ownerHeaders }), f.opts(75));
+  assert.equal(tamperedRead.status, 200);
+  assert.equal(tamperedRead.jsonBody.evaluation.nodes.independent_scenario.status, 'blocked');
+  assert.equal(tamperedRead.jsonBody.evaluation.auditChain.scenario.integrityVerified, false);
+  assert.ok(tamperedRead.jsonBody.evaluation.missingItems.some((m) => m.code === 'SCENARIO_TAMPERED'));
+
+  const settleTampered = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-tampered' },
+  }), f.opts(76));
+  assert.equal(settleTampered.status, 409);
+
+  // Restore untampered v2 scenario digest; omitting a required expectation still fails even if body.passed=true
+  await store.mutateWorkOrder(roomId, workOrderId, (latest) => ({
+    patch: { goalGate: { ...latest.goalGate, scenario: v2 } },
+  }));
+  assert.equal(computeScenarioDigest(v2), v2.digest);
+  const partialExp = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'live-scn-v2-omitted-exp',
+      environmentKind: 'authorized_live',
+      scenarioId: v2.scenarioId,
+      scenarioVersion: v2.version,
+      scenarioDigest: v2.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+      ],
+      executedAt: isoAt(78),
+    },
+  }), f.opts(79));
+  assert.equal(partialExp.status, 200);
+  assert.equal(partialExp.jsonBody.observationPassed, false);
+  assert.equal(partialExp.jsonBody.evaluation.nodes.independent_scenario.status, 'failed');
+  assert.equal(partialExp.jsonBody.evaluation.readyToSettle, false);
+
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.acceptorHeaders,
+    body: {
+      kind: 'independent_scenario',
+      receiptId: 'live-scn-v2-pass',
+      environmentKind: 'authorized_live',
+      scenarioId: v2.scenarioId,
+      scenarioVersion: v2.version,
+      scenarioDigest: v2.digest,
+      deployedCommitSha: MERGE_SHA,
+      deploymentTarget: 'production-swa',
+      passed: true,
+      expectationResults: [
+        { id: 'exp_manifest_match', passed: true },
+        { id: 'exp_user_reply', passed: true },
+        { id: 'exp_audit_chain', passed: true },
+      ],
+      executedAt: isoAt(80),
+    },
+  }), f.opts(85))).status, 200);
+
+  const settleCloud = await handleSettleGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { idempotencyKey: 'settle-cloud-1' },
+  }), f.opts(90));
+  assert.equal(settleCloud.status, 200);
+  assert.equal(settleCloud.jsonBody.settled, true);
+  assert.equal(settleCloud.jsonBody.evaluation.nodes.host_rollout.status, 'not_applicable');
+  assert.match(settleCloud.jsonBody.evaluation.nodes.host_rollout.notApplicableReason, /Cloud API change only/);
+});
+
+test('merge_only enforces explicit not_applicable reasons, rejects live-track downgrade, and settles docs/test exempt changes cleanly', async () => {
+  const store = new MemoryStore();
+  // 1. Live-track PR cannot downgrade to merge_only
+  const liveFix = await seedFixture(store, { workOrderId: 'wo-live', liveTrack: 'web_live' });
+  const conflict = await handleRegisterGoalGate(makeReq(liveFix.roomId, liveFix.workOrderId, {
+    headers: liveFix.ownerHeaders,
+    body: {
+      profile: 'merge_only',
+      notApplicableReasons: {
+        deployment: 'Skipping deploy',
+        host_rollout: 'No host change',
+        deployment_probe: 'Skipping probe',
+        independent_scenario: 'Skipping scenario',
+      },
+    },
+  }), liveFix.opts(10));
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.jsonBody.code, 'DOD_PROFILE_CONFLICTS_WITH_LIVE_E2E');
+
+  // 2. Missing auditable not_applicable reasons rejected with 400
+  const docsFix = await seedFixture(store, {
+    roomId: 'room-docs',
+    workOrderId: 'wo-docs',
+    riskTier: 'L1',
+    liveTrack: 'exempt',
+    docsTestsOnly: true,
+  });
+  const missingReason = await handleRegisterGoalGate(makeReq(docsFix.roomId, docsFix.workOrderId, {
+    headers: docsFix.ownerHeaders,
+    body: { profile: 'merge_only', notApplicableReasons: { deployment: 'Docs only' } },
+  }), docsFix.opts(10));
+  assert.equal(missingReason.status, 400);
+
+  // 3. Complete merge_only registration with verified exempt diff settles cleanly
+  const okReg = await handleRegisterGoalGate(makeReq(docsFix.roomId, docsFix.workOrderId, {
+    headers: docsFix.ownerHeaders,
+    body: {
+      profile: 'merge_only',
+      notApplicableReasons: {
+        deployment: 'Documentation and unit test files only; no production deploy artifact.',
+        host_rollout: 'No adapter runtime files changed.',
+        deployment_probe: 'Verified exempt docs/tests-only PR.',
+        independent_scenario: 'No user-facing runtime change.',
+      },
+    },
+  }), docsFix.opts(15));
+  assert.equal(okReg.status, 200);
+  assert.equal(okReg.jsonBody.evaluation.readyToSettle, true);
+  assert.equal(okReg.jsonBody.evaluation.nodes.deployment.status, 'not_applicable');
+  assert.equal(okReg.jsonBody.evaluation.nodes.host_rollout.status, 'not_applicable');
+
+  const settled = await handleSettleGoalGate(makeReq(docsFix.roomId, docsFix.workOrderId, {
+    headers: docsFix.ownerHeaders,
+    body: { idempotencyKey: 'settle-merge-only-1' },
+  }), docsFix.opts(20));
+  assert.equal(settled.status, 200);
+  assert.equal(settled.jsonBody.settled, true);
+});
+
+test('preserves pre-merge L3/Critic/CI safeguards, active-turn deferral, and explicit host restart authorization', async () => {
+  const store = new MemoryStore();
+
+  // 1. Unapproved L3 PR stays blocked even if merged record exists
+  const l3Fix = await seedFixture(store, {
+    roomId: 'room-l3',
+    workOrderId: 'wo-l3',
+    riskTier: 'L3',
+    liveTrack: 'exempt',
+    docsTestsOnly: true,
+    approvedHeadSha: '',
+    pendingHumanApproval: true,
+  });
+  const l3Eval = evaluateDeliveryGoalGate({
+    workOrder: {
+      ...(await store.getWorkOrder(l3Fix.roomId, l3Fix.workOrderId)),
+      goalGate: {
+        dod: {
+          profile: 'merge_only',
+          notApplicableReasons: {
+            deployment: 'Docs only change.',
+            host_rollout: 'No host change.',
+            deployment_probe: 'Docs only change.',
+            independent_scenario: 'Docs only change.',
+          },
+        },
+      },
+    },
+    recommendedVersions: RECOMMENDED,
+    nowMs: BASE_TIME + 10_000,
+  });
+  assert.equal(l3Eval.nodes.ci_and_review.status, 'blocked');
+  assert.ok(l3Eval.missingItems.some((m) => m.code === 'L3_HUMAN_APPROVAL_REQUIRED'));
+  assert.equal(l3Eval.readyToSettle, false);
+
+  // 2. Text-only receipt without confirmed merge NEVER passes merge node
+  const unmerged = await seedFixture(store, {
+    roomId: 'room-text',
+    workOrderId: 'wo-text',
+    merged: false,
+  });
+  await store.mutateWorkOrder(unmerged.roomId, unmerged.workOrderId, () => ({
+    patch: { resultPreview: 'PR #131 merged, deployed to production-swa, and live verified!' },
+  }));
+  const textEval = evaluateDeliveryGoalGate({
+    workOrder: await store.getWorkOrder(unmerged.roomId, unmerged.workOrderId),
+    recommendedVersions: RECOMMENDED,
+    nowMs: BASE_TIME + 10_000,
+  });
+  assert.equal(textEval.nodes.merge.status, 'pending');
+  assert.equal(textEval.auditChain.mergeCommitSha, '');
+
+  // 3. Active host turn & required shell restart authorization block host_rollout until idle + authorized
+  const hrFix = await seedFixture(store, {
+    roomId: 'room-hr',
+    workOrderId: 'wo-hr',
+    riskTier: 'L3',
+    approvedHeadSha: PR_HEAD_SHA,
+    humanApprovedAt: isoAt(-20),
+    pendingHumanApproval: false,
+    liveTrack: 'protocol_live',
+  }, { dshBusy: true, dshShellVersion: '0.2.23' });
+
+  assert.equal((await handleRegisterGoalGate(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.ownerHeaders,
+    body: {
+      profile: 'host_rollout',
+      deploymentTarget: 'production-swa',
+      hostRollout: {
+        applicableAdapters: ['dsh'],
+        notApplicableAdapters: { 'copilot-cli': 'DSH thin-shell only change; copilot-worker unchanged.' },
+        requiresHostRestart: true,
+        targetHostIds: { dsh: ['dsh-host-1'] },
+      },
+    },
+  }), hrFix.opts(10))).status, 200);
+
+  assert.equal((await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.releaseHeaders,
+    body: {
+      kind: 'deployment',
+      receiptId: 'hr-dep-1',
+      status: 'confirmed',
+      environmentKind: 'authorized_live',
+      deploymentTarget: 'production-swa',
+      deployedCommitSha: MERGE_SHA,
+      version: '1.0.2',
+      manifestSha256: DEPLOY_MANIFEST_SHA256,
+      deployedAt: isoAt(20),
+    },
+  }), hrFix.opts(25))).status, 200);
+
+  // Manifest below RECOMMENDED_ADAPTER_VERSIONS rejected
+  const lowVer = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'hr-man-low',
+      adapterType: 'dsh',
+      commitSha: MERGE_SHA,
+      version: '0.2.98',
+      sha256: DSH_MANIFEST_SHA256,
+      publishedAt: isoAt(30),
+    },
+  }), hrFix.opts(35));
+  assert.equal(lowVer.status, 409);
+  assert.equal(lowVer.jsonBody.code, 'HOST_MANIFEST_VERSION_BELOW_RECOMMENDED');
+
+  // Valid DSH manifest requiring minShellVersion bump
+  const hrMan = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'hr-man-1',
+      adapterType: 'dsh',
+      commitSha: MERGE_SHA,
+      version: '0.2.100',
+      minShellVersion: '0.2.24',
+      minShellVersionBump: true,
+      requiresHostRestart: true,
+      sha256: DSH_MANIFEST_SHA256,
+      publishedAt: isoAt(30),
+    },
+  }), hrFix.opts(36));
+  assert.equal(hrMan.status, 200);
+  assert.equal(hrMan.jsonBody.evaluation.nodes.host_rollout.status, 'blocked');
+  assert.equal(hrMan.jsonBody.evaluation.auditChain.hostSafeguards.activeTurnsBlocking, true);
+  assert.equal(hrMan.jsonBody.evaluation.auditChain.hostSafeguards.hostRestartAuthRequired, true);
+  assert.equal(hrMan.jsonBody.evaluation.auditChain.hostSafeguards.hostRestartAuthSatisfied, false);
+  assert.ok(hrMan.jsonBody.evaluation.missingItems.some((m) => m.code === 'HOST_ACTIVE_TURN_DEFERRED_dsh'));
+  assert.ok(hrMan.jsonBody.evaluation.missingItems.some((m) => m.code === 'HOST_ROLLOUT_AUTHORIZATION_REQUIRED_dsh'));
+
+  // Host restart while busy is rejected
+  const busyRestart = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'hr-rcpt-busy',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      restartedHost: true,
+      effectiveAt: isoAt(40),
+    },
+  }), hrFix.opts(42));
+  assert.equal(busyRestart.status, 409);
+  assert.equal(busyRestart.jsonBody.code, 'HOST_ACTIVE_TURN_DEFERRED');
+
+  // Once active turn finishes, restart WITHOUT Owner authorization is STILL rejected
+  await store.upsertHost({
+    hostId: 'dsh-host-1',
+    adapterType: 'dsh',
+    version: '0.2.99',
+    shellVersion: '0.2.23',
+    activeTurnsCount: 0,
+    busy: false,
+    lastSeenAt: isoAt(44),
+  });
+  const unauthRestart = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'hr-rcpt-unauth',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      restartedHost: true,
+      effectiveAt: isoAt(45),
+    },
+  }), hrFix.opts(46));
+  assert.equal(unauthRestart.status, 409);
+  assert.equal(unauthRestart.jsonBody.code, 'HOST_RESTART_UNAUTHORIZED');
+
+  // Owner grants explicit host_rollout_authorization bound to mergeCommitSha + targetVersion
+  assert.equal((await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.ownerHeaders,
+    body: {
+      kind: 'host_rollout_authorization',
+      receiptId: 'hr-auth-1',
+      adapterType: 'dsh',
+      mergeCommitSha: MERGE_SHA,
+      targetVersion: '0.2.100',
+      note: 'Owner approved DSH thin-shell upgrade after active turns drained.',
+      approvedAt: isoAt(50),
+    },
+  }), hrFix.opts(52))).status, 200);
+
+  // Now authenticated host receipt succeeds and converges DSH
+  const okRestart = await handleRecordEvidence(makeReq(hrFix.roomId, hrFix.workOrderId, {
+    headers: hrFix.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'hr-rcpt-ok',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      restartedHost: true,
+      effectiveAt: isoAt(55),
+    },
+  }), hrFix.opts(60));
+  assert.equal(okRestart.status, 200);
+  assert.equal(okRestart.jsonBody.evaluation.nodes.host_rollout.status, 'passed');
+  assert.equal(okRestart.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].applicable, false);
+  assert.match(okRestart.jsonBody.evaluation.auditChain.hostVersions['copilot-cli'].notApplicableReason, /DSH thin-shell only/);
+
+  // Later heartbeat drift back to old version after effectiveAt blocks host_rollout again
+  const savedOrder = await store.getWorkOrder(hrFix.roomId, hrFix.workOrderId);
+  const driftEval = evaluateDeliveryGoalGate({
+    workOrder: savedOrder,
+    hosts: [{
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      version: '0.2.99',
+      shellVersion: '0.2.24',
+      activeTurnsCount: 0,
+      busy: false,
+      lastSeenAt: isoAt(70),
+    }],
+    agentNodes: await store.listAgentNodes(),
+    recommendedVersions: RECOMMENDED,
+    nowMs: BASE_TIME + 75_000,
+  });
+  assert.equal(driftEval.nodes.host_rollout.status, 'pending');
+  assert.ok(driftEval.missingItems.some((m) => m.code === 'HOST_VERSION_DRIFT_dsh'));
+});
+
+test('enforces authentication and role boundaries across every endpoint', async () => {
+  const store = new MemoryStore();
+  const f = await seedFixture(store);
+  const { roomId, workOrderId } = f;
+
+  // Unauthenticated -> 401; non-owner -> 403
+  assert.equal((await handleGetGoalGate(makeReq(roomId, workOrderId), f.opts(1))).status, 401);
+  assert.equal((await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.readerHeaders }), f.opts(1))).status, 403);
+  assert.equal((await handleRegisterGoalGate(makeReq(roomId, workOrderId, { headers: f.readerHeaders, body: { profile: 'merge_only' } }), f.opts(1))).status, 403);
+  assert.equal((await handleSettleGoalGate(makeReq(roomId, workOrderId, { headers: f.readerHeaders }), f.opts(1))).status, 403);
+  assert.equal((await handleRegisterScenario(makeReq(roomId, workOrderId, { headers: f.readerHeaders, body: baseScenarioBody() }), f.opts(1))).status, 403);
+
+  // Host token cannot post deployment evidence or host_rollout_authorization
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.dshHostHeaders,
+    body: { kind: 'deployment', receiptId: 'x1' },
+  }), f.opts(1))).status, 403);
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: { kind: 'host_rollout_authorization', receiptId: 'x2' },
+  }), f.opts(1))).status, 401);
+
+  // Register DoD + DSH manifest, then verify host_effective_receipt rejects wrong host credential and disabled host
+  assert.equal((await handleRegisterGoalGate(makeReq(roomId, workOrderId, {
+    headers: f.ownerHeaders,
+    body: { profile: 'host_rollout', deploymentTarget: 'production-swa' },
+  }), f.opts(5))).status, 200);
+  assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.releaseHeaders,
+    body: {
+      kind: 'host_manifest',
+      receiptId: 'auth-man-dsh',
+      adapterType: 'dsh',
+      commitSha: MERGE_SHA,
+      version: '0.2.100',
+      sha256: DSH_MANIFEST_SHA256,
+      publishedAt: isoAt(6),
+    },
+  }), f.opts(7))).status, 200);
+
+  // Copilot host cannot forge a receipt for dsh-host-1
+  const spoofedHost = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.copilotHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'spoof-1',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(8),
+    },
+  }), f.opts(10));
+  assert.equal(spoofedHost.status, 403);
+  assert.equal(spoofedHost.jsonBody.code, 'HOST_ID_MISMATCH');
+
+  // Disabled host agentNode is rejected
+  await store.saveAgentNode({ agentId: 'dsh-host-1', displayName: 'DSH Host', adapterType: 'dsh', enabled: false, allowedMembers: ['owner'] });
+  const disabledHost = await handleRecordEvidence(makeReq(roomId, workOrderId, {
+    headers: f.dshHostHeaders,
+    body: {
+      kind: 'host_effective_receipt',
+      receiptId: 'disabled-1',
+      hostId: 'dsh-host-1',
+      adapterType: 'dsh',
+      deployedCommitSha: MERGE_SHA,
+      runningVersion: '0.2.100',
+      manifestSha256: DSH_MANIFEST_SHA256,
+      effectiveAt: isoAt(9),
+    },
+  }), f.opts(11));
+  assert.equal(disabledHost.status, 403);
+});
+
+test('Store Parity: MemoryStore, AzureStorageStore(CAS), and AzureStorageStore(non-CAS) persist identical Goal Gate chains and handle concurrent CAS conflicts', async () => {
+  const factories = [
+    { name: 'MemoryStore', create: () => new MemoryStore() },
+    { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
+    { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
+  ];
+
+  const snapshots = [];
+  for (const factory of factories) {
+    const store = factory.create();
+    const f = await seedFixture(store, { liveTrack: 'api_live' });
+    const { roomId, workOrderId } = f;
+
+    assert.equal((await handleRegisterGoalGate(makeReq(roomId, workOrderId, {
+      headers: f.ownerHeaders,
+      body: {
+        profile: 'host_rollout',
+        deploymentTarget: 'production-swa',
+        hostRollout: {
+          applicableAdapters: ['dsh', 'copilot-cli'],
+          requiredVersions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+          targetHostIds: { dsh: ['dsh-host-1'], 'copilot-cli': ['copilot-host-1'] },
+        },
+      },
+    }), f.opts(10))).status, 200, factory.name);
+
+    const scn = (await handleRegisterScenario(makeReq(roomId, workOrderId, {
+      headers: f.acceptorHeaders,
+      body: baseScenarioBody(),
+    }), f.opts(15))).jsonBody.scenario;
+
+    assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+      headers: f.releaseHeaders,
+      body: {
+        kind: 'deployment',
+        receiptId: 'parity-dep-1',
+        status: 'confirmed',
+        environmentKind: 'authorized_live',
+        deploymentTarget: 'production-swa',
+        deployedCommitSha: MERGE_SHA,
+        version: '1.0.2',
+        manifestSha256: DEPLOY_MANIFEST_SHA256,
+        deployedAt: isoAt(20),
+      },
+    }), f.opts(25))).status, 200, factory.name);
+
+    // Run DSH & Copilot manifest writes concurrently to exercise CAS retries on AzureStorageStore
+    const [dshM, copM] = await Promise.all([
+      handleRecordEvidence(makeReq(roomId, workOrderId, {
+        headers: f.releaseHeaders,
+        body: {
+          kind: 'host_manifest',
+          receiptId: 'parity-man-dsh',
+          adapterType: 'dsh',
+          commitSha: MERGE_SHA,
+          version: '0.2.100',
+          sha256: DSH_MANIFEST_SHA256,
+          publishedAt: isoAt(30),
+        },
+      }), f.opts(35)),
+      handleRecordEvidence(makeReq(roomId, workOrderId, {
+        headers: f.releaseHeaders,
+        body: {
+          kind: 'host_manifest',
+          receiptId: 'parity-man-copilot',
+          adapterType: 'copilot-cli',
+          commitSha: MERGE_SHA,
+          version: '0.2.104',
+          sha256: COPILOT_MANIFEST_SHA256,
+          publishedAt: isoAt(30),
+        },
+      }), f.opts(35)),
+    ]);
+    assert.equal(dshM.status, 200, factory.name);
+    assert.equal(copM.status, 200, factory.name);
+
+    // Concurrent host effective receipts from both adapters
+    const [dshR, copR] = await Promise.all([
+      handleRecordEvidence(makeReq(roomId, workOrderId, {
+        headers: f.dshHostHeaders,
+        body: {
+          kind: 'host_effective_receipt',
+          receiptId: 'parity-rcpt-dsh',
+          hostId: 'dsh-host-1',
+          adapterType: 'dsh',
+          deployedCommitSha: MERGE_SHA,
+          runningVersion: '0.2.100',
+          manifestSha256: DSH_MANIFEST_SHA256,
+          effectiveAt: isoAt(40),
+        },
+      }), f.opts(45)),
+      handleRecordEvidence(makeReq(roomId, workOrderId, {
+        headers: f.copilotHostHeaders,
+        body: {
+          kind: 'host_effective_receipt',
+          receiptId: 'parity-rcpt-copilot',
+          hostId: 'copilot-host-1',
+          adapterType: 'copilot-cli',
+          deployedCommitSha: MERGE_SHA,
+          runningVersion: '0.2.104',
+          manifestSha256: COPILOT_MANIFEST_SHA256,
+          effectiveAt: isoAt(40),
+        },
+      }), f.opts(45)),
+    ]);
+    assert.equal(dshR.status, 200, factory.name);
+    assert.equal(copR.status, 200, factory.name);
+
+    assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+      headers: f.releaseHeaders,
+      body: {
+        kind: 'deployment_probe',
+        receiptId: 'parity-probe-1',
+        environmentKind: 'authorized_live',
+        deployedCommitSha: MERGE_SHA,
+        deploymentTarget: 'production-swa',
+        probeTrack: 'api_live',
+        liveVerified: true,
+        probeEvidence: 'live API probe passed',
+        checkedAt: isoAt(50),
+      },
+    }), f.opts(55))).status, 200, factory.name);
+
+    assert.equal((await handleRecordEvidence(makeReq(roomId, workOrderId, {
+      headers: f.acceptorHeaders,
+      body: {
+        kind: 'independent_scenario',
+        receiptId: 'parity-scn-1',
+        environmentKind: 'authorized_live',
+        scenarioId: scn.scenarioId,
+        scenarioVersion: scn.version,
+        scenarioDigest: scn.digest,
+        deployedCommitSha: MERGE_SHA,
+        deploymentTarget: 'production-swa',
+        observedHostVersions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
+        passed: true,
+        expectationResults: [
+          { id: 'exp_manifest_match', passed: true },
+          { id: 'exp_user_reply', passed: true },
+        ],
+        executedAt: isoAt(60),
+      },
+    }), f.opts(65))).status, 200, factory.name);
+
+    // Concurrent settlement attempts with distinct keys: exactly ONE succeeds, the other gets 409
+    const [s1, s2] = await Promise.all([
+      handleSettleGoalGate(makeReq(roomId, workOrderId, {
+        headers: f.ownerHeaders,
+        body: { idempotencyKey: 'parity-settle-a' },
+      }), f.opts(70)),
+      handleSettleGoalGate(makeReq(roomId, workOrderId, {
+        headers: f.ownerHeaders,
+        body: { idempotencyKey: 'parity-settle-b' },
+      }), f.opts(70)),
+    ]);
+    assert.deepEqual([s1.status, s2.status].sort(), [200, 409], factory.name);
+
+    // Readback from store confirms persisted settled state + releaseStatus parity
+    const readback = await handleGetGoalGate(makeReq(roomId, workOrderId, { headers: f.ownerHeaders }), f.opts(75));
+    assert.equal(readback.status, 200, factory.name);
+    assert.equal(readback.jsonBody.evaluation.settled, true, factory.name);
+    const saved = await store.getWorkOrder(roomId, workOrderId);
+    assert.equal(saved.goalGate.settlement.status, 'settled', factory.name);
+    assert.equal(projectLiveRelease(saved.releaseStatus).stage, 'live_verified', factory.name);
+    assert.equal(saved.releaseStatus.hostUpdated.status, 'confirmed', factory.name);
+
+    const { settlementId: _id, settlementDigest: _dig, ...stableSettlement } = readback.jsonBody.evaluation.auditChain.settlement;
+    snapshots.push({
+      overallStatus: readback.jsonBody.evaluation.overallStatus,
+      settled: readback.jsonBody.evaluation.settled,
+      nodeStatuses: Object.fromEntries(Object.entries(readback.jsonBody.evaluation.nodes).map(([k, v]) => [k, v.status])),
+      auditChain: { ...readback.jsonBody.evaluation.auditChain, settlement: stableSettlement },
+    });
+  }
+
+  assert.deepEqual(snapshots[1], snapshots[0]);
+  assert.deepEqual(snapshots[2], snapshots[0]);
+});

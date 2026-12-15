@@ -1,0 +1,51 @@
+# Delivery Goal Gate (#131)
+
+**PR merged != deployment triggered != host effective != user scenario satisfied.**
+
+The Delivery Goal Gate provides deterministic, zero-LLM backend completion evaluation and authenticated evidence write-back across the full delivery chain. It reuses the existing work-order ledger (`store.mutateWorkOrder`), pre-merge verification & merge receipts (`superMasterVerifier`, `workOrderMergeReconciliation`), and post-deployment live E2E contracts (`api/src/lib/liveE2e.js`, `releaseStatus`) introduced in [#247](https://github.com/cloga/web-agent-hub/pull/247).
+
+Related tracking: [#131](https://github.com/cloga/web-agent-hub/issues/131), [#133](https://github.com/cloga/web-agent-hub/issues/133), [#234](https://github.com/cloga/web-agent-hub/issues/234), [#31](https://github.com/cloga/web-agent-hub/issues/31), [#85](https://github.com/cloga/web-agent-hub/issues/85), [#98](https://github.com/cloga/web-agent-hub/issues/98), [#124](https://github.com/cloga/web-agent-hub/issues/124).
+
+## Deterministic 8-Node State Machine
+
+Every tracked work order evaluates eight explicit nodes in sequence:
+
+| Node | Requirement | Never counts as evidence |
+| --- | --- | --- |
+| `registration` | DoD profile (`merge_only`, `cloud_deploy`, `host_rollout`) with auditable `not_applicable` reasons; active (not stopped/superseded) work order | Downgrading a declared non-exempt `live_e2e` track to `merge_only` |
+| `ci_and_review` | Bound repo/PR/40-char `prHeadSha`, all 5 required GitHub CI checks green on `prHeadSha`, independent isolated Critic PASS on `prHeadSha`, explicit `approvedHeadSha === prHeadSha` for L3 | Stale CI from another commit, short-circuited Stage-1 review, unapproved L3 |
+| `merge` | Confirmed server-ledger merge (`mergeState.status === 'merged'` and `releaseStatus.merged.status === 'confirmed'`) with matching `mergeCommitSha` | Worker prose / text receipts, in-flight or inconclusive merge |
+| `deployment` | Authorized live deployment manifest (`status: 'confirmed'`, `deployedCommitSha === mergeCommitSha`, `deployedAt >= mergedAt`, target & digest/version) | Workflow dispatch/triggered status, PR head SHA instead of merge SHA, synthetic runs |
+| `host_rollout` | For every applicable adapter (`dsh`, `copilot-cli` by default): published manifest (`commitSha === mergeCommitSha`, `version >= RECOMMENDED_ADAPTER_VERSIONS`), authenticated host effective receipt per target host, active-turn deferral, explicit Owner authorization when restart/shell bump is required | Single-adapter convergence, synthetic receipts, interrupting active turns, unauthorized host restart |
+| `deployment_probe` | Authorized live probe (`live_verified`, `deployedCommitSha === mergeCommitSha`, `checkedAt >= deployedAt`, non-exempt `probeTrack` matching PR declaration; cross-checked against server `protocol_live` slot when linked) | Synthetic probe, pre-deploy probe, `exempt` track on live target |
+| `independent_scenario` | Versioned Scenario registered by an independent acceptor (not an implementer) with verified canonical SHA-256 `digest`, executed on authorized live target (`deployedCommitSha === mergeCommitSha`, converged host versions, all required expectations passed) | Implementer self-registration/self-report, tampered or weakened Scenario, replayed prior Scenario version, synthetic pass |
+| `settlement` | Once-only atomic CAS settlement writing `settlementId`, `settlementDigest`, and immutable `auditChainSnapshot` | Partial node pass, duplicate settlement with a new key |
+
+## DoD Profiles & Auditable `not_applicable`
+
+- `merge_only`: Skips `deployment`, `host_rollout`, `deployment_probe`, and optional `independent_scenario` **only** with explicit auditable `notApplicableReasons` and **never** when the PR declares a non-exempt live E2E track (`web_live`, `api_live`, `protocol_live`, `canary_observation`). Declared `exempt` tracks still require independent GitHub docs/tests-only verification.
+- `cloud_deploy`: Requires `deployment`, `deployment_probe`, and `independent_scenario` on an `authorized_live` target; marks `host_rollout` `not_applicable` with an explicit auditable reason.
+- `host_rollout`: Requires `deployment`, `host_rollout` (both `dsh` and `copilot-cli` unless an adapter is explicitly marked `not_applicable` with a reason), `deployment_probe`, and `independent_scenario`.
+
+## Safeguards, Anti-Tamper & Anti-Replay
+
+- **Separation of duties**: Host credentials (`x-hub-host-token`) and implementer identities (`targetHostIds`, `nodes.*.hostId`, `nodes.*.execSessionId`, `mergeState.hostId`, `dod.implementerIds`) cannot register, replace, weaken, or report `independent_scenario` executions.
+- **Canonical digest integrity**: Every Scenario carries a server-computed SHA-256 `digest` over its sorted-key canonical payload. Any storage mutation or inline expectation override fails closed with `SCENARIO_TAMPERED` or `SCENARIO_INLINE_OVERRIDE_REJECTED`.
+- **Anti-weakening**: Scenario versions strictly increment (`1, 2, ...`), cannot swap `scenarioId`, cannot drop required expectations without an explicit independent acceptor `supersedeReason`, and invalidate prior-version execution receipts.
+- **Anti-replay**: Every evidence submission requires a unique `receiptId` (duplicate IDs with altered payloads return `409 REPLAYED_EVIDENCE_ID`; identical retries are idempotent), exact `mergeCommitSha` binding, and monotonic timestamps (`deployedAt >= mergedAt`, `checkedAt >= deployedAt`, `executedAt >= deployedAt`).
+- **Active-turn & L3 host gates**: Goal Gate never dispatches host installs or restarts. Hosts with active turns (`activeTurnsCount > 0`, `busy`, or `draining`) stay in `HOST_ACTIVE_TURN_DEFERRED_*`. Restarts or `minShellVersion` bumps require an explicit Owner `host_rollout_authorization` bound to `(mergeCommitSha, targetVersion)`.
+- **Persistent tracking**: Every failed evaluation, rejected tamper/replay attempt, or incomplete settlement durably records `missingItems`, responsible `owner`, `nextAction`, and `nextCheckAt` on `workOrder.goalGate` via optimistic-concurrency `store.mutateWorkOrder`.
+
+## HTTP Endpoints (`api/src/functions/deliveryGoalGate.js`)
+
+| Method & Route | Auth | Purpose |
+| --- | --- | --- |
+| `PUT /api/delivery-goal-gates/{roomId}/{workOrderId}` | Hub Owner | Register or update Goal Gate DoD profile (before settlement) |
+| `GET /api/delivery-goal-gates/{roomId}/{workOrderId}` | Hub Owner | Read live deterministic Goal Gate evaluation and distinguishable `auditChain` |
+| `POST /api/delivery-goal-gates/{roomId}/{workOrderId}/scenarios` | Hub Owner or `HUB_GOAL_GATE_ACCEPTOR_TOKEN` (non-implementer) | Register versioned independent user Scenario with canonical SHA-256 digest |
+| `POST /api/delivery-goal-gates/{roomId}/{workOrderId}/evidence` | Kind-scoped: Release/Owner (`deployment`, `host_manifest`, `deployment_probe`), Owner-only (`host_rollout_authorization`), matching enabled Host (`host_effective_receipt`), Independent Acceptor (`independent_scenario`) | Authenticated write-back updating `workOrder.goalGate` and synchronized `workOrder.releaseStatus` |
+| `POST /api/delivery-goal-gates/{roomId}/{workOrderId}/settle` | Hub Owner | Execute once-only deterministic handover settlement |
+
+## Synthetic Verification vs. Production Evidence Boundary
+
+Automated unit and store-parity tests (`api/test/delivery-goal-gate.test.js`) verify the state machine, authentication, anti-tamper/anti-replay rules, and `MemoryStore` / `AzureStorageStore` parity using synthetic fixtures. Passing synthetic tests **never** substitutes for real production deployment manifests, live host effective receipts, authorized live probes, or independent live user scenario acceptance on a real environment.
