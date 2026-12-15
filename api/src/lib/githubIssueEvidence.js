@@ -41,8 +41,14 @@ function createGitHubIssueReader(rawRepo) {
   const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
+<<<<<<< HEAD
   const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
     ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
+=======
+  const premergeReadToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
+    ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+>>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
   async function read(path, accessToken = '') {
     try {
       const response = await fetch(`${prefix}${path}`, {
@@ -69,13 +75,19 @@ function createGitHubIssueReader(rawRepo) {
     }
   }
 
-  async function getIssue(issue) {
-    const url = `${web}/issues/${issue.number}`;
-    const { value, unavailable } = await read(`/issues/${issue.number}`);
+  async function getIssueRecord(number, accessToken = '') {
+    const url = `${web}/issues/${number}`;
+    const { value, unavailable } = await read(`/issues/${number}`, accessToken);
     if (unavailable) return { unavailable: true };
-    if (!value || Object.hasOwn(value, 'pull_request') || value.number !== issue.number || !matchesUrl(value.html_url, url)) {
+    if (!value || Object.hasOwn(value, 'pull_request') || value.number !== number || !matchesUrl(value.html_url, url)) {
       return { missing: true };
     }
+    return { value, url };
+  }
+
+  async function getIssue(issue) {
+    const { value, url, unavailable } = await getIssueRecord(issue.number);
+    if (!value) return unavailable ? { unavailable: true } : { missing: true };
     const priorities = new Set((Array.isArray(value.labels) ? value.labels : [])
       .map((label) => typeof label?.name === 'string' ? label.name.trim().toUpperCase() : '')
       .filter((name) => /^P[0-3]$/.test(name)));
@@ -95,6 +107,7 @@ function createGitHubIssueReader(rawRepo) {
     return { value, url };
   }
 
+<<<<<<< HEAD
   function snapshotFailure(page, resource) {
     if (page.rateLimited) {
       return { ok: false, repo, status: 'unavailable', error: `GitHub rate limited the ${resource} request. Try again later.` };
@@ -167,13 +180,48 @@ function createGitHubIssueReader(rawRepo) {
     return { ok: true, repo, fetchedAt: new Date().toISOString(), truncated: page.hasNext || page.value.length > perPage, prs };
   }
 
+||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
+=======
+  async function verifyOperation(candidate) {
+    const blocked = (reason) => ({ ...candidate, status: 'blocked', reason });
+    // GitHub timestamps have second precision; the dispatch clock also records milliseconds.
+    const notBefore = Math.floor(Date.parse(candidate.notBefore) / 1000) * 1000;
+    const isRecent = (value) => date(value) && Date.parse(value) >= notBefore;
+    if (candidate.repo !== repo || !Number.isFinite(notBefore)) return blocked('Invalid GitHub operation binding.');
+    const validNumber = (number) => Number.isSafeInteger(number) && number > 0;
+    if (candidate.state === 'issue_created' && validNumber(candidate.issueNumber) && candidate.title) {
+      const publicIssue = await getIssueRecord(candidate.issueNumber);
+      const { value, unavailable } = !publicIssue.value && premergeReadToken
+        ? await getIssueRecord(candidate.issueNumber, premergeReadToken) : publicIssue;
+      if (unavailable) return blocked('GitHub issue data is unavailable or rate-limited.');
+      if (value?.title === candidate.title && isRecent(value.created_at)) return { ...candidate, status: 'passed' };
+      return blocked('GitHub does not confirm creation of the requested issue during the order.');
+    }
+    if (candidate.state === 'pr_merged' && validNumber(candidate.prNumber) && commitSha(candidate.headSha) && commitSha(candidate.mergeSha)) {
+      const { value, unavailable } = await getPullRequest(candidate.prNumber, premergeReadToken);
+      if (unavailable) return blocked('GitHub PR data is unavailable or rate-limited.');
+      if (value?.merged === true && isRecent(value.merged_at) && value.head?.sha === candidate.headSha
+        && value.merge_commit_sha === candidate.mergeSha) return { ...candidate, status: 'passed' };
+      return blocked('GitHub does not confirm the requested PR head and merge commit during the order.');
+    }
+    return blocked('Invalid GitHub operation receipt.');
+  }
+
+>>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
   async function verifyPremerge({ prNumber, headSha }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
       return blocked('Invalid PR number or head SHA.');
     }
+<<<<<<< HEAD
     const accessToken = repoReadToken();
+||||||| parent of f088dc7e (Verify review and GitHub operation deliveries deterministically)
+    const accessToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
+      ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+=======
+    const accessToken = premergeReadToken;
+>>>>>>> f088dc7e (Verify review and GitHub operation deliveries deterministically)
     const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
     if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
@@ -282,7 +330,7 @@ function createGitHubIssueReader(rawRepo) {
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge };
+  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

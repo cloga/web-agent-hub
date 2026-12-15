@@ -358,6 +358,10 @@ function isReadOnlyWorkOrder(workOrder, execMode) {
   return execMode === 'readonly' || ['research', 'review', 'readonly'].includes(taskType);
 }
 
+function isReviewWorkOrder(workOrder) {
+  return (workOrder?.configSnapshot?.taskType || workOrder?.taskType) === 'review';
+}
+
 function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
   const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 查 Git 参数统一用 `git <子命令> -h`（禁止 `git <子命令> --help` 或 `git help`，避免拉起系统浏览器）。';
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
@@ -368,8 +372,18 @@ function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
 
 function workOrderDeliveryBaseline(workOrder, execMode) {
   const taskType = String((workOrder && workOrder.taskType) || '').trim().toLowerCase();
+  if (isReviewWorkOrder(workOrder)) {
+    return '只读复审交付：不得修改文件、推送或合入。报告首行返回 VERDICT: PASS 或 VERDICT: BLOCK，紧接 PR、完整 SHA 或文件:行号证据，然后展开说明。';
+  }
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
     return '只读交付：严禁写源码或远端推送；结论区分已核实事实、第三方报告与未知项，并附文件路径或行号证据。';
+  }
+  const contract = workOrder?.configSnapshot?.deliveryContract;
+  if (contract?.state === 'issue_created') {
+    return `纯建单交付：仅在绑定仓库创建标题为 ${JSON.stringify(contract.title)} 的 Issue，不改代码。顶层 JSON 代码块返回 state: "issue_created", issueNumber, issueUrl；Hub 将独立读取 GitHub 核验。`;
+  }
+  if (contract?.state === 'pr_merged') {
+    return `纯合入交付：仅针对 PR #${contract.prNumber} 的已审 head ${contract.headSha}，遵守既有审校、CI 与批准门禁，不改代码、不绕过保护。合入后以顶层 JSON 代码块返回 state: "pr_merged", prNumber, prUrl, headSha, mergeSha；Hub 将独立读取 GitHub 核验。`;
   }
   if (workOrder && workOrder.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
     const prefix = taskType === 'refactor'
@@ -755,6 +769,7 @@ module.exports = {
   UNIFIED_PREMERGE_CONTRACT_VERSION,
   isHostUnifiedPremergeCapable,
   negotiateVerificationStrategy,
+  isReviewWorkOrder,
   isReadOnlyWorkOrder,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,

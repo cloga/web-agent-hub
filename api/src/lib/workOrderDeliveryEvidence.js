@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeRepo } = require('./githubAuth');
+
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
 const MAX_JSON_FENCES = 16;
@@ -10,7 +12,56 @@ const normalized = (value) => text(value).toLowerCase();
 const sha = (value) => typeof value === 'string' && value.length === 40 && /^[a-f\d]+$/i.test(value)
   ? value.toLowerCase() : '';
 const hasValue = (value) => value != null && value !== '';
-const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || value.status === 'pr_ready');
+const hasDeliveryState = (value, state) => isObject(value) && (value.state === state || value.status === state);
+
+function dispatchDeliveryContract(acceptanceCriteria) {
+  const markers = acceptanceCriteria.filter((criterion) => /^deliveryContract\s*:/i.test(criterion));
+  if (!markers.length) return null;
+  if (markers.length === 1) {
+    const spec = markers[0].slice(markers[0].indexOf(':') + 1).trim();
+    const issue = /^issue_created (.+)$/.exec(spec);
+    if (issue) return { state: 'issue_created', title: issue[1].trim() };
+    const pr = /^pr_merged #([1-9]\d*) ([a-f\d]{40})$/i.exec(spec);
+    if (pr && Number.isSafeInteger(Number(pr[1]))) return { state: 'pr_merged', prNumber: Number(pr[1]), headSha: sha(pr[2]) };
+  }
+  throw new Error('Supply one deliveryContract: issue_created <exact title> or deliveryContract: pr_merged #<number> <full head SHA>.');
+}
+
+function normalizeOperation(value, contract, repo) {
+  if (!isObject(value) || !repo || !contract || value.state !== contract.state
+    || (hasValue(value.status) && value.status !== contract.state)
+    || (hasValue(value.repo) && normalizeRepo(value.repo) !== repo)) return null;
+  if (contract.state === 'issue_created') {
+    const { issueNumber } = value;
+    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return null;
+    const issueUrl = `https://github.com/${repo}/issues/${issueNumber}`;
+    return normalized(value.issueUrl) === issueUrl
+      ? { state: contract.state, repo, issueNumber, issueUrl } : null;
+  }
+  if (contract.state === 'pr_merged') {
+    const { prNumber } = value;
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || prNumber !== contract.prNumber) return null;
+    const headSha = sha(value.headSha);
+    const mergeSha = sha(value.mergeSha);
+    const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
+    return headSha && headSha === contract.headSha && mergeSha && normalized(value.prUrl) === prUrl
+      ? { state: contract.state, repo, prNumber, prUrl, headSha, mergeSha } : null;
+  }
+  return null;
+}
+
+function boundOperationCandidate(order, evidence) {
+  const contract = order.configSnapshot?.deliveryContract;
+  const repo = normalizeRepo(order.configSnapshot?.projectRepo?.repo);
+  const candidate = normalizeOperation(evidence, contract, repo);
+  const notBefore = order.configSnapshot?.deliveryContractAt || order.createdAt;
+  if (!candidate || typeof notBefore !== 'string' || !Number.isFinite(Date.parse(notBefore))) return null;
+  return { ...candidate, notBefore, ...(contract.title ? { title: contract.title } : {}) };
+}
+
+function sameOperationBinding(candidate, observed) {
+  return Boolean(candidate && observed && Object.keys(candidate).every((key) => candidate[key] === observed[key]));
+}
 
 function matchesExecutionReceipt(receipt, order, sessionId, turnId) {
   if (!order?.workOrderId || !sessionId || !turnId || receipt.turnId !== turnId) return false;
@@ -57,7 +108,7 @@ function parseEvidenceJson(body) {
   }
 }
 
-function textEvidence(sources) {
+function textEvidence(sources, state) {
   const evidence = [];
   let jsonFences = 0;
   for (const source of sources) {
@@ -66,7 +117,7 @@ function textEvidence(sources) {
       if (trimmed.length > MAX_JSON_FENCE_CHARS) return null;
       const parsed = parseEvidenceJson(trimmed);
       if (isObject(parsed)) {
-        if (isPrReady(parsed)) evidence.push(parsed);
+        if (hasDeliveryState(parsed, state)) evidence.push(parsed);
         continue;
       }
     }
@@ -120,7 +171,7 @@ function textEvidence(sources) {
         if (jsonStart >= 0) {
           if (lineStart - jsonStart > MAX_JSON_FENCE_CHARS) return null;
           const parsed = parseEvidenceJson(source.slice(jsonStart, lineStart));
-          if (isPrReady(parsed)) evidence.push(parsed);
+          if (hasDeliveryState(parsed, state)) evidence.push(parsed);
         }
         delimiter = '';
         jsonStart = -1;
@@ -132,8 +183,16 @@ function textEvidence(sources) {
   return evidence;
 }
 
-function normalizeEvidence(value, boundRepo) {
-  if (!isPrReady(value) || (hasValue(value.state) && value.state !== 'pr_ready')
+function normalizeEvidence(value, boundRepo, contract) {
+  const outcomes = {
+    ...(text(value?.ciStatus) ? { ciStatus: normalized(value.ciStatus) } : {}),
+    ...(typeof value?.tests?.passed === 'boolean' ? { tests: { passed: value.tests.passed } } : {}),
+  };
+  if (contract) {
+    const operation = normalizeOperation(value, contract, boundRepo);
+    return operation && { ...operation, ...outcomes, requiredChecks: [], checkRuns: [] };
+  }
+  if (!hasDeliveryState(value, 'pr_ready') || (hasValue(value.state) && value.state !== 'pr_ready')
     || (hasValue(value.status) && value.status !== 'pr_ready')) return null;
   const { prNumber } = value;
   const headSha = sha(value.headSha);
@@ -149,8 +208,7 @@ function normalizeEvidence(value, boundRepo) {
     state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha,
     ...(['L1', 'L2', 'L3'].includes(riskTier) ? { riskTier } : {}),
     ...(value.requiresHumanApproval === true || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
-    ...(text(value.ciStatus) ? { ciStatus: normalized(value.ciStatus) } : {}),
-    ...(typeof value.tests?.passed === 'boolean' ? { tests: { passed: value.tests.passed } } : {}),
+    ...outcomes,
     requiredChecks: Array.isArray(value.requiredChecks) ? value.requiredChecks.map(text).filter(Boolean) : [],
     checkRuns: runs.filter(isObject).map((check) => ({
       name: text(check.name), headSha: sha(check.headSha || check.head_sha || check.commitSha),
@@ -172,18 +230,20 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   const binding = receipt.deliveryBinding;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
   if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
-  const fromText = textEvidence(sources);
+  const contract = order.configSnapshot?.deliveryContract;
+  const fromText = textEvidence(sources, contract?.state || 'pr_ready');
   if (!fromText || (legacyCompletion && (!boundRepo || !fromText.length))) return null;
   const candidates = [
     ...(receipt.deliveryEvidence == null ? [] : [receipt.deliveryEvidence]),
     ...fromText,
-  ].map((value) => normalizeEvidence(value, boundRepo));
+  ].map((value) => normalizeEvidence(value, boundRepo, contract));
   const [first] = candidates;
   if (!first || (hasValue(binding?.repo) && normalized(binding.repo) !== first.repo)
     || (hasValue(binding?.prNumber) && binding.prNumber !== first.prNumber)
     || (hasValue(binding?.headSha) && sha(binding.headSha) !== first.headSha)
-    || candidates.some((next) => !next || next.repo !== first.repo
-      || next.prNumber !== first.prNumber || next.headSha !== first.headSha)) return null;
+    || candidates.some((next) => !next || next.repo !== first.repo || next.state !== first.state
+      || next.prNumber !== first.prNumber || next.headSha !== first.headSha || next.issueNumber !== first.issueNumber
+      || next.mergeSha !== first.mergeSha)) return null;
 
   const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
   const checkRuns = new Map();
@@ -215,4 +275,7 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   };
 }
 
-module.exports = { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE };
+module.exports = {
+  extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE,
+  dispatchDeliveryContract, boundOperationCandidate, sameOperationBinding,
+};

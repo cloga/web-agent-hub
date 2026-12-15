@@ -45,6 +45,7 @@ const {
   MISSING_REVIEW_INPUTS_MARKER,
   normalizeFullSha,
   isUnifiedPremergeOrder,
+  isDeterministicDeliveryOrder,
   verifiedPremergePr,
   evaluatePremergeFindings,
   startIsolatedVerification,
@@ -462,6 +463,16 @@ function createSuperMasterVerificationHandlers({
     return routeTriage(store, order, `serial-no-verdict:${turnId}`, '主会话验收已结束或过期，但未记录验收结果。', matches);
   }
 
+  async function routeVerifiedFollowup(store, order) {
+    if (!order.followupHook || TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return order;
+    const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId);
+    if (!marked.triggered) return marked.workOrder || order;
+    if (!marked.workOrder.followupHook?.wakeOnTerminal) return wakeFollowup(store, marked.workOrder);
+    if (!isUrgentFollowupTrigger(marked.workOrder, marked.workOrder.followupHook)) return marked.workOrder;
+    await flushFollowupBatches(store, [marked.workOrder]);
+    return (await store.getWorkOrder(order.roomId, order.workOrderId)) || marked.workOrder;
+  }
+
   async function wakeLeadOnTerminal(store, roomId, workOrder, opts = {}) {
     if (workOrder?.workOrderId) workOrder = await store.getWorkOrder(roomId, workOrder.workOrderId);
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
@@ -541,36 +552,19 @@ function createSuperMasterVerificationHandlers({
     const executionFailed = (order) => !['running', 'queued', 'retrying'].includes(order.status)
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
       && (failureStatuses.includes(order.status) || failureStatuses.includes(latestDeliveryAppend(order.appends)?.status));
-    const routeBlockedToIsolatedVerifier = !readonlyReview && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
+    const deterministic = isDeterministicDeliveryOrder(workOrder);
+    const routeBlockedToIsolatedVerifier = !deterministic && !readonlyReview && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
     if (executionFailed(workOrder) && !routeBlockedToIsolatedVerifier && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
-        (latest) => executionFailed(latest) && (isReadonlyReview(latest) || !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy }))
+        (latest) => executionFailed(latest) && (isDeterministicDeliveryOrder(latest) || isReadonlyReview(latest) || !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy }))
           && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (readonlyReview) {
-      const awaitingVerification = (order) => ['pending_delivery', 'pending_verification'].includes(order.verificationStatus)
-        && !order.pendingHumanApproval && !order.pendingApproval;
-      if (!isOrderTerminal(workOrder) || !awaitingVerification(workOrder)) return { workOrder };
-      const { workOrder: updated, result } = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
-        if (!isReadonlyReview(latest) || !isOrderTerminal(latest) || !awaitingVerification(latest)
-          || latest.stoppedAt || latest.supersededBy || latest.humanResolvedAt || latest.humanApprovedAt) return { abort: true };
-        // A review is itself a delivery, not a Hub acceptance verdict.
-        return { patch: { verificationStatus: '', verificationSerial: null }, result: true };
-      });
-      if (result) {
-        await sendToGroup({
-          group: sessionGroup(roomId),
-          message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated, summary: summarizeWorkOrder(updated) }, { sessionId: roomId }),
-        });
-      }
-      return { workOrder: updated };
-    }
-    if (policy.parallelVerification) {
+    if (policy.parallelVerification || deterministic) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
-      return startIsolatedVerification({
+      const result = await startIsolatedVerification({
         store, roomId, workOrder, smSession, policy, hosts, member,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
@@ -583,6 +577,8 @@ function createSuperMasterVerificationHandlers({
             && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
           : opts.preparationGuard,
       });
+      if (result?.deterministic) return { ...result, workOrder: await routeVerifiedFollowup(store, result.workOrder) };
+      return result;
     }
     const visited = new Set();
     while (smSession.archivedAt && smSession.nextSessionId) {
@@ -1132,6 +1128,12 @@ function createSuperMasterVerificationHandlers({
         return { abort: true, result: { strictGate } };
       }
       const unifiedOrder = isUnifiedPremergeOrder(latest);
+      if (rawVerdict === 'verified' && latest.dispatchedBySuperMasterSessionId && isDeterministicDeliveryOrder(latest)) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'DETERMINISTIC_DELIVERY_REQUIRED',
+          error: 'This review or GitHub operation closes only through its deterministic receipt check.',
+        } } };
+      }
       const findingSummary = unifiedOrder ? evaluatePremergeFindings({ findings: body.findings, evidence }) : null;
       if (unifiedOrder && rawVerdict === 'verified' && findingSummary?.hasBlockingFindings) {
         return {
@@ -1432,11 +1434,8 @@ function createSuperMasterVerificationHandlers({
 
     await Promise.all(broadcastTasks).catch(() => {});
 
-    if (verifyResult.applied && updatedWo?.followupHook
-      && ['verified', 'escalated'].includes(verifyResult.effectiveVerdict)
-      && !TERMINAL_FOLLOWUP_STATUSES.has(updatedWo.followupHook.status)) {
-      const marked = await markFollowupWakePending(store, sessionId, workOrderId);
-      updatedWo = marked.triggered ? await dispatchMarkedFollowup(store, marked.workOrder) : (marked.workOrder || updatedWo);
+    if (verifyResult.applied && ['verified', 'escalated'].includes(verifyResult.effectiveVerdict)) {
+      updatedWo = await routeVerifiedFollowup(store, updatedWo);
     }
 
     return {
