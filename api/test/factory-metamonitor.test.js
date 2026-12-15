@@ -20,7 +20,8 @@ const {
 } = require('../src/lib/factoryMetamonitor');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { confirmedMergePatch } = require('../src/lib/superMasterVerifier');
-const { setSuperMasterCadence } = require('../src/lib/superMasterCadence');
+const { setSuperMasterCadence, runSuperMasterCadence } = require('../src/lib/superMasterCadence');
+const { scanSuperMasterProactive } = require('../src/lib/superMasterProactive');
 const { startProbe, readProbe } = require('../src/lib/protocolLive');
 
 const MINUTE_MS = 60_000;
@@ -147,6 +148,31 @@ test('independent heartbeat stop on each control plane is detected <=5m with uni
     const anomaliesAfterFirst = await store.listAnomalies();
     assert.equal(anomaliesAfterFirst.length, 1);
     assert.equal(anomaliesAfterFirst[0].category, 'silent_degradation');
+    assert.equal(anomaliesAfterFirst[0].sessionId, '', 'Control-plane anomaly must omit top-level sessionId');
+
+    // Regression: P0 metamonitor anomaly within the live 24h window must never crash scanSuperMasterProactive / runSuperMasterCadence.
+    const liveNowMs = Date.now();
+    await store.upsertHost({
+      hostId: 'h1', displayName: 'h1', adapterType: 'copilot-cli', online: true, health: 'healthy',
+      lastSeenAt: new Date(liveNowMs).toISOString(),
+      capabilities: { readonly: true, github: true, superMaster: true },
+      controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, readonlyCapable: true },
+      workspaceTree: [{ workspaceId: 'ws', path: '/isolated/h1/repo', git: { repo: 'org/repo' } }],
+      mcpServers: [],
+    });
+    const origLoad = Module._load;
+    Module._load = function (name) {
+      if (name === '@azure/functions') return { app: { http() {}, timer() {}, hook: {} } };
+      return origLoad.apply(this, arguments);
+    };
+    try {
+      const scan = await scanSuperMasterProactive({ store, member: MEMBERS[0], nowMs: liveNowMs });
+      assert.equal(scan.mode, 'scan_only');
+      const cadenceRes = await runSuperMasterCadence({ store, members: [MEMBERS[0]], nowMs: liveNowMs });
+      assert.equal(cadenceRes.mode, 'active');
+    } finally {
+      Module._load = origLoad;
+    }
 
     // Second check while still silent -> deduplicated! No new alert, no deadline drift, no duplicate anomaly.
     const second = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: detectMs + 2 * MINUTE_MS, env: ENV, persist: true });
