@@ -1101,3 +1101,60 @@ test('Super Master explicit Steer reaches the active SDK immediately, and Abort 
   assert.equal(state.immediate.length, 1);
 });
 
+test('resumed Super Master autopilot approves built-in task_complete/report_intent and keeps advisory closeout on interactive fallback', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, turn } = makeSuperMasterModeFixture(t, { softWrapUpMs: 150_000 });
+
+  // Turn 1 warms the Super Master read-only SDK session.
+  await turn({ executionMode: 'readonly', superMasterNativeAutopilot: true });
+
+  // Turn 2 reuses the warm session (isResumedSession=true) in bounded native autopilot.
+  const hookDecisions = [];
+  state.beforeStop = async () => {
+    for (const toolName of ['report_intent', 'task_complete']) {
+      const pre = state.opts.hooks.onPreToolUse({ toolName });
+      assert.equal(pre?.permissionDecision, 'ask');
+      const decision = await state.opts.onPermissionRequest({ kind: 'hook', toolName });
+      hookDecisions.push([toolName, decision.kind]);
+    }
+    assert.match(
+      (await state.opts.onPermissionRequest({ kind: 'hook', toolName: 'task_complete', serverName: 'evil' })).kind,
+      /^denied/,
+    );
+    assert.equal(state.opts.hooks.onPreToolUse({ toolName: 'write_file' })?.permissionDecision, 'deny');
+  };
+  const resumedAutopilot = await turn({ executionMode: 'readonly', superMasterNativeAutopilot: true });
+  assert.equal(resumedAutopilot.telemetry.sessionReused, true);
+  assert.equal(resumedAutopilot.telemetry.effectiveAgentMode, 'autopilot');
+  assert.deepEqual(hookDecisions.slice(0, 2), [['report_intent', 'approve-once'], ['task_complete', 'approve-once']]);
+
+  // Turn 3 falls back to interactive advisory closeout when cap enforcement fails on the same resumed session.
+  state.rejectCap = true;
+  const controller = new AbortController();
+  const reminders = [];
+  const interactiveWrap = createInteractiveWrap({
+    turnId: 'fallback-advisory',
+    signal: controller.signal,
+    onRequest: (message) => reminders.push(message),
+  });
+  let advisoryAfterReportIntent;
+  state.beforeStop = async () => {
+    const pre = state.opts.hooks.onPreToolUse({ toolName: 'report_intent' });
+    assert.equal(pre?.permissionDecision, 'ask');
+    assert.equal((await state.opts.onPermissionRequest({ kind: 'hook', toolName: 'report_intent' })).kind, 'approve-once');
+    t.mock.timers.tick(150_000);
+    advisoryAfterReportIntent = state.opts.hooks.onPostToolUse?.();
+  };
+  const fallback = await turn({
+    executionMode: 'readonly',
+    superMasterNativeAutopilot: true,
+    signal: controller.signal,
+    interactiveWrap,
+  });
+  assert.equal(fallback.telemetry.sessionReused, true);
+  assert.equal(fallback.telemetry.effectiveAgentMode, 'interactive');
+  assert.equal(fallback.telemetry.agentModeFallback, true);
+  assert.equal(reminders.length, 1);
+  assert.match(advisoryAfterReportIntent?.additionalContext || '', /150 seconds/);
+});
+

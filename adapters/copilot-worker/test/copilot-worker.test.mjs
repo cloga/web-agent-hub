@@ -4104,6 +4104,40 @@ test('runner (SDK): native autopilot task_complete summary replaces stale pre-to
       },
       expected: 'Actually blocked on failing test.',
     },
+    {
+      name: 'post-work detailed reply followed by continuation closing phrase and task_complete preserves full reply',
+      emitEvents(emit) {
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'get_global_directory' } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'get_global_directory', success: true } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: '详细核查结果：一小时硬超时尚未放开，详见 runner.mjs。' } });
+        emit({ type: 'assistant.message', data: { messageId: 'm1', content: '详细核查结果：一小时硬超时尚未放开，详见 runner.mjs。', toolRequests: [] } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm2', deltaContent: '核查已结束。' } });
+        emit({ type: 'assistant.message', data: { messageId: 'm2', content: '核查已结束。', toolRequests: [{ name: 'task_complete' }] } });
+        emit({ type: 'tool.execution_start', data: { callId: 'c2', toolName: 'task_complete', arguments: { summary: '核查已结束。' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c2', toolName: 'task_complete', success: true } });
+        emit({ type: 'session.task_complete', data: { summary: '核查已结束。' } });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+      },
+      expected: '详细核查结果：一小时硬超时尚未放开，详见 runner.mjs。\n\n核查已结束。',
+    },
+    {
+      name: 'failed task_complete after post-work reply preserves full reply across continuation closeout',
+      emitEvents(emit) {
+        emit({ type: 'tool.execution_start', data: { callId: 'c1', toolName: 'view' } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'view', success: true } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: '完整根因与修复计划。' } });
+        emit({ type: 'assistant.message', data: { messageId: 'm1', content: '完整根因与修复计划。', toolRequests: [{ name: 'task_complete' }] } });
+        emit({ type: 'tool.execution_start', data: { callId: 'c2', toolName: 'task_complete', arguments: { summary: '已结束本轮。' } } });
+        emit({ type: 'tool.execution_complete', data: { callId: 'c2', toolName: 'task_complete', success: false } });
+        emit({ type: 'assistant.turn_start', data: { agentMode: 'autopilot' } });
+        emit({ type: 'assistant.message_delta', data: { messageId: 'm2', deltaContent: '已结束本轮。' } });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'max_continues' } });
+      },
+      expected: '完整根因与修复计划。\n\n已结束本轮。',
+    },
   ];
 
   for (const scenario of scenarios) {
