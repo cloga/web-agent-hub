@@ -69,7 +69,7 @@ function hasUserRecovery(session) {
 }
 
 function shouldDeferBackgroundWake(session, { ignoreTurnId = '', ignoreTurnIds = [] } = {}) {
-  if (!session) return false;
+  if (!session || session.archivedAt) return false;
   const ignored = (ignoreTurnId || ignoreTurnIds?.length)
     ? new Set([ignoreTurnId, ...(Array.isArray(ignoreTurnIds) ? ignoreTurnIds : [])].filter(Boolean))
     : null;

@@ -2523,3 +2523,79 @@ test('in-flight force reset rolloverTargetId defers concurrent single and batche
   assert.equal((await resolveFollowupOwnerSession(store, await store.getWorkOrder('sm', singleOrder.workOrderId)))?.sessionId, rolled.session.sessionId);
   assert.equal((await resolveFollowupOwnerSession(store, await store.getWorkOrder('sm', batchOrder.workOrderId)))?.sessionId, rolled.session.sessionId);
 });
+
+test('archived Super Master with rolloverTargetId does not strand pre-reset enqueued follow-up recovery', async (t) => {
+  const { store } = await fixture(t);
+  const nowMs = Date.now();
+  const oldEnqueuedAt = new Date(nowMs - 60 * 60_000).toISOString();
+  const makeEnqueued = (workOrderId, followupId) => store.createWorkOrder('sm', {
+    workOrderId,
+    title: `Enqueued ${workOrderId}`,
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: 'sm',
+    followupHook: {
+      followupId,
+      status: 'enqueued',
+      ownerMemberId: 'owner',
+      ownerSuperMasterSessionId: 'sm',
+      precondition: { kind: 'verified' },
+      nextGoal: 'Recover on successor after force reset',
+      wakeSessionId: 'sm',
+      wakeHostId: 'a',
+      wakeTurnId: `t_old_${workOrderId}`,
+      wakeMessageId: `m_old_${workOrderId}`,
+      wakeEventKey: `evt_${workOrderId}`,
+      wakeTrigger: 'verified',
+      wakeAttempts: 1,
+      maxWakeAttempts: 3,
+      enqueuedAt: oldEnqueuedAt,
+      lastWakeAttemptAt: oldEnqueuedAt,
+      redeliveryCooldownUntil: nowMs - 60_000,
+      wakeOnTerminal: true,
+    },
+  });
+  const woSingle = await makeEnqueued('wo_pre_reset_single', 'fu_pre_single');
+  const woBatch = await makeEnqueued('wo_pre_reset_batch', 'fu_pre_batch');
+
+  const rolled = await store.rolloverSuperMasterSession('sm', 'Handover summary', { force: true, carryQueue: true });
+  const archivedSm = await store.getSession('sm');
+  assert.ok(archivedSm.archivedAt && archivedSm.rolloverTargetId && archivedSm.nextSessionId === rolled.session.sessionId);
+
+  const dispatched = [];
+  const wakeOpts = {
+    store,
+    nowMs,
+    dispatch: async (_s, hostId, env, opts) => {
+      if (opts?.beforeSend) await opts.beforeSend();
+      dispatched.push({ hostId, sessionId: env.sessionId, turnId: env.turnId });
+      return { sent: true };
+    },
+    authorizeRunner: async () => true,
+    buildRunnerContext: async (runner) => ({
+      runnerSession: runner,
+      policy: {},
+      member: { memberId: 'owner' },
+      handoverContext: '',
+    }),
+  };
+
+  await reconcileWorkOrderFollowup({ ...wakeOpts, order: woSingle });
+  const recoveredSingle = await store.getWorkOrder('sm', woSingle.workOrderId);
+  assert.equal(recoveredSingle.followupHook.status, 'enqueued');
+  assert.equal(recoveredSingle.followupHook.wakeSessionId, rolled.session.sessionId);
+  assert.equal(recoveredSingle.followupHook.wakeAttempts, 2);
+  assert.ok(dispatched.some((d) => d.sessionId === rolled.session.sessionId));
+
+  // Complete the single-flight wake on the successor so the batched patrol can dispatch next.
+  await store.updateSession(rolled.session.sessionId, { superMasterActiveTurns: {}, queueActiveTurns: {} });
+  store.hosts.get('a').modelsSource = 'live';
+  store.hosts.get('a').models = ['gemini-4-neon'];
+
+  const patrol = await detectAndRedeliverMissedFollowups({ ...wakeOpts, orders: [woBatch] });
+  assert.equal(patrol.scanned, 1);
+  assert.equal(patrol.redelivered, 1);
+  const recoveredBatch = await store.getWorkOrder('sm', woBatch.workOrderId);
+  assert.equal(recoveredBatch.followupHook.wakeSessionId, rolled.session.sessionId);
+  assert.equal(recoveredBatch.followupHook.wakeAttempts, 2);
+});
