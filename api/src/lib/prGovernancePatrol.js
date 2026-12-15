@@ -7,6 +7,11 @@ const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { createGitHubIssueReader } = require('./githubIssueEvidence');
+const { roomSweepSignal } = require('./roomSweepDeadline');
+const { sendToGroup } = require('./webPubSub');
+const { runningMergeCandidate, reconcileRunningMergedOrder } = require('./workOrderMergeReconciliation');
+const throughputWake = require('./superMasterThroughputWake');
 const { currentInconclusiveState, INCONCLUSIVE_STATUSES, workOrderGeneration } = require('./dueWorkOrderSweep');
 const { hasHumanBoundary, HUMAN_TIER } = require('./humanBoundaryGate');
 const {
@@ -22,6 +27,7 @@ const DEFAULT_CHECK_PER_PAGE = 100;
 const DEFAULT_MAX_CHECK_PAGES = 10;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8500;
 const CAS_ATTEMPTS = 8;
+const MAX_RUNNING_MERGE_READS = 4;
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const GITHUB_WEB_ORIGIN = 'https://github.com';
@@ -447,7 +453,7 @@ async function mapWithBoundedConcurrency(items, concurrency, mapper) {
   return out;
 }
 
-async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, targetRepos) {
+async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, targetRepos, nowMs) {
   const targetRepoSet = new Set(targetRepos);
   const index = new Map(); // `${repo}#${prNumber}` -> array of work order records
   const unreadableRepos = new Set();
@@ -459,12 +465,22 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
 
   const seenOrders = new Set();
   const candidates = [];
+  const runningMerges = new Map();
+  if (!targetRepoSet.size) return { index, unreadableRepos, runningMerges };
   for (const { ownerSession, list } of listsByOwner) {
     for (const order of list) {
       const orderKey = `${ownerSession.sessionId}/${order?.workOrderId}`;
       if (!order?.workOrderId || seenOrders.has(orderKey) || isInternalWorkOrder(order)) continue;
       if (!canAccessWorkOrder(member, order, nodeMap)) continue;
       seenOrders.add(orderKey);
+      if (member.role === 'owner') {
+        const candidate = runningMergeCandidate(order, nowMs);
+        if (candidate && targetRepoSet.has(candidate.repo)) {
+          const bucket = runningMerges.get(candidate.repo) || [];
+          bucket.push({ order, candidate });
+          runningMerges.set(candidate.repo, bucket);
+        }
+      }
       const { orderRepo, refs } = extractPrRefsFromOrder(order, ownerSession);
       candidates.push({ ownerSession, order, orderRepo, refs });
     }
@@ -541,7 +557,7 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
       index.set(key, bucket);
     }
   }
-  return { index, unreadableRepos };
+  return { index, unreadableRepos, runningMerges };
 }
 
 function parseNextLinkUrl(linkHeader, expectedOrigin, expectedPathname, expectedSuffix, boundRepoId = null) {
@@ -629,12 +645,14 @@ async function fetchGithubJsonPage(url, {
   expectedSuffix = '',
   boundRepoId = null,
 }) {
+  const sweepSignal = roomSweepSignal(signal);
+  sweepSignal?.throwIfAborted();
   let response;
   try {
     response = await fetchImpl(url, {
       method: 'GET',
       redirect: 'manual',
-      signal,
+      signal: sweepSignal,
       headers: {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
@@ -642,6 +660,7 @@ async function fetchGithubJsonPage(url, {
       },
     });
   } catch (error) {
+    roomSweepSignal()?.throwIfAborted();
     if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       return { ok: false, readbackState: READBACK_STATES.UNREADABLE, reason: 'timeout', httpStatus: null };
     }
@@ -663,6 +682,7 @@ async function fetchGithubJsonPage(url, {
   try {
     value = await response.json();
   } catch (error) {
+    roomSweepSignal()?.throwIfAborted();
     if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       return { ok: false, readbackState: READBACK_STATES.UNREADABLE, reason: 'timeout', httpStatus: response.status };
     }
@@ -1745,6 +1765,7 @@ async function runPrGovernancePatrol({
   maxCheckPages = DEFAULT_MAX_CHECK_PAGES,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   wallClock = Date.now,
+  scheduledTick = false,
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
@@ -1755,6 +1776,7 @@ async function runPrGovernancePatrol({
   }
 
   const { repos: authorizedRepos, nodeMap, accessibleSessions } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
+  if (scheduledTick && !authorizedRepos.length) return null;
   if (normalizedFilter && !authorizedRepos.includes(normalizedFilter)) {
     throw Object.assign(new Error('This repository is not registered in an accessible GitHub workspace.'), { status: 403, code: 'FORBIDDEN' });
   }
@@ -1770,6 +1792,7 @@ async function runPrGovernancePatrol({
   });
 
   if (claim.skipped) {
+    if (scheduledTick) return { ...claim, runId: null };
     const snapshot = await readPrGovernanceSnapshot({ store, member, nowMs, repoFilter: normalizedFilter });
     return {
       ok: true,
@@ -1789,18 +1812,20 @@ async function runPrGovernancePatrol({
     : (repo) => defaultResolveRepoToken(repo, env);
   const completedInRun = new Set(claim.completedReposInRun || []);
   const reposToProcess = targetRepos.filter((repo) => !completedInRun.has(repo));
-  const { index: ledgerIndex, unreadableRepos } = reposToProcess.length > 0
-    ? await buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, reposToProcess)
-    : { index: new Map(), unreadableRepos: new Set() };
+  const { index: ledgerIndex, unreadableRepos, runningMerges } = await buildLedgerPrIndex(
+    store, member, accessibleSessions, nodeMap, reposToProcess, nowMs,
+  );
 
   const startWallMs = wallClock();
   const leaseNowMs = () => nowMs + Math.max(0, wallClock() - startWallMs);
   const nowIso = new Date(nowMs).toISOString();
   const newAlerts = [];
+  const mergeStalls = [];
   let newTriageActionCount = 0;
   let leaseLost = false;
 
   for (const repo of reposToProcess) {
+    roomSweepSignal()?.throwIfAborted();
     if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs())) {
       leaseLost = true;
       break;
@@ -1841,6 +1866,20 @@ async function runPrGovernancePatrol({
 
     if (result.readbackState === READBACK_STATES.COMPLETE) {
       const seenNumbers = new Set(result.prs.map(({ prNumber }) => prNumber));
+      const closedCandidates = (runningMerges.get(repo) || []).filter(({ candidate }) => !seenNumbers.has(candidate.prNumber));
+      closedCandidates.sort((a, b) => a.order.workOrderId.localeCompare(b.order.workOrderId));
+      if (closedCandidates.length) {
+        const offset = (Math.floor(nowMs / PATROL_INTERVAL_MS) * MAX_RUNNING_MERGE_READS) % closedCandidates.length;
+        const batch = closedCandidates.slice(offset).concat(closedCandidates.slice(0, offset)).slice(0, MAX_RUNNING_MERGE_READS);
+        const stalls = await mapWithBoundedConcurrency(batch, MAX_RUNNING_MERGE_READS, async ({ order, candidate }) => {
+          if (!await ownsLease()) return null;
+          const reader = createGitHubIssueReader(repo, {
+            token, fetchImpl, signal: roomSweepSignal(AbortSignal.timeout(Math.min(requestTimeoutMs, 1500))),
+          });
+          return reconcileRunningMergedOrder({ store, order, candidate, reader, nowMs, send: sendToGroup });
+        });
+        mergeStalls.push(...stalls.filter(Boolean));
+      }
       const evaluatedPrs = await mapWithBoundedConcurrency(result.prs, 6, async (pr) => {
         const prev = existingByNumber.get(pr.prNumber)?.value;
         if (Date.parse(prev?.lastObservedAt) > nowMs) return null;
@@ -1992,7 +2031,21 @@ async function runPrGovernancePatrol({
     newAlerts,
     newTriageActionCount,
     snapshot,
+    mergeStalls,
   };
+}
+
+function stalledPrFindings(snapshot, nowMs) {
+  return snapshot.pullRequests.flatMap((pr) => {
+    if (pr.timingPaused || pr.isDraft || pr.observationState !== READBACK_STATES.COMPLETE
+      || Date.parse(pr.lastObservedAt) !== nowMs || pr.blockedWork?.state === 'human_decision') return [];
+    const block = pr.blockedWork;
+    const persistedBlock = (block?.state === 'needs_rework' || block?.probe?.status === 'exhausted_unconfirmed')
+      && nowMs - Date.parse(block.firstObservedAt) >= READY_GATE_UNHANDLED_MS;
+    if (!pr.emittedReadyAlert && !persistedBlock
+      && (block?.state === 'in_progress' || !pr.emittedMilestones?.['2h'])) return [];
+    return [{ kind: 'stalled_pr', repo: pr.repo, prNumber: pr.prNumber }];
+  });
 }
 
 async function runPrGovernancePatrolTick({
@@ -2010,11 +2063,11 @@ async function runPrGovernancePatrolTick({
   const errors = [];
   let runsExecuted = 0;
   let runsSkipped = 0;
+  const owner = members.filter((member) => member.role === 'owner');
 
   for (const member of members) {
+    roomSweepSignal()?.throwIfAborted();
     try {
-      const { repos } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
-      if (!repos.length) continue;
       const result = await runPrGovernancePatrol({
         store,
         member,
@@ -2025,7 +2078,9 @@ async function runPrGovernancePatrolTick({
         respectSchedule: true,
         perPage,
         maxPagesPerRun,
+        scheduledTick: true,
       });
+      if (!result) continue;
       if (result.skipped) runsSkipped += 1;
       else runsExecuted += 1;
       results.push({
@@ -2033,11 +2088,18 @@ async function runPrGovernancePatrolTick({
         skipped: result.skipped,
         reason: result.reason,
         runId: result.runId,
-        newAlertCount: result.newAlerts.length,
-        newTriageActionCount: result.newTriageActionCount,
-        summary: result.snapshot.summary,
+        newAlertCount: result.newAlerts?.length || 0,
+        newTriageActionCount: result.newTriageActionCount || 0,
+        summary: result.snapshot?.summary,
       });
+      if (!result.skipped && owner.length === 1 && owner[0] === member) {
+        await throughputWake.wakeSuperMasterOnStall({
+          store, member, nowMs, source: 'pr_governance',
+          findings: [...result.mergeStalls, ...stalledPrFindings(result.snapshot, nowMs)],
+        });
+      }
     } catch (error) {
+      roomSweepSignal()?.throwIfAborted();
       errors.push({ memberId: member.memberId, error: String(error?.message || 'Patrol failed').slice(0, 200) });
       (context?.error || console.error)('PR governance patrol tick failed for member', member.memberId, error?.message || error);
     }

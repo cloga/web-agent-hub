@@ -94,6 +94,25 @@ async function seedHealthyFactory(nowMs = BASE_MS) {
   return { store, sm };
 }
 
+test('scheduled factory checks share a durable five-minute lease and only signal persistent P0s', async (t) => {
+  const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
+  const { store } = await seedHealthyFactory();
+  const wake = t.mock.method(require('../src/lib/superMasterThroughputWake'), 'wakeSuperMasterOnStall', async () => {});
+  const tick = (minutes) => runFactoryMetamonitorTick({ store, env: ENV, nowMs: BASE_MS + minutes * MINUTE_MS });
+
+  const first = await Promise.all([tick(0), tick(0)]);
+  assert.equal(first.filter((r) => r?.persisted).length, 1);
+  assert.equal(await tick(4), undefined);
+  const heartbeat = await readFactoryMetamonitorHeartbeat({ store, nowMs: BASE_MS + 5 * MINUTE_MS + 10_000 });
+  assert.equal(heartbeat.checkCount, 1);
+  assert.equal(heartbeat.stale, false);
+  assert.equal((await tick(5)).alerts.find((a) => a.plane === 'roomBatchSweep').occurrences, 1);
+  assert.ok(wake.mock.calls.every(({ arguments: [args] }) => args.findings.length === 0));
+  await tick(10);
+  const signals = wake.mock.calls.flatMap(({ arguments: [args] }) => args.findings);
+  assert.ok(signals.some(({ kind, plane }) => kind === 'critical_factory_health' && plane === 'roomBatchSweep'));
+});
+
 async function seedWorkOrder(store, roomId, wo) {
   const created = await store.createWorkOrder(roomId, wo);
   if (wo.updatedAt) {

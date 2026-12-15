@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { loadMembers } = require('./auth');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { normalizeRepo } = require('./githubAuth');
@@ -1606,9 +1607,7 @@ async function evaluateFactorySnapshot({
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
   const resolvedMembers = Array.isArray(members) && members.length > 0 ? members : loadMembers(env);
-  const readSignal = typeof AbortSignal?.timeout === 'function'
-    ? AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000))
-    : undefined;
+  const readSignal = roomSweepSignal(AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000)));
 
   const controlSlot = await readControlSlot(store);
   const pausedSet = parsePausedPlanes(
@@ -1750,7 +1749,7 @@ async function evaluateFactorySnapshot({
     sla: {
       p0DetectionSlaMs: P0_DETECTION_SLA_MS,
       p0FirstActionSlaMs: P0_FIRST_ACTION_SLA_MS,
-      metamonitorIntervalMs: METAMONITOR_INTERVAL_MS,
+      metamonitorIntervalMs: persistedState?.intervalMs || METAMONITOR_INTERVAL_MS,
       activeP0Count: alertsResult.active.filter((a) => a.severity === 'P0').length,
       activePausedCount: alertsResult.active.filter((a) => a.state === PLANE_STATES.PAUSED).length,
     },
@@ -1763,7 +1762,7 @@ async function evaluateFactorySnapshot({
   };
 }
 
-function compactStateForStorage(snapshot, priorState) {
+function compactStateForStorage(snapshot, priorState, intervalMs) {
   const compactAlert = (alert) => ({
     alertId: alert.alertId,
     dedupeKey: alert.dedupeKey,
@@ -1790,6 +1789,7 @@ function compactStateForStorage(snapshot, priorState) {
   const payload = {
     version: 1,
     lastCheckedAt: snapshot.checkedAt,
+    intervalMs: intervalMs || priorState?.intervalMs || METAMONITOR_INTERVAL_MS,
     checkCount: Number(priorState?.checkCount || 0) + 1,
     overallStatus: snapshot.overallStatus,
     ok: snapshot.ok,
@@ -1828,6 +1828,7 @@ async function runFactoryMetamonitor({
   thresholds = null,
   persist = true,
   recordAnomalies = true,
+  intervalMs,
 } = {}) {
   if (!persist) {
     return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
@@ -1853,13 +1854,15 @@ async function runFactoryMetamonitor({
     const snapshot = await evaluateFactorySnapshot({
       store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null,
     }, dependencyRepair);
-    const nextState = compactStateForStorage(snapshot, slot?.value || null);
+    roomSweepSignal()?.throwIfAborted();
+    const nextState = compactStateForStorage(snapshot, slot?.value || null, intervalMs);
     try {
       const ok = await store.saveProtocolProbe(METAMONITOR_STATE_KEY, slot?.etag, nextState);
       if (ok) {
         persisted = true;
         savedSnapshot = {
           ...snapshot,
+          sla: { ...snapshot.sla, metamonitorIntervalMs: nextState.intervalMs },
           heartbeat: {
             lastCheckedAt: nextState.lastCheckedAt,
             checkCount: nextState.checkCount,
@@ -1938,7 +1941,9 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
     }
     const lastMs = parseMs(state.lastCheckedAt);
     const ageMs = Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) : Infinity;
-    const stale = !Number.isFinite(lastMs) || ageMs > METAMONITOR_STALE_MS;
+    const expectedIntervalMs = state.intervalMs || METAMONITOR_INTERVAL_MS;
+    const staleThresholdMs = Math.max(METAMONITOR_STALE_MS, expectedIntervalMs + METAMONITOR_INTERVAL_MS);
+    const stale = !Number.isFinite(lastMs) || ageMs > staleThresholdMs;
     const metamonitorStatus = stale ? PLANE_STATES.MISSED_TRIGGER : PLANE_STATES.HEALTHY;
     const overallStatus = stale ? PLANE_STATES.MISSED_TRIGGER : (state.overallStatus || PLANE_STATES.UNREADABLE);
     return {
@@ -1947,8 +1952,8 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
       stale,
       lastCheckedAt: state.lastCheckedAt,
       ageMs: Number.isFinite(ageMs) ? ageMs : null,
-      expectedIntervalMs: METAMONITOR_INTERVAL_MS,
-      staleThresholdMs: METAMONITOR_STALE_MS,
+      expectedIntervalMs,
+      staleThresholdMs,
       checkCount: Number(state.checkCount || 0),
       overallStatus,
       planeStates: state.planeStates || null,

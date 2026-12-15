@@ -1,16 +1,22 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
+const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult, dispatchHostPrMerge,
   reconcileTier1BranchUpdate, branchSyncFallback } = require('./superMasterVerifier');
+const { getMainReceipt, isActiveAppend } = require('./workOrderAppendLifecycle');
+const { boundWorkOrderPr, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
 const READ_WINDOW_MS = 15 * 60_000;
 const READ_TIMEOUT_MS = 1500;
+const MERGED_TURN_GRACE_MS = 5 * 60_000;
+const STALE_EXECUTION_MS = 30 * 60_000;
 
 function due(order, nowMs) {
   if (!hasPendingMergeReceipt(order)) return false;
@@ -111,4 +117,89 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
   return saved.workOrder;
 }
 
-module.exports = { reconcileMergeReceipt };
+function runningMergeCandidate(order, nowMs) {
+  if (order.status !== 'running' || order.stoppedAt || order.supersededBy || order.humanResolvedAt
+    || order.verificationStatus === 'stopped' || (order.appends || []).some(isActiveAppend)) return null;
+  const binding = boundWorkOrderPr(order);
+  if (!binding || (order.mergeState?.repo && normalizeRepo(order.mergeState.repo) !== binding.repo)
+    || (order.mergeState?.prNumber && order.mergeState.prNumber !== binding.prNumber)
+    || (order.mergeState?.headSha && order.mergeState.headSha !== binding.headSha)) return null;
+  const latestStart = Math.max(...[
+    order.createdAt, ...Object.values(order.nodes || {}).map((node) => node.startedAt),
+    ...(order.appends || []).map((append) => append.startedAt),
+  ].map(Date.parse).filter(Number.isFinite));
+  if (!Number.isFinite(latestStart) || nowMs - latestStart < MERGED_TURN_GRACE_MS) return null;
+  return {
+    ...binding,
+    dispatchedAt: new Date(latestStart).toISOString(),
+    expectedBaseRef: order.mergeState?.expectedBaseRef || order.verificationPrecheck?.reviewBase?.ref,
+  };
+}
+
+async function settledExecution(store, order, nowMs) {
+  const nodes = Object.entries(order.nodes || {});
+  if (!nodes.length) return false;
+  for (const [hostId, node] of nodes) {
+    if (['completed', 'blocked', 'offline', 'timed_out', 'failed', 'stopped', 'cancelled'].includes(node.status)) continue;
+    if (node.status !== 'running' || !node.turnId || !node.execSessionId) return false;
+    const host = await store.getHost(hostId);
+    const seen = Date.parse(host?.lastSeenAt);
+    const fresh = nowMs - seen < HOST_ONLINE_TTL_MS;
+    if (fresh && host.activeTurnIds?.includes(node.turnId)) return false;
+    const receipt = await getMainReceipt(store, node.execSessionId, node.turnId);
+    if (receipt && matchesExecutionReceipt(receipt, order, node.execSessionId, node.turnId)
+      && isTerminalExecutionReceipt(receipt)) {
+      if (!(nowMs - Date.parse(receipt.createdAt) >= MERGED_TURN_GRACE_MS)) return false;
+      continue;
+    }
+
+    const lastActivity = Date.parse(node.backgroundWait?.lastHeartbeatAt || node.startedAt || order.createdAt);
+    if (!(nowMs - lastActivity >= STALE_EXECUTION_MS)
+      || Date.parse(node.backgroundWait?.deadlineAt) > nowMs
+      || await store.getPendingTurn(hostId, node.turnId)) return false;
+    // Unknown/truncated activity is not a negative heartbeat. An offline host needs a full stale window.
+    if (fresh ? (!Array.isArray(host.activeTurnIds) || seen < lastActivity) : !(nowMs - seen >= STALE_EXECUTION_MS)) return false;
+  }
+  return true;
+}
+
+async function reconcileRunningMergedOrder({ store, order, candidate, reader, nowMs, send }) {
+  const receipt = await reader.readMergeReceipt(candidate, nowMs, { allowLegacyBinding: true });
+  roomSweepSignal()?.throwIfAborted();
+  const age = nowMs - Date.parse(receipt.mergedAt);
+  if (!receipt.mergeCommitSha || age < MERGED_TURN_GRACE_MS) return null;
+  const at = new Date(nowMs).toISOString();
+  const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
+    const current = runningMergeCandidate(latest, nowMs);
+    if (!isDeepStrictEqual(current, candidate) || latest.batchAttempt !== order.batchAttempt
+      || !isDeepStrictEqual(latest.nodes, order.nodes) || !isDeepStrictEqual(latest.appends, order.appends)
+      || !isDeepStrictEqual(latest.mergeState, order.mergeState)) return { abort: true };
+    if (!await settledExecution(store, latest, nowMs)) return { abort: true, result: 'execution_unsettled' };
+
+    roomSweepSignal()?.throwIfAborted();
+    const { repo, prNumber } = candidate;
+    const mergeState = {
+      ...latest.mergeState, repo, prNumber, headSha: receipt.headSha,
+      prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+      reconciliation: { ...latest.mergeState?.reconciliation, reason: 'stale_execution' },
+    };
+    // A GitHub receipt confirms the merge, not a Hub review or human approval.
+    const confirmed = confirmedMergePatch({ ...latest, mergeState }, {
+      ...receipt, verifiedAt: at, source: 'github_pull_request',
+    });
+    const nodes = Object.fromEntries(Object.entries(latest.nodes).map(([id, node]) => [id, node.status === 'running'
+      ? { ...node, status: 'completed', completedAt: at, backgroundWait: null, mergeReconciledAt: at }
+      : node]));
+    return {
+      patch: { status: 'completed', nodes, mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus },
+      result: 'reconciled',
+    };
+  });
+  if (saved.result === 'reconciled') await notifyMergeResult(saved.workOrder, send);
+  if (saved.result === 'execution_unsettled' && age >= STALE_EXECUTION_MS) {
+    return { kind: 'merged_execution_unsettled', repo: candidate.repo, prNumber: candidate.prNumber };
+  }
+  return null;
+}
+
+module.exports = { reconcileMergeReceipt, runningMergeCandidate, reconcileRunningMergedOrder };

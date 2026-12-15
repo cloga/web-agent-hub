@@ -10,7 +10,7 @@ When a control plane stops heartbeating, the failed process cannot vouch for its
 
 - Never injects faults into production or bypasses L3 human approvals.
 - Adds zero new Azure resources, storage tables, or paid dependencies.
-- Uses zero LLM/model calls during supervision and never triggers deployments or replays side effects.
+- Uses zero LLM/model calls during supervision and never triggers deployments or replays side effects. A scheduled check may separately enqueue a read-only Super Master turn for a persistent P0.
 
 ## Monitored Control Planes & Explicit States
 
@@ -47,7 +47,8 @@ Verified references: [Argo DAG dependencies](https://argo-workflows.readthedocs.
 
 - **Storage reuse**: Persists metamonitor heartbeats and deduplicated alerts under row key `!factory-metamonitor:state` in the existing `WebAgentHubSessions` table (via CAS-protected `getProtocolProbe` / `saveProtocolProbe`). Because `sanitizeId` strips `!`, this key cannot collide with any host probe.
 - **Deduplication**: Keyed per plane and state (`plane:<plane>:<state>`). Repeated checks increment `occurrences` and refresh `lastSeenAt` while preserving the original `alertId`, `firstSeenAt`, unique `owner`, `deadlineAt` (`firstSeenAt + 15m` for P0), and bounded read-only `nextAction`.
-- **SLA targets**: P0 detection `<= 5 min` (1-minute metamonitor cadence with `90s` sweep lag and `2m` scheduler/verification stall thresholds so even a crashed 2m sweep claim is detected within `4.5m`), P0 first persistent disposition `<= 15 min`. `cadence` uses a `5m` grace window aligned with `HEARTBEAT_CADENCE_INTERVAL_MS` (`api/src/functions/hosts.js`).
+- **SLA targets**: P0 detection `<= 5 min` with the 1-minute native timer; the best-effort 5-minute Managed SWA fallback adds heartbeat jitter and depends on a host being online. P0 first persistent disposition targets `<= 15 min`. `cadence` uses a `5m` grace window aligned with `HEARTBEAT_CADENCE_INTERVAL_MS` (`api/src/functions/hosts.js`).
+- **Exception wake**: A P0 still present on a later check at least five minutes after first observation can wake the unique configured owner's idle Super Master. A CAS-backed cooldown allows at most one factory wake per hour. Manual checks do not enqueue turns.
 
 ## Independent HTTP & Timer Surface
 
@@ -58,7 +59,7 @@ Registered automatically by Azure Functions v4 in `api/src/functions/factoryMeta
 - `POST /api/super-master/factory-health/check` — Owner-authenticated manual metamonitor tick. Persists the heartbeat, deduplicated alert ledger, and any bounded dependency-state repairs (`readOnly: false` when a queued order was updated). It does not dispatch work.
 - Timer `factoryMetamonitorSweep` (`30 */1 * * * *`) — Independent 1-minute timer offset 30s from `roomBatchTimeoutSweep` (`0 */1 * * * *`).
 
-> **Managed SWA Hosting Note:** As documented in `api/README-proactive.md`, Azure Static Web Apps Free SKU Managed Functions support **HTTP triggers only** and do not execute `app.timer`. On timer-capable Azure Functions hosting, `factoryMetamonitorSweep` executes automatically. On Managed SWA, run an independent authenticated external scheduler (with owner credentials) calling `POST /api/super-master/factory-health/check` every 1–2 minutes and monitoring `GET /api/super-master/factory-health/heartbeat` (without adding paid cloud resources).
+> **Managed SWA Hosting Note:** Azure Static Web Apps Free SKU Managed Functions do not execute `app.timer`. Authenticated host heartbeats run the same check about every five minutes within the existing heartbeat maintenance budget and share an Azure Table lease with the native timer. No additional service is needed. An independent probe can still read `GET /api/super-master/factory-health/heartbeat` to detect silence when no hosts are heartbeating.
 
 ## Repeatable Isolated Fault-Injection Drill
 

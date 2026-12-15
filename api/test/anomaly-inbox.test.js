@@ -301,7 +301,9 @@ test('silent_degradation category and unified premerge degradation probe aggrega
   }));
 });
 
-test('silent_degradation heartbeat gh push contradiction probe detects same-owner HTTPS mismatch, deduplicates hourly, and fails open', async () => {
+test('silent_degradation heartbeat gh push contradiction probe detects same-owner HTTPS mismatch, deduplicates hourly, and fails open', async (t) => {
+  t.mock.method(require('../src/lib/factoryMetamonitorTick'), 'runFactoryMetamonitorTick', async () => {});
+  t.mock.method(require('../src/lib/prGovernancePatrol'), 'runPrGovernancePatrolTick', async () => {});
   process.env.HUB_ALLOW_DEV_DEFAULTS = '1';
   process.env.HUB_SESSION_SECRET = 'anomaly-test-secret-at-least-16';
   const store = new MemoryStore();
