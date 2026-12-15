@@ -14,6 +14,7 @@
   const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
   const CLI_UPGRADE_REQUIRED = '宿主机 GitHub CLI (gh) 版本过旧，不支持 --no-refresh / --json；请先在宿主机升级 gh（如 winget upgrade --id GitHub.cli -e）后再点「刷新」或重试。';
   const CLI_UPGRADE_HINT = '请先在宿主机升级 GitHub CLI（如 winget upgrade --id GitHub.cli -e），升级后点击「刷新」即可生效。';
+  const PROBE_TIMEOUT_HINT = '宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失，稍后点击「刷新」或等待自动恢复。';
   const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
   const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
   const formatCountdown = (ms) => {
@@ -369,11 +370,16 @@
       entry.cancelPending = false;
       entry.cancelling = false;
       entry.status = status;
+      entry.finishedAt = Date.now();
       this.clearCode(entry);
     }
     async begin(entry, action) {
       if (!this.isOwner() || entry.active || entry.submitting) return;
-      if (action === 'login' && !this.canDeviceLogin(this.hostFor(entry))) return;
+      const host = this.hostFor(entry);
+      if (action === 'login' && !this.canDeviceLogin(host)) return;
+      const existingProfile = host?.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
+      entry.initialProfileStatus = existingProfile?.status || '';
+      entry.initialProfileCheckedAt = Date.parse(existingProfile?.checkedAt || host?.githubAuth?.checkedAt || '') || 0;
       const generation = this.generation;
       this.clearBusy(entry);
       entry.lastAction = action;
@@ -395,6 +401,7 @@
       } catch (error) {
         if (generation === this.generation && this.isOwner()) {
           entry.status = 'failed';
+          entry.finishedAt = Date.now();
           const busy = parseProfileBusy(error);
           if (busy) {
             entry.busy = busy;
@@ -787,6 +794,19 @@
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
+        for (const host of this.hosts) {
+          const entry = this.settingsEntries.get(host.hostId);
+          if (!entry || entry.active || entry.submitting || entry.busy) continue;
+          if (entry.status !== 'failed' && entry.status !== 'timed_out') continue;
+          if (this.dialog?.open && entry === this.dialogEntry) continue;
+          const profile = host.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
+          if (profile?.status !== 'authenticated') continue;
+          const checkedAt = Date.parse(profile.checkedAt || host.githubAuth?.checkedAt || '');
+          const recovered = entry.initialProfileStatus !== 'authenticated'
+            || (Number.isFinite(checkedAt) && checkedAt > (entry.initialProfileCheckedAt || 0)
+              && checkedAt >= (entry.finishedAt || 0) - 5000);
+          if (recovered) this.settingsEntries.delete(host.hostId);
+        }
         if (oauthRevision === this.oauthRevision) this.applyOauthClient(data);
         if (this.panelBuilt) {
           this.panelError.textContent = '';
@@ -841,14 +861,17 @@
         const cli = !host.githubAuth
           ? '尚无 GitHub CLI 状态。'
           : !host.githubAuth.cliAvailable
-            ? 'GitHub CLI 不可用'
+            ? (host.githubAuth.probeTimedOut ? 'GitHub CLI 状态探测超时' : 'GitHub CLI 不可用')
             : host.githubAuth.cliUpgradeRequired
               ? `GitHub CLI 版本过旧${host.githubAuth.cliVersion ? ` (${host.githubAuth.cliVersion})` : ''}，需升级`
-              : 'GitHub CLI 可用';
+              : host.githubAuth.probeTimedOut
+                ? 'GitHub CLI 可用 · 最近一次探测超时'
+                : 'GitHub CLI 可用';
         head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
           node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
         if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
         if (host.online && host.githubAuth?.cliUpgradeRequired) head.append(node('p', CLI_UPGRADE_HINT, 'settings-hint'));
+        if (host.online && host.githubAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         const busyActions = node('div', '', 'github-auth-actions github-host-busy-actions');
@@ -860,7 +883,9 @@
           const authenticated = item.status === 'authenticated';
           info.append(node('strong', item.profileId),
             badge(authenticated ? ['已登录', item.login].filter(Boolean).join(' ')
-              : item.status === 'error' ? (host.githubAuth?.cliUpgradeRequired ? '需升级 gh' : '探测失败') : '未登录', authenticated));
+              : item.status === 'error'
+                ? (host.githubAuth?.cliUpgradeRequired ? '需升级 gh' : host.githubAuth?.probeTimedOut ? '探测超时' : '探测失败')
+                : '未登录', authenticated));
           row.append(info);
           for (const [label, action] of [[authenticated ? '重新登录' : '登录', 'login'], ['刷新', 'refresh'], ['退出登录', 'logout']]) {
             const control = button(label, (event) => {

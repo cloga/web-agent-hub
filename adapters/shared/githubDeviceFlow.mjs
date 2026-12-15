@@ -15,9 +15,17 @@ export async function authorizeGitHubDevice({
 }) {
   if (!isGitHubDeviceLoginConfigured(clientId)) throw failure('device_login_unconfigured');
   const request = async (url, init, oauthErrors = []) => {
-    const response = await fetchImpl(url, {
-      ...init, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-    });
+    const reqTimeout = AbortSignal.timeout(8000);
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        ...init, redirect: 'error', signal: AbortSignal.any([signal, reqTimeout]),
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (reqTimeout.aborted || error?.name === 'TimeoutError') throw failure('timeout');
+      throw error;
+    }
     if (response.ok) return response.json();
     if (oauthErrors.length) {
       const body = await response.json().catch(() => null);
@@ -42,13 +50,21 @@ export async function authorizeGitHubDevice({
   if (deadline <= Date.now()) throw failure('timeout');
   onCode({ verificationUri: VERIFY_URI, userCode: device.user_code, expiresAt: new Date(deadline).toISOString() });
   let interval = device.interval;
+  let pollTimeouts = 0;
   for (;;) {
     await wait(Math.max(0, Math.min(interval * 1000, deadline - Date.now())), undefined, { signal });
     signal.throwIfAborted();
     if (Date.now() >= deadline) throw failure('timeout');
-    const result = await post('https://github.com/login/oauth/access_token', {
-      device_code: device.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-    }, ['authorization_pending', 'slow_down', 'expired_token', 'access_denied']);
+    let result;
+    try {
+      result = await post('https://github.com/login/oauth/access_token', {
+        device_code: device.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      }, ['authorization_pending', 'slow_down', 'expired_token', 'access_denied']);
+      pollTimeouts = 0;
+    } catch (error) {
+      if (error?.code === 'timeout' && !signal?.aborted && Date.now() < deadline && ++pollTimeouts < 3) continue;
+      throw error;
+    }
     if (result?.error === 'authorization_pending') continue;
     if (result?.error === 'slow_down') {
       interval = Math.max(interval + 5, validSeconds(result.interval) ? result.interval : 0);
