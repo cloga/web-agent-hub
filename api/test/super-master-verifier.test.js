@@ -800,7 +800,8 @@ for (const [adapter, verdict] of [['dsh', 'BLOCK'], ['copilot-cli', 'PASS']]) {
   test(`${adapter}: a read-only review closes by accepting the anchored ${verdict} report, not approving its PR`, async (t) => {
     const f = await fixture(t, adapter);
     await f.store.saveSuperMasterPolicy('owner', { parallelVerification: adapter === 'copilot-cli' });
-    const resultPreview = `PR #123 at ${SHA}; the rejected fixture said "3 tests failed locally".\n**VERDICT: ${verdict}**`;
+    const finding = verdict === 'BLOCK' ? '- [P1] api/test/foo.test.js:42: 2 tests failed' : '确认真实测试失败仍会被拦截。';
+    const resultPreview = `**VERDICT: ${verdict}**\nPR #123 at ${SHA}\n${finding}`;
     const { workOrder: order } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({ patch: {
       taskType: 'review', verificationStrategy: 'legacy_dual',
       configSnapshot: { ...f.workOrder.configSnapshot, taskType: 'review', executionMode: 'readonly' },
@@ -815,6 +816,37 @@ for (const [adapter, verdict] of [['dsh', 'BLOCK'], ['copilot-cli', 'PASS']]) {
     assert.equal(await sessions.triggerSuperMasterWorkOrderVerification(f.store, order.roomId, order), null);
   });
 }
+
+test('stage 1 distinguishes a review finding from failure of the review execution', () => {
+  const review = {
+    taskType: 'review',
+    configSnapshot: { taskType: 'review', executionMode: 'readonly', projectRepo: { repo: 'example/project' } },
+  };
+  const check = (resultPreview, extra = {}) => verifier.runStage1DeterministicPrecheck(delivery({ ...review, resultPreview, ...extra }));
+  for (const finding of [
+    '- [P1] api/test/foo.test.js:42: 2 tests failed',
+    '边界条件触发测试失败',
+    '- **FAIL** regression',
+    'Actual CI failure:\n```\n3 tests failed\n```',
+  ]) {
+    const report = `VERDICT: BLOCK\nPR #123\n${finding}`;
+    assert.equal(check(report).passed, true, finding);
+    assert.equal(check(report, { taskType: 'implementation', configSnapshot: { taskType: 'implementation' } }).passed, false, finding);
+    assert.ok(check(`PR #123\n${finding}`).blockers.includes('Delivery contains an explicit error or failing test result.'), finding);
+  }
+  const report = 'VERDICT: PASS\nPR #123\n确认真实测试失败仍会被拦截。';
+  assert.equal(check(report).passed, true);
+  for (const [text, extra] of [
+    [report, { error: 'execution failed' }],
+    [report, { deliveryEvidence: { tests: { passed: false } } }],
+    [report, { deliveryEvidence: { ciStatus: 'failed' } }],
+    [`${report}\n[WORK_ORDER_BLOCKED]`, {}],
+    [`${report}\n${verifier.MISSING_REVIEW_INPUTS_MARKER}`, {}],
+    [`VERDICT: BLOCK\nPR #123\n\`\`\`\n${verifier.MISSING_REVIEW_INPUTS_MARKER}\n\`\`\``, {}],
+  ]) {
+    assert.equal(check(text, extra).passed, false);
+  }
+});
 
 test('stage 1 rejects missing, embedded, contradictory, unanchored and unauthorized review verdicts', () => {
   const order = delivery({

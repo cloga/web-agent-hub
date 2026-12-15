@@ -251,7 +251,7 @@ function anchoredReviewVerdict(workOrder, text, blockers) {
   const verdicts = report.split('\n').map((line) => /^\s*VERDICT:\s*(PASS|BLOCK)\s*$/i.exec(line.replace(/\*\*|__/g, ''))).filter(Boolean);
   const verdict = verdicts.length === 1 ? verdicts[0][1].toUpperCase() : '';
   if (!verdict) blockers.push('Review delivery requires exactly one standalone VERDICT: PASS or VERDICT: BLOCK.');
-  if (report.includes(MISSING_REVIEW_INPUTS_MARKER)) blockers.push('Review delivery reports missing required Critic inputs.');
+  if (text.includes(MISSING_REVIEW_INPUTS_MARKER)) blockers.push('Review delivery reports missing required Critic inputs.');
   const repo = normalizeRepo(workOrder.configSnapshot?.projectRepo?.repo || workOrder.projectRepo?.repo);
   const prUrls = [...report.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/[1-9]\d*\b/gi)];
   if (repo && prUrls.some((match) => normalizeRepo(match[1]) !== repo)) blockers.push('Review PR anchor is outside the bound repository.');
@@ -377,9 +377,10 @@ function runStage1DeterministicPrecheck(workOrder, {
   if (prematureBackgroundCriticHandoff) {
     blockers.push('Delivery ended prematurely while waiting for a background Critic review without a final VERDICT; wait synchronously for Critic completion before delivering.');
   }
-  const allowQuotes = Boolean(reviewVerdict || structured?.tests?.passed === true || structuredCiStatus === 'passed'
-    || verifiedGitHub?.status === 'passed');
-  if (FAILURE_RE.test(deliveryProse(text, { allowQuotes }))) {
+  const allowQuotes = structured?.tests?.passed === true || structuredCiStatus === 'passed' || verifiedGitHub?.status === 'passed';
+  // A completed, anchored review reports findings about its subject, not its own execution result.
+  const completedReviewReport = reviewVerdict && !inFlight && blockers.length === 0;
+  if (!completedReviewReport && FAILURE_RE.test(deliveryProse(text, { allowQuotes }))) {
     blockers.push('Delivery contains an explicit error or failing test result.');
   }
   if (!Object.values(detectedAnchors).some((anchors) => anchors.length)) blockers.push('No verifiable commit, PR, URL, test result or file anchor in delivery.');
