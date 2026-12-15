@@ -213,6 +213,7 @@
       if (!message || typeof message !== 'object' || message._completedExecutionTrace || message._liveTurnAnchor) {
         return false;
       }
+      if (message._optimistic) return false;
       if (message.hidden === true) return false;
       if (typeof isVisibleAnchor === 'function' && !isVisibleAnchor(message)) return false;
       const hasAtt = Array.isArray(message.attachments) && message.attachments.length > 0;
@@ -265,8 +266,9 @@
       const steered = Array.isArray(trace.steeredTurnIds) ? trace.steeredTurnIds : [];
       const anchor = out.findLastIndex((message) => message
         && isVisibleAnchorMessage(message)
-        && (message.turnId === trace.turnId || steered.includes(message.turnId)
-          || (message.role === 'user' && message.turnId === trace.replyToTurnId)));
+        && (Boolean(trace.turnId && message.turnId === trace.turnId)
+          || Boolean(message.turnId && steered.includes(message.turnId))
+          || (message.role === 'user' && Boolean(trace.replyToTurnId && message.turnId === trace.replyToTurnId))));
       if (anchor >= 0) {
         out.splice(anchor + 1, 0, { _completedExecutionTrace: trace, _traceAnchorMessage: out[anchor] });
       }
