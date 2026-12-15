@@ -46,14 +46,19 @@ function normalizeConcreteEffort(raw) {
   return CONCRETE_REASONING_EFFORTS.includes(val) ? val : '';
 }
 
-// Remove only routine delivery clauses, not whole criteria: a real risk may follow on the same line.
+const PRESERVE_GATES_ZH = /^(?:保持|保留|维持|沿用|遵守|通过|不(?:得|要)?(?:降低|放宽|弱化|绕过|跳过))\s*(?:现有|既有|原有|所有|全部)?\s*(?:安全|质量|审批|交付|合并|验收|本地|CI)?\s*(?:门禁|护栏)(?:\s*不变|\s*不降级)?$/i;
+const PRESERVE_GATES_EN = /^(?:keep|retain|preserve|maintain|respect|do not (?:weaken|bypass|skip))\s+(?:(?:all|the|existing|current|security|quality|CI|approval|merge)\s+){0,5}(?:gates?|guardrails?)(?:\s+(?:unchanged|intact))?$/i;
+const NO_ROLLOUT = /^(?:(?:no|do not)\s+(?:deployment|deploy|release)|(?:无需|禁止|不得)(?:生产部署|发布|上线))$/i;
+
+// Match complete reminders, never substrings in requirements such as "allow merging without passing gates".
 function taskScope(text) {
   return text
-    .replace(/(?:保持|保留|维持|沿用|遵守|通过|不(?:得|要)?(?:降低|放宽|弱化|绕过|跳过))\s*(?:现有|既有|原有|所有|全部)?(?:安全|质量|审批|交付|合并|验收|本地|CI)?(?:门禁|护栏)(?:不变|不降级)?/gi, ' ')
-    .replace(/\b(?:keep|retain|preserve|maintain|respect|do not (?:weaken|bypass|skip))\s+(?:(?:all|the|existing|current|security|quality|CI|approval|merge)\s+){0,5}(?:gates?|guardrails?)\b(?:\s+(?:unchanged|intact))?/gi, ' ')
-    .replace(/^[ \t#*-]*(?:交付|验收|合并)门禁[ \t]*[:：]|\bnode\s+scripts[\\/]verify-repo-guardrails\.mjs\b/gim, ' ')
+    .replace(/^[ \t#*-]*(?:交付|验收|合并)门禁[ \t]*[:：]/gim, ' ')
     .replace(/(\b(?:ci|checks?|api-unit)\b[ `,，:：]+)adapters-guardrails\b/gi, '$1')
-    .replace(/\b(?:no|do not)\s+(?:deployment|deploy|release)\b|(?:无需|禁止|不得)(?:生产部署|发布|上线)/gi, ' ');
+    .replace(/[^.。!?！？,，;；:：\r\n]+/g, (part) => {
+      const clause = part.trim().replace(/^[-*]\s+/, '');
+      return PRESERVE_GATES_ZH.test(clause) || PRESERVE_GATES_EN.test(clause) || NO_ROLLOUT.test(clause) ? ' ' : part;
+    });
 }
 
 function normalizeSuperMasterEffort(raw) {

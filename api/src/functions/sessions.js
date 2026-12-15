@@ -4384,6 +4384,49 @@ async function handleCreateWorkOrder(request) {
   return createWorkOrder(request);
 }
 
+const DISPATCH_RESERVATION_TTL_MS = 120_000;
+
+function directFeatureRepo(session, actor, projectRepo) {
+  return actor.delegatedBySuperMaster && session.sessionId === actor.superMasterSessionId
+    && isInteractiveSuperMasterSession(session) && actor.sourceMessage?.role === 'user'
+    ? normalizeRepo(projectRepo?.repo) : '';
+}
+
+function ownsFeatureSource(order, sourceMessageId, repo) {
+  return isUnifiedPremergeOrder(order) && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === repo
+    && ((!order.independentTask && !order.continuationOf && !order.followupOf && order.sourceMessageId === sourceMessageId)
+      || order.appends?.some((append) => append.sourceMessageId === sourceMessageId));
+}
+
+async function existingDelivery(store, member, nodeMap, owner) {
+  if (!await canAccessWorkOrderTargets(store, member, owner, nodeMap)) {
+    return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original executor is required.' } };
+  }
+  return { status: 409, jsonBody: {
+    code: 'UNIFIED_DELIVERY_EXISTS', roomId: owner.roomId, workOrderId: owner.workOrderId,
+    error: `Use get_task_status for ${owner.workOrderId}. The Hub owns review, rework and merge. Use append_task for this feature, or independentTask=true only for a distinct objective.`,
+  } };
+}
+
+async function reserveFeatureExecutor(store, member, nodeMap, { roomId, sourceMessageId, repo, workOrderId }) {
+  // Keep the internal reservation outside the 120-character caller idempotency-key namespace.
+  const key = `executor_${crypto.createHash('sha512').update(JSON.stringify([sourceMessageId, repo])).digest('hex')}`;
+  const createdMs = Date.now();
+  const claim = await store.reserveWorkOrderDispatch(roomId, key, { workOrderId, createdMs }, {
+    allowReplace: async (prior) => createdMs - prior.createdMs > DISPATCH_RESERVATION_TTL_MS
+      && !ownsFeatureSource(await store.getWorkOrder(roomId, prior.workOrderId), sourceMessageId, repo),
+  });
+  if (claim.reserved) return { key };
+  const owner = claim.reservation?.workOrderId && await store.getWorkOrder(roomId, claim.reservation.workOrderId);
+  if (ownsFeatureSource(owner, sourceMessageId, repo)) {
+    if (owner.workOrderId === workOrderId) return {};
+    return { error: await existingDelivery(store, member, nodeMap, owner) };
+  }
+  return { error: { status: 409, jsonBody: {
+    code: 'WORK_ORDER_DISPATCH_IN_PROGRESS', error: 'This request is already assigning an executor. Check get_task_status.',
+  } } };
+}
+
 async function createWorkOrder(request, { automaticActor = null, recoveryLease, store = getStore() } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
@@ -4536,7 +4579,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
 
   const title = String(body.title || '派单任务').trim().slice(0, 80) || '派单任务';
-  const sourceMessageId = String(body.sourceMessageId || '').trim().slice(0, 80);
+  const sourceMessageId = actor.sourceMessage?.messageId || String(body.sourceMessageId || '').trim().slice(0, 80);
   const sourceTurnId = String(body.sourceTurnId || '').trim().slice(0, 80);
   const sourceSnippet = String(body.sourceSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 240);
   const workspaceOverrides = (body.workspaceOverrides && typeof body.workspaceOverrides === 'object' && !Array.isArray(body.workspaceOverrides))
@@ -4711,15 +4754,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   const dispatchSource = gate.dispatchSource;
   const detectedHighRiskActions = gate.detectedHighRiskActions || [];
-  const directRepo = actor.delegatedBySuperMaster && sessionId === actor.superMasterSessionId
-    && isInteractiveSuperMasterSession(session) && actor.sourceMessage?.role === 'user'
-    && !automaticActor && !continuationOf && !followupSourceRef
-    ? normalizeRepo(effectiveProjectRepo?.repo) : '';
+  const directRepo = !automaticActor && !continuationOf && !followupSourceRef
+    ? directFeatureRepo(session, actor, effectiveProjectRepo) : '';
   const singleDelivery = directRepo && body.independentTask !== true && !deliveryContract
     && ['implementation', 'refactor', 'review'].includes(taskType);
   const dispatchKeyInfo = computeDispatchKey({
     roomId: sessionId,
-    projectRepo: directRepo,
+    projectRepo: deliveryContract ? normalizeRepo(effectiveProjectRepo.repo) : directRepo,
+    deliveryContract,
     dispatchKey: body.dispatchKey,
     idempotencyKey: derivedIdempotencyKey,
     sourceMessageId,
@@ -4796,7 +4838,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const deadlineAt = '';
-  const DISPATCH_RESERVATION_TTL_MS = 120_000;
 
   const snapshotNodes = {};
   const nodes = {};
@@ -4999,18 +5040,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       parallelVerification: superMasterPolicy?.parallelVerification !== false,
     })
     : '';
-  const existingDelivery = async (owner) => {
-    if (!await canAccessWorkOrderTargets(store, member, owner, nodeMap)) {
-      return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original executor is required.' } };
-    }
-    return { status: 409, jsonBody: {
-      code: 'UNIFIED_DELIVERY_EXISTS', roomId: sessionId, workOrderId: owner.workOrderId,
-      error: `Use get_task_status for ${owner.workOrderId}. The Hub owns independent review, rework and merge. Use append_task for changes to this feature, or independentTask=true only for a distinct objective.`,
-    } };
-  };
   if (!continuationOf && dispatchKeyInfo.key) {
     if (typeof store.listWorkOrders === 'function') {
-      const existingList = await store.listWorkOrders(sessionId, 50, { includeAll: Boolean(automaticActor) });
+      const mergeContract = deliveryContract?.state === 'pr_merged';
+      const existingList = await store.listWorkOrders(sessionId, 50, {
+        includeAll: Boolean(automaticActor || singleDelivery || mergeContract || dispatchKeyInfo.legacyKey),
+      });
+      if (mergeContract) {
+        const matches = (order) => {
+          const pr = order && verifiedPremergePr(order);
+          return pr?.prNumber === deliveryContract.prNumber && pr.headSha === deliveryContract.headSha
+            && normalizeRepo(pr.repo) === normalizeRepo(effectiveProjectRepo.repo);
+        };
+        const owner = matches(followupSource) ? followupSource : existingList.find(matches);
+        if (owner) return existingDelivery(store, member, nodeMap, owner);
+      }
       const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo, nowMs);
       if (duplicate) {
         return {
@@ -5022,16 +5066,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           },
         };
       }
-      if (singleDelivery || (directRepo && deliveryContract?.state === 'pr_merged')) {
-        const owner = existingList.find((order) => {
-          if (!isUnifiedPremergeOrder(order) || normalizeRepo(order.configSnapshot?.projectRepo?.repo) !== directRepo) return false;
-          if (deliveryContract) {
-            const pr = verifiedPremergePr(order);
-            return pr?.prNumber === deliveryContract.prNumber && pr.headSha === deliveryContract.headSha;
-          }
-          return order.sourceMessageId === sourceMessageId && !order.independentTask && !order.continuationOf && !order.followupOf;
-        });
-        if (owner) return existingDelivery(owner);
+      if (singleDelivery) {
+        const owner = existingList.find((order) => ownsFeatureSource(order, sourceMessageId, directRepo));
+        if (owner) return existingDelivery(store, member, nodeMap, owner);
       }
     }
     if (typeof store.reserveWorkOrderDispatch === 'function') {
@@ -5095,21 +5132,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let isSuperMasterWorkOrder = false;
   let executorReservation;
   try {
-  // Different prompts and idempotency keys can race for the same feature before either order is visible.
-  if (singleDelivery && verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
-    const key = `executor_${crypto.createHash('sha256').update(JSON.stringify([sourceMessageId, directRepo])).digest('hex')}`;
-    const claim = await store.reserveWorkOrderDispatch(sessionId, key, { workOrderId, createdMs: nowMs }, {
-      allowReplace: async (prior) => nowMs - prior.createdMs > DISPATCH_RESERVATION_TTL_MS
-        && !await store.getWorkOrder(sessionId, prior.workOrderId),
+  // All competing dispatches participate; only a unified code order keeps the reservation.
+  if (singleDelivery) {
+    const claim = await reserveFeatureExecutor(store, member, nodeMap, {
+      roomId: sessionId, sourceMessageId, repo: directRepo, workOrderId,
     });
-    if (!claim.reserved) {
-      const owner = claim.reservation?.workOrderId && await store.getWorkOrder(sessionId, claim.reservation.workOrderId);
-      if (owner) return existingDelivery(owner);
-      return { status: 409, jsonBody: {
-        code: 'WORK_ORDER_DISPATCH_IN_PROGRESS', error: 'This request is already assigning an executor. Check get_task_status.',
-      } };
-    }
-    executorReservation = key;
+    if (claim.error) return claim.error;
+    executorReservation = claim.key;
   }
   for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
@@ -5441,11 +5470,11 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     workOrderPersisted = true;
   }
   } finally {
-    if (executorReservation && !workOrderPersisted) {
-      await store.releaseWorkOrderDispatch(sessionId, executorReservation, workOrderId);
-    }
     if (dispatchReserved && !workOrderPersisted && typeof store.releaseWorkOrderDispatch === 'function') {
       await store.releaseWorkOrderDispatch(sessionId, dispatchKeyInfo.key, workOrderId).catch(() => {});
+    }
+    if (executorReservation && (!workOrderPersisted || verificationStrategy !== VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE)) {
+      await store.releaseWorkOrderDispatch(sessionId, executorReservation, workOrderId);
     }
   }
 
@@ -6398,7 +6427,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     };
   }
 
-  const sourceMessageId = String(body.sourceMessageId || '').trim().slice(0, 80);
+  const sourceMessageId = actor.sourceMessage?.messageId || String(body.sourceMessageId || '').trim().slice(0, 80);
   const appendKeyInfo = computeAppendKey({
     workOrderId,
     idempotencyKey: serialTrigger ? `serial_rework_${existing.verificationSerial.turnId}` : body.idempotencyKey,
@@ -6505,7 +6534,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   };
 
   let appendIndex = existingAppends.length + 1;
-  const { workOrder: updatedWo, result: mutRes } = await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const commitAppend = () => store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
         || (latest.stoppedAt || '') !== (existing.stoppedAt || ''))) {
@@ -6563,6 +6592,21 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     };
   });
 
+  const repo = !reworkActor && isUnifiedPremergeOrder(existing) && !existing.independentTask
+    ? directFeatureRepo(session, actor, snap.projectRepo) : '';
+  const claim = repo && await reserveFeatureExecutor(store, member, nodeMap, {
+    roomId: sessionId, sourceMessageId, repo, workOrderId,
+  });
+  if (claim?.error) return claim.error;
+  let committed;
+  try {
+    committed = await commitAppend();
+  } finally {
+    if (claim?.key && !ownsFeatureSource(committed?.workOrder, sourceMessageId, repo)) {
+      await store.releaseWorkOrderDispatch(sessionId, claim.key, workOrderId);
+    }
+  }
+  const { workOrder: updatedWo, result: mutRes } = committed;
   if (mutRes?.stopped) return { status: 409, jsonBody: {
     code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot resume automatic rework.',
   } };

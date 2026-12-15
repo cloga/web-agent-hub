@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { TERMINAL_STATUSES } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
@@ -683,6 +684,7 @@ function evaluateDispatchGate({
 function computeDispatchKey({
   roomId = '',
   projectRepo = '',
+  deliveryContract = null,
   dispatchKey = '',
   idempotencyKey = '',
   sourceMessageId = '',
@@ -704,9 +706,8 @@ function computeDispatchKey({
   const normalizedTargets = Array.isArray(targetHostIds)
     ? Array.from(new Set(targetHostIds.map((id) => String(id || '').trim()).filter(Boolean))).sort()
     : [];
-  const payload = JSON.stringify({
+  const payload = {
     roomId: String(roomId || ''),
-    ...(projectRepo ? { projectRepo } : {}),
     sourceMessageId: String(sourceMessageId || ''),
     sourceTurnId: String(sourceTurnId || ''),
     title: String(title || '').trim(),
@@ -714,11 +715,13 @@ function computeDispatchKey({
     targetHostIds: normalizedTargets,
     executionMode: String(executionMode || ''),
     taskType: String(taskType || ''),
-  });
-  const hash = crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+  };
+  const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
+  if (!projectRepo && !deliveryContract) return { key: hash(payload), explicit: false };
   return {
-    key: `dk_${hash}`,
+    key: hash({ ...payload, projectRepo, deliveryContract }),
     explicit: false,
+    legacyKey: hash(payload), projectRepo, deliveryContract,
   };
 }
 
@@ -726,7 +729,13 @@ function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs
   if (!Array.isArray(existingList) || !dispatchKeyInfo || !dispatchKeyInfo.key) return null;
   const targetKey = String(dispatchKeyInfo.key);
   for (const wo of existingList) {
-    if (!wo || wo.dispatchKey !== targetKey) continue;
+    if (!wo) continue;
+    if (wo.dispatchKey !== targetKey) {
+      // Old automatic keys did not include the repository or the frozen operation.
+      if (!dispatchKeyInfo.legacyKey || wo.dispatchKey !== dispatchKeyInfo.legacyKey
+        || String(wo.configSnapshot?.projectRepo?.repo || '').toLowerCase() !== dispatchKeyInfo.projectRepo
+        || !isDeepStrictEqual(wo.configSnapshot?.deliveryContract ?? null, dispatchKeyInfo.deliveryContract)) continue;
+    }
     if (dispatchKeyInfo.explicit) return wo;
     if (wo.status === WORK_ORDER_NODE_STATUSES.RUNNING) return wo;
     const createdMs = Date.parse(wo.createdAt || '');

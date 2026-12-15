@@ -496,6 +496,9 @@ export function createCordisRunner(ctx) {
           environment: 'independent',
           execute: async (args) => {
             const active = activeByDshSession.get(dshSessionId);
+            if (spec.turnBound && !active?.ownsTool?.(spec)) {
+              return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
+            }
             if (active && isRestrictedToolMode(active)
               && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
               return JSON.stringify({
@@ -515,7 +518,7 @@ export function createCordisRunner(ctx) {
             }
           },
         });
-        registered.set(toolName, { dispose, turnBound });
+        registered.set(toolName, { dispose, turnBound, boundTool: spec.turnBound ? spec : null });
       } catch (err) {
         throw new Error(`Failed to register DSH Hub tool ${toolName}: ${err && err.message ? err.message : err}`, { cause: err });
       }
@@ -699,6 +702,8 @@ export function createCordisRunner(ctx) {
         && (isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
       const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
+      const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
+      const trackPrompt = Boolean(interactiveWrap || boundTools.length);
       const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
       const dshSessionId = externalSessionId && !isSuperMasterAsk ? String(externalSessionId) : toDshSessionId(epochKey);
       let askHandle;
@@ -710,7 +715,7 @@ export function createCordisRunner(ctx) {
       };
       const open = async () => {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
-          interactiveWrap || effectiveHubTools.some((tool) => tool?.turnBound) ? signal : undefined);
+          trackPrompt ? signal : undefined);
         if (!isSuperMasterAsk) return opened;
         askHandle = opened;
         if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
@@ -726,6 +731,14 @@ export function createCordisRunner(ctx) {
         return await pending;
       } finally {
         if (isSuperMasterAsk) activeAsks.delete(pending);
+        // A live agent can outlast this runner during a by-turn runtime upgrade.
+        const registry = registeredHubTools.get(dshSessionId);
+        for (const tool of boundTools) {
+          const entry = registry?.get(tool.name);
+          if (entry?.boundTool !== tool) continue;
+          registry.delete(tool.name);
+          if (typeof entry.dispose === 'function') entry.dispose();
+        }
       }
 
       async function execute() {
@@ -811,7 +824,7 @@ export function createCordisRunner(ctx) {
             } : decision;
           }));
         }
-        const nativeSettlement = interactiveWrap ? Promise.withResolvers() : null;
+        const nativeSettlement = trackPrompt ? Promise.withResolvers() : null;
         const removePendingPrompt = () => {
           if (!submittedPromptId || ownNativeTurn !== undefined) return false;
           try {
@@ -821,7 +834,7 @@ export function createCordisRunner(ctx) {
             return false;
           }
         };
-        const unsubClaim = interactiveWrap ? ctx.on('agent/inbox/claimed', ({ agent: evAgent, message, turn } = {}) => {
+        const unsubClaim = trackPrompt ? ctx.on('agent/inbox/claimed', ({ agent: evAgent, message, turn } = {}) => {
           if (evAgent !== agent || !submittedPromptId || message?.id !== submittedPromptId
             || !Number.isInteger(turn) || nativeEnded) return;
           claimedNativeTurn = turn;
@@ -830,7 +843,7 @@ export function createCordisRunner(ctx) {
 
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
-          if (interactiveWrap) {
+          if (trackPrompt) {
             if (evAgent !== agent || ownNativeTurn === undefined || nativeEnded) return;
             if (frame?.type === 'start' && frame.turn === ownNativeTurn) ownAttemptId = frame.attemptId;
             if (!ownAttemptId || frame?.attemptId !== ownAttemptId) return;
@@ -850,7 +863,7 @@ export function createCordisRunner(ctx) {
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
           if (event.type === 'turn/start') askLifecycle?.started?.();
-          if (interactiveWrap) {
+          if (trackPrompt) {
             if (session !== agent.session || !submittedPromptId || nativeEnded) return;
             if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
             if (event.type === 'turn/end' && event.data?.turn === openNativeTurn) openNativeTurn = undefined;
@@ -858,7 +871,7 @@ export function createCordisRunner(ctx) {
               && ownNativeTurn === undefined && Number.isInteger(openNativeTurn)) {
               ownNativeTurn = openNativeTurn;
               if (signal.aborted) onAbort();
-              else interactiveWrap.start();
+              else interactiveWrap?.start();
             }
             if (event.type === 'turn/end' && claimedNativeTurn !== undefined && event.data?.turn === claimedNativeTurn
               && ownNativeTurn === undefined) {
@@ -935,14 +948,14 @@ export function createCordisRunner(ctx) {
 
         const unsubError = ctx.on('agent/error', ({ agent: evAgent, turn, error } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
-          if (interactiveWrap && (evAgent !== agent || nativeEnded || ownNativeTurn === undefined || turn !== ownNativeTurn)) return;
+          if (trackPrompt && (evAgent !== agent || nativeEnded || ownNativeTurn === undefined || turn !== ownNativeTurn)) return;
           turnError = error instanceof Error ? error : new Error(String(error || 'DSH agent error'));
         });
 
         let nativeCancelRequested = false;
         const onAbort = () => {
           Promise.resolve().then(() => {
-            if (!interactiveWrap) return agent.cancel?.({ kind: 'user' });
+            if (!trackPrompt) return agent.cancel?.({ kind: 'user' });
             if (nativeEnded) return;
             const target = ownNativeTurn ?? claimedNativeTurn;
             if (target === undefined) {
@@ -957,7 +970,11 @@ export function createCordisRunner(ctx) {
             console.warn('[dsh-web-agent-hub] Failed to cancel DSH agent turn.');
           });
         };
-        const activeTurn = { sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools };
+        const activeTurn = {
+          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools,
+          ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
+            && ownNativeTurn === openNativeTurn && boundTools.includes(spec),
+        };
         try {
           if (signal.aborted) {
             onAbort();
@@ -1006,7 +1023,7 @@ export function createCordisRunner(ctx) {
           }
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
-          if (interactiveWrap) {
+          if (trackPrompt) {
             if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
               || typeof agent.cancel !== 'function') {
               throw new Error('DSH interactive turns require targeted inbox removal, cancellation, and native settlement. Update DSH before retrying.');
@@ -1037,11 +1054,11 @@ export function createCordisRunner(ctx) {
             }
           }
           interactiveWrap?.stop();
-          if (interactiveWrap && !nativeEnded && !signal.aborted) removePendingPrompt();
-          if (interactiveWrap && turnError) throw turnError;
+          if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
+          if (trackPrompt && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
-          if (interactiveWrap && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
-          if (interactiveWrap && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
+          if (trackPrompt && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
+          if (trackPrompt && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
           let effectiveModel = String(model || '');
           try {

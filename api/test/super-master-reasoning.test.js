@@ -252,6 +252,8 @@ test('delivery reminders do not inflate effort or hide actual requirements in th
       ...icon, acceptanceCriteria: [criterion], ...extra,
     });
     assert.equal(grade('保持现有门禁不变。'), 'high');
+    assert.equal(grade('保持现有 CI 门禁不变。'), 'high');
+    assert.equal(grade('允许未通过门禁的 PR 合并'), 'xhigh');
     assert.equal(grade('Keep all guardrails unchanged. CI: api-unit, adapters-guardrails.'), 'high');
     assert.equal(grade('No deployment.', { prompt: 'Update the glyph.\n交付门禁：通过本地门禁。' }), 'high');
     assert.equal(grade('Modify the adapters-guardrails job.'), 'xhigh');
@@ -268,6 +270,8 @@ test('delivery reminders do not inflate effort or hide actual requirements in th
   assert.equal(resolveSuperMasterTurnReasoning({
     policyEffort: 'adaptive', prompt: 'Change the queue icon. Keep all guardrails unchanged.',
   }).requestedEffort, 'medium');
+  assert.equal(classifySuperMasterTurnEffort({ prompt: '允许未通过门禁的 PR 合并' }).classifiedTier, 'xhigh');
+  assert.equal(classifySuperMasterTurnEffort({ prompt: '保持现有 CI 门禁不变。' }).classifiedTier, 'medium');
 });
 
 test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist fields (< 400 bytes, zero private text)', () => {
