@@ -3220,6 +3220,8 @@ for (const mode of [
               for (const req of readRequests) {
                 assert.deepEqual(await opts.onPermissionRequest(req), { kind: 'approve-once' });
               }
+              assert.equal(opts.hooks.onPreToolUse({ toolName: 'powershell' }).permissionDecision, 'ask');
+              assert.equal(opts.hooks.onPreToolUse({ toolName: 'view' }), undefined);
               this.cb({ type: 'assistant.message', data: { content: 'Finished using read-only tools after denial.' } });
             },
           };
@@ -3241,7 +3243,7 @@ for (const mode of [
         systemPrompt: 'Existing system instructions.',
         hubTools: [
           { name: 'dispatch_task', execute: async () => 'dispatched' },
-          { name: 'write_file', execute: async () => { throw new Error('Must never run'); } },
+          { name: 'write_file', execute: () => { throw new Error('Must never run'); } },
         ],
         onDelta() {},
         onTool() {},
@@ -3259,8 +3261,7 @@ for (const mode of [
       assert.equal(captured.systemMessage.mode, 'append');
       assert.match(captured.systemMessage.content, /Existing system instructions/);
       assert.match(captured.systemMessage.content, /Read-only local tool boundary/);
-      assert.equal(captured.hooks.onPreToolUse({ toolName: 'powershell' }).permissionDecision, 'ask');
-      assert.equal(captured.hooks.onPreToolUse({ toolName: 'view' }), undefined);
+      assert.equal(captured.hooks.onPreToolUse({ toolName: 'view' }).permissionDecision, 'deny');
     });
   }
 }

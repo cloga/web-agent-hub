@@ -1653,8 +1653,8 @@ export function createCopilotRunner({
     const lease = poolKey ? await askPool.acquire(poolKey, createClient, askSignal) : null;
     const turnLease = !isAsk ? await turnPool.acquire({
       poolKey: turnPoolKey,
-      sessionId: warmSessionEligible ? (existingSid || '') : '',
-      sessionKey,
+      sessionId: existingSid || '',
+      sessionKey: warmSessionEligible ? sessionKey : '',
       createClient,
       signal: ctx.signal,
     }) : null;
@@ -1925,7 +1925,7 @@ export function createCopilotRunner({
         }
         sessionOpenMs = 0;
       } else {
-        turnRef = { current: turnBindings };
+        turnRef = isAsk ? null : { current: turnBindings };
         const sdkTools = allowedHubToolSpecs.map((spec) => ({
           name: spec.name,
           description: spec.description || spec.name,
@@ -1933,7 +1933,7 @@ export function createCopilotRunner({
           skipPermission: true,
           defer: 'never',
           handler: async (args) => {
-            const execute = turnRef.current?.toolHandlers?.get(spec.name);
+            const execute = turnRef ? turnRef.current?.toolHandlers?.get(spec.name) : spec.execute;
             if (typeof execute !== 'function') {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is not active.' });
             }
@@ -1965,16 +1965,18 @@ export function createCopilotRunner({
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
           ...((readonly || isNoTools || interactiveWrap) ? {
             hooks: {
-              onPreToolUse: (args) => {
-                if (!turnRef.current) {
-                  return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
+              onPreToolUse: turnRef
+                ? (args) => {
+                  if (!turnRef.current) {
+                    return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
+                  }
+                  return turnRef.current.onPreToolUse(args);
                 }
-                return turnRef.current.onPreToolUse(args);
-              },
+                : turnBindings.onPreToolUse,
               ...(interactiveWrap ? {
-                onPostToolUse: () => turnRef.current?.onPostToolUse?.(),
+                onPostToolUse: turnRef ? () => turnRef.current?.onPostToolUse?.() : turnBindings.onPostToolUse,
                 // The SDK failure hook's text may come from tool output, not the transport.
-                onPostToolUseFailure: () => turnRef.current?.onPostToolUseFailure?.(),
+                onPostToolUseFailure: turnRef ? () => turnRef.current?.onPostToolUseFailure?.() : turnBindings.onPostToolUseFailure,
               } : {}),
             },
           } : {}),
@@ -1985,10 +1987,12 @@ export function createCopilotRunner({
           workingDirectory: ctx.workspaceDir,
           ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
           ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
-          onPermissionRequest: async (req) => {
-            if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
-            return turnRef.current.onPermissionRequest(req);
-          },
+          onPermissionRequest: turnRef
+            ? async (req) => {
+              if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
+              return turnRef.current.onPermissionRequest(req);
+            }
+            : turnBindings.onPermissionRequest,
         };
         const isReasoningEffortUnsupportedError = (err) => {
           const msg = String((err && err.message) || err || '');
@@ -2360,6 +2364,8 @@ export function createCopilotRunner({
         throw error;
       }
     } finally {
+      // Unconditionally disarm turn callbacks on pooled/non-ask turns before async disconnect/teardown.
+      if (turnRef) turnRef.current = null;
       if (isAsk) {
         if (healthy && askSession) {
           try {
@@ -2390,7 +2396,6 @@ export function createCopilotRunner({
         const canKeepWarmSession = canReuseClient && warmSessionEligible
           && (!nativeContextEligible || nativeContextVerified)
           && Boolean(effectiveSdkSid && session && typeof session.disconnect === 'function');
-        if (canKeepWarmSession && turnRef) turnRef.current = null;
         if (canReuseClient && !canKeepWarmSession && session && typeof session.disconnect === 'function') {
           try {
             await disconnectSdkSession(session);
@@ -2483,6 +2488,9 @@ export function createCopilotRunner({
       }
       if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk) {
         const safeSid = String(turnCtx.externalSessionId).replace(/[^a-zA-Z0-9._-]/g, '');
+        if (safeSid && turnPool.hasWarmSession(safeSid)) {
+          await turnPool.detachSession(safeSid).catch(() => {});
+        }
         const sessDir = path.join(sessionStateRoot, safeSid);
         if (safeSid && isSessionBusy(sessDir)) {
           throw new Error(

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 
 function makeSdkFixture(t, {
@@ -416,4 +417,196 @@ test('toggleMcpServer invalidates idle pooled clients and skillBudgetCache avoid
   assert.ok(clients2.length >= 2, 'turn after MCP toggle starts a fresh client');
   assert.equal(clients.length, 0);
   await runner.stop();
+});
+
+test('turnPool clears entry.detaching after switching chats so subsequent turns still hit Priority 1 warm session reuse', async (t) => {
+  let disconnects = 0;
+  let seq = 0;
+  const pool = createTurnClientPool({
+    destroyClient: async () => {},
+    disconnectSession: async () => { disconnects += 1; },
+    clientIdleMs: 60_000,
+    sessionIdleMs: 60_000,
+    max: 2,
+    logger: { warn() {} },
+  });
+  t.after(() => pool.stop());
+  const makeSession = (id) => ({ sessionId: id, async disconnect() {} });
+  const createClient = () => ({ id: ++seq });
+
+  const l1 = await pool.acquire({ poolKey: 'K1', sessionId: 'S1', sessionKey: 'SK1', createClient });
+  await l1.release({ healthy: true, warmSession: { session: makeSession('S1'), sessionId: 'S1', sessionKey: 'SK1', turnRef: { current: null } } });
+
+  // Switch to S2 on same poolKey -> triggers detachWarmSession(S1)
+  const l2 = await pool.acquire({ poolKey: 'K1', sessionId: 'S2', sessionKey: 'SK2', createClient });
+  assert.equal(l2.clientReused, true);
+  assert.equal(l2.sessionReused, false);
+  assert.equal(disconnects, 1);
+  await l2.release({ healthy: true, warmSession: { session: makeSession('S2'), sessionId: 'S2', sessionKey: 'SK2', turnRef: { current: null } } });
+
+  // Turns 3 & 4 on S2 must hit Priority 1 warm session reuse with zero extra disconnects
+  for (let i = 0; i < 2; i += 1) {
+    const lx = await pool.acquire({ poolKey: 'K1', sessionId: 'S2', sessionKey: 'SK2', createClient });
+    assert.equal(lx.clientReused, true);
+    assert.equal(lx.sessionReused, true, 'warm session reuse must work after prior detach');
+    await lx.release({ healthy: true, warmSession: lx.warmSession });
+  }
+  assert.equal(disconnects, 1);
+});
+
+test('turnPool retires broken client if in-flight idle detach rejects during Priority 2 acquire, and awaits in-flight detach before cross-key open', async (t) => {
+  // 1. Failed in-flight idle detach must cause Priority 2 acquire to retire the client rather than lease it broken.
+  const detachGate = Promise.withResolvers();
+  const detachStarted = Promise.withResolvers();
+  const destroyed = [];
+  let seq = 0;
+  const pool = createTurnClientPool({
+    destroyClient: async (h) => { destroyed.push(h.id); },
+    disconnectSession: async () => {
+      detachStarted.resolve();
+      await detachGate.promise;
+      throw new Error('disconnect failed');
+    },
+    clientIdleMs: 60_000,
+    sessionIdleMs: 25,
+    max: 2,
+    logger: { warn() {} },
+  });
+  t.after(() => pool.stop());
+
+  const l1 = await pool.acquire({ poolKey: 'K1', sessionId: 'S1', sessionKey: 'SK1', createClient: () => ({ id: ++seq }) });
+  await l1.release({ healthy: true, warmSession: { session: { async disconnect() {} }, sessionId: 'S1', sessionKey: 'SK1', turnRef: { current: null } } });
+  await detachStarted.promise;
+
+  // Race Priority 2 acquire while idle timer's disconnectSession is pending, then reject disconnectSession.
+  const p2 = pool.acquire({ poolKey: 'K1', sessionId: 'S2', sessionKey: 'SK2', createClient: () => ({ id: ++seq }) });
+  detachGate.reject(new Error('disconnect failed'));
+  const l2 = await p2;
+  assert.equal(l2.clientReused, false, 'must NOT reuse a client whose in-flight detach failed');
+  assert.equal(l2.handle.id, 2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(destroyed.includes(1), 'broken client #1 must be retired');
+  await l2.release({ healthy: false });
+
+  // 2. Cross-key acquire for the same sessionId must wait until an in-flight disconnect finishes.
+  const gate2 = Promise.withResolvers();
+  const started2 = Promise.withResolvers();
+  let disconnectFinished = false;
+  let seq2 = 0;
+  const pool2 = createTurnClientPool({
+    destroyClient: async () => {},
+    disconnectSession: async () => {
+      started2.resolve();
+      await gate2.promise;
+      disconnectFinished = true;
+    },
+    clientIdleMs: 60_000,
+    sessionIdleMs: 25,
+    max: 4,
+    logger: { warn() {} },
+  });
+  t.after(() => pool2.stop());
+
+  const a1 = await pool2.acquire({ poolKey: 'K1', sessionId: 'S_SHARED', sessionKey: 'SK1', createClient: () => ({ id: ++seq2 }) });
+  await a1.release({ healthy: true, warmSession: { session: { async disconnect() {} }, sessionId: 'S_SHARED', sessionKey: 'SK1', turnRef: { current: null } } });
+  await started2.promise;
+
+  let acquiredEarly = false;
+  const a2Promise = pool2.acquire({ poolKey: 'K2', sessionId: 'S_SHARED', sessionKey: 'SK2', createClient: () => ({ id: ++seq2 }) })
+    .then((lease) => {
+      acquiredEarly = !disconnectFinished;
+      return lease;
+    });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(disconnectFinished, false);
+  gate2.resolve();
+  const a2 = await a2Promise;
+  assert.equal(acquiredEarly, false, 'cross-key acquire must await in-flight disconnect of same sessionId');
+  await a2.release({ healthy: false });
+});
+
+test('non-warm externalSessionId turn detaches prior warm session without overlap and disarms turnRef before async disconnect teardown', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-ext-overlap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const wsA = path.join(root, 'ws-a');
+  const wsB = path.join(root, 'ws-b');
+  fs.mkdirSync(wsA);
+  fs.mkdirSync(wsB);
+
+  const openSessions = new Set();
+  let concurrentOverlap = false;
+  let teardownToolResult = null;
+  let teardownPermResult = null;
+  let lateApprovalCalls = 0;
+
+  class OverlapClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() { return { ok: true }; }
+    _make(sessionId, options) {
+      if (openSessions.has(sessionId)) concurrentOverlap = true;
+      openSessions.add(sessionId);
+      let listener = null;
+      return {
+        sessionId,
+        on(fn) { listener = fn; return () => { if (listener === fn) listener = null; }; },
+        async abort() {},
+        async disconnect() {
+          // Simulate late SDK callback firing during async disconnect teardown!
+          if (options.tools?.length) {
+            teardownToolResult = JSON.parse(await options.tools[0].handler({}));
+          }
+          teardownPermResult = await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell' });
+          openSessions.delete(sessionId);
+        },
+        async sendAndWait() {
+          listener?.({ type: 'assistant.message', data: { messageId: 'm', content: 'ok' } });
+          listener?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+    async createSession(options) { return this._make('sdk-shared-1', options); }
+    async resumeSession(sessionId, options) { return this._make(sessionId, options); }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: true,
+    sessionMapPath: path.join(root, 'map.json'),
+    sdkLoader: async () => ({ CopilotClient: OverlapClient }),
+    idleTimeoutMs: 0,
+  });
+  t.after(() => runner.stop());
+
+  // Turn 1 keeps sdk-shared-1 warm on wsA
+  await runner.runTurn({
+    sessionId: 'hub-1',
+    executionMode: 'hitl',
+    workspaceDir: wsA,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'first',
+    onApproval: async () => 'allowed-once',
+    onDelta() {},
+  });
+  assert.equal(openSessions.has('sdk-shared-1'), true);
+
+  // Turn 2 resumes sdk-shared-1 via externalSessionId on wsB (non-warm) -> must detach warm session first and disarm callbacks before disconnect!
+  await runner.runTurn({
+    sessionId: 'hub-2',
+    externalSessionId: 'sdk-shared-1',
+    executionMode: 'hitl',
+    workspaceDir: wsB,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'second',
+    hubTools: [{ name: 'late_tool', execute: async () => ({ executedAfterTurn: true }) }],
+    onApproval: async () => { lateApprovalCalls += 1; return 'allowed-once'; },
+    onDelta() {},
+  });
+
+  assert.equal(concurrentOverlap, false, 'externalSessionId turn must detach existing warm session before resumeSession');
+  assert.equal(teardownToolResult?.code, 'TURN_INACTIVE', 'tool handler must fail closed during async disconnect');
+  assert.equal(teardownPermResult?.kind, 'denied-by-permission-request-hook', 'permission callback must fail closed during async disconnect');
+  assert.equal(lateApprovalCalls, 0, 'onApproval must never fire during async teardown');
 });

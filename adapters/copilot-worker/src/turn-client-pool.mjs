@@ -24,18 +24,20 @@ export function createTurnClientPool({
       ws.timer = null;
     }
     if (ws.turnRef) ws.turnRef.current = null;
-    let ok = true;
-    const p = Promise.resolve()
+    const record = { sessionId: ws.sessionId, promise: null };
+    const promise = Promise.resolve()
       .then(() => disconnectSession(ws.session))
+      .then(() => true)
       .catch((err) => {
-        ok = false;
         logger.warn('[copilot-worker] Warm Copilot session disconnect failed; retiring client:', err?.message || err);
+        return false;
+      })
+      .finally(() => {
+        if (entry.detaching === record) entry.detaching = null;
       });
-    entry.detaching = p.finally(() => {
-      if (entry.detaching === p) entry.detaching = null;
-    });
-    await p;
-    return ok;
+    record.promise = promise;
+    entry.detaching = record;
+    return promise;
   };
 
   const retireEntry = (entry, force = false) => {
@@ -57,7 +59,7 @@ export function createTurnClientPool({
           await detachWarmSession(entry);
         } else {
           entry.warmSession = null;
-          if (entry.detaching) await entry.detaching.catch(() => {});
+          if (entry.detaching) await entry.detaching.promise.catch(() => {});
         }
         await destroyClient(entry.handle, force);
       } finally {
@@ -153,11 +155,14 @@ export function createTurnClientPool({
 
   async function detachDuplicateWarmSessions(sessionId, exceptEntry = null) {
     if (!sessionId) return;
-    const dupes = [...entries].filter((e) =>
-      e !== exceptEntry && !e.busy && !e.closing && e.warmSession?.sessionId === sessionId);
-    for (const dupe of dupes) {
-      const ok = await detachWarmSession(dupe);
-      if (!ok && !dupe.busy && !dupe.closing) void retireEntry(dupe, true);
+    const matches = [...entries].filter((e) =>
+      e !== exceptEntry && !e.busy && !e.closing
+      && (e.warmSession?.sessionId === sessionId || e.detaching?.sessionId === sessionId));
+    for (const entry of matches) {
+      const ok = entry.warmSession?.sessionId === sessionId
+        ? await detachWarmSession(entry)
+        : (entry.detaching?.sessionId === sessionId ? await entry.detaching.promise : true);
+      if (!ok && !entry.busy && !entry.closing) void retireEntry(entry, true);
     }
   }
 
@@ -200,11 +205,11 @@ export function createTurnClientPool({
         if (candidate.clientTimer) { clearTimeout(candidate.clientTimer); candidate.clientTimer = null; }
         candidate.busy = true;
         candidate.lastUsedAt = Date.now();
-        if (candidate.detaching) {
-          await withAbortSignal(() => candidate.detaching, signal).catch(() => {});
-        }
         let detachOk = true;
-        if (candidate.warmSession) {
+        if (candidate.detaching) {
+          detachOk = await withAbortSignal(() => candidate.detaching.promise, signal).catch(() => false);
+        }
+        if (detachOk && candidate.warmSession) {
           detachOk = await withAbortSignal(() => detachWarmSession(candidate), signal).catch(() => false);
         }
         if (detachOk && !candidate.closing && !stopped && !draining && !signal?.aborted) {
@@ -243,7 +248,9 @@ export function createTurnClientPool({
     hasWarmSession(sessionId) {
       if (!sessionId) return false;
       for (const entry of entries) {
-        if (!entry.closing && entry.warmSession?.sessionId === sessionId) return true;
+        if (!entry.closing && (entry.warmSession?.sessionId === sessionId || entry.detaching?.sessionId === sessionId)) {
+          return true;
+        }
       }
       return false;
     },
