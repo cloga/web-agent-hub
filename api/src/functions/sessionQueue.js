@@ -710,7 +710,7 @@ async function recoverHostQueues(store, hostId, {
           }
           const pauseInteractiveQueue = !turn.followupWakeTurnId
             && isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
-          const receipt = await persistExecutionReceipt(store, session, hostId, {
+          const receipt = {
             messageId: `m_orphan_${turnId}`,
             turnId,
             role: 'system',
@@ -721,17 +721,16 @@ async function recoverHostQueues(store, hostId, {
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
-          }, { orphanedAt: now });
-          if (!receipt) continue;
-          if (receipt.failurePhase === 'orphan') {
-            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
-          }
-          receipts.set(turnId, receipt);
+          };
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },
             json: async () => receipt,
-          }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
+          }, { authenticatedHost: { hostId }, orphanedAt: now, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
+          const saved = result.jsonBody?.message;
+          if (saved?.failurePhase === 'orphan') {
+            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          }
         }
         const pendingConfirmItems = (session.queuedTurns || []).filter(
           (item) => item && item.awaitingSettleConfirm && item.retryOfTurnId,

@@ -653,7 +653,7 @@ test('both patrols preserve an acknowledged active replay past the original wake
   assert.equal((await store.getWorkOrder('sm', workOrderId)).followupHook.receivedMessageId, completed.jsonBody.message.messageId);
 });
 
-test('host restart reclaims an acknowledged background wake replay without pausing two queued user turns', async (t) => {
+async function assertOrphanReceiptRace(t, firstWriter) {
   const { store, reply, sent, headers } = await fixture(t);
   const { recoverHostQueues } = require('../src/functions/sessionQueue');
   const { DRAIN_RECOVERY_GRACE_MS } = require('../src/lib/sessionQueue');
@@ -673,26 +673,74 @@ test('host restart reclaims an acknowledged background wake replay without pausi
   assert.equal(active.followupWakeTurnId, wakeTurnId);
   assert.ok(!(await store.listMessages('sm')).some((message) => message.turnId === replay.turnId));
   const now = Date.parse(active.deliveredAt || active.createdAt) + DRAIN_RECOVERY_GRACE_MS;
-  await recoverHostQueues(store, 'a', {
+  const orphanId = `m_orphan_${replay.turnId}`;
+  const hostReceiptId = `m_late_${replay.turnId}`;
+  const report = () => reply(replay.turnId, 'a', 'Late host failure', 'sm', {
+    messageId: hostReceiptId, role: 'system', status: 'failed', failurePhase: 'mid_turn', zeroSideEffect: false,
+  });
+  const checkpoint = Promise.withResolvers();
+  const resumeRecovery = Promise.withResolvers();
+  const hostAttempt = Promise.withResolvers();
+  let waitingForHost = false;
+  if (firstWriter === 'orphan') {
+    const append = store.appendMessage.bind(store);
+    t.mock.method(store, 'appendMessage', async (sessionId, message, ...options) => {
+      const saved = await append(sessionId, message, ...options);
+      if (message.messageId === orphanId) {
+        checkpoint.resolve();
+        await resumeRecovery.promise;
+      }
+      return saved;
+    });
+    const mutate = store.mutateSession.bind(store);
+    t.mock.method(store, 'mutateSession', async (...args) => {
+      const result = await mutate(...args);
+      if (waitingForHost) hostAttempt.resolve();
+      return result;
+    });
+  } else {
+    const list = store.listMessages.bind(store);
+    t.mock.method(store, 'listMessages', async (...args) => {
+      const snapshot = await list(...args);
+      if (store.listMessages.mock.callCount() === 1) {
+        checkpoint.resolve();
+        await resumeRecovery.promise;
+      }
+      return snapshot;
+    });
+  }
+  const recovery = recoverHostQueues(store, 'a', {
     idle: true, activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now).toISOString(), now,
   });
-
-  const receipt = await store.getMessage('sm', `m_orphan_${replay.turnId}`);
+  let lateReport;
+  try {
+    assert.equal(await Promise.race([checkpoint.promise.then(() => true), recovery.then(() => false)]), true);
+    waitingForHost = true;
+    lateReport = report();
+    await (firstWriter === 'orphan' ? Promise.race([hostAttempt.promise, lateReport]) : lateReport);
+  } finally {
+    resumeRecovery.resolve();
+    await recovery;
+  }
+  const late = await lateReport;
+  const terminal = (await store.listMessages('sm')).filter((message) => message.turnId === replay.turnId);
+  const [receipt] = terminal;
+  assert.deepEqual(terminal.map((message) => message.messageId), [firstWriter === 'orphan' ? orphanId : hostReceiptId]);
   assert.equal(receipt.status, 'failed');
-  assert.equal(receipt.failurePhase, 'orphan');
+  assert.equal(receipt.failurePhase, firstWriter === 'orphan' ? 'orphan' : 'mid_turn');
   assert.equal(receipt.zeroSideEffect, false);
   assert.doesNotMatch(receipt.content, /暂停/);
+  assert.equal(late.jsonBody.message?.messageId, receipt.messageId);
   const { followupHook } = await store.getWorkOrder('sm', workOrderId);
   assert.equal(followupHook.receivedMessageId, receipt.messageId);
   assert.equal(followupHook.auditTrail.at(-1).reason, 'wake_turn_failed');
   const recovered = await store.getSession('sm');
+  assert.equal(recovered.superMasterCompletedTurns[replay.turnId]?.messageId, receipt.messageId);
   assert.equal(recovered.queueActiveTurns[replay.turnId], undefined);
   assert.equal(recovered.superMasterActiveTurns[replay.turnId], undefined);
   assert.equal(Boolean(recovered.queuePaused), false);
 
-  const duplicate = await reply(replay.turnId, 'a', 'Duplicate terminal report', 'sm', {
-    role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
-  });
+  const duplicate = await report();
   assert.equal(duplicate.jsonBody.message?.messageId, receipt.messageId);
   await assertUserQueueContinues({ store, reply, sent }, queued);
   assert.equal((await reply(starts().at(-1).turnId)).status, 201);
@@ -700,7 +748,14 @@ test('host restart reclaims an acknowledged background wake replay without pausi
   const settled = await store.getSession('sm');
   assert.deepEqual(settled.queueActiveTurns, {});
   assert.equal(Boolean(settled.queuePaused), false);
-});
+  assert.deepEqual((await store.listMessages('sm')).filter((message) => message.turnId === replay.turnId)
+    .map((message) => message.messageId), [receipt.messageId]);
+}
+
+for (const firstWriter of ['orphan', 'host']) {
+  test(`orphan recovery and a late host failure share one background wake receipt (${firstWriter} first)`,
+    { timeout: 5000 }, (t) => assertOrphanReceiptRace(t, firstWriter));
+}
 
 test('native context preserves the wake prompt when activating an existing pending trigger', async (t) => {
   const { store, reply, sent } = await fixture(t);

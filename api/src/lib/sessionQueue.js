@@ -897,7 +897,7 @@ function createQueueService({
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
     // The completion record preserves the wake binding for duplicate receipts after queue settlement.
-    if (receipt.failurePhase === 'orphan' && (effectiveActiveTurn?.followupWakeTurnId
+    if (['orphan', 'mid_turn'].includes(receipt.failurePhase) && (effectiveActiveTurn?.followupWakeTurnId
       || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId)) return null;
 
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;

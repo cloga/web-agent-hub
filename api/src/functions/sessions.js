@@ -1271,7 +1271,9 @@ async function handlePostMessage(request) {
   return handleAppendMessage(request);
 }
 
-async function handleAppendMessage(request, { authenticatedHost = null, persistedMessage = null, store = getStore() } = {}) {
+async function handleAppendMessage(request, {
+  authenticatedHost = null, persistedMessage = null, orphanedAt, store = getStore(),
+} = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
@@ -1304,12 +1306,19 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId !== `t_${sessionId}`) {
     return { status: 409, jsonBody: { error: 'This lead triage turn is not bound to the session.', code: 'LEAD_TRIAGE_SCOPE_DENIED' } };
   }
-  if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)
+  const leasedSuperMaster = session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole);
+  const orphanRecovery = orphanedAt !== undefined;
+  if (!orphanRecovery && leasedSuperMaster
     && !session.queueActiveTurns?.[body.turnId]?.cancelRequestedAt
     && (session.archivedAt || (session.superMasterHostEpoch > 0
       && !session.superMasterActiveTurns?.[body.turnId]
       && session.superMasterCompletedTurns?.[body.turnId]?.epoch !== session.superMasterHostEpoch))) {
     return { status: 409, jsonBody: { error: 'This Super Master turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
+  }
+  if (orphanRecovery && !leasedSuperMaster) {
+    persistedMessage = await persistExecutionReceipt(store, session, hostAuth.hostId, body, { orphanedAt });
+    if (!persistedMessage) return { status: 204 };
+    body = persistedMessage;
   }
 
   const reportedExternalSessionId = typeof body.externalSessionId === 'string'
@@ -1418,20 +1427,28 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   };
   let message;
   let sourceMessage = null;
-  if (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
+  if (leasedSuperMaster) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
-      const cancelled = latest.queueActiveTurns?.[body.turnId];
+      const queuedTurn = latest.queueActiveTurns?.[body.turnId];
+      const completed = latest.superMasterCompletedTurns?.[body.turnId];
+      // A heartbeat candidate can become stale while a host holds the terminal-write lease.
+      if (orphanRecovery && (completed || latest.hostId !== hostAuth.hostId || latest.archivedAt
+        || latest.rolloverTargetId || queuedTurn?.hostId !== hostAuth.hostId || queuedTurn.cancelRequestedAt
+        || queuedTurn.parentTurnIds?.length
+        || latest.queueOutbox?.some((item) => item.hostId === hostAuth.hostId && item.turnId === body.turnId)
+        || await store.getPendingTurn(hostAuth.hostId, body.turnId))) {
+        return { status: 204 };
+      }
       if (!latest.archivedAt && latest.hostId === hostAuth.hostId
-        && cancelled?.hostId === hostAuth.hostId && cancelled.cancelRequestedAt
+        && queuedTurn?.hostId === hostAuth.hostId && queuedTurn.cancelRequestedAt
         && !latest.superMasterActiveTurns?.[body.turnId]) {
         const saved = await store.appendMessage(sessionId, {
           messageId: `m_cancel_${body.turnId}`, turnId: body.turnId, role: 'system', status: 'cancelled',
-          content: 'Turn cancelled; retired runner output was not retained.', createdAt: cancelled.cancelRequestedAt,
+          content: 'Turn cancelled; retired runner output was not retained.', createdAt: queuedTurn.cancelRequestedAt,
         });
         await store.ackPendingTurn(hostAuth.hostId, body.turnId);
         return { status: 201, jsonBody: { message: saved } };
       }
-      const completed = latest.superMasterCompletedTurns?.[body.turnId];
       if (!latest.archivedAt && latest.hostId === hostAuth.hostId && nativeContextRejection
         && completed?.nativeContextReplayed && completed.hostId === hostAuth.hostId
         && completed.epoch === (latest.superMasterHostEpoch || 0)) {
@@ -1482,6 +1499,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
       const requireFreshPage = visibleRecoverySource && needsPageProof;
       const entryToSave = {
         ...entry,
+        ...(orphanRecovery ? { createdAt: body.createdAt } : {}),
         ...(requireFreshPage ? {
           content: FRESH_PAGE_CONTEXT_NOTICE,
           recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
