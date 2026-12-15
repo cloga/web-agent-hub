@@ -176,13 +176,14 @@ function createRoomBatchReconciler({
       toolkits: session.toolkits || [],
       member: initiator,
     });
-    const leadInfo = participantInfos.find((p) => p.participantId === leadHostId)
+    const primaryLeadInfo = participantInfos.find((p) => p.participantId === leadHostId)
       || { participantId: leadHostId, hostId: resolveParticipantHostId(leadHostId, session.participantConfigs) };
-    const primaryLeadInfo = pinnedHostId ? { ...leadInfo, hostId: pinnedHostId } : leadInfo;
     const batchReport = formatBatchAggregationReport(batchSnapshot);
     const batchSummary = summarizeBatchState(batchSnapshot);
 
-    const perm = canMemberDispatchHost(initiator, primaryLeadInfo.hostId, primaryLeadInfo, nodeMap);
+    const perm = pinnedHostId && pinnedHostId !== primaryLeadInfo.hostId
+      ? { allowed: false, reason: '汇总群主的宿主机绑定已变更' }
+      : canMemberDispatchHost(initiator, primaryLeadInfo.hostId, primaryLeadInfo, nodeMap);
     const online = isHostOnline(hostMap.get(primaryLeadInfo.hostId));
     const batchTasksList = (batchSnapshot && batchSnapshot.tasks && typeof batchSnapshot.tasks === 'object')
       ? Object.values(batchSnapshot.tasks)
@@ -401,7 +402,8 @@ function createRoomBatchReconciler({
       const currentIntent = (latest) => {
         const c = latest?.activeHopChain;
         return !latest?.archivedAt && summaryDispatchPending(c, summaryTurnId)
-          && c.activeBatch.summaryDispatchHostId === summaryBackingHostId;
+          && c.activeBatch.summaryDispatchHostId === summaryBackingHostId
+          && resolveParticipantHostId(effectiveLeadHostId, latest.participantConfigs) === summaryBackingHostId;
       };
       const markDispatched = async () => {
         checkDeadline();
