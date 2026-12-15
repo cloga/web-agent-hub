@@ -78,6 +78,12 @@ async function publishQueuePressure(session, turnId, hostId) {
   }
 }
 
+function publishSuperMasterQueuePressure(session) {
+  return Promise.all(Object.entries(session.queueActiveTurns || {})
+    .filter(([turnId, turn]) => turn.interactivePressure || isBackgroundWake(turnId))
+    .map(([turnId, turn]) => publishQueuePressure(session, turnId, turn.hostId)));
+}
+
 async function broadcastQueue(snapshot) {
   const result = await sendToGroup({
     group: sessionGroup(snapshot.sessionId),
@@ -260,9 +266,7 @@ function serviceFor(store, overrides = {}) {
       return envelope;
     },
     publish: broadcastQueue,
-    publishPressure: (session) => Promise.all(Object.entries(session.queueActiveTurns || {})
-      .filter(([turnId, turn]) => turn.interactivePressure || isBackgroundWake(turnId))
-      .map(([turnId, turn]) => publishQueuePressure(session, turnId, turn.hostId))),
+    publishPressure: publishSuperMasterQueuePressure,
     submit: (...args) => require('./sessions').submitTurnForMember(...args),
     dispatch: async (store, hostId, envelope, options) => {
       const delivery = await require('./sessions').dispatchTurnStartReliably(store, hostId, {
@@ -1070,6 +1074,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
       if (isInteractiveSuperMasterSession(session)) {
         if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
         if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
+        await publishSuperMasterQueuePressure(session);
         await service.drain(sessionId);
         const snapshot = queueSnapshot(await store.getSession(sessionId));
         return {

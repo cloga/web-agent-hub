@@ -72,10 +72,10 @@ function normalizeNativeAgentMode(raw) {
   return NATIVE_AGENT_MODES.has(value) ? value : '';
 }
 
-function resolveAutopilotMaxContinues(raw) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_AUTOPILOT_MAX_CONTINUES;
+function resolveAutopilotMaxContinues(raw, fallback = DEFAULT_AUTOPILOT_MAX_CONTINUES) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
   const value = Number(raw);
-  if (!Number.isFinite(value)) return DEFAULT_AUTOPILOT_MAX_CONTINUES;
+  if (!Number.isFinite(value)) return fallback;
   return Math.max(0, Math.min(MAX_AUTOPILOT_CONTINUES, Math.floor(value)));
 }
 
@@ -938,6 +938,7 @@ export function createCopilotRunner({
     && autopilotMaxContinues !== null
     && String(autopilotMaxContinues).trim() !== '';
   const safeAutopilotMaxContinues = resolveAutopilotMaxContinues(autopilotMaxContinues);
+  const superMasterMaxContinues = resolveAutopilotMaxContinues(autopilotMaxContinues, SUPER_MASTER_AUTOPILOT_MAX_CONTINUES);
   const safeSkillBudgetCacheTtlMs = Number.isFinite(Number(skillBudgetCacheTtlMs))
     ? Math.max(0, Math.floor(Number(skillBudgetCacheTtlMs)))
     : 60_000;
@@ -1679,7 +1680,7 @@ export function createCopilotRunner({
     const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
     const nativeModeManaged = !isAsk && !scoped && !ctx.externalSessionId;
     const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;
-    const execMode = superMasterMain && policyExecMode === 'readonly' && ctx.superMasterBackgroundAutopilot === true
+    const execMode = superMasterMain && policyExecMode === 'readonly' && ctx.superMasterNativeAutopilot === true
       ? 'autopilot' : policyExecMode;
     const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
     const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
@@ -1749,14 +1750,14 @@ export function createCopilotRunner({
     const supportsAutopilotExecutionConfig = Boolean(
       mod?.RuntimeConnection?.forSpawnedStdio || mod?.default?.RuntimeConnection?.forSpawnedStdio,
     );
-    const superMasterAutopilot = superMasterMain && execMode === 'autopilot' && !isNoTools && !interactiveWrap;
+    const superMasterAutopilot = superMasterMain && execMode === 'autopilot' && !isNoTools;
     const desiredNativeMode = nativeModeManaged
       ? (superMasterAutopilot || (execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
       : '';
     const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
-      execMode: readonly ? 'readonly' : policyExecMode,
+      execMode: isNoTools ? 'no_tools' : readonly ? 'readonly' : superMasterMain ? 'super_master' : policyExecMode,
       localEditPolicy,
       readonly,
       readonlySuperMaster,
@@ -1892,7 +1893,6 @@ export function createCopilotRunner({
       let softWrapRequested = false;
       let aborted = false;
       let abortSdkTurn;
-      const superMasterMaxContinues = Math.min(SUPER_MASTER_AUTOPILOT_MAX_CONTINUES, safeAutopilotMaxContinues);
       let continuationCapped = superMasterMaxContinues === 0;
       const updateAutopilotCap = async (maxContinues) => {
         const result = await withBoundedTimeout(session.rpc.options.update({
@@ -1982,7 +1982,7 @@ export function createCopilotRunner({
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onAgentStop: async () => {
           if (!nativeAutopilotActive || continuationCapped
-            || !(aborted || ctx.signal?.aborted || softWrapRequested || ctx.shouldYieldAutopilot?.())) return;
+            || !(aborted || ctx.signal?.aborted || softWrapRequested || interactiveWrap?.requested || ctx.shouldYieldAutopilot?.())) return;
           try {
             await updateAutopilotCap(0);
             continuationCapped = true;

@@ -3286,7 +3286,7 @@ async function submitDirectTurn({
   }
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
-  const effectiveExecutionMode = superMasterRestrictedEdit ? 'readonly' : executionMode;
+  const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
@@ -3310,7 +3310,11 @@ async function submitDirectTurn({
         isSuperMaster: true,
         ...superMasterRunnerPayload(session),
         ...(isInteractiveSuperMasterSession(session)
-          ? { turnProfile: 'super_master_interactive', ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}) } : {}),
+          ? {
+            turnProfile: 'super_master_interactive',
+            ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}),
+            ...(executionMode === 'autopilot' ? { superMasterNativeAutopilot: true } : {}),
+          } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
         superMasterSystemPrompt,

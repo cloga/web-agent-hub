@@ -725,7 +725,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(ctx.executionMode, 'readonly');
     assert.equal(ctx.autoApprove, false);
     assert.equal(ctx.interactiveWrap, undefined);
-    assert.equal(ctx.superMasterBackgroundAutopilot, adapterType === 'copilot-cli' ? true : undefined);
+    assert.equal(ctx.superMasterNativeAutopilot, adapterType === 'copilot-cli' ? true : undefined);
     if (adapterType === 'copilot-cli') {
       const pressure = (sessionId, queueVersion, queuedTurns, from = 'server') => h.pubsub({
         type: 'turn.queue_pressure', hostId: 'host', sessionId, turnId: 'wake', payload: { queuedTurns, queueVersion },
@@ -741,6 +741,40 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     h.gates.get('wake')();
   });
 }
+
+test('Copilot bridge preserves frontend tool policy and yields native autopilot on authenticated pressure or Steer', async (t) => {
+  const h = harness(t, 'copilot-cli');
+  const payload = {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
+    localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
+    queuePressure: { queuedTurns: 0, queueVersion: 10 },
+  };
+  const pressure = (turnId, sessionId, from = 'server') => h.pubsub({
+    type: 'turn.queue_pressure', hostId: 'host', sessionId, turnId, payload: { queuedTurns: 1, queueVersion: 11 },
+  }, from);
+  for (const reason of ['pressure', 'steer']) {
+    const active = h.start(reason, 'sm_epoch_1', payload, 'server');
+    await until(() => h.calls.some((ctx) => ctx.turnId === reason));
+    const ctx = h.calls.find((turn) => turn.turnId === reason);
+    assert.equal(ctx.executionMode, 'readonly');
+    assert.equal(ctx.autoApprove, false);
+    assert.ok(ctx.interactiveWrap);
+    assert.equal(ctx.superMasterNativeAutopilot, true);
+    await pressure(reason, 'elsewhere');
+    await pressure(reason, 'room', 'group');
+    assert.equal(ctx.shouldYieldAutopilot(), false);
+    if (reason === 'pressure') {
+      await pressure(reason, 'room');
+    } else {
+      await h.start('legacy-steer', 'sm_epoch_1', { deliveryMode: 'steer', executionMode: 'readonly' }, 'server');
+      assert.equal(h.steers.length, 1);
+      assert.equal(h.bridge.sessionQueues.size, 0);
+    }
+    assert.equal(ctx.shouldYieldAutopilot(), true);
+    h.gates.get(reason)();
+    await active;
+  }
+});
 
 for (const cancel of [false, true]) {
   test(`DSH removes a claimed prompt returned after ${cancel ? 'explicit cancellation' : 'pre-admission failure'}`, async (t) => {

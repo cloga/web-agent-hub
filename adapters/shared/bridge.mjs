@@ -77,15 +77,18 @@ export function buildPeerMessagePrompt({ fromSessionId = '', fromSessionTitle = 
   ].join('\n');
 }
 
+function isSuperMasterMain(payload) {
+  return payload?.isSuperMaster && (!payload.sessionRole || payload.sessionRole === 'super_master')
+    && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId;
+}
+
 function isInteractiveSuperMaster(payload) {
-  return payload?.turnProfile === 'super_master_interactive' && payload.isSuperMaster && payload.sourceMessageId
-    && (!payload.sessionRole || payload.sessionRole === 'super_master') && !payload.isPeerMessage;
+  return payload?.turnProfile === 'super_master_interactive' && payload.sourceMessageId && isSuperMasterMain(payload);
 }
 
 function isBackgroundSuperMaster(payload) {
-  return payload?.turnProfile === 'super_master_background' && payload.isSuperMaster && payload.sourceMessageId
-    && (!payload.sessionRole || payload.sessionRole === 'super_master')
-    && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId && payload.executionMode === 'readonly';
+  return payload?.turnProfile === 'super_master_background' && payload.sourceMessageId
+    && isSuperMasterMain(payload) && payload.executionMode === 'readonly';
 }
 
 export function resolveTurnQueueKey(sessionId, participantId) {
@@ -2162,6 +2165,12 @@ export class WebAgentHubBridge {
         }
       }
       return;
+    }
+
+    if (env.type === 'turn.start' && fromHub && env.hostId === this.hostId && env.turnId && env.sessionId
+      && String(env.payload?.deliveryMode || '').toLowerCase() === 'steer' && !this._hasSeenTurn(env.turnId)) {
+      const key = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
+      this.activeSessionTurns.get(key)?.yieldAutopilot?.();
     }
 
     if (this.draining) {
@@ -4740,16 +4749,20 @@ export class WebAgentHubBridge {
         participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
     const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
-    const backgroundAutopilot = this.adapterType === 'copilot-cli' && acceptsQueuePressure && isBackgroundSuperMaster(env.payload);
+    const backgroundAutopilot = isBackgroundSuperMaster(env.payload);
+    const foregroundAutopilot = interactiveWrap && (env.payload.executionMode === 'autopilot'
+      || (env.payload.executionMode === 'readonly' && env.payload.superMasterNativeAutopilot === true
+        && isSuperMasterRestrictedLocalEditPolicy(env.payload.localEditPolicy)));
+    const nativeAutopilot = this.adapterType === 'copilot-cli' && acceptsQueuePressure && (backgroundAutopilot || foregroundAutopilot);
     let queuePressure;
-    let backgroundYield = false;
+    let yieldAutopilot = false;
     const updateQueuePressure = (snapshot) => {
       interactiveWrap?.updateQueuePressure(env.turnId, snapshot);
-      if (!backgroundAutopilot) return;
+      if (!nativeAutopilot) return;
       const next = newerQueuePressure(queuePressure?.queueVersion ?? -1, snapshot);
       if (!next) return;
       queuePressure = next;
-      if (next.queuedTurns > 0) backgroundYield = true;
+      if (next.queuedTurns > 0) yieldAutopilot = true;
     };
     if (acceptsQueuePressure) updateQueuePressure(env.payload.queuePressure);
     const activeState = {
@@ -4768,8 +4781,9 @@ export class WebAgentHubBridge {
       interactiveWrap,
       acceptsQueuePressure,
       updateQueuePressure,
-      ...(backgroundAutopilot && queuePressure ? {
-        shouldYieldAutopilot: () => backgroundYield || this.sessionQueues.get(queueKey)?.length > 0,
+      ...(nativeAutopilot && (!backgroundAutopilot || queuePressure) ? {
+        yieldAutopilot: () => { yieldAutopilot = true; },
+        shouldYieldAutopilot: () => yieldAutopilot || this.sessionQueues.get(queueKey)?.length > 0,
       } : {}),
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
@@ -4826,7 +4840,7 @@ export class WebAgentHubBridge {
     const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
-      : isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+      : baseExecMode !== 'no_tools' && isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
@@ -5115,10 +5129,9 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
-        ...(isSuperMasterTurn && (!payload.sessionRole || payload.sessionRole === 'super_master')
-          ? { isSuperMasterMain: true } : {}),
+        ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
         ...(activeState.shouldYieldAutopilot ? {
-          superMasterBackgroundAutopilot: true,
+          superMasterNativeAutopilot: true,
           shouldYieldAutopilot: activeState.shouldYieldAutopilot,
         } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
