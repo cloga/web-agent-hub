@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
-const { superMasterRunnerPayload } = require('./superMaster');
+const { superMasterRunnerPayload, hasUserRecovery } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
 const {
   FOLLOWUP_STATUSES,
@@ -221,6 +221,7 @@ async function dispatchBatchBucket({
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
   const parent = await resolveFollowupOwnerSession(store, first);
+  if (hasUserRecovery(parent)) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
       await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
@@ -319,7 +320,7 @@ async function dispatchBatchBucket({
 
   const authorizeDispatch = async () => {
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
-    if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId) return false;
+    if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId || hasUserRecovery(resolved)) return false;
     if ((Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     return true;
   };

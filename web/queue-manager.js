@@ -101,6 +101,9 @@
     if (queuePaused.reason === 'orphan') {
       return '上一回合因宿主机中断未返回结果，队列已暂停';
     }
+    if (queuePaused.reason === 'native_context') {
+      return '需要重建上下文，队列已暂停';
+    }
     return '上一回合中途中断，后续队列已暂停';
   }
 

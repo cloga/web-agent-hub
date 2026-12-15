@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
+const { MemoryStore, AzureStorageStore, pendingTurnDigest } = require('../src/lib/store');
 const { createQueueService } = require('../src/lib/sessionQueue');
 
 function azureFixture() {
@@ -130,6 +130,25 @@ test('Azure outbox never converts unavailable storage or missing Blob payloads i
   await store.enqueuePendingTurn('host', 'turn', { sessionId: 's', turnId: 'turn', payload: {} });
   store.messagesTable.deleteEntity = async () => { throw Object.assign(new Error('pending delete unavailable'), { statusCode: 503 }); };
   await assert.rejects(store.ackPendingTurn('host', 'turn'), /pending delete unavailable/);
+});
+
+test('Azure ACK repair compares the original command and never deletes through a concurrent replacement', async (t) => {
+  const { store } = azureFixture();
+  const enqueue = (prompt) => store.enqueuePendingTurn('host', 'turn', { sessionId: 's', turnId: 'turn', payload: { prompt } });
+  await enqueue('original');
+  const expectedDigest = pendingTurnDigest(await store.getPendingTurn('host', 'turn'));
+  const original = await store.messagesTable.getEntity('pendingTurn:host', 'turn');
+  t.mock.method(store.messagesTable, 'deleteEntity', async (_pk, _id, options) => {
+    assert.equal(options.etag, original.etag);
+    await enqueue('replacement');
+    throw Object.assign(new Error('ETag mismatch'), { statusCode: 412 });
+  }, { times: 1 });
+  assert.equal(await store.ackPendingTurn('host', 'turn', { expectedDigest }), false);
+  assert.equal(await store.ackPendingTurn('host', 'turn', { expectedDigest }), false);
+  const pending = await store.getPendingTurn('host', 'turn');
+  assert.equal(pending.envelope.payload.prompt, 'replacement');
+  assert.equal(await store.ackPendingTurn('host', 'turn', { expectedDigest: pendingTurnDigest(pending) }), true);
+  assert.equal(await store.getPendingTurn('host', 'turn'), null);
 });
 
 test('large two-host outbox survives an interrupted Azure ETag dequeue and racing recovery workers', async () => {

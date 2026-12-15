@@ -40,6 +40,23 @@ function isInteractiveSuperMasterSession(session) {
     && !session.rolloverTargetId && isOrdinarySuperMaster(session);
 }
 
+function isNativeWakeReplay(turnId) {
+  return /^t_native_wake_/.test(turnId);
+}
+
+function isBackgroundWake(turnId) {
+  return /^t_(?:triage_handback|followup)_/.test(turnId) || isNativeWakeReplay(turnId);
+}
+
+function nativeWakeOutboxId(turnId, epoch) {
+  return `wake_${turnId}_${epoch}`;
+}
+
+function hasUserRecovery(session) {
+  return Boolean(session?.queuePaused || session?.queuedTurns?.some((item) => item.nativeReplayMessageId)
+    || Object.values(session?.queueActiveTurns || {}).some((turn) => turn.nativeReplayMessageId));
+}
+
 function advanceHostWatermark(session, hostId, message, now = new Date().toISOString()) {
   const entries = Object.entries(session.hostWatermarks || {}).filter(([id]) => id !== hostId)
     .map(([id, value]) => [sanitizeId(id), {
@@ -1588,6 +1605,10 @@ module.exports = {
   superMasterRunnerPayload,
   isOrdinarySuperMaster,
   isInteractiveSuperMasterSession,
+  isNativeWakeReplay,
+  isBackgroundWake,
+  nativeWakeOutboxId,
+  hasUserRecovery,
   advanceHostWatermark,
   buildCompactCheckpoint,
   contextPressure,

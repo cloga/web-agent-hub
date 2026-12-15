@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { bindWorkOrderTurn, findStoredAppendReceipt, getMainReceipt, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
@@ -18,6 +19,7 @@ const {
   queuePressureSnapshot,
   isInteractiveHumanSession,
   isNativeReplaySource,
+  nativeWakeRegistration,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -27,9 +29,9 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
-  superMasterRunnerPayload } = require('../lib/superMaster');
+  isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
 const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
-const { authorizeFollowupReplay } = require('../lib/workOrderFollowup');
+const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
@@ -141,10 +143,10 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
     nodeMap.get(targetHostId) || null, nodeMap)) return null;
-  const wakeTurnId = session.queueActiveTurns?.[envelope?.turnId]?.followupWakeTurnId;
-  if (wakeTurnId) {
+  if (isNativeWakeReplay(envelope?.turnId)) {
+    const wakeTurnId = nativeWakeRegistration(session, envelope.turnId)?.followupWakeTurnId;
     const active = session.superMasterActiveTurns?.[envelope.turnId];
-    if (!active || active.runnerEpoch !== runnerEpoch(session) || envelope.payload.runnerEpoch !== active.runnerEpoch
+    if (!wakeTurnId || envelope.payload.runnerEpoch !== active.runnerEpoch
       || envelope.payload.sourceMessageId !== active.sourceMessageId) return null;
     const source = await store.getMessage(session.sessionId, active.sourceMessageId);
     if (!await authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId)) return null;
@@ -279,6 +281,57 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
   return result;
 }
 
+function isQueueReceipt(message) {
+  return message.workOrderWait !== true && (message.role === 'assistant' || message.role === 'system');
+}
+
+// The transcript can commit before the completion index. Only examine the
+// suffix after this wake's own trigger, which is not itself a receipt.
+async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
+  let after = sourceMessageId;
+  for (;;) {
+    const page = await store.listMessagePage(sessionId, { after, limit: 100 });
+    if (!page) throw new Error('Background wake receipt cursor is missing.');
+    const receipt = page.messages.find((entry) => entry.turnId === turnId && isQueueReceipt(entry));
+    if (receipt || !page.hasMore) return receipt;
+    if (!page.nextAfterCursor || page.nextAfterCursor === after) throw new Error('Background wake receipt cursor did not advance.');
+    after = page.nextAfterCursor;
+  }
+}
+
+// A poll can race a late ACK even after its queue registration was repaired.
+// Check the original binding on every poll; only rebuild a missing index.
+async function pendingWakeRegistration(store, session, record) {
+  const { hostId, sessionId, turnId, envelope } = record;
+  const wake = session.superMasterActiveTurns?.[turnId];
+  const existing = session.queueActiveTurns?.[turnId];
+  const payload = envelope?.payload;
+  if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
+    || session.superMasterCompletedTurns?.[turnId] || session.superMasterLease?.expiresAt > Date.now()
+    || wake.deliveredAt || existing?.deliveredAt
+    || (existing && existing.hostId !== hostId)
+    || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
+    || envelope.sessionId !== sessionId || envelope.turnId !== turnId
+    || payload?.isSuperMaster !== true || payload.queueManaged !== true
+    || payload.executionMode !== 'readonly' || payload.autoApprove !== false
+    || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
+    || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
+  if (isNativeWakeReplay(turnId)) return nativeWakeRegistration(session, turnId);
+  const registration = existing || { hostId, createdAt: wake.startedAt };
+  if (!isInternalHandbackTurn(turnId)) {
+    const member = findMemberById(session.memberId);
+    const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+    const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    if (!member || !await authorizeFollowupWake(store, session, member, nodes, source, turnId)) return null;
+    if (existing) return existing;
+    const outboxId = nativeWakeOutboxId(turnId, wake.runnerEpoch);
+    const retained = (await store.getQueueOutbox(sessionId, outboxId))?.nativeWake;
+    if (retained?.sourceMessageId === wake.sourceMessageId && retained.turnId === turnId
+      && retained.hostId === hostId && retained.runnerEpoch === wake.runnerEpoch) registration.nativeWakeOutboxId = outboxId;
+  }
+  return registration;
+}
+
 async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
@@ -310,22 +363,36 @@ async function filterQueuePendingTurns(store, records) {
     if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
-    const managed = record.envelope?.payload?.queueManaged || ref || active;
+    const managed = record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
     if (managed) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
         const currentActive = current.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
+        let restored = null;
+        if (isBackgroundWake(record.turnId)) {
+          restored = await pendingWakeRegistration(store, current, record);
+          if (!restored) return { abort: true, result: 'stale' };
+        }
         const liveVerifier = Boolean(current.verificationRunId
           && current.queueActiveTurns?.[record.turnId]?.serverVerifierRunId === current.verificationRunId);
         const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
-        if ((!currentRef && !currentActive) || currentRef?.deniedAt
-          || current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt || !await resolveQueueMember(store,
+        const permitted = (currentRef || currentActive || restored) && !currentRef?.deniedAt
+          && !current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt && await resolveQueueMember(store,
           currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
-          || (steeredBy && !await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope))) {
-          return { abort: true };
+          && (!steeredBy || await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope));
+        if (restored) {
+          if (permitted && await findWakeReceipt(store, record.sessionId, record.turnId, record.envelope.payload.sourceMessageId)) {
+            return { abort: true, result: 'stale' };
+          }
+          const pending = await store.getPendingTurn(record.hostId, record.turnId);
+          if (!isDeepStrictEqual(pending, record)) return { abort: true, result: 'stale' };
         }
-        return { patch: { queueActiveTurns: current.queueActiveTurns || {} }, result: true };
+        if (!permitted) return { abort: true };
+        const queueActiveTurns = current.queueActiveTurns || {};
+        if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
+        return { patch: { queueActiveTurns }, result: true };
       });
+      if (authorized === 'stale') continue;
       if (!authorized) {
         if (isInternalHandbackTurn(record.turnId)) {
           await store.ackPendingTurn(record.hostId, record.turnId);
@@ -431,13 +498,17 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const backgroundNativeFailure = nativeContextStop && sourceMessage && !isNativeReplaySource(sourceMessage);
   const priorOrphanTurnIds = [];
   let activeTurnSnapshot = null;
+  let backgroundWake = isInternalHandbackTurn(parentTurnId);
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
     if (current?.queueActiveTurns?.[parentTurnId]) {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
-    const keepSiblingTurns = current && nativeContextStop && isInteractiveSuperMasterSession(current);
-    if (!keepSiblingTurns && current && current.kind !== 'room' && !current.workOrderId
+    // An ACK removes the pending row before execution. A later Super Master
+    // receipt is not evidence that an independent sibling stopped.
+    const interactive = current && isInteractiveSuperMasterSession(current);
+    backgroundWake ||= interactive && isBackgroundWake(parentTurnId);
+    if (!interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -454,7 +525,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   }
   const shouldRecoverFailure = Boolean(
     receipt && receipt.role === 'system' && receipt.status === 'failed'
-    && parentTurnId && !isInternalHandbackTurn(parentTurnId) && !backgroundNativeFailure,
+    && parentTurnId && !backgroundWake && !backgroundNativeFailure,
   );
   const settled = await service.settle(sessionId, turnIds, hostId, {
     priorOrphanTurnIds,
@@ -477,10 +548,80 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   }
 }
 
+// Older queue-only orphan cleanup could leave a wake registered solely on
+// Super Master. Observe both shapes without redispatching the hidden prompt.
+async function reconcileBackgroundWake(store, session, turnId, { idle, now, graceMs, confirmMs }) {
+  const observed = session.superMasterActiveTurns[turnId];
+  const { hostId, sessionId } = session;
+  if (observed?.hostId !== hostId || observed.runnerEpoch !== runnerEpoch(session)
+    || !observed.sourceMessageId || observed.steerParentTurnId) return;
+  const started = Date.parse(observed.startedAt);
+  if (!Number.isFinite(started) || now - started < graceMs || (!idle && !observed.idleObservedAt)) return;
+  const { result } = await store.mutateSession(sessionId, async (latest) => {
+    const wake = latest.superMasterActiveTurns?.[turnId];
+    const queued = latest.queueActiveTurns?.[turnId];
+    if (!isInteractiveSuperMasterSession(latest) || latest.hostId !== hostId
+      || runnerEpoch(latest) !== observed.runnerEpoch || wake?.hostId !== hostId
+      || wake.runnerEpoch !== observed.runnerEpoch || wake.startedAt !== observed.startedAt
+      || wake.sourceMessageId !== observed.sourceMessageId || wake.idleObservedAt !== observed.idleObservedAt
+      || latest.superMasterCompletedTurns?.[turnId] || wake.steerParentTurnId) {
+      return { abort: true };
+    }
+    const active = { ...latest.superMasterActiveTurns };
+    const lastActivity = queued ? resolveActiveTurnTimestampMs(turnId, queued)
+      : (wake.deliveredAt ? Date.parse(wake.deliveredAt) : started);
+    if (!idle || !Number.isFinite(lastActivity) || now - lastActivity < graceMs
+      || latest.superMasterLease?.expiresAt > Date.now() || latest.queueDispatch
+      || (queued && (queued.hostId !== hostId || queued.cancelRequestedAt || queued.parentTurnIds?.length))
+      || latest.queueOutbox?.some((entry) => entry.turnId === turnId)
+      || await store.getPendingTurn(hostId, turnId)) {
+      if (!wake.idleObservedAt) return { abort: true };
+      const { idleObservedAt, ...rest } = wake;
+      active[turnId] = rest;
+      return { patch: { superMasterActiveTurns: active } };
+    }
+    if (isNativeWakeReplay(turnId)) {
+      // Rejoin the existing leased replay receipt path on the next heartbeat.
+      const replay = nativeWakeRegistration(latest, turnId);
+      if (queued || !replay) return { abort: true };
+      const source = await store.getMessage(sessionId, wake.sourceMessageId);
+      if (!source?.hidden || !isFollowupWakeMessage(source)) return { abort: true };
+      return { patch: { queueActiveTurns: {
+        ...latest.queueActiveTurns, [turnId]: { ...replay, idleObservedAt: new Date(now).toISOString() },
+      } } };
+    }
+    const idleSince = Date.parse(wake.idleObservedAt);
+    if (!Number.isFinite(idleSince) || idleSince < lastActivity) {
+      active[turnId] = { ...wake, idleObservedAt: new Date(now).toISOString() };
+      return { patch: { superMasterActiveTurns: active } };
+    }
+    // A terminal append can commit before its session bookkeeping. Never
+    // retire against a receipt scan from an older version of the transcript.
+    if (now - idleSince < confirmMs || latest.messageSeq !== session.messageSeq
+      || latest.messageCount !== session.messageCount) return { abort: true };
+    const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    // Urgent follow-up batches are visible system messages, not user input.
+    const matchesSource = isInternalHandbackTurn(turnId)
+      ? source?.hidden === true && require('../lib/leadTriage').isLeadTriageHandbackMessage(source)
+      : isFollowupWakeMessage(source);
+    if (!matchesSource) return { abort: true };
+    const queueActiveTurns = { ...latest.queueActiveTurns };
+    delete queueActiveTurns[turnId];
+    delete active[turnId];
+    return { patch: {
+      queueActiveTurns, superMasterActiveTurns: active,
+      superMasterRetiredTurns: [...(latest.superMasterRetiredTurns || []), { hostId, turnId }].slice(-50),
+      ...(latest.nativeContextSessionId ? { nativeContextSessionId: '', nativeContextNeedsCheckpoint: true } : {}),
+    }, result: true };
+  }, { preserveUpdatedAt: true });
+  if (result) console.warn('[session.queue] Retired idle background wake without terminal receipt.', sessionId, turnId);
+}
+
 async function recoverHostQueues(store, hostId, {
   idle = false,
   activeSessionIds = null,
   activeTurnIds = null,
+  incompleteActivity = false,
   hostStartedAt = '',
   now = Date.now(),
   orphanIdleGraceMs = ORPHAN_IDLE_GRACE_MS,
@@ -518,8 +659,11 @@ async function recoverHostQueues(store, hostId, {
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
+    const interactive = isInteractiveSuperMasterSession(session);
+    const wakes = new Set(interactive ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
+      isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
     const hasQueueState = Boolean(
-      (session.queuedTurns || []).length
+      wakes.size || (session.queuedTurns || []).length
       || (session.queueOutbox || []).length
       || session.queueDispatch?.inputOutboxId
       || session.queueDispatch?.outboxId
@@ -581,7 +725,8 @@ async function recoverHostQueues(store, hostId, {
           }
         }
         const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
-        const sessionIdle = activeSessionSet !== null ? !sessionListedActive : Boolean(idle);
+        const unknownActivity = interactive && incompleteActivity;
+        const sessionIdle = !unknownActivity && (activeSessionSet !== null ? !sessionListedActive : Boolean(idle));
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
         for (const [turnId, turn] of activeForHost) {
           if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
@@ -593,16 +738,38 @@ async function recoverHostQueues(store, hostId, {
             });
           }
         }
-        for (const [turnId] of activeForHost) {
-          const pending = await store.getPendingTurn(hostId, turnId);
-          if (pending) await filterQueuePendingTurns(store, [pending]);
+        const trackedTurns = new Set(activeForHost.map(([id]) => id));
+        for (const id of wakes) {
+          const wake = session.superMasterActiveTurns[id];
+          if (wake?.hostId === hostId && wake.runnerEpoch === runnerEpoch(session)) trackedTurns.add(id);
         }
-        const messages = activeForHost.length ? await store.listMessages(session.sessionId, 500) : [];
+        for (const turnId of trackedTurns) {
+          const wake = session.superMasterActiveTurns?.[turnId];
+          if (wake?.pendingAckDigest && wake.hostId === hostId && wake.runnerEpoch === runnerEpoch(session)) {
+            // A crash between recording an ACK and deleting its row must not
+            // block a checkpoint until TTL, or remove a replacement delivery.
+            await store.ackPendingTurn(hostId, turnId, { expectedDigest: wake.pendingAckDigest });
+          } else if (session.queueActiveTurns?.[turnId]?.hostId === hostId) {
+            const pending = await store.getPendingTurn(hostId, turnId);
+            if (pending) await filterQueuePendingTurns(store, [pending]);
+          }
+        }
+        const messages = trackedTurns.size ? await store.listMessages(session.sessionId, 500) : [];
         const workOrderExecution = Boolean(session.workOrderId && session.workOrderRoomId);
         const receipts = new Map(messages
-          .filter((m) => m.workOrderWait !== true && (m.role === 'assistant' || m.role === 'system')
+          .filter((m) => isQueueReceipt(m)
+            && !(wakes.has(m.turnId) && m.messageId === session.superMasterActiveTurns[m.turnId].sourceMessageId)
             && (!workOrderExecution || isTerminalExecutionReceipt(m)))
           .map((m) => [m.turnId, m]));
+        if (messages.length === 500 && interactive) {
+          for (const turnId of trackedTurns) {
+            const sourceId = session.superMasterActiveTurns?.[turnId]?.sourceMessageId;
+            if (!sourceId || !isBackgroundWake(turnId) || receipts.has(turnId)
+              || messages.some((m) => m.messageId === sourceId)) continue;
+            const receipt = await findWakeReceipt(store, session.sessionId, turnId, sourceId);
+            if (receipt) receipts.set(turnId, receipt);
+          }
+        }
         if (workOrderExecution) {
           for (const [turnId] of activeForHost) {
             const canonical = await getMainReceipt(store, session.sessionId, turnId);
@@ -625,7 +792,7 @@ async function recoverHostQueues(store, hostId, {
             }
           }
         }
-        for (const [turnId] of activeForHost) {
+        for (const turnId of trackedTurns) {
           const receipt = receipts.get(turnId);
           if (receipt) {
             const result = await require('./sessions').handleAppendMessage({
@@ -664,8 +831,16 @@ async function recoverHostQueues(store, hostId, {
         const outboxTurnIds = new Set(
           (session.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
         );
+        for (const turnId of wakes) {
+          if (receipts.has(turnId)) continue;
+          await reconcileBackgroundWake(store, session, turnId, {
+            idle: sessionIdle && !activeTurnSet?.has(turnId),
+            now, graceMs: orphanIdleGraceMs, confirmMs: orphanIdleConfirmMs,
+          });
+        }
         for (const [turnId, turn] of activeForHost) {
-          if (receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
+          if (wakes.has(turnId) || receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
+          if (unknownActivity || (interactive && sessionListedActive)) continue;
           if (outboxTurnIds.has(turnId)) continue;
           if (activeTurnSet && activeTurnSet.has(turnId)) continue;
           if (await store.getPendingTurn(hostId, turnId)) continue;
@@ -673,11 +848,12 @@ async function recoverHostQueues(store, hostId, {
           const idleConfirmed = sessionIdle && (
             !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
-          const hostRestartedPastDrain = Number.isFinite(hostStartedMs)
+          const hostRestartedPastDrain = !(turn.followupWakeTurnId && turn.idleObservedAt)
+            && Number.isFinite(hostStartedMs)
             && Number.isFinite(turnTs)
             && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
             && !sessionListedActive;
-          const stalePastHardLimit = Number.isFinite(turnTs)
+          const stalePastHardLimit = !turn.followupWakeTurnId && Number.isFinite(turnTs)
             && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
           if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
           if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
@@ -725,7 +901,7 @@ async function recoverHostQueues(store, hostId, {
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },
             json: async () => receipt,
-          }, { authenticatedHost: { hostId }, orphanedAt: now, store });
+          }, { authenticatedHost: { hostId }, orphanedAt: now, orphanSnapshot: interactive ? session : null, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           const saved = result.jsonBody?.message;
           if (saved?.failurePhase === 'orphan') {

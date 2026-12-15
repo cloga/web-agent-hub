@@ -49,6 +49,25 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    revalidate the author's current membership and session ACL before dispatch.
    Verifier audit sessions reject queue writes and shared submission/recovery.
    Committed outbox retries revalidate the saved author and target permissions.
+7. A Super Master receipt settles its own turn, not older siblings that have
+   already been acknowledged. Heartbeats check handbacks and follow-ups
+   in both activity records, including legacy wakes missing from the queue.
+   Visible urgent batches are still system turns, not user prompts. Pending
+   delivery repairs require the original command, source, epoch and current ACL.
+   ACKs also mark the Super Master record, so a concurrent poll cannot restore
+   an acknowledged command. After an interrupted delete, heartbeat may only
+   remove the exact acknowledged row (matching digest and storage ETag). A
+   stored receipt suppresses polling even before its completion is indexed.
+   A native wake replay keeps its original follow-up
+   binding and spent retry even if the queue index is lost. Its failures,
+   including startup failures, never become user recovery actions.
+   Only after the idle grace period and two confirmed idle observations may
+   a matching, unclaimed wake be retired. Retirement is not a successful
+   receipt and never replays a hidden instruction. An existing user pause
+   stays explicit: follow-up retries wait while the user is paused or the
+   protected replay is in progress. Continue rebuilds a lost context and
+   retries the interrupted instruction before the waiting FIFO. Recovery
+   errors remain visible until retry or a change of pause.
 
 Work-order starts carry the order ID, room ID, frozen project repository and, for
 a ledger-assigned append, its append ID. Queue recovery and pending-turn polling

@@ -10280,9 +10280,9 @@
     const isFailedSystem = Boolean(msg && msg.role === 'system' && msg.status === 'failed' && msg.turnId);
     const meta = msg && msg.recoveryMeta && typeof msg.recoveryMeta === 'object' ? msg.recoveryMeta : null;
     const matchesPaused = Boolean(paused && paused.interruptedTurnId && paused.interruptedTurnId === msg.turnId);
-    const showResume = isFailedSystem && !readonly
-      && (matchesPaused || (meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry'));
-    if (showResume) {
+    const showActions = isFailedSystem && !readonly
+      && (paused ? matchesPaused : meta && meta.canResume !== false && meta.reason !== 'pre_start_auto_retry');
+    if (showActions) {
       const actions = document.createElement('div');
       actions.className = 'system-event-actions';
       const recovering = Boolean(state.queueRecovering?.has(activeSessionId));
@@ -10295,7 +10295,7 @@
       resumeBtn.addEventListener('click', () => {
         recoverSessionQueue(activeSessionId, 'resume_interrupted', msg.turnId);
       });
-      actions.appendChild(resumeBtn);
+      if (paused?.canResume !== false && meta?.canResume !== false) actions.appendChild(resumeBtn);
 
       const hasQueued = state.queuedTurns.some((q) => q.sessionId === activeSessionId);
       if (matchesPaused || (meta?.paused && hasQueued)) {
@@ -11758,6 +11758,8 @@
     state.queuePausedMap ||= new Map();
     const prevPaused = state.queuePausedMap.get(snapshot.sessionId) || null;
     const nextPaused = snapshot.queuePaused || null;
+    if (!nextPaused || prevPaused?.interruptedTurnId !== nextPaused.interruptedTurnId
+      || prevPaused?.pausedAt !== nextPaused.pausedAt) state.queueRecoveryErrors?.delete(snapshot.sessionId);
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
     state.queuePausedMap.set(snapshot.sessionId, nextPaused);
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
@@ -11789,6 +11791,9 @@
     }
     state.queueRecovering ||= new Set();
     if (state.queueRecovering.has(sessionId)) return;
+    const pause = state.queuePausedMap?.get(sessionId);
+    state.queueRecoveryErrors ||= new Map();
+    state.queueRecoveryErrors.delete(sessionId);
     state.queueRecovering.add(sessionId);
     renderQueueBanner();
     renderMessages();
@@ -11799,11 +11804,16 @@
         await loadMessages(sessionId, { isPoll: true }).catch(() => {});
       }
     } catch (err) {
-      queueEditError(`恢复队列失败：${err && err.message ? err.message : '请稍后重试'}`);
+      const current = state.queuePausedMap?.get(sessionId);
+      if (current?.interruptedTurnId === pause?.interruptedTurnId && current?.pausedAt === pause?.pausedAt) {
+        state.queueRecoveryErrors.set(sessionId, `恢复队列失败：${err?.message || '请稍后重试'}`);
+      }
     } finally {
       state.queueRecovering.delete(sessionId);
-      renderQueueBanner();
-      renderMessages();
+      if (state.activeSessionId === sessionId) {
+        renderQueueBanner();
+        renderMessages();
+      }
     }
   }
 
@@ -11919,6 +11929,7 @@
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
     const readonly = isReadonlyWatchSession(getActiveSession());
     const queuePaused = state.queuePausedMap?.get(state.activeSessionId) || null;
+    const recoveryError = state.queueRecoveryErrors?.get(state.activeSessionId);
     const recovering = Boolean(state.queueRecovering?.has(state.activeSessionId));
     const lock = state.queueLocks?.get(state.activeSessionId);
     const remotelyEditing = lock && lock.lockToken !== serverQueue.lockToken
@@ -11949,6 +11960,7 @@
     els.queueBanner.classList.toggle('queue-paused', editing || Boolean(queuePaused));
     if (list.length === 0) {
       els.queueBanner.classList.add('hidden');
+      if (recoveryError) queueEditError(recoveryError);
       return;
     }
     els.queueBanner.classList.remove('hidden');
@@ -12031,9 +12043,10 @@
       const info = document.createElement('span');
       info.className = 'queue-paused-info';
       const baseReason = QueueManager.formatQueuePausedReason(queuePaused);
-      info.textContent = queuePaused.errorSummary
+      if (recoveryError) info.setAttribute('role', 'alert');
+      info.textContent = recoveryError || (queuePaused.errorSummary
         ? `${baseReason}（${queuePaused.errorSummary.slice(0, 90)}）`
-        : baseReason;
+        : baseReason);
       pausedBar.appendChild(info);
       if (!readonly) {
         const actions = document.createElement('div');
@@ -12061,6 +12074,8 @@
         pausedBar.appendChild(actions);
       }
       header.after(pausedBar);
+    } else if (recoveryError) {
+      queueEditError(recoveryError);
     }
     const container = oldContainer || document.createElement('div');
     container.id = 'queue-list';

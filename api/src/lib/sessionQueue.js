@@ -5,7 +5,7 @@ const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
+const { isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
@@ -155,12 +155,36 @@ function queuePatch(session, patch) {
 
 function hasActiveTurns(session) {
   return Object.keys(session.queueActiveTurns || {}).length > 0
+    || (isInteractiveSuperMasterSession(session) && Object.keys(session.superMasterActiveTurns || {}).some(isBackgroundWake))
     || Boolean(session.activeHopChain && !session.activeHopChain.stopped
       && Object.keys(session.activeHopChain.activeTurns || {}).length > 0);
 }
 
 function hasPendingNativeWakeReplay(session) {
-  return (session.queueOutbox || []).some(({ turnId }) => session.queueActiveTurns?.[turnId]?.followupWakeTurnId);
+  return (session.queueOutbox || []).some(({ turnId }) => isNativeWakeReplay(turnId));
+}
+
+// Old replays only stored the forward link on the rejected wake. Rebuild the
+// tracking entry, never a new command or a fresh native retry budget.
+function nativeWakeRegistration(session, turnId) {
+  if (!isNativeWakeReplay(turnId)) return null;
+  const wake = session.superMasterActiveTurns?.[turnId];
+  if (!wake || wake.hostId !== session.hostId || !Number.isFinite(Date.parse(wake.startedAt))
+    || wake.runnerEpoch !== runnerEpoch(session) || !wake.sourceMessageId) return null;
+  const completed = session.superMasterCompletedTurns || {};
+  const queuedId = session.queueActiveTurns?.[turnId]?.followupWakeTurnId;
+  const originalId = wake.followupWakeTurnId || queuedId
+    || Object.keys(completed).find((id) => completed[id].nativeWakeReplayTurnId === turnId);
+  const original = completed[originalId];
+  if (!originalId?.startsWith('t_followup_') || (queuedId && originalId !== queuedId)) return null;
+  if (original && (!original.nativeContextReplayed
+    || original.nativeWakeReplayTurnId !== turnId || original.hostId !== wake.hostId
+    || original.epoch !== (session.superMasterHostEpoch || 0) || original.runnerEpoch + 1 !== wake.runnerEpoch)) return null;
+  return {
+    hostId: wake.hostId, createdAt: wake.startedAt, memberId: session.memberId,
+    nativeContextRetries: NATIVE_CONTEXT_RETRY_LIMIT, followupWakeTurnId: originalId,
+    ...(wake.deliveredAt ? { deliveredAt: wake.deliveredAt } : {}),
+  };
 }
 
 function retireUndeliveredNativeWake(session, turnId) {
@@ -542,6 +566,8 @@ function createQueueService({
       if (latest?.queueDispatch?.outboxId === record.outboxId
         || latest?.queueDispatch?.inputOutboxId === record.outboxId
         || Object.values(latest?.queueActiveTurns || {}).some((turn) => turn.nativeWakeOutboxId === record.outboxId)
+        || Object.entries(latest?.superMasterActiveTurns || {}).some(([id, wake]) =>
+          isBackgroundWake(id) && nativeWakeOutboxId(id, wake.runnerEpoch) === record.outboxId)
         || latest?.queueOutbox?.some((ref) => ref.outboxId === record.outboxId)) continue;
       await store.deleteQueueOutbox(sessionId, record.outboxId);
     }
@@ -825,10 +851,13 @@ function createQueueService({
         const outboxId = `ob_${crypto.randomUUID()}`;
         prepared = { outboxId, createdAt: nowIso, memberId: member.memberId, envelopes: [{ hostId, turnId: replayTurnId, envelope }] };
         nextOutbox.push({ outboxId, createdAt: nowIso, memberId: member.memberId, hostId, turnId: replayTurnId, attempts: 0 });
-        queueActive[replayTurnId] = {
-          hostId, createdAt: nowIso, memberId: member.memberId, nativeContextRetries: 1, followupWakeTurnId: turnId,
+        smActive[replayTurnId] = {
+          hostId, sourceMessageId: active.sourceMessageId, runnerEpoch: runnerEpoch(transition),
+          startedAt: nowIso, followupWakeTurnId: turnId,
         };
-        smActive[replayTurnId] = { ...active, runnerEpoch: runnerEpoch(transition), startedAt: nowIso };
+        const replay = nativeWakeRegistration({ ...latest, ...transition, superMasterActiveTurns: smActive }, replayTurnId);
+        if (!replay) return { abort: true };
+        queueActive[replayTurnId] = replay;
       }
       const retryItem = visible && buildRecoveredQueueItem(source, {
         id: `q_native_${crypto.randomUUID()}`, sessionId, createdBy: member.memberId,
@@ -897,8 +926,7 @@ function createQueueService({
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
     // The completion record preserves the wake binding for duplicate receipts after queue settlement.
-    if (['orphan', 'mid_turn'].includes(receipt.failurePhase) && (effectiveActiveTurn?.followupWakeTurnId
-      || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId)) return null;
+    if (effectiveActiveTurn?.followupWakeTurnId || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId) return null;
 
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;
     const sourceMessageId = effectiveActiveTurn?.nativeReplayMessageId;
@@ -908,8 +936,12 @@ function createQueueService({
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
     const prevAutoRetryCount = Math.max(0, Number(effectiveActiveTurn?.autoRetryCount || 0));
+    // A second failure still gets its own recoverable receipt, not ownership
+    // of another turn's explicit pause or permission to clear that pause.
+    const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
+      && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
-    if (isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
+    if (!siblingPaused && isPreStartZero && !requireNewPage && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;
       const nextRetry = prevAutoRetryCount + 1;
@@ -987,7 +1019,7 @@ function createQueueService({
     const shouldPause = (latest.queuedTurns || []).length > 0
       || ((reason === 'native_context' || requireNewPage) && zeroSideEffect && isInteractiveSuperMasterSession(latest)
         && isNativeReplaySource(originalUserMsg));
-    const paused = shouldPause ? {
+    const paused = shouldPause && !siblingPaused ? {
       reason,
       interruptedTurnId: safeTurnId,
       sourceTurnId,
@@ -1103,7 +1135,8 @@ function createQueueService({
       );
       const completed = new Set(turnIds.filter((id) => id === parentTurnId
         || (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId))));
-      if (parentIsActiveForHost && latest.kind !== 'room' && Array.isArray(priorOrphanTurnIds)) {
+      if (parentIsActiveForHost && latest.kind !== 'room' && !isInteractiveSuperMasterSession(latest)
+        && Array.isArray(priorOrphanTurnIds)) {
         for (const orphanId of priorOrphanTurnIds) {
           if (active[orphanId]?.hostId === hostId && !active[orphanId].cancelRequestedAt && !outboxSet.has(orphanId)) {
             completed.add(orphanId);
@@ -1439,5 +1472,6 @@ module.exports = {
   FRESH_PAGE_CONTEXT_NOTICE,
   needsFreshPageContext,
   isNativeReplaySource,
+  nativeWakeRegistration,
   RESUME_INTERRUPTED_PREFIX,
 };
