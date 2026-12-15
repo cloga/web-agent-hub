@@ -76,23 +76,29 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const starts = () => events.filter((event) => event.type === 'turn.start');
     const send = (body) => handleSubmitTurn(request({ body }));
     const finish = (event) => handleAppendMessage(request({ host: 'home-pc', body: { turnId: event.turnId, content: 'Done' } }));
-    assert.equal((await send({ prompt: 'Ordinary', turnProfile: 'super_master_interactive' })).status, 202);
+    assert.equal((await send({ prompt: 'Ordinary', turnProfile: 'super_master_interactive', superMasterNativeAutopilot: true })).status, 202);
     assert.equal(starts().at(-1).payload.turnProfile, undefined);
+    assert.equal(starts().at(-1).payload.superMasterNativeAutopilot, undefined);
     assert.match(destinations.get(starts().at(-1)), /\/groups\/host%3Ahome-pc\/:send$/);
     assert.equal((await finish(starts().at(-1))).status, 201);
 
     await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
-    assert.equal((await send({ prompt: 'A', turnProfile: 'untrusted' })).status, 202);
+    const executionMode = adapterType === 'dsh' ? 'autopilot' : 'hitl';
+    assert.equal((await send({ prompt: 'A', turnProfile: 'untrusted', executionMode })).status, 202);
     const a = starts().at(-1);
     assert.equal(a.payload.turnProfile, 'super_master_interactive');
-    assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b' } }))).status, 201);
+    assert.equal(a.payload.superMasterNativeAutopilot, adapterType === 'dsh' ? true : undefined);
+    assert.equal(a.payload.executionMode, 'readonly');
+    assert.equal(a.payload.autoApprove, false);
+    assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b', executionMode: 'hitl',
+      superMasterNativeAutopilot: true } }))).status, 201);
     const pressure = events.find((event) => event.type === 'turn.queue_pressure');
     assert.equal(pressure?.turnId, a.turnId);
     assert.equal(pressure.hostId, 'home-pc');
     assert.match(destinations.get(pressure), /\/users\/host%3Ahome-pc\/:send$/);
     assert.deepEqual(Object.keys(pressure.payload).sort(), ['queueVersion', 'queuedTurns']);
     assert.equal(pressure.payload.queuedTurns, 1);
-    const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', reasoningEffort: 'high' };
+    const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', executionMode: 'autopilot', reasoningEffort: 'high' };
     await send(steerInput); // The write committed, but the client did not see its response.
     const steer = await send(steerInput);
     assert.equal(steer.status, 202);
@@ -123,11 +129,13 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const workerStart = starts().at(-1);
     assert.equal(workerStart.hostId, 'researcher');
     assert.equal(workerStart.payload.turnProfile, undefined);
+    assert.equal(workerStart.payload.superMasterNativeAutopilot, undefined);
 
     assert.equal((await finish(a)).status, 201);
     const b = starts().at(-1);
     await recoverHostQueues(store, 'home-pc', { idle: true });
     assert.equal(b.payload.turnProfile, 'super_master_interactive');
+    assert.equal(b.payload.superMasterNativeAutopilot, undefined);
     assert.equal(b.payload.queuedAt, session.queuedTurns[0].createdAt);
     assert.equal(b.payload.queuePressure.queuedTurns, 1);
     assert.match(destinations.get(b), /\/users\/host%3Ahome-pc\/:send$/);
@@ -135,6 +143,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal((await finish(b)).status, 201);
     const c = starts().at(-1);
     assert.equal(c.payload.turnProfile, 'super_master_interactive');
+    assert.equal(c.payload.superMasterNativeAutopilot, true);
     assert.equal(c.payload.deliveryMode, 'normal');
     assert.equal(c.payload.reasoningEffort, 'high');
     assert.equal((await store.getSession('s')).queueActiveTurns[c.turnId].parentTurnIds, undefined);
@@ -144,8 +153,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(new Set(starts().map((event) => event.turnId)).size, 5);
     assert.equal((await store.getWorkOrder('s', orderId)).status, 'running');
 
-    assert.equal((await send({ prompt: 'Standalone steer', deliveryMode: 'steer' })).status, 202);
+    assert.equal((await send({ prompt: 'Standalone no-tools steer', deliveryMode: 'steer', executionMode: 'no_tools' })).status, 202);
     assert.equal(starts().at(-1).payload.turnProfile, 'super_master_interactive');
+    assert.equal(starts().at(-1).payload.executionMode, 'no_tools');
+    assert.equal(starts().at(-1).payload.superMasterNativeAutopilot, undefined);
     assert.equal((await finish(starts().at(-1))).status, 201);
 
     await store.updateSession('s', { archivedAt: new Date().toISOString() });
@@ -162,6 +173,42 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(starts().length, 6);
   });
 }
+
+test('Super Master native Steer targets the active Copilot turn without dispatching ordinary queued messages', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const send = (body) => handleSubmitTurn(request({ body }));
+  const starts = () => events.filter((event) => event.type === 'turn.start');
+  assert.equal((await send({ prompt: 'Parent', executionMode: 'autopilot' })).status, 202);
+  const [parent] = starts();
+  await send({ prompt: 'Wait in FIFO', deliveryMode: 'queue', clientItemId: 'ordinary' });
+  const input = { prompt: 'Redirect', deliveryMode: 'steer', clientItemId: 'redirect', executionMode: 'autopilot' };
+  assert.equal((await send(input)).status, 202);
+  await send(input);
+  const redirect = starts().at(-1);
+  assert.equal(redirect.payload.deliveryMode, 'steer');
+  assert.equal(redirect.payload.superMasterSteerParentTurnId, parent.turnId);
+  assert.equal(redirect.payload.executionMode, 'readonly');
+  assert.equal(redirect.payload.autoApprove, false);
+  let session = await store.getSession('s');
+  assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['Wait in FIFO']);
+  assert.deepEqual(session.queueActiveTurns[redirect.turnId].parentTurnIds, [parent.turnId]);
+  assert.equal(session.superMasterActiveTurns[redirect.turnId].steerParentTurnId, parent.turnId);
+  assert.equal(starts().length, 2);
+  const steered = await handleSessionQueue(request({ itemId: session.queuedTurns[0].id }), { operation: 'STEER' });
+  assert.equal(steered.status, 202);
+  const moved = starts().at(-1);
+  assert.equal(moved.payload.superMasterSteerParentTurnId, parent.turnId);
+  assert.equal(starts().length, 3);
+  session = await store.getSession('s');
+  assert.deepEqual(session.queuedTurns, []);
+  await handleAppendMessage(request({ host: 'home-pc', body: {
+    turnId: parent.turnId, content: 'Done', steeredTurnIds: [redirect.turnId, moved.turnId],
+  } }));
+  session = await store.getSession('s');
+  assert.deepEqual(Object.keys(session.queueActiveTurns), []);
+  assert.deepEqual(Object.keys(session.superMasterActiveTurns), []);
+});
 
 for (const mode of ['dispatch', 'reuse', 'registration failure']) {
   test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {

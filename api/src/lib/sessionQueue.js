@@ -249,6 +249,18 @@ function retireUndeliveredRegistration(session, entry) {
   return { queueActiveTurns, superMasterActiveTurns };
 }
 
+function belongsToSuperMasterSteer(session, hostId, turnId, parentTurnId) {
+  const active = session.queueActiveTurns?.[turnId];
+  const steer = session.superMasterActiveTurns?.[turnId];
+  return session.hostId === hostId && !session.archivedAt && !session.rolloverTargetId
+    && (!active || (active.hostId === hostId
+      && (active.parentTurnIds?.includes(parentTurnId) || (!active.parentTurnIds?.length && steer))))
+    && (!steer || (steer.hostId === hostId && (steer.runnerEpoch || 1) === runnerEpoch(session)
+      && (steer.steerParentTurnId === parentTurnId
+        || (!steer.steerParentTurnId && steer.parentFailedAt && active?.parentTurnIds?.includes(parentTurnId)))))
+    && Boolean(active || steer);
+}
+
 function queueRoutingBinding(session, envelope) {
   const target = session.kind === 'room'
     ? session.participantConfigs?.[envelope.payload?.participantId] || {} : session;
@@ -687,9 +699,14 @@ function createQueueService({
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous?.inputOutboxId && latest.isSuperMaster && latest.superMasterLease?.expiresAt > now) return { abort: true };
+      const steerSuperMaster = steerItemId && isInteractiveSuperMasterSession(latest);
+      if (steerSuperMaster && latest.queuePaused) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
-      if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) {
+        if (steerSuperMaster) return { abort: true };
+        throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      }
       if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
       if (!previous && ((!steerItemId && hasActiveTurns(latest))
@@ -699,6 +716,7 @@ function createQueueService({
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
         || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
       if (!item) {
+        if (steerSuperMaster) return { abort: true };
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
@@ -709,6 +727,19 @@ function createQueueService({
       }
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
+      }
+      let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
+      if (!previous && steerSuperMaster) {
+        if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
+          || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+        const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>
+          turn.hostId === latest.hostId && !turn.steerParentTurnId && !turn.cancelRequestedAt);
+        const active = latest.queueActiveTurns?.[parent?.[0]];
+        if (!parent || !active || active.cancelRequestedAt
+          || !(active.superMasterNativeAutopilot || isBackgroundWake(parent[0]))) return { abort: true };
+        const host = await store.getHost(latest.hostId);
+        if (host?.adapterType !== 'copilot-cli' || host.controlPlane?.sdkAvailable === false) return { abort: true };
+        superMasterSteerParentTurnId = parent[0];
       }
       const reservation = {
         itemId: item.id, turnId: previous?.turnId || `t_${item.id}`,
@@ -725,6 +756,7 @@ function createQueueService({
         ...(item.sourceTurnId || previous?.sourceTurnId
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
+        ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
         deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
@@ -781,6 +813,7 @@ function createQueueService({
           turnId: claim.reservation.turnId,
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
+          superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
@@ -855,6 +888,7 @@ function createQueueService({
           createdAt: active[entry.turnId]?.createdAt || nowIso,
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive'
             ? { interactivePressure: true, pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
+          ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
@@ -865,7 +899,8 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer' ? { parentTurnIds: parents } : {}),
+          ...(claim.reservation.deliveryMode === 'steer'
+            ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
         };
         return {
           patch: queuePatch(latest, {
@@ -1260,6 +1295,60 @@ function createQueueService({
     };
   }
 
+  async function reconcileSuperMasterSteers(session, hostId, { idle, activeTurnIds, now, confirmMs }) {
+    const observed = new Set([
+      ...Object.keys(session.queueActiveTurns || {}), ...Object.keys(session.superMasterActiveTurns || {}),
+    ]);
+    await store.mutateSession(session.sessionId, async (latest) => {
+      if (latest.hostId !== hostId || latest.superMasterHostEpoch !== session.superMasterHostEpoch
+        || runnerEpoch(latest) !== runnerEpoch(session)) return { abort: true };
+      const active = { ...latest.queueActiveTurns };
+      const steers = { ...latest.superMasterActiveTurns };
+      let changed = false;
+      for (const id of observed) {
+        const turn = active[id];
+        const steer = steers[id];
+        const parentId = steer?.steerParentTurnId || (turn?.parentTurnIds?.length === 1 && turn.parentTurnIds[0]);
+        if (!parentId || !belongsToSuperMasterSteer(latest, hostId, id, parentId)) continue;
+        const parent = latest.superMasterCompletedTurns?.[parentId];
+        const observedTurn = session.queueActiveTurns?.[id];
+        const observedSteer = session.superMasterActiveTurns?.[id];
+        const ledger = turn ? active : steers;
+        const current = ledger[id];
+        const observedIdleAt = Date.parse(current.steerIdleObservedAt || '');
+        const parentHasReceipt = parent?.messageId && parent.hostId === hostId
+          && parent.epoch === (latest.superMasterHostEpoch || 0) && (parent.runnerEpoch || 1) === runnerEpoch(latest);
+        // A linked background wake can disappear from both ledgers without a terminal receipt.
+        const receiptlessWake = !parent && steer?.steerParentTurnId === parentId && isBackgroundWake(parentId)
+          && !(latest.superMasterLease?.expiresAt > Date.now())
+          && latest.queueDispatch?.turnId !== parentId
+          && !latest.queueOutbox?.some((entry) => entry.turnId === parentId);
+        // ACK alone does not distinguish an injected Steer from an independent queued delivery.
+        const confirmedCandidate = idle && activeTurnIds && !activeTurnIds.has(id) && !activeTurnIds.has(parentId)
+          && (parentHasReceipt || receiptlessWake)
+          && !active[parentId] && !steers[parentId] && !turn?.cancelRequestedAt
+          && turn?.createdAt === observedTurn?.createdAt && turn?.deliveredAt === observedTurn?.deliveredAt
+          && steer?.sourceMessageId === observedSteer?.sourceMessageId
+          && latest.queueDispatch?.turnId !== id
+          && !latest.queueOutbox?.some((entry) => entry.turnId === id)
+          && !await store.getPendingTurn(hostId, id)
+          && (parentHasReceipt || !await store.getPendingTurn(hostId, parentId));
+        if (!confirmedCandidate) {
+          if (!Number.isFinite(observedIdleAt)) continue;
+          const { steerIdleObservedAt, ...rest } = current;
+          ledger[id] = rest;
+        } else if (!Number.isFinite(observedIdleAt)) {
+          ledger[id] = { ...current, steerIdleObservedAt: new Date(now).toISOString() };
+        } else if (now - observedIdleAt >= confirmMs) {
+          delete active[id];
+          delete steers[id];
+        } else continue;
+        changed = true;
+      }
+      return changed ? { patch: { queueActiveTurns: active, superMasterActiveTurns: steers } } : { abort: true };
+    });
+  }
+
   async function settle(sessionId, turnIds, hostId, { priorOrphanTurnIds = [], failureRecovery = null } = {}) {
     const recoveryTurnId = failureRecovery
       ? sanitizeId(failureRecovery.turnId || failureRecovery.receipt?.turnId || turnIds[0])
@@ -1275,14 +1364,20 @@ function createQueueService({
     const result = await store.mutateSession(sessionId, async (latest) => {
       if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const active = { ...(latest.queueActiveTurns || {}) };
+      const superMasterActive = { ...latest.superMasterActiveTurns };
+      const interactive = isInteractiveSuperMasterSession(latest);
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
       const outboxSet = new Set(
         (latest.queueOutbox || []).filter((entry) => entry.hostId === hostId).map((entry) => entry.turnId),
       );
-      const completed = new Set(turnIds.filter((id) => id === parentTurnId
-        || (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId))));
-      if (parentIsActiveForHost && latest.kind !== 'room' && !isInteractiveSuperMasterSession(latest)
+      const parent = latest.superMasterCompletedTurns?.[parentTurnId];
+      const boundSuperMasterParent = parent?.hostId === hostId && parent.epoch === (latest.superMasterHostEpoch || 0)
+        && (parent.runnerEpoch || 1) === runnerEpoch(latest);
+      const completed = new Set(turnIds.filter((id) => id === parentTurnId || (interactive
+        ? boundSuperMasterParent && belongsToSuperMasterSteer(latest, hostId, id, parentTurnId)
+        : (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId)))));
+      if (parentIsActiveForHost && latest.kind !== 'room' && !interactive
         && Array.isArray(priorOrphanTurnIds)) {
         for (const orphanId of priorOrphanTurnIds) {
           if (active[orphanId]?.hostId === hostId && !active[orphanId].cancelRequestedAt && !outboxSet.has(orphanId)) {
@@ -1292,12 +1387,20 @@ function createQueueService({
       }
       const recoveryActiveTurn = active[recoveryTurnId] || failureRecovery?.activeTurn || null;
       let changed = false;
+      let superMasterChanged = false;
       for (const turnId of completed) {
         if (active[turnId]?.hostId === hostId) { delete active[turnId]; changed = true; }
+        if (interactive && turnId !== parentTurnId && superMasterActive[turnId]) {
+          delete superMasterActive[turnId];
+          superMasterChanged = true;
+        }
       }
       const outbox = (latest.queueOutbox || []).filter((entry) => entry.hostId !== hostId || !completed.has(entry.turnId));
-      const settledChanged = changed || outbox.length !== (latest.queueOutbox || []).length;
-      const basePatch = settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {};
+      const settledChanged = changed || superMasterChanged || outbox.length !== (latest.queueOutbox || []).length;
+      const basePatch = {
+        ...(settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {}),
+        ...(superMasterChanged ? { superMasterActiveTurns: superMasterActive } : {}),
+      };
       const recoveryPlan = wantsRecovery ? await buildFailureRecoveryPlan(latest, {
         safeTurnId: recoveryTurnId,
         receipt: failureRecovery.receipt,
@@ -1634,6 +1737,7 @@ function createQueueService({
     drain,
     submitImmediate,
     settle,
+    reconcileSuperMasterSteers,
     recoverNativeContext,
     continueNativeContextReplay,
     flushOutbox,
@@ -1645,6 +1749,7 @@ function createQueueService({
 }
 
 module.exports = {
+  belongsToSuperMasterSteer,
   createQueueService,
   queueSnapshot,
   queuePressureSnapshot,

@@ -487,7 +487,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       ...(latestBoundary ? { handbackBoundary: sanitizePacketValue(latestBoundary, 400, 1) } : {}),
     };
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
-      ...runnerContext, ...superMasterRunnerPayload(runner), workspacePath: runner.workspacePath || undefined,
+      ...runnerContext, ...superMasterRunnerPayload(runner, { background: true }), workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true, sourceMessageId: trigger.messageId, reportFailureToHub: true, queueManaged: true,
       executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false,
       localEditPolicy: policy?.localEditPolicy || 'orchestrate_only',
