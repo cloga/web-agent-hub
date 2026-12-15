@@ -74,7 +74,7 @@ test('Copilot runner + bridge: authoritative delivery-bound Critic/CI lifecycle 
     hostId: 'copilot-host',
     hostToken: 'tok',
     adapterType: 'copilot-cli',
-    workspacesBaseRoot: root,
+    workspacesMap: { owner: root },
     runner: {
       runTurn: async ({ onDeliveryLifecycle }) => {
         const startRes = onDeliveryLifecycle({
