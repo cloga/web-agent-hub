@@ -28,8 +28,20 @@ async function resolveGovernanceCaller(request, store, { body = null, env = proc
   if (member) return { ok: true, mode: 'member', member };
 
   const hostAuth = await authenticateHostRequestAsync(request, store, env);
-  if (!hostAuth || hostAuth.agentNode?.enabled === false) {
+  if (!hostAuth) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };
+  }
+
+  let node = hostAuth.agentNode || null;
+  if (!node && typeof store.getAgentNode === 'function') {
+    node = await store.getAgentNode(hostAuth.hostId).catch(() => null);
+  }
+  if (!node && typeof store.listAgentNodes === 'function') {
+    const nodes = await store.listAgentNodes();
+    node = nodes.find((n) => n.agentId === hostAuth.hostId) || null;
+  }
+  if (node?.enabled === false) {
+    return { ok: false, status: 403, code: 'HOST_DISABLED', error: 'Authenticated host is disabled.' };
   }
 
   const url = new URL(request.url || 'http://localhost/', 'http://localhost');
@@ -55,11 +67,6 @@ async function resolveGovernanceCaller(request, store, { body = null, env = proc
   const resolvedMember = findMemberById(smSession.memberId, env);
   if (!resolvedMember) {
     return { ok: false, status: 403, code: 'FORBIDDEN', error: 'Session member could not be resolved.' };
-  }
-  const nodes = typeof store.listAgentNodes === 'function' ? await store.listAgentNodes() : [];
-  const node = nodes.find((n) => n.agentId === hostAuth.hostId) || null;
-  if (node?.enabled === false) {
-    return { ok: false, status: 403, code: 'HOST_DISABLED', error: 'Authenticated host is disabled.' };
   }
   if (!canMemberAccessAgentNode(resolvedMember, hostAuth.hostId, node)) {
     return { ok: false, status: 403, code: 'FORBIDDEN', error: 'The session member cannot access the Super Master host.' };

@@ -1217,9 +1217,9 @@ test('Critic regressions: session.projectRepo cannot bypass workspace ACL, disab
   assert.equal(deniedPost.status, 403);
   assert.equal(githubCalls, 0);
 
-  // Disabled host authenticating via HUB_HOST_TOKENS_JSON is rejected with 403 HOST_DISABLED.
+  // Disabled host authenticating via HUB_HOST_TOKENS_JSON is rejected BEFORE session lookup (no session oracle).
   const disabledHostGet = await handlePrGovernanceGet({
-    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=sm-disabled',
+    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=nonexistent-session',
     headers: { authorization: 'Bearer disabled-tok', 'x-hub-host-id': 'disabled' },
   }, { store, nowMs: BASE_TIME });
   assert.equal(disabledHostGet.status, 403);
@@ -1375,6 +1375,123 @@ test('Critic regressions: mid-body response.json() timeout, cross-repo order gua
   assert.equal(staleRes.skipped, true);
   assert.equal(staleRes.reason, 'lease_lost');
   assert.equal(secondRepoFetchedByStale, false);
+});
+
+test('Critic R2 regressions: appends[].deliveryEvidence linkage, expired lease abort without writes, check-runs total upper bound, and repoFilter checkpoint clear', async () => {
+  const { store } = createAzureStore();
+  await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+  await store.upsertHost({
+    hostId: 'h1',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [makeWorkspace('ws-a', 'acme/append-repo')],
+  });
+  await store.createSession({ sessionId: 'sm-owner', memberId: 'owner', hostId: 'h1', isSuperMaster: true });
+  await store.createWorkOrder('sm-owner', {
+    workOrderId: 'wo-append-42',
+    roomId: 'sm-owner',
+    status: 'completed',
+    verificationStatus: 'verifying',
+    verificationPrecheck: null,
+    deliveryEvidence: null,
+    configSnapshot: { projectRepo: { repo: 'acme/append-repo' } },
+    appends: [
+      {
+        appendId: 'a1',
+        status: 'completed',
+        deliveryEvidence: {
+          state: 'pr_ready',
+          repo: 'acme/append-repo',
+          prNumber: 42,
+          prUrl: 'https://github.com/acme/append-repo/pull/42',
+          headSha: sha(42),
+        },
+      },
+    ],
+    createdAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+    updatedAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+  });
+
+  // 1) Lease expiring during slow fetch aborts cleanly before writing any PR or repo row.
+  let fakeWall = BASE_TIME;
+  const expiredLeaseRes = await runPrGovernancePatrol({
+    store,
+    member: OWNER,
+    nowMs: BASE_TIME,
+    respectSchedule: false,
+    wallClock: () => fakeWall,
+    fetchImpl: async (input) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith('/pulls')) {
+        fakeWall += 5 * MIN_MS; // Exceeds 4-minute PATROL_LEASE_MS before any writes!
+        return Response.json([makePr('acme/append-repo', 42, { draft: false, headSha: sha(42) })]);
+      }
+      return Response.json({
+        total_count: 1,
+        check_runs: [{ id: 1, name: 'ci', head_sha: sha(42), status: 'completed', conclusion: 'success' }],
+      });
+    },
+  });
+  assert.equal(expiredLeaseRes.ok, false);
+  assert.equal(expiredLeaseRes.reason, 'lease_lost');
+  assert.equal(expiredLeaseRes.snapshot.pullRequests.length, 0, 'expired lease must never write PR rows');
+  assert.equal(expiredLeaseRes.snapshot.repos[0].readbackState, 'unpatrolled');
+
+  // 2) After lease expiry, normal patrol links PR #42 from appends[].deliveryEvidence, and check-runs with runs.length > total_count fails closed.
+  let badCheckTotal = true;
+  const fetchAppendRepo = async (input) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/pulls')) {
+      const page = Number(url.searchParams.get('page') || 1);
+      const perPage = Number(url.searchParams.get('per_page') || 100);
+      const list = [makePr('acme/append-repo', 42, { draft: false, headSha: sha(42) }), makePr('acme/append-repo', 43, { draft: false, headSha: sha(43) })];
+      const slice = list.slice((page - 1) * perPage, page * perPage);
+      const hasNext = page * perPage < list.length;
+      return Response.json(slice, {
+        headers: hasNext
+          ? { Link: `<https://api.github.com/repos/acme/append-repo/pulls?state=open&per_page=${perPage}&page=${page + 1}>; rel="next"` }
+          : {},
+      });
+    }
+    const headSha = url.pathname.split('/')[5];
+    if (headSha === sha(43) && badCheckTotal) {
+      // Malformed total_count < check_runs.length must NOT evaluate as passed!
+      return Response.json({
+        total_count: 1,
+        check_runs: [
+          { id: 1, name: 'ci-a', head_sha: headSha, status: 'completed', conclusion: 'success' },
+          { id: 2, name: 'ci-b', head_sha: headSha, status: 'completed', conclusion: 'neutral' },
+        ],
+      });
+    }
+    return Response.json({
+      total_count: 1,
+      check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+    });
+  };
+
+  let res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 6 * MIN_MS, fetchImpl: fetchAppendRepo, respectSchedule: false,
+  });
+  const pr42 = res.snapshot.pullRequests.find((p) => p.prNumber === 42);
+  const pr43 = res.snapshot.pullRequests.find((p) => p.prNumber === 43);
+  assert.equal(pr42.ledgerState, 'linked');
+  assert.equal(pr42.governanceStatus, 'managed');
+  assert.equal(pr43.timingPaused, true);
+  assert.equal(pr43.gateSatisfied, false);
+
+  // 3) Truncated full patrol sets cursor.pageCheckpoint; subsequent single-repo repoFilter completion clears it!
+  badCheckTotal = false;
+  res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 25 * MIN_MS, fetchImpl: fetchAppendRepo, respectSchedule: false, perPage: 1, maxPagesPerRun: 1,
+  });
+  assert.equal(res.snapshot.cursor.pageCheckpoint?.repo, 'acme/append-repo');
+
+  res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 30 * MIN_MS, fetchImpl: fetchAppendRepo, respectSchedule: false, repoFilter: 'acme/append-repo',
+  });
+  assert.equal(res.snapshot.repos[0].readbackState, 'complete');
+  assert.equal(res.snapshot.cursor.pageCheckpoint, null);
 });
 
 

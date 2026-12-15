@@ -357,6 +357,12 @@ function extractPrRefsFromOrder(order, ownerSession) {
       addRef(acceptedReady.repo, acceptedReady.prNumber, acceptedReady.prUrl);
     }
   }
+  if (Array.isArray(order.appends)) {
+    for (const append of order.appends) {
+      if (!append || append.isolatedFailure || !append.deliveryEvidence || typeof append.deliveryEvidence !== 'object') continue;
+      addRef(append.deliveryEvidence.repo, append.deliveryEvidence.prNumber, append.deliveryEvidence.prUrl);
+    }
+  }
   if (order.releaseStatus?.merged && typeof order.releaseStatus.merged === 'object') {
     addRef(orderRepo, order.releaseStatus.merged.prNumber);
   }
@@ -449,6 +455,11 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
       if (!targetRepoSet.has(repo)) continue;
       const key = `${repo}#${prNumber}`;
       const bucket = index.get(key) || [];
+      const latestAppendDelivery = Array.isArray(order.appends)
+        ? order.appends.filter((a) => a && !a.isolatedFailure
+          && ['completed', 'blocked', 'failed'].includes(a.status)
+          && a.deliveryEvidence && typeof a.deliveryEvidence === 'object').at(-1)?.deliveryEvidence
+        : null;
       bucket.push({
         roomId: ownerSession.sessionId,
         workOrderId: order.workOrderId,
@@ -457,6 +468,7 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
         verificationStrategy: order.verificationStrategy || '',
         mergeStatus: order.mergeState?.status || '',
         headSha: order.headSha
+          || latestAppendDelivery?.headSha
           || order.deliveryEvidence?.headSha
           || order.mergeState?.headSha
           || order.verificationPrecheck?.prReady?.headSha
@@ -664,7 +676,7 @@ async function fetchHeadCheckRuns(repo, headSha, {
     if (page.observedRepoId != null) activeRepoId = page.observedRepoId;
     const runs = page.value?.check_runs;
     const pageTotal = page.value?.total_count;
-    if (!Array.isArray(runs) || !Number.isSafeInteger(pageTotal) || pageTotal < 0
+    if (!Array.isArray(runs) || !Number.isSafeInteger(pageTotal) || pageTotal < runs.length
       || runs.some((run) => !run || String(run.head_sha || '').toLowerCase() !== headSha.toLowerCase() || typeof run.status !== 'string')) {
       return { readbackState: READBACK_STATES.UNREADABLE, reason: 'invalid_check_runs_payload', ciStatus: 'unknown', ciSummary: null };
     }
@@ -695,7 +707,8 @@ async function fetchHeadCheckRuns(repo, headSha, {
     };
   }
 
-  const ciSummary = { total: totalCount, passed: 0, pending: 0, failed: 0, unknown: 0, truncated: false };
+  const effectiveTotal = Math.max(totalCount, collected.length);
+  const ciSummary = { total: effectiveTotal, passed: 0, pending: 0, failed: 0, unknown: 0, truncated: false };
   for (const run of collected) {
     const status = String(run.status || '').toLowerCase();
     const conclusion = run.conclusion == null ? '' : String(run.conclusion).toLowerCase();
@@ -705,10 +718,10 @@ async function fetchHeadCheckRuns(repo, headSha, {
     else ciSummary.unknown += 1;
   }
 
-  const ciStatus = totalCount === 0 ? 'none'
+  const ciStatus = effectiveTotal === 0 ? 'none'
     : ciSummary.failed > 0 ? 'failed'
       : ciSummary.pending > 0 ? 'pending'
-        : ciSummary.passed === totalCount ? 'passed' : 'unknown';
+        : ciSummary.passed === collected.length && ciSummary.unknown === 0 ? 'passed' : 'unknown';
 
   return { readbackState: READBACK_STATES.COMPLETE, reason: null, ciStatus, ciSummary };
 }
@@ -1236,15 +1249,30 @@ async function claimPatrolCursor(table, scopeHash, memberId, { nowMs, respectSch
   return { ...result, cursor: value };
 }
 
-async function hasActivePatrolLease(table, scopeHash, leaseToken) {
-  const { value } = await readJsonEntity(table, 'pr_gov_cursor', scopeHash);
-  return Boolean(value && value.leaseToken === leaseToken);
+function isLeaseValid(cursor, leaseToken, currentLeaseNowMs) {
+  if (!cursor || cursor.leaseToken !== leaseToken) return false;
+  const leaseExpiresMs = cursor.leaseUntil ? Date.parse(cursor.leaseUntil) : NaN;
+  return Number.isFinite(leaseExpiresMs) && leaseExpiresMs > currentLeaseNowMs;
 }
 
-async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, leaseNowMs, { repoFilter = '' } = {}) {
-  const leaseUntil = new Date(leaseNowMs + PATROL_LEASE_MS).toISOString();
+async function hasActivePatrolLease(table, scopeHash, leaseToken, currentLeaseNowMs) {
+  const { value } = await readJsonEntity(table, 'pr_gov_cursor', scopeHash);
+  return isLeaseValid(value, leaseToken, currentLeaseNowMs);
+}
+
+async function renewPatrolLease(table, scopeHash, leaseToken, currentLeaseNowMs) {
+  const leaseUntil = new Date(currentLeaseNowMs + PATROL_LEASE_MS).toISOString();
   const { written } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
-    if (!cursor || cursor.leaseToken !== leaseToken) return { abort: true };
+    if (!isLeaseValid(cursor, leaseToken, currentLeaseNowMs)) return { abort: true };
+    return { value: { ...cursor, leaseUntil } };
+  });
+  return { written };
+}
+
+async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, pageCheckpoint, currentLeaseNowMs, { repoFilter = '' } = {}) {
+  const leaseUntil = new Date(currentLeaseNowMs + PATROL_LEASE_MS).toISOString();
+  const { written } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
+    if (!isLeaseValid(cursor, leaseToken, currentLeaseNowMs)) return { abort: true };
     if (repoFilter) {
       return { value: { ...cursor, leaseUntil } };
     }
@@ -1263,12 +1291,15 @@ async function checkpointRepoCompletion(table, scopeHash, leaseToken, repo, page
   return { written };
 }
 
-async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, repoFilter, summary, pageCheckpoint }) {
+async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, currentLeaseNowMs, repoFilter, summary, pageCheckpoint }) {
   const nowIso = new Date(nowMs).toISOString();
   const nextDueAt = new Date(nowMs + PATROL_INTERVAL_MS).toISOString();
   const { written, value } = await casMutateJsonEntity(table, 'pr_gov_cursor', scopeHash, (cursor) => {
-    if (!cursor || cursor.leaseToken !== leaseToken) return { abort: true };
+    if (!isLeaseValid(cursor, leaseToken, currentLeaseNowMs)) return { abort: true };
     if (repoFilter) {
+      const nextPageCheckpoint = pageCheckpoint
+        ? pageCheckpoint
+        : (cursor.pageCheckpoint?.repo === repoFilter ? null : (cursor.pageCheckpoint || null));
       return {
         value: {
           ...cursor,
@@ -1276,6 +1307,7 @@ async function finishPatrolCursor(table, scopeHash, leaseToken, { runId, nowMs, 
           leaseUntil: null,
           lastRunId: runId,
           lastRunCompletedAt: nowIso,
+          pageCheckpoint: nextPageCheckpoint,
           runCount: (Number(cursor.runCount) || 0) + 1,
           zeroModelCalls: true,
         },
@@ -1457,6 +1489,7 @@ async function runPrGovernancePatrol({
   checkPerPage = DEFAULT_CHECK_PER_PAGE,
   maxCheckPages = DEFAULT_MAX_CHECK_PAGES,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  wallClock = Date.now,
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
@@ -1504,14 +1537,14 @@ async function runPrGovernancePatrol({
     ? await buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, reposToProcess)
     : new Map();
 
-  const startWallMs = Date.now();
-  const leaseNowMs = () => nowMs + Math.max(0, Date.now() - startWallMs);
+  const startWallMs = wallClock();
+  const leaseNowMs = () => nowMs + Math.max(0, wallClock() - startWallMs);
   const nowIso = new Date(nowMs).toISOString();
   const newAlerts = [];
   let leaseLost = false;
 
   for (const repo of reposToProcess) {
-    if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken)) {
+    if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs())) {
       leaseLost = true;
       break;
     }
@@ -1528,8 +1561,9 @@ async function runPrGovernancePatrol({
       includeChecks: true,
     });
 
-    // Re-verify lease ownership after network I/O before writing any repo or PR state.
-    if (!await hasActivePatrolLease(table, scopeHash, claim.leaseToken)) {
+    // Atomically verify non-expired lease ownership and extend leaseUntil before any PR/repo writes or deletes.
+    const renewed = await renewPatrolLease(table, scopeHash, claim.leaseToken, leaseNowMs());
+    if (!renewed.written) {
       leaseLost = true;
       break;
     }
@@ -1619,6 +1653,7 @@ async function runPrGovernancePatrol({
   const finish = await finishPatrolCursor(table, scopeHash, claim.leaseToken, {
     runId: claim.runId,
     nowMs,
+    currentLeaseNowMs: leaseNowMs(),
     repoFilter: normalizedFilter,
     summary: { ...preFinishSnapshot.summary, newAlertCount: newAlerts.length },
     pageCheckpoint: activePageCheckpoint,
