@@ -454,17 +454,36 @@ async function readVerifiedFollowupReceipt(store, roomId, workOrderId, expectedF
   };
 }
 
-async function retireReplacedWake(store, order) {
+async function retireReplacedWake(store, order, { cancelled = false } = {}) {
   const hook = order?.followupHook;
-  if (hook?.status !== FOLLOWUP_STATUSES.WAKE_PENDING || !hook.wakeEventKey) return;
-  const owner = await resolveFollowupOwnerSession(store, order);
-  if (!owner) return;
+  if (!hook) return;
+  // The ledger mutation already committed. Retry only the cleanup, never the operation or a changed row.
+  const retire = async ({ turnId, messageId }, owner) => {
+    let expectedDigest;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        owner ||= await resolveFollowupOwnerSession(store, order);
+        if (!owner?.hostId || !owner.sessionId || owner.superMasterActiveTurns?.[turnId] || owner.queueActiveTurns?.[turnId]) return;
+        if (!expectedDigest) {
+          const pending = await store.getPendingTurn(owner.hostId, turnId);
+          if (pending?.sessionId !== owner.sessionId || pending.envelope?.payload?.sourceMessageId !== messageId
+            || pending.dispatchLeaseSeq > hook.wakeLeaseSeq) return;
+          expectedDigest = pendingTurnDigest(pending);
+        }
+        await store.ackPendingTurn(owner.hostId, turnId, { expectedDigest });
+        return;
+      } catch (error) {
+        console.warn('[followup] Retired wake cleanup unavailable.', order.workOrderId, turnId, attempt, error.message);
+      }
+    }
+  };
+  if (cancelled && hook.wakeHostId && hook.wakeTurnId && hook.wakeMessageId) {
+    await retire({ turnId: hook.wakeTurnId, messageId: hook.wakeMessageId },
+      { hostId: hook.wakeHostId, sessionId: hook.wakeSessionId });
+  }
   // An interrupted first enqueue has no charged wakeHostId/wakeTurnId on the hook yet.
-  const { turnId, messageId } = followupWakeIds(order.roomId, order.workOrderId, hook);
-  const pending = await store.getPendingTurn(owner.hostId, turnId);
-  if (pending?.sessionId === owner.sessionId && pending.envelope?.payload?.sourceMessageId === messageId
-    && !owner.superMasterActiveTurns?.[turnId] && !owner.queueActiveTurns?.[turnId]) {
-    await store.ackPendingTurn(owner.hostId, turnId, { expectedDigest: pendingTurnDigest(pending) });
+  if (hook.status === FOLLOWUP_STATUSES.WAKE_PENDING && hook.wakeEventKey) {
+    await retire(followupWakeIds(order.roomId, order.workOrderId, hook));
   }
 }
 
@@ -494,11 +513,7 @@ async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'c
     };
     return { patch: { followupHook: next }, result: { ok: true, followup: next } };
   });
-  if (result?.ok && !result.alreadyCancelled) {
-    const { wakeHostId, wakeTurnId } = cancelled.followupHook;
-    if (wakeHostId && wakeTurnId) await store.ackPendingTurn(wakeHostId, wakeTurnId);
-    await retireReplacedWake(store, cancelled);
-  }
+  if (result?.ok && !result.alreadyCancelled) await retireReplacedWake(store, cancelled, { cancelled: true });
   if (!workOrder) return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Work order not found.' };
   return { ...result, workOrder };
 }

@@ -19,6 +19,7 @@ const {
 const {
   handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleSuperMasterReset, handleListMessages, handleStopSession,
+  handleUpsertWorkOrderFollowup, handleCancelWorkOrderFollowup,
   dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches, flushFollowupBatches,
 } = require('../src/functions/sessions');
 const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
@@ -1005,6 +1006,48 @@ test('cancellation during packet persistence cannot leave an uncharged registrat
   assert.deepEqual(await store.listPendingTurns('a'), []);
   assert.equal((await rollover()).status, 201);
   assert.deepEqual(await store.listQueueOutboxes('sm'), []);
+});
+
+test('a pending read failure cannot reject an already committed replacement hook', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  t.mock.method(store, 'getPendingTurn', async () => {
+    throw Object.assign(new Error('Transient read failure'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await handleUpsertWorkOrderFollowup(req({
+    replace: true, dedupeKey: 'new-goal', nextGoal: 'New goal', precondition: { kind: 'verified' }, wakeOnTerminal: true,
+  }, headers, { sessionId: 'sm', workOrderId: 'wake_a' }));
+  assert.equal(result.status, 201);
+  const order = await store.getWorkOrder('sm', 'wake_a');
+  assert.equal(result.jsonBody.receipt.followupId, order.followupHook.followupId);
+  assert.equal(result.jsonBody.receipt.persisted, true);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
+  await flushFollowupBatches(store, [order], Date.now() + 70000);
+  const permitted = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
+  assert.equal(permitted.length, 1);
+  assert.match(permitted[0].envelope.payload.prompt, /New goal/);
+});
+
+test('a cancelled hook returns its receipt and never retries an ACK against a replacement row', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const ack = store.ackPendingTurn.bind(store);
+  let replacement;
+  t.mock.method(store, 'ackPendingTurn', async (hostId, turnId, options) => {
+    if (!replacement) {
+      const envelope = structuredClone(pending.envelope);
+      envelope.payload.runnerEpoch++;
+      replacement = await store.enqueuePendingTurn(hostId, turnId, envelope);
+      throw Object.assign(new Error('Transient ACK failure'), { statusCode: 503 });
+    }
+    return ack(hostId, turnId, options);
+  });
+  const result = await handleCancelWorkOrderFollowup(req({}, headers, { sessionId: 'sm', workOrderId: 'wake_a' }));
+  assert.equal(result.status, 200);
+  assert.equal(result.jsonBody.followup.status, 'cancelled');
+  assert.ok(replacement);
+  assert.deepEqual(await store.getPendingTurn('a', wakeTurnId), replacement);
 });
 
 test('a cancelled single wake cannot supply the goal of a new same-key registration', async (t) => {
