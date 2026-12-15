@@ -289,6 +289,27 @@ test('direct-chat uses a matched prompt to merge a delayed, truncated native rep
   }
 });
 
+test('direct-chat distinguishes matching clipped prompts from competing same-text turns', () => {
+  const { ctx, reconcile, merge } = directHistoryFunctions();
+  const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
+  const opts = { directHistory: true };
+  const prompt = (turnId, time, content) => ({ role: 'user', messageId: `hub-u-${turnId}`, turnId, createdAt: at(time), content });
+  const final = (turnId, time) => ({ role: 'assistant', messageId: `hub-a-${turnId}`, turnId, createdAt: at(time), content: 'Done.' });
+  const native = (row, time, fields) => ({ ...row, turnId: '', messageId: `native-${row.messageId}`, createdAt: at(time), ...fields });
+  const prefix = 'x'.repeat(3000);
+  const hub = [prompt('one', 10, prefix + ' A'), final('one', 30), prompt('two', 60, prefix + ' B'), final('two', 85)];
+  const clipped = { content: prefix, contentTruncated: true };
+  const history = [native(hub[0], 11, clipped), native(hub[1], 22), native(hub[2], 61, clipped), native(hub[3], 74)];
+  ctx.state = { messages: [] };
+  assert.deepEqual(Array.from(merge(reconcile(history, true), hub, opts)), hub);
+
+  const hubPair = [prompt('one', 10, 'Continue'), final('one', 18)];
+  const skewed = [native(hubPair[0], 2), native(hubPair[1], 6), native(prompt('two', 0, 'Continue'), 13), native(final('two', 0), 15)];
+  ctx.state.messages = hubPair;
+  const ids = Array.from(merge(hubPair, reconcile(skewed, true), opts), (row) => row.messageId);
+  assert.ok(ids.includes(skewed[2].messageId) && ids.includes(skewed[3].messageId), 'an ambiguous echo cannot swallow a later turn');
+});
+
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');

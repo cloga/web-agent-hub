@@ -1839,6 +1839,7 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
   const workStart = event('tool.execution_start', 'work-start', { toolName: 'get_ping' });
   assert.deepEqual(ids(user, preTool, workRequest, workStart), ['u1']);
   assert.deepEqual(ids(user, preTool, workRequest, workStart, summary, idle), ['u1', 'summary']);
+  assert.deepEqual(ids(user, preTool, nextUser, workRequest, workStart, final, idle), ['u1', 'u2', 'final']);
   assert.deepEqual(ids(user, preTool, workStart, idle), ['u1', 'intro']);
   assert.deepEqual(ids(...steps, event('session.task_complete', 'continue', { outcome: 'continue', summary: 'Still working' })),
     ['u1']);

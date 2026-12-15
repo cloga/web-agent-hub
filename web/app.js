@@ -16347,6 +16347,16 @@
     // Reserve proven IDs first, then align legacy rows in conversation order.
     // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
+    const timing = (hub, native, hubRows) => {
+      const hubAt = getMessageTimestampMs(hub);
+      const nativeAt = getMessageTimestampMs(native);
+      const replyAt = hub.turnId ? getMessageTimestampMs(hubRows
+        .find((row) => row.role === 'assistant' && row.turnId === hub.turnId)) : 0;
+      const tooEarly = hubAt && nativeAt && nativeAt < hubAt - 5000;
+      const tooLate = hubAt && replyAt && nativeAt && nativeAt > replyAt + 5000;
+      return { hubAt, nativeAt, eligible: !tooEarly && !tooLate,
+        distance: hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER };
+    };
     for (const i of userIndexes) {
       if (matches.has(i)) continue;
       const current = incoming[i];
@@ -16373,17 +16383,27 @@
         const nativeContent = previous._nativeHistory ? previousContent : content;
         const hubContent = previous._nativeHistory ? content : previousContent;
         if (!sameText && (exact || !native.contentTruncated || !nativeContent || !hubContent.startsWith(nativeContent))) continue;
-        if (!sameText && previous._nativeHistory && userIndexes.some((index) => index !== i
-          && !incoming[index]._nativeHistory && normalizeUserTextForMatch(incoming[index].content).startsWith(nativeContent))) continue;
         // Text and proximity can pair an unbound row once, never replace its
         // known native identity with an unrelated same-text event from the next WS frame.
         if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
-        const hubAt = getMessageTimestampMs(hub);
-        const nativeAt = getMessageTimestampMs(native);
-        const replyAt = hub.turnId ? getMessageTimestampMs((previous._nativeHistory ? incoming : existing)
-          .find((message) => message.role === 'assistant' && message.turnId === hub.turnId)) : 0;
-        if (hubAt && nativeAt && (nativeAt < hubAt - 5000 || (replyAt && nativeAt > replyAt + 5000))) continue;
-        const distance = hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER;
+        const hubRows = previous._nativeHistory ? incoming : existing;
+        const nativeRows = previous._nativeHistory ? existing : incoming;
+        const { hubAt, nativeAt, eligible, distance } = timing(hub, native, hubRows);
+        if (!eligible) continue;
+        if (!sameText && previous._nativeHistory && userIndexes.some((index) => {
+          const other = incoming[index];
+          return other !== hub && !other._nativeHistory && (!native.turnId || !other.turnId || native.turnId === other.turnId)
+            && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
+        })) continue;
+        // A nearby earlier same-text prompt may be the real echo from a skewed host.
+        // Do not bind a later guess and mistake its assistant reply for this turn's.
+        if (nativeAt && hubAt && nativeAt !== hubAt && nativeRows.some((other) => {
+          if (other === native || other.role !== 'user' || !other._nativeHistory
+            || (other.turnId && other.turnId !== hub.turnId)) return false;
+          const otherAt = getMessageTimestampMs(other);
+          return otherAt && otherAt >= hubAt - 30000 && otherAt < hubAt - 5000
+            && normalizeUserTextForMatch(other.content) === nativeContent;
+        })) continue;
         if (!sameText) prefixMatches++;
         if ((sameText && !exact) || distance < bestDistance) {
           best = j;

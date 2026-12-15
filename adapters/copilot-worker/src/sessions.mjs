@@ -367,7 +367,11 @@ export function readCopilotSessionHistory(sessionId, {
     const archivePlainReplies = () => {
       if (!plainReplies.length) return;
       // A work request can arrive in a separate, empty assistant message.
-      for (const { row } of plainReplies) out.splice(out.indexOf(row), 1);
+      for (const { row } of plainReplies) {
+        const index = out.indexOf(row);
+        out.splice(index, 1);
+        if (index < turnStart) turnStart--;
+      }
       transition = plainReplies.at(-1).entry;
       plainReplies = [];
       hasReply = out.slice(turnStart).some((row) => row.role === 'assistant');
@@ -397,10 +401,8 @@ export function readCopilotSessionHistory(sessionId, {
 
       if (etype === 'user.message') {
         // Immediate steering can log a user message without ending the active turn.
-        if (turnEnded || !transition) {
-          finishTurn();
-          turnStart = out.length;
-        }
+        if (turnEnded || (!transition && !plainReplies.length)) finishTurn();
+        turnStart = out.length;
         turnEnded = false;
         // Never relay transformedContent. If the two fields isolate a generated
         // suffix, content is already the display text (even when it quotes one).
