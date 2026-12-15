@@ -1,6 +1,7 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
+const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
@@ -99,6 +100,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   const { canAccessContinuation } = require('../lib/workOrderContinuation');
   let triageOrder = null;
   let workOrder = null;
+  const appendId = envelope?.payload?.workOrderAppendId;
   if (session.sessionRole === LEAD_TRIAGE_ROLE) {
     if (session.archivedAt || !session.isSuperMaster || envelope?.turnId !== `t_${session.sessionId}`
       || envelope?.payload?.executionMode !== 'readonly' || envelope.payload.autoApprove !== false
@@ -128,6 +130,22 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!member) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  // Some older rework execution sessions lack backlink fields. In that case,
+  // require the envelope to match an actual append in the referenced ledger.
+  const appendOrder = workOrder || (appendId && targetHostId && envelope.payload.workOrderRoomId
+    && envelope.payload.workOrderId && await store.getWorkOrder(envelope.payload.workOrderRoomId, envelope.payload.workOrderId));
+  const append = appendOrder && findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId);
+  if (append || appendId) {
+    if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)
+      || ((append.requestedBy?.memberId || append.orphanRecoveryAttempts)
+        && append.requestedBy?.memberId !== member.memberId)
+      || (append.orphanRecoveryAttempts && (!canRecoverRunningAppend(workOrder)
+        || session.workOrderId !== workOrder.workOrderId || session.workOrderRoomId !== workOrder.roomId))) return null;
+    const room = await store.getSession(appendOrder.roomId);
+    if (!room || room.archivedAt || (room.kind !== 'room' && !room.isSuperMaster)
+      || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
+      || await isReadonlyWatchSession(store, room)) return null;
+  }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
     const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);
     if (!isLeadTriageHandbackMessage(source)) return null;
@@ -370,7 +388,7 @@ async function filterQueuePendingTurns(store, records) {
         const steeredBy = currentRef?.steeredBy || current.queueActiveTurns?.[record.turnId]?.steeredBy;
         const permitted = (currentRef || currentActive || restored) && !currentRef?.deniedAt
           && !current.queueActiveTurns?.[record.turnId]?.cancelRequestedAt && await resolveQueueMember(store,
-          currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
+          currentRef?.memberId || bound.envelope?.payload?.member?.memberId, current, record.hostId, bound.envelope, liveVerifier)
           && (!steeredBy || await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope));
         if (restored) {
           if (permitted && await findWakeReceipt(store, record.sessionId, record.turnId, record.envelope.payload.sourceMessageId)) {

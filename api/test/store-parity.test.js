@@ -620,6 +620,7 @@ test('ledger projections keep a missing merge receipt in flight even when the or
 });
 
 async function startEvidenceOrder(store, { append = false } = {}) {
+  await store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room', participants: ['worker'] });
   await store.createSession({
     sessionId: 'execution', memberId: 'owner', hostId: 'worker',
     workOrderId: 'evidence', workOrderRoomId: 'room',
