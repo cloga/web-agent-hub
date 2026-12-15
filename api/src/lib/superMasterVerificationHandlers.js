@@ -50,7 +50,8 @@ const {
   runStage1DeterministicPrecheck,
   verifiedPremergePr,
   evaluatePremergeFindings,
-  matchesLiveReviewBase,
+  checkLiveReviewBase,
+  retryPrReviewPatch,
   startIsolatedVerification,
   notifyVerificationEscalation,
   archiveVerifierSession,
@@ -1119,9 +1120,9 @@ function createSuperMasterVerificationHandlers({
     const nowIso = new Date().toISOString();
     const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
     const needsBaseConfirmation = (order) => actor.verifierSession && rawVerdict === 'verified'
-      && order.reviewMetrics?.reviewScopeMode === 'incremental' && order.verificationPrecheck?.reviewBase;
-    const liveBaseMatches = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
-      && await matchesLiveReviewBase(existing);
+      && (order.verificationPrecheck?.reviewBase || (isUnifiedPremergeOrder(order) && order.verificationPrecheck?.reviewBase === null));
+    const liveBase = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
+      ? await checkLiveReviewBase(existing) : null;
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
       const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
       const replayScope = actor.verifierSession?.verificationRunId || latest.verificationRunId || currentDeliveryKeyOf(latest);
@@ -1203,11 +1204,8 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
-      if (needsBaseConfirmation(latest) && !liveBaseMatches) {
-        return { abort: true, result: { strictGate: {
-          allowed: false, status: 409, code: 'STALE_VERIFICATION_BASE',
-          error: 'The exact PR base cannot be confirmed for this incremental review. Re-review the current PR.',
-        } } };
+      if (needsBaseConfirmation(latest) && liveBase !== 'confirmed') {
+        return { patch: retryPrReviewPatch(latest, liveBase || 'unavailable'), result: { retryPrReview: true, liveBase } };
       }
       const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
@@ -1517,6 +1515,7 @@ function createSuperMasterVerificationHandlers({
           verificationEvidence: evidence,
           verificationAttempts: finalAttempts,
           blockedAsWork: syncedBlockedAsWork,
+          ...(latest.verificationBaseRetry ? { verificationBaseRetry: null } : {}),
           ...(nextReviewMetrics ? { reviewMetrics: nextReviewMetrics } : {}),
           escalationMeta: unifiedNeedsL3Approval ? { blockerCategory: 'l3_human_approval' } : null,
           ...routing,
@@ -1598,6 +1597,16 @@ function createSuperMasterVerificationHandlers({
     if (actor.verifierSession) {
       await store.updateSession(actor.verifierSession.sessionId, { archivedAt: nowIso, hidden: true });
       await store.deletePendingTurnsForSession(actor.verifierSession.hostId, actor.verifierSession.sessionId);
+    }
+    if (verifyResult.retryPrReview) {
+      await sendToGroup({
+        group: sessionGroup(sessionId),
+        message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updatedWo }, { sessionId }),
+      });
+      return { status: 409, jsonBody: {
+        code: verifyResult.liveBase === 'changed' ? 'STALE_VERIFICATION_BASE' : 'VERIFICATION_BASE_UNAVAILABLE',
+        error: updatedWo.verificationEvidence,
+      } };
     }
     if (verifyResult.applied && verifyResult.effectiveVerdict === 'escalated') {
       await notifyVerificationEscalation(store, updatedWo, sendToGroup);

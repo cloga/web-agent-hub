@@ -47,6 +47,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
   const sha = '1'.repeat(40);
   const newerSha = '2'.repeat(40);
   const baseSha = '3'.repeat(40);
+  const mergeBaseSha = '4'.repeat(40);
   const prUrl = `https://github.com/${repo}/pull/196`;
   const names = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
   for (const [scenario, blocker] of [
@@ -83,7 +84,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         appends: append ? [{ appendId: 'app', status: 'running', turnId: 'append', execSessionId: 'execution', targetHostId: 'worker' }] : [],
         ...(incremental ? { verificationHistory: [{
           verdict: 'rejected', isolatedVerifier: true, reviewedSha: newerSha, evidence: '[P1] Add a regression test.',
-          reviewedBase: { repo, prNumber: 196, ref: 'main', sha: baseSha },
+          reviewedBase: { repo, prNumber: 196, ref: 'main', sha: baseSha, mergeBaseSha },
         }] } : {}),
       });
       const reply = await handleAppendMessage({
@@ -117,6 +118,9 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         }
         if (incremental && path === `/compare/${newerSha}...${sha}?per_page=1`) {
           return Response.json({ status: 'ahead', behind_by: 0 });
+        }
+        if (path === `/compare/${baseSha}...${sha}?per_page=1`) {
+          return Response.json({ merge_base_commit: { sha: mergeBaseSha } });
         }
         if (path === `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`) {
           return Response.json({ total_count: 1, workflow_runs: [{

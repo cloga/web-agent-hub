@@ -445,6 +445,46 @@ function configureMergeOwner(t) {
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
 }
 
+test('PR retarget after L3 approval requeues review instead of dispatching merge at the same head', async (t) => {
+  const store = new storeModule.MemoryStore();
+  const precheck = passingStage1({ riskTier: 'L3' });
+  const { repo, prNumber, prUrl } = precheck.prReady;
+  const reviewBase = { repo, prNumber, ref: 'main', sha: SHA_B, mergeBaseSha: SHA_B };
+  const workOrder = makeUnifiedOrder({
+    riskTier: 'L3', verificationStatus: 'escalated', pendingHumanApproval: true,
+    approvedHeadSha: SHA_A, humanApprovedAt: new Date().toISOString(),
+    verificationPrecheck: { ...precheck, reviewBase },
+    verificationHistory: [{
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: reviewBase,
+      verificationRunId: 'sm_verify_wo_unified_1_r1',
+    }],
+    mergeState: { status: 'awaiting_l3_approval' },
+  });
+  await store.createWorkOrder(workOrder.roomId, workOrder);
+  assert.equal(verifier.planHostPrMerge(workOrder).eligible, true);
+  const fetch = t.mock.method(globalThis, 'fetch', (url) => {
+    assert.equal(String(url), `https://api.github.com/repos/${repo}/pulls/${prNumber}`);
+    return Response.json({
+      number: prNumber, html_url: prUrl, state: 'open', draft: false,
+      head: { sha: SHA_A }, base: { ref: 'release', sha: SHA_B, repo: { full_name: repo } },
+    });
+  });
+  const result = await verifier.dispatchHostPrMerge({
+    store, workOrder, hosts: [makeCapableHost('host-a', 'copilot-cli')],
+    sendToUser: () => assert.fail('A retargeted PR must not be sent to a merge host'),
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(result.dispatched, false);
+  assert.equal(result.reason, 'stale_review_base');
+  assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+  assert.equal(result.workOrder.approvedHeadSha, '');
+  assert.equal(result.workOrder.verificationBaseRetry.forceFull, true);
+  assert.equal(verifier.planHostPrMerge({
+    ...result.workOrder, headSha: SHA_A, verificationRunId: 'sm_verify_wo_unified_1_r2',
+    verificationPrecheck: { ...precheck, reviewBase: { ...reviewBase, ref: 'release' } },
+  }).reason, 'missing_independent_review_for_base');
+});
+
 test('merge lease expiry permits safe redispatch, preserving idempotency and L3 SHA binding', async (t) => {
   configureMergeOwner(t);
   const store = new storeModule.MemoryStore();

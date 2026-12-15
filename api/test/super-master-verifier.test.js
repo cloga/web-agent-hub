@@ -30,7 +30,7 @@ try {
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
 const NEXT_SHA = 'abcdef1234567890abcdef1234567890abcdef12';
-const PR_BASE = { repo: 'example/project', prNumber: 123, ref: 'main', sha: 'b'.repeat(40) };
+const PR_BASE = { repo: 'example/project', prNumber: 123, ref: 'main', sha: 'b'.repeat(40), mergeBaseSha: 'c'.repeat(40) };
 const EVIDENCE = `Independently checked every acceptance criterion at commit ${SHA}; regression tests PASSED.`;
 const PRIVATE_HISTORY = 'PRIVATE_PARENT_CONVERSATION_MUST_NOT_LEAK';
 const {
@@ -4760,13 +4760,14 @@ test('an isolated progress checkpoint cannot advance the reviewed SHA before rew
   assert.equal(rejected.jsonBody.workOrder.verificationHistory.at(-1).reviewedSha, SHA);
 });
 
-for (const [label, response, isAncestor, baseRef = PR_BASE.ref] of [
+for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [
   ['linear history', () => Response.json({ status: 'ahead', behind_by: 0 }), true],
   ['rebased history', () => Response.json({ status: 'diverged', behind_by: 2 }), false],
   ['nonzero behind count', () => Response.json({ status: 'ahead', behind_by: 1 }), false],
   ['missing commit', () => new Response(null, { status: 404 })],
   ['network error', () => { throw new TypeError('fetch failed'); }],
   ['retargeted PR', null, undefined, 'release'],
+  ['changed effective merge base', null, undefined, PR_BASE.ref, PR_BASE.sha],
 ]) {
   test(`Critic re-review uses live GitHub ancestry: ${label}`, async (t) => {
     const f = await fixture(t);
@@ -4785,17 +4786,21 @@ for (const [label, response, isAncestor, baseRef = PR_BASE.ref] of [
     }));
     const transport = globalThis.fetch;
     const compareCalls = [];
-    let targetRef = baseRef;
+    let targetRef = baseRef, unavailable = false;
     t.mock.method(globalThis, 'fetch', (url, options) => {
       if (!String(url).startsWith('https://api.github.com/')) return transport(url, options);
       assert.equal(options.method, 'GET');
       assert.equal(options.redirect, 'manual');
       assert.ok(options.signal instanceof AbortSignal);
       if (new URL(url).pathname === '/repos/example/project/pulls/123') {
+        if (unavailable) return new Response(null, { status: 503 });
         return Response.json({
           number: 123, html_url: 'https://github.com/example/project/pull/123', state: 'open', draft: false,
           head: { sha: NEXT_SHA }, base: { ref: targetRef, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
         });
+      }
+      if (new URL(url).pathname === `/repos/example/project/compare/${PR_BASE.sha}...${NEXT_SHA}`) {
+        return Response.json({ merge_base_commit: { sha: mergeBaseSha } });
       }
       assert.equal(new URL(url).pathname, `/repos/example/project/compare/${SHA}...${NEXT_SHA}`);
       assert.ok(response, 'A retargeted PR must not attempt to establish a repair delta');
@@ -4835,6 +4840,25 @@ for (const [label, response, isAncestor, baseRef = PR_BASE.ref] of [
       const stale = await f.verify(recovered);
       assert.equal(stale.status, 409);
       assert.equal(stale.jsonBody.code, 'STALE_VERIFICATION_BASE');
+      const requeued = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(requeued.verificationStatus, 'pending_verification');
+      assert.equal(requeued.verificationAttempts || 0, saved.verificationAttempts || 0);
+      assert.equal(requeued.verificationBaseRetry.forceFull, true);
+      const retired = await f.store.getSession(recovered.verifierSession.sessionId);
+      assert.ok(retired.archivedAt);
+      assert.equal(retired.verifierNoVerdictAt, undefined);
+      const full = await f.start({ workOrder: requeued });
+      assert.equal(full.workOrder.reviewMetrics.reviewScopeMode, 'full');
+      assert.notEqual(full.workOrder.verificationRunId, recovered.workOrder.verificationRunId);
+    } else if (label === 'missing commit') {
+      unavailable = true;
+      const retry = await f.verify(started);
+      assert.equal(retry.status, 409);
+      assert.equal(retry.jsonBody.code, 'VERIFICATION_BASE_UNAVAILABLE');
+      const requeued = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(requeued.verificationStatus, 'pending_verification');
+      assert.ok(requeued.verificationBaseRetry.notBefore > Date.now());
+      assert.equal(requeued.verificationBaseRetry.forceFull, false);
     }
   });
 }

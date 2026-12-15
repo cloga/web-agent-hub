@@ -111,15 +111,29 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
   }
 
   async function readPullRequestBase(prNumber, headSha) {
-    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return null;
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return { status: 'unavailable' };
     const { value: pr } = await getPullRequest(prNumber, repoReadToken());
-    return pr?.head?.sha === headSha && pr.state === 'open' && pr.draft === false ? pullRequestBase(pr) : null;
+    if (!pr) return { status: 'unavailable' };
+    if (pr.head?.sha !== headSha || pr.state !== 'open' || pr.draft !== false) return { status: 'changed' };
+    const base = pullRequestBase(pr);
+    return base ? { status: 'confirmed', base } : { status: 'unavailable' };
+  }
+
+  async function readCompare(baseSha, headSha) {
+    if (!commitSha(baseSha) || !commitSha(headSha)) return null;
+    const { value } = await read(`/compare/${baseSha}...${headSha}?per_page=1`, repoReadToken(),
+      AbortSignal.any([signal, AbortSignal.timeout(COMPARE_TIMEOUT_MS)]));
+    return value;
+  }
+
+  async function readMergeBase(baseSha, headSha) {
+    const value = await readCompare(baseSha, headSha);
+    const sha = value?.merge_base_commit?.sha;
+    return commitSha(sha) ? sha.toLowerCase() : null;
   }
 
   async function checkCommitAncestry(priorSha, headSha) {
-    if (!commitSha(priorSha) || !commitSha(headSha)) return { verified: false };
-    const { value } = await read(`/compare/${priorSha}...${headSha}?per_page=1`, repoReadToken(),
-      AbortSignal.any([signal, AbortSignal.timeout(COMPARE_TIMEOUT_MS)]));
+    const value = await readCompare(priorSha, headSha);
     const { status, behind_by: behindBy } = value || {};
     if (status === 'diverged' || status === 'behind' || (Number.isSafeInteger(behindBy) && behindBy > 0)) {
       return { verified: true, isAncestor: false };
@@ -380,7 +394,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, readPullRequestBase, checkCommitAncestry, readMergeReceipt,
+  return { getIssue, getPullRequest, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
     listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
