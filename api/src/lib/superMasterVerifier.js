@@ -531,6 +531,9 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
   };
   const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', ...sharedMeta, fallbackReason });
   const { priorSha: candidateSha, headSha: currentSha, fallbackReason } = incrementalReviewPair(workOrder, headSha, priorEntry);
+  if (typeof isAncestor !== 'function' && reviewBase === false && !priorEntry.reviewedBase) {
+    return repairPatch(fallbackReason || 'ancestry_unverifiable');
+  }
   if (typeof isAncestor !== 'function' && reviewBase !== undefined
     && (!fallbackReason || fallbackReason === 'identical_head_sha' || (priorEntry.reviewedBase && reviewBase))
     && !sameReviewBase(priorEntry.reviewedBase, reviewBase)) {
@@ -555,7 +558,9 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     && normalizeFullSha(ancestry.priorSha) === candidateSha
     && normalizeFullSha(ancestry.headSha) === currentSha
   );
-  if (matchesPair && ancestry.isAncestor === true) return incremental;
+  if (matchesPair && ancestry.isAncestor === true) {
+    return ancestry.linear === false ? { mode: 'full', ...sharedMeta, fallbackReason: 'non_linear_history' } : incremental;
+  }
   return repairPatch(matchesPair && ancestry.isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable');
 }
 

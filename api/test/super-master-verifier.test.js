@@ -4859,12 +4859,17 @@ test('commit-only legacy rework cannot narrow the PR review scope', async (t) =>
   }));
   const result = await f.start({ workOrder });
   assert.equal(result.workOrder.verificationPrecheck.reviewBase, false);
-  assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, 'full');
+  assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, 'repair_patch');
   assert.equal(globalThis.fetch.mock.calls.some(({ arguments: [url] }) => new URL(url).hostname === 'api.github.com'), false);
 });
 
 for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [
-  ['linear history', () => Response.json({ status: 'ahead', behind_by: 0 }), true],
+  ['linear history', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: SHA }] }] }), true],
+  ['merge history', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: PR_BASE.sha }, { sha: SHA }] }] }), true],
+  ['truncated graph', () => Response.json({ status: 'ahead', behind_by: 0, total_commits: 2,
+    commits: [{ sha: NEXT_SHA, parents: [{ sha: SHA }] }] })],
   ['rebased history', () => Response.json({ status: 'diverged', behind_by: 2 }), false],
   ['nonzero behind count', () => Response.json({ status: 'ahead', behind_by: 1 }), false],
   ['missing commit', () => new Response(null, { status: 404 })],
@@ -4922,7 +4927,8 @@ for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = P
     }
     assert.equal(compareCalls.length, 1);
     assert.deepEqual(reviewScope, isAncestor === true
-      ? { mode: 'incremental', diffRange: `${SHA}..${NEXT_SHA}` }
+      ? label === 'merge history' ? { mode: 'full', fallbackReason: 'non_linear_history' }
+        : { mode: 'incremental', diffRange: `${SHA}..${NEXT_SHA}` }
       : { mode: 'repair_patch', fallbackReason: isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable' });
     const saved = await f.store.getWorkOrder(roomId, workOrderId);
     assert.equal(saved.reviewMetrics.reviewScopeMode, reviewScope.mode);
@@ -4931,7 +4937,7 @@ for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = P
     assert.equal(saved.verificationAncestry.priorSha, SHA);
     assert.equal(saved.verificationAncestry.headSha, NEXT_SHA);
     if (isAncestor !== undefined) assert.equal(saved.verificationAncestry.isAncestor, isAncestor);
-    if (isAncestor === true) {
+    if (label === 'linear history') {
       targetRef = 'release';
       const { workOrder: preparing } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
         patch: { verificationStatus: 'preparing', verificationLeaseUntil: new Date(0).toISOString() },

@@ -121,8 +121,9 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
             head: { sha: scenario === 'wrong head' || (scenario === 'head moved during lookup' && prReads === 2) ? newerSha : sha },
           });
         }
-        if (incremental && path === `/compare/${newerSha}...${sha}?per_page=1`) {
-          return Response.json({ status: 'ahead', behind_by: 0 });
+        if (incremental && path.startsWith(`/compare/${newerSha}...${sha}?per_page=`)) {
+          return Response.json({ status: 'ahead', behind_by: 0, total_commits: 1,
+            commits: [{ sha, parents: [{ sha: newerSha }] }] });
         }
         if (path === `/compare/${baseSha}...${sha}?per_page=1`) {
           return Response.json({ merge_base_commit: { sha: mergeBaseSha } });

@@ -8,6 +8,7 @@ const DEPLOYMENT_LIMIT = 4;
 const MAX_SNAPSHOT_PRS = 30;
 const MAX_SNAPSHOT_CHECKED_PRS = 15;
 const COMPARE_TIMEOUT_MS = 3000;
+const MAX_INCREMENTAL_COMMITS = 25;
 const API = 'https://api.github.com/repos';
 const WEB = 'https://github.com';
 const PREMERGE_REQUIRED_CHECKS = Object.freeze([
@@ -121,27 +122,39 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return base ? { status: 'confirmed', base } : { status: 'unavailable' };
   }
 
-  async function readCompare(baseSha, headSha) {
-    if (!commitSha(baseSha) || !commitSha(headSha)) return null;
-    const { value } = await read(`/compare/${baseSha}...${headSha}?per_page=1`, repoReadToken(),
+  async function readCompare(baseSha, headSha, limit) {
+    if (!commitSha(baseSha) || !commitSha(headSha)) return {};
+    return read(`/compare/${baseSha}...${headSha}?per_page=${limit}`, repoReadToken(),
       AbortSignal.any([signal, AbortSignal.timeout(COMPARE_TIMEOUT_MS)]));
-    return value;
   }
 
   async function readMergeBase(baseSha, headSha) {
-    const value = await readCompare(baseSha, headSha);
+    const { value } = await readCompare(baseSha, headSha, 1);
     const sha = value?.merge_base_commit?.sha;
     return commitSha(sha) ? sha.toLowerCase() : null;
   }
 
   async function checkCommitAncestry(priorSha, headSha) {
-    const value = await readCompare(priorSha, headSha);
-    const { status, behind_by: behindBy } = value || {};
+    const { value, hasNext } = await readCompare(priorSha, headSha, MAX_INCREMENTAL_COMMITS);
+    const { status, behind_by: behindBy, total_commits: total, commits } = value || {};
     if (status === 'diverged' || status === 'behind' || (Number.isSafeInteger(behindBy) && behindBy > 0)) {
       return { verified: true, isAncestor: false };
     }
-    if (behindBy === 0 && (status === 'ahead' || status === 'identical')) return { verified: true, isAncestor: true };
-    return { verified: false };
+    if (behindBy !== 0 || !['ahead', 'identical'].includes(status)) return { verified: false };
+    if (status === 'identical' && priorSha.toLowerCase() === headSha.toLowerCase()) return { verified: true, isAncestor: true };
+    if (status !== 'ahead' || hasNext || !Array.isArray(commits)
+      || commits.length < 1 || commits.length > MAX_INCREMENTAL_COMMITS || commits.length !== total) return { verified: false };
+    let parent = priorSha.toLowerCase();
+    for (const commit of commits) {
+      if (!commitSha(commit?.sha) || !Array.isArray(commit.parents) || !commit.parents.every((p) => commitSha(p?.sha))) {
+        return { verified: false };
+      }
+      if (commit.parents.length !== 1 || commit.parents[0].sha.toLowerCase() !== parent) {
+        return { verified: true, isAncestor: true, linear: false };
+      }
+      parent = commit.sha.toLowerCase();
+    }
+    return parent === headSha.toLowerCase() ? { verified: true, isAncestor: true } : { verified: false };
   }
 
   async function readMergeReceipt({ prNumber, headSha, dispatchedAt, expectedBaseRef }, nowMs) {
