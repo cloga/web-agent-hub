@@ -665,6 +665,7 @@ function buildWorkOrderListSummary(record) {
   const targets = Array.isArray(record.targets) ? record.targets.map((target) => ({
     ...(target?.hostId ? { hostId: target.hostId } : {}),
     ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
+    ...(target?.status ? { status: target.status } : {}),
     ...(target?.summary ? { summary: truncateSummaryText(target.summary, 300) } : {}),
   })) : [];
   const appends = Array.isArray(record.appends) ? record.appends.map((append) => ({
@@ -728,6 +729,12 @@ function buildWorkOrderListSummary(record) {
   return {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
+    inboxPrIdentityIndexed: true,
+    ...(record.prNumber ? { prNumber: record.prNumber } : {}),
+    ...(record.verificationPrecheck?.prReady?.prNumber ? { verificationPrecheck: {
+      prReady: { prNumber: record.verificationPrecheck.prReady.prNumber },
+    } } : {}),
+    ...(record.acceptedDelivery?.prNumber ? { acceptedDelivery: { prNumber: record.acceptedDelivery.prNumber } } : {}),
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
@@ -802,6 +809,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+      repo: record.mergeState.repo, prNumber: record.mergeState.prNumber,
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
@@ -3260,7 +3268,9 @@ class AzureStorageStore {
   async _readWorkOrderPayload(entity, { projection = 'full' } = {}) {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
-        return JSON.parse(entity.listSummaryJson);
+        const summary = JSON.parse(entity.listSummaryJson);
+        if (!summary.inboxPrIdentityIndexed) summary.legacyInboxSummary = true;
+        return summary;
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);

@@ -526,7 +526,9 @@ and catches up on foreground return (five-second debounce) and realtime reconnec
 The Decision Inbox adds `bucket=needs_decision|in_flight|completed_digest` and
 ACL-visible, pre-filter `counts`. Internal verifier threads and every record marked
 `recoveredFromSession: true` are excluded from the ledger and badges. Superseded failures move to the digest with
-`supersededByWorkOrderId` / `autoArchivedReason: 'superseded'`; failures older than
+`supersededByWorkOrderId` / `autoArchivedReason: 'superseded'`, including historical
+failures covered by a visible, confirmed merge of the same repository and PR.
+Failures older than
 24 hours without escalation metadata become expired history. Only unresolved
 human boundaries, explicit approvals, two-rejection circuit breakers and recent
 Super Master failures create decision badges.
@@ -538,9 +540,12 @@ technical evidence stays in folded, sectioned text. Retry/recheck prepares a
 lineage-preserving Super Master draft, never sends automatically or asks for
 credentials. Mobile tabs remain outside the independently scrolling card list.
 `POST /api/super-master/work-orders/bulk-resolve` accepts
-`{ scope: 'stale' | 'ids', workOrderIds?: string[], note?: string }`.
-Member/Owner and execution-node ACL apply; historical cleanup is confirmed,
-idempotent and audited, and never claims verification or bypasses execution gates.
+`{ scope: 'stale' | 'ids' | 'needs_decision', idempotencyKey, workOrderIds?, note? }`.
+`stale` only cleans up eligible history. The `needs_decision` tab lets a member
+select the current list or close the next batch; after confirmation it sends at
+most 100 exact IDs, including stopped circuit-breaker escalations but excluding
+active work and pending approvals. Both operations are idempotent and audited,
+enforce member and execution-node ACLs, and never claim verification.
 
 The orchestrator prompt prioritizes toolchain/push readiness and same-repository
 delivery history over idleness. For user-repairable node gaps it calls for healthy

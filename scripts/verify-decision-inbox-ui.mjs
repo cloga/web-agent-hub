@@ -25,6 +25,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
       { ...base, workOrderId: 'flight', status: 'failed', verificationStatus: 'needs_lead_triage',
         bucket: 'in_flight', triageState: 'needs_lead_triage', triageReason: '验收节点暂不可用' },
       { ...base, workOrderId: 'digest', status: 'completed', verificationStatus: 'verified', verifiedAt: base.updatedAt, bucket: 'completed_digest' },
+      { ...base, workOrderId: 'stale', status: 'failed', bucket: 'completed_digest', staleEligible: true },
     ];
     let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
     let bulkRefreshes = 0;
@@ -97,7 +98,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     await inbox.prepareRetry(orders[0], true);
     check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
       && retryPrompts[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck prepares safe chat context without auto-sending');
-    check(list.querySelector('[data-bulk-resolve]'), 'multiple decisions expose historical cleanup');
+    check(!list.querySelector('[data-bulk-resolve]'), 'stale cleanup is separate from the decision tab');
+    document.getElementById('inbox-tab-completed_digest').click();
+    check(list.querySelector('[data-bulk-resolve="stale"]'), 'eligible history exposes cleanup in the digest');
     await inbox.bulkResolve();
     check(confirmations === 1 && bulkCalls === 0, 'cancelling bulk confirmation is side-effect free');
     allowBulk = true; await inbox.bulkResolve();
@@ -116,6 +119,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     await inbox.bulkResolve();
     check(bulkKeys[3] !== bulkKeys[4], 'a definitively rejected selection does not trap subsequent confirmations on its old key');
     check(bulkRefreshes === 5, 'each settled attempt reconciles the ledger exactly once, even on timeout');
+    document.getElementById('inbox-tab-needs_decision').click();
     check(!list.querySelector('details').open, 'technical evidence folded by default');
     inbox.drafts.get('sm:decision').rework = true; inbox.render(orders);
     let note = list.querySelector('[data-ledger-wo-id="decision"] textarea');

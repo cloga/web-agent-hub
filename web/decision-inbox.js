@@ -119,9 +119,9 @@
     return counts;
   }
 
-  const STALE_CLEANUP_BATCH_LIMIT = 100;
+  const BULK_BATCH_LIMIT = 100;
 
-  function cleanupSummaryFor(input, batchLimit = STALE_CLEANUP_BATCH_LIMIT) {
+  function cleanupSummaryFor(input, batchLimit = BULK_BATCH_LIMIT) {
     const orders = inboxOrders(Array.isArray(input) ? input : []);
     let eligibleCount = 0;
     let needsDecision = 0;
@@ -314,11 +314,13 @@
   }
 
   class DecisionInbox {
-    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled = () => {},
+    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue,
+      onBulkUpdate = (orders) => orders.forEach(onUpdate), onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkSettled, confirm, getMemberId,
-        renderMarkdown, copyText });
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkUpdate,
+        onBulkSettled, confirm, getMemberId, renderMarkdown, copyText });
       this.selected = '';
+      this.bulkSelected = new Set();
       this.orders = [];
       this.drafts = new Map();
       this.pending = new Set();
@@ -389,16 +391,23 @@
         Number(Boolean(a.humanAckAt)) - Number(Boolean(b.humanAckAt))
         || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
       ));
-      if (this.bulkPending || this.bulkRequestKey || counts.needsDecision >= 2 || visible.some((order) => order.autoArchivedReason)) {
-        const summary = cleanupSummaryFor(orders);
+      const eligible = new Set(orders.filter((order) => this.canSelectDecision(order)).map((order) => order.workOrderId));
+      for (const id of this.bulkSelected) {
+        if (!eligible.has(id)) this.bulkSelected.delete(id);
+      }
+      if (this.selected === 'needs_decision' && (eligible.size || this.bulkRequest?.scope === 'needs_decision')) {
+        this.list.append(this.decisionBulkControls(visible.filter((order) => eligible.has(order.workOrderId)).map((order) => order.workOrderId)));
+      }
+      const summary = cleanupSummaryFor(orders);
+      const retryStale = this.bulkRequest?.scope === 'stale';
+      if (retryStale || (this.selected === 'completed_digest' && summary.eligibleCount > 0)) {
         const cleanup = element('div', 'inbox-cleanup');
         const button = element('button', 'btn-secondary inbox-cleanup-button', '批量清理历史项');
-        button.type = 'button'; button.dataset.bulkResolve = 'stale'; button.disabled = Boolean(this.bulkPending);
+        button.type = 'button'; button.dataset.bulkResolve = 'stale';
+        button.disabled = Boolean(this.bulkPending || (this.bulkRequest && !retryStale));
         button.addEventListener('click', () => this.bulkResolve());
-        const excludedReasons = formatExcludedReasons(summary.excludedSummary);
-        const hintText = summary.eligibleCount > 0
-          ? `可清理 ${summary.eligibleCount} 条（单批上限 ${summary.batchLimit} 条）${excludedReasons ? `；未纳入 ${summary.excludedSummary.total} 条（${excludedReasons}）` : ''}`
-          : `可清理 0 条（单批上限 ${summary.batchLimit} 条）；待人工拍板、多次升级项与活跃任务不会被清理`;
+        const hintText = retryStale ? '上次请求可安全重试。'
+          : `可清理 ${summary.eligibleCount} 条已过期或被接替的记录；不处理待拍板项。`;
         cleanup.append(button, element('span', 'sm-ledger-item-meta', hintText));
         this.list.append(cleanup);
       }
@@ -419,6 +428,40 @@
         }
       }
       this.list.scrollTop = scrollTop;
+    }
+
+    canSelectDecision(order) {
+      return order.bucket === 'needs_decision' && order.decisionAbandonEligible === true
+        && !this.pending.has(`${order.roomId}:${order.workOrderId}`);
+    }
+
+    decisionBulkControls(ids) {
+      const row = element('div', 'inbox-decision-bulk');
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', '待拍板批量操作');
+      const add = (action, label, disabled, callback) => {
+        const button = element('button', 'btn-secondary', label);
+        button.type = 'button'; button.disabled = disabled;
+        button.dataset.inboxFocus = `bulk-${action}`;
+        button.addEventListener('click', callback);
+        row.append(button);
+      };
+      if (this.bulkRequest?.scope === 'needs_decision') {
+        add('retry', '重试上次批量关闭', this.bulkPending, () => this.bulkResolve(this.bulkRequest.workOrderIds));
+        return row;
+      }
+      const selected = ids.filter((id) => this.bulkSelected.has(id));
+      const allSelected = selected.length === ids.length;
+      const busy = Boolean(this.bulkPending || this.bulkRequest);
+      add('select', allSelected ? '取消全选' : '全选当前列表', busy, () => {
+        this.bulkSelected = new Set(allSelected ? [] : ids);
+        this.render(this.orders);
+      });
+      add('selected', `批量放弃并关闭（已选 ${selected.length} 条）`, busy || !selected.length,
+        () => this.bulkResolve(selected.slice(0, BULK_BATCH_LIMIT), ids.length));
+      add('next', `批量关闭全部历史待拍板（单批 ${BULK_BATCH_LIMIT} 条）`, busy,
+        () => this.bulkResolve(ids.slice(0, BULK_BATCH_LIMIT), ids.length));
+      return row;
     }
 
     saveDisclosure(id, disclosure) {
@@ -621,6 +664,22 @@
       const head = element('div', 'sm-ledger-item-head');
       const brief = order.bucket === 'needs_decision' ? briefFor(order) : null;
       const safeTitle = String(order.title || '').replace(/\b(?:wo_|sm_verify_|legacy_sm_verify_)[\w-]*|\b[a-f0-9]{7,64}\b/gi, '').trim();
+      if (this.canSelectDecision(order)) {
+        const label = element('label', 'inbox-select');
+        const checkbox = element('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = this.bulkSelected.has(order.workOrderId);
+        checkbox.disabled = Boolean(this.bulkPending || this.bulkRequest);
+        checkbox.setAttribute('aria-label', `选择工单：${safeTitle || '待处理任务'}`);
+        checkbox.dataset.inboxFocus = JSON.stringify([key, 'bulk-select']);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) this.bulkSelected.add(order.workOrderId);
+          else this.bulkSelected.delete(order.workOrderId);
+          this.render(this.orders);
+        });
+        label.append(checkbox);
+        head.append(label);
+      }
       head.append(element('h4', 'sm-ledger-item-title', safeTitle || '待处理任务'));
       const triaging = order.bucket === 'in_flight' && order.triageState === 'needs_lead_triage';
       const humanLabel = brief?.decisionKind === 'timeout_retry' && order.status !== 'timed_out' ? '执行中断 · 待决定'
@@ -777,11 +836,19 @@
       }
     }
 
-    async bulkResolve() {
+    async bulkResolve(workOrderIds = null, eligibleCount = 0) {
       if (this.bulkPending) return;
+      const scope = workOrderIds ? 'needs_decision' : 'stale';
+      if (this.bulkRequest && this.bulkRequest.scope !== scope) return;
+      if (workOrderIds && !workOrderIds.length) return;
+      const abandon = scope === 'needs_decision';
       const preview = cleanupSummaryFor(this.orders);
       const previewExcluded = formatExcludedReasons(preview.excludedSummary);
-      const confirmLines = [
+      const confirmLines = abandon ? [
+        `确定放弃并关闭${this.bulkRequest ? '上次请求中的' : '本批'} ${workOrderIds.length} 条待拍板工单？`,
+        '仅关闭非活跃且无需逐条审批的工单。关闭后不可恢复，不代表验收通过。',
+        ...(eligibleCount > workOrderIds.length ? [`本批之外还有 ${eligibleCount - workOrderIds.length} 条可继续处理。`] : []),
+      ] : [
         '确定批量关闭历史项？',
         `当前可清理候选：${preview.eligibleCount} 条（单批上限 ${preview.batchLimit} 条，本批预计处理 ${preview.batchCount} 条${preview.eligibleCount > preview.batchLimit ? `，剩余 ${preview.eligibleCount - preview.batchLimit} 条可再次清理` : ''}）。`,
         previewExcluded
@@ -790,50 +857,58 @@
         '不会关闭待人工拍板、多次升级保护项、执行中、登录待办或待审批任务，也不会标记验收通过。',
       ];
       if (!this.confirm(confirmLines.join('\n'))) return;
-      this.bulkRequestKey ||= `bulk_${crypto.randomUUID()}`;
-      this.bulkPending = true; this.bulkMessage = '正在清理历史项…'; this.render(this.orders);
+      this.bulkRequest ||= {
+        scope, ...(abandon ? { workOrderIds } : {}),
+        note: abandon ? '用户批量放弃并关闭待拍板工单' : '用户从任务看板批量关闭历史项',
+        idempotencyKey: `bulk_${crypto.randomUUID()}`,
+      };
+      this.bulkPending = true; this.bulkMessage = abandon ? '正在关闭待拍板工单…' : '正在清理历史项…'; this.render(this.orders);
       try {
         const result = await this.api('/api/super-master/work-orders/bulk-resolve', {
           method: 'POST', timeoutMs: 45000,
-          body: JSON.stringify({ scope: 'stale', note: '用户从任务看板批量关闭历史项', idempotencyKey: this.bulkRequestKey }),
+          body: JSON.stringify(this.bulkRequest),
         });
         if (!Array.isArray(result?.workOrders) || !Number.isSafeInteger(result.resolvedCount) || result.resolvedCount < 0
           || !Number.isSafeInteger(result.remainingCount) || result.remainingCount < 0) {
           throw new Error('Invalid bulk cleanup response');
         }
-        for (const order of result.workOrders) this.onUpdate(order);
+        this.onBulkUpdate(result.workOrders);
         const batchLimit = Number.isSafeInteger(result.batchLimit) && result.batchLimit > 0
-          ? result.batchLimit : STALE_CLEANUP_BATCH_LIMIT;
+          ? result.batchLimit : BULK_BATCH_LIMIT;
         const excluded = result.excludedSummary || preview.excludedSummary;
         const excludedReasons = formatExcludedReasons(excluded);
-        const parts = [
+        const parts = abandon ? [`已关闭 ${result.resolvedCount} 条待拍板工单。`] : [
           result.resolvedCount === 0 && result.remainingCount === 0
             ? `已关闭 0 条历史项（当前无可清理候选）；当前决策任务不受影响。`
             : `已关闭 ${result.resolvedCount} 条历史项（本次已归档 ${result.resolvedCount} 条）；当前决策任务不受影响。`,
         ];
         if (result.alreadyResolvedCount) parts.push(`另有 ${result.alreadyResolvedCount} 条此前已归档。`);
-        if (result.remainingCount) {
+        if (abandon) {
+          if (result.remainingCount) parts.push(`还有 ${result.remainingCount} 条可关闭，可继续下一批（单批最多 ${batchLimit} 条）。`);
+        } else if (result.remainingCount) {
           parts.push(`还有 ${result.remainingCount} 条历史项（剩余可清理 ${result.remainingCount} 条，单批上限 ${batchLimit} 条，可再次清理）。`);
         } else {
           parts.push('剩余可清理 0 条。');
         }
-        if (excluded && excluded.total > 0) {
+        if (!abandon && excluded && excluded.total > 0) {
           parts.push(`未纳入 ${excluded.total} 条${excludedReasons ? `（${excludedReasons}）` : ''}。`);
         }
         if (result.syncPending) parts.push('实时同步延迟，其他页面可能稍后才看到更新。');
         this.bulkMessage = parts.join(' ');
-        this.bulkRequestKey = '';
+        this.bulkRequest = null;
       } catch (error) {
+        if (Array.isArray(error.data?.workOrders)) this.onBulkUpdate(error.data.workOrders);
         const count = Number.isSafeInteger(error.data?.resolvedCount) && error.data.resolvedCount > 0
           ? `本次已关闭 ${error.data.resolvedCount} 条。` : '';
-        const needsNewConfirmation = error.status === 403 || error.status === 409;
-        if (needsNewConfirmation) this.bulkRequestKey = '';
+        const needsNewConfirmation = [400, 401, 403, 404, 409].includes(error.status);
+        if (needsNewConfirmation) this.bulkRequest = null;
         const reason = error.code === 'TIMEOUT' ? '请求超时，服务端可能仍在处理'
           : error.status === 403 ? '部分记录已不可访问'
           : error.status === 409 ? '部分记录状态已变化，需要重新核对'
           : '暂时无法确认服务端结果';
-        const next = needsNewConfirmation ? '请核对台账后重新确认清理。' : '可重试同一次清理，不会重复归档。';
-        this.bulkMessage = `清理未完成：${reason}。${count}${next}`;
+        const action = abandon ? '关闭' : '清理';
+        const next = needsNewConfirmation ? `请核对台账后重新确认${action}。` : `可重试同一次${action}，不会重复归档。`;
+        this.bulkMessage = `${action}未完成：${reason}。${count}${next}`;
       } finally {
         try {
           this.render(this.orders);

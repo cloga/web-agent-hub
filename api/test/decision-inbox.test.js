@@ -135,6 +135,65 @@ test('supersession uses creation time, explicit lineage or substantive same-repo
   assert.equal(inbox.projectWorkOrderInbox([{ ...old, createdAt: '', completedAt: '' }], NOW)[0].staleEligible, false, 'Unknown failure time is not proven stale');
 });
 
+test('confirmed same-PR history supersedes stopped failures, not live, unconfirmed or unrelated work', () => {
+  const source = { ...old, title: 'Retry merge', status: 'completed', verificationStatus: 'escalated',
+    verificationAttempts: 2, escalationTier: 'needs_human_decision', projectRepo: 'Example/Hub',
+    mergeState: { status: 'failed', prNumber: 211, repo: 'example/hub' } };
+  const receipt = { workOrderId: 'merged', roomId: 'other', projectRepo: 'example/hub', title: 'Original delivery',
+    status: 'completed', createdAt: '2026-12-09T00:00:00Z' };
+  for (const proof of [
+    { releaseStatus: { merged: { status: 'confirmed', prNumber: 211 } } },
+    { mergeState: { status: 'merged', prNumber: 211 } },
+  ]) {
+    const [closed] = inbox.projectWorkOrderInbox([source, { ...receipt, ...proof }], NOW);
+    assert.equal(closed.bucket, 'completed_digest');
+    assert.equal(closed.autoArchivedReason, 'superseded');
+    assert.equal(closed.supersededByWorkOrderId, 'merged');
+    assert.equal(closed.decisionAbandonEligible, false);
+    assert.equal(closed.staleEligible, false);
+  }
+  const merged = { ...receipt, mergeState: { status: 'merged', prNumber: 211 } };
+  for (const candidate of [
+    { ...merged, projectRepo: 'example/other' },
+    { ...merged, projectRepo: 'invalid' },
+    { ...merged, mergeState: { status: 'merged', prNumber: 212 } },
+    { ...merged, mergeState: { status: 'failed', prNumber: 211 } },
+    { ...merged, prNumber: 212 },
+    { ...merged, workOrderId: 'sm_verify_hidden' },
+  ]) {
+    assert.equal(inbox.projectWorkOrderInbox([source, candidate], NOW)[0].bucket, 'needs_decision');
+  }
+  const [active] = inbox.projectWorkOrderInbox([{ ...source, nodes: { worker: { status: 'running' } } }, merged], NOW);
+  assert.equal(active.bucket, 'in_flight');
+  assert.equal(active.autoArchivedReason, undefined);
+});
+
+test('merged PR receipts from legacy summaries only supersede orders for members who can see them', async (t) => {
+  const f = await fixture(t);
+  await f.store.saveAgentNode({ agentId: 'shared', allowedMembers: ['kid'] });
+  await f.store.createSession({ sessionId: 'sharedroom', memberId: 'kid', kind: 'room', participants: ['shared'] });
+  const projectRepo = 'example/hub';
+  await f.store.createWorkOrder('sharedroom', {
+    ...old, workOrderId: 'failed_merge', projectRepo, prNumber: 211, targetHostIds: ['shared'],
+    escalationMeta: { blockerCategory: 'self_heal_exhausted' },
+  });
+  await f.create({ workOrderId: 'confirmed_merge', projectRepo, verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 211 } });
+  const list = f.store.listWorkOrders.bind(f.store);
+  t.mock.method(f.store, 'listWorkOrders', async (...args) => (await list(...args)).map((row) => {
+    if (!['failed_merge', 'confirmed_merge'].includes(row.workOrderId)) return row;
+    const { prNumber, mergeState, ...summary } = row;
+    return { ...summary, legacyInboxSummary: true, ...(mergeState ? { mergeState: { status: mergeState.status } } : {}) };
+  }));
+  const owner = (await f.ledger()).jsonBody;
+  assert.equal(owner.workOrders.find(({ workOrderId }) => workOrderId === 'failed_merge').autoArchivedReason, 'superseded');
+  assert.equal(owner.counts.needsDecision, 1, 'Only the unrelated fixture escalation remains');
+  const kid = (await f.ledger('', { cookie: cookie('kid') })).jsonBody;
+  assert.equal(kid.counts.needsDecision, 1);
+  assert.equal(kid.workOrders[0].supersededByWorkOrderId, '');
+  assert.equal(kid.workOrders[0].decisionAbandonEligible, true);
+});
+
 test('recent escalated failures need an approved tier to remain actionable', () => {
   for (const status of ['failed', 'blocked', 'timed_out', 'error']) {
     for (const verificationAttempts of [1, 2]) {
@@ -234,6 +293,75 @@ test('bulk resolve authenticates, preflights all ids, archives only eligible sto
   assert.equal((await f.store.getWorkOrder('sm', 'stale')).humanDecisionVersion, 1);
   await f.create({ workOrderId: 'live_bulk', status: 'running' });
   assert.equal((await bulk({ scope: 'ids', workOrderIds: ['live_bulk'] })).status, 409);
+});
+
+test('confirmed decision batches close exact IDs, including stopped circuit breakers, without replaying on newer work', async (t) => {
+  const f = await fixture(t);
+  const ids = ['order', ...Array.from({ length: 115 }, (_, i) => `decision_${i}`)];
+  for (const workOrderId of ids.slice(1)) {
+    await f.create({ ...old, workOrderId, verificationStatus: '', verificationAttempts: 0,
+      escalationMeta: { blockerCategory: 'self_heal_exhausted' } });
+  }
+  const bulk = (workOrderIds, idempotencyKey = 'close_decisions') => handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') }, json: async () => ({ scope: 'needs_decision', workOrderIds, idempotencyKey }),
+  }, { error() {}, warn() {} });
+  assert.equal((await bulk()).status, 400);
+  assert.equal((await bulk(ids.slice(0, 101))).status, 400);
+  assert.equal((await f.ledger()).jsonBody.counts.needsDecision, 116);
+  const list = t.mock.method(f.store, 'listWorkOrders');
+  const first = await bulk(ids.slice(0, 100));
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(first.status, 200);
+  assert.equal(first.jsonBody.resolvedCount, 100);
+  assert.equal(first.jsonBody.remainingCount, 16);
+  assert.ok(first.jsonBody.workOrders.every((row) => row.bucket === 'completed_digest' && !row.decisionAbandonEligible));
+  const closed = await f.store.getWorkOrder('sm', 'order');
+  assert.ok(closed.humanResolvedAt);
+  assert.equal(closed.verificationStatus, 'escalated');
+  assert.equal(closed.humanDecisions[0].action, 'resolve');
+  assert.equal(closed.humanDecisions[0].scope, 'needs_decision');
+  assert.equal(closed.humanDecisions[0].memberId, 'owner');
+  assert.equal((await bulk(ids.slice(100))).jsonBody.code, 'IDEMPOTENCY_CONFLICT');
+  const replay = await bulk(ids.slice(0, 100).reverse());
+  assert.equal(replay.jsonBody.resolvedCount, 0);
+  assert.equal(replay.jsonBody.alreadyResolvedCount, 100);
+  assert.equal((await f.store.getWorkOrder('sm', 'order')).humanDecisionVersion, 1);
+  assert.equal((await bulk(ids.slice(100), 'close_next_batch')).jsonBody.remainingCount, 0);
+  assert.equal((await f.ledger()).jsonBody.counts.needsDecision, 0);
+});
+
+test('decision batch preflight and CAS protect approvals and live parents, nodes, and appends', async (t) => {
+  const f = await fixture(t);
+  for (const [id, patch, code] of [
+    ['live', { status: 'running' }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['live_node', { nodes: { worker: { status: 'running' } } }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['live_append', { appends: [{ status: 'queued' }] }, 'WORK_ORDER_STILL_ACTIVE'],
+    ['approval', { pendingHumanApproval: true }, 'APPROVAL_PENDING'],
+    ['history', { verificationStatus: 'verified' }, 'DECISION_NOT_REQUIRED'],
+  ]) {
+    await f.create({ workOrderId: id, ...patch });
+    const result = await handleSuperMasterWorkOrdersBulkResolve({
+      headers: { cookie: cookie('owner') }, json: async () => ({
+        scope: 'needs_decision', workOrderIds: ['order', id], idempotencyKey: `protect_${id}`,
+      }),
+    });
+    assert.equal(result.jsonBody.code, code);
+    assert.equal((await f.store.getWorkOrder('sm', id)).humanResolvedAt, undefined);
+    assert.equal((await f.store.getWorkOrder('sm', 'order')).humanResolvedAt, undefined);
+  }
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    await mutate('sm', 'order', () => ({ patch: { appends: [{ status: 'running' }] } }));
+    return mutate(...args);
+  });
+  const race = await handleSuperMasterWorkOrdersBulkResolve({
+    headers: { cookie: cookie('owner') }, json: async () => ({
+      scope: 'needs_decision', workOrderIds: ['order'], idempotencyKey: 'decision_race',
+    }),
+  });
+  assert.equal(race.jsonBody.code, 'WORK_ORDER_STILL_ACTIVE');
+  assert.equal(race.jsonBody.refreshRequired, true);
+  assert.equal((await f.store.getWorkOrder('sm', 'order')).humanResolvedAt, undefined);
 });
 
 test('GET hides internal rows before totals and paging, keeps full folded details and exposes brief/reconciliation schema', async (t) => {
@@ -396,6 +524,10 @@ test('GET, decisions and bulk require every execution target, including the targ
   assert.equal((await f.decide(f.payload('ack', { roomId: 'sharedroom', expectedUpdatedAt: row.updatedAt }), headers, row.workOrderId)).status, 403);
   const bulk = await handleSuperMasterWorkOrdersBulkResolve({ headers, json: async () => ({ scope: 'ids', workOrderIds: ['denied_array'], idempotencyKey: 'bulk_denied' }) });
   assert.equal(bulk.status, 403);
+  const decisionBulk = await handleSuperMasterWorkOrdersBulkResolve({
+    headers, json: async () => ({ scope: 'needs_decision', workOrderIds: ['denied_array'], idempotencyKey: 'decision_denied' }),
+  });
+  assert.equal(decisionBulk.status, 403);
   assert.equal((await f.store.getWorkOrder('sharedroom', row.workOrderId)).humanResolvedAt, undefined);
 });
 

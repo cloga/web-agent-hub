@@ -9632,6 +9632,10 @@
         chatRetry: prepareSuperMasterDecisionRetry,
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
+        onBulkUpdate: (orders) => {
+          for (const order of orders) upsertSuperMasterWorkOrder(order.roomId, order, { refresh: false });
+          if (orders.length) refreshSuperMasterWorkOrderViews();
+        },
         refresh: reloadSuperMasterPanelState,
         onBulkSettled: () => {
           smPanelState.bulkLedgerReconciling = false;
