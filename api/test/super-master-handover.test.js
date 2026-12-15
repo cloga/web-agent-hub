@@ -22,7 +22,7 @@ const {
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
 const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
-const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const { handleSessionQueue, recoverHostQueues } = require('../src/functions/sessionQueue');
 const {
   registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   FOLLOWUP_MISSED_CHECK_MS,
@@ -332,6 +332,134 @@ test('native context passes the old pressure boundary, preserves the transcript,
 });
 
 const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
+
+async function registerBackgroundTurn(store, turnId) {
+  const source = await store.appendMessage('sm', {
+    role: 'system', hidden: true, messageId: turnId.replace(/^t_/, 'm_'),
+    superMasterVerificationMeta: {
+      kind: turnId.startsWith('t_triage_handback_') ? 'lead_triage_handback' : 'work_order_followup',
+    },
+  });
+  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+}
+
+test('Super Master: a later receipt cannot settle an acknowledged sibling on either adapter', async (t) => {
+  const { store, reply, submit, sent, headers } = await fixture(t);
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    await store.saveAgentNode({ ...await store.getAgentNode('a'), adapterType });
+    await store.upsertHost({ hostId: 'a', adapterType });
+    const older = `t_followup_batch_${adapterType}`;
+    await registerBackgroundTurn(store, older);
+    const active = (await store.getSession('sm')).queueActiveTurns[older];
+    await store.updateSession('sm', { queueActiveTurns: { [older]: {
+      ...active, deliveredAt: new Date(Date.now() - 120000).toISOString(),
+    } } });
+    const later = await submit('A later instruction');
+    const tail = `Waiting on ${adapterType}`;
+    await handleSessionQueue(req({ prompt: tail, clientItemId: adapterType }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+    assert.equal((await reply(later.jsonBody.turnId)).status, 201);
+    const pending = await store.getSession('sm');
+    assert.ok(pending.superMasterActiveTurns[older]);
+    assert.ok(pending.queueActiveTurns[older]);
+    assert.deepEqual(pending.queuedTurns.map((item) => item.prompt), [tail]);
+    assert.equal((await reply(older)).status, 201);
+    const successor = sent.filter((event) => event.type === 'turn.start').at(-1);
+    assert.ok(successor.payload.prompt.endsWith(tail));
+    await reply(successor.turnId);
+  }
+});
+
+test('Super Master: idle recovery repairs split hidden turns, preserving the interrupted input and FIFO', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  await store.updateSession('sm', { runnerEpoch: 68 });
+  const first = await submit('Interrupted input');
+  const ids = ['t_triage_handback_old', 't_followup_old'];
+  for (const id of ids) await registerBackgroundTurn(store, id);
+  const before = await store.getSession('sm');
+  // Reproduce the old queue-only sweep after the worker ACKed both wakes.
+  await store.updateSession('sm', { queueActiveTurns: { [first.jsonBody.turnId]: before.queueActiveTurns[first.jsonBody.turnId] } });
+  const queue = (body, operation = 'RECOVER') => handleSessionQueue(req(body, headers, { sessionId: 'sm' }), { operation });
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await queue({ prompt: `Tail ${i}`, clientItemId: `tail_${i}` }, 'POST')).status, 201);
+  }
+  await reply(first.jsonBody.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  const paused = await store.getSession('sm');
+  assert.equal(paused.queuePaused.reason, 'native_context');
+  const resume = () => queue({ action: 'resume_interrupted', turnId: first.jsonBody.turnId });
+  const now = Date.now() + 120000;
+  const sweep = (offset, activeSessionIds = [], activeTurnIds = []) => recoverHostQueues(store, 'a', {
+    now: now + offset, activeSessionIds, activeTurnIds,
+  });
+  await sweep(0);
+  await sweep(30000, ['sm']);
+  await sweep(60000, [], ids);
+  await sweep(90000);
+  assert.equal((await resume()).status, 409);
+  await Promise.all([sweep(120000), sweep(120000)]);
+  const healed = await store.getSession('sm');
+  assert.deepEqual(healed.superMasterActiveTurns, {});
+  assert.deepEqual(healed.queueActiveTurns, {});
+  assert.deepEqual(healed.queuePaused, paused.queuePaused);
+  assert.deepEqual(healed.queuedTurns, paused.queuedTurns);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 1);
+  assert.equal((await reply(ids[1])).status, 409);
+  assert.equal((await resume()).status, 200);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts().length, 2);
+  const replay = starts().at(-1);
+  assert.equal(replay.payload.runnerEpoch, 69);
+  assert.equal(replay.payload.sourceMessageId, first.jsonBody.message.messageId);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns, paused.queuedTurns);
+  await reply(replay.turnId, 'a', 'Done');
+  assert.ok(starts().at(-1).payload.prompt.endsWith('Tail 0'));
+});
+
+test('Super Master: a pending, leased or unobserved split wake keeps the FIFO blocked after Skip', async (t) => {
+  const { store, headers, sent } = await fixture(t);
+  const id = 't_followup_pending';
+  await registerBackgroundTurn(store, id);
+  await store.updateSession('sm', {
+    queueActiveTurns: {}, queuePaused: { reason: 'native_context', interruptedTurnId: 'interrupted' },
+  });
+  await store.enqueuePendingTurn('a', id, { type: 'turn.start', turnId: id, sessionId: 'sm', payload: {} });
+  const queue = (body, operation) => handleSessionQueue(req(body, headers, { sessionId: 'sm' }), { operation });
+  await queue({ prompt: 'Keep me', clientItemId: 'tail' }, 'POST');
+  assert.equal((await queue({ action: 'skip_and_continue', turnId: 'interrupted' }, 'RECOVER')).status, 200);
+  const now = Date.now() + 120000;
+  const sweep = (offset, extra = {}) => recoverHostQueues(store, 'a', { idle: true, now: now + offset, ...extra });
+  await sweep(0);
+  await sweep(30000);
+  assert.ok(await store.getPendingTurn('a', id));
+  await store.ackPendingTurn('a', id);
+  await sweep(60000);
+  await sweep(90000, { incompleteActivity: true });
+  await sweep(120000);
+  await store.updateSession('sm', { superMasterLease: { expiresAt: Date.now() + 60000 } });
+  await sweep(150000);
+  await store.updateSession('sm', { superMasterLease: null });
+  await sweep(180000);
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[id]);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 0);
+  await sweep(210000);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts.length, 1);
+  assert.ok(starts[0].payload.prompt.endsWith('Keep me'));
+});
+
+test('Super Master: an orphaned background follow-up cannot pause or impersonate a user turn', async (t) => {
+  const { store, headers, sent, reply } = await fixture(t);
+  const id = 't_followup_batch_idle';
+  await registerBackgroundTurn(store, id);
+  await handleSessionQueue(req({ prompt: 'Waiting', clientItemId: 'waiting' }, headers, { sessionId: 'sm' }), { operation: 'POST' });
+  const now = Date.now() + 120000;
+  for (const at of [now, now + 30000]) await recoverHostQueues(store, 'a', { idle: true, now: at });
+  const current = await store.getSession('sm');
+  assert.ok(!current.queuePaused && !current.superMasterActiveTurns[id] && !current.queueActiveTurns[id]);
+  assert.ok(!current.superMasterCompletedTurns?.[id]);
+  assert.equal((await reply(id)).status, 409, 'a late wake receipt is fenced even on the initial runner');
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 1);
+  assert.ok(!(await store.listMessages('sm')).some((m) => m.turnId === id && m.status === 'failed'));
+});
 
 test('native context loss checkpoints and silently replays once ahead of the FIFO queue', async (t) => {
   const { store, submit, reply, sent, headers } = await fixture(t);

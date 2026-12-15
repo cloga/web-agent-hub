@@ -542,6 +542,11 @@ async function handleHostHeartbeat(request) {
   const activeTurnIds = Array.isArray(body.activeTurnIds)
     ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
+  // An omitted draining session is not an idle session.
+  const incompleteActivity = (activeSessionIds && activeSessionIds.size !== body.activeSessionIds.length)
+    || (activeTurnIds && activeTurnIds.size !== body.activeTurnIds.length)
+    || (Array.isArray(body.drainingSessionIds) && (body.drainingSessionIds.length > 200
+      || body.drainingSessionIds.some((id) => !activeSessionIds?.has(sanitizeId(id)))));
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
   if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostAuth.hostId)) {
     const recoveryPromise = Promise.resolve()
@@ -550,6 +555,7 @@ async function handleHostHeartbeat(request) {
         idle: body.busy === false && !capacity.busy,
         activeSessionIds,
         activeTurnIds,
+        incompleteActivity,
         hostStartedAt: record.startedAt || '',
       }))
       .finally(() => {

@@ -37,6 +37,10 @@ function isInteractiveHumanSession(session) {
   return true;
 }
 
+function isBackgroundWake(turnId) {
+  return /^t_(?:triage_handback|followup)_/.test(turnId);
+}
+
 function findOriginalUserMessage(messages, sourceTurnId, turnId) {
   const list = Array.isArray(messages) ? messages : [];
   if (sourceTurnId) {
@@ -155,6 +159,7 @@ function queuePatch(session, patch) {
 
 function hasActiveTurns(session) {
   return Object.keys(session.queueActiveTurns || {}).length > 0
+    || (isInteractiveSuperMasterSession(session) && Object.keys(session.superMasterActiveTurns || {}).some(isBackgroundWake))
     || Boolean(session.activeHopChain && !session.activeHopChain.stopped
       && Object.keys(session.activeHopChain.activeTurns || {}).length > 0);
 }
@@ -1103,7 +1108,8 @@ function createQueueService({
       );
       const completed = new Set(turnIds.filter((id) => id === parentTurnId
         || (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId))));
-      if (parentIsActiveForHost && latest.kind !== 'room' && Array.isArray(priorOrphanTurnIds)) {
+      if (parentIsActiveForHost && latest.kind !== 'room' && !isInteractiveSuperMasterSession(latest)
+        && Array.isArray(priorOrphanTurnIds)) {
         for (const orphanId of priorOrphanTurnIds) {
           if (active[orphanId]?.hostId === hostId && !active[orphanId].cancelRequestedAt && !outboxSet.has(orphanId)) {
             completed.add(orphanId);
@@ -1422,6 +1428,7 @@ module.exports = {
   hasActiveTurns,
   queueRoutingBinding,
   isInteractiveHumanSession,
+  isBackgroundWake,
   QueueError,
   MAX_QUEUE_CHARS,
   MAX_SESSION_CHARS,

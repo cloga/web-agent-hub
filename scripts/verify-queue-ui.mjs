@@ -62,7 +62,9 @@ export async function verifyQueueUi(evaluate, viewport) {
       request.body = body;
       const itemId = match[1];
       const item = server.find((entry) => entry.id === itemId);
-      if (method === 'POST' && !itemId) {
+      if (method === 'POST' && itemId === 'recover') {
+        return { ok: false, status: 409, json: async () => ({ error: 'Still waiting for an active turn' }) };
+      } else if (method === 'POST' && !itemId) {
         if (!appended.has(body.clientItemId)) {
           appended.set(body.clientItemId, true);
           server.push({ ...body, id: body.clientItemId, sessionId: 'queue-session' });
@@ -388,9 +390,21 @@ export async function verifyQueueUi(evaluate, viewport) {
       const appends = requests.filter((entry) => entry.method === 'POST' && entry.url.endsWith('/queue'));
       check(appends.at(-1).body.clientItemId === appends.at(-2).body.clientItemId
         && server.length === 10 && q('#prompt-input').value === '', 'unknown outcome retry is idempotent');
+      const showPause = () => handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
+        ...serverSnapshot(), queuePaused: { interruptedTurnId: 'interrupted', reason: 'native_context' },
+      } });
+      showPause();
+      check(q('.queue-paused-info')?.textContent.includes('重建上下文'), 'a pre-send rejection is not a mid-turn interruption');
+      q('#queue-banner [data-queue-recover="resume_interrupted"]').click();
+      await settle();
+      showPause();
+      check(q('#queue-banner [role="alert"]')?.textContent.includes('Still waiting for an active turn'),
+        'a rejected recovery stays visible when the same pause is rendered again');
+      checkLayout();
       handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: {
         ...serverSnapshot(), queuePaused: { interruptedTurnId: 'needs-page', reason: 'native_context', canResume: false },
       } });
+      check(!q('#queue-banner [role="alert"]'), 'a new pause must not inherit an old recovery error');
       check(!q('[data-queue-recover="resume_interrupted"]') && q('[data-queue-recover="skip_and_continue"]'),
         'a missing execution-only snapshot requires resubmission, not blind continuation');
       handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
