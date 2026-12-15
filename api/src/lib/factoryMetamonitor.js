@@ -1,0 +1,1779 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const { loadMembers } = require('./auth');
+const { redact, recordAnomaly } = require('./anomalyInbox');
+const { hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
+const { hasHumanBoundary } = require('./humanBoundaryGate');
+const {
+  LEAD_TRIAGE,
+  LEAD_TRIAGE_ROLE,
+  LEAD_TRIAGE_INCOMPLETE,
+  TRIAGE_DEADLINE_MS,
+  triageWakeOrdinal,
+  needsLeadTriageHandback,
+  isLeadTriageHandbackRetryDue,
+} = require('./leadTriage');
+const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const {
+  evaluateAuthoritativeTrigger,
+  shouldDeferFollowup,
+  FOLLOWUP_MISSED_CHECK_MS,
+  TERMINAL_FOLLOWUP_STATUSES,
+} = require('./workOrderFollowup');
+const {
+  FOLLOWUP_BATCH_WINDOW_MS,
+  FOLLOWUP_REDELIVERY_COOLDOWN_MS,
+  batchScopeKeyOf,
+  isUrgentFollowupTrigger,
+} = require('./workOrderFollowupBatch');
+const { serialDeliveryParts } = require('./workOrderSerialVerification');
+const { evaluateWorkOrderDependencies, pathsOverlap } = require('./workOrderDependencies');
+
+const CONTROL_PLANES = Object.freeze([
+  'roomBatchSweep',
+  'schedulerFollowup',
+  'verification',
+  'cadence',
+]);
+
+const PLANE_STATES = Object.freeze({
+  HEALTHY: 'healthy',
+  MISSED_TRIGGER: 'missed_trigger',
+  FAILED: 'failed',
+  UNREADABLE: 'unreadable',
+  PAUSED: 'paused',
+});
+
+const STATE_SEVERITY_RANK = Object.freeze({
+  healthy: 0,
+  paused: 1,
+  unreadable: 2,
+  missed_trigger: 3,
+  failed: 4,
+});
+
+// "!" cannot start a sanitized hostId, so this row key never collides with protocolLive probes.
+const METAMONITOR_STATE_KEY = '!factory-metamonitor:state';
+const METAMONITOR_CONTROL_KEY = '!factory-metamonitor:control';
+const MAX_STATE_BYTES = 24_000;
+const MAX_RESOLVED_ALERTS = 16;
+const MAX_CAS_RETRIES = 6;
+const MAX_EVIDENCE_ITEMS = 8;
+
+const P0_DETECTION_SLA_MS = 5 * 60_000;
+const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
+const METAMONITOR_INTERVAL_MS = 60_000;
+const METAMONITOR_STALE_MS = P0_DETECTION_SLA_MS;
+
+const DAY_MS = 24 * 60 * 60_000;
+const ROOM_SWEEP_INTERVAL_MS = 60_000;
+const ROOM_SWEEP_LEASE_MS = 2 * ROOM_SWEEP_INTERVAL_MS;
+const VERIFICATION_PREP_LEASE_MS = 2 * 60_000;
+const VERIFICATION_DEADLINE_MS = 30 * 60_000;
+const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60_000;
+const DEFAULT_THRESHOLDS = Object.freeze({
+  roomSweepIntervalMs: ROOM_SWEEP_INTERVAL_MS,
+  roomSweepMaxLagMs: 90_000,
+  schedulerStallMs: 2 * 60_000,
+  followupDispositionStallMs: FOLLOWUP_MISSED_CHECK_MS,
+  verificationStallMs: 2 * 60_000,
+  verificationDeadlineMs: VERIFICATION_DEADLINE_MS,
+  cadenceGraceMs: HEARTBEAT_CADENCE_INTERVAL_MS,
+  anomalyLookbackMs: 15 * 60_000,
+  pausedReviewWindowMs: DAY_MS,
+  readTimeoutMs: 8_000,
+  roomReadConcurrency: 6,
+});
+
+const CADENCE_TASKS = Object.freeze([
+  { taskId: 'daily_proactive', title: 'Daily proactive scan', intervalMs: DAY_MS },
+  { taskId: 'weekly_dreaming', title: 'Weekly Dreaming', intervalMs: 7 * DAY_MS },
+]);
+
+const BOUNDED_NEXT_ACTIONS = Object.freeze({
+  roomBatchSweep: Object.freeze({
+    missed_trigger: 'inspect_room_batch_sweep_timer_and_lease',
+    failed: 'inspect_room_batch_sweep_errors_and_slow_rooms',
+    unreadable: 'verify_storage_connectivity_for_sweep_row',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+  schedulerFollowup: Object.freeze({
+    missed_trigger: 'audit_stalled_queued_blocked_and_followup_hooks',
+    failed: 'inspect_exhausted_followup_or_merge_reconciliation',
+    unreadable: 'verify_work_order_store_read_access',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+  verification: Object.freeze({
+    missed_trigger: 'audit_pending_and_expired_verification_leases',
+    failed: 'inspect_verifier_failure_without_bypassing_critic',
+    unreadable: 'verify_verification_ledger_read_access',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+  cadence: Object.freeze({
+    missed_trigger: 'audit_cadence_timer_and_authoritative_session',
+    failed: 'inspect_expired_cadence_lease_and_reservations',
+    unreadable: 'verify_cadence_session_read_access',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+});
+
+function parseMs(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : NaN;
+  if (typeof value !== 'string' || !value.trim()) return NaN;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function isoOrNull(ms) {
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+}
+
+function hashId(parts) {
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
+}
+
+function pickWorstState(states) {
+  let worst = PLANE_STATES.HEALTHY;
+  for (const state of states) {
+    if ((STATE_SEVERITY_RANK[state] ?? 0) > (STATE_SEVERITY_RANK[worst] ?? 0)) {
+      worst = state;
+    }
+  }
+  return worst;
+}
+
+function parsePausedPlanes(rawPaused, env = process.env) {
+  const paused = new Set();
+  const add = (value) => {
+    const clean = String(value || '').trim();
+    if (CONTROL_PLANES.includes(clean)) paused.add(clean);
+  };
+  if (typeof env?.HUB_FACTORY_PAUSED_PLANES === 'string') {
+    for (const part of env.HUB_FACTORY_PAUSED_PLANES.split(',')) add(part);
+  }
+  if (rawPaused instanceof Set || Array.isArray(rawPaused)) {
+    for (const item of rawPaused) add(item);
+  }
+  return paused;
+}
+
+function resolveAuthoritativeSuperMasterSession(sessions, memberId) {
+  return (Array.isArray(sessions) ? sessions : [])
+    .filter((s) => s && s.memberId === memberId && s.isSuperMaster
+      && !s.hidden && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      || String(a.sessionId || '').localeCompare(String(b.sessionId || '')))[0] || null;
+}
+
+function resolveUniqueOwner(members, sessions) {
+  const list = Array.isArray(members) ? members : [];
+  const ownerMember = list.find((m) => m && m.role === 'owner') || list[0] || { memberId: 'owner', role: 'owner' };
+  const ownerId = String(ownerMember.memberId || 'owner').trim() || 'owner';
+  const sm = resolveAuthoritativeSuperMasterSession(sessions, ownerId);
+  return {
+    owner: ownerId,
+    ownerSessionId: sm?.sessionId || null,
+  };
+}
+
+function isSupersededOrClosedOrder(order) {
+  return Boolean(
+    !order
+    || order.stoppedAt
+    || order.humanResolvedAt
+    || order.autoArchivedReason === 'superseded'
+    || order.status === 'stopped'
+    || order.status === 'archived'
+    || order.verificationStatus === 'stopped'
+    || order.supersededBy
+    || order.supersededByWorkOrderId
+    || order.supersededAt
+    || order.archivedAt
+    || order.cancelledAt
+    || order.revokedAt
+    || order.verificationStatus === 'superseded'
+    || order.status === 'cancelled'
+    || order.status === 'canceled',
+  );
+}
+
+function isOrderGoalCompleted(order) {
+  if (!order) return true;
+  if (isSupersededOrClosedOrder(order)) return true;
+  if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return true;
+  if (order.pendingHumanApproval === true || order.pendingApproval === true) return false;
+  if (hasPendingMergeReceipt(order)) return false;
+  if (order.verificationReworkPending === true) return false;
+  if (order.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return false;
+  if (['pending_delivery', 'pending_verification', 'preparing', 'verifying', LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE]
+    .includes(order.verificationStatus)) return false;
+  if (order.triageState === LEAD_TRIAGE) return false;
+  if (order.verificationStatus === 'verified') return true;
+  const isReadonlyReviewSettled = (order.taskType || order.configSnapshot?.taskType) === 'review'
+    && (order.executionMode || order.configSnapshot?.executionMode) === 'readonly'
+    && order.status === 'completed'
+    && !order.verificationStatus;
+  if (isReadonlyReviewSettled) return true;
+  return order.status === 'completed' && !order.dispatchedBySuperMasterSessionId && !order.verificationStatus;
+}
+
+async function readControlSlot(store) {
+  if (!store || typeof store.getProtocolProbe !== 'function') return null;
+  try {
+    const slot = await store.getProtocolProbe(METAMONITOR_CONTROL_KEY);
+    return slot?.value && typeof slot.value === 'object' ? slot.value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPersistedStateSlot(store) {
+  if (!store || typeof store.getProtocolProbe !== 'function') {
+    throw new Error('Metamonitor state storage adapter is unavailable.');
+  }
+  const slot = await store.getProtocolProbe(METAMONITOR_STATE_KEY);
+  return slot || null;
+}
+
+async function readRoomBatchSweepSnapshot(store) {
+  if (!store || typeof store !== 'object') {
+    throw new Error('Store instance is missing.');
+  }
+  if (typeof store.getRoomBatchSweepState === 'function') {
+    const raw = await store.getRoomBatchSweepState();
+    if (raw === null || raw === undefined) return { exists: false, notBeforeMs: 0, cursor: null, lastCompletedAtMs: NaN };
+    if (typeof raw !== 'object') throw new Error('Invalid roomBatchSweep state payload.');
+    return {
+      exists: Boolean(raw.exists ?? (parseMs(raw.notBefore ?? raw.notBeforeMs) > 0)),
+      notBeforeMs: parseMs(raw.notBefore ?? raw.notBeforeMs) || 0,
+      cursor: raw.cursor ?? null,
+      lastCompletedAtMs: parseMs(raw.lastCompletedAt ?? raw.lastSuccessAt),
+      lastError: raw.lastError ? redact(raw.lastError, 240) : '',
+    };
+  }
+  if (typeof store._getRoomBatchSweepEntity === 'function') {
+    const entity = await store._getRoomBatchSweepEntity();
+    if (!entity) return { exists: false, notBeforeMs: 0, cursor: null, lastCompletedAtMs: NaN };
+    const notBeforeMs = parseMs(entity.notBefore);
+    if (entity.notBefore !== undefined && !Number.isFinite(notBeforeMs)) {
+      throw new Error('Corrupt roomBatchSweep notBefore timestamp.');
+    }
+    let cursor = null;
+    if (entity.cursorJson !== undefined && entity.cursorJson !== null && entity.cursorJson !== '') {
+      cursor = JSON.parse(entity.cursorJson);
+    }
+    return {
+      exists: true,
+      notBeforeMs: notBeforeMs || 0,
+      cursor,
+      lastCompletedAtMs: parseMs(entity.timestamp),
+      lastError: '',
+    };
+  }
+  if (Object.hasOwn(store, 'roomBatchSweepNotBefore') || typeof store.claimRoomBatchSweep === 'function') {
+    const rawNotBefore = store.roomBatchSweepNotBefore;
+    if (rawNotBefore !== undefined && rawNotBefore !== null && !Number.isFinite(Number(rawNotBefore))) {
+      throw new Error('Corrupt in-memory roomBatchSweepNotBefore value.');
+    }
+    const notBeforeMs = Number(rawNotBefore || 0);
+    return {
+      exists: notBeforeMs > 0,
+      notBeforeMs,
+      cursor: store.roomBatchSweepCursor ?? null,
+      lastCompletedAtMs: NaN,
+      lastError: '',
+    };
+  }
+  throw new Error('Store does not expose an independent read path for roomBatchSweep.');
+}
+
+function evaluateExplicitHeartbeat(plane, heartbeat, nowMs, expectedIntervalMs, maxLagMs) {
+  if (!heartbeat || typeof heartbeat !== 'object') return null;
+  if (heartbeat.unreadable === true) {
+    return {
+      state: PLANE_STATES.UNREADABLE,
+      reason: redact(heartbeat.error || `${plane} heartbeat source is unreadable`, 240),
+      lastSuccessAt: isoOrNull(parseMs(heartbeat.lastSuccessAt)),
+      lagMs: null,
+    };
+  }
+  if (heartbeat.paused === true) {
+    return {
+      state: PLANE_STATES.PAUSED,
+      reason: redact(heartbeat.reason || `${plane} explicitly paused`, 240),
+      lastSuccessAt: isoOrNull(parseMs(heartbeat.lastSuccessAt)),
+      lagMs: null,
+    };
+  }
+  if (heartbeat.status === 'failed' || heartbeat.failed === true) {
+    return {
+      state: PLANE_STATES.FAILED,
+      reason: redact(heartbeat.error || heartbeat.reason || `${plane} reported failure`, 240),
+      lastSuccessAt: isoOrNull(parseMs(heartbeat.lastSuccessAt)),
+      lagMs: null,
+    };
+  }
+  const lastSuccessMs = parseMs(heartbeat.lastSuccessAt);
+  const stoppedAtMs = parseMs(heartbeat.stoppedAt);
+  if (heartbeat.stopped === true) {
+    const anchor = Number.isFinite(lastSuccessMs) ? lastSuccessMs : stoppedAtMs;
+    const lagMs = Number.isFinite(anchor) ? Math.max(0, nowMs - anchor) : null;
+    if (!Number.isFinite(anchor) || nowMs - anchor >= maxLagMs) {
+      return {
+        state: PLANE_STATES.MISSED_TRIGGER,
+        reason: redact(heartbeat.reason || `${plane} heartbeat stopped`, 240),
+        lastSuccessAt: isoOrNull(lastSuccessMs),
+        lagMs,
+      };
+    }
+  }
+  if (Number.isFinite(lastSuccessMs)) {
+    const expectedWindow = expectedIntervalMs + maxLagMs;
+    const lagMs = Math.max(0, nowMs - lastSuccessMs - expectedIntervalMs);
+    if (nowMs - lastSuccessMs > expectedWindow) {
+      return {
+        state: PLANE_STATES.MISSED_TRIGGER,
+        reason: `${plane} heartbeat stale beyond expected cadence`,
+        lastSuccessAt: isoOrNull(lastSuccessMs),
+        lagMs,
+      };
+    }
+  }
+  return null;
+}
+
+async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds }) {
+  const expectedIntervalMs = thresholds.roomSweepIntervalMs;
+  const maxLagMs = thresholds.roomSweepMaxLagMs;
+  const base = {
+    plane: 'roomBatchSweep',
+    expectedIntervalMs,
+    maxLagMs,
+    lastSuccessAt: null,
+    nextExpectedAt: null,
+    lagMs: null,
+    missedWindows: 0,
+    slowRoomFailures: [],
+    readError: null,
+  };
+
+  if (pausedPlanes.has('roomBatchSweep') || planeHeartbeat?.paused === true) {
+    let lastSuccessAt = isoOrNull(parseMs(planeHeartbeat?.lastSuccessAt));
+    try {
+      const snap = await readRoomBatchSweepSnapshot(store);
+      if (snap.notBeforeMs > 0) {
+        lastSuccessAt ||= isoOrNull(Math.min(nowMs, snap.notBeforeMs - expectedIntervalMs));
+      }
+    } catch { /* Best-effort metadata while explicitly paused. */ }
+    return {
+      ...base,
+      state: PLANE_STATES.PAUSED,
+      lastSuccessAt,
+      reason: redact(planeHeartbeat?.reason || 'roomBatchSweep control plane is explicitly paused.', 240),
+    };
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readRoomBatchSweepSnapshot(store);
+  } catch (error) {
+    return {
+      ...base,
+      state: PLANE_STATES.UNREADABLE,
+      readError: redact(error?.message || String(error), 240),
+      reason: 'Unable to read roomBatchSweep state from independent path.',
+    };
+  }
+
+  const hbOverride = evaluateExplicitHeartbeat('roomBatchSweep', planeHeartbeat, nowMs, expectedIntervalMs, maxLagMs);
+  if (hbOverride && hbOverride.state !== PLANE_STATES.HEALTHY) {
+    return {
+      ...base,
+      ...hbOverride,
+    };
+  }
+
+  const slowRooms = Array.isArray(snapshot.cursor?.slowRooms) ? snapshot.cursor.slowRooms : [];
+  const repeatedSlowRooms = slowRooms
+    .filter((entry) => entry && Number(entry.timeouts || 0) >= 3)
+    .slice(0, MAX_EVIDENCE_ITEMS)
+    .map((entry) => ({
+      roomId: redact(entry.roomId, 80),
+      stage: String(entry.stage || ''),
+      timeouts: Number(entry.timeouts || 0),
+    }));
+
+  const recentSweepFailureAnomalies = (Array.isArray(anomalies) ? anomalies : [])
+    .filter((a) => a && !String(a.source || '').startsWith('factory_metamonitor:')
+      && /roomBatch(?:Timeout)?Sweep|room\.reconciler/i.test(String(a.source || ''))
+      && parseMs(a.lastSeenAt) >= nowMs - thresholds.anomalyLookbackMs)
+    .slice(0, MAX_EVIDENCE_ITEMS);
+
+  if (!snapshot.exists || !snapshot.notBeforeMs) {
+    const hbSuccess = parseMs(planeHeartbeat?.lastSuccessAt);
+    if (Number.isFinite(hbSuccess) && nowMs - hbSuccess <= expectedIntervalMs + maxLagMs) {
+      return {
+        ...base,
+        state: PLANE_STATES.HEALTHY,
+        lastSuccessAt: isoOrNull(hbSuccess),
+        nextExpectedAt: isoOrNull(hbSuccess + expectedIntervalMs),
+        lagMs: Math.max(0, nowMs - hbSuccess - expectedIntervalMs),
+        reason: 'Healthy via explicit sweep receipt.',
+      };
+    }
+    return {
+      ...base,
+      state: PLANE_STATES.MISSED_TRIGGER,
+      reason: 'No roomBatchSweep heartbeat receipt has been recorded.',
+    };
+  }
+
+  const inActiveLease = snapshot.notBeforeMs > nowMs + expectedIntervalMs;
+  const inferredSuccessMs = Number.isFinite(snapshot.lastCompletedAtMs)
+    ? snapshot.lastCompletedAtMs
+    : (inActiveLease
+      ? snapshot.notBeforeMs - ROOM_SWEEP_LEASE_MS
+      : Math.min(nowMs, snapshot.notBeforeMs - expectedIntervalMs));
+  const lastSuccessAt = isoOrNull(Math.max(inferredSuccessMs, parseMs(planeHeartbeat?.lastSuccessAt) || 0));
+  const nextExpectedAt = isoOrNull(snapshot.notBeforeMs);
+  const lagMs = Math.max(0, nowMs - snapshot.notBeforeMs);
+  const missedWindows = lagMs > 0 ? Math.floor(lagMs / expectedIntervalMs) : 0;
+
+  if (snapshot.lastError || recentSweepFailureAnomalies.length > 0 || repeatedSlowRooms.length > 0) {
+    return {
+      ...base,
+      state: PLANE_STATES.FAILED,
+      lastSuccessAt,
+      nextExpectedAt,
+      lagMs,
+      missedWindows,
+      slowRoomFailures: repeatedSlowRooms,
+      reason: snapshot.lastError
+        || (repeatedSlowRooms.length > 0
+          ? `roomBatchSweep has ${repeatedSlowRooms.length} room(s) failing repeatedly.`
+          : 'roomBatchSweep recorded recent execution failure anomalies.'),
+    };
+  }
+
+  if (lagMs >= maxLagMs) {
+    return {
+      ...base,
+      state: PLANE_STATES.MISSED_TRIGGER,
+      lastSuccessAt,
+      nextExpectedAt,
+      lagMs,
+      missedWindows: Math.max(1, missedWindows),
+      reason: `roomBatchSweep missed expected ${Math.round(expectedIntervalMs / 1000)}s cadence by ${Math.round(lagMs / 1000)}s.`,
+    };
+  }
+
+  return {
+    ...base,
+    state: PLANE_STATES.HEALTHY,
+    lastSuccessAt,
+    nextExpectedAt,
+    lagMs,
+    missedWindows: 0,
+    reason: 'roomBatchSweep heartbeat is within expected cadence.',
+  };
+}
+
+function collectSemanticCompletionTimes(rec) {
+  if (!rec || typeof rec !== 'object') return [];
+  const raw = [
+    rec.verifiedAt,
+    rec.completedAt,
+    rec.finishedAt,
+    rec.stoppedAt,
+    rec.supersededAt,
+    rec.cancelledAt,
+    rec.releaseStatus?.merged?.verifiedAt,
+    rec.mergeState?.reconciliation?.confirmedAt,
+    rec.mergeState?.verifiedAt,
+    rec.mergeState?.mergedAt,
+    ...Object.values(rec.nodes || {}).flatMap((n) => (n ? [n.completedAt, n.finishedAt] : [])),
+    ...(Array.isArray(rec.appends) ? rec.appends.flatMap((a) => (a ? [a.completedAt, a.finishedAt] : [])) : []),
+    ...(Array.isArray(rec.triageHistory) ? rec.triageHistory.flatMap((h) => (h ? [h.completedAt, h.at] : [])) : []),
+    ...(Array.isArray(rec.verificationHistory)
+      ? rec.verificationHistory.flatMap((h) => (h ? [h.at, h.reviewedAt, h.createdAt] : [])) : []),
+  ];
+  return raw.map(parseMs).filter(Number.isFinite);
+}
+
+function latestDependencyTransitionMs(order, roomOrders, lastCheckMs) {
+  let anchor = Number.isFinite(lastCheckMs) ? lastCheckMs : 0;
+  const note = (value) => {
+    const ms = parseMs(value);
+    if (Number.isFinite(ms) && ms > anchor) anchor = ms;
+  };
+  const noteRecordTransition = (rec) => {
+    if (!rec) return;
+    const semantic = collectSemanticCompletionTimes(rec);
+    if (semantic.length > 0) {
+      note(Math.max(...semantic));
+    } else {
+      note(rec.dependencyState?.checkedAt);
+      note(rec.updatedAt);
+    }
+  };
+  const list = Array.isArray(roomOrders) ? roomOrders : [];
+  for (const dep of order.dependsOn || []) {
+    if (!dep) continue;
+    if (dep.kind === 'pr_merged') {
+      const merged = list.find((o) => (
+        o?.mergeState?.status === 'merged'
+        && Number(o.mergeState.prNumber) === Number(dep.prNumber)
+        && (!dep.repo || String(o.mergeState.repo || '').toLowerCase() === String(dep.repo).toLowerCase())
+      ));
+      if (merged) {
+        const mergeTimes = [
+          merged.releaseStatus?.merged?.verifiedAt,
+          merged.mergeState?.reconciliation?.confirmedAt,
+          merged.mergeState?.verifiedAt,
+          merged.mergeState?.mergedAt,
+        ].map(parseMs).filter(Number.isFinite);
+        if (mergeTimes.length > 0) note(Math.max(...mergeTimes));
+        else note(merged.updatedAt);
+      }
+      continue;
+    }
+    const prereq = list.find((o) => o?.workOrderId === dep.workOrderId);
+    noteRecordTransition(prereq);
+  }
+  const hasScope = Boolean(order.conflictScope);
+  const hasPaths = Array.isArray(order.conflictPaths) && order.conflictPaths.length > 0;
+  if (hasScope || hasPaths) {
+    for (const other of list) {
+      if (!other || other.workOrderId === order.workOrderId) continue;
+      const scopeMatch = hasScope && other.conflictScope === order.conflictScope;
+      const pathMatch = hasPaths && Array.isArray(other.conflictPaths) && other.conflictPaths.length > 0
+        && pathsOverlap(order.conflictPaths, other.conflictPaths);
+      if (scopeMatch || pathMatch) noteRecordTransition(other);
+    }
+  }
+  return anchor;
+}
+
+async function evaluateSchedulerFollowupPlane({
+  orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds,
+}) {
+  const expectedIntervalMs = thresholds.roomSweepIntervalMs;
+  const stallMs = thresholds.schedulerStallMs;
+  const base = {
+    plane: 'schedulerFollowup',
+    expectedIntervalMs,
+    maxLagMs: stallMs,
+    lastSuccessAt: null,
+    stalledQueuedBlocked: [],
+    stalledFollowups: [],
+    stalledMergeReconciliations: [],
+    stalledHandbacks: [],
+    failedItems: [],
+    readError: null,
+  };
+
+  if (pausedPlanes.has('schedulerFollowup') || planeHeartbeat?.paused === true) {
+    return {
+      ...base,
+      state: PLANE_STATES.PAUSED,
+      lastSuccessAt: isoOrNull(parseMs(planeHeartbeat?.lastSuccessAt)),
+      reason: redact(planeHeartbeat?.reason || 'schedulerFollowup control plane is explicitly paused.', 240),
+    };
+  }
+
+  if (readError) {
+    return {
+      ...base,
+      state: PLANE_STATES.UNREADABLE,
+      readError: redact(readError, 240),
+      reason: 'Unable to read work orders for scheduler/follow-up inspection.',
+    };
+  }
+
+  let latestSuccessMs = parseMs(planeHeartbeat?.lastSuccessAt) || 0;
+  const noteSuccess = (value) => {
+    const ms = parseMs(value);
+    if (Number.isFinite(ms) && ms > latestSuccessMs) latestSuccessMs = ms;
+  };
+
+  const stalledQueuedBlocked = [];
+  const stalledFollowups = [];
+  const stalledMergeReconciliations = [];
+  const stalledHandbacks = [];
+  const failedItems = [];
+
+  // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
+  const followupScopeCounts = new Map();
+  for (const candidate of orders) {
+    if (!candidate || isInternalWorkOrder(candidate) || isSupersededOrClosedOrder(candidate)) continue;
+    if (candidate.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(candidate.followupHook.status)) {
+      const key = batchScopeKeyOf(candidate, candidate.followupHook);
+      followupScopeCounts.set(key, (followupScopeCounts.get(key) || 0) + 1);
+    }
+  }
+
+  for (const order of orders) {
+    if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
+    const roomOrders = ordersByRoom.get(order.roomId) || [order];
+
+    // Track last observed healthy progression across scheduler & follow-up signals.
+    if (order.followupHook?.disposedAt) noteSuccess(order.followupHook.disposedAt);
+    if (order.followupHook?.enqueuedAt) noteSuccess(order.followupHook.enqueuedAt);
+    if (order.mergeState?.status === 'merged') {
+      noteSuccess(order.releaseStatus?.merged?.verifiedAt
+        || order.mergeState.reconciliation?.confirmedAt
+        || order.mergeState.verifiedAt
+        || order.mergeState.mergedAt);
+    }
+    if (order.dependencyState?.checkedAt) noteSuccess(order.dependencyState.checkedAt);
+    if (order.status === 'running' || order.status === 'completed') noteSuccess(order.startedAt || order.updatedAt);
+
+    // 1. queued_blocked dependency promotion check
+    if (order.status === 'queued_blocked') {
+      let depEval = null;
+      try {
+        depEval = await evaluateWorkOrderDependencies(order, {
+          roomOrders,
+          prReader: async (repo, prNumber) => {
+            const matched = roomOrders.find((o) => (
+              o?.mergeState?.status === 'merged'
+              && Number(o.mergeState.prNumber) === Number(prNumber)
+              && (!repo || String(o.mergeState.repo || '').toLowerCase() === String(repo).toLowerCase())
+            ));
+            if (matched) return { state: 'merged', merged: true };
+            return { unavailable: true };
+          },
+        });
+      } catch {
+        depEval = null;
+      }
+      const lastCheckMs = parseMs(order.dependencyState?.checkedAt) || parseMs(order.updatedAt) || parseMs(order.createdAt);
+      const ageMs = Number.isFinite(lastCheckMs) ? Math.max(0, nowMs - lastCheckMs) : Infinity;
+      const transitionMs = latestDependencyTransitionMs(order, roomOrders, lastCheckMs);
+      const effectiveAgeMs = transitionMs > 0 ? Math.max(0, nowMs - transitionMs) : ageMs;
+      if (depEval?.state === 'ready' && effectiveAgeMs >= stallMs) {
+        stalledQueuedBlocked.push({
+          roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_ready_not_promoted', ageMs: effectiveAgeMs,
+        });
+      } else if (depEval?.state === 'permanently_blocked'
+        && order.dependencyState?.status !== 'permanently_blocked'
+        && effectiveAgeMs >= stallMs) {
+        stalledQueuedBlocked.push({
+          roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_permanently_blocked_not_surfaced', ageMs: effectiveAgeMs,
+        });
+      } else if (!order.dependencyState?.checkedAt && ageMs >= stallMs) {
+        stalledQueuedBlocked.push({
+          roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_never_checked', ageMs,
+        });
+      }
+    }
+
+    // 2. Follow-up hook inspection
+    const hook = order.followupHook;
+    if (hook && typeof hook === 'object') {
+      if (hook.status === 'blocked' && Number(hook.wakeAttempts || 0) >= Number(hook.maxWakeAttempts || 3)) {
+        failedItems.push({
+          kind: 'followup_wake_exhausted',
+          roomId: order.roomId,
+          workOrderId: order.workOrderId,
+          reason: redact(hook.wakeReason || 'Follow-up wake attempts exhausted', 160),
+        });
+      } else if (!TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) {
+        if (hook.status === 'wake_pending') {
+          const backoffUntil = Number(hook.fallbackBackoffUntil || 0);
+          if (!shouldDeferFollowup(order, nowMs, hook) && !(backoffUntil > nowMs)) {
+            const scopeSize = followupScopeCounts.get(batchScopeKeyOf(order, hook)) || 1;
+            const wakeAnchor = Number(hook.wakeQueuedAtMs || 0)
+              || parseMs(hook.updatedAt) || parseMs(hook.registeredAt);
+            const isCoalescedWindow = !isUrgentFollowupTrigger(order, hook)
+              && (hook.wakeOnTerminal === true || scopeSize >= 2);
+            const baseDue = Number.isFinite(wakeAnchor)
+              ? (isCoalescedWindow ? wakeAnchor + FOLLOWUP_BATCH_WINDOW_MS : wakeAnchor)
+              : NaN;
+            const dueMs = Math.max(Number.isFinite(baseDue) ? baseDue : 0, backoffUntil);
+            if (dueMs > 0 && nowMs - dueMs >= stallMs) {
+              stalledFollowups.push({
+                roomId: order.roomId, workOrderId: order.workOrderId, hookStatus: hook.status, lagMs: nowMs - dueMs,
+              });
+            }
+          }
+        } else if (hook.status === 'enqueued' || (hook.status === 'received' && !hook.disposedAt)) {
+          if (!shouldDeferFollowup(order, nowMs, hook)) {
+            const scopeSize = followupScopeCounts.get(batchScopeKeyOf(order, hook)) || 1;
+            const explicitCooldown = parseMs(hook.redeliveryCooldownUntil);
+            const isCoalesced = hook.wakeOnTerminal === true || Number.isFinite(explicitCooldown) || scopeSize >= 2;
+            let dueMs = NaN;
+            if (isCoalesced) {
+              // Match workOrderFollowupBatch.js: redeliveryCooldownUntil is authoritative and not extended by receivedAt.
+              const baseAnchor = parseMs(hook.enqueuedAt) || parseMs(hook.receivedAt) || parseMs(hook.updatedAt);
+              dueMs = Number.isFinite(explicitCooldown)
+                ? explicitCooldown
+                : (Number.isFinite(baseAnchor) ? baseAnchor + FOLLOWUP_REDELIVERY_COOLDOWN_MS : NaN);
+            } else {
+              const anchor = hook.status === 'enqueued'
+                ? (parseMs(hook.enqueuedAt) || parseMs(hook.updatedAt))
+                : (parseMs(hook.receivedAt) || parseMs(hook.updatedAt));
+              dueMs = Number.isFinite(anchor) ? anchor + thresholds.followupDispositionStallMs : NaN;
+            }
+            if (Number.isFinite(dueMs) && nowMs - dueMs >= stallMs) {
+              stalledFollowups.push({
+                roomId: order.roomId, workOrderId: order.workOrderId, hookStatus: hook.status, lagMs: nowMs - dueMs,
+              });
+            }
+          }
+        } else if (hook.status === 'registered') {
+          const triggered = evaluateAuthoritativeTrigger(order, hook, nowMs);
+          if (triggered && !triggered.cancel) {
+            const triggerCandidates = [
+              ...collectSemanticCompletionTimes(order),
+              ...[
+                hook.registeredAt,
+                order.humanApprovedAt,
+                order.lastTriagedAt,
+                order.triageParentHandbackAt,
+                Number(order.triageParentHandbackLeaseUntil || 0) > 0 ? Number(order.triageParentHandbackLeaseUntil) : NaN,
+                ...(['triage_incomplete_handback', 'blocked_handback'].includes(triggered.trigger) ? [order.updatedAt] : []),
+              ].map(parseMs).filter(Number.isFinite),
+            ];
+            const anchor = triggerCandidates.length > 0
+              ? Math.max(...triggerCandidates)
+              : parseMs(order.updatedAt);
+            if (Number.isFinite(anchor) && nowMs - anchor >= stallMs) {
+              stalledFollowups.push({
+                roomId: order.roomId, workOrderId: order.workOrderId, hookStatus: 'registered_missed_trigger', lagMs: nowMs - anchor,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Merge receipt reconciliation inspection
+    if (hasPendingMergeReceipt(order)) {
+      const merge = order.mergeState;
+      if (merge.reconciliation?.exhaustedAt) {
+        failedItems.push({
+          kind: 'merge_reconciliation_exhausted',
+          roomId: order.roomId,
+          workOrderId: order.workOrderId,
+          reason: redact(merge.reconciliation.reason || 'Merge receipt reconciliation exhausted', 160),
+        });
+      } else {
+        const dueMs = (merge.status === 'merging' || merge.code === 'MERGE_DISPATCH_UNCONFIRMED')
+          ? parseMs(merge.leaseUntil)
+          : (parseMs(merge.reconciliation?.nextCheckAt) || parseMs(merge.failedAt) || parseMs(merge.dispatchedAt));
+        if (Number.isFinite(dueMs) && nowMs - dueMs >= stallMs) {
+          stalledMergeReconciliations.push({
+            roomId: order.roomId, workOrderId: order.workOrderId, mergeStatus: merge.status, lagMs: nowMs - dueMs,
+          });
+        }
+      }
+    }
+
+    // 4. Triage / host-restart handback inspection
+    if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasHumanBoundary(order) && order.handoffRecovery?.exhaustedAt) {
+      failedItems.push({
+        kind: 'handoff_recovery_exhausted',
+        roomId: order.roomId,
+        workOrderId: order.workOrderId,
+        reason: redact(order.triageReason || 'Parent handback recovery exhausted', 160),
+      });
+    } else if (order.triageState === LEAD_TRIAGE && !hasHumanBoundary(order)) {
+      const attempt = triageWakeOrdinal(order) || 1;
+      const delivered = Number(order.triageDeliveredAttempt || 0) >= attempt;
+      if (delivered) {
+        // Active triage investigation runs up to TRIAGE_DEADLINE_MS (15m) after delivery.
+        const triageAnchor = parseMs(order.lastTriagedAt || order.updatedAt);
+        const deadlineMs = parseMs(order.triageDeadlineAt)
+          || (Number.isFinite(triageAnchor) ? triageAnchor + TRIAGE_DEADLINE_MS : NaN);
+        if (Number.isFinite(deadlineMs) && nowMs - deadlineMs >= stallMs) {
+          stalledHandbacks.push({
+            roomId: order.roomId, workOrderId: order.workOrderId, status: LEAD_TRIAGE, lagMs: nowMs - deadlineMs,
+          });
+        }
+      } else {
+        const leaseMs = Number(order.triageWakeLeaseUntil || 0);
+        const anchor = leaseMs > 0 ? leaseMs : parseMs(order.lastTriagedAt || order.updatedAt);
+        if (Number.isFinite(anchor) && nowMs - anchor >= stallMs) {
+          stalledHandbacks.push({
+            roomId: order.roomId, workOrderId: order.workOrderId, status: LEAD_TRIAGE, lagMs: nowMs - anchor,
+          });
+        }
+      }
+    } else if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasHumanBoundary(order)) {
+      // Only flag incomplete handbacks that still need a parent handback and are due for retry.
+      if (needsLeadTriageHandback(order) && isLeadTriageHandbackRetryDue(order, nowMs)) {
+        const anchor = Math.max(
+          parseMs(order.triageParentHandbackLeaseUntil) || 0,
+          parseMs(order.handoffRecovery?.nextRetryAt) || 0,
+          parseMs(order.handoffRecovery?.reservedAt) || 0,
+          parseMs(order.handoffRecovery?.lastFailedAt) || 0,
+          parseMs(order.lastTriagedAt) || 0,
+          parseMs(order.updatedAt) || 0,
+        );
+        if (anchor > 0 && nowMs - anchor >= stallMs) {
+          stalledHandbacks.push({
+            roomId: order.roomId, workOrderId: order.workOrderId, status: LEAD_TRIAGE_INCOMPLETE, lagMs: nowMs - anchor,
+          });
+        }
+      }
+    }
+  }
+
+  const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
+  const lastSuccessAt = isoOrNull(latestSuccessMs);
+  const summary = {
+    ...base,
+    lastSuccessAt,
+    stalledQueuedBlocked: stalledQueuedBlocked.slice(0, MAX_EVIDENCE_ITEMS),
+    stalledFollowups: stalledFollowups.slice(0, MAX_EVIDENCE_ITEMS),
+    stalledMergeReconciliations: stalledMergeReconciliations.slice(0, MAX_EVIDENCE_ITEMS),
+    stalledHandbacks: stalledHandbacks.slice(0, MAX_EVIDENCE_ITEMS),
+    failedItems: failedItems.slice(0, MAX_EVIDENCE_ITEMS),
+  };
+
+  if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
+    return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
+  }
+  if (failedItems.length > 0) {
+    return {
+      ...summary,
+      state: PLANE_STATES.FAILED,
+      reason: `schedulerFollowup detected ${failedItems.length} exhausted recovery/reconciliation item(s).`,
+    };
+  }
+  const totalStalled = stalledQueuedBlocked.length + stalledFollowups.length
+    + stalledMergeReconciliations.length + stalledHandbacks.length;
+  if (totalStalled > 0 || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
+    return {
+      ...summary,
+      state: PLANE_STATES.MISSED_TRIGGER,
+      reason: totalStalled > 0
+        ? `schedulerFollowup has ${totalStalled} overdue item(s) not advanced within SLA.`
+        : hbOverride.reason,
+      lagMs: hbOverride?.lagMs ?? Math.max(
+        0,
+        ...stalledQueuedBlocked.map((i) => i.ageMs || 0),
+        ...stalledFollowups.map((i) => i.lagMs || 0),
+        ...stalledMergeReconciliations.map((i) => i.lagMs || 0),
+        ...stalledHandbacks.map((i) => i.lagMs || 0),
+      ),
+    };
+  }
+
+  return {
+    ...summary,
+    state: PLANE_STATES.HEALTHY,
+    lagMs: 0,
+    reason: 'All queued_blocked, follow-up, merge reconciliation and handback pipelines are progressing within SLA.',
+  };
+}
+
+function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds }) {
+  const expectedIntervalMs = thresholds.roomSweepIntervalMs;
+  const stallMs = thresholds.verificationStallMs;
+  const base = {
+    plane: 'verification',
+    expectedIntervalMs,
+    maxLagMs: stallMs,
+    lastSuccessAt: null,
+    stalledPending: [],
+    expiredLeases: [],
+    stalledReworks: [],
+    failedVerifiers: [],
+    readError: null,
+  };
+
+  if (pausedPlanes.has('verification') || planeHeartbeat?.paused === true) {
+    return {
+      ...base,
+      state: PLANE_STATES.PAUSED,
+      lastSuccessAt: isoOrNull(parseMs(planeHeartbeat?.lastSuccessAt)),
+      reason: redact(planeHeartbeat?.reason || 'verification control plane is explicitly paused.', 240),
+    };
+  }
+
+  if (readError) {
+    return {
+      ...base,
+      state: PLANE_STATES.UNREADABLE,
+      readError: redact(readError, 240),
+      reason: 'Unable to read work orders for verification plane inspection.',
+    };
+  }
+
+  let latestSuccessMs = parseMs(planeHeartbeat?.lastSuccessAt) || 0;
+  const noteSuccess = (value) => {
+    const ms = parseMs(value);
+    if (Number.isFinite(ms) && ms > latestSuccessMs) latestSuccessMs = ms;
+  };
+
+  const stalledPending = [];
+  const expiredLeases = [];
+  const stalledReworks = [];
+  const failedVerifiers = [];
+
+  for (const order of orders) {
+    if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
+
+    if (order.verifiedAt) noteSuccess(order.verifiedAt);
+    for (const h of order.verificationHistory || []) {
+      if (h?.verdict) noteSuccess(h.at || h.reviewedAt || h.createdAt);
+    }
+
+    const activeExec = ['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)
+      || (order.appends || []).some((a) => a && ['running', 'queued'].includes(a.status));
+
+    // Pending verification not picked up on a finished order (skip queued_blocked orders waiting on dependencies).
+    // Active serial verification keeps verificationStatus='pending_verification' with a 30m verificationSerial.deadlineAt.
+    if (!activeExec && ['pending_delivery', 'pending_verification'].includes(order.verificationStatus)) {
+      const serial = order.verificationStatus === 'pending_verification' ? order.verificationSerial : null;
+      const serialDeadlineMs = serial && serial.deliveryKey === serialDeliveryParts(order).join(':')
+        ? parseMs(serial.deadlineAt)
+        : NaN;
+      if (Number.isFinite(serialDeadlineMs)) {
+        if (nowMs - serialDeadlineMs >= stallMs) {
+          expiredLeases.push({
+            roomId: order.roomId,
+            workOrderId: order.workOrderId,
+            verificationStatus: 'pending_verification_serial',
+            lagMs: nowMs - serialDeadlineMs,
+          });
+        }
+      } else {
+        const anchor = parseMs(order.completedAt || order.updatedAt || order.createdAt);
+        if (Number.isFinite(anchor) && nowMs - anchor >= stallMs) {
+          stalledPending.push({
+            roomId: order.roomId, workOrderId: order.workOrderId, verificationStatus: order.verificationStatus, lagMs: nowMs - anchor,
+          });
+        }
+      }
+    }
+
+    // Preparing uses the 2m preparation lease (verificationLeaseUntil);
+    // verifying uses the 30m verification deadline (verificationDeadlineAt), matching superMasterVerifier.js.
+    if (order.verificationStatus === 'preparing') {
+      const startedMs = parseMs(order.verificationStartedAt || order.verificationDispatchedAt || order.updatedAt);
+      const prepLeaseMs = parseMs(order.verificationLeaseUntil)
+        || (Number.isFinite(startedMs) ? startedMs + VERIFICATION_PREP_LEASE_MS : NaN);
+      if (Number.isFinite(prepLeaseMs) && nowMs - prepLeaseMs >= stallMs) {
+        expiredLeases.push({
+          roomId: order.roomId, workOrderId: order.workOrderId, verificationStatus: 'preparing', lagMs: nowMs - prepLeaseMs,
+        });
+      }
+    } else if (order.verificationStatus === 'verifying') {
+      const startedMs = parseMs(order.verificationStartedAt || order.verificationDispatchedAt || order.updatedAt);
+      const deadlineMs = parseMs(order.verificationDeadlineAt)
+        || (Number.isFinite(startedMs) ? startedMs + thresholds.verificationDeadlineMs : NaN);
+      if (Number.isFinite(deadlineMs) && nowMs - deadlineMs >= stallMs) {
+        expiredLeases.push({
+          roomId: order.roomId, workOrderId: order.workOrderId, verificationStatus: 'verifying', lagMs: nowMs - deadlineMs,
+        });
+      }
+    }
+
+    // Pending rework or escalation alert not flushed within SLA
+    if (order.verificationReworkPending === true || (order.verificationAlertPending === true && order.verificationStatus === 'escalated')) {
+      const anchor = parseMs(order.updatedAt || order.verificationCompletedAt);
+      if (Number.isFinite(anchor) && nowMs - anchor >= stallMs) {
+        stalledReworks.push({
+          roomId: order.roomId,
+          workOrderId: order.workOrderId,
+          pending: order.verificationReworkPending ? 'rework_dispatch' : 'escalation_alert',
+          lagMs: nowMs - anchor,
+        });
+      }
+    }
+
+    if (order.verificationStatus === 'failed' || order.verificationStatus === 'error') {
+      failedVerifiers.push({
+        roomId: order.roomId,
+        workOrderId: order.workOrderId,
+        reason: redact(order.verificationEvidence || order.error || 'Verification runtime failed', 160),
+      });
+    }
+  }
+
+  const recentVerifierAnomalies = (Array.isArray(anomalies) ? anomalies : [])
+    .filter((a) => a && !String(a.source || '').startsWith('factory_metamonitor:')
+      && /verifier|verification_runtime/i.test(String(a.source || ''))
+      && a.severity === 'critical'
+      && parseMs(a.lastSeenAt) >= nowMs - thresholds.anomalyLookbackMs)
+    .slice(0, MAX_EVIDENCE_ITEMS);
+
+  const hbOverride = evaluateExplicitHeartbeat('verification', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
+  const summary = {
+    ...base,
+    lastSuccessAt: isoOrNull(latestSuccessMs),
+    stalledPending: stalledPending.slice(0, MAX_EVIDENCE_ITEMS),
+    expiredLeases: expiredLeases.slice(0, MAX_EVIDENCE_ITEMS),
+    stalledReworks: stalledReworks.slice(0, MAX_EVIDENCE_ITEMS),
+    failedVerifiers: failedVerifiers.slice(0, MAX_EVIDENCE_ITEMS),
+  };
+
+  if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
+    return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
+  }
+  if (failedVerifiers.length > 0 || recentVerifierAnomalies.length > 0) {
+    return {
+      ...summary,
+      state: PLANE_STATES.FAILED,
+      reason: `verification control plane recorded ${failedVerifiers.length + recentVerifierAnomalies.length} verifier runtime failure(s).`,
+    };
+  }
+  const totalStalled = stalledPending.length + expiredLeases.length + stalledReworks.length;
+  if (totalStalled > 0 || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
+    return {
+      ...summary,
+      state: PLANE_STATES.MISSED_TRIGGER,
+      reason: totalStalled > 0
+        ? `verification control plane has ${totalStalled} stalled pending/verifying/rework item(s).`
+        : hbOverride.reason,
+      lagMs: hbOverride?.lagMs ?? Math.max(
+        0,
+        ...stalledPending.map((i) => i.lagMs || 0),
+        ...expiredLeases.map((i) => i.lagMs || 0),
+        ...stalledReworks.map((i) => i.lagMs || 0),
+      ),
+    };
+  }
+
+  return {
+    ...summary,
+    state: PLANE_STATES.HEALTHY,
+    lagMs: 0,
+    reason: 'Isolated verification and rework pipelines are operating within SLA.',
+  };
+}
+
+function evaluateCadencePlane({ sessions, members, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds }) {
+  const graceMs = thresholds.cadenceGraceMs;
+  const base = {
+    plane: 'cadence',
+    expectedIntervalMs: DAY_MS,
+    maxLagMs: graceMs,
+    lastSuccessAt: null,
+    tasks: [],
+    readError: null,
+  };
+
+  if (pausedPlanes.has('cadence') || planeHeartbeat?.paused === true) {
+    return {
+      ...base,
+      state: PLANE_STATES.PAUSED,
+      lastSuccessAt: isoOrNull(parseMs(planeHeartbeat?.lastSuccessAt)),
+      reason: redact(planeHeartbeat?.reason || 'cadence control plane is explicitly paused.', 240),
+    };
+  }
+
+  if (readError) {
+    return {
+      ...base,
+      state: PLANE_STATES.UNREADABLE,
+      readError: redact(readError, 240),
+      reason: 'Unable to read Super Master sessions for cadence inspection.',
+    };
+  }
+
+  const hbOverride = evaluateExplicitHeartbeat('cadence', planeHeartbeat, nowMs, DAY_MS, graceMs);
+  if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
+    return { ...base, state: hbOverride.state, lastSuccessAt: hbOverride.lastSuccessAt, reason: hbOverride.reason };
+  }
+
+  const taskEvaluations = [];
+  let latestSuccessMs = parseMs(planeHeartbeat?.lastSuccessAt) || 0;
+  let ownerSessionCount = 0;
+
+  for (const member of members) {
+    const ownerSession = resolveAuthoritativeSuperMasterSession(sessions, member.memberId);
+    if (!ownerSession) continue;
+    ownerSessionCount += 1;
+    const cadenceState = ownerSession.superMasterCadence || {};
+    const actions = Object.values(cadenceState.actions || {});
+
+    for (const def of CADENCE_TASKS) {
+      const task = { enabled: true, ...(cadenceState.tasks?.[def.taskId] || {}) };
+      const lastSuccessMs = parseMs(task.lastSuccessAt);
+      if (Number.isFinite(lastSuccessMs) && lastSuccessMs > latestSuccessMs) latestSuccessMs = lastSuccessMs;
+      const nextDueMs = Number.isFinite(lastSuccessMs) ? lastSuccessMs + def.intervalMs : NaN;
+      const leaseUntilMs = parseMs(task.leaseUntil);
+      const staleReservation = actions.some((record) => (
+        record && !record.doneAt
+        && (record.taskId || (record.finding?.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId
+        && Number.isFinite(parseMs(record.leaseUntil))
+        && nowMs - parseMs(record.leaseUntil) >= graceMs
+      ));
+
+      let state = PLANE_STATES.HEALTHY;
+      let reason = 'Cadence task is within expected schedule.';
+      let lagMs = 0;
+
+      if (task.enabled === false) {
+        state = PLANE_STATES.PAUSED;
+        reason = `${def.taskId} switch is explicitly disabled.`;
+      } else if (task.claimToken && Number.isFinite(leaseUntilMs)) {
+        if (leaseUntilMs > nowMs) {
+          state = PLANE_STATES.HEALTHY;
+          reason = `${def.taskId} is actively executing under valid claim lease.`;
+        } else if (nowMs - leaseUntilMs >= graceMs) {
+          state = PLANE_STATES.FAILED;
+          lagMs = nowMs - leaseUntilMs;
+          reason = `${def.taskId} lease expired without completion.`;
+        } else {
+          state = PLANE_STATES.HEALTHY;
+          reason = `${def.taskId} claim lease recently ended within grace window.`;
+        }
+      } else if (staleReservation) {
+        state = PLANE_STATES.FAILED;
+        reason = `${def.taskId} has unresolved expired action reservation(s).`;
+      } else if (Number.isFinite(nextDueMs)) {
+        lagMs = Math.max(0, nowMs - nextDueMs);
+        if (lagMs >= graceMs) {
+          state = PLANE_STATES.MISSED_TRIGGER;
+          reason = `${def.taskId} missed expected trigger window by ${Math.round(lagMs / 1000)}s.`;
+        }
+      } else {
+        const createdMs = parseMs(ownerSession.createdAt);
+        const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : Infinity;
+        if (ageMs >= graceMs) {
+          state = PLANE_STATES.MISSED_TRIGGER;
+          lagMs = Number.isFinite(ageMs) ? ageMs : null;
+          reason = `${def.taskId} has never recorded a successful cadence receipt.`;
+        }
+      }
+
+      taskEvaluations.push({
+        memberId: member.memberId,
+        ownerSessionId: ownerSession.sessionId,
+        taskId: def.taskId,
+        intervalMs: def.intervalMs,
+        enabled: task.enabled !== false,
+        state,
+        lastSuccessAt: isoOrNull(lastSuccessMs),
+        nextDueAt: isoOrNull(nextDueMs),
+        lagMs,
+        reason,
+      });
+    }
+  }
+
+  if (ownerSessionCount === 0) {
+    return {
+      ...base,
+      state: PLANE_STATES.MISSED_TRIGGER,
+      lastSuccessAt: isoOrNull(latestSuccessMs),
+      reason: 'No authoritative Super Master session exists to run cadence tasks.',
+    };
+  }
+
+  const taskStates = taskEvaluations.map((t) => t.state);
+  let planeState = pickWorstState(taskStates);
+  if (hbOverride?.state === PLANE_STATES.MISSED_TRIGGER && planeState === PLANE_STATES.HEALTHY) {
+    planeState = PLANE_STATES.MISSED_TRIGGER;
+  }
+  const worstTask = taskEvaluations.find((t) => t.state === planeState) || taskEvaluations[0];
+
+  return {
+    ...base,
+    state: planeState,
+    lastSuccessAt: isoOrNull(latestSuccessMs),
+    lagMs: hbOverride?.lagMs ?? Math.max(0, ...taskEvaluations.map((t) => Number(t.lagMs) || 0)),
+    tasks: taskEvaluations.slice(0, 12),
+    reason: planeState === PLANE_STATES.HEALTHY
+      ? 'All enabled daily_proactive and weekly_dreaming cadence tasks are on schedule.'
+      : (worstTask?.reason || hbOverride?.reason || 'Cadence control plane is not healthy.'),
+  };
+}
+
+function resolveIncompleteGoalAccountability(order, roomSession, nowMs) {
+  const owner = String(
+    order.ownerMemberId
+    || order.followupHook?.ownerMemberId
+    || roomSession?.memberId
+    || order.createdBy?.memberId
+    || order.dispatchedBySuperMasterSessionId
+    || '',
+  ).trim();
+
+  const isL3Gated = Boolean(
+    order.pendingHumanApproval === true
+    || order.pendingApproval === true
+    || order.escalationMeta?.blockerCategory === 'l3_human_approval',
+  );
+
+  let nextAction = '';
+  let deadlineMs = NaN;
+
+  if (isL3Gated) {
+    nextAction = 'await_l3_human_approval';
+    deadlineMs = parseMs(order.humanApprovalDeadlineAt || order.deadlineAt)
+      || ((parseMs(order.updatedAt || order.createdAt) || nowMs) + DAY_MS);
+  } else if (hasPendingMergeReceipt(order)) {
+    nextAction = 'reconcile_merge_receipt';
+    deadlineMs = parseMs(order.mergeState?.reconciliation?.deadlineAt || order.mergeState?.leaseUntil)
+      || (nowMs + P0_FIRST_ACTION_SLA_MS);
+  } else if (order.status === 'queued_blocked') {
+    nextAction = 'promote_queued_blocked';
+    deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.dependencyState?.checkedAt || order.updatedAt || order.createdAt) || nowMs) + P0_FIRST_ACTION_SLA_MS);
+  } else if (order.verificationReworkPending === true) {
+    nextAction = 'dispatch_bounded_rework';
+    deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.updatedAt) || nowMs) + P0_FIRST_ACTION_SLA_MS);
+  } else if (['pending_delivery', 'pending_verification'].includes(order.verificationStatus)) {
+    const serial = order.verificationStatus === 'pending_verification' ? order.verificationSerial : null;
+    const serialDeadlineMs = serial && serial.deliveryKey === serialDeliveryParts(order).join(':')
+      ? parseMs(serial.deadlineAt)
+      : NaN;
+    nextAction = Number.isFinite(serialDeadlineMs) ? 'reconcile_verification_run' : 'dispatch_isolated_verification';
+    deadlineMs = Number.isFinite(serialDeadlineMs)
+      ? serialDeadlineMs
+      : (parseMs(order.deadlineAt) || ((parseMs(order.updatedAt) || nowMs) + P0_FIRST_ACTION_SLA_MS));
+  } else if (order.verificationStatus === 'preparing') {
+    nextAction = 'reconcile_verification_run';
+    deadlineMs = parseMs(order.verificationLeaseUntil || order.deadlineAt)
+      || ((parseMs(order.verificationStartedAt || order.updatedAt) || nowMs) + VERIFICATION_PREP_LEASE_MS);
+  } else if (order.verificationStatus === 'verifying') {
+    nextAction = 'reconcile_verification_run';
+    deadlineMs = parseMs(order.verificationDeadlineAt || order.deadlineAt)
+      || ((parseMs(order.verificationStartedAt || order.updatedAt) || nowMs) + VERIFICATION_DEADLINE_MS);
+  } else if (order.triageState === LEAD_TRIAGE || order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+    nextAction = 'recover_triage_or_host_restart';
+    deadlineMs = Number(order.triageWakeLeaseUntil || 0)
+      || Number(order.triageParentHandbackLeaseUntil || 0)
+      || parseMs(order.triageDeadlineAt || order.deadlineAt)
+      || ((parseMs(order.lastTriagedAt || order.updatedAt) || nowMs) + TRIAGE_DEADLINE_MS);
+  } else if (order.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) {
+    nextAction = 'wake_and_dispose_followup';
+    deadlineMs = Number(order.followupHook.wakeLeaseUntil || 0)
+      || ((Number(order.followupHook.wakeQueuedAtMs || 0) || parseMs(order.followupHook.updatedAt) || nowMs) + P0_FIRST_ACTION_SLA_MS);
+  } else if (['running', 'queued', 'retrying'].includes(order.status)) {
+    nextAction = 'reconcile_active_execution';
+    deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.startedAt || order.updatedAt || order.createdAt) || nowMs) + 10 * 60_000);
+  } else if (hasHumanBoundary(order)) {
+    nextAction = 'await_human_boundary_decision';
+    deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.updatedAt || order.createdAt) || nowMs) + DAY_MS);
+  }
+
+  // Explicitly respect missing ownership or missing bounded nextAction on malformed/orphaned blocked orders.
+  const explicitlyUnowned = order.unownedBlocked === true || !owner;
+  const effectiveOwner = explicitlyUnowned ? '' : owner;
+  const effectiveNextAction = explicitlyUnowned ? '' : nextAction;
+  const deadlineAt = (explicitlyUnowned || !effectiveNextAction) ? null : isoOrNull(deadlineMs);
+  const covered = Boolean(effectiveOwner && deadlineAt && effectiveNextAction);
+  const blocked = order.status === 'blocked' || order.status === 'queued_blocked'
+    || order.verificationStatus === 'escalated' || isL3Gated || hasHumanBoundary(order);
+
+  return {
+    roomId: order.roomId,
+    workOrderId: order.workOrderId,
+    status: order.status || 'unknown',
+    verificationStatus: order.verificationStatus || '',
+    owner: effectiveOwner || null,
+    deadlineAt,
+    nextAction: effectiveNextAction || null,
+    isL3Gated,
+    blocked,
+    covered,
+  };
+}
+
+function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, thresholds) {
+  const nowIso = new Date(nowMs).toISOString();
+  const prevActive = new Map();
+  for (const item of Array.isArray(existingAlerts?.active) ? existingAlerts.active : []) {
+    if (item && CONTROL_PLANES.includes(item.plane)) prevActive.set(item.plane, item);
+  }
+  const resolved = Array.isArray(existingAlerts?.resolved) ? [...existingAlerts.resolved] : [];
+  const active = [];
+  const openedAlerts = [];
+  let deduplicatedCount = 0;
+
+  for (const planeId of CONTROL_PLANES) {
+    const planeReport = planes[planeId];
+    const prior = prevActive.get(planeId) || null;
+    if (!planeReport || planeReport.state === PLANE_STATES.HEALTHY) {
+      if (prior) {
+        resolved.unshift({
+          ...prior,
+          status: 'resolved',
+          resolvedAt: nowIso,
+        });
+      }
+      continue;
+    }
+
+    const dedupeKey = `plane:${planeId}:${planeReport.state}`;
+    const isPaused = planeReport.state === PLANE_STATES.PAUSED;
+    const severity = isPaused ? 'P2' : 'P0';
+    const nextAction = BOUNDED_NEXT_ACTIONS[planeId]?.[planeReport.state] || 'inspect_control_plane_readonly';
+
+    if (prior && prior.dedupeKey === dedupeKey && prior.status === 'open') {
+      deduplicatedCount += 1;
+      active.push({
+        ...prior,
+        lastSeenAt: nowIso,
+        occurrences: Number(prior.occurrences || 1) + 1,
+        reason: redact(planeReport.reason || prior.reason, 240),
+        lagMs: planeReport.lagMs ?? prior.lagMs ?? null,
+      });
+      continue;
+    }
+
+    if (prior) {
+      resolved.unshift({
+        ...prior,
+        status: 'superseded',
+        resolvedAt: nowIso,
+      });
+    }
+
+    const deadlineAt = isPaused
+      ? new Date(nowMs + thresholds.pausedReviewWindowMs).toISOString()
+      : new Date(nowMs + P0_FIRST_ACTION_SLA_MS).toISOString();
+    const alert = {
+      alertId: `fm_${hashId([planeId, planeReport.state, nowIso])}`,
+      dedupeKey,
+      plane: planeId,
+      state: planeReport.state,
+      severity,
+      status: 'open',
+      owner: ownerInfo.owner,
+      ownerSessionId: ownerInfo.ownerSessionId,
+      deadlineAt,
+      nextAction,
+      autoActionSuppressed: isPaused || planeReport.state === PLANE_STATES.UNREADABLE,
+      readOnly: true,
+      publishTriggered: false,
+      firstSeenAt: nowIso,
+      lastSeenAt: nowIso,
+      firstActionRecordedAt: nowIso,
+      occurrences: 1,
+      reason: redact(planeReport.reason || `${planeId} reported ${planeReport.state}`, 240),
+      lagMs: planeReport.lagMs ?? null,
+    };
+    active.push(alert);
+    openedAlerts.push(alert);
+  }
+
+  return {
+    active,
+    resolved: resolved.slice(0, MAX_RESOLVED_ALERTS),
+    openedAlerts,
+    deduplicatedCount,
+  };
+}
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 6, items.length));
+  const results = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) return;
+      results[idx] = await mapper(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
+/**
+ * Pure read-only evaluation of all four control planes from independent read paths.
+ * Guarantees: zero store writes, zero model calls, zero publish/merge/dispatch side effects.
+ */
+async function evaluateFactoryHealth({
+  store,
+  members = null,
+  nowMs = Date.now(),
+  env = process.env,
+  pausedPlanes = null,
+  planeHeartbeats = null,
+  thresholds: thresholdOverrides = null,
+  existingState = null,
+} = {}) {
+  if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
+  const thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
+  const resolvedMembers = Array.isArray(members) && members.length > 0 ? members : loadMembers(env);
+  const readSignal = typeof AbortSignal?.timeout === 'function'
+    ? AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000))
+    : undefined;
+
+  const controlSlot = await readControlSlot(store);
+  const pausedSet = parsePausedPlanes(
+    [...(pausedPlanes || []), ...(controlSlot?.pausedPlanes || [])],
+    env,
+  );
+  const mergedHeartbeats = {
+    ...(controlSlot?.planeHeartbeats || {}),
+    ...(planeHeartbeats || {}),
+  };
+
+  let persistedState = existingState;
+  let stateReadError = null;
+  if (!persistedState && store && typeof store.getProtocolProbe === 'function') {
+    try {
+      persistedState = (await readPersistedStateSlot(store))?.value || null;
+    } catch (error) {
+      stateReadError = redact(error?.message || String(error), 240);
+    }
+  }
+
+  // Independent read-only snapshot of sessions, work orders, hosts, and anomalies.
+  let sessions = [];
+  let sessionsReadError = null;
+  let orders = [];
+  let ordersReadError = null;
+  const ordersByRoom = new Map();
+  const sessionById = new Map();
+  let anomalies = [];
+
+  try {
+    if (!store || typeof store.listSessionsForMember !== 'function') {
+      throw new Error('Store does not expose listSessionsForMember.');
+    }
+    sessions = await store.listSessionsForMember('', true, { abortSignal: readSignal });
+    for (const s of sessions) {
+      if (s?.sessionId) sessionById.set(s.sessionId, s);
+    }
+  } catch (error) {
+    sessionsReadError = redact(error?.message || String(error), 240);
+    ordersReadError = sessionsReadError;
+  }
+
+  if (!sessionsReadError) {
+    try {
+      if (typeof store.listWorkOrders !== 'function') {
+        throw new Error('Store does not expose listWorkOrders.');
+      }
+      const ownerRooms = sessions.filter((s) => s && !s.archivedAt && (
+        s.kind === 'room' || (s.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))
+      ));
+      const lists = await mapWithConcurrency(ownerRooms, thresholds.roomReadConcurrency, async (room) => ({
+        roomId: room.sessionId,
+        list: await store.listWorkOrders(room.sessionId, 200, { includeAll: true, abortSignal: readSignal }),
+      }));
+      for (const { roomId, list } of lists) {
+        const normalized = (Array.isArray(list) ? list : []).map((wo) => ({ ...wo, roomId: wo.roomId || roomId }));
+        ordersByRoom.set(roomId, normalized);
+        for (const wo of normalized) orders.push(wo);
+      }
+    } catch (error) {
+      ordersReadError = redact(error?.message || String(error), 240);
+    }
+  }
+
+  try {
+    if (store && typeof store.listAnomalies === 'function') {
+      anomalies = await store.listAnomalies();
+    }
+  } catch {
+    anomalies = [];
+  }
+
+  const [roomBatchSweep, schedulerFollowup] = await Promise.all([
+    evaluateRoomBatchSweepPlane({
+      store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds,
+    }),
+    evaluateSchedulerFollowupPlane({
+      orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds,
+    }),
+  ]);
+  const verification = evaluateVerificationPlane({
+    orders, readError: ordersReadError, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.verification, thresholds,
+  });
+  const cadence = evaluateCadencePlane({
+    sessions, members: resolvedMembers, readError: sessionsReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.cadence, thresholds,
+  });
+
+  const planes = { roomBatchSweep, schedulerFollowup, verification, cadence };
+  const overallStatus = pickWorstState([
+    ...CONTROL_PLANES.map((id) => planes[id].state),
+    ...(stateReadError ? [PLANE_STATES.UNREADABLE] : []),
+  ]);
+  const ownerInfo = resolveUniqueOwner(resolvedMembers, sessions);
+  const alertsResult = buildAlertsSnapshot(planes, persistedState?.alerts, ownerInfo, nowMs, thresholds);
+
+  // Incomplete-goal effective responsibility coverage audit.
+  const incompleteItems = [];
+  if (!ordersReadError) {
+    for (const order of orders) {
+      if (!order || isInternalWorkOrder(order) || isOrderGoalCompleted(order)) continue;
+      incompleteItems.push(resolveIncompleteGoalAccountability(order, sessionById.get(order.roomId), nowMs));
+    }
+  }
+  const coveredCount = incompleteItems.filter((item) => item.covered).length;
+  const unownedBlockedCount = incompleteItems.filter((item) => item.blocked && !item.covered).length;
+  const l3GatedCount = incompleteItems.filter((item) => item.isL3Gated).length;
+  const coveragePct = ordersReadError
+    ? null
+    : (incompleteItems.length === 0 ? 100 : Math.round((coveredCount / incompleteItems.length) * 10000) / 100);
+
+  return {
+    ok: overallStatus === PLANE_STATES.HEALTHY,
+    overallStatus,
+    checkedAt: new Date(nowMs).toISOString(),
+    readOnly: true,
+    modelCalls: 0,
+    sideEffectsDispatched: 0,
+    publishTriggered: false,
+    owner: ownerInfo.owner,
+    ownerSessionId: ownerInfo.ownerSessionId,
+    planes,
+    alerts: alertsResult.active,
+    resolvedAlerts: alertsResult.resolved,
+    openedAlerts: alertsResult.openedAlerts,
+    deduplicatedAlerts: alertsResult.deduplicatedCount,
+    incompleteGoals: {
+      readable: !ordersReadError,
+      covered: coveredCount,
+      total: incompleteItems.length,
+      coveragePct,
+      unownedBlockedCount,
+      l3GatedCount,
+      items: incompleteItems.slice(0, 32),
+    },
+    sla: {
+      p0DetectionSlaMs: P0_DETECTION_SLA_MS,
+      p0FirstActionSlaMs: P0_FIRST_ACTION_SLA_MS,
+      metamonitorIntervalMs: METAMONITOR_INTERVAL_MS,
+      activeP0Count: alertsResult.active.filter((a) => a.severity === 'P0').length,
+      activePausedCount: alertsResult.active.filter((a) => a.state === PLANE_STATES.PAUSED).length,
+    },
+    heartbeat: persistedState ? {
+      lastCheckedAt: persistedState.lastCheckedAt || null,
+      checkCount: Number(persistedState.checkCount || 0),
+      persistedOverallStatus: persistedState.overallStatus || null,
+    } : null,
+    ...(stateReadError ? { stateReadError } : {}),
+  };
+}
+
+function compactStateForStorage(snapshot, priorState) {
+  const compactAlert = (alert) => ({
+    alertId: alert.alertId,
+    dedupeKey: alert.dedupeKey,
+    plane: alert.plane,
+    state: alert.state,
+    severity: alert.severity,
+    status: alert.status,
+    owner: alert.owner,
+    ownerSessionId: alert.ownerSessionId || null,
+    deadlineAt: alert.deadlineAt || null,
+    nextAction: alert.nextAction,
+    autoActionSuppressed: Boolean(alert.autoActionSuppressed),
+    readOnly: true,
+    publishTriggered: false,
+    firstSeenAt: alert.firstSeenAt,
+    lastSeenAt: alert.lastSeenAt,
+    firstActionRecordedAt: alert.firstActionRecordedAt || alert.firstSeenAt,
+    ...(alert.resolvedAt ? { resolvedAt: alert.resolvedAt } : {}),
+    occurrences: Number(alert.occurrences || 1),
+    reason: redact(alert.reason || '', 200),
+    lagMs: alert.lagMs ?? null,
+  });
+
+  const payload = {
+    version: 1,
+    lastCheckedAt: snapshot.checkedAt,
+    checkCount: Number(priorState?.checkCount || 0) + 1,
+    overallStatus: snapshot.overallStatus,
+    ok: snapshot.ok,
+    owner: snapshot.owner,
+    planeStates: Object.fromEntries(CONTROL_PLANES.map((id) => [id, {
+      state: snapshot.planes[id].state,
+      lastSuccessAt: snapshot.planes[id].lastSuccessAt,
+      lagMs: snapshot.planes[id].lagMs ?? null,
+    }])),
+    alerts: {
+      active: snapshot.alerts.map(compactAlert),
+      resolved: snapshot.resolvedAlerts.slice(0, MAX_RESOLVED_ALERTS).map(compactAlert),
+    },
+  };
+
+  while (Buffer.byteLength(JSON.stringify(payload)) > MAX_STATE_BYTES && payload.alerts.resolved.length > 0) {
+    payload.alerts.resolved.pop();
+  }
+  if (Buffer.byteLength(JSON.stringify(payload)) > MAX_STATE_BYTES) {
+    throw new Error('Factory metamonitor state exceeds bounded 24000-byte storage budget.');
+  }
+  return payload;
+}
+
+/**
+ * Executes an independent metamonitor check and persists ONLY the metamonitor's
+ * own heartbeat & deduplicated alert ledger. Strictly read-only toward business
+ * control planes: zero model calls, zero publish/deploy/merge/dispatch side effects.
+ */
+async function runFactoryMetamonitor({
+  store,
+  members = null,
+  nowMs = Date.now(),
+  env = process.env,
+  pausedPlanes = null,
+  planeHeartbeats = null,
+  thresholds = null,
+  persist = true,
+  recordAnomalies = true,
+} = {}) {
+  if (!persist) {
+    return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
+  }
+
+  let savedSnapshot = null;
+  let persisted = false;
+  let persistError = null;
+
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
+    let slot = null;
+    try {
+      slot = await readPersistedStateSlot(store);
+    } catch (error) {
+      persistError = redact(error?.message || String(error), 240);
+      savedSnapshot = await evaluateFactoryHealth({
+        store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: null,
+      });
+      break;
+    }
+
+    const snapshot = await evaluateFactoryHealth({
+      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null,
+    });
+    const nextState = compactStateForStorage(snapshot, slot?.value || null);
+    try {
+      const ok = await store.saveProtocolProbe(METAMONITOR_STATE_KEY, slot?.etag, nextState);
+      if (ok) {
+        persisted = true;
+        savedSnapshot = {
+          ...snapshot,
+          heartbeat: {
+            lastCheckedAt: nextState.lastCheckedAt,
+            checkCount: nextState.checkCount,
+            persistedOverallStatus: nextState.overallStatus,
+          },
+        };
+        break;
+      }
+    } catch (error) {
+      persistError = redact(error?.message || String(error), 240);
+      savedSnapshot = snapshot;
+      break;
+    }
+  }
+
+  if (!savedSnapshot) {
+    savedSnapshot = await evaluateFactoryHealth({
+      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds,
+    });
+    persistError ||= 'Concurrent metamonitor state update exceeded CAS retries.';
+  }
+
+  // Emit deduplicated silent_degradation telemetry ONLY when a P0 alert first opens.
+  if (persisted && recordAnomalies && typeof store?.recordAnomaly === 'function') {
+    for (const alert of savedSnapshot.openedAlerts || []) {
+      if (alert.severity !== 'P0') continue;
+      await recordAnomaly(store, {
+        category: 'silent_degradation',
+        severity: 'critical',
+        source: `factory_metamonitor:${alert.plane}`,
+        memberId: alert.owner,
+        message: `Factory control plane ${alert.plane} reported ${alert.state}`,
+        sample: {
+          alertId: alert.alertId,
+          plane: alert.plane,
+          state: alert.state,
+          owner: alert.owner,
+          ownerSessionId: alert.ownerSessionId || null,
+          deadlineAt: alert.deadlineAt,
+          nextAction: alert.nextAction,
+          reason: alert.reason,
+        },
+      });
+    }
+  }
+
+  return {
+    ...savedSnapshot,
+    persisted,
+    ...(persistError ? { persistError } : {}),
+  };
+}
+
+/**
+ * Independent liveness check of the metamonitor itself from persisted heartbeat.
+ */
+async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {}) {
+  try {
+    const slot = await readPersistedStateSlot(store);
+    const state = slot?.value || null;
+    if (!state || !state.lastCheckedAt) {
+      return {
+        ok: false,
+        metamonitorStatus: PLANE_STATES.MISSED_TRIGGER,
+        stale: true,
+        lastCheckedAt: null,
+        ageMs: null,
+        expectedIntervalMs: METAMONITOR_INTERVAL_MS,
+        staleThresholdMs: METAMONITOR_STALE_MS,
+        checkCount: 0,
+        overallStatus: PLANE_STATES.MISSED_TRIGGER,
+        planeStates: null,
+        activeAlertCount: 0,
+        alerts: [],
+      };
+    }
+    const lastMs = parseMs(state.lastCheckedAt);
+    const ageMs = Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) : Infinity;
+    const stale = !Number.isFinite(lastMs) || ageMs > METAMONITOR_STALE_MS;
+    const metamonitorStatus = stale ? PLANE_STATES.MISSED_TRIGGER : PLANE_STATES.HEALTHY;
+    const overallStatus = stale ? PLANE_STATES.MISSED_TRIGGER : (state.overallStatus || PLANE_STATES.UNREADABLE);
+    return {
+      ok: !stale && overallStatus === PLANE_STATES.HEALTHY,
+      metamonitorStatus,
+      stale,
+      lastCheckedAt: state.lastCheckedAt,
+      ageMs: Number.isFinite(ageMs) ? ageMs : null,
+      expectedIntervalMs: METAMONITOR_INTERVAL_MS,
+      staleThresholdMs: METAMONITOR_STALE_MS,
+      checkCount: Number(state.checkCount || 0),
+      overallStatus,
+      planeStates: state.planeStates || null,
+      activeAlertCount: Array.isArray(state.alerts?.active) ? state.alerts.active.length : 0,
+      alerts: Array.isArray(state.alerts?.active) ? state.alerts.active : [],
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      metamonitorStatus: PLANE_STATES.UNREADABLE,
+      stale: true,
+      lastCheckedAt: null,
+      ageMs: null,
+      expectedIntervalMs: METAMONITOR_INTERVAL_MS,
+      staleThresholdMs: METAMONITOR_STALE_MS,
+      checkCount: 0,
+      overallStatus: PLANE_STATES.UNREADABLE,
+      planeStates: null,
+      activeAlertCount: 0,
+      alerts: [],
+      readError: redact(error?.message || String(error), 240),
+    };
+  }
+}
+
+module.exports = {
+  CONTROL_PLANES,
+  PLANE_STATES,
+  METAMONITOR_STATE_KEY,
+  METAMONITOR_CONTROL_KEY,
+  P0_DETECTION_SLA_MS,
+  P0_FIRST_ACTION_SLA_MS,
+  METAMONITOR_INTERVAL_MS,
+  METAMONITOR_STALE_MS,
+  DEFAULT_THRESHOLDS,
+  BOUNDED_NEXT_ACTIONS,
+  evaluateFactoryHealth,
+  runFactoryMetamonitor,
+  readFactoryMetamonitorHeartbeat,
+  readRoomBatchSweepSnapshot,
+};
