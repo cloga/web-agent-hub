@@ -3,6 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -218,6 +221,69 @@ test('long original and append callbacks persist exact-SHA evidence for Stage-1 
   }
 });
 
+test('real bridge receipts pass Stage-1 for primary and append deliveries during a rolling update', async (t) => {
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'wah-evidence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [adapterType, storeFactory] of [['copilot-cli', () => new MemoryStore()], ['dsh', createAzureStore]]) {
+    for (const legacy of [true, false]) {
+      await t.test(`${adapterType}: ${legacy ? 'legacy' : 'bound'} envelope`, async (t) => {
+        const store = storeFactory();
+        const complete = await startEvidenceOrder(store);
+        for (const [turnId, headSha] of [['original', 'a'.repeat(40)], ['followup', 'b'.repeat(40)]]) {
+          await t.test(turnId, async () => {
+            const isAppend = turnId === 'followup';
+            if (isAppend) await store.mutateWorkOrder('room', 'evidence', () => ({
+              patch: { appends: [{
+                appendId: 'followup', status: 'running', turnId, targetHostId: 'worker', execSessionId: 'execution',
+              }] },
+            }));
+            const evidence = prReady(headSha);
+            const receipts = [];
+            const bridge = new WebAgentHubBridge({
+              hubUrl: 'https://hub.example', hostId: 'worker', hostToken: 'fixture', adapterType, workspacesBaseRoot: root,
+              runner: { runTurn: async () => ({
+                text: isAppend ? JSON.stringify(evidence, null, 2) : `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\``,
+              }) },
+              fetchImpl: async (url, init) => {
+                if (String(url).endsWith('/messages')) receipts.push(JSON.parse(init.body));
+                return { ok: true, status: 201, json: async () => ({}) };
+              },
+              logger: { info() {}, warn() {}, error() {} },
+            });
+            bridge.publishToSession = () => {};
+            await bridge._runTurn({
+              v: '1.0', type: 'turn.start', sessionId: 'execution', turnId, hostId: 'worker',
+              payload: {
+                prompt: 'Deliver the PR.', reportFailureToHub: true,
+                ...(isAppend ? { workOrderAppendId: 'followup' } : {}),
+                ...(legacy ? {} : { workOrderId: 'evidence', workOrderRoomId: 'room' }),
+                member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+              },
+            });
+            assert.equal(receipts.length, 1);
+            const [receipt] = receipts;
+            assert.equal(receipt.role, 'assistant');
+            const order = await complete(turnId, { status: undefined, ...receipt });
+            const precheck = runStage1DeterministicPrecheck(order);
+            assert.equal(precheck.passed, true, precheck.blockers.join('\n'));
+            assert.equal(precheck.headSha, headSha);
+            assert.deepEqual(isAppend ? order.appends[0].deliveryEvidence : order.deliveryEvidence, evidence);
+            if (legacy) {
+              assert.equal(receipt.status, undefined);
+              assert.equal(receipt.deliveryState, undefined);
+            } else {
+              assert.equal(receipt.status, 'completed');
+              assert.equal(receipt.deliveryState, 'has_result');
+              assert.equal(receipt.deliveryBinding.workOrderId, 'evidence');
+            }
+          });
+        }
+      });
+    }
+  }
+});
+
 test('append receipt crash replay preserves direct Stage-1 delivery evidence on both stores', async (t) => {
   const success = { ...prReady(), tests: { passed: true } };
   const failure = { ...success, tests: { passed: false } };
@@ -228,6 +294,7 @@ test('append receipt crash replay preserves direct Stage-1 delivery evidence on 
       ['result conflict', { content: fence(success), result: fence(failure) }, null, false],
       ['explicit failure', { content: fence(prReady()), deliveryEvidence: failure }, failure, false],
       ['explicit success', { content: 'Rework complete.', deliveryEvidence: success }, success, true],
+      ['legacy completion', { status: undefined, content: fence(success) }, success, true],
       ['result success with large message', {
         status: undefined, deliveryState: 'has_result', content: 'Rework complete.\n'.repeat(22_000), result: fence(success),
       }, success, true],
@@ -427,6 +494,17 @@ test('original and append callbacks do not persist PR evidence for unsuccessful 
     { result: `${'long reply\n'.repeat(250)}[work_order_blocked]` },
     { content: 'Implementation notes\n[Work_Order_Blocked]' },
     { deliveryEvidence: { ...evidence, headSha: 'bad-sha' } },
+    ...[
+      { role: undefined }, { role: 'system' }, { timedOut: true },
+      { error: 'execution error' }, { executionError: 'execution error' },
+      { status: 'in_progress' }, { executionState: { phase: 'in_flight' } }, { executionState: 'in_flight' },
+      { content: `\`\`\`json\n${JSON.stringify(evidence)}\n\`\`\`\n[WORK_ORDER_BLOCKED]` },
+      { content: JSON.stringify({ ...evidence, prUrl: 'https://github.com/cloga/other/pull/145', repo: 'cloga/other' }) },
+      { content: JSON.stringify({ ...evidence, headSha: 'bad-sha' }) },
+      { deliveryBinding: { workOrderId: 'another-order' } },
+      { deliveryBinding: { sessionId: 'another-execution' } },
+      { deliveryEvidence: { ...evidence, checkRuns: [{ ...evidence.checkRuns[0], conclusion: 'failure' }] } },
+    ].map((fields) => ({ status: undefined, deliveryEvidence: undefined, content: JSON.stringify(evidence), ...fields })),
   ]) {
     const store = new MemoryStore();
     const complete = await startEvidenceOrder(store, { append: true });
@@ -436,6 +514,33 @@ test('original and append callbacks do not persist PR evidence for unsuccessful 
     const afterAppend = await complete('followup', fields);
     assert.notEqual(afterAppend.appends[0].status, 'running');
     assert.equal(afterAppend.appends[0].deliveryEvidence ?? null, null);
+    assert.equal(runStage1DeterministicPrecheck(afterAppend).passed, false);
+  }
+});
+
+test('bound legacy waits and receipts missing the exact turn cannot supply Stage-1 evidence', async () => {
+  for (const append of [false, true]) {
+    const store = new MemoryStore();
+    const complete = await startEvidenceOrder(store, { append });
+    if (append) await complete('original', { content: 'Initial delivery.' });
+    const turnId = append ? 'followup' : 'original';
+    const content = JSON.stringify(prReady());
+    for (const mismatchedTurnId of ['unbound-turn', undefined]) {
+      const order = await complete(turnId, { turnId: mismatchedTurnId, status: undefined, content });
+      assert.equal(order.deliveryEvidence ?? null, null);
+      assert.equal(order.appends[0]?.deliveryEvidence ?? null, null);
+    }
+    const waitStore = new MemoryStore();
+    const send = await startEvidenceOrder(waitStore, { append });
+    if (append) await send('original', { content: 'Initial delivery.' });
+    const waiting = await send(turnId, {
+      status: undefined, content, deliveryState: 'in_flight',
+      backgroundWait: { kind: 'ci', ref: 'fixture-check', status: 'in_progress' },
+    });
+    assert.equal(append ? waiting.appends[0].status : waiting.nodes.worker.status, 'running');
+    assert.equal(waiting.deliveryEvidence ?? null, null);
+    assert.equal(waiting.appends[0]?.deliveryEvidence ?? null, null);
+    assert.equal(runStage1DeterministicPrecheck(waiting).inFlight, true);
   }
 });
 

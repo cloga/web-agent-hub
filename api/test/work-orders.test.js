@@ -1451,6 +1451,9 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
     assert.equal(wo.status, 'running');
     assert.equal(wo.configSnapshot.executionMode, 'hitl');
     const execSessionId = wo.nodes['slave-ok'].execSessionId;
+    const primaryEnvelope = (await store.getPendingTurn('slave-ok', wo.nodes['slave-ok'].turnId)).envelope;
+    assert.equal(primaryEnvelope.payload.workOrderId, wo.workOrderId);
+    assert.equal(primaryEnvelope.payload.workOrderRoomId, roomId);
 
     // 5. Append while running -> queued (does not interrupt), and duplicate triggers idempotency
     const humanAppendMsg = await store.appendMessage(roomId, {
@@ -1492,6 +1495,9 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
     assert.equal(append1Res.jsonBody.route, 'queue');
     assert.equal(Boolean(append1Res.jsonBody.deduplicated), false);
     assert.equal(append1Res.jsonBody.append.status, 'queued');
+    const appendEnvelope = (await store.getPendingTurn('slave-ok', append1Res.jsonBody.append.turnId)).envelope;
+    assert.equal(appendEnvelope.payload.workOrderId, wo.workOrderId);
+    assert.equal(appendEnvelope.payload.workOrderAppendId, append1Res.jsonBody.append.appendId);
 
     // 5c. Duplicate append with same idempotencyKey -> deduplicated
     const append1Dup = await handleAppendWorkOrder(

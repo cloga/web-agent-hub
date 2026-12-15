@@ -5007,6 +5007,7 @@ export class WebAgentHubBridge {
       await this._persistMessageWithRetry(sessionId, {
         turnId,
         role: 'assistant',
+        ...(deliveryFields.deliveryState === 'has_result' ? { status: 'completed' } : {}),
         content: finalText,
         attachments: outputAttachments,
         durationMs,

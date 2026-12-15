@@ -371,6 +371,17 @@ Missing or unverified state blocks the ask, without implying a host login
 failure. Host and runtime policy still apply. The DSH runner does not support a
 scoped MCP target and continues to reject that request.
 
+### Super Master work-order delivery evidence
+
+Primary and appended work-order turns carry the work-order ID. On completion,
+both adapters post `status: completed` and `deliveryState: has_result`. The Hub
+also accepts a standalone `pr_ready` JSON object or a fenced JSON block in an
+older worker's final assistant receipt without those markers, but only for the
+authenticated host's exact work-order execution session and turn. Blocked,
+failed, timed-out, waiting, or conflicting receipts cannot supply evidence.
+Stage-1 still checks the bound repository and required CI runs for the exact PR
+head SHA before pre-merge review.
+
 ### Super Master escalation and self-healing (2026-12-12)
 
 Strict verification now gates explicit `escalated` requests for Super Master

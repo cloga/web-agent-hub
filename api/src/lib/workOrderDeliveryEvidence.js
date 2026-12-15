@@ -12,7 +12,7 @@ const sha = (value) => typeof value === 'string' && value.length === 40 && /^[a-
 const hasValue = (value) => value != null && value !== '';
 const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || value.status === 'pr_ready');
 
-function parseFencedJson(body) {
+function parseEvidenceJson(body) {
   let quoted = false;
   // Unicode line breaks are fence separators, but literal characters in JSON strings must survive.
   const json = body.replace(/\\[\s\S]|"|[\u2028\u2029]/g, (token) => {
@@ -27,10 +27,19 @@ function parseFencedJson(body) {
   }
 }
 
-function fencedEvidence(sources) {
+function textEvidence(sources) {
   const evidence = [];
   let jsonFences = 0;
   for (const source of sources) {
+    const trimmed = source.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      if (trimmed.length > MAX_JSON_FENCE_CHARS) return null;
+      const parsed = parseEvidenceJson(trimmed);
+      if (isObject(parsed)) {
+        if (isPrReady(parsed)) evidence.push(parsed);
+        continue;
+      }
+    }
     let start = 0;
     let delimiter = '';
     let fenceLength = 0;
@@ -80,7 +89,7 @@ function fencedEvidence(sources) {
       } else if (delimiter && marker === delimiter && length >= fenceLength && !source.slice(cursor, lineEnd).trim()) {
         if (jsonStart >= 0) {
           if (lineStart - jsonStart > MAX_JSON_FENCE_CHARS) return null;
-          const parsed = parseFencedJson(source.slice(jsonStart, lineStart));
+          const parsed = parseEvidenceJson(source.slice(jsonStart, lineStart));
           if (isPrReady(parsed)) evidence.push(parsed);
         }
         delimiter = '';
@@ -120,25 +129,36 @@ function normalizeEvidence(value, boundRepo) {
   };
 }
 
-function extractWorkOrderDeliveryEvidence(receipt, order) {
+function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId, allowLegacyCompletion = false }) {
   const phases = [receipt.deliveryState, receipt.executionState?.phase];
-  // The shared bridge sends has_result on successful work-order turns without a status field.
   const completed = receipt.status === 'completed' || (receipt.status == null && phases.includes('has_result'));
-  if (!completed || receipt.role === 'system' || receipt.timedOut === true
+  // Older bridges POST the final assistant text without either completion marker.
+  const legacyCompletion = allowLegacyCompletion && receipt.status == null
+    && receipt.deliveryState == null && receipt.executionState == null;
+  if (!sessionId || !turnId || receipt.turnId !== turnId || receipt.role !== 'assistant'
+    || (!completed && !legacyCompletion) || (receipt.timedOut != null && receipt.timedOut !== false)
     || hasValue(receipt.error) || hasValue(receipt.executionError)
+    || hasValue(receipt.backgroundWait) || receipt.workOrderWait === true
     || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
+  const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
+  const binding = receipt.deliveryBinding;
+  if (binding != null && (!isObject(binding) || [
+    ['workOrderId', order.workOrderId], ['roomId', order.roomId], ['sessionId', sessionId], ['turnId', turnId],
+  ].some(([key, expected]) => hasValue(binding[key]) && binding[key] !== expected))) return null;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
   if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
-  const fenced = fencedEvidence(sources);
-  if (!fenced) return null;
-  const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
+  const fromText = textEvidence(sources);
+  if (!fromText || (legacyCompletion && (!boundRepo || !fromText.length))) return null;
   const candidates = [
     ...(receipt.deliveryEvidence == null ? [] : [receipt.deliveryEvidence]),
-    ...fenced,
+    ...fromText,
   ].map((value) => normalizeEvidence(value, boundRepo));
   const [first] = candidates;
-  if (!first || candidates.some((next) => !next || next.repo !== first.repo
-    || next.prNumber !== first.prNumber || next.headSha !== first.headSha)) return null;
+  if (!first || (hasValue(binding?.repo) && normalized(binding.repo) !== first.repo)
+    || (hasValue(binding?.prNumber) && binding.prNumber !== first.prNumber)
+    || (hasValue(binding?.headSha) && sha(binding.headSha) !== first.headSha)
+    || candidates.some((next) => !next || next.repo !== first.repo
+      || next.prNumber !== first.prNumber || next.headSha !== first.headSha)) return null;
 
   const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
   const checkRuns = new Map();

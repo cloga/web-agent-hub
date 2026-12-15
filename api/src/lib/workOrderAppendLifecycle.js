@@ -78,13 +78,15 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     ...(prior || persisted || {
       ...message,
       deliveryEvidenceResolved: true,
-      deliveryEvidence: readAppendOutcome(message, rawReceipt, order).deliveryEvidence,
+      deliveryEvidence: readAppendOutcome(message, rawReceipt, order, {
+        sessionId, turnId: append.turnId, allowLegacyCompletion: true,
+      }).deliveryEvidence,
     }),
     messageId: receiptId,
   }, { insertOnly: true });
 }
 
-function readAppendOutcome(message, rawReceipt, order) {
+function readAppendOutcome(message, rawReceipt, order, binding) {
   const content = String(message.content || '');
   const failed = message.role === 'system' || ['failed', 'cancelled', 'stopped'].includes(message.status);
   const blocked = failed ? null : detectBlockedWorkOrderReply(content, message.status);
@@ -93,7 +95,7 @@ function readAppendOutcome(message, rawReceipt, order) {
   if (status === 'completed' && (message.status == null || message.status === 'completed') && !message.executionError) {
     // Trust only the stored resolution, including null; older receipts still need extraction.
     deliveryEvidence = message.deliveryEvidenceResolved === true
-      ? message.deliveryEvidence ?? null : extractWorkOrderDeliveryEvidence(rawReceipt, order);
+      ? message.deliveryEvidence ?? null : extractWorkOrderDeliveryEvidence(rawReceipt, order, binding);
   }
   return {
     status,
@@ -158,7 +160,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
     ...(trustedState.reason === 'background_wait_deadline_exceeded'
       ? { executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' } : {}),
   } : message;
-  const outcome = readAppendOutcome(effectiveMessage, rawReceipt, order);
+  const outcome = readAppendOutcome(effectiveMessage, rawReceipt, order, { sessionId, turnId: targetAppend.turnId });
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
   appends[index] = {

@@ -2235,7 +2235,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
           : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
         const deliveryEvidence = resolvedNodeStatus === WORK_ORDER_NODE_STATUSES.COMPLETED && !resolvedNodeError
-          ? extractWorkOrderDeliveryEvidence(body, latest) : null;
+          ? extractWorkOrderDeliveryEvidence(body, latest, {
+            sessionId, turnId: node.turnId, allowLegacyCompletion: !persistedMessage,
+          }) : null;
         const nextNode = {
           ...node,
           status: legacyPromotion
@@ -4728,6 +4730,7 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
+          workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -5310,6 +5313,8 @@ async function createWorkOrder(request, { automaticActor = null, store = getStor
         autoApprove: executionMode === 'autopilot',
         ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
         reportFailureToHub: true,
+        workOrderId: workOrder.workOrderId,
+        workOrderRoomId: workOrder.roomId,
         member: memberPayload,
       },
       {
@@ -5425,6 +5430,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body })
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
+      workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
       ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
         ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
       member: {
@@ -5867,6 +5873,8 @@ async function handleRetryWorkOrder(request) {
         ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
           ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
         reportFailureToHub: true,
+        workOrderId: updatedWo.workOrderId,
+        workOrderRoomId: updatedWo.roomId,
         member: memberPayload,
       },
       {
@@ -6473,6 +6481,8 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
+      workOrderId: workOrder.workOrderId,
+      workOrderRoomId: workOrder.roomId,
       workOrderAppendId: append.appendId,
       member: memberPayload,
     },
