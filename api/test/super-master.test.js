@@ -698,7 +698,7 @@ test('host telemetry survives directory compaction without exposing private host
   const opaque = 'mg_' + 'ad'.repeat(16);
   const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
   const fresh = { cpuPct: 0, memoryPct: 70, freshness: 'fresh' };
-  const sentinels = ['private-machine-name', 'private-os-user', 'C:\\private\\machine-id', '00:11:22:33:44:55', 'private-token'];
+  const sentinels = ['private-machine-name', 'private-os-user', '/fixtures/private/machine-id', '00:11:22:33:44:55', 'private-token'];
   const heartbeat = (hostId, body) => handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
     body,
