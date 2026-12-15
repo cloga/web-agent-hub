@@ -103,6 +103,19 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { value, url };
   }
 
+  function pullRequestBase(pr) {
+    const ref = pr?.base?.ref;
+    const sha = pr?.base?.sha;
+    return typeof ref === 'string' && ref && ref.length <= 255 && commitSha(sha)
+      ? { repo, prNumber: pr.number, ref, sha: sha.toLowerCase() } : null;
+  }
+
+  async function readPullRequestBase(prNumber, headSha) {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return null;
+    const { value: pr } = await getPullRequest(prNumber, repoReadToken());
+    return pr?.head?.sha === headSha && pr.state === 'open' && pr.draft === false ? pullRequestBase(pr) : null;
+  }
+
   async function checkCommitAncestry(priorSha, headSha) {
     if (!commitSha(priorSha) || !commitSha(headSha)) return { verified: false };
     const { value } = await read(`/compare/${priorSha}...${headSha}?per_page=1`, repoReadToken(),
@@ -301,7 +314,9 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     if (exempt && (current.base?.sha !== pr.base.sha || current.changed_files !== pr.changed_files)) {
       return blocked('GitHub PR diff changed while verifying live_e2e exempt.');
     }
-    return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns, ...(exempt ? { docsTestsOnly: true } : {}) };
+    const base = pullRequestBase(current);
+    return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns, ...(base ? { base } : {}),
+      ...(exempt ? { docsTestsOnly: true } : {}) };
   }
 
   async function checks(sha) {
@@ -365,7 +380,8 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, checkCommitAncestry, readMergeReceipt, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
+  return { getIssue, getPullRequest, readPullRequestBase, checkCommitAncestry, readMergeReceipt,
+    listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

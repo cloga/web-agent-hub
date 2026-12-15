@@ -50,6 +50,7 @@ const {
   runStage1DeterministicPrecheck,
   verifiedPremergePr,
   evaluatePremergeFindings,
+  matchesLiveReviewBase,
   startIsolatedVerification,
   notifyVerificationEscalation,
   archiveVerifierSession,
@@ -1085,7 +1086,8 @@ function createSuperMasterVerificationHandlers({
         return {
           patch: {
             progressAwareness: evalRes.state,
-            ...(evalRes.state.lastHeadSha ? { headSha: evalRes.state.lastHeadSha } : {}),
+            ...(evalRes.state.lastHeadSha && !['preparing', 'verifying'].includes(latest.verificationStatus)
+              ? { headSha: evalRes.state.lastHeadSha } : {}),
             ...(shouldSupersedeDiagnosticPrecheck ? {
               verificationPrecheck: {
                 ...latest.verificationPrecheck,
@@ -1116,6 +1118,10 @@ function createSuperMasterVerificationHandlers({
     const escalationMeta = normalizeEscalationMeta({ ...body, evidence });
     const nowIso = new Date().toISOString();
     const evidenceDigest = crypto.createHash('sha256').update(evidence).digest('hex').slice(0, 16);
+    const needsBaseConfirmation = (order) => actor.verifierSession && rawVerdict === 'verified'
+      && order.reviewMetrics?.reviewScopeMode === 'incremental' && order.verificationPrecheck?.reviewBase;
+    const liveBaseMatches = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
+      && await matchesLiveReviewBase(existing);
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
       const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
       const replayScope = actor.verifierSession?.verificationRunId || latest.verificationRunId || currentDeliveryKeyOf(latest);
@@ -1137,8 +1143,9 @@ function createSuperMasterVerificationHandlers({
           error: '交付仍处于受信任的后台等待（in_flight）状态，不触发过早验收且不扣减拒绝预算。',
         } } };
       }
+      const verdictOrder = actor.verifierSession ? { ...latest, headSha: latest.verificationPrecheck?.headSha || '' } : latest;
       const bindingCheck = validateDeliveryBindingMatch({
-        workOrder: latest,
+        workOrder: verdictOrder,
         body,
         objectiveEvidence: body.objectiveEvidence || null,
         allowHeadAdvance: false,
@@ -1196,6 +1203,12 @@ function createSuperMasterVerificationHandlers({
       }
       const staleRun = staleIsolatedRun(latest);
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
+      if (needsBaseConfirmation(latest) && !liveBaseMatches) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'STALE_VERIFICATION_BASE',
+          error: 'The exact PR base cannot be confirmed for this incremental review. Re-review the current PR.',
+        } } };
+      }
       const missingReviewInputs = missingInputsReported
         && severityEval.blockingFindings.length === 0 && !evaluatePremergeFindings({ evidence }).hasBlockingFindings;
       const reviewedRejection = rawVerdict === 'rejected' && !missingReviewInputs;
@@ -1228,7 +1241,7 @@ function createSuperMasterVerificationHandlers({
       if (isStaleSerialTrigger(latest)) {
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
-      const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
+      const reviewedSha = normalizeFullSha(verdictOrder.headSha || verdictOrder.verificationPrecheck?.headSha || '');
       const prReady = unifiedOrder ? verifiedPremergePr(latest) : null;
       if (unifiedOrder && rawVerdict === 'verified' && !prReady) {
         return { abort: true, result: { strictGate: {
@@ -1516,7 +1529,7 @@ function createSuperMasterVerificationHandlers({
           verificationSerialRework: serialTrigger && finalVerdict === 'rejected'
             ? { sourceMessageId: serialTrigger.messageId, turnId: latest.verificationSerial.turnId } : null,
           ...(finalVerdict === 'verified' && !unifiedNeedsL3Approval ? { acceptedDelivery: verifiedDelivery({
-            ...latest, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
+            ...verdictOrder, verificationStatus: 'verified', verificationEvidence: evidence, verifiedAt: nowIso,
           }) } : {}),
           ...(unifiedMergeState ? { mergeState: unifiedMergeState } : {}),
           ...(finalPivot ? { boundedPivot: finalPivot } : {}),
@@ -1540,6 +1553,8 @@ function createSuperMasterVerificationHandlers({
             verificationRunId: latest.verificationRunId || '', at: nowIso,
             isolatedVerifier: Boolean(actor.verifierSession),
             ...(reviewedSha ? { reviewedSha } : {}),
+            ...(actor.verifierSession && latest.verificationPrecheck?.reviewBase !== undefined
+              ? { reviewedBase: latest.verificationPrecheck.reviewBase } : {}),
             ...(nextReviewMetrics?.reviewRounds ? { reviewRound: nextReviewMetrics.reviewRounds } : {}),
             ...(nextReviewMetrics ? { reviewScopeMode: nextReviewMetrics.reviewScopeMode || 'full' } : {}),
             ...(nextReviewMetrics?.fallbackReason ? { fallbackReason: nextReviewMetrics.fallbackReason } : {}),
@@ -1550,7 +1565,7 @@ function createSuperMasterVerificationHandlers({
             } : {}),
             ...(findingSummary ? { findingCounts: findingSummary.counts } : {}),
             ...(unifiedNeedsL3Approval ? { awaitingL3Approval: true } : {}),
-            ...(latest.headSha || latest.verificationPrecheck?.headSha ? { headSha: latest.headSha || latest.verificationPrecheck.headSha } : {}),
+            ...(reviewedSha ? { headSha: reviewedSha } : {}),
             ...(severityEval.effectiveSeverity ? { effectiveSeverity: severityEval.effectiveSeverity } : {}),
             ...(severityEval.advisoryFindings.length > 0 ? { advisoryFindings: severityEval.advisoryFindings } : {}),
             ...(internalDesignReview ? { internalDesignReview } : {}),

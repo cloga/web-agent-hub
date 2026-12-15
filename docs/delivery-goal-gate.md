@@ -21,7 +21,7 @@ Every tracked work order evaluates eight explicit nodes in sequence:
 | `independent_scenario` | Versioned Scenario registered by an independent acceptor (not an implementer) with verified canonical SHA-256 `digest`, executed on the actual deployed SHA (`mergeCommitSha` for `merge_only`), with converged required host versions and all required expectations passed | Implementer self-registration/self-report, tampered or weakened Scenario, replayed prior Scenario version, synthetic pass |
 | `settlement` | Once-only atomic CAS settlement writing `settlementId`, `settlementDigest`, and immutable `auditChainSnapshot` | Partial node pass, duplicate settlement with a new key |
 
-For a Critic re-review, the Hub uses a read-only GitHub comparison in the bound repository to establish the exact prior reviewed SHA → new head range. Diverged or unavailable comparisons require independent repair-patch verification; they do not supply a trusted delta. Isolated routing accounts for preparing and verifying orders alongside host heartbeats and uses the Super Master chat host only after equally loaded eligible alternatives.
+For a Critic re-review, the Hub pins the head when it starts the review and uses a read-only GitHub comparison to establish ancestry. Incremental PR review requires the same verified PR and base ref/SHA; retargeted or unverified bases require a full re-review. With an unchanged base, diverged or unavailable comparisons require independent repair-patch verification. Isolated routing accounts for preparing and verifying orders across members alongside host heartbeats and uses the Super Master chat host only after equally loaded eligible alternatives.
 
 ## DoD Profiles & Auditable `not_applicable`
 

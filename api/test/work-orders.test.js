@@ -46,6 +46,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
   const repo = 'cloga/web-agent-hub';
   const sha = '1'.repeat(40);
   const newerSha = '2'.repeat(40);
+  const baseSha = '3'.repeat(40);
   const prUrl = `https://github.com/${repo}/pull/196`;
   const names = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
   for (const [scenario, blocker] of [
@@ -54,11 +55,12 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
     ['wrong head', /head SHA does not match/], ['unrelated workflow', /workflow run is bound/],
     ['missing check', /browser-ux-suites/], ['wrong check SHA', /api-unit/],
     ['non-Actions check', /api-unit/], ['skipped check', /api-unit/], ['failed check', /api-unit/],
-    ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'],
+    ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'], ['append incremental'],
   ]) {
     await t.test(scenario, async (t) => {
       const store = new MemoryStore();
-      const append = scenario === 'append green';
+      const incremental = scenario === 'append incremental';
+      const append = scenario === 'append green' || incremental;
       const readRepoKey = 'HUB_GITHUB_PREMERGE_READ_REPO';
       const readTokenKey = 'HUB_GITHUB_PREMERGE_READ_TOKEN';
       const priorEnv = { [readRepoKey]: process.env[readRepoKey], [readTokenKey]: process.env[readTokenKey] };
@@ -79,6 +81,10 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         configSnapshot: { projectRepo: { repo } },
         nodes: { worker: { status: append ? 'completed' : 'running', execSessionId: 'execution', turnId: 'primary' } },
         appends: append ? [{ appendId: 'app', status: 'running', turnId: 'append', execSessionId: 'execution', targetHostId: 'worker' }] : [],
+        ...(incremental ? { verificationHistory: [{
+          verdict: 'rejected', isolatedVerifier: true, reviewedSha: newerSha, evidence: '[P1] Add a regression test.',
+          reviewedBase: { repo, prNumber: 196, ref: 'main', sha: baseSha },
+        }] } : {}),
       });
       const reply = await handleAppendMessage({
         params: { sessionId: 'execution' },
@@ -105,9 +111,12 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
           if (scenario === 'unavailable') return new Response(null, { status: 503 });
           return Response.json({
             number: 196, html_url: prUrl, state: scenario === 'closed' ? 'closed' : 'open', draft: scenario === 'draft',
-            base: { repo: { full_name: repo } },
+            base: { ref: 'main', sha: baseSha, repo: { full_name: repo } },
             head: { sha: scenario === 'wrong head' || (scenario === 'head moved during lookup' && prReads === 2) ? newerSha : sha },
           });
+        }
+        if (incremental && path === `/compare/${newerSha}...${sha}?per_page=1`) {
+          return Response.json({ status: 'ahead', behind_by: 0 });
         }
         if (path === `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`) {
           return Response.json({ total_count: 1, workflow_runs: [{
@@ -145,6 +154,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         assert.equal(prReads, 2);
         assert.equal(precheck.githubVerification.headSha, sha);
         assert.deepEqual(precheck.githubVerification.checkRuns.map(({ name }) => name), names);
+        assert.equal(result.workOrder.reviewMetrics.reviewScopeMode, incremental ? 'incremental' : 'full');
         assert.deepEqual(dispatched, ['critic']);
       }
     });
