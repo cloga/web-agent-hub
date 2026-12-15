@@ -59,7 +59,7 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
       };
     }
     if (CONCRETE_REASONING_EFFORTS.includes(rawOverride)) {
-      if (adapter && !DIRECT_CHAT_REASONING_ADAPTERS.has(adapter)) {
+      if (!DIRECT_CHAT_REASONING_ADAPTERS.has(adapter)) {
         return {
           ok: false,
           status: 400,

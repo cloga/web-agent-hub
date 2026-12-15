@@ -9375,7 +9375,7 @@
         else latestTarget.chatPreferences = prevPrefs;
       }
       if (err && (err.status === 409 || err.code === 'CHAT_PREFERENCES_CONFLICT')) {
-        loadSessions().catch(() => {});
+        await loadSessions('', { skipAutoSelect: true }).catch(() => {});
         showMsgActionToast('推理深度已在其他窗口更新，已刷新最新设置，请重试。');
       } else {
         showMsgActionToast((err && err.message) || '保存推理深度失败');
@@ -16027,6 +16027,7 @@
       seedSessionReadBaseline(state.sessions, 'sessions');
     }
     renderSessions();
+    renderSuperMasterReasoningPicker();
     if (!embedMode && state.gameRoom && !state.gameRoom.gamesLoaded) {
       loadGameRoomList({ silent: true }).catch(() => {});
     }

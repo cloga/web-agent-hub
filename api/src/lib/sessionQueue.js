@@ -300,9 +300,12 @@ function createQueueService({
           const hostRecord = typeof store.getHost === 'function'
             ? await store.getHost(latest.hostId).catch(() => null)
             : null;
+          const nodeRecord = !hostRecord?.adapterType && typeof store.getAgentNode === 'function'
+            ? await store.getAgentNode(latest.hostId).catch(() => null)
+            : null;
           const directResolved = resolveDirectChatReasoning({
             session: latest,
-            hostAdapterType: hostRecord?.adapterType || latest.agentType || '',
+            hostAdapterType: hostRecord?.adapterType || nodeRecord?.adapterType || latest.agentType || '',
             bodyReasoningEffort: body.reasoningEffort,
           });
           if (!directResolved.ok) {

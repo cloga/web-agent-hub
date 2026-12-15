@@ -3956,11 +3956,15 @@ test('single chat reasoning effort: Copilot CLI and DSH apply session preference
   assert.equal(turnStarts.at(-1).payload.reasoningEffort, undefined);
 
   // 5) Invalid reasoningEffort (including Super Master-only 'adaptive') is rejected with 400
+  //    without appending an orphaned user message or mutating default '新对话' title
+  await create('fresh-direct', { hostId: 'worker', agentType: 'copilot-cli', title: '新对话' });
   for (const badEffort of ['adaptive', 'ultra']) {
-    const badRes = await handleSubmitTurn(req('copilot-direct', { prompt: 'Bad effort', reasoningEffort: badEffort }));
+    const badRes = await handleSubmitTurn(req('fresh-direct', { prompt: 'Bad effort prompt', reasoningEffort: badEffort }));
     assert.equal(badRes.status, 400);
     assert.equal(badRes.jsonBody.code, 'INVALID_REASONING_EFFORT');
   }
+  assert.equal((await store.listMessages('fresh-direct')).length, 0, '400 rejection must not append an orphaned user message');
+  assert.equal((await store.getSession('fresh-direct')).title, '新对话', '400 rejection must not mutate session title');
 
   // 6) DSH direct chat (supported since #283) forwards persisted preference and one-turn overrides cleanly
   const pinDsh = await update('single', {
@@ -3976,23 +3980,76 @@ test('single chat reasoning effort: Copilot CLI and DSH apply session preference
   turnStarts = sent.filter((e) => e.type === 'turn.start');
   assert.equal(turnStarts.at(-1).payload.reasoningEffort, 'medium');
 
-  // 7) Unsupported runtime rejects explicit concrete reasoningEffort fail-closed and ignores saved pins
+  // 7) Unsupported and missing/unknown runtimes reject explicit concrete reasoningEffort fail-closed and ignore saved pins
   assert.equal((await update('legacy-direct', {
     reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
   })).status, 200);
+  const legacyBefore = (await store.listMessages('legacy-direct')).length;
   const legacyExplicit = await handleSubmitTurn(req('legacy-direct', { prompt: 'Legacy explicit', reasoningEffort: 'high' }));
   assert.equal(legacyExplicit.status, 400);
   assert.equal(legacyExplicit.jsonBody.code, 'REASONING_EFFORT_UNSUPPORTED');
+  assert.equal((await store.listMessages('legacy-direct')).length, legacyBefore);
   assert.equal((await handleSubmitTurn(req('legacy-direct', { prompt: 'Legacy normal' }))).status, 202);
   turnStarts = sent.filter((e) => e.type === 'turn.start');
   assert.equal(turnStarts.at(-1).hostId, 'legacy-node');
   assert.equal(turnStarts.at(-1).payload.reasoningEffort, undefined);
 
-  // 8) Session queue captures direct chat reasoning intent on both Copilot CLI & DSH, rejecting invalid/unsupported values
+  await create('unknown-runtime', { hostId: 'missing-host', agentType: '', title: '新对话' });
+  const unknownExplicit = await handleSubmitTurn(req('unknown-runtime', { prompt: 'Unknown explicit', reasoningEffort: 'high' }));
+  assert.equal(unknownExplicit.status, 400);
+  assert.equal(unknownExplicit.jsonBody.code, 'REASONING_EFFORT_UNSUPPORTED');
+  assert.equal((await store.listMessages('unknown-runtime')).length, 0);
+
+  // 8) End-to-end direct chat assistant reply persists reasoningMeta from turnTelemetry
+  const nodeCrypto = require('node:crypto');
+  const hostToken = 'direct-reasoning-meta-token';
+  await store.saveAgentNode({
+    agentId: 'worker',
+    displayName: 'Worker',
+    adapterType: 'copilot-cli',
+    allowedMembers: ['owner'],
+    tokenHash: `sha256:${nodeCrypto.createHash('sha256').update(hostToken).digest('hex')}`,
+  });
+  const appendRes = await handleAppendMessage(makeReq({
+    headers: { authorization: `Bearer ${hostToken}`, 'x-hub-host-id': 'worker' },
+    params: { sessionId: 'copilot-direct' },
+    body: {
+      role: 'assistant',
+      turnId: 't_direct_meta',
+      content: 'Direct chat reply with high effort.',
+      durationMs: 1800,
+      turnTelemetry: {
+        requestedEffort: 'high',
+        effectiveEffort: 'high',
+        effortFallback: false,
+        durationMs: 1800,
+      },
+    },
+  }));
+  assert.equal(appendRes.status, 201);
+  const directMessages = await store.listMessages('copilot-direct');
+  const savedReply = directMessages.find((m) => m.turnId === 't_direct_meta' && m.role === 'assistant');
+  assert.ok(savedReply?.reasoningMeta);
+  assert.equal(savedReply.reasoningMeta.requestedEffort, 'high');
+  assert.equal(savedReply.reasoningMeta.effectiveEffort, 'high');
+
+  // 9) Session queue captures direct chat reasoning intent on both Copilot CLI & DSH (with agentNode fallback),
+  //    forwards captured reasoningEffort on drain, and rejects invalid/unsupported/unknown runtimes fail-closed
   const { createQueueService } = require('../src/lib/sessionQueue');
+  const drainedSubmissions = [];
   const queueService = createQueueService({
     store,
-    submit: async () => ({ status: 202 }),
+    submit: async (_store, session, _member, body, opts) => {
+      drainedSubmissions.push({ sessionId: session.sessionId, reasoningEffort: body.reasoningEffort });
+      await opts.dispatch(_store, session.hostId, {
+        type: 'turn.start',
+        sessionId: session.sessionId,
+        turnId: opts.turnId,
+        hostId: session.hostId,
+        payload: { prompt: body.prompt, ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}) },
+      });
+      return { status: 202, jsonBody: { turnId: opts.turnId, message: { messageId: 'm_drained' } } };
+    },
     dispatch: async () => ({ sent: true }),
     publish: async () => {},
     resolveMember: async () => ({ memberId: 'owner', role: 'owner' }),
@@ -4018,11 +4075,32 @@ test('single chat reasoning effort: Copilot CLI and DSH apply session preference
   const queued = (await store.getSession('copilot-direct')).queuedTurns;
   assert.deepEqual(queued.map((q) => q.reasoningEffort), ['xhigh', 'low', 'auto']);
 
+  // Drain first queued item once session is idle and verify captured reasoningEffort reaches submit
+  await store.updateSession('copilot-direct', { queueActiveTurns: {} });
+  await queueService.drain('copilot-direct');
+  assert.deepEqual(drainedSubmissions[0], { sessionId: 'copilot-direct', reasoningEffort: 'xhigh' });
+
   await queueService.mutate('single', { memberId: 'owner', role: 'owner' }, 'POST', '', {
     prompt: 'DSH queued inheriting session pin',
     clientItemId: 'c_dsh_pin',
   });
   assert.equal((await store.getSession('single')).queuedTurns[0].reasoningEffort, 'high');
+
+  // AgentNode fallback when host heartbeat record is absent
+  await store.saveAgentNode({
+    agentId: 'node-only-copilot',
+    displayName: 'Node Only',
+    adapterType: 'copilot-cli',
+    allowedMembers: ['owner'],
+    tokenHash: `sha256:${nodeCrypto.createHash('sha256').update('tok-node-only').digest('hex')}`,
+  });
+  await create('node-only-direct', { hostId: 'node-only-copilot' });
+  await queueService.mutate('node-only-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+    prompt: 'Queued via agentNode fallback',
+    clientItemId: 'c_node_only',
+    reasoningEffort: 'medium',
+  });
+  assert.equal((await store.getSession('node-only-direct')).queuedTurns[0].reasoningEffort, 'medium');
 
   await assert.rejects(
     queueService.mutate('copilot-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
@@ -4036,6 +4114,14 @@ test('single chat reasoning effort: Copilot CLI and DSH apply session preference
     queueService.mutate('legacy-direct', { memberId: 'owner', role: 'owner' }, 'POST', '', {
       prompt: 'Unsupported runtime queued effort',
       clientItemId: 'c_legacy_bad',
+      reasoningEffort: 'high',
+    }),
+    { status: 400 },
+  );
+  await assert.rejects(
+    queueService.mutate('unknown-runtime', { memberId: 'owner', role: 'owner' }, 'POST', '', {
+      prompt: 'Missing runtime queued effort',
+      clientItemId: 'c_unknown_bad',
       reasoningEffort: 'high',
     }),
     { status: 400 },

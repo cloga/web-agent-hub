@@ -631,15 +631,43 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         page.on('pageerror', (err) => runtimeErrors.push(err.message));
 
         let savedPrefs = {};
+        let simulateNextPatchConflict = false;
         const patchCalls = [];
         const turnPosts = [];
 
         await page.route('**/api/toolkit-catalog', (route) => route.fulfill({ json: { toolkits: [] } }));
         await page.route('**/api/realtime/negotiate**', (route) => route.fulfill({ status: 503, json: { error: 'disabled' } }));
+        await page.route('**/api/sessions', async (route) => {
+          if (route.request().method() === 'GET') {
+            await route.fulfill({
+              status: 200,
+              json: {
+                sessions: [
+                  { sessionId: 'watch-chat', hostId: 'host-1', memberId: 'owner-1', dshSessionId: 'native-ext', title: 'Readonly Watch', agentType: 'copilot-cli', updatedAt: '2026-12-15T00:00:00Z' },
+                  { sessionId: 'dsh-chat', hostId: 'host-0', memberId: 'owner-1', title: 'DSH Direct', agentType: 'dsh', updatedAt: '2026-12-15T00:00:00Z' },
+                  { sessionId: 'copilot-chat', hostId: 'host-1', memberId: 'owner-1', title: 'Copilot Direct Chat', agentType: 'copilot-cli', chatPreferences: savedPrefs, updatedAt: '2026-12-15T00:00:00Z' },
+                ],
+              },
+            });
+            return;
+          }
+          await route.continue();
+        });
         await page.route('**/api/sessions/copilot-chat', async (route) => {
           if (route.request().method() === 'PATCH') {
             const body = route.request().postDataJSON();
             patchCalls.push(body);
+            if (simulateNextPatchConflict) {
+              simulateNextPatchConflict = false;
+              savedPrefs = {
+                reasoning: { revision: 5, value: { mode: 'pinned', effort: 'xhigh' } },
+              };
+              await route.fulfill({
+                status: 409,
+                json: { code: 'CHAT_PREFERENCES_CONFLICT', error: 'Chat preferences changed.' },
+              });
+              return;
+            }
             const edit = body.chatPreferences.reasoning;
             savedPrefs = {
               ...savedPrefs,
@@ -793,6 +821,30 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
             reasoning: {
               expectedRevision: 1,
               value: { mode: 'model-default' },
+            },
+          },
+        });
+
+        // 7) 409 conflict awaits loadSessions(), updates picker to refreshed server state (xhigh / rev 5), and retry uses rev 5
+        simulateNextPatchConflict = true;
+        const conflictPatch = page.waitForResponse((res) => res.request().method() === 'PATCH' && res.status() === 409);
+        const sessionsRefresh = page.waitForResponse((res) => res.request().method() === 'GET' && res.url().endsWith('/api/sessions'));
+        await reasoning.click();
+        await reasoningMenu.locator('[data-effort="medium"]').click();
+        await conflictPatch;
+        await sessionsRefresh;
+        await page.getByRole('button', { name: /推理深度：极高 · 当前会话/ }).waitFor({ timeout: 5000 });
+
+        const retryPatch = page.waitForResponse((res) => res.request().method() === 'PATCH' && res.status() === 200);
+        await reasoning.click();
+        await reasoningMenu.locator('[data-effort="medium"]').click();
+        await retryPatch;
+        await page.getByRole('button', { name: /推理深度：中 · 当前会话/ }).waitFor({ timeout: 5000 });
+        assert.deepEqual(patchCalls.at(-1), {
+          chatPreferences: {
+            reasoning: {
+              expectedRevision: 5,
+              value: { mode: 'pinned', effort: 'medium' },
             },
           },
         });
