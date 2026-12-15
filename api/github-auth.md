@@ -61,10 +61,12 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.
 - Part 1 wire states `awaiting_device_login` and `timeout` normalize to `code_ready` and
   `timed_out`. Browser and cloud accept the same 1–48 character named-profile contract.
-- Success is immutable with a durable pending-projection marker until inventory/session
-  persistence completes. Host success retries and owner operation polls repair interrupted
-  projections; profile slots remain busy during repair until expiry. Browser cancellation
-  retains its retry path when transport fails, even after polling terminal `cancelled`. Switching
+- Success is immutable with a durable pending-projection marker. A bound success commits its
+  session snapshot before patching inventory and rechecks the lease before the inventory write.
+  Host success retries and owner polls can repair an expired lease on the same revision.
+  Newer evidence retires a superseded projection and frees its profile slot without changing the
+  operation result. Browser cancellation retains its retry path when transport fails, even after
+  polling terminal `cancelled`. Switching
   chats stops tracking cancellation of a busy profile in the previous chat without undoing
   cancellation already sent to the host.
   Cancelling an original `profile_busy` operation uses the same polling and stops at expiry.

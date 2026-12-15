@@ -311,10 +311,16 @@ async function projectGithubSuccess(store, record, member) {
           await clearPending();
           return true;
         }
-        await store.updateGithubProfile(record.hostId, metadata);
         const persisted = await persistStatusEnvelope(store, member, payload, lease);
         envelope = persisted.envelope;
-        if (!envelope && !persisted.missing) return true;
+        const inventory = envelope
+          ? await store.updateGithubProfile(record.hostId, metadata, { githubStatusLease: lease })
+          : null;
+        if (inventory === null && !persisted.missing) {
+          // A lost lease may still be repairable by this operation; a lost revision is not.
+          if (expired(record) || await store.getGithubStatusRevision(payload) !== record.operationId) await clearPending();
+          return true;
+        }
       } else {
         await store.updateGithubProfile(record.hostId, metadata);
       }

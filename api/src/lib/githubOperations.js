@@ -165,7 +165,7 @@ async function finishGithubStatus(store, lease, sent) {
 }
 
 // Patch only inventory with an ETag: never re-upsert a stale host snapshot over live turns.
-async function updateGithubProfile(store, hostId, rawProfile) {
+async function updateGithubProfile(store, hostId, rawProfile, { githubStatusLease } = {}) {
   const { sanitizeGithubAuth, timestamp } = require('./githubAuth');
   const profile = sanitizeGithubAuth({ profiles: [rawProfile] })?.profiles[0];
   if (!profile || !timestamp(profile.checkedAt)) return false;
@@ -179,6 +179,7 @@ async function updateGithubProfile(store, hostId, rawProfile) {
       checkedAt: timestamp(profile.checkedAt), profiles } };
   };
   if (!store.hostsTable) {
+    if (githubStatusLease && !ownsStatusLease(store.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) return null;
     const host = store.hosts.get(hostId);
     if (!host) return false;
     const next = merge(host);
@@ -191,6 +192,7 @@ async function updateGithubProfile(store, hostId, rawProfile) {
     let row;
     try { row = await store.hostsTable.getEntity('host', hostId); }
     catch (error) { if (error.statusCode === 404) return false; throw error; }
+    if (githubStatusLease && !ownsStatusLease(await readStatusLease(store, githubStatusLease), githubStatusLease)) return null;
     const next = merge(JSON.parse(row.payloadJson));
     if (!next || JSON.stringify(next).length > 28000) return false;
     try {
