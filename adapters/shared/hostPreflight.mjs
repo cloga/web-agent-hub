@@ -8,7 +8,9 @@ import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 import { normalizeGitRepoInput } from './gitRepo.mjs';
 import { githubChildEnvironment, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 
-const PREFLIGHT_MS = 1750;
+const PREFLIGHT_MS = 5000;
+const SPAWN_PIPE_MS = 2500;
+const GITHUB_API_MS = 5000;
 const PIPE_FAILURE_CODES = new Set(['EPERM', 'EACCES', 'ETIMEDOUT', 'ENOENT']);
 const FILE_FAILURE_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM']);
 const failure = (reason) => ({ ok: false, reason });
@@ -17,7 +19,7 @@ const processOptions = (timeout) => ({
   encoding: 'utf8', maxBuffer: 16384, killSignal: 'SIGKILL',
 });
 
-export function probeSpawnPipe({ execFileSyncImpl = execFileSync, timeoutMs = 1000 } = {}) {
+export function probeSpawnPipe({ execFileSyncImpl = execFileSync, timeoutMs = SPAWN_PIPE_MS } = {}) {
   try {
     const output = execFileSyncImpl(process.execPath, ['-e', 'process.stdout.write("ok")'], processOptions(timeoutMs));
     return output === 'ok' ? { ok: true } : failure('spawn_invalid_output');
@@ -77,7 +79,7 @@ export function probeGitHubApi({ ghBinary, env = process.env, configDir, execFil
   }
   try {
     const output = execFileSyncImpl(ghBinary, ['api', '--hostname', 'github.com', '--include', '--silent', '/rate_limit'], {
-      ...processOptions(2500), env: childEnv,
+      ...processOptions(GITHUB_API_MS), env: childEnv,
     });
     return /^HTTP\/[\d.]+\s+2\d\d\b/m.test(output) ? { ok: true } : failure('github_api_failed');
   } catch (error) {
@@ -92,6 +94,7 @@ export function probeGitHubApi({ ghBinary, env = process.env, configDir, execFil
     }
     if (status === '401') return failure('github_unauthorized');
     if (status === '403') return failure('github_forbidden');
+    if (/\b(?:timed out|i\/o timeout|context deadline exceeded|TLS handshake timeout)\b/i.test(diagnostics)) return failure('github_etimedout');
     if (/no such host|could not resolve host|ENOTFOUND|EAI_AGAIN/i.test(diagnostics)) return failure('github_dns_failed');
     if (/connection refused|ECONNREFUSED|actively refused/i.test(diagnostics)) return failure('github_connection_refused');
     if (/\btls:|\bx509:|certificate verify/i.test(diagnostics)) return failure('github_tls_failed');
@@ -129,19 +132,20 @@ function checkTurnLocally({ workspaceDir, githubTaskContext, repo, githubBinding
     return failure(workspacePreflightReason(error) || 'workspace_unreadable');
   }
   const options = (timeout = PREFLIGHT_MS) => ({ ...processOptions(Math.max(1, Math.min(timeout, deadline - Date.now()))), cwd: workspaceDir, env });
-  const pipe = probeSpawnPipe({ execFileSyncImpl, timeoutMs: options(1000).timeout });
+  const pipe = probeSpawnPipe({ execFileSyncImpl, timeoutMs: options(SPAWN_PIPE_MS).timeout });
   if (!pipe.ok) return pipe;
   let git;
   try {
     git = resolveGitExecutable({ env });
     if (!/^git version \d+\./.test(execFileSyncImpl(git, ['--version'], options()))) return failure('git_unavailable');
-  } catch {
-    return failure('git_unavailable');
+  } catch (error) {
+    return failure(error.code === 'ETIMEDOUT' ? 'preflight_timeout' : 'git_unavailable');
   }
   if (!repo && !githubTaskContext && hasGitWorkspace(workspaceDir)) {
     try {
       repo = String(execFileSyncImpl(git, ['remote', 'get-url', 'origin'], options())).trim();
     } catch (error) {
+      if (error.code === 'ETIMEDOUT') return failure('preflight_timeout');
       // Git exits 2 for no origin and 128 outside a repository.
       if (![2, 128].includes(error.status)) return failure('git_workspace_unavailable');
     }
@@ -165,8 +169,8 @@ function checkTurnLocally({ workspaceDir, githubTaskContext, repo, githubBinding
     if (!/^gh version \d+\./.test(execFileSyncImpl(command, ['--version'], {
       ...options(), env: githubChildEnvironment(configDir, env),
     }))) return failure('gh_unavailable');
-  } catch {
-    return failure('gh_unavailable');
+  } catch (error) {
+    return failure(error.code === 'ETIMEDOUT' ? 'preflight_timeout' : 'gh_unavailable');
   }
   return { ok: true, githubTaskContext: { profileId, configDir, repo } };
 }

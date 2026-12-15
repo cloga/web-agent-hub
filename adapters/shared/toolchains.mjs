@@ -9,10 +9,22 @@ import { githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedF
 import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
+const HEALTHY_REFRESH_GRACE_MS = 30000;
+const NEGATIVE_CACHE_TTL_MS = 30000;
+const NEGATIVE_MAX_AGE_MS = 60000;
+const GH_VERSION_TIMEOUT_MS = 2500;
 let probeCache = new WeakMap();
 let backgroundCache = null;
-let backgroundCheckedAt = 0;
+let backgroundCheckedAt = -Infinity;
+let backgroundAttemptedAt = -Infinity;
+let backgroundAuthSignature;
 let pendingWorker = null;
+
+function readinessTtl(value, ttl = CACHE_TTL_MS) {
+  const { githubApi, spawnPipe } = value?.probes || {};
+  return !githubApi?.ok || spawnPipe?.ok === false || Object.values(githubApi.profiles || {}).some((probe) => !probe.ok)
+    ? Math.min(ttl, NEGATIVE_CACHE_TTL_MS) : ttl;
+}
 
 function probePlaywright(roots, options) {
   let browser = probePlaywrightBrowser(null);
@@ -62,7 +74,9 @@ function playwrightRoots() {
 export function clearToolchainsCache() {
   probeCache = new WeakMap();
   backgroundCache = null;
-  backgroundCheckedAt = 0;
+  backgroundCheckedAt = -Infinity;
+  backgroundAttemptedAt = -Infinity;
+  backgroundAuthSignature = undefined;
   const worker = pendingWorker;
   pendingWorker = null;
   if (worker) void worker.terminate();
@@ -80,13 +94,13 @@ export function probeHostToolchains({
   fsImpl = fs,
 } = {}) {
   const cached = probeCache.get(execFileSyncImpl);
-  if (cached && cacheTtlMs > 0 && Date.now() - cached.checkedAt < cacheTtlMs) return cached.value;
+  if (cached && cacheTtlMs > 0 && Date.now() - cached.checkedAt < readinessTtl(cached.value, cacheTtlMs)) return cached.value;
   const timeout = Math.min(800, Math.max(1, Math.trunc(Number(timeoutMs) || 800)));
   let ghUpgradeRequired = false;
-  const run = (binary, args, commandTimeout = timeout, childEnv = env) => {
+  const run = (binary, args, commandTimeout = timeout, childEnv = env, onFailure) => {
     try {
       return String(execFileSyncImpl(binary, args, {
-        timeout: commandTimeout, windowsHide: true, encoding: 'utf8', maxBuffer: 16384,
+        timeout: commandTimeout, windowsHide: true, encoding: 'utf8', maxBuffer: 16384, killSignal: 'SIGKILL',
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...childEnv, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GH_PROMPT_DISABLED: '1' },
       }) || '').trim();
@@ -95,8 +109,9 @@ export function probeHostToolchains({
         || ['ENOENT', 'EACCES', 'EPERM', 'ETIMEDOUT', 'ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code)) {
         if (binary === ghBinary && args[0] === 'auth') {
           if (isGitHubCliUnsupportedFlagError(error.stderr)) ghUpgradeRequired = true;
-          if (error.status === 1) return String(error.stdout || '').trim();
+          if (error.status === 1 && !error.signal && !error.code) return String(error.stdout || '').trim();
         }
+        onFailure?.(error);
         return null;
       }
       throw error;
@@ -126,7 +141,6 @@ export function probeHostToolchains({
     dotnet: null,
     playwright,
   };
-  let githubApi = { ok: false, reason: 'gh_unavailable' };
   const pythonCandidates = platform === 'win32' && (execFileSyncImpl === execFileSync || fsImpl !== fs)
     ? findWindowsPythonExecutables({ env, fsImpl }) : ['python', 'python3', 'py'];
   for (const binary of pythonCandidates) {
@@ -134,7 +148,15 @@ export function probeHostToolchains({
     result.python = version(run(binary, args), /^Python (\d{1,3})\.(\d{1,3})(?:\.|\s|$)/);
     if (result.python) break;
   }
-  if (/^gh version \d+\.\d+(?:\.|\s|$)/.test(run(ghBinary, ['--version']) || '')) {
+  let versionError;
+  const ghVersion = run(ghBinary, ['--version'], GH_VERSION_TIMEOUT_MS, env, (error) => { versionError = error.code; });
+  let ghAvailable = /^gh version \d+\.\d+(?:\.|\s|$)/.test(ghVersion || '');
+  const versionTimedOut = versionError === 'ETIMEDOUT';
+  let githubApi = { ok: false, reason: versionError === 'ENOENT' ? 'gh_unavailable'
+    : ['ETIMEDOUT', 'EPERM', 'EACCES'].includes(versionError) ? `github_${versionError.toLowerCase()}` : 'github_api_failed' };
+  // A slow version check does not invalidate the resolved command. Recheck auth
+  // with that command rather than reviving a cached login.
+  if (ghAvailable || versionTimedOut) {
     const authTimeout = Math.min(8000, Math.max(3000, Math.trunc(Number(githubAuthTimeoutMs) || 3000)));
     const isLogin = (value) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/.test(value || '')
       && !/^(?:gh[pousr]_|github_pat_)/i.test(value);
@@ -146,22 +168,29 @@ export function probeHostToolchains({
         }
       }
     };
-    const login = run(ghBinary, [
+    const apiProfiles = new Map();
+    const readAuth = (id, args, childEnv) => {
+      const output = run(ghBinary, args, authTimeout, childEnv, (error) => {
+        if (error.code === 'ETIMEDOUT' && !apiProfiles.has(id)) apiProfiles.set(id, { ok: false, reason: 'github_etimedout' });
+      });
+      ghAvailable ||= output !== null;
+      return output;
+    };
+    const login = readAuth('default', [
       'auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts',
       '--jq', '.hosts["github.com"][] | select(.active and .state == "success") | .login',
-    ], authTimeout);
+    ]);
     const accountsArgs = [
       'auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts',
       '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
     ];
     const activeProfiles = new Map([['default', isLogin(login) ? login : null]]);
-    const apiProfiles = new Map();
     const checkApi = (id, configDir) => {
       apiProfiles.set(id, probeGitHubApi({ ghBinary, env, configDir, execFileSyncImpl }));
     };
     if (isLogin(login)) addOwners(login);
     if (isLogin(login)) checkApi('default');
-    addOwners(run(ghBinary, accountsArgs, authTimeout));
+    addOwners(readAuth('default', accountsArgs));
     for (const profileId of listGitHubProfileIds({ homeDir })) {
       let configDir;
       try {
@@ -174,23 +203,23 @@ export function probeHostToolchains({
         continue;
       }
       const profileEnv = githubChildEnvironment(configDir, env);
-      const accounts = run(ghBinary, [
+      const accounts = readAuth(profileId, [
         ...accountsArgs.slice(0, -1),
         '.hosts["github.com"][] | select(.state == "success") | if .active then "active:" + .login else .login end',
-      ], authTimeout, profileEnv);
+      ], profileEnv);
       const active = accounts?.split(/\r?\n/).find((line) => line.startsWith('active:'))?.slice(7);
       activeProfiles.set(profileId, isLogin(active) ? active : null);
       if (isLogin(active)) checkApi(profileId, configDir);
       addOwners(accounts?.replace(/^active:/gm, ''));
     }
     result.ghPrOwners = [...owners.values()];
-    result.ghActiveProfiles = Object.fromEntries(activeProfiles);
+    if (ghAvailable) result.ghActiveProfiles = Object.fromEntries(activeProfiles);
     const authenticatedLogin = result.ghPrOwners[0];
-    result.gh = authenticatedLogin ? `auth:${authenticatedLogin}` : 'unauth';
+    result.gh = authenticatedLogin ? `auth:${authenticatedLogin}` : ghAvailable ? 'unauth' : null;
     const apiChecks = [...apiProfiles.values()];
     const apiHealth = apiChecks.find((check) => check.ok && !check.reason)
       || apiChecks.find((check) => check.ok) || apiChecks[0]
-      || { ok: false, reason: ghUpgradeRequired ? 'gh_upgrade_required' : 'github_auth_required' };
+      || (ghAvailable ? { ok: false, reason: ghUpgradeRequired ? 'gh_upgrade_required' : 'github_auth_required' } : githubApi);
     githubApi = { ...apiHealth, ...(apiProfiles.size ? { profiles: Object.fromEntries(apiProfiles) } : {}) };
   }
   const sdks = (run('dotnet', ['--list-sdks']) || '').split(/\r?\n/)
@@ -206,26 +235,39 @@ export function probeHostToolchains({
   return value;
 }
 
+function withoutGitHubReadiness(value, reason, keepOtherProbes) {
+  const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = value || {};
+  return { ...tools, githubCheckedAt: 0, probes: {
+    ...(keepOtherProbes ? probes : undefined), githubApi: { ok: false, reason },
+  } };
+}
+
 // Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
-export function getCachedHostToolchains(logger = console, { refreshGitHub = false, onReady, WorkerImpl = Worker } = {}) {
-  if (refreshGitHub || (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS)) {
-    backgroundCheckedAt = Date.now();
-    let refreshFallback;
-    if (refreshGitHub) {
+export function getCachedHostToolchains(logger = console, { refreshGitHub = false, authSignature, onReady, WorkerImpl = Worker } = {}) {
+  const invalidateGitHub = refreshGitHub || (authSignature !== undefined
+    && backgroundAuthSignature !== undefined && authSignature !== backgroundAuthSignature);
+  if (authSignature !== undefined) backgroundAuthSignature = authSignature;
+  const now = Date.now();
+  const ttl = readinessTtl(backgroundCache);
+  const age = now - backgroundCheckedAt;
+  const retry = invalidateGitHub || (!pendingWorker && age >= ttl && now - backgroundAttemptedAt >= NEGATIVE_CACHE_TTL_MS);
+  const maxAge = ttl === CACHE_TTL_MS ? ttl + HEALTHY_REFRESH_GRACE_MS : NEGATIVE_MAX_AGE_MS;
+  const expired = Number.isFinite(backgroundCheckedAt) && age >= maxAge;
+  if (invalidateGitHub || expired) {
+    backgroundCache = withoutGitHubReadiness(backgroundCache,
+      retry || pendingWorker ? 'github_probe_pending' : 'github_api_failed', invalidateGitHub);
+    backgroundCheckedAt = -Infinity;
+  }
+  if (retry) {
+    backgroundAttemptedAt = now;
+    if (invalidateGitHub) {
       const oldWorker = pendingWorker;
       pendingWorker = null;
       if (oldWorker) void oldWorker.terminate();
-      const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = backgroundCache || {};
-      refreshFallback = { ...tools, githubCheckedAt: 0, probes: { ...probes,
-        githubApi: { ok: false, reason: 'github_probe_pending' } } };
-      backgroundCache = refreshFallback;
-    } else {
-      backgroundCache = null;
     }
-    const failRefresh = () => {
-      if (!refreshFallback || backgroundCache !== refreshFallback) return;
-      backgroundCache = { ...refreshFallback, probes: { ...refreshFallback.probes,
-        githubApi: { ok: false, reason: 'github_api_failed' } } };
+    const failProbe = () => {
+      backgroundCheckedAt = -Infinity;
+      backgroundCache = withoutGitHubReadiness(backgroundCache, 'github_api_failed', true);
       onReady?.();
     };
     let worker;
@@ -235,23 +277,31 @@ export function getCachedHostToolchains(logger = console, { refreshGitHub = fals
       });
     } catch {
       logger.warn('[web-agent-hub] toolchain probe worker could not start; readiness unavailable');
-      failRefresh();
+      failProbe();
       return backgroundCache;
     }
     pendingWorker = worker;
+    let receivedResult = false;
     worker.once('message', (value) => {
       if (pendingWorker !== worker) return;
+      receivedResult = true;
       backgroundCache = Object.freeze(value);
+      backgroundCheckedAt = Date.now();
       onReady?.();
     });
     worker.once('error', () => {
-      if (pendingWorker === worker) logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+      if (pendingWorker !== worker) return;
+      pendingWorker = null;
+      logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+      failProbe();
     });
     worker.once('exit', (code) => {
       if (pendingWorker !== worker) return;
       pendingWorker = null;
-      if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
-      failRefresh();
+      if (code !== 0 || !receivedResult) {
+        logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
+        failProbe();
+      }
     });
     worker.unref();
   }

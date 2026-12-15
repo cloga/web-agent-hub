@@ -41,21 +41,29 @@ fields are supported; this is not a general-purpose YAML parser.
 
 Both adapters report `controlPlane.toolchains` through the shared bridge.
 Read-only probes run in a background worker, never on the heartbeat event loop,
-with an 800 ms maximum per local version command, a 3,000 ms per-command GitHub
-authentication budget (configurable up to 8,000 ms), and a ten-minute memory cache. The first
-heartbeat may omit readiness until the worker finishes. Missing or older-host
-telemetry is unknown, not proof that tools are available.
+with an 800 ms maximum for most local version commands, 2,500 ms for `gh --version`
+and the Node pipe check, and a 3,000 ms per-command GitHub authentication budget
+(configurable up to 8,000 ms). After ten minutes, a normal refresh can retain the
+last healthy result for up to another 30 seconds if authentication is unchanged.
+An auth change or a failed refresh invalidates that result immediately. Failed
+pipe or GitHub checks are retried after 30 seconds; failed snapshots expire
+after at most 60 seconds even if a retry has not succeeded. The first heartbeat
+may omit readiness until the worker finishes. Missing or older-host telemetry is
+unknown, not proof that tools are available.
 
 `controlPlane.probes` reports when the worker last checked child-process pipes,
 an executable Chromium or Chromium headless shell matching the local Playwright
 package, and GitHub API connectivity. The worker does not launch a browser or
-push anything. GitHub is checked with a read-only, 2.5-second `/rate_limit`
+push anything. GitHub is checked with a read-only, five-second `/rate_limit`
 request per active account, scoped to that account's CLI profile. Rate limiting
 means the API is reachable, not that the credentials are broken. An API success
 does not guarantee write access to a particular repository.
 After a profile login, logout, account change, or explicit refresh, a new
 background probe replaces the cached API result. GitHub readiness remains blocked
 while that probe is pending, and its result triggers a fresh heartbeat.
+CLI startup timeouts and permission errors are distinct from a missing
+executable. If a newer auth snapshot proves the CLI is present, even when
+signed out, stale `gh_unavailable` becomes `github_probe_pending` until rechecked.
 
 Only major/minor versions and GitHub login state are published: `node`, `git`,
 `python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
@@ -85,7 +93,7 @@ The bridge initializes the default member workspace on first use. An explicit
 project workspace must already exist; the bridge never creates it or silently
 falls back to the default. Before a write turn starts its runner, the bridge
 checks workspace readability, child-process pipes, and `git --version` within a
-1.75-second budget. For a bound GitHub delivery it also checks the profile
+five-second total budget. For a bound GitHub delivery it also checks the profile
 directory and `gh --version` locally, without checking the network or creating
 profile files. Failures are reported
 as `[INFRA_PREFLIGHT_FAILED]` with a reason code and no runner call. Read-only,

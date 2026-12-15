@@ -519,6 +519,104 @@ test('profile login, refresh, switch and logout replace cached API evidence and 
   assertUnavailable('github_auth_required');
 });
 
+test('bridge retains healthy readiness during normal revalidation and publishes failures and recovery', async (t) => {
+  const workers = [], payloads = [];
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  class ProbeWorker extends EventEmitter {
+    constructor() { super(); workers.push(this); }
+    terminate() { this.terminated = true; }
+    unref() {}
+  }
+  const profile = { profileId: 'default', login: 'example-owner', status: 'authenticated',
+    checkedAt: new Date(now).toISOString() };
+  let auth = { cliAvailable: true, checkedAt: profile.checkedAt, profiles: [profile] };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    getToolchains: (logger, options) => getCachedHostToolchains(logger, { ...options, WorkerImpl: ProbeWorker }),
+    githubAuthOptions: { homeDir: fixture(t), env: {} },
+    githubAuthController: { getCached: () => auth, dispose() {} },
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    getWorkspaceTree: () => [{ workspaceId: 'repo', git: { repo: 'example-owner/project', remoteHost: 'github.com',
+      pushTransport: 'https', pushHealth: 'ok', canGitPush: true } }],
+    logger: { warn() {}, info() {}, error() {} },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => { bridge.stop(); clearToolchainsCache(); });
+
+  const assertHealthy = () => {
+    const { controlPlane, workspaceTree: [{ git }] } = payloads.at(-1);
+    assert.equal(controlPlane.probes.githubApi.ok, true);
+    assert.equal(git.canGitPush, true);
+    assert.equal(git.canCreatePr, true);
+    assert.equal(git.pushHealth, 'ok');
+  };
+  const publishHealthy = async (worker) => {
+    worker.emit('message', { gh: 'auth:example-owner', ghPrOwners: ['example-owner'],
+      ghActiveProfiles: { default: 'example-owner' }, githubCheckedAt: now,
+      probes: { spawnPipe: { ok: true }, githubApi: { ok: true } } });
+    worker.emit('exit', 0);
+    await nextTick();
+    assertHealthy();
+  };
+  const assertUnavailable = (reason) => {
+    const { controlPlane, workspaceTree: [{ git }] } = payloads.at(-1);
+    assert.deepEqual(controlPlane.probes.githubApi, { ok: false, reason });
+    assert.equal(controlPlane.canCreatePr, false);
+    assert.equal(git?.canGitPush ?? false, false);
+    assert.equal(git?.canCreatePr ?? false, false);
+  };
+
+  await bridge.sendHeartbeat();
+  await publishHealthy(workers[0]);
+  now += 600000;
+  await bridge.sendHeartbeat();
+  assert.equal(workers.length, 2);
+  assertHealthy();
+  now += 5000;
+  auth = { ...auth, checkedAt: new Date(now).toISOString() };
+  await bridge.sendHeartbeat();
+  assertHealthy();
+  assert.equal(workers.length, 2, 'new timestamps alone do not change the auth signature');
+
+  let finishCollection;
+  bridge.getModels = () => new Promise((resolve) => { finishCollection = resolve; });
+  const inFlight = bridge.sendHeartbeat();
+  await nextTick();
+  bridge.getModels = null;
+  workers[1].emit('error', new Error('probe failed'));
+  const beforeFailure = payloads.length;
+  finishCollection([]);
+  await inFlight;
+  await nextTick();
+  assertUnavailable('github_api_failed');
+  assert.ok(payloads.slice(beforeFailure).every(({ controlPlane }) => !controlPlane.probes.githubApi.ok),
+    'a heartbeat already collecting data cannot publish healthy evidence after the worker fails');
+
+  now += 30000;
+  await bridge.sendHeartbeat();
+  assert.equal(workers.length, 3);
+  await publishHealthy(workers[2]);
+  now += 600000;
+  await bridge.sendHeartbeat();
+  assertHealthy();
+  assert.equal(workers.length, 4);
+  now += 1;
+  auth = { ...auth, checkedAt: new Date(now).toISOString(),
+    profiles: [profile, { profileId: 'secondary', status: 'authenticated', login: 'another-owner' }] };
+  await bridge.sendHeartbeat();
+  assertUnavailable('github_probe_pending');
+  assert.equal(workers.length, 5);
+  assert.equal(workers[3].terminated, true);
+  workers[3].emit('message', { probes: { githubApi: { ok: true } } });
+  await nextTick();
+  assertUnavailable('github_probe_pending');
+  await publishHealthy(workers[4]);
+});
+
 test('GitHub process uses shell-free launch and confirms cancellation of the owned Windows tree', async () => {
   const children = [];
   const proc = launchGitHubProcess(['auth', 'login'], {
