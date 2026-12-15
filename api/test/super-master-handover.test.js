@@ -21,12 +21,12 @@ const {
   handleListMessages, handleStopSession,
   triggerSuperMasterWorkOrderVerification,
 } = require('../src/functions/sessions');
-const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery } = require('../src/lib/superMasterSessions');
+const { loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
 const { handleAckPendingTurn } = require('../src/functions/hosts');
 const {
   registerWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
-  FOLLOWUP_MISSED_CHECK_MS,
+  FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
 } = require('../src/lib/workOrderFollowup');
 const { flushCoalescedFollowupBatches, detectAndRedeliverMissedFollowups } = require('../src/lib/workOrderFollowupBatch');
 
@@ -341,7 +341,8 @@ async function registerBackgroundTurn(store, turnId, hidden = true) {
       kind: turnId.startsWith('t_triage_handback_') ? 'lead_triage_handback' : 'work_order_followup',
     },
   });
-  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  await withSuperMasterLease(store, 'sm', (session) =>
+    recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
 }
 
 test('Super Master: a later receipt cannot settle an acknowledged sibling on either adapter', async (t) => {
@@ -660,7 +661,7 @@ async function assertUserQueueContinues({ store, reply, sent }, items) {
   assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
 }
 
-async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+async function prepareHiddenWake(store, { batch = false, interrupt = false, previousAttempts = 0 } = {}) {
   const wakeOptions = {
     store,
     authorizeRunner: async () => true,
@@ -690,24 +691,40 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
     assert.equal(reg.shouldWakeNow, true);
     orders.push(reg.workOrder);
   }
+  let pending;
+  if (interrupt) {
+    if (previousAttempts) {
+      await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
+        patch: { followupHook: {
+          ...order.followupHook, wakeAttempts: previousAttempts, wakeTurnId: 'previous', wakeMessageId: 'previous-source',
+          wakeSessionId: 'sm', wakeHostId: 'a',
+        } },
+      }));
+    }
+    await assert.rejects(wakeWorkOrderFollowup({
+      ...wakeOptions,
+      order: orders[0],
+      dispatch: async (target, hostId, envelope) => {
+        pending = await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+        throw new Error('Interrupted before wake activation');
+      },
+    }), /Interrupted before wake activation/);
+    await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
+      patch: { followupHook: { ...order.followupHook, wakeLeaseUntil: 0,
+        ...(previousAttempts ? { fallbackBackoffUntil: Date.now() + 60_000 } : {}) } },
+    }));
+    await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
+  }
+  return { orders, wakeOptions, pending };
+}
+
+async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true } = {}) {
+  const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
     const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
     assert.equal(result.dispatchedItems, 2);
   } else {
-    if (resumePending) {
-      await assert.rejects(wakeWorkOrderFollowup({
-        ...wakeOptions,
-        order: orders[0],
-        dispatch: async (target, hostId, envelope) => {
-          await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
-          throw new Error('Interrupted before wake activation');
-        },
-      }), /Interrupted before wake activation/);
-      await store.mutateWorkOrder('sm', orders[0].workOrderId, (order) => ({
-        patch: { followupHook: { ...order.followupHook, wakeLeaseUntil: 0 } },
-      }));
-    }
     await wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0] });
   }
   const currentOrders = await Promise.all(orders.map((order) => store.getWorkOrder('sm', order.workOrderId)));
@@ -719,6 +736,170 @@ async function enqueueHiddenWake(store, { batch = false, resumePending = false, 
   if (ack) await store.ackPendingTurn('a', wakeTurnId);
   return { wakeTurnId, wakeMessageId, currentOrders, wakeOptions, pending };
 }
+
+test('native context: an unactivated follow-up cannot strand the next user on a rejected epoch', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  await store.updateSession('sm', { runnerEpoch: 72 });
+  const { pending, orders, wakeOptions } = await prepareHiddenWake(store, { interrupt: true, previousAttempts: 2 });
+  const before = await store.getWorkOrder('sm', orders[0].workOrderId);
+  await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  const user = await submit('hello');
+  assert.equal(user.status, 202);
+  const start = sent.find((event) => event.type === 'turn.start');
+  assert.equal(start.payload.runnerEpoch, 73);
+  assert.equal(start.payload.nativeContextNeedsCheckpoint, undefined);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await reply(user.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'fresh' });
+
+  const waiting = await reconcileWorkOrderFollowup({ ...wakeOptions, order: await store.getWorkOrder('sm', before.workOrderId) });
+  assert.deepEqual(waiting.followupHook, before.followupHook);
+  const order = await reconcileWorkOrderFollowup({ ...wakeOptions, order: waiting, nowMs: waiting.followupHook.fallbackBackoffUntil });
+  assert.equal(order.followupHook.wakeAttempts, 3, 'only activation consumes an attempt');
+  assert.equal(order.followupHook.wakeMessageId, pending.envelope.payload.sourceMessageId);
+  const replacement = await store.getPendingTurn('a', pending.turnId);
+  assert.equal(replacement.envelope.payload.runnerEpoch, 73);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.equal((await filterQueuePendingTurns(store, [replacement])).length, 1);
+});
+
+test('native context: interrupted follow-up enqueue permits one silent replay and manual recovery before the FIFO', async (t) => {
+  const env = await fixture(t);
+  const { store, submit, reply, sent, headers } = env;
+  const original = (await submit('Recover me')).jsonBody;
+  await prepareHiddenWake(store, { interrupt: true });
+  const waiting = await queueTwoUserMessages(store, headers);
+  const reject = (id) => reply(id, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  assert.equal((await reject(original.turnId)).jsonBody.nativeContextReplayed, true);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  const replay = starts().at(-1);
+  assert.equal(replay.payload.runnerEpoch, 2);
+  await reject(replay.turnId);
+  assert.equal(starts().length, 2);
+  assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, replay.turnId);
+  const resumed = await handleSessionQueue(req({ action: 'resume_interrupted', turnId: replay.turnId }, headers,
+    { sessionId: 'sm' }), { operation: 'RECOVER' });
+  assert.equal(resumed.status, 200);
+  assert.equal(starts().at(-1).payload.runnerEpoch, 3);
+  assert.equal(starts().at(-1).payload.sourceMessageId, original.message.messageId);
+  await reply(starts().at(-1).turnId);
+  await assertUserQueueContinues(env, waiting);
+});
+
+test('native context: Continue waits for idle evidence and the wake lease, then recovers before TTL', async (t) => {
+  const { store, submit, reply, sent, headers } = await fixture(t);
+  const user = (await submit('Interrupted')).jsonBody;
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true });
+  const setLease = (wakeLeaseUntil) => store.mutateWorkOrder('sm', order.workOrderId, (current) => ({
+    patch: { followupHook: { ...current.followupHook, wakeLeaseUntil } },
+  }));
+  await setLease(Date.now() + 60_000);
+  await reply(user.turnId, 'a', 'Needs checkpoint', 'sm', nativeContextLoss);
+  const resume = () => handleSessionQueue(req({ action: 'resume_interrupted', turnId: user.turnId }, headers,
+    { sessionId: 'sm' }), { operation: 'RECOVER' });
+  assert.equal((await resume()).status, 409);
+  await setLease(Date.now() - 1);
+  await store.upsertHost({ hostId: 'a', activeTurnsCount: 1 });
+  assert.equal((await resume()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+  assert.equal((await store.getSession('sm')).queuePaused.interruptedTurnId, user.turnId);
+  await store.upsertHost({ hostId: 'a', activeTurnsCount: 0 });
+  assert.equal((await resume()).status, 200);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((event) => event.payload.runnerEpoch), [1, 2]);
+  assert.equal(starts[1].payload.sourceMessageId, user.message.messageId);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+});
+
+test('native context: live leases, uncertain follow-ups and unrelated pending deliveries still block rotation', async (t) => {
+  const { store, headers } = await fixture(t);
+  const { pending, orders: [order] } = await prepareHiddenWake(store, { interrupt: true });
+  const compact = async () => (await handleSuperMasterCompact(req({ sessionId: 'sm' }, headers))).status;
+  const setHook = (patch) => store.mutateWorkOrder('sm', order.workOrderId, () => ({
+    patch: { followupHook: { ...order.followupHook, ...patch } },
+  }));
+  await setHook({ wakeLeaseUntil: Date.now() + 60000 });
+  assert.equal(await compact(), 409);
+  await setHook({ wakeEventKey: 'different-event' });
+  assert.equal(await compact(), 409);
+  await setHook({ wakeTurnId: pending.turnId });
+  assert.equal(await compact(), 409);
+  await setHook({ status: 'enqueued', wakeTurnId: pending.turnId });
+  assert.equal(await compact(), 409);
+  await setHook({});
+  const packetId = `wake_${pending.turnId}_1`;
+  await store.putQueueOutbox('sm', packetId, { nativeWake: { turnId: pending.turnId } });
+  assert.equal(await compact(), 409);
+  await store.deleteQueueOutbox('sm', packetId);
+  const host = await store.getHost('a');
+  t.mock.method(store, 'getHost', async () => ({ ...host, queuedTurnsCount: undefined }), { times: 1 });
+  assert.equal(await compact(), 409);
+  await store.enqueuePendingTurn('a', 'unrelated', { type: 'turn.start', sessionId: 'sm', turnId: 'unrelated', payload: {} });
+  assert.equal(await compact(), 409);
+  assert.ok(await store.getPendingTurn('a', 'unrelated'));
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+  await store.ackPendingTurn('a', 'unrelated');
+  assert.equal(await compact(), 201);
+});
+
+test('native context: checkpoint cleanup preserves a mismatched epoch, source or persisted wake receipt', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  const replace = async (patch) => {
+    const envelope = structuredClone(pending.envelope);
+    Object.assign(envelope.payload, patch);
+    await store.enqueuePendingTurn('a', pending.turnId, envelope);
+    await store.upsertHost({ hostId: 'a', activeTurnsCount: 0 });
+  };
+  await replace({ runnerEpoch: 2, sessionEpoch: 2 });
+  assert.equal((await rollover()).status, 409);
+  assert.equal((await store.getPendingTurn('a', pending.turnId)).envelope.payload.runnerEpoch, 2);
+  await replace({ sourceMessageId: 'another-source' });
+  assert.equal((await rollover()).status, 409);
+  await replace({});
+  await store.appendMessage('sm', { turnId: pending.turnId, role: 'assistant', content: 'Already handled' });
+  assert.equal((await rollover()).status, 409);
+  assert.ok(await store.getPendingTurn('a', pending.turnId));
+});
+
+test('native context: delayed checkpoint cleanup cannot acknowledge a newly activated retry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  const { pending, orders: [order], wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
+  const ack = store.ackPendingTurn.bind(store);
+  t.mock.method(store, 'ackPendingTurn', async (...args) => {
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
+    assert.equal(retried.followupHook.status, 'enqueued');
+    return ack(...args);
+  }, { times: 1 });
+  await rollover();
+  const session = await store.getSession('sm');
+  const replacement = await store.getPendingTurn('a', pending.turnId);
+  assert.ok(replacement, 'the retry still needs its polling delivery');
+  assert.equal(replacement.envelope.payload.runnerEpoch, session.runnerEpoch);
+  assert.equal(session.superMasterActiveTurns[pending.turnId].runnerEpoch, session.runnerEpoch);
+  assert.deepEqual(await filterQueuePendingTurns(store, [replacement]), [replacement]);
+});
+
+test('native context: delayed wake activation cannot restore a checkpointed runner after losing its lease', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, rollover } = await fixture(t);
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const put = store.putQueueOutbox.bind(store);
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
+    await store.upsertHost({ hostId: 'a', activeTurnsCount: 0, queuedTurnsCount: 0 });
+    assert.equal((await rollover()).status, 201);
+    return put(...args);
+  }, { times: 1 });
+  await assert.rejects(wakeWorkOrderFollowup({ ...wakeOptions, order }), /lost its runner lease/);
+  assert.equal((await store.getSession('sm')).runnerEpoch, 2);
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeAttempts, 0);
+  const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order });
+  assert.equal(retried.followupHook.wakeAttempts, 1);
+  assert.equal((await store.getPendingTurn('a', retried.followupHook.wakeTurnId)).envelope.payload.runnerEpoch, 2);
+});
 
 test('Super Master: polling a split pending wake restores only the authorized matching command', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1157,7 +1338,8 @@ test('native context does not replay a hidden independent verification trigger',
   const turnId = 't_hidden_verifier';
   const source = await store.appendMessage('sm', { turnId, role: 'system', hidden: true, content: 'Independent verification',
     superMasterVerificationMeta: { roomId: 'sm', workOrderId: 'verification', verificationRunId: 'verify_1' } });
-  await recordSuperMasterDelivery(store, await store.getSession('sm'), source, turnId, 'queue', { registerQueueActive: true });
+  await withSuperMasterLease(store, 'sm', (session) =>
+    recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
   const result = await reply(turnId, 'a', 'Internal checkpoint required', 'sm', nativeContextLoss);
   assert.equal(result.status, 201);
   assert.equal(result.jsonBody.nativeContextReplayed, undefined);

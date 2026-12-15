@@ -4,9 +4,11 @@ const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, hostGroup, sessionGroup } = require('./protocol');
 const { sendToGroup } = require('./webPubSub');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { pendingTurnDigest } = require('./store');
 const {
   buildSuperMasterHandoverContext, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
-  isOrdinarySuperMaster,
+  isOrdinarySuperMaster, isInteractiveSuperMasterSession,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
@@ -230,6 +232,56 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   return compactSuperMaster(store, session, member, nodeMap, hostMap);
 }
 
+function ownsRunnerLease(session, current) {
+  return session.superMasterLease?.token && current?.superMasterLease?.token === session.superMasterLease.token
+    && current.superMasterLease.expiresAt > Date.now() && current.hostId === session.hostId
+    && current.memberId === session.memberId && runnerEpoch(current) === runnerEpoch(session);
+}
+
+// Called inside the session CAS. Null blocks rotation; an empty list needs no cleanup.
+async function checkpointPendingWakes(store, session, member, nodeMap, retireTurnId = '') {
+  const { sessionId, hostId } = session;
+  const rows = await store.listPendingTurns(hostId, { sessionId, limit: 50, metadataOnly: true });
+  const refs = rows.filter(({ turnId }) => turnId !== retireTurnId);
+  if (!refs.length) return [];
+  // A full page may hide another command. Poll and realtime both require
+  // activation under the runner lease, not just a durable pending row.
+  if (rows.length >= 50 || !isInteractiveSuperMasterSession(session) || session.memberId !== member.memberId
+    || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
+    || Object.keys(session.queueActiveTurns || {}).some((id) => id !== retireTurnId)
+    || session.queueOutbox?.some((entry) => entry.turnId !== retireTurnId)
+    || refs.some(({ turnId }) => session.queueDispatch?.turnId === turnId
+      || session.superMasterCompletedTurns?.[turnId]
+      || session.superMasterRetiredTurns?.some((turn) => turn.turnId === turnId))) return null;
+  const { isUnactivatedFollowup } = require('./workOrderFollowup');
+  const pending = [];
+  for (const { turnId, createdAt } of refs) {
+    const record = await store.getPendingTurn(hostId, turnId);
+    if (!record || record.turnId !== turnId || record.createdAt !== createdAt
+      || !await isUnactivatedFollowup(store, session, member, nodeMap, record)) return null;
+    pending.push({ turnId, expectedDigest: pendingTurnDigest(record) });
+  }
+  const host = await store.getHost(hostId);
+  const seen = Date.parse(host?.lastSeenAt);
+  if (host?.hostId !== hostId || host.busy !== false || host.status === 'busy'
+    || host.activeTurnsCount !== 0 || host.queuedTurnsCount !== 0 || host.draining
+    || Date.now() - seen >= HOST_ONLINE_TTL_MS || !refs.every((row) => seen >= Date.parse(row.createdAt))) return null;
+  return pending;
+}
+
+async function retireCheckpointWakes(store, hostId, pending) {
+  // Only after the epoch commits: a retry can otherwise activate the same
+  // unchanged row if our lease expires while the conditional ACK is in flight.
+  for (const { turnId, expectedDigest } of pending) {
+    try {
+      await store.ackPendingTurn(hostId, turnId, { expectedDigest });
+    } catch (error) {
+      // The hook remains wake_pending and can rebuild this attempt on patrol.
+      console.warn('[super-master] Deferred old-epoch wake cleanup.', hostId, turnId, error.message);
+    }
+  }
+}
+
 async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages, activeWorkOrders } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
@@ -246,21 +298,27 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   }
   const nativeBusy = (host?.workspaceTree || []).some((ws) => (ws.sessions || [])
     .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)));
-  const pendingTurns = (await store.listPendingTurns(session.hostId, { limit: 1, sessionId: session.sessionId })).length > 0;
-  const unsettledTurns = Object.entries(session.queueActiveTurns || {})
-    .some(([turnId, turn]) => !turn.cancelRequestedAt && session.superMasterCompletedTurns?.[turnId]);
-  if (Object.keys(session.superMasterActiveTurns || {}).length || nativeBusy || pendingTurns || unsettledTurns) {
-    return automatic ? { session } : { status: 409, jsonBody: {
-      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文。', code: 'SUPER_MASTER_TURN_ACTIVE',
-    } };
-  }
   const nativeContext = isOrdinarySuperMaster(session) && Boolean(session.nativeContextSessionId)
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
   if (automatic && !(isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint)
     && !contextPressure(session, messages, { nativeContext })) return { session };
-  const updated = await store.updateSession(session.sessionId, {
-    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages, activeWorkOrders),
+  const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
+    if (!ownsRunnerLease(session, latest)) throw new Error('Super Master lost its runner lease before checkpoint.');
+    const unsettledTurns = Object.entries(latest.queueActiveTurns || {})
+      .some(([turnId, turn]) => !turn.cancelRequestedAt && latest.superMasterCompletedTurns?.[turnId]);
+    if (Object.keys(latest.superMasterActiveTurns || {}).length || nativeBusy || unsettledTurns) return { abort: true };
+    const wakes = await checkpointPendingWakes(store, latest, member, nodeMap);
+    if (!wakes) return { abort: true };
+    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, activeWorkOrders);
+    if (latest.superMasterLease.expiresAt <= Date.now()) return { abort: true };
+    return { patch, result: wakes };
   });
+  if (!pending) {
+    return automatic ? { session } : { status: 409, jsonBody: {
+      error: '当前仍有执行中的轮次，请完成或停止后再压缩上下文。', code: 'SUPER_MASTER_TURN_ACTIVE',
+    } };
+  }
+  await retireCheckpointWakes(store, session.hostId, pending);
   const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
   const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
   return { session: updated, message, status: 201, jsonBody: {
@@ -295,8 +353,11 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
       requestedEffort: reasoningRouting.requestedEffort || '',
     }
     : null;
-  await store.mutateSession(session.sessionId, (latest) => ({
-    patch: {
+  await store.mutateSession(session.sessionId, (latest) => {
+    if (registerQueueActive && !ownsRunnerLease(session, latest)) {
+      throw new Error('Background wake lost its runner lease before activation.');
+    }
+    return { patch: {
       runnerEpoch: runnerEpoch(session),
       activeRunner: { hostId: session.hostId, runnerEpoch: runnerEpoch(session) },
       ...(!userMessage.hidden ? { hostWatermarks: advanceHostWatermark(latest, session.hostId, userMessage) } : {}),
@@ -318,12 +379,13 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
             ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),
         },
       },
-    },
-  }));
+    } };
+  });
 }
 
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  rolloverSuperMaster, compactSuperMaster, runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  rolloverSuperMaster, compactSuperMaster, checkpointPendingWakes, retireCheckpointWakes, runnerTransitionPatch,
+  prepareSuperMasterHandover, recordSuperMasterDelivery,
 };

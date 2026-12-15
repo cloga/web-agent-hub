@@ -18,6 +18,8 @@ const {
   queueSnapshot,
   queuePressureSnapshot,
   isInteractiveHumanSession,
+  isQueueReceipt,
+  findWakeReceipt,
   isNativeReplaySource,
   nativeWakeRegistration,
   QueueError,
@@ -30,7 +32,7 @@ const {
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
   isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
-const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
+const { prepareSuperMasterHandover, checkpointPendingWakes, runnerTransitionPatch } = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
@@ -195,16 +197,17 @@ function serviceFor(store, overrides = {}) {
         || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
         || (session.queueOutbox || []).some((entry) => entry.turnId !== retireTurnId)) return null;
       const { sessionId, hostId } = session;
-      const [pending, agentNodes, history] = await Promise.all([
-        store.listPendingTurns(hostId, { sessionId, limit: 2 }),
+      const [agentNodes, history] = await Promise.all([
         store.listAgentNodes(),
         store.listMessagePage(sessionId, { limit: 80 }),
       ]);
-      if (pending.some(({ turnId }) => turnId !== retireTurnId)) return null;
       const nodeMap = new Map(agentNodes.map((node) => [node.agentId, node]));
       if (retireTurnId && nodeMap.get(hostId)?.adapterType !== 'copilot-cli') return null;
       if (!canMemberAccessSession(member, session, nodeMap.get(hostId) || null, nodeMap)) return null;
-      return runnerTransitionPatch(store, session, session, member, nodeMap, history.messages);
+      const pending = await checkpointPendingWakes(store, session, member, nodeMap, retireTurnId);
+      if (!pending) return null;
+      const transition = await runnerTransitionPatch(store, session, session, member, nodeMap, history.messages);
+      return session.superMasterLease.expiresAt > Date.now() ? { transition, pending } : null;
     },
     prepareNativeWakeReplay: async (session, member, source, wake, turnId) => {
       const { sessionId, hostId } = session;
@@ -279,24 +282,6 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
   });
   if (result && session) await broadcastQueue(queueSnapshot(session));
   return result;
-}
-
-function isQueueReceipt(message) {
-  return message.workOrderWait !== true && (message.role === 'assistant' || message.role === 'system');
-}
-
-// The transcript can commit before the completion index. Only examine the
-// suffix after this wake's own trigger, which is not itself a receipt.
-async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
-  let after = sourceMessageId;
-  for (;;) {
-    const page = await store.listMessagePage(sessionId, { after, limit: 100 });
-    if (!page) throw new Error('Background wake receipt cursor is missing.');
-    const receipt = page.messages.find((entry) => entry.turnId === turnId && isQueueReceipt(entry));
-    if (receipt || !page.hasMore) return receipt;
-    if (!page.nextAfterCursor || page.nextAfterCursor === after) throw new Error('Background wake receipt cursor did not advance.');
-    after = page.nextAfterCursor;
-  }
 }
 
 // A poll can race a late ACK even after its queue registration was repaired.

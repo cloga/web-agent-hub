@@ -6,6 +6,7 @@ const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { isInteractiveSuperMasterSession, isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, runnerEpoch } = require('./superMaster');
+const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
@@ -52,6 +53,24 @@ function findOriginalUserMessage(messages, sourceTurnId, turnId) {
 
 function isNativeReplaySource(message) {
   return message?.role === 'user' && !message.hidden && !message.superMasterVerificationMeta;
+}
+
+function isQueueReceipt(message) {
+  return message.workOrderWait !== true && (message.role === 'assistant' || message.role === 'system');
+}
+
+// The transcript can commit before the completion index. Only examine the
+// suffix after this wake's own trigger, which is not itself a receipt.
+async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
+  let after = sourceMessageId;
+  for (;;) {
+    const page = await store.listMessagePage(sessionId, { after, limit: 100 });
+    if (!page) throw new Error('Background wake receipt cursor is missing.');
+    const receipt = page.messages.find((entry) => entry.turnId === turnId && isQueueReceipt(entry));
+    if (receipt || !page.hasMore) return receipt;
+    if (!page.nextAfterCursor || page.nextAfterCursor === after) throw new Error('Background wake receipt cursor did not advance.');
+    after = page.nextAfterCursor;
+  }
 }
 
 function needsFreshPageContext(session, receipt, active) {
@@ -833,8 +852,9 @@ function createQueueService({
         || wake.runnerEpoch !== epoch || wake.sourceMessageId !== source?.messageId || !wake.prompt)) return { abort: true };
       const member = await resolveMember(queuedActive.memberId || latest.memberId, latest);
       if (!member || member.memberId !== latest.memberId) return { abort: true };
-      const transition = await prepareNativeCheckpoint(latest, member, turnId);
-      if (!transition) return { abort: true };
+      const checkpoint = await prepareNativeCheckpoint(latest, member, turnId);
+      if (!checkpoint) return { abort: true };
+      const { transition, pending } = checkpoint;
 
       const smActive = { ...latest.superMasterActiveTurns };
       const queueActive = { ...latest.queueActiveTurns };
@@ -889,7 +909,7 @@ function createQueueService({
         if (prepared) await store.putQueueOutbox(sessionId, prepared.outboxId, prepared);
         return {
           patch,
-          result: { completedOutboxId: queuedActive.nativeWakeOutboxId || completedOutbox?.outboxId },
+          result: { pending, completedOutboxId: queuedActive.nativeWakeOutboxId || completedOutbox?.outboxId },
         };
       } catch (error) {
         if (!(error instanceof QueueError) || error.status !== 413) throw error;
@@ -897,7 +917,9 @@ function createQueueService({
         return { abort: true };
       }
     });
-    return result ? { session: updated, ...result } : null;
+    if (!result) return null;
+    await retireCheckpointWakes(store, hostId, result.pending);
+    return { session: updated, completedOutboxId: result.completedOutboxId };
   }
 
   async function continueNativeContextReplay(sessionId, completedOutboxId) {
@@ -1381,7 +1403,9 @@ function createQueueService({
         recoverOfTurnId: targetTurnId,
       },
     });
-    const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
+    const needsCheckpoint = (session) => isInteractiveSuperMasterSession(session)
+      && (session.nativeContextNeedsCheckpoint || meta?.failurePhase === 'native_context' || meta?.reason === 'native_context');
+    const resume = (lease) => store.mutateSession(sessionId, async (latest) => {
       const latestPausedTurnId = sanitizeId(latest.queuePaused?.interruptedTurnId);
       if (latest.queuePaused && latestPausedTurnId !== targetTurnId) {
         return { abort: true };
@@ -1399,37 +1423,45 @@ function createQueueService({
             ...(pausedForTarget ? { queuePaused: null } : {}),
             queueError: '',
           }),
-          result: true,
+          result: [],
         };
       }
       if (queue[0]?.nativeReplayMessageId) throw new QueueError(409, '正在恢复刚才的消息，请稍后重试。');
-      let transition = null;
-      if (isInteractiveSuperMasterSession(latest)
-        && (latest.nativeContextNeedsCheckpoint || meta?.failurePhase === 'native_context' || meta?.reason === 'native_context')) {
+      let checkpoint;
+      if (needsCheckpoint(latest)) {
         if (latest.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may recover this session.');
-        if (latest.superMasterLease?.expiresAt > Date.now()) {
+        if (!lease || latest.superMasterLease?.token !== lease.token || lease.expiresAt <= Date.now()) {
           throw new QueueError(409, '当前上下文正在变更，请刷新后重试。');
         }
-        transition = await prepareNativeCheckpoint(latest, member);
-        if (!transition) throw new QueueError(409, '暂时无法安全重建上下文，请等待运行中的回合完成后重试。');
+        checkpoint = await prepareNativeCheckpoint(latest, member);
+        if (!checkpoint) throw new QueueError(409, '暂时无法安全重建上下文，请等待运行中的回合完成后重试。');
       }
-      queue.unshift(transition && isZeroSideEffect ? {
+      queue.unshift(checkpoint && isZeroSideEffect ? {
         ...resumeItem, nativeReplayMessageId: originalUserMsg.messageId, nativeContextRetries: NATIVE_CONTEXT_RETRY_LIMIT,
       } : resumeItem);
       return {
         patch: queuePatch(latest, {
-          ...transition,
+          ...checkpoint?.transition,
           queuedTurns: queue,
           ...(pausedForTarget ? { queuePaused: null } : {}),
           queueError: '',
           queueCollapsed: false,
           queueRecoveredTurns: [...recovered, targetTurnId].slice(-30),
         }),
-        result: true,
+        result: checkpoint?.pending || [],
       };
     });
-    if (changed) await broadcast(updated);
-    if (changed || !updated?.queuePaused) await drain(sessionId, { now });
+    // Release the runner lease before drain acquires it to send the recovered instruction.
+    const resumed = needsCheckpoint(current)
+      ? await withSuperMasterLease(store, sessionId, (locked) => resume(locked.superMasterLease))
+      : await resume();
+    if (resumed.status === 409) throw new QueueError(409, resumed.jsonBody.error);
+    const { session: updated, result: pending } = resumed;
+    if (pending) {
+      await retireCheckpointWakes(store, updated.hostId, pending);
+      await broadcast(updated);
+    }
+    if (pending || !updated?.queuePaused) await drain(sessionId, { now });
     return queueSnapshot(await store.getSession(sessionId));
   }
 
@@ -1456,6 +1488,8 @@ module.exports = {
   hasActiveTurns,
   queueRoutingBinding,
   isInteractiveHumanSession,
+  isQueueReceipt,
+  findWakeReceipt,
   QueueError,
   MAX_QUEUE_CHARS,
   MAX_SESSION_CHARS,

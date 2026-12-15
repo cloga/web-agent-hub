@@ -799,6 +799,51 @@ function followupWakeTargets(meta) {
   return Array.isArray(meta.batchItems) && meta.batchItems.length > 0 ? meta.batchItems : [meta];
 }
 
+function followupWakeIds(roomId, workOrderId, hook, attempt) {
+  const hash = createHash('sha256')
+    .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${attempt}`)
+    .digest('hex')
+    .slice(0, 24);
+  return { messageId: `m_followup_${hash}`, turnId: `t_followup_${hash}` };
+}
+
+async function isUnactivatedFollowup(store, session, member, nodeMap, record) {
+  const { hostId, sessionId, turnId, envelope } = record;
+  const payload = envelope?.payload;
+  if (!/^t_followup_[a-f0-9]{24}$/.test(turnId) || session.hostId !== hostId || session.sessionId !== sessionId
+    || record.ackedAt || record.dispatchLeaseUntil || record.dispatchLeaseSeq || record.dispatchLeaseToken
+    || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId || envelope.sessionId !== sessionId
+    || envelope.turnId !== turnId || payload?.isSuperMaster !== true || payload.queueManaged !== true
+    || payload.executionMode !== 'readonly' || payload.autoApprove !== false || payload.deliveryMode !== 'queue'
+    || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
+    || payload.sessionEpoch !== payload.runnerEpoch || !payload.sourceMessageId) return false;
+
+  const source = await store.getMessage(sessionId, payload.sourceMessageId);
+  if (!isFollowupWakeMessage(source) || source.hidden !== true || source.sessionId !== sessionId
+    || source.messageId !== payload.sourceMessageId) return false;
+  const { roomId, workOrderId, followupId, wakeEventKey, wakeAttempt, batchItems } = source.superMasterVerificationMeta;
+  if (batchItems || !roomId || !workOrderId || !followupId || !wakeEventKey) return false;
+  const order = await store.getWorkOrder(roomId, workOrderId);
+  const hook = order?.followupHook;
+  if (hook?.status !== FOLLOWUP_STATUSES.WAKE_PENDING || hook.followupId !== followupId
+    || hook.wakeEventKey !== wakeEventKey || !Number.isFinite(hook.wakeLeaseUntil) || hook.wakeLeaseUntil > Date.now()
+    || !Number.isSafeInteger(hook.wakeAttempts) || hook.wakeAttempts < 0
+    || hook.wakeTurnId === turnId || hook.wakeMessageId === source.messageId
+    || hook.auditTrail?.some((event) => event.turnId === turnId)
+    || isOrderStoppedOrSuperseded(order) || shouldDeferToLeadTriage(order)) return false;
+  // A rearmed hook can still name the previous delivery. Only its exact next
+  // attempt is pre-activation; fallback backoff delays retry, not a checkpoint.
+  if (wakeAttempt !== hook.wakeAttempts + 1 || wakeAttempt > (hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) return false;
+  const expected = followupWakeIds(roomId, workOrderId, hook, wakeAttempt);
+  if (expected.turnId !== turnId || expected.messageId !== source.messageId) return false;
+  const owner = await resolveFollowupOwnerSession(store, order);
+  if (owner?.sessionId !== sessionId || owner.hostId !== hostId
+    || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
+  const { findWakeReceipt } = require('./sessionQueue');
+  return !await store.getQueueOutbox(sessionId, wakePacketId(turnId, payload.runnerEpoch))
+    && !await findWakeReceipt(store, sessionId, turnId, source.messageId);
+}
+
 async function recordFollowupWakeDelivery(store, session, trigger, turnId, payload, prompt) {
   let nativeWakeOutboxId = '';
   if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger) && isInteractiveSuperMasterSession(session)) {
@@ -1024,12 +1069,7 @@ async function wakeWorkOrderFollowup({
   if (!claimed.result) return claimed.workOrder;
   hook = claimed.workOrder.followupHook;
 
-  const hash = createHash('sha256')
-    .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${nextAttempt}`)
-    .digest('hex')
-    .slice(0, 24);
-  const messageId = `m_followup_${hash}`;
-  const turnId = `t_followup_${hash}`;
+  const { messageId, turnId } = followupWakeIds(roomId, workOrderId, hook, nextAttempt);
   const ownsLease = (current) => current?.followupHook?.status === FOLLOWUP_STATUSES.WAKE_PENDING
     && current.followupHook.followupId === hook.followupId && current.followupHook.wakeEventKey === hook.wakeEventKey
     && current.followupHook.wakeLeaseUntil === leaseUntil;
@@ -1406,6 +1446,7 @@ module.exports = {
   markFollowupWakePending,
   resolveFollowupOwnerSession,
   isFollowupWakeMessage,
+  isUnactivatedFollowup,
   wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,
   reconcileWorkOrderFollowup,
