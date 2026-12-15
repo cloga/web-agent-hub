@@ -52,7 +52,10 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 - Status dedup is persisted by host/session/profile/repo and compares the last status and safe login.
   Identical evidence is suppressed for 60s after delivery or while its 10s lease is active;
   changed evidence replaces the lease. A superseded lease cannot write a snapshot or start a broadcast.
-  Failed delivery releases only the current lease for retries.
+  A bound operation captures the status revision when it transitions to success; retries cannot
+  replace newer evidence. Failed delivery releases only the current lease for retries and keeps
+  the revision. Newer login guidance replaces an active chat poll without changing its terminal
+  operation result or cancelling the host operation.
   Profile metadata updates use ETags and never reset host liveness, models, or active turns.
   Update route/token/record bind omitted body IDs; supplied IDs must match. Host failure states
   `login_failed`, `cli_unavailable`, `auth_required` normalize to `failed` with allowlisted errors.

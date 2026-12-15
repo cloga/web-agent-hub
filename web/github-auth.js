@@ -147,7 +147,9 @@
       const previousEvidenceAt = entry?.evidenceAt || 0;
       if (entry && evidenceAt < previousEvidenceAt) return false;
       const authenticated = payload.status === 'authenticated';
-      if (authenticated && (entry?.active || entry?.submitting || entry?.interactiveSuccess)) {
+      const interacting = entry?.active || entry?.submitting;
+      if (interacting && (payload.repo !== entry.repo || (!authenticated && evidenceAt <= previousEvidenceAt))) return false;
+      if (authenticated && (interacting || entry?.interactiveSuccess)) {
         if (payload.repo === entry.repo) entry.evidenceAt = evidenceAt;
         return true;
       }
@@ -165,6 +167,10 @@
       entry.evidenceAt = evidenceAt;
       entry.displayName = typeof payload.displayName === 'string' ? payload.displayName.slice(0, 80) : this.hostName(hostId);
       if (typeof payload.repo === 'string') entry.repo = payload.repo.slice(0, 140);
+      if (!authenticated && entry.active && !entry.cancelPending) {
+        this.endOperation(entry, 'auth_required');
+        entry.error = entry.notice = '';
+      }
       if (!entry.active && !entry.submitting) {
         if (authenticated) {
           entry.status = 'succeeded';
@@ -379,7 +385,6 @@
         if (generation !== this.generation || !this.isOwner()) return;
         if (!UUID.test(operation.operationId || '') || !Number.isFinite(Date.parse(operation.expiresAt))) throw new Error('无效的登录操作响应');
         entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt };
-        await this.poll(entry);
       } catch (error) {
         if (generation === this.generation && this.isOwner()) {
           entry.status = 'failed';
@@ -395,6 +400,7 @@
       } finally {
         if (generation === this.generation) { entry.submitting = false; this.changed(entry); }
       }
+      if (entry.active) await this.poll(entry);
     }
     async poll(entry) {
       clearTimeout(entry.timer);

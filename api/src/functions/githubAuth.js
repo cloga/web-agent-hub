@@ -9,7 +9,7 @@ const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/
 const { sendToGroup } = require('../lib/webPubSub');
 const {
   isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
-  PROFILE_STATUSES, OPERATION_STATUSES, TERMINAL, safeOperationStatus, safeLogin,
+  PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus, safeLogin,
 } = require('../lib/githubAuth');
 
 const response = (status, jsonBody, headers = {}) => ({ status, headers: { 'Cache-Control': 'no-store', ...headers }, jsonBody });
@@ -163,7 +163,7 @@ async function startOperation(request, login) {
       return response(409, { error: 'device_login_unconfigured' });
     }
   }
-  const operationId = crypto.randomUUID(), expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
+  const operationId = crypto.randomUUID(), expiresAt = new Date(Date.now() + OPERATION_TTL_MS).toISOString();
   const payload = {
     operationId, profileId: body.profileId, expiresAt,
     ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
@@ -292,21 +292,34 @@ async function projectGithubSuccess(store, record, member) {
   } : (record.action === 'logout' ? {
     profileId: record.profileId, status: 'auth_required', login: '', host: 'github.com', checkedAt,
   } : null);
+  const clearPending = () => store.updateGithubOperation(record.operationId, (current) =>
+    current.successProjectionPending ? { ...current, successProjectionPending: false } : null);
   let lease, envelope, sent = false;
   try {
     if (metadata) {
-      await store.updateGithubProfile(record.hostId, metadata);
       if (record.sessionId) {
         const login = metadata.status === 'authenticated' ? safeLogin(metadata.login) : '';
         const payload = {
           sessionId: record.sessionId, hostId: record.hostId, profileId: record.profileId,
           ...(record.repo ? { repo: record.repo } : {}), status: metadata.status, ...(login ? { login } : {}),
         };
-        lease = await store.claimGithubStatus(payload, { force: true });
-        ({ envelope } = await persistStatusEnvelope(store, member, payload, lease));
+        lease = await store.claimGithubStatus(payload, { projection: {
+          operationId: record.operationId, expiresAt: Date.parse(record.expiresAt),
+          previousRevision: record.successProjectionRevision,
+        } });
+        if (!lease) {
+          await clearPending();
+          return true;
+        }
+        await store.updateGithubProfile(record.hostId, metadata);
+        const persisted = await persistStatusEnvelope(store, member, payload, lease);
+        envelope = persisted.envelope;
+        if (!envelope && !persisted.missing) return true;
+      } else {
+        await store.updateGithubProfile(record.hostId, metadata);
       }
     }
-    await store.updateGithubOperation(record.operationId, (current) => ({ ...current, successProjectionPending: false }));
+    await clearPending();
     if (!envelope) return true;
     const delivery = await broadcastStatusEnvelope(store, lease, envelope);
     sent = delivery === 'sent';
@@ -344,13 +357,15 @@ async function handleUpdateGithubOperation(request) {
   if (finished(current) && !repairing(current) && !replay(current)) return response(409, { error: 'operation_terminal' });
   if (!OPERATION_STATUSES.has(body.status) || !state) return response(400, { error: 'invalid_status' });
   if (replay(current) && !repairing(current)) return response(200, { ok: true });
+  const successProjectionRevision = body.status === 'succeeded' && !TERMINAL.has(current.state.status) && current.sessionId
+    ? await store.getGithubStatusRevision(current) : null;
   const next = await store.updateGithubOperation(record.operationId, (r) => {
     if (repairing(r)) return r;
     if (replay(r)) return r;
     if (finished(r)) return null;
     if (r.state.status === 'code_ready' && body.status === 'pending') return r;
     return { ...r, state: safeOperationStatus(body, r), ...(body.status === 'succeeded' ? {
-      successProjectionPending: true, successProjectionAt: new Date().toISOString(),
+      successProjectionPending: true, successProjectionAt: new Date().toISOString(), successProjectionRevision,
     } : {}) };
   });
   if (!next) return response(409, { error: 'operation_terminal' });

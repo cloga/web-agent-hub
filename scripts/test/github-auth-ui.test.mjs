@@ -963,13 +963,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     } finally { await f.close(); }
   });
 
-  test('bound login success clears browser guidance and immediate auth_required reopens it', async (t) => {
+  test('newer auth_required replaces live login polling and ignores the delayed success response', { timeout: 20000 }, async (t) => {
     const require = createRequire(import.meta.url);
     const load = Module._load;
     const registration = t.mock.method(Module, '_load', function (name, ...args) {
       return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
     });
-    const { handleGithubStatus, handleGithubLogin, handleUpdateGithubOperation } = require('../../api/src/functions/githubAuth.js');
+    const { handleGithubStatus, handleGithubLogin, handleGetGithubOperation, handleUpdateGithubOperation } = require('../../api/src/functions/githubAuth.js');
     const { signSessionToken } = require('../../api/src/lib/auth.js');
     const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
     registration.mock.restore();
@@ -999,32 +999,66 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     });
     const target = { sessionId: 'chat', profileId: PROFILE_ID, repo: PROJECT_REPO };
     const report = () => handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
+    const ownerHeaders = new Map([['cookie', `hub_session=${signSessionToken('owner', process.env)}`]]);
+    const pendingPoll = Promise.withResolvers(), releasePoll = Promise.withResolvers();
     const f = await fixture(390), { page } = f;
+    let operationId;
     try {
+      await page.route('**/api/github-auth/hosts/host-0/login', async (route) => {
+        const started = await handleGithubLogin({
+          params: { hostId: 'host-0' }, headers: ownerHeaders, json: async () => route.request().postDataJSON(),
+        });
+        assert.equal(started.status, 202);
+        ({ operationId } = started.jsonBody);
+        const device = await handleUpdateGithubOperation(hostRequest({
+          status: 'code_ready', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device',
+        }, { opId: operationId }));
+        assert.equal(device.status, 200);
+        await route.fulfill({ status: started.status, json: started.jsonBody });
+      });
+      let polls = 0;
+      await page.route('**/api/github-auth/operations/*', async (route) => {
+        assert.ok(route.request().url().endsWith(`/operations/${operationId}`));
+        const result = await handleGetGithubOperation({ params: { opId: operationId }, headers: ownerHeaders });
+        if (++polls === 2) {
+          pendingPoll.resolve();
+          await releasePoll.promise;
+        }
+        await route.fulfill({ status: result.status, json: result.jsonBody });
+      });
       const card = page.locator('#messages .github-auth-card');
+      const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
       assert.equal((await report()).status, 200);
       await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[0]);
-      await card.getByText('需要登录 GitHub', { exact: true }).waitFor();
-      const started = await handleGithubLogin({
-        params: { hostId: 'host-0' },
-        headers: new Map([['cookie', `hub_session=${signSessionToken('owner', process.env)}`]]),
-        json: async () => target,
-      });
-      assert.equal(started.status, 202);
+      await login.click();
+      await card.locator('.github-device-code').waitFor();
       const succeeded = await handleUpdateGithubOperation(hostRequest({
         status: 'succeeded', profile: { profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, host: 'github.com' },
-      }, { opId: started.jsonBody.operationId }));
+      }, { opId: operationId }));
       assert.equal(succeeded.status, 200);
       assert.equal(sent.length, 2);
-      assert.ok(Date.parse(sent[1].ts) - Date.parse(sent[0].ts) < 60000);
-      assert.deepEqual((await store.getSession('chat')).githubAuthStatuses, [sent[1]]);
+      await advancePoll(page);
+      await pendingPoll.promise;
       await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[1]);
-      assert.equal(await card.count(), 0);
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[0]);
+      assert.equal(await card.getAttribute('data-status'), 'connecting', 'stale guidance must not interrupt login');
       assert.deepEqual((await report()).jsonBody, { ok: true, deduped: false });
       assert.deepEqual((await store.getSession('chat')).githubAuthStatuses, [sent[2]]);
       await page.evaluate((event) => window.uxFixture.handleHubEvent(event), sent[2]);
-      await card.getByText('需要登录 GitHub', { exact: true }).waitFor();
-    } finally { await f.close(); }
+      assert.equal(await card.getAttribute('data-status'), 'auth_required', 'guidance updates before the poll returns');
+      assert.equal(await card.locator('.github-device-code').count(), 0);
+      const response = page.waitForResponse((result) => result.url().endsWith(`/operations/${operationId}`));
+      releasePoll.resolve();
+      assert.equal((await (await response).json()).status, 'succeeded');
+      await page.clock.runFor(4500);
+      assert.equal(await card.getAttribute('data-status'), 'auth_required');
+      assert.equal(await login.isEnabled(), true);
+      assert.equal(await card.getByText(SIGNED_IN, { exact: true }).count(), 0);
+      assert.equal(polls, 2);
+    } finally {
+      releasePoll.resolve();
+      await f.close();
+    }
   });
 
   test('authenticated status and session restore never pop up noisy signed-in cards while newer auth_required re-opens', async () => {

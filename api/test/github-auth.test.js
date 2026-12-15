@@ -566,6 +566,60 @@ function tableMock() {
     async upsertEntity(row) { rows.set(keyOf(row), { ...row, etag: String(++version) }); },
   };
 }
+
+test('a delayed success projector cannot reclaim a lease after newer auth_required', { timeout: 5000 }, async (t) => {
+  const { store: memory, messages } = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const sessionsTable = tableMock();
+  const azure = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, _ensureInit: async () => {}, hosts: memory.hosts,
+    getAgentNode: async () => null, listHosts: () => memory.listHosts(),
+  });
+  for (const [sessionId, store, peer] of [['memory', memory, memory], ['azure', azure(), azure()]]) {
+    resetStoreForTest(store);
+    await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner' });
+    const target = { sessionId, profileId: 'work', repo: 'acme/repo' };
+    const report = () => handlers.handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
+    const id = (await start(memory, target)).jsonBody.operationId;
+    assert.equal((await report()).status, 200);
+    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    const claim = store.claimGithubStatus;
+    store.claimGithubStatus = async function (payload, options) {
+      if (payload.status === 'authenticated') {
+        store.claimGithubStatus = claim;
+        reached.resolve();
+        await release.promise;
+      }
+      return claim.call(this, payload, options);
+    };
+    const update = () => handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }));
+    const delayed = update();
+    try {
+      await Promise.race([reached.promise, delayed.then(() => assert.fail('projection did not reach the lease claim'))]);
+      resetStoreForTest(peer);
+      const poll = await handlers.handleGetGithubOperation(request({}, 'owner', { opId: id }));
+      assert.equal(poll.jsonBody.status, 'succeeded');
+      assert.equal((await peer.getSession(sessionId)).githubAuthStatuses[0].payload.status, 'authenticated');
+      assert.deepEqual((await report()).jsonBody, { ok: true, deduped: false });
+      const loss = messages.at(-1).body, sent = messages.length;
+      release.resolve();
+      assert.equal((await delayed).status, 200);
+      assert.deepEqual((await peer.getSession(sessionId)).githubAuthStatuses, [loss]);
+      assert.equal(messages.length, sent, `${sessionId}: stale success must not broadcast`);
+      assert.deepEqual((await report()).jsonBody, { ok: true, deduped: true });
+
+      const next = (await start(memory, target)).jsonBody.operationId;
+      assert.equal((await handlers.handleUpdateGithubOperation(opRequest(next,
+        { status: 'succeeded', profile: profile() }))).status, 200);
+      assert.equal((await peer.getSession(sessionId)).githubAuthStatuses[0].payload.status, 'authenticated');
+    } finally {
+      release.resolve();
+      await delayed;
+      store.claimGithubStatus = claim;
+    }
+  }
+});
+
 test('superseded reports cannot commit a snapshot, broadcast, or release the replacement lease', { timeout: 5000 }, async (t) => {
   const { store: memory, messages } = setup(t);
   await memory.upsertHost({ hostId: 'pc' });
