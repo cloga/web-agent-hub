@@ -5633,6 +5633,21 @@ body.msg-sheet-open {
   color: var(--danger);
 }
 
+.queue-sync-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.queue-sync-error-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .queue-edit-actions {
   display: flex;
   gap: 4px;
@@ -7301,6 +7316,14 @@ body.msg-sheet-open {
   font-weight: 600;
   color: var(--accent);
   flex-shrink: 0;
+}
+
+.turn-rail-preview.is-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.turn-rail-preview.is-error .turn-rail-preview-idx {
+  color: var(--danger);
 }
 
 .turn-rail-preview-text {

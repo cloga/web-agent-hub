@@ -8059,13 +8059,41 @@
   let turnRailScrollRaf = 0;
   let turnRailPreviewHideTimer = null;
 
-  function showTurnRailPreview(badgeText, text, autoHideMs = 0) {
+  function isTransientNetworkError(err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    const name = String(err?.name || '');
+    const raw = String(err?.message || err || '').trim();
+    if (name === 'AbortError' || /timed?\s*out|timeout|aborted/i.test(raw)) return true;
+    if (/failed to fetch|load failed|networkerror|network request failed|fetch failed|err_network|err_internet_disconnected/i.test(raw)) {
+      return true;
+    }
+    const status = Number(err?.status || err?.statusCode || 0);
+    return status === 408 || status === 429 || (status >= 502 && status <= 504);
+  }
+
+  function formatSyncNetworkError(err, fallback = '请稍后重试') {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return '当前网络已断开，恢复后将自动重同步';
+    }
+    const name = String(err?.name || '');
+    const raw = String(err?.message || err || '').trim();
+    if (name === 'AbortError' || /timed?\s*out|timeout|aborted/i.test(raw)) {
+      return '请求超时，网络较慢，请稍后重试';
+    }
+    if (/failed to fetch|load failed|networkerror|network request failed|fetch failed|err_network|err_internet_disconnected/i.test(raw)) {
+      return '网络连接异常或切换中，请稍后重试';
+    }
+    return raw || fallback;
+  }
+
+  function showTurnRailPreview(badgeText, text, autoHideMs = 0, { tone = '' } = {}) {
     if (!els.turnRailPreview) return;
     if (turnRailPreviewHideTimer) {
       clearTimeout(turnRailPreviewHideTimer);
       turnRailPreviewHideTimer = null;
     }
     els.turnRailPreview.textContent = '';
+    els.turnRailPreview.classList.toggle('is-error', tone === 'error');
     const num = document.createElement('span');
     num.className = 'turn-rail-preview-idx';
     num.textContent = badgeText;
@@ -8077,7 +8105,10 @@
     els.turnRailPreview.classList.remove('hidden');
     if (autoHideMs > 0) {
       turnRailPreviewHideTimer = setTimeout(() => {
-        if (els.turnRailPreview) els.turnRailPreview.classList.add('hidden');
+        if (els.turnRailPreview) {
+          els.turnRailPreview.classList.add('hidden');
+          els.turnRailPreview.classList.remove('is-error');
+        }
         turnRailPreviewHideTimer = null;
       }, autoHideMs);
     }
@@ -9406,7 +9437,7 @@
       }
       await Promise.all(tasks);
     } catch (err) {
-      showTurnRailPreview('同步失败', err.message || '会话状态同步失败，请重试', 4000);
+      showTurnRailPreview('同步失败', formatSyncNetworkError(err, '会话状态同步失败，请重试'), 4000, { tone: 'error' });
     } finally {
       smPanelState.syncing = false;
     }
@@ -11776,7 +11807,7 @@
         state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false, pendingRuns };
         state.messages = [];
         state.autoScrollPinned = true;
-        loadMessages(state.activeSessionId).catch((error) => showTurnRailPreview('加载失败', error.message, 5000));
+        loadMessages(state.activeSessionId).catch((error) => showTurnRailPreview('加载失败', formatSyncNetworkError(error, '加载消息失败，请重试'), 5000, { tone: 'error' }));
       });
       appendRow(latest);
     }
@@ -12231,19 +12262,56 @@
     }
   }
 
-  function queueEditError(message) {
+  const QUEUE_SYNC_RETRY_DELAYS_MS = [1500, 3000, 6000];
+  const queueSyncRetry = { sessionId: '', attempt: 0, timer: null, failed: false };
+
+  function clearQueueSyncRetry(sessionId = '') {
+    if (sessionId && queueSyncRetry.sessionId && queueSyncRetry.sessionId !== sessionId) return;
+    if (queueSyncRetry.timer) {
+      clearTimeout(queueSyncRetry.timer);
+      queueSyncRetry.timer = null;
+    }
+    queueSyncRetry.attempt = 0;
+    queueSyncRetry.failed = false;
+    if (!sessionId || queueSyncRetry.sessionId === sessionId) queueSyncRetry.sessionId = '';
+  }
+
+  function clearQueueSyncError() {
+    if (!els.queueBanner) return;
+    const status = els.queueBanner.querySelector('#queue-sync-error');
+    if (status) status.remove();
+    if (!els.queueBanner.children.length) els.queueBanner.classList.add('hidden');
+  }
+
+  function queueEditError(message, { retrySessionId = '' } = {}) {
     const error = els.queueBanner?.querySelector('#queue-edit-error');
     if (error) error.textContent = message;
     else if (els.queueBanner) {
       let status = els.queueBanner.querySelector('#queue-sync-error');
       if (!status) {
-        status = document.createElement('small');
+        status = document.createElement('div');
         status.id = 'queue-sync-error';
-        status.className = 'queue-edit-error';
+        status.className = 'queue-edit-error queue-sync-error-row';
         status.setAttribute('role', 'alert');
         els.queueBanner.appendChild(status);
       }
-      status.textContent = message;
+      status.textContent = '';
+      const text = document.createElement('span');
+      text.className = 'queue-sync-error-text';
+      text.textContent = message;
+      status.appendChild(text);
+      if (retrySessionId) {
+        const retryBtn = document.createElement('button');
+        retryBtn.id = 'queue-sync-retry-btn';
+        retryBtn.type = 'button';
+        retryBtn.className = 'queue-mini-btn';
+        retryBtn.textContent = '重试';
+        retryBtn.addEventListener('click', () => {
+          retryBtn.disabled = true;
+          refreshQueue(retrySessionId, { resetRetry: true });
+        });
+        status.appendChild(retryBtn);
+      }
       els.queueBanner.classList.remove('hidden');
     }
   }
@@ -12262,10 +12330,45 @@
         (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
   }
 
-  async function refreshQueue(sessionId) {
+  async function refreshQueue(sessionId, { resetRetry = false } = {}) {
     if (!sessionId) return;
-    try { await queueRequest(sessionId); }
-    catch (err) { queueEditError(`同步队列失败：${err.message}`); }
+    if (resetRetry || queueSyncRetry.sessionId !== sessionId) {
+      if (queueSyncRetry.timer) {
+        clearTimeout(queueSyncRetry.timer);
+        queueSyncRetry.timer = null;
+      }
+      queueSyncRetry.sessionId = sessionId;
+      queueSyncRetry.attempt = 0;
+    }
+    try {
+      await queueRequest(sessionId);
+      clearQueueSyncRetry(sessionId);
+      if (state.activeSessionId === sessionId) clearQueueSyncError();
+    } catch (err) {
+      if (state.activeSessionId !== sessionId) {
+        clearQueueSyncRetry(sessionId);
+        return;
+      }
+      queueSyncRetry.sessionId = sessionId;
+      queueSyncRetry.failed = true;
+      const friendly = formatSyncNetworkError(err, '请稍后重试');
+      queueEditError(`同步队列失败：${friendly}`, { retrySessionId: sessionId });
+      const canRetry = isTransientNetworkError(err)
+        && queueSyncRetry.attempt < QUEUE_SYNC_RETRY_DELAYS_MS.length
+        && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+        && (typeof navigator === 'undefined' || navigator.onLine !== false);
+      if (canRetry) {
+        const delayMs = QUEUE_SYNC_RETRY_DELAYS_MS[queueSyncRetry.attempt];
+        queueSyncRetry.attempt += 1;
+        if (queueSyncRetry.timer) clearTimeout(queueSyncRetry.timer);
+        queueSyncRetry.timer = setTimeout(() => {
+          queueSyncRetry.timer = null;
+          if (state.activeSessionId === sessionId && queueSyncRetry.failed) {
+            refreshQueue(sessionId);
+          }
+        }, delayMs);
+      }
+    }
   }
 
   async function beginQueueEdit(item) {
@@ -16041,7 +16144,7 @@
         : previousTop + els.messages.scrollHeight - previousHeight;
     } catch (error) {
       if (state.activeSessionId === sessionId && state.messagePaging === paging) {
-        showTurnRailPreview('加载失败', error.message || '无法加载更早消息，请重试。', 5000);
+        showTurnRailPreview('加载失败', formatSyncNetworkError(error, '无法加载更早消息，请重试。'), 5000, { tone: 'error' });
       }
     } finally {
       paging.loading = false;
@@ -19338,6 +19441,9 @@
         await connectRealtime().catch(() => {});
       }
       await syncSuperMasterAndSessionState();
+      if (queueSyncRetry.failed && state.activeSessionId && queueSyncRetry.sessionId === state.activeSessionId) {
+        refreshQueue(state.activeSessionId, { resetRetry: true });
+      }
     } finally {
       state.resumingVisibility = false;
     }
@@ -19352,6 +19458,9 @@
     if (document.visibilityState === 'visible') {
       ensureLiveTurnTimerTicker();
       if (state.member) resumeFromBackground().catch(() => {});
+      else if (queueSyncRetry.failed && state.activeSessionId && queueSyncRetry.sessionId === state.activeSessionId) {
+        refreshQueue(state.activeSessionId, { resetRetry: true });
+      }
     }
   });
 
@@ -19364,6 +19473,8 @@
   window.addEventListener('online', () => {
     if (state.member) {
       resumeFromBackground({ forceReconnect: true }).catch(() => {});
+    } else if (queueSyncRetry.failed && state.activeSessionId && queueSyncRetry.sessionId === state.activeSessionId) {
+      refreshQueue(state.activeSessionId, { resetRetry: true });
     }
   });
 
