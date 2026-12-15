@@ -32,7 +32,7 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   setting unless its request explicitly includes `oauthClientId`. Azure uses ETags
   so concurrent edits to different fields cannot overwrite each other. Invalid IDs
   already in storage are ignored so the fallback and settings repair remain available.
-- Inventory is allowlisted to `{cliAvailable,cliUpgradeRequired?,cliVersion?,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
+- Inventory is allowlisted to `{cliAvailable,cliUpgradeRequired?,cliVersion?,probeTimedOut?,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
   at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
 - Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.
   Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never

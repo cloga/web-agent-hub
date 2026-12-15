@@ -906,12 +906,13 @@ test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with
   assert.equal(controller.getCached().cliUpgradeRequired, true);
   assert.equal(controller.getCached().cliVersion, '2.71.2');
 
-  // Transient error on default compatibility probe during unauthenticated refresh preserves cliUpgradeRequired and fails closed
+  // Transient timeout on default compatibility probe during unauthenticated refresh preserves cliUpgradeRequired and reports timeout
   transientTimeout = true;
   await controller.action({ operationId: 'op-empty-timeout-refresh', profileId: 'empty-profile', action: 'refresh' });
-  assert.equal(reports.at(-1).status, 'login_failed');
+  assert.equal(reports.at(-1).status, 'timeout');
   assert.equal(controller.getCached().cliUpgradeRequired, true);
   assert.equal(controller.getCached().cliVersion, '2.71.2');
+  assert.equal(controller.getCached().probeTimedOut, true);
   transientTimeout = false;
 
   // Once gh is upgraded on the host, refresh on an unauthenticated profile verifies gh and clears cliUpgradeRequired
@@ -928,6 +929,165 @@ test('outdated gh CLI unsupported-flag failures report cli_upgrade_required with
   assert.equal(reports.at(-1).profile.status, 'authenticated');
   assert.equal(controller.getCached().cliUpgradeRequired, undefined);
   assert.equal(controller.getCached().cliVersion, undefined);
+});
+
+test('Windows taskkill exit 128 requires child close (stdio EOF) and stays fail-closed when descendants hold pipes open', async () => {
+  for (const [label, closeTiming, killErrCode, killerExit, expectUnconfirmed] of [
+    ['child closed before taskkill 128', 'before', null, 128, false],
+    ['child closes right after taskkill 128 with ESRCH', 'after', 'ESRCH', 128, false],
+    ['PID still alive on taskkill 128', 'never', null, 128, true],
+    ['taskkill access denied exit 1', 'before', 'ESRCH', 1, true],
+  ]) {
+    const children = [];
+    const proc = launchGitHubProcess(['auth', 'status'], {
+      platform: 'win32',
+      executable: { command: 'fake-gh.exe', prefix: [] },
+      env: { SystemRoot: 'fake-win' },
+      killImpl() {
+        if (killErrCode) throw Object.assign(new Error(killErrCode), { code: killErrCode });
+      },
+      spawnImpl(command, args) {
+        const child = Object.assign(new EventEmitter(), {
+          pid: children.length === 0 ? 4321 : 4322,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+        });
+        children.push({ command, args, child });
+        return child;
+      },
+    });
+    proc.cancel();
+    if (closeTiming === 'before') children[0].child.emit('close', 0);
+    children[1].child.emit('close', killerExit);
+    if (closeTiming === 'after') children[0].child.emit('close', 0);
+    const result = await proc.completion;
+    assert.equal(result.terminationUnconfirmed, expectUnconfirmed, label);
+    assert.equal(result.error, expectUnconfirmed ? 'GITHUB_TERMINATION_UNCONFIRMED' : '', label);
+  }
+
+  // When taskkill exits 128 and root PID is ESRCH, if child never closes (e.g., grandchild holds stdio open), completion must NOT confirm early.
+  const children = [];
+  const held = launchGitHubProcess(['auth', 'status'], {
+    platform: 'win32',
+    executable: { command: 'fake-gh.exe', prefix: [] },
+    env: { SystemRoot: 'fake-win' },
+    killImpl() { throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' }); },
+    spawnImpl(command, args) {
+      const child = Object.assign(new EventEmitter(), {
+        pid: children.length === 0 ? 4321 : 4322,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      });
+      children.push({ command, args, child });
+      return child;
+    },
+  });
+  let settledEarly = false;
+  held.completion.then(() => { settledEarly = true; });
+  held.cancel();
+  children[1].child.emit('close', 128);
+  await nextTick();
+  assert.equal(settledEarly, false, 'must wait for child close when pipes remain open');
+  children[0].child.emit('close', 0);
+  const done = await held.completion;
+  assert.equal(done.terminationUnconfirmed, false);
+});
+
+test('background probe failure preserves cached profiles with probeTimedOut and refresh/device timeouts report timeout', async (t) => {
+  const homeDir = fixture(t), reports = [], warnings = [];
+  const { configDir } = resolveGitHubProfile('example-owner', { homeDir, create: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  let mode = 'ok';
+  const controller = createGitHubAuthController({
+    homeDir,
+    env: appEnv,
+    ttlMs: 120000,
+    logger: { warn: (msg) => warnings.push(msg) },
+    emit: async (state) => reports.push(state),
+    deviceWait: async () => {},
+    deviceFetch: async (url, init) => {
+      if (url.endsWith('/access_token') && mode === 'poll_timeout_once') {
+        mode = 'ok';
+        throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      }
+      if (url.endsWith('/device/code') && mode === 'device_timeout') {
+        throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      }
+      return fixtureDeviceFetch()(url, init);
+    },
+    execute: async () => {
+      if (mode === 'unconfirmed') throw Object.assign(new Error('unconfirmed'), { terminationUnconfirmed: true });
+      if (mode === 'gh_timeout') throw Object.assign(new Error('timeout'), { code: 'GITHUB_TIMEOUT' });
+      return summary('example-owner');
+    },
+  });
+  t.after(() => controller.dispose());
+
+  // Seed healthy cache
+  const initial = await controller.probe({ force: true });
+  assert.equal(initial.cliAvailable, true);
+  assert.equal(initial.profiles.find((p) => p.profileId === 'example-owner').status, 'authenticated');
+
+  // Background probe failure preserves cliAvailable and existing profiles while flagging probeTimedOut
+  mode = 'unconfirmed';
+  const realNow = Date.now;
+  Date.now = () => realNow() + 130000;
+  try {
+    controller.getCached();
+    await nextTick();
+    await nextTick();
+  } finally {
+    Date.now = realNow;
+  }
+  const degraded = controller.getCached();
+  assert.equal(degraded.cliAvailable, true);
+  assert.equal(degraded.probeTimedOut, true);
+  assert.equal(degraded.profiles.find((p) => p.profileId === 'example-owner').status, 'authenticated');
+  assert.equal(warnings.length, 1);
+
+  // Refresh hitting GITHUB_TIMEOUT reports timeout instead of login_failed
+  mode = 'gh_timeout';
+  await controller.action({ operationId: 'op-refresh-timeout', profileId: 'example-owner', action: 'refresh' });
+  assert.equal(reports.at(-1).status, 'timeout');
+  assert.equal(controller.getCached().probeTimedOut, true);
+
+  // Logout on another profile preserves probeTimedOut while timed-out profiles remain in cache
+  resolveGitHubProfile('other-profile', { homeDir, create: true });
+  await controller.action({ operationId: 'op-logout-keeps-timeout', profileId: 'other-profile', action: 'logout' });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.equal(controller.getCached().probeTimedOut, true);
+
+  // Device flow recovers from a single transient poll TimeoutError and clears probeTimedOut on success
+  mode = 'poll_timeout_once';
+  await controller.startDeviceCodeLogin({ operationId: 'op-poll-retry', profileId: 'example-owner' });
+  assert.equal(reports.at(-1).status, 'succeeded');
+  assert.equal(controller.getCached().probeTimedOut, undefined);
+
+  // Initial /device/code TimeoutError reports timeout instead of login_failed
+  mode = 'device_timeout';
+  await controller.startDeviceCodeLogin({ operationId: 'op-device-timeout', profileId: 'example-owner' });
+  assert.equal(reports.at(-1).status, 'timeout');
+
+  // Disposing while a background probe is in flight does not mutate cache, warn, or fire onProfileChanged
+  let profileChanges = 0;
+  let releaseProbe;
+  const warningsAfterDispose = [];
+  const disposable = createGitHubAuthController({
+    homeDir,
+    env: appEnv,
+    logger: { warn: (msg) => warningsAfterDispose.push(msg) },
+    onProfileChanged: () => { profileChanges++; },
+    execute: () => new Promise((resolve) => { releaseProbe = () => resolve(summary('example-owner')); }),
+  });
+  disposable.getCached();
+  await nextTick();
+  disposable.dispose();
+  releaseProbe?.();
+  await nextTick();
+  await nextTick();
+  assert.equal(warningsAfterDispose.length, 0);
+  assert.equal(profileChanges, 0);
+  assert.equal(disposable.getCached().probeTimedOut, undefined);
 });
 
 for (const engine of ['sdk', 'acp', 'cli']) {

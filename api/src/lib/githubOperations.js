@@ -176,7 +176,7 @@ async function updateGithubProfile(store, hostId, rawProfile, { githubStatusLeas
       || Date.parse(previous?.checkedAt) > Date.parse(profile.checkedAt)) return null;
     const profiles = [...(previous?.profiles || []).filter((p) => p.profileId !== profile.profileId), profile].slice(-16);
     const base = previous && profile.status === 'authenticated'
-      ? Object.fromEntries(Object.entries(previous).filter(([k]) => k !== 'cliUpgradeRequired' && k !== 'cliVersion'))
+      ? Object.fromEntries(Object.entries(previous).filter(([k]) => !['cliUpgradeRequired', 'cliVersion', 'probeTimedOut'].includes(k)))
       : previous;
     return { ...host, githubAuth: { ...base, cliAvailable: true,
       checkedAt: timestamp(profile.checkedAt), profiles } };

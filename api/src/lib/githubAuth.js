@@ -44,6 +44,7 @@ function sanitizeGithubAuth(raw) {
     ? raw.cliVersion : '';
   return { cliAvailable: raw.cliAvailable === true,
     ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
+    ...(raw.probeTimedOut === true ? { probeTimedOut: true } : {}),
     ...(typeof raw.deviceLoginConfigured === 'boolean' ? { deviceLoginConfigured: raw.deviceLoginConfigured } : {}),
     ...(typeof raw.supportsRemoteClientId === 'boolean' ? { supportsRemoteClientId: raw.supportsRemoteClientId } : {}),
     checkedAt: timestamp(raw.checkedAt), profiles };
