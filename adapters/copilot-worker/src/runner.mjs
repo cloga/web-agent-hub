@@ -1736,6 +1736,7 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const interactiveWrap = ctx.interactiveWrap;
+    const hasUserInputHandler = !isAsk && !isNoTools && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
@@ -1765,6 +1766,7 @@ export function createCopilotRunner({
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
       hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain),
+      hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
       builtinGitHubRead,
@@ -1888,6 +1890,7 @@ export function createCopilotRunner({
       }
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
+      let awaitingQuestionCount = 0;
       let nativeAutopilotActive = false;
       let aborted = false;
       const updateAutopilotCap = async (maxContinues) => {
@@ -1925,6 +1928,16 @@ export function createCopilotRunner({
       };
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, spec.execute])),
+        onUserInputRequest: hasUserInputHandler ? async (request) => {
+          awaitingQuestionCount += 1;
+          lastActivity = Date.now();
+          try {
+            return await ctx.onQuestion(request);
+          } finally {
+            awaitingQuestionCount -= 1;
+            lastActivity = Date.now();
+          }
+        } : null,
         onPreToolUse: ({ toolName, toolArgs } = {}) => {
           const rawToolName = String(toolName || '').trim();
           const lowerToolName = rawToolName.toLowerCase();
@@ -2226,6 +2239,13 @@ export function createCopilotRunner({
           workingDirectory: ctx.workspaceDir,
           ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
           ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
+          ...(hasUserInputHandler ? {
+            onUserInputRequest: async (request) => {
+              const handler = turnRef.current?.onUserInputRequest;
+              if (!handler) throw new Error('Copilot turn is no longer active.');
+              return handler(request);
+            },
+          } : {}),
           onPermissionRequest: turnRef
             ? async (req) => {
               if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
@@ -2651,7 +2671,7 @@ export function createCopilotRunner({
       const stopLease = startTurnLease({
         ...leaseBudgets, logger, label: 'Copilot SDK', softWrapUpMs,
         getLastActivity: () => lastActivity,
-        isAwaitingApproval: () => awaitingApprovalCount > 0,
+        isAwaitingApproval: () => awaitingApprovalCount > 0 || awaitingQuestionCount > 0,
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
         onSoftWrapUp: interactiveWrap || nativeAutopilotActive

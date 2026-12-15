@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { resolveAzureProfile } from '../../shared/azureAuth.mjs';
+import { resolveGitHubProfile } from '../../shared/githubAuth.mjs';
+
+function fixture(t, adapterType, runTurn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-direct-chat-'));
+  const outputs = [];
+  const events = [];
+  const envelopes = new Map();
+  const bridge = new WebAgentHubBridge({
+    adapterType, hubUrl: 'https://hub.example', workspacesMap: { owner: root },
+    azureAuthOptions: { homeDir: root }, githubAuthOptions: { homeDir: root },
+    inspectGitWorkspaceImpl: async () => null,
+    runTurnPreflightImpl: async () => ({ ok: true }),
+    githubAuthController: { getCached: () => ({ profiles: [] }), probe: async () => ({ profiles: [] }), dispose() {} },
+    staleTurnIdleMs: 100,
+    fetchImpl: async (url, init) => {
+      const request = new URL(url);
+      if (request.pathname === '/api/hosts/azure/task-context') {
+        const envelope = envelopes.get(request.searchParams.get('turnId'));
+        return { ok: true, json: async () => ({ envelope, azureContext: envelope.payload.azureContext }) };
+      }
+      if (request.pathname === '/api/attachments/presign') return { ok: true, json: async () => ({ mode: 'inline' }) };
+      if (request.pathname === '/api/attachments') {
+        const { filename } = JSON.parse(init.body);
+        outputs.push(filename);
+        return { ok: true, json: async () => ({ attachmentId: filename, filename }) };
+      }
+      return { ok: true };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+    runner: { runTurn },
+  });
+  bridge.publishToSession = (sessionId, type, turnId, payload) => events.push({ sessionId, type, turnId, payload });
+  t.after(() => {
+    bridge.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return {
+    root, bridge, events, outputs,
+    turn(turnId, payload = {}) {
+      const envelope = {
+        type: 'turn.start', sessionId: 'session', turnId,
+        payload: { prompt: 'A question', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...payload },
+      };
+      envelopes.set(turnId, envelope);
+      return bridge.handleEnvelope(envelope);
+    },
+  };
+}
+
+test('direct Copilot question routes a scoped answer and cleans up on cancellation', async (t) => {
+  const request = { question: 'Choose a format', choices: ['PDF'], allowFreeform: false };
+  let waiting;
+  let answer;
+  const f = fixture(t, 'copilot-cli', async (ctx) => {
+    const pending = ctx.onQuestion?.(request);
+    waiting.resolve();
+    assert.ok(pending, 'the bridge supplies the SDK question callback');
+    answer = await pending;
+    return { text: answer.answer };
+  });
+  waiting = Promise.withResolvers();
+  const first = f.turn('ask');
+  await waiting.promise;
+  const event = f.events.find(({ type }) => type === 'turn.question_request');
+  assert.ok(event);
+  const { questionId, questions: [card] } = event.payload;
+  assert.deepEqual(card.options, [{ label: 'PDF' }]);
+  assert.equal(card.allowCustom, false);
+  assert.deepEqual(f.bridge.reapStaleTurns(Date.now() + 200), []);
+  const reply = {
+    type: 'turn.question_answer', sessionId: 'session', turnId: 'ask',
+    payload: { questionId, answers: [{ id: card.id, selected: ['PDF'] }] },
+  };
+  await f.bridge.handleEnvelope({ ...reply, turnId: 'different-turn' });
+  assert.equal(f.bridge.pendingQuestions.size, 1);
+  await f.bridge.handleEnvelope(reply);
+  await first;
+  assert.deepEqual(answer, { answer: 'PDF', wasFreeform: false });
+  assert.equal(f.bridge.pendingQuestions.size, 0);
+
+  request.allowFreeform = true;
+  waiting = Promise.withResolvers();
+  const freeform = f.turn('freeform', { executionMode: 'readonly' });
+  await waiting.promise;
+  const lastQuestion = f.events.find(({ type, turnId }) => type === 'turn.question_request' && turnId === 'freeform');
+  assert.equal(lastQuestion.payload.questions[0].allowCustom, true);
+  await f.bridge.handleEnvelope({
+    ...reply, turnId: 'freeform',
+    payload: { questionId: lastQuestion.payload.questionId, answers: [{ id: card.id, custom: ' Plain text ' }] },
+  });
+  await freeform;
+  assert.deepEqual(answer, { answer: 'Plain text', wasFreeform: true });
+
+  waiting = Promise.withResolvers();
+  const second = f.turn('cancel');
+  await waiting.promise;
+  await f.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'session', turnId: 'cancel', payload: {} });
+  await second;
+  assert.equal(f.bridge.pendingQuestions.size, 0);
+  assert.ok(f.events.some(({ type, turnId }) => type === 'turn.error' && turnId === 'cancel'));
+});
+
+for (const adapterType of ['copilot-cli', 'dsh']) {
+  test(`${adapterType} scans only after possible file writes and handles explicit links without scanning`, async (t) => {
+    const f = fixture(t, adapterType, async (ctx) => {
+      if (ctx.turnId === 'read') ctx.onTool('Read a file', { id: 'read', phase: 'start', name: 'view' });
+      if (ctx.turnId === 'write') {
+        // Some transports report the lifecycle after the file already exists.
+        fs.writeFileSync(path.join(f.root, 'new.md'), 'new output');
+        ctx.onTool('Shell', { id: 'write', phase: 'start', name: 'powershell' });
+      }
+      return { text: ctx.turnId === 'reference' ? '[Report](prior.md)' : 'Reply' };
+    });
+    const root = fs.realpathSync(f.root);
+    fs.writeFileSync(path.join(root, 'prior.md'), 'earlier report');
+    fs.utimesSync(path.join(root, 'prior.md'), new Date(0), new Date(0));
+    let walks = 0;
+    const readdirSync = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      if (dir === root) walks++;
+      return readdirSync(dir, ...args);
+    });
+    await f.turn('read');
+    assert.equal(walks, 0);
+    await f.turn('reference');
+    assert.equal(walks, 0);
+    assert.deepEqual(f.outputs, ['prior.md']);
+    await f.turn('write');
+    assert.equal(walks, 1);
+    assert.deepEqual(f.outputs, ['prior.md', 'new.md']);
+  });
+}
+
+test('only environment-scoped Copilot direct turns omit repeated config-path instructions', async (t) => {
+  const subscriptionId = 'c28af34f-b915-4d81-9824-2cc32f595845';
+  const tenantId = '1c2a498f-9f3f-4b14-bd9e-c4d8ec96d114';
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const calls = [];
+    const f = fixture(t, adapterType, async (ctx) => { calls.push(ctx); return { text: 'reply' }; });
+    const { configDir: githubConfigDir } = resolveGitHubProfile('work', { homeDir: f.root, create: true });
+    const { configDir: azureConfigDir } = resolveAzureProfile('work', { homeDir: f.root, create: true });
+    const payload = {
+      githubContext: { repo: 'example-owner/project', profileId: 'work' },
+      githubBindings: { 'example-owner/project': 'work' },
+      azureContext: { profileId: 'work', subscriptionId, tenantId },
+    };
+    await f.turn('one', payload);
+    await f.turn('two', payload);
+    await f.turn('room', { ...payload, isRoom: true });
+    await f.turn('sm', { ...payload, isSuperMaster: true, superMasterSystemPrompt: 'Stable system prompt' });
+    await f.turn('isolated', { ...payload, executionMode: 'no_tools' });
+    await f.turn('order', { ...payload, workOrderId: 'wo_fixture' });
+    assert.equal(calls.length, 6);
+    for (const call of calls) {
+      assert.equal(call.azureConfigDir, azureConfigDir);
+      assert.equal(call.githubConfigDir, githubConfigDir);
+      assert.match(call.prompt, new RegExp(`--subscription ${subscriptionId}`));
+      assert.match(call.prompt, new RegExp(tenantId));
+      assert.match(call.prompt, /Verify gh api user/);
+      if (adapterType === 'copilot-cli' && ['one', 'two', 'isolated'].includes(call.turnId)) {
+        assert.doesNotMatch(call.prompt, /on EACH (gh|Azure CLI)/);
+      } else {
+        assert.match(call.prompt, /on EACH gh/);
+        assert.match(call.prompt, /on EACH Azure CLI/);
+      }
+      assert.equal(call.systemPrompt, call.turnId === 'sm' ? 'Stable system prompt' : undefined);
+      if (adapterType !== 'copilot-cli' || !['one', 'two'].includes(call.turnId)) assert.equal(call.onQuestion, undefined);
+    }
+  }
+});

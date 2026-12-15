@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   ensureWorkspaceDir,
   evaluateApprovalPolicy,
+  isToolAllowedUnderLocalEditPolicy,
   isSuperMasterRestrictedLocalEditPolicy,
   isPermissionAllowedUnderLocalEditPolicy,
   resolveMemberWorkspace,
@@ -52,6 +53,7 @@ const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
 const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
+const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'think', 'update_todo']);
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -105,7 +107,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.109',
+    version = '0.2.110',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -263,7 +265,7 @@ export class WebAgentHubBridge {
     this.activeSessionTurns = new Map(); // queueKey -> { sessionId, participantId, turnId, cancel, ... }
     this.sessionQueues = new Map(); // queueKey -> env[] (retains original sessionId + payload.participantId)
     this.pendingApprovals = new Map(); // approvalId -> { resolve, timer }
-    this.pendingQuestions = new Map(); // questionId -> { resolve, reject, timer }
+    this.pendingQuestions = new Map(); // questionId -> { sessionId, turnId, resolve, reject, timer }
     this._bridgeInstanceId = crypto.randomUUID();
     this._releasedExternalDrainingSessions = new Set();
     this._drainingOwnedSessions = new Set();
@@ -1232,7 +1234,9 @@ export class WebAgentHubBridge {
       return [];
     }
     const reaped = [];
+    const questionedTurns = new Set(Array.from(this.pendingQuestions.values(), ({ turnId }) => turnId));
     for (const [turnId, entry] of Array.from(this.activeTurns.entries())) {
+      if (questionedTurns.has(turnId)) continue;
       const lastActivityAt = Number(entry && entry.lastActivityAt) || Number(entry && entry.startedAt) || now;
       const idleMs = Math.max(0, now - lastActivityAt);
       if (idleMs < this.staleTurnIdleMs) continue;
@@ -1810,12 +1814,19 @@ export class WebAgentHubBridge {
     }
 
     const questionId = `q_${crypto.randomBytes(6).toString('hex')}`;
+    const active = this.activeTurns.get(turnId);
     return new Promise((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
         this.pendingQuestions.delete(questionId);
+        if (active?.sessionId === sessionId) {
+          const now = Date.now();
+          active.lastActivityAt = now;
+          const running = this.activeSessionTurns.get(resolveTurnQueueKey(sessionId, participantId));
+          if (running?.turnId === turnId) running.lastActivityAt = now;
+        }
         this._checkDrainComplete();
       };
       const finishResolve = (val) => {
@@ -1835,17 +1846,42 @@ export class WebAgentHubBridge {
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
       this.pendingQuestions.set(questionId, {
+        sessionId,
+        turnId,
         resolve: finishResolve,
         reject: finishReject,
         timer,
       });
 
-      this.publishToSession(sessionId, 'turn.question_request', turnId, {
-        questionId,
-        questions: items,
-        ...(participantId ? { participantId } : {}),
-      });
+      try {
+        this.publishToSession(sessionId, 'turn.question_request', turnId, {
+          questionId,
+          questions: items,
+          ...(participantId ? { participantId } : {}),
+        });
+      } catch (error) {
+        finishReject(error);
+      }
     });
+  }
+
+  async _requestCopilotQuestion({ question, choices = [], allowFreeform = true }, context) {
+    if (typeof question !== 'string' || !question.trim()) throw new Error('Copilot asked an empty question.');
+    if ([...this.pendingQuestions.values()].some(({ turnId }) => turnId === context.turnId)) {
+      throw new Error('Only one Copilot question can be pending per turn.');
+    }
+    const options = choices.map((label) => ({ label }));
+    const { answers } = await this.requestWebQuestions({
+      ...context,
+      questions: [{ id: 'ask_user', question, options, allowCustom: allowFreeform }],
+    });
+    const answer = answers.find(({ id }) => id === 'ask_user');
+    const custom = allowFreeform && answer?.custom?.trim();
+    if (custom) return { answer: custom, wasFreeform: true };
+    if (answer?.selected.length === 1 && choices.includes(answer.selected[0])) {
+      return { answer: answer.selected[0], wasFreeform: false };
+    }
+    throw new Error('No valid answer was supplied for the Copilot question.');
   }
 
   async _materializeAttachments(attachments, workspaceDir, turnId) {
@@ -2149,7 +2185,7 @@ export class WebAgentHubBridge {
     if (env.type === 'turn.question_answer') {
       const questionId = env.payload && env.payload.questionId;
       const pending = questionId ? this.pendingQuestions.get(questionId) : null;
-      if (pending) {
+      if (pending && pending.sessionId === env.sessionId && pending.turnId === env.turnId) {
         if (env.payload && env.payload.cancelled) {
           pending.reject(new Error('User cancelled question prompt.'));
         } else {
@@ -4865,6 +4901,8 @@ export class WebAgentHubBridge {
     const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
     const baseExecMode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawExecMode) ? rawExecMode : 'hitl';
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
+    const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
+    const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
@@ -5007,7 +5045,12 @@ export class WebAgentHubBridge {
       activeTurnEntry.lastActivityAt = now;
       activeState.lastActivityAt = now;
     };
+    let mayProduceFiles = false;
     const emitTool = (label, lifecycle) => {
+      if (directChat && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
+        const name = String(lifecycle.name || '').trim().toLowerCase();
+        if (!NON_FILE_CHAT_TOOLS.has(name) && !isToolAllowedUnderLocalEditPolicy(name, 'readonly')) mayProduceFiles = true;
+      }
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
@@ -5047,7 +5090,7 @@ export class WebAgentHubBridge {
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
-      const beforeDeliverables = snapshotWorkspaceDeliverables(workspaceDir);
+      const beforeDeliverables = directChat ? null : snapshotWorkspaceDeliverables(workspaceDir);
       const superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
@@ -5112,6 +5155,9 @@ export class WebAgentHubBridge {
           : (prReadyTool ? [prReadyTool] : []));
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
+      const githubConfigDir = githubContext?.profileId !== 'default' ? githubContext?.configDir : '';
+      const azureConfigDir = payload.azureContext
+        ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const waitPersistOptions = {
@@ -5145,9 +5191,13 @@ export class WebAgentHubBridge {
         externalSessionId: dshSessionId,
         deliveryBinding,
         onDeliveryLifecycle: (ev) => deliveryLifecycleTracker.observe(ev),
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions),
-        ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
-        ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
+        prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, {
+          ...this.azurePromptOptions, environmentScoped: copilotDirectChat && Boolean(azureConfigDir),
+        }), githubContext, {
+          ...this.githubPromptOptions, environmentScoped: copilotDirectChat && Boolean(githubConfigDir),
+        }),
+        ...(githubConfigDir ? { githubConfigDir } : {}),
+        ...(azureConfigDir ? { azureConfigDir } : {}),
         ...(superMasterSystemPrompt ? { systemPrompt: superMasterSystemPrompt } : {}),
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
@@ -5213,6 +5263,11 @@ export class WebAgentHubBridge {
           });
         },
         onTool: emitTool,
+        ...(copilotDirectChat && executionMode !== 'no_tools' ? {
+          onQuestion: (request) => this._requestCopilotQuestion(request, {
+            sessionId, participantId, turnId, signal: abortController.signal,
+          }),
+        } : {}),
         onMcpStatus: (statusPayload) => {
           touchActivity();
           this.emitMcpStatus(sessionId, turnId, statusPayload);
@@ -5250,7 +5305,10 @@ export class WebAgentHubBridge {
         interactiveWrap?.handoffStatus,
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
-      const newlyGenerated = collectNewDeliverables(workspaceDir, beforeDeliverables);
+      // Tool progress can arrive after a fast write; use the runner start time, not the event time.
+      const newlyGenerated = !directChat || mayProduceFiles
+        ? collectNewDeliverables(workspaceDir, beforeDeliverables, { changedSince: directChat ? runnerStartedAt : null })
+        : [];
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
       const seenPaths = new Set(newlyGenerated.map((f) => f.localPath));
       const generatedFiles = [...newlyGenerated];
@@ -5421,6 +5479,11 @@ export class WebAgentHubBridge {
         });
       }
     } finally {
+      for (const pending of this.pendingQuestions.values()) {
+        if (pending.sessionId === sessionId && pending.turnId === turnId) {
+          pending.reject(new Error('Turn ended before the user answered.'));
+        }
+      }
       this.activeTurns.delete(turnId);
       if (this.activeSessionTurns.get(runnerSessionId) === activeState) {
         this.activeSessionTurns.delete(runnerSessionId);

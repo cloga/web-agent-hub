@@ -423,6 +423,7 @@ function scanDeliverableCandidates(workspaceDir, { maxDepth = 4, maxEntries = 20
           mime,
           size: stat.size,
           mtimeMs: stat.mtimeMs,
+          birthtimeMs: stat.birthtimeMs,
         });
       } catch {
         // ignore unreadable/ephemeral files
@@ -506,13 +507,16 @@ export function collectNewDeliverables(workspaceDir, beforeSnapshot, {
   maxFiles = MAX_AUTO_DELIVERABLES,
   maxBytes = MAX_DELIVERABLE_BYTES,
   execFileSyncImpl = execFileSync,
+  changedSince = null,
 } = {}) {
   const after = scanDeliverableCandidates(workspaceDir);
   const changed = [];
   for (const [relPath, info] of after.entries()) {
     if (info.size <= 0 || info.size > maxBytes) continue;
     const prev = beforeSnapshot && beforeSnapshot.get(relPath);
-    if (!prev || info.mtimeMs > prev.mtimeMs + 1 || info.size !== prev.size) {
+    if (changedSince !== null
+      ? info.mtimeMs >= changedSince || info.birthtimeMs >= changedSince
+      : !prev || info.mtimeMs > prev.mtimeMs + 1 || info.size !== prev.size) {
       changed.push(info);
     }
   }
@@ -540,7 +544,9 @@ export function collectNewDeliverables(workspaceDir, beforeSnapshot, {
       }
       // Fallback when .git marker exists but git binary is unavailable: avoid re-attaching
       // pre-existing text/doc/markup files whose mtime changed during the turn.
-      if (beforeSnapshot && beforeSnapshot.has(info.relativePath) && GIT_TRACKED_AUTO_SCAN_EXCLUDED_EXTS.has(ext)) {
+      const preExisting = changedSince !== null
+        ? info.birthtimeMs < changedSince : beforeSnapshot?.has(info.relativePath);
+      if (preExisting && GIT_TRACKED_AUTO_SCAN_EXCLUDED_EXTS.has(ext)) {
         return false;
       }
       return true;

@@ -25,6 +25,7 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
   const started = new Promise((resolve) => { ready = resolve; });
   let complete;
   let permission;
+  let question;
   const sends = [];
   const logs = [];
   let maxWait;
@@ -48,7 +49,11 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
       CopilotClient: class {
         async start() {}
         async stop() {}
-        async createSession(opts) { permission = opts.onPermissionRequest; return session; }
+        async createSession(opts) {
+          permission = opts.onPermissionRequest;
+          question = opts.onUserInputRequest;
+          return session;
+        }
       },
     }),
   });
@@ -60,6 +65,7 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
     session, sends, logs, result,
     complete: () => complete(),
     permission: (req) => permission(req),
+    question,
     get maxWait() { return maxWait; },
     get aborts() { return aborts; },
     get unsubscribed() { return unsubscribed; },
@@ -69,6 +75,40 @@ async function sdkTurn(t, overrides = {}, ctx = {}) {
     },
   };
 }
+
+test('SDK ask_user pauses idle reaping and restores the idle deadline after the reply', async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const request = { question: 'Choose a format', choices: ['PDF'], allowFreeform: false };
+  const run = await sdkTurn(t, { softWrapUpMs: 0 }, {
+    onQuestion(req) {
+      assert.deepEqual(req, request);
+      return promise;
+    },
+  });
+  assert.equal(typeof run.question, 'function');
+  const response = run.question(request);
+  await run.tick(80);
+  assert.equal(run.aborts, 0);
+  resolve({ answer: 'PDF', wasFreeform: false });
+  assert.deepEqual(await response, { answer: 'PDF', wasFreeform: false });
+  await run.tick(20);
+  assert.equal(run.aborts, 0);
+  await run.tick(60);
+  assert.equal((await run.result).error?.code, 'TURN_IDLE_TIMEOUT');
+});
+
+test('SDK ask_user cannot extend the hard turn limit', async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const run = await sdkTurn(t, { softWrapUpMs: 0 }, { onQuestion: () => promise });
+  const answer = run.question({ question: 'Still waiting?' });
+  await run.tick(100);
+  await run.tick(100);
+  assert.equal(run.aborts, 0);
+  await run.tick(100);
+  assert.equal((await run.result).error?.code, 'TURN_MAX_TIMEOUT');
+  resolve({ answer: 'yes', wasFreeform: true });
+  await answer;
+});
 
 test('SDK activity renews the base lease and uses the maximum SDK wait', async (t) => {
   const run = await sdkTurn(t, { idleTimeoutMs: 0 });

@@ -337,6 +337,7 @@ export function annotateGitHubPrompt(prompt, context, options = {}) {
   return `${prompt}\n\n[Host GitHub task context - command scoping required; not a security sandbox]
 Profile: ${context.profileId}; hostname: github.com; expected login: ${login || 'verify before writes'}.
 ${context.profileId === 'default' ? 'Default configuration is read-only: never login, logout, switch accounts or change its files.'
+    : options.environmentScoped ? 'Inherit the scoped GH_CONFIG_DIR; do not override it or inject GitHub token variables.'
     : `Active GH_CONFIG_DIR=${JSON.stringify(configDir)}. Set this on EACH gh/Git credential-helper child command; remove GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN in that child only.`}
 Verify gh api user --jq .login matches the expected login before any GitHub write. Missing authentication does not block read-only conversation.
 Never change the parent process environment, global Git configuration, default GitHub credentials, or another profile. Never print tokens, raw authentication output, or credential files.

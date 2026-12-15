@@ -128,6 +128,7 @@ function makeSdkFixture(t, {
 test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub turns and routes per-turn callbacks via activeTurnRef', async (t) => {
   const toolLog = [];
   const approvalLog = [];
+  const questionLog = [];
   let turnIndex = 0;
   const { root, clients, runner } = makeSdkFixture(t, {
     onSend: async ({ options, emit }) => {
@@ -136,6 +137,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
       toolLog.push(res);
       const approval = await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell', command: `echo ${turnIndex}` });
       approvalLog.push(approval.kind);
+      questionLog.push(await options.onUserInputRequest({ question: 'Which format?' }));
       emit({ type: 'assistant.message_delta', data: { deltaContent: `reply-${turnIndex}` } });
       emit({ type: 'assistant.message', data: { messageId: `m-${turnIndex}`, content: `reply-${turnIndex}` } });
       emit({ type: 'session.idle', data: {} });
@@ -158,6 +160,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
     prompt: 'first',
     hubTools: toolDef('turn1'),
     onApproval: async () => 'allowed-once',
+    onQuestion: async () => ({ answer: 'PDF', wasFreeform: false }),
     onDelta() {},
   });
   assert.equal(r1.telemetry.clientReused, false);
@@ -169,6 +172,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
   const capturedOpts = clients[0].creates[0];
   assert.equal(JSON.parse(await capturedOpts.tools[0].handler({ n: 99 })).code, 'TURN_INACTIVE');
   assert.equal((await capturedOpts.onPermissionRequest({ kind: 'shell', toolName: 'powershell' })).kind, 'denied-by-permission-request-hook');
+  await assert.rejects(() => capturedOpts.onUserInputRequest({ question: 'Not now' }), /no longer active/);
 
   const r2 = await runner.runTurn({
     sessionId: 'hub-chat-1',
@@ -179,6 +183,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
     prompt: 'second',
     hubTools: toolDef('turn2'),
     onApproval: async () => 'rejected',
+    onQuestion: async () => ({ answer: 'Plain text', wasFreeform: true }),
     onDelta() {},
   });
 
@@ -193,6 +198,7 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
   assert.equal(r2.telemetry.sessionOpenMs, 0);
   assert.deepEqual(toolLog, [{ turn: 'turn1', n: 1 }, { turn: 'turn2', n: 2 }]);
   assert.deepEqual(approvalLog, ['approve-once', 'denied-interactively-by-user']);
+  assert.deepEqual(questionLog, [{ answer: 'PDF', wasFreeform: false }, { answer: 'Plain text', wasFreeform: true }]);
 });
 
 test('warm session switches model and reasoningEffort in-place via setModel/setReasoningEffort without resumeSession, and invalidates on structural changes', async (t) => {
