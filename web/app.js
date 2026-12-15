@@ -16321,12 +16321,12 @@
 
   // Session-local identity evidence, not display data. Carry it across API refreshes
   // without changing render signatures or mutating the received message objects.
-  const confirmedNativeUserIds = new WeakMap();
+  const confirmedNativeMessageIds = new WeakMap();
 
   function sameDirectUserId(a, b) {
     return (a.messageId && a.messageId === b.messageId) || (a.turnId && a.turnId === b.turnId)
-      || (a._nativeHistory && confirmedNativeUserIds.get(b)?.has(a.messageId))
-      || (b._nativeHistory && confirmedNativeUserIds.get(a)?.has(b.messageId));
+      || (a._nativeHistory && confirmedNativeMessageIds.get(b)?.has(a.messageId))
+      || (b._nativeHistory && confirmedNativeMessageIds.get(a)?.has(b.messageId));
   }
 
   function matchDirectUserMessages(existing, incoming) {
@@ -16367,7 +16367,7 @@
         const native = previous._nativeHistory ? previous : current;
         // Text and proximity can pair an unbound row once, never replace its
         // known native identity with an unrelated same-text event from the next WS frame.
-        if (native._nativeHistory && confirmedNativeUserIds.has(hub)) continue;
+        if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
         const hubAt = getMessageTimestampMs(hub);
         const nativeAt = getMessageTimestampMs(native);
         const replyAt = hub.turnId ? getMessageTimestampMs((previous._nativeHistory ? incoming : existing)
@@ -16384,34 +16384,78 @@
     return matches;
   }
 
+  function matchDirectAssistantMessage(existing, candidate, userTimes) {
+    const content = normalizeAssistantTextForMatch(candidate.content);
+    if (!content) return -1;
+    const at = getMessageTimestampMs(candidate);
+    let best = -1;
+    let bestDistance = Infinity;
+    for (const [index, previous] of existing.entries()) {
+      if (previous.role !== 'assistant' || previous.superMasterRun
+        || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
+      const hub = candidate._nativeHistory ? previous : candidate;
+      const native = candidate._nativeHistory ? candidate : previous;
+      if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
+      const aliases = confirmedNativeMessageIds.get(hub);
+      if (aliases?.has(native.messageId)) return index;
+      if (normalizeAssistantTextForMatch(previous.content) !== content) continue;
+      if (hub.turnId && hub.turnId === native.turnId) return index;
+      if (aliases) continue;
+      const previousAt = getMessageTimestampMs(previous);
+      const distance = Math.abs(previousAt - at);
+      // Unkeyed native timestamps can be slightly ahead of or behind Hub persistence,
+      // but an intervening prompt is evidence of a different turn.
+      if (!at || !previousAt || distance > 5000 || userTimes.some((time) =>
+        Math.min(at, previousAt) < time && time <= Math.max(at, previousAt))) continue;
+      if (distance < bestDistance) {
+        best = index;
+        bestDistance = distance;
+      } else if (distance === bestDistance) {
+        best = -1;
+      }
+    }
+    return best;
+  }
+
   function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
     const merged = existing.slice();
     const userMatches = directHistory ? matchDirectUserMessages(existing, incoming) : null;
+    const userTimes = directHistory ? [...existing, ...incoming]
+      .filter((message) => message.role === 'user').map(getMessageTimestampMs) : [];
     for (const [i, message] of incoming.entries()) {
-      const index = userMatches && message.role === 'user' ? userMatches.get(i) ?? merged.findIndex((previous) =>
-        previous.role === 'user' && sameDirectUserId(previous, message))
-        : merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
-        ? isSameMessage(previous, message)
-        : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
-          && (!previous._nativeHistory || previous.role === 'assistant')
-          ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      const directUser = directHistory && message.role === 'user';
+      const directAssistant = directHistory && message.role === 'assistant' && !message.superMasterRun;
+      let index;
+      if (directUser) {
+        index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
+      } else if (directAssistant) {
+        index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
+          && (previous.messageId && message.messageId ? previous.messageId === message.messageId
+            : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
+        if (index < 0) index = matchDirectAssistantMessage(merged, message, userTimes);
+      } else {
+        index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
+          ? isSameMessage(previous, message)
+          : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
+            && (!previous._nativeHistory || previous.role === 'assistant')
+            ? previous.messageId === message.messageId : isSameMessage(previous, message));
+      }
       const previous = merged[index];
       if (index < 0) merged.push(message);
       else if (message.superMasterRun) merged[index] = mergeSuperMasterRunMessage(merged[index], message);
-      else if (userMatches && message.role === 'user'
-        && Boolean(message._nativeHistory) !== Boolean(merged[index]._nativeHistory)) {
-        const hub = message._nativeHistory ? merged[index] : message;
-        const native = message._nativeHistory ? message : merged[index];
+      else if ((directUser || directAssistant) && Boolean(message._nativeHistory) !== Boolean(previous._nativeHistory)) {
+        const hub = message._nativeHistory ? previous : message;
+        const native = message._nativeHistory ? message : previous;
         merged[index] = mergeAttachmentFields(hub, native);
       } else {
         merged[index] = mergeAttachmentFields(message, previous);
       }
-      if (userMatches && previous && message.role === 'user') {
-        const ids = new Set(confirmedNativeUserIds.get(previous));
-        for (const id of confirmedNativeUserIds.get(message) || []) ids.add(id);
+      if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
+        const ids = new Set(confirmedNativeMessageIds.get(previous));
+        for (const id of confirmedNativeMessageIds.get(message) || []) ids.add(id);
         if (previous._nativeHistory && previous.messageId) ids.add(previous.messageId);
         if (message._nativeHistory && message.messageId) ids.add(message.messageId);
-        if (ids.size) confirmedNativeUserIds.set(merged[index], ids);
+        if (ids.size) confirmedNativeMessageIds.set(merged[index], ids);
       }
     }
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
@@ -16426,8 +16470,12 @@
       let index = message.messageId ? available.findIndex((previous) => previous.messageId === message.messageId) : -1;
       if (index >= 0) {
         const previous = available.splice(index, 1)[0];
+        if (directHistory && message.role === 'assistant' && previous.role === 'assistant' && !previous._nativeHistory) {
+          return mergeAttachmentFields({ ...previous, content: message.content }, message);
+        }
         return mergeAttachmentFields({ ...previous, ...message }, previous);
       }
+      if (directHistory && message.role === 'assistant') return { ...message, _nativeHistory: true };
       if (message.role === 'user') index = available.findIndex((previous) => isSameMessage(previous, message));
       if (message.role === 'assistant' && !state.streamingTurnId && !isRoomSession(getActiveSession())
         && !message.turnId && !getMessageTimestampMs(message)) {
@@ -16450,8 +16498,8 @@
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
     const visible = (message) => ids.has(message.messageId) || runIds.has(message.superMasterRun?.runId)
-      || (directHistory && message.role === 'user' && message._nativeHistory && state.messages.some((row) =>
-        confirmedNativeUserIds.get(row)?.has(message.messageId)));
+      || (directHistory && message._nativeHistory && state.messages.some((row) =>
+        row.role === message.role && confirmedNativeMessageIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
     if (offscreen.length) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
@@ -19462,8 +19510,8 @@
         );
         const optIdx = state.messages.findIndex((m) => m.messageId === optimisticId);
         if (optIdx >= 0) {
-          const nativeIds = confirmedNativeUserIds.get(state.messages[optIdx]);
-          if (nativeIds) confirmedNativeUserIds.set(persistedMsg, nativeIds);
+          const nativeIds = confirmedNativeMessageIds.get(state.messages[optIdx]);
+          if (nativeIds) confirmedNativeMessageIds.set(persistedMsg, nativeIds);
           state.messages[optIdx] = persistedMsg;
         } else if (!state.messages.some((m) => isSameMessage(m, persistedMsg))) {
           state.messages.push(persistedMsg);

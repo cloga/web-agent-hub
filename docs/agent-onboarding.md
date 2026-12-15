@@ -296,6 +296,8 @@ npm --prefix adapters/copilot-worker install --no-audit --no-fund
 - `COPILOT_WORKER_CONFIG_DIR`：指定独立配置目录以隔离个人/工作 MCP
 - `COPILOT_WORKER_REPO_FILTER`：只同步匹配指定仓库名的本地 `~/.copilot/session-state/` 会话
 
+单聊重连时，Copilot 历史回放不会把工具调用前的进度文字显示成独立回复。若回合结束或中断且没有最终回复，则保留最后一段进度作为回退。历史回放与 Hub 已保存的同一条回复合并时，以 Hub 的用时、工具计数和附件为准。DSH 不读取 Copilot 的 `events.jsonl`，但使用相同的网页单聊合并规则。
+
 ### 8.4 启动前直连冒烟验证（不输出 Token）
 
 ```powershell
