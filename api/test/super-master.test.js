@@ -787,6 +787,26 @@ test('host telemetry survives directory compaction without exposing private host
   assert.deepEqual(legacy.loadSummary, unknown);
 });
 
+test('directory projects a heartbeat committed while the directory is reading hosts', async (t) => {
+  const { store, cookie } = await createAskFixture(t, ['worker']);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const listHosts = store.listHosts.bind(store);
+  t.mock.method(store, 'listHosts', async () => {
+    t.mock.timers.tick(10_000);
+    await store.upsertHost({
+      hostId: 'worker', queuedTurnsCount: 0,
+      loadSummary: { cpuPct: 0, memoryPct: 70, sampledAtMs: Date.now() },
+    });
+    return listHosts();
+  }, { times: 1 });
+
+  const result = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(result.status, 200);
+  const card = result.jsonBody.agents.find((agent) => agent.hostId === 'worker');
+  assert.equal(card.queuedTurnsCount, 0);
+  assert.deepEqual(card.loadSummary, { cpuPct: 0, memoryPct: 70, freshness: 'fresh' });
+});
+
 test('supervisor telemetry survives heartbeat and directory allowlists without leaking paths or coercing legacy values', async (t) => {
   const { cookie } = await createAskFixture(t, ['worker']);
   const fields = {

@@ -173,3 +173,21 @@ test('host telemetry preserves measured zero, expires by sample age, and rejects
     loadSummary: { cpuPct: 'unknown', memoryPct: 70, sampledAtMs: now - 20_000 },
   });
 });
+
+test('host telemetry tolerates a slightly faster writer clock without reviving expired samples', () => {
+  const now = 1_800_000_000_000;
+  const seenAt = now + 2_000;
+  const host = {
+    lastSeenAt: new Date(seenAt).toISOString(),
+    queuedTurnsCount: 2,
+    loadSummary: { cpuPct: 0, memoryPct: 70, sampledAtMs: seenAt - 1_000 },
+  };
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
+  assert.deepEqual(projectHostTelemetry(host, now), {
+    queuedTurnsCount: 2, loadSummary: { cpuPct: 0, memoryPct: 70, freshness: 'fresh' },
+  });
+  assert.deepEqual(projectHostTelemetry({
+    ...host, loadSummary: { ...host.loadSummary, sampledAtMs: seenAt - 60_001 },
+  }, now), { queuedTurnsCount: 2, loadSummary: unknown });
+  assert.deepEqual(projectHostTelemetry(host, now - 10_000), { queuedTurnsCount: null, loadSummary: unknown });
+});

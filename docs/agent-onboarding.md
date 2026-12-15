@@ -505,3 +505,7 @@ and `freshness` of `"fresh"` when at least one metric is valid, otherwise
 `"unknown"`. Offline hosts and samples older than 60 seconds have unknown
 load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
 origin; it neither grants host access nor reports other members of the group.
+
+Freshness guardrail (2026-12-16): The directory checks freshness after reading
+the heartbeats and tolerates a writer clock up to 5 seconds ahead without
+reducing the sample's age at write.

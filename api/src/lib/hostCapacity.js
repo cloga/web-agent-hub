@@ -2,6 +2,7 @@
 
 const HOST_ONLINE_TTL_MS = 90_000;
 const HOST_LOAD_TTL_MS = 60_000;
+const HOST_TELEMETRY_CLOCK_SKEW_MS = 5_000;
 const UNKNOWN_LOAD = Object.freeze({ cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' });
 
 function measuredQueue(value) {
@@ -38,11 +39,13 @@ function normalizeStoredHostTelemetry(host) {
 }
 
 function projectHostTelemetry(heartbeat, nowMs) {
-  const heartbeatAgeMs = nowMs - Date.parse(heartbeat?.lastSeenAt);
-  const freshHeartbeat = heartbeatAgeMs >= 0 && heartbeatAgeMs <= HOST_ONLINE_TTL_MS;
+  const lastSeenAtMs = Date.parse(heartbeat?.lastSeenAt);
+  const heartbeatAgeMs = nowMs - lastSeenAtMs;
+  const freshHeartbeat = heartbeatAgeMs >= -HOST_TELEMETRY_CLOCK_SKEW_MS && heartbeatAgeMs <= HOST_ONLINE_TTL_MS;
   const machineGroupId = opaqueMachineGroupId(heartbeat?.machineGroupId);
   const measured = freshHeartbeat && measuredLoad(heartbeat.loadSummary, heartbeat.loadSummary?.sampledAtMs);
-  const sampleAgeMs = measured ? nowMs - measured.sampledAtMs : Infinity;
+  // Never make a sample younger than it was when the writer stored the heartbeat.
+  const sampleAgeMs = measured ? Math.max(nowMs, lastSeenAtMs) - measured.sampledAtMs : Infinity;
   return {
     queuedTurnsCount: freshHeartbeat ? measuredQueue(heartbeat.queuedTurnsCount) : null,
     ...(machineGroupId ? { machineGroupId } : {}),

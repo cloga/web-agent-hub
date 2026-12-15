@@ -1288,14 +1288,15 @@ async function handleSuperMasterDirectory(request) {
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
   const member = auth.member;
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
   const [{ hbMap, nodeMap }, allSessions, githubConfig, factoryHeartbeat] = await Promise.all([
     loadHostAndNodeMaps(store),
     store.listSessionsForMember(member.memberId, member.role === 'owner'),
     loadGithubReadinessBindings(store, member),
-    readFactoryMetamonitorHeartbeat({ store, nowMs: now }),
+    readFactoryMetamonitorHeartbeat({ store, nowMs: Date.now() }),
   ]);
+  // A heartbeat committed during the reads can be newer than the request.
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId, allSessions);
 
   // 1. Agent capability cards (strictly ACL-filtered)
