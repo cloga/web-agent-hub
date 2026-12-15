@@ -1136,7 +1136,11 @@ function evaluateStrictVerificationGate({
       error: '严格证据验收仅允许将 status === completed 的工单标为 verified；请先完成交付，或驳回/升级。',
     };
   }
-  const text = typeof evidence === 'string' ? evidence : '';
+  const text = (typeof evidence === 'string' ? evidence : '')
+    .trim()
+    .replace(/^VERDICT:[ \t]*PASS[ \t]*(?:(?:\r?\n)+|$)/i, '')
+    .replace(/^(?:[ \t]*\r?\n)+/, '')
+    .replace(/^reviewEvidence:[ \t]*[^\r\n]*(?:(?:\r?\n)+|$)/i, '');
   const anchors = [
     /\b[a-f0-9]{7,40}\b/i,
     /\b(?:PR\s*#\s*\d+|pull\/\d+)\b/i,
