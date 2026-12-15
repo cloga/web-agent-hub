@@ -536,3 +536,84 @@ test('composer toolbar alignment, compact mobile spacing, and no mode-icon badge
   }
 });
 
+test('weak-network queue & session sync errors show Chinese guidance, retry button, online recovery, and danger tone (#146)', async () => {
+  const site = await serveLocalSite();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+    try {
+      let failQueue = true;
+      let queueHits = 0;
+      await page.route('**/api/sessions/chat/queue*', async (route) => {
+        queueHits += 1;
+        if (failQueue) {
+          await route.abort('failed');
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessionId: 'chat',
+            queuedTurns: [],
+            queueVersion: queueHits,
+            queueCollapsed: false,
+            editLock: null,
+          }),
+        });
+      });
+      await page.route('**/api/sessions/chat/messages*', async (route) => {
+        await route.abort('failed');
+      });
+      await page.route('**/api/super-master/**', async (route) => {
+        await route.abort('failed');
+      });
+
+      await page.goto(site.url, { waitUntil: 'domcontentloaded' });
+      await page.evaluate(renderLocalState, 'idle');
+
+      // 1. Queue sync transient network error -> friendly Chinese + manual retry button
+      await page.evaluate(() => window.uxFixture.refreshQueue('chat', { resetRetry: true }));
+      const syncErr = page.locator('#queue-sync-error');
+      await syncErr.waitFor({ state: 'visible' });
+      const errText = await syncErr.textContent();
+      assert.match(errText, /同步队列失败：网络连接异常/);
+      assert.doesNotMatch(errText, /Failed to fetch/i);
+      const retryBtn = page.locator('#queue-sync-retry-btn');
+      await retryBtn.waitFor({ state: 'visible' });
+
+      // 2. Manual retry clears the error immediately once network recovers
+      failQueue = false;
+      await retryBtn.click();
+      await syncErr.waitFor({ state: 'hidden' });
+
+      // 3. Online event auto-resyncs after a transient failure
+      failQueue = true;
+      await page.evaluate(() => window.uxFixture.refreshQueue('chat', { resetRetry: true }));
+      await syncErr.waitFor({ state: 'visible' });
+      failQueue = false;
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await syncErr.waitFor({ state: 'hidden' });
+
+      // 4. Session sync failure uses error tone (danger color) and Chinese message
+      await page.evaluate(() => {
+        window.uxFixture.state.member = { memberId: 'owner-1', role: 'owner' };
+        return window.uxFixture.syncSuperMasterAndSessionState({ force: true });
+      });
+      const preview = page.locator('#turn-rail-preview');
+      await preview.waitFor({ state: 'visible' });
+      assert.equal(await preview.evaluate((el) => el.classList.contains('is-error')), true);
+      const previewText = await preview.textContent();
+      assert.match(previewText, /同步失败/);
+      assert.match(previewText, /网络连接异常/);
+      assert.doesNotMatch(previewText, /Failed to fetch/i);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    if (browser) await browser.close();
+    await site.close();
+  }
+});
+

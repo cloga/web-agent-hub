@@ -11,6 +11,7 @@ const seam = `window.uxFixture = {
   state, embedState, showLogin, showApp, renderHosts, renderSessions, renderMessages, renderExecutionModes,
   handleHubEvent, loadMessages, loadEarlierMessages, currentFavorites,
   syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
+  refreshQueue, syncSuperMasterAndSessionState, showTurnRailPreview,
   renderPendingAttachments, renderReplyQuoteBanner
 }; showLogin(false);`;
 
