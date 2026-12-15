@@ -32,16 +32,17 @@ function setEnv(t, values) {
 
 test('pre-merge PR 404 is ambiguous without repository-scoped cloud read credentials', async (t) => {
   const binding = { prNumber: 1, headSha: sha(1) };
-  for (const [label, configuredRepo, token, reason] of [
-    ['unconfigured repository', 'different/repo', privateToken, /404.*cloud read credentials.*may be private/],
-    ['configured repository without token', repo, '', /404.*cloud read credentials.*may be private/],
-    ['configured repository with token', 'Example/Repo', privateToken, /^PR was not found in the bound repository\.$/],
+  for (const [label, configuredRepo, token, usesToken, reason] of [
+    ['unconfigured repository', 'different/repo, example/another', privateToken, false, /404.*cloud read credentials.*may be private/],
+    ['configured repository without token', repo, '', false, /404.*cloud read credentials.*may be private/],
+    ['configured repository with token', 'Example/Repo', privateToken, true, /^PR was not found in the bound repository\.$/],
+    ['repository later in the allowlist', 'different/repo, Example/Repo', privateToken, true, /^PR was not found in the bound repository\.$/],
   ]) {
     await t.test(label, async (t) => {
       setEnv(t, { HUB_GITHUB_PREMERGE_READ_REPO: configuredRepo, HUB_GITHUB_PREMERGE_READ_TOKEN: token });
       const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
         assert.equal(url, `https://api.github.com/repos/${repo}/pulls/1`);
-        assert.equal(options.headers.Authorization, token && configuredRepo.toLowerCase() === repo ? `Bearer ${token}` : undefined);
+        assert.equal(options.headers.Authorization, usesToken ? `Bearer ${token}` : undefined);
         return new Response(null, { status: 404 });
       });
       const result = await createGitHubIssueReader(repo).verifyPremerge(binding);

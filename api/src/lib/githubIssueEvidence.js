@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeRepo } = require('./githubAuth');
+const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { isExemptFileChange } = require('./liveE2e');
 
 const MAX_EVIDENCE_PRS = 4;
@@ -43,8 +43,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-  const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
-    ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+  const repoReadToken = () => premergeReadTokenForRepo(repo);
   async function read(path, accessToken = '', requestSignal = signal) {
     try {
       const response = await fetch(`${prefix}${path}`, {

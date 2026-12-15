@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession, loadMembers } = require('./auth');
-const { normalizeRepo } = require('./githubAuth');
+const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -307,9 +307,8 @@ async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now(
 function defaultResolveRepoToken(repo, env = process.env) {
   const target = normalizeRepo(repo);
   if (!target) return '';
-  if (normalizeRepo(env.HUB_GITHUB_PREMERGE_READ_REPO) === target && typeof env.HUB_GITHUB_PREMERGE_READ_TOKEN === 'string') {
-    return env.HUB_GITHUB_PREMERGE_READ_TOKEN.trim();
-  }
+  const premergeToken = premergeReadTokenForRepo(target, env);
+  if (premergeToken) return premergeToken;
   const rawMap = String(env.HUB_GITHUB_PATROL_TOKENS_JSON || '').trim();
   if (rawMap) {
     try {
