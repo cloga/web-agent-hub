@@ -782,6 +782,96 @@ test('stage 1 distinguishes an offline execution heartbeat from missing or unkno
   }).stage1Precheck.passed, false);
 });
 
+test('stage 1 ignores quoted counterexamples without ignoring actual failures', () => {
+  const check = (resultPreview, extra = {}) => verifier.runStage1DeterministicPrecheck(delivery({ resultPreview, ...extra }));
+  const example = `Commit ${SHA}\nCounterexample: "3 tests failed locally", \`测试失败\`\nExample log:\n~~~text\nFAIL regression\n~~~`;
+  assert.equal(check(example).passed, true);
+  assert.equal(check(example, { deliveryEvidence: { tests: { passed: false } } }).passed, false);
+  assert.equal(check(example, { deliveryEvidence: { ciStatus: 'failed' } }).passed, false);
+  assert.equal(check(example, { error: 'execution failed' }).passed, false);
+  assert.equal(check(`${example}\nActual result: 3 tests failed`, { deliveryEvidence: { tests: { passed: true } } }).passed, false);
+  assert.equal(check(`Commit ${SHA}\n\`\`\`text\nFAIL regression\n\`\`\``).passed, false);
+  assert.equal(check(`Commit ${SHA}\nCurrent CI output: "3 tests failed locally"`, { deliveryEvidence: { ciStatus: 'passed' } }).passed, false);
+  assert.equal(check(`Commit ${SHA}\nCurrent CI output:\n> 3 tests failed`, { deliveryEvidence: { ciStatus: 'passed' } }).passed, false);
+  assert.equal(check(`Commit ${SHA}\nExample: "3 tests failed" and [WORK_ORDER_BLOCKED]`).passed, false);
+});
+
+for (const [adapter, verdict] of [['dsh', 'BLOCK'], ['copilot-cli', 'PASS']]) {
+  test(`${adapter}: a read-only review closes by accepting the anchored ${verdict} report, not approving its PR`, async (t) => {
+    const f = await fixture(t, adapter);
+    await f.store.saveSuperMasterPolicy('owner', { parallelVerification: adapter === 'copilot-cli' });
+    const finding = verdict === 'BLOCK' ? '- [P1] api/test/foo.test.js:42: 2 tests failed' : '确认真实测试失败仍会被拦截。';
+    const resultPreview = `**VERDICT: ${verdict}**\nPR #123 at ${SHA}\n${finding}`;
+    const { workOrder: order } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({ patch: {
+      taskType: 'review', verificationStrategy: 'legacy_dual',
+      configSnapshot: { ...f.workOrder.configSnapshot, taskType: 'review', executionMode: 'readonly' },
+      resultPreview,
+    } }));
+    const started = await sessions.triggerSuperMasterWorkOrderVerification(f.store, order.roomId, order);
+    assert.equal(started.workOrder.verificationStatus, 'verified');
+    assert.equal(started.workOrder.acceptedDelivery.precheck.reviewVerdict, verdict);
+    assert.equal(started.workOrder.verificationHistory.at(-1).isolatedVerifier, false);
+    assert.equal(started.workOrder.mergeState, undefined);
+    assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start'), false);
+    assert.equal(await sessions.triggerSuperMasterWorkOrderVerification(f.store, order.roomId, order), null);
+  });
+}
+
+test('stage 1 distinguishes a review finding from failure of the review execution', () => {
+  const review = {
+    taskType: 'review',
+    configSnapshot: { taskType: 'review', executionMode: 'readonly', projectRepo: { repo: 'example/project' } },
+  };
+  const check = (resultPreview, extra = {}) => verifier.runStage1DeterministicPrecheck(delivery({ ...review, resultPreview, ...extra }));
+  for (const finding of [
+    '- [P1] api/test/foo.test.js:42: 2 tests failed',
+    '边界条件触发测试失败',
+    '- **FAIL** regression',
+    'Actual CI failure:\n```\n3 tests failed\n```',
+  ]) {
+    const report = `VERDICT: BLOCK\nPR #123\n${finding}`;
+    assert.equal(check(report).passed, true, finding);
+    assert.equal(check(report, { taskType: 'implementation', configSnapshot: { taskType: 'implementation' } }).passed, false, finding);
+    assert.ok(check(`PR #123\n${finding}`).blockers.includes('Delivery contains an explicit error or failing test result.'), finding);
+  }
+  const report = 'VERDICT: PASS\nPR #123\n确认真实测试失败仍会被拦截。';
+  assert.equal(check(report).passed, true);
+  for (const [text, extra] of [
+    [report, { error: 'execution failed' }],
+    [report, { deliveryEvidence: { tests: { passed: false } } }],
+    [report, { deliveryEvidence: { ciStatus: 'failed' } }],
+    [`${report}\n[WORK_ORDER_BLOCKED]`, {}],
+    [`${report}\n${verifier.MISSING_REVIEW_INPUTS_MARKER}`, {}],
+    [`VERDICT: BLOCK\nPR #123\n\`\`\`\n${verifier.MISSING_REVIEW_INPUTS_MARKER}\n\`\`\``, {}],
+  ]) {
+    assert.equal(check(text, extra).passed, false);
+  }
+});
+
+test('stage 1 rejects missing, embedded, contradictory, unanchored and unauthorized review verdicts', () => {
+  const order = delivery({
+    taskType: 'review',
+    configSnapshot: { taskType: 'review', executionMode: 'readonly', projectRepo: { repo: 'example/project' } },
+  });
+  for (const resultPreview of [
+    'PR #123; looks good.',
+    'PR #123\nExample: `VERDICT: PASS`',
+    'PR #123\n```text\nVERDICT: PASS\n```',
+    'PR #123\nVERDICT: PASS\nVERDICT: BLOCK',
+    `PR #123\nVERDICT: BLOCK\n${verifier.MISSING_REVIEW_INPUTS_MARKER}`,
+    'VERDICT: PASS',
+    'https://github.com/other/project/pull/123\nVERDICT: PASS',
+  ]) {
+    assert.equal(verifier.runStage1DeterministicPrecheck({ ...order, resultPreview }).passed, false, resultPreview);
+  }
+  const anchored = { ...order, resultPreview: 'api/test/fix.test.js:42\nVERDICT: PASS' };
+  assert.equal(verifier.runStage1DeterministicPrecheck(anchored).passed, true);
+  assert.equal(verifier.runStage1DeterministicPrecheck({ ...anchored, pendingHumanApproval: true }).passed, false);
+  assert.equal(verifier.isDeterministicDeliveryOrder({
+    ...anchored, configSnapshot: { ...order.configSnapshot, executionMode: 'autopilot' },
+  }), false);
+});
+
 test('verification packet uses latest terminal append, bounded rejection evidence, and no parent history', () => {
   const workOrder = delivery({
     history: [PRIVATE_HISTORY], messages: [{ content: PRIVATE_HISTORY }], parentHistory: PRIVATE_HISTORY,

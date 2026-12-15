@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
-const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { boundOperationCandidate, dispatchDeliveryContract, extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -94,6 +95,83 @@ function passingStage1(overrides) {
   const order = makeUnifiedOrder(overrides);
   return verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification(order.headSha) });
 }
+
+test('only dispatch-bound operation receipts can replace the ordinary pr_ready and CI gate', () => {
+  const repo = 'cloga/web-agent-hub';
+  const contract = { state: 'issue_created', title: 'Track Stage-1 follow-up' };
+  const result = { state: contract.state, repo, issueNumber: 209, issueUrl: `https://github.com/${repo}/issues/209` };
+  const order = makeUnifiedOrder({ deliveryEvidence: result, createdAt: '2026-12-14T12:00:00Z' });
+  assert.equal(verifier.runStage1DeterministicPrecheck(order).passed, false);
+  order.configSnapshot.deliveryContract = contract;
+  const observation = { ...result, title: contract.title, notBefore: order.createdAt, status: 'passed' };
+  const precheck = (githubOperationVerification) => verifier.runStage1DeterministicPrecheck(order, { githubOperationVerification });
+  assert.equal(precheck(observation).passed, true);
+  assert.equal(precheck(observation).prReady, undefined);
+  assert.equal(precheck(null).passed, false);
+  assert.equal(precheck({ ...observation, issueNumber: 210 }).passed, false);
+  assert.equal(precheck({ ...observation, repo: 'other/project' }).passed, false);
+  order.deliveryEvidence = { ...result, tests: { passed: false } };
+  assert.equal(precheck(observation).passed, false);
+});
+
+test('terminal Issue and squash merge receipts require the exact dispatch and GitHub bindings', async (t) => {
+  const repo = 'cloga/web-agent-hub';
+  const web = `https://github.com/${repo}`;
+  const issuedAt = '2026-12-14T12:02:00Z';
+  const issueUrl = `${web}/issues/209`;
+  const prUrl = `${web}/pull/145`;
+  const issue = { number: 209, title: 'Track Stage-1 follow-up', html_url: issueUrl, created_at: issuedAt };
+  const pull = {
+    number: 145, html_url: prUrl, merged: true, merged_at: issuedAt, merge_commit_sha: MERGE_SHA,
+    base: { repo: { full_name: repo } }, head: { sha: SHA_A },
+  };
+  let record;
+  let path;
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, `https://api.github.com/repos/${repo}/${path}`);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'manual');
+    return record ? Response.json(record) : new Response(null, { status: 404 });
+  });
+  for (const [marker, result, outlet, validRecord, invalidRecords] of [
+    [
+      'deliveryContract: issue_created Track Stage-1 follow-up',
+      { state: 'issue_created', issueNumber: 209, issueUrl }, 'issues/209', issue,
+      [{ ...issue, pull_request: {} }, { ...issue, title: 'Different issue' }, { ...issue, created_at: '2026-12-13T12:02:00Z' }],
+    ],
+    [
+      `deliveryContract: pr_merged #145 ${SHA_A}`,
+      { state: 'pr_merged', prNumber: 145, prUrl, headSha: SHA_A, mergeSha: MERGE_SHA }, 'pulls/145', pull,
+      [{ ...pull, merged: false }, { ...pull, head: { sha: SHA_B } }, { ...pull, merge_commit_sha: SHA_B }],
+    ],
+  ]) {
+    path = outlet;
+    const order = makeUnifiedOrder({ createdAt: '2026-12-14T12:00:00Z' });
+    order.configSnapshot.deliveryContract = dispatchDeliveryContract([marker]);
+    const receipt = {
+      role: 'assistant', turnId: 'turn-a', durationMs: 42, content: `\`\`\`json\n${JSON.stringify(result)}\n\`\`\``,
+    };
+    const binding = { sessionId: 'exec-a', turnId: 'turn-a' };
+    order.deliveryEvidence = extractWorkOrderDeliveryEvidence(receipt, order, binding);
+    const candidate = boundOperationCandidate(order, order.deliveryEvidence);
+    assert.ok(candidate);
+    assert.equal(extractWorkOrderDeliveryEvidence({ ...receipt, turnId: 'wrong-turn' }, order, binding), null);
+    const mismatched = result.state === 'pr_merged' ? { ...result, headSha: SHA_B } : { ...result, issueUrl: 'https://github.com/other/repo/issues/209' };
+    assert.equal(extractWorkOrderDeliveryEvidence({ ...receipt, deliveryEvidence: mismatched }, order, binding), null);
+    const noContract = { ...order, configSnapshot: { ...order.configSnapshot, deliveryContract: null } };
+    assert.equal(extractWorkOrderDeliveryEvidence(receipt, noContract, binding), null);
+    const reader = createGitHubIssueReader(repo);
+    for (record of [validRecord, ...invalidRecords, null]) {
+      const githubOperationVerification = await reader.verifyOperation(candidate);
+      const precheck = verifier.runStage1DeterministicPrecheck(order, { githubOperationVerification });
+      assert.equal(precheck.passed, record === validRecord, JSON.stringify(record));
+      assert.equal(precheck.prReady, undefined);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 10);
+  assert.throws(() => dispatchDeliveryContract(['deliveryContract: pr_merged #145 123abcd']), /full head SHA/);
+  assert.throws(() => dispatchDeliveryContract(['deliveryContract: issue_created A', 'deliveryContract: issue_created B']), /Supply one/);
+});
 
 test('strategy negotiation: enables hub_unified_premerge only for capable Super Master non-readonly work orders', () => {
   const capableDsh = makeCapableHost('dsh-1', 'dsh');

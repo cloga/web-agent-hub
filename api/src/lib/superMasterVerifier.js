@@ -16,12 +16,14 @@ const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
   VERIFICATION_STRATEGIES,
   isHostUnifiedPremergeCapable,
+  isReviewWorkOrder,
   deliveryAppends,
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
 const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
-const { WORK_ORDER_BLOCKED_RE } = require('./workOrderDeliveryEvidence');
+const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
+const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
 
@@ -41,7 +43,13 @@ function normalizeFullSha(value) {
 }
 
 function isUnifiedPremergeOrder(workOrder) {
-  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE;
+  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+    && !isDeterministicDeliveryOrder(workOrder);
+}
+
+function isDeterministicDeliveryOrder(workOrder) {
+  return (isReviewWorkOrder(workOrder) && workOrder?.configSnapshot?.executionMode === 'readonly')
+    || Boolean(workOrder?.configSnapshot?.deliveryContract);
 }
 
 function normalizePrReadyEvidence(workOrder) {
@@ -193,7 +201,69 @@ function detectPrematureBackgroundCriticHandoff(text = '') {
   return PREMATURE_CRITIC_WAIT_RE.test(raw);
 }
 
-function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null } = {}) {
+const FAILURE_RE = /(?:^|\n)[ \t]*(?:[-*] +)?(?:\*\*|__)?(?:error:|fatal:|FAIL\b)|\b[1-9]\d*\s+(?:tests?\s+)?failed\b|测试失败/i;
+const EXAMPLE_RE = /\b(?:example|counterexample|fixture|quoted?|illustration)\b|\be\.g\.|反例|示例|举例|引文|引用/i;
+const ACTUAL_RESULT_RE = /^\s*(?:[-*]\s*)?(?:(?:actual|current|latest|final)\s+(?:test|ci|result|output|failure)\b|(?:tests?|ci)\s+(?:result|output|log|failure)\b|(?:实际|本次|当前)(?:运行|结果|测试))/i;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const INLINE_QUOTE_RE = /(?<!`)(`+)(?!`)[^`\r\n]+?\1(?!`)|"[^"\r\n]*"|\u201c[^\u201d]*\u201d|\u2018[^\u2019]*\u2019|「[^」]*」|『[^』]*』|(?<!\w)'[^'\r\n]*'(?!\w)/g;
+
+function deliveryProse(text, { forReview = false, allowQuotes = false } = {}) {
+  const lines = text.split(/\r\n|[\n\r\u2028\u2029]/);
+  let context = '';
+  let fence = null;
+  let content = [];
+  const prose = [];
+  for (const line of lines) {
+    const match = FENCE_RE.exec(line);
+    if (fence) {
+      if (match && match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) {
+        if (!forReview && (ACTUAL_RESULT_RE.test(context) || !(allowQuotes || EXAMPLE_RE.test(context)))) prose.push(...content);
+        prose.push('');
+        fence = null;
+        content = [];
+      } else {
+        content.push(line);
+      }
+      continue;
+    }
+    if (match && (match[1][0] === '~' || !match[2].includes('`'))) {
+      fence = match[1];
+      content = [line];
+      continue;
+    }
+    const unquoted = line.replace(INLINE_QUOTE_RE, ' ');
+    const example = !ACTUAL_RESULT_RE.test(unquoted) && (allowQuotes || EXAMPLE_RE.test(unquoted));
+    const blockquote = /^ {0,3}>/.test(line);
+    if (!blockquote) {
+      prose.push(example ? unquoted : line);
+    } else if (!forReview && (ACTUAL_RESULT_RE.test(context) || (!example && !EXAMPLE_RE.test(context)))) {
+      prose.push(line.replace(/^ {0,3}>[ \t]?/, ''));
+    }
+    if (line.trim() && !blockquote) context = unquoted;
+  }
+  if (!forReview && fence) prose.push(...content);
+  return prose.join('\n');
+}
+
+function anchoredReviewVerdict(workOrder, text, blockers) {
+  if (!isReviewWorkOrder(workOrder) || workOrder.configSnapshot?.executionMode !== 'readonly') return '';
+  const report = deliveryProse(text, { forReview: true });
+  const verdicts = report.split('\n').map((line) => /^\s*VERDICT:\s*(PASS|BLOCK)\s*$/i.exec(line.replace(/\*\*|__/g, ''))).filter(Boolean);
+  const verdict = verdicts.length === 1 ? verdicts[0][1].toUpperCase() : '';
+  if (!verdict) blockers.push('Review delivery requires exactly one standalone VERDICT: PASS or VERDICT: BLOCK.');
+  if (text.includes(MISSING_REVIEW_INPUTS_MARKER)) blockers.push('Review delivery reports missing required Critic inputs.');
+  const repo = normalizeRepo(workOrder.configSnapshot?.projectRepo?.repo || workOrder.projectRepo?.repo);
+  const prUrls = [...report.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/[1-9]\d*\b/gi)];
+  if (repo && prUrls.some((match) => normalizeRepo(match[1]) !== repo)) blockers.push('Review PR anchor is outside the bound repository.');
+  if (!prUrls.length && !/\bPR\s*#\s*[1-9]\d*\b|\b[a-f0-9]{40}\b|(?:^|[\s`(])[\w./\\-]+\.[a-z0-9]+:[1-9]\d*\b/im.test(report)) {
+    blockers.push('Review delivery requires a PR, full SHA or file:line anchor.');
+  }
+  return verdict;
+}
+
+function runStage1DeterministicPrecheck(workOrder, {
+  hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null, githubOperationVerification = null,
+} = {}) {
   const text = deliveryText(workOrder);
   const structured = structuredDeliveryEvidence(workOrder);
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
@@ -202,7 +272,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     commits: uniq([structured?.headSha, structured?.commitSha, ...matches(/\b[a-f0-9]{7,40}\b/gi)]),
     pullRequests: uniq([structured?.prUrl, structured?.prNumber ? `PR #${structured.prNumber}` : '', ...matches(/\bPR\s*#\s*\d+|\bhttps:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/gi)]),
     runs: uniq([structured?.runUrl, structured?.runId ? `Run #${structured.runId}` : '', ...matches(/\bRun\s*#?\s*\d+|\bhttps:\/\/github\.com\/[^\s/]+\/[^\s/]+\/actions\/runs\/\d+/gi)]),
-    urls: matches(/https?:\/\/[^\s<>"`]+/gi),
+    urls: uniq([structured?.issueUrl, structured?.prUrl, ...matches(/https?:\/\/[^\s<>"`]+/gi)]),
     tests: uniq([
       structured?.tests?.passed === true ? (structured.tests.summary || 'PASSED') : '',
       ...matches(/\bPASS(?:ED)?\b|\bexit\s*=\s*0\b|\b0\s+failed\b|\b\d+\s*\/\s*\d+\s+(?:tests?|passed)\b|测试通过|测试全部通过/gi),
@@ -214,6 +284,18 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   };
   const blockers = [];
   const warnings = [];
+  const reviewVerdict = anchoredReviewVerdict(workOrder, text, blockers);
+  const operation = workOrder.configSnapshot?.deliveryContract;
+  const operationCandidate = operation ? boundOperationCandidate(workOrder, structured) : null;
+  const verifiedOperation = sameOperationBinding(operationCandidate, githubOperationVerification) ? githubOperationVerification : null;
+  if (operation && !operationCandidate) {
+    blockers.push(`Delivery requires a structured ${operation.state} receipt matching the dispatch contract.`);
+  } else if (operation && verifiedOperation?.status !== 'passed') {
+    blockers.push(`Independent GitHub operation verification is required. ${verifiedOperation?.reason || ''}`.trim());
+  }
+  if (isDeterministicDeliveryOrder(workOrder) && (hasHumanBoundary(workOrder) || workOrder.pendingApproval)) {
+    blockers.push('Delivery has an unresolved human approval boundary.');
+  }
   const activeOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status)
     || Boolean(workOrder.appends?.some((append) => append && ['running', 'queued'].includes(append.status)));
   const reportedChecks = Array.isArray(structured?.checkRuns) ? structured.checkRuns
@@ -290,11 +372,15 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   if (hostRestartInterrupted) {
     blockers.push('Execution was interrupted by a host/worker restart and requires bounded automatic resume.');
   }
-  const prematureBackgroundCriticHandoff = detectPrematureBackgroundCriticHandoff(text);
+  const prematureBackgroundCriticHandoff = isReviewWorkOrder(workOrder)
+    ? !reviewVerdict && PREMATURE_CRITIC_WAIT_RE.test(text) : detectPrematureBackgroundCriticHandoff(text);
   if (prematureBackgroundCriticHandoff) {
     blockers.push('Delivery ended prematurely while waiting for a background Critic review without a final VERDICT; wait synchronously for Critic completion before delivering.');
   }
-  if (/(?:^|\n)\s*(?:error:|fatal:|FAIL\b)|\b[1-9]\d*\s+(?:tests?\s+)?failed\b|测试失败/i.test(text)) {
+  const allowQuotes = structured?.tests?.passed === true || structuredCiStatus === 'passed' || verifiedGitHub?.status === 'passed';
+  // A completed, anchored review reports findings about its subject, not its own execution result.
+  const completedReviewReport = reviewVerdict && !inFlight && blockers.length === 0;
+  if (!completedReviewReport && FAILURE_RE.test(deliveryProse(text, { allowQuotes }))) {
     blockers.push('Delivery contains an explicit error or failing test result.');
   }
   if (!Object.values(detectedAnchors).some((anchors) => anchors.length)) blockers.push('No verifiable commit, PR, URL, test result or file anchor in delivery.');
@@ -315,6 +401,8 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     hostRestartInterrupted,
     ...(hostRestartInterrupted ? { recoveryClass: 'host_restart_recoverable' } : {}),
     prematureBackgroundCriticHandoff,
+    ...(reviewVerdict ? { reviewVerdict } : {}),
+    ...(verifiedOperation?.status === 'passed' ? { githubOperationVerification: verifiedOperation } : {}),
     evaluatedAt: new Date().toISOString(),
     deliveryKey: currentDeliveryKey,
     diagnosticOnly: !passed && !hasHardGateBlocker,
@@ -557,6 +645,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const host = offlineExecution ? null : selectVerifierHost({ workOrder, hosts, preferredHostId: smSession.hostId });
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
   const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
+  const operationCandidate = workOrder.status === 'completed' && !offlineExecution
+    ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
+  const githubOperationVerification = operationCandidate
+    ? await createGitHubIssueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
   const observedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const now = new Date().toISOString();
   const claim = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
@@ -565,17 +657,24 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified') return { abort: true };
-    const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
-    const currentCandidate = latest.status === 'completed' && !offlineExecution ? boundPrCandidate(latest) : null;
-    if (deliveryKey !== observedDeliveryKey || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))) {
+    const deterministic = isDeterministicDeliveryOrder(latest);
+    if (deterministic && (hasHumanBoundary(latest) || latest.pendingApproval || latest.humanResolvedAt || latest.humanApprovedAt)) {
       return { abort: true };
     }
-    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification });
+    const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
+    const currentCandidate = latest.status === 'completed' && !offlineExecution ? boundPrCandidate(latest) : null;
+    const currentOperation = latest.status === 'completed' && !offlineExecution
+      ? boundOperationCandidate(latest, structuredDeliveryEvidence(latest)) : null;
+    if (deliveryKey !== observedDeliveryKey || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))
+      || ((operationCandidate || currentOperation) && !sameOperationBinding(operationCandidate, currentOperation))) {
+      return { abort: true };
+    }
+    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
       const currentSha = normalizeFullSha(precheck.headSha);
-      if (latest.acceptedDelivery.deliveryKey === deliveryKey || (acceptedSha && currentSha && acceptedSha === currentSha)) {
+      if (latest.acceptedDelivery.deliveryKey === deliveryKey || (!deterministic && acceptedSha && currentSha && acceptedSha === currentSha)) {
         return { abort: true, result: { deduplicated: true } };
       }
     }
@@ -590,7 +689,32 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? `${latest.workOrderId.slice(0, semanticLimit - 9)}_${crypto.createHash('sha256').update(latest.workOrderId).digest('hex').slice(0, 8)}`
       : latest.workOrderId;
     const runId = recovering ? latest.verificationRunId : sanitizeId(`sm_verify_${semanticId}${suffix}`);
-    const bypassStage1ForEligibleBottleneck = isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
+    if (deterministic && precheck.passed) {
+      const evidence = precheck.reviewVerdict
+        ? `Accepted the read-only review report (VERDICT: ${precheck.reviewVerdict}); this does not approve or merge the reviewed PR.`
+        : `Independently verified ${currentOperation.state} on GitHub: ${currentOperation.issueUrl || currentOperation.prUrl}.`;
+      const patch = {
+        verificationStatus: 'verified',
+        verificationDeliveryKey: deliveryKey,
+        verificationRunAttempt: ordinal,
+        verificationRunId: runId,
+        verifierSessionId: '', verifierHostId: '', verifierHostName: '',
+        verificationStartedAt: now, verificationLeaseUntil: '', verificationDeadlineAt: '',
+        verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
+        verificationAlertPending: false, stage1ShortCircuited: false,
+        verificationEvidence: evidence, verifiedAt: now, headSha: precheck.headSha,
+        verificationHistory: [...(latest.verificationHistory || []), {
+          verdict: 'verified', evidence, attempt: Number(latest.verificationAttempts || 0),
+          verificationRunId: runId, at: now, isolatedVerifier: false,
+          ...(precheck.reviewVerdict ? { reviewVerdict: precheck.reviewVerdict } : {}),
+        }].slice(-4),
+      };
+      return {
+        patch: { ...patch, acceptedDelivery: verifiedDelivery({ ...latest, ...patch }) },
+        result: { claimed: true, deterministic: true },
+      };
+    }
+    const bypassStage1ForEligibleBottleneck = !deterministic && isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
     if (!offlineExecution && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
       if (precheck.hostRestartInterrupted) {
         const prevRestart = latest.hostRestartRecovery || {};
@@ -720,6 +844,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     return null;
   }
   const marked = claim.workOrder;
+  if (claim.result.deterministic) {
+    for (const sessionId of new Set([roomId, smSession.sessionId])) {
+      await send({
+        group: sessionGroup(sessionId),
+        message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: marked }, { sessionId }),
+      });
+    }
+    return { workOrder: marked, deterministic: true };
+  }
   if (claim.result?.stage1ShortCircuited) {
     let finalOrder = marked;
     if (marked.triageState === LEAD_TRIAGE) {
@@ -1204,7 +1337,8 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
 }
 
 module.exports = {
-  VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, verifiedPremergePr, evaluatePremergeFindings,
+  VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
+  verifiedPremergePr, evaluatePremergeFindings,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

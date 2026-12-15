@@ -5,7 +5,7 @@ const {
   isActiveAppend, isStoppedWorkOrder, persistExecutionReceipt,
   settleAppend, verifiedDelivery, workOrderTurnFields,
 } = require('../lib/workOrderAppendLifecycle');
-const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
+const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -4594,7 +4594,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
 
   const taskType = gate.taskType;
+  if (taskType === 'review') executionMode = 'readonly';
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
+  let deliveryContract;
+  try {
+    deliveryContract = dispatchDeliveryContract(acceptanceCriteria);
+  } catch (error) {
+    return { status: 400, jsonBody: { code: 'INVALID_DELIVERY_CONTRACT', error: error.message } };
+  }
+  if (deliveryContract && (!isSuperMasterDispatch || taskType !== 'implementation'
+    || executionMode === 'readonly' || !effectiveProjectRepo?.repo)) {
+    return { status: 400, jsonBody: { code: 'INVALID_DELIVERY_CONTRACT', error: 'GitHub operation contracts require a writable, repository-bound Super Master implementation order.' } };
+  }
+  if (continuationSource && JSON.stringify(deliveryContract) !== JSON.stringify(continuationSource.configSnapshot?.deliveryContract || null)) {
+    return { status: 400, jsonBody: { code: 'INVALID_DELIVERY_CONTRACT', error: 'A continuation must retain the original delivery contract.' } };
+  }
   if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
@@ -5185,6 +5199,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
+    ...(deliveryContract ? {
+      deliveryContract,
+      deliveryContractAt: continuationSource?.configSnapshot?.deliveryContractAt || continuationSource?.createdAt || nowIso,
+    } : {}),
     dispatchSource,
     reasoningEffort: workOrderReasoningEffort,
     explicitApproval: body.explicitApproval === true,

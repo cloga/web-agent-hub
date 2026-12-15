@@ -69,13 +69,19 @@ function createGitHubIssueReader(rawRepo) {
     }
   }
 
-  async function getIssue(issue) {
-    const url = `${web}/issues/${issue.number}`;
-    const { value, unavailable } = await read(`/issues/${issue.number}`);
+  async function getIssueRecord(number, accessToken = '') {
+    const url = `${web}/issues/${number}`;
+    const { value, unavailable } = await read(`/issues/${number}`, accessToken);
     if (unavailable) return { unavailable: true };
-    if (!value || Object.hasOwn(value, 'pull_request') || value.number !== issue.number || !matchesUrl(value.html_url, url)) {
+    if (!value || Object.hasOwn(value, 'pull_request') || value.number !== number || !matchesUrl(value.html_url, url)) {
       return { missing: true };
     }
+    return { value, url };
+  }
+
+  async function getIssue(issue) {
+    const { value, url, unavailable } = await getIssueRecord(issue.number);
+    if (!value) return unavailable ? { unavailable: true } : { missing: true };
     const priorities = new Set((Array.isArray(value.labels) ? value.labels : [])
       .map((label) => typeof label?.name === 'string' ? label.name.trim().toUpperCase() : '')
       .filter((name) => /^P[0-3]$/.test(name)));
@@ -165,6 +171,32 @@ function createGitHubIssueReader(rawRepo) {
       checked.forEach((pr, index) => Object.assign(pr, results[index]));
     }
     return { ok: true, repo, fetchedAt: new Date().toISOString(), truncated: page.hasNext || page.value.length > perPage, prs };
+  }
+
+  async function verifyOperation(candidate) {
+    const blocked = (reason) => ({ ...candidate, status: 'blocked', reason });
+    // GitHub timestamps have second precision; the dispatch clock also records milliseconds.
+    const notBefore = Math.floor(Date.parse(candidate.notBefore) / 1000) * 1000;
+    const isRecent = (value) => date(value) && Date.parse(value) >= notBefore;
+    if (candidate.repo !== repo || !Number.isFinite(notBefore)) return blocked('Invalid GitHub operation binding.');
+    const validNumber = (number) => Number.isSafeInteger(number) && number > 0;
+    const accessToken = repoReadToken();
+    if (candidate.state === 'issue_created' && validNumber(candidate.issueNumber) && candidate.title) {
+      const publicIssue = await getIssueRecord(candidate.issueNumber);
+      const { value, unavailable } = !publicIssue.value && accessToken
+        ? await getIssueRecord(candidate.issueNumber, accessToken) : publicIssue;
+      if (unavailable) return blocked('GitHub issue data is unavailable or rate-limited.');
+      if (value?.title === candidate.title && isRecent(value.created_at)) return { ...candidate, status: 'passed' };
+      return blocked('GitHub does not confirm creation of the requested issue during the order.');
+    }
+    if (candidate.state === 'pr_merged' && validNumber(candidate.prNumber) && commitSha(candidate.headSha) && commitSha(candidate.mergeSha)) {
+      const { value, unavailable } = await getPullRequest(candidate.prNumber, accessToken);
+      if (unavailable) return blocked('GitHub PR data is unavailable or rate-limited.');
+      if (value?.merged === true && isRecent(value.merged_at) && value.head?.sha === candidate.headSha
+        && value.merge_commit_sha === candidate.mergeSha) return { ...candidate, status: 'passed' };
+      return blocked('GitHub does not confirm the requested PR head and merge commit during the order.');
+    }
+    return blocked('Invalid GitHub operation receipt.');
   }
 
   async function verifyPremerge({ prNumber, headSha }) {
@@ -282,7 +314,7 @@ function createGitHubIssueReader(rawRepo) {
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge };
+  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };
