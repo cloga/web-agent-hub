@@ -29,14 +29,14 @@ const VERIFICATION_STRATEGIES = Object.freeze({
 });
 const UNIFIED_PREMERGE_CONTRACT_VERSION = 1;
 
-function isHostUnifiedPremergeCapable(host) {
+function isHostUnifiedPremergeCapable(host, { minVersion = UNIFIED_PREMERGE_CONTRACT_VERSION } = {}) {
   if (!host || typeof host !== 'object') return false;
   const cp = host.controlPlane && typeof host.controlPlane === 'object' ? host.controlPlane : null;
   const cap = host.capabilities && typeof host.capabilities === 'object' ? host.capabilities : null;
   const enabled = cp?.unifiedPremerge === true || cap?.unifiedPremerge === true;
   if (!enabled) return false;
   const version = Number(cp?.unifiedPremergeContractVersion ?? cap?.unifiedPremergeContractVersion ?? 0);
-  return Number.isSafeInteger(version) && version >= UNIFIED_PREMERGE_CONTRACT_VERSION;
+  return Number.isSafeInteger(version) && version >= minVersion;
 }
 
 function negotiateVerificationStrategy({

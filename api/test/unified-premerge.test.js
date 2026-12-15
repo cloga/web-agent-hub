@@ -33,6 +33,15 @@ const SHA_A = '1111111111111111111111111111111111111111';
 const SHA_B = '2222222222222222222222222222222222222222';
 const MERGE_SHA = '3333333333333333333333333333333333333333';
 const PREMERGE_REPO = 'cloga/web-agent-hub';
+const REVIEW_BASE = { repo: PREMERGE_REPO, prNumber: 145, ref: 'main', sha: SHA_B, mergeBaseSha: SHA_B };
+
+function openReviewedPull() {
+  return {
+    number: REVIEW_BASE.prNumber, html_url: `https://github.com/${PREMERGE_REPO}/pull/${REVIEW_BASE.prNumber}`,
+    state: 'open', draft: false, head: { sha: SHA_A },
+    base: { ref: REVIEW_BASE.ref, sha: REVIEW_BASE.sha, repo: { full_name: PREMERGE_REPO } },
+  };
+}
 
 function configurePremergeRepo(t) {
   const key = 'HUB_GITHUB_PREMERGE_READ_REPO';
@@ -51,7 +60,7 @@ function makeCapableHost(hostId, adapterType = 'copilot-cli') {
     online: true,
     controlPlane: {
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
   };
 }
@@ -445,17 +454,67 @@ function configureMergeOwner(t) {
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
 }
 
+test('PR retarget after L3 approval requeues review instead of dispatching merge at the same head', async (t) => {
+  const store = new storeModule.MemoryStore();
+  const precheck = passingStage1({ riskTier: 'L3' });
+  const { repo, prNumber, prUrl } = precheck.prReady;
+  const reviewBase = { repo, prNumber, ref: 'main', sha: SHA_B, mergeBaseSha: SHA_B };
+  const workOrder = makeUnifiedOrder({
+    riskTier: 'L3', verificationStatus: 'escalated', pendingHumanApproval: true,
+    approvedHeadSha: SHA_A, humanApprovedAt: new Date().toISOString(),
+    verificationPrecheck: { ...precheck, reviewBase },
+    verificationHistory: [{
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: reviewBase,
+      verificationRunId: 'sm_verify_wo_unified_1_r1',
+    }],
+    mergeState: { status: 'awaiting_l3_approval' },
+  });
+  await store.createWorkOrder(workOrder.roomId, workOrder);
+  assert.equal(verifier.planHostPrMerge(workOrder).eligible, true);
+  const fetch = t.mock.method(globalThis, 'fetch', (url) => {
+    assert.equal(String(url), `https://api.github.com/repos/${repo}/pulls/${prNumber}`);
+    return Response.json({
+      number: prNumber, html_url: prUrl, state: 'open', draft: false,
+      head: { sha: SHA_A }, base: { ref: 'release', sha: SHA_B, repo: { full_name: repo } },
+    });
+  });
+  const result = await verifier.dispatchHostPrMerge({
+    store, workOrder, hosts: [makeCapableHost('host-a', 'copilot-cli')],
+    sendToUser: () => assert.fail('A retargeted PR must not be sent to a merge host'),
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(result.dispatched, false);
+  assert.equal(result.reason, 'stale_review_base');
+  assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+  assert.equal(result.workOrder.approvedHeadSha, '');
+  assert.equal(result.workOrder.verificationBaseRetry.forceFull, true);
+  const replacement = {
+    ...result.workOrder, headSha: SHA_A, verificationRunId: 'sm_verify_wo_unified_1_r2',
+    verificationPrecheck: { ...precheck, reviewBase: { ...reviewBase, ref: 'release' } },
+    humanApprovedAt: workOrder.humanApprovedAt, approvedHeadSha: SHA_A,
+  };
+  await store.createWorkOrder(replacement.roomId, replacement);
+  const blocked = await verifier.dispatchHostPrMerge({
+    store, workOrder: replacement, hosts: [makeCapableHost('host-a')],
+    sendToUser: () => assert.fail('A previous run cannot authorize this merge'),
+  });
+  assert.equal(blocked.reason, 'missing_independent_review_for_base');
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test('merge lease expiry permits safe redispatch, preserving idempotency and L3 SHA binding', async (t) => {
   configureMergeOwner(t);
   const store = new storeModule.MemoryStore();
   const nowMs = Date.parse('2026-12-15T00:00:00Z');
+  t.mock.method(globalThis, 'fetch', () => Response.json(openReviewedPull()));
   const baseOrder = makeUnifiedOrder({
     verificationStatus: 'verified',
-    verificationPrecheck: passingStage1(),
+    verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
     verificationHistory: [{
       verdict: 'verified',
       isolatedVerifier: true,
       reviewedSha: SHA_A,
+      reviewedBase: REVIEW_BASE,
       evidence: `VERDICT: PASS on ${SHA_A}`,
       at: new Date(nowMs).toISOString(),
       verificationRunId: 'sm_verify_wo_unified_1_r1',
@@ -472,6 +531,12 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   const hosts = [makeCapableHost('host-a', 'copilot-cli')];
   const { githubVerification: _untrusted, ...unverifiedPrecheck } = baseOrder.verificationPrecheck;
   assert.equal(verifier.planHostPrMerge({ ...baseOrder, verificationPrecheck: unverifiedPrecheck }).reason, 'github_premerge_unverified');
+
+  const legacy = makeCapableHost('host-a');
+  legacy.controlPlane.unifiedPremergeContractVersion = 1;
+  const blocked = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts: [legacy], sendToUser: send, nowMs });
+  assert.equal(blocked.reason, 'no_capable_merge_host');
+  assert.deepEqual(sentEnvelopes, []);
 
   // First dispatch succeeds with zero LLM turns
   const first = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts, sendToUser: send, nowMs });
@@ -589,9 +654,12 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
     } : {}),
   });
   order.deliveryEvidence.live_e2e = { track: 'api_live' };
-  order.verificationPrecheck = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() });
+  order.verificationPrecheck = {
+    ...verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() }), reviewBase: REVIEW_BASE,
+  };
   order.verificationHistory.push({
-    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, at, verificationRunId: order.verificationRunId,
+    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
+    at, verificationRunId: order.verificationRunId,
   });
   const { roomId, workOrderId } = order;
   const host = { ...makeCapableHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
@@ -600,6 +668,7 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   await store.createWorkOrder(roomId, order);
   const commands = [];
   let wire;
+  t.mock.method(globalThis, 'fetch', () => Response.json(openReviewedPull()));
   const sent = await verifier.dispatchHostPrMerge({
     store, workOrder: order, hosts: [host], nowMs: start,
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
@@ -612,7 +681,8 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   assert.equal(sent.dispatched, transport === 202);
   const due = Date.parse(sent.workOrder.mergeState.leaseUntil);
   const pull = {
-    number: 145, html_url: order.deliveryEvidence.prUrl, base: { repo: { full_name: order.deliveryEvidence.repo } },
+    number: 145, html_url: order.deliveryEvidence.prUrl,
+    base: { ref: REVIEW_BASE.ref, repo: { full_name: order.deliveryEvidence.repo } },
     state: 'closed', draft: false, merged: true, head: { sha: SHA_A },
     merged_at: new Date(start + 1000).toISOString(), merge_commit_sha: MERGE_SHA,
   };
@@ -762,8 +832,23 @@ test('a read failure can converge on the next check, but a missed deadline never
   });
 });
 
+for (const transport of [202, 'timeout']) {
+  test(`host base veto queues fresh review and approval after dispatch ${transport}`, async (t) => {
+    const f = await dispatchedMerge(t, { riskTier: 'L3', transport });
+    const result = await f.callback({ ok: false, merged: false, code: 'STALE_BASE' });
+    assert.equal(result.ok, true);
+    const saved = await f.read();
+    assert.equal(saved.verificationStatus, 'pending_verification');
+    assert.equal(saved.mergeState, null);
+    assert.equal(saved.verificationBaseRetry.forceFull, true);
+    assert.equal(saved.approvedHeadSha, '');
+    assert.equal(saved.verificationAttempts, 0);
+  });
+}
+
 test('a replacement review of the same head does not inherit a late merge callback', async (t) => {
   const f = await dispatchedMerge(t);
+  f.observe = () => Response.json(openReviewedPull());
   const prior = await f.read();
   const { workOrder } = await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({ patch: {
     verificationRunId: 'replacement', mergeState: null,
@@ -808,6 +893,7 @@ test('pre-upgrade unconfirmed merges require the original isolated review and cu
 test('only a complete GitHub record for the dispatched repository, PR, head and time can confirm a merge', async (t) => {
   for (const [label, change] of [
     ['different base repository', { base: { repo: { full_name: 'elsewhere/repo' } } }],
+    ['different target branch', { base: { ref: 'release', repo: { full_name: PREMERGE_REPO } } }],
     ['different PR', { number: 146 }], ['wrong URL', { html_url: 'https://github.com/elsewhere/repo/pull/145' }],
     ['different head', { head: { sha: SHA_B } }], ['draft', { draft: true }],
     ['no merge SHA', { merge_commit_sha: null }], ['test merge on an open PR', { state: 'open', merged: false }],
@@ -1035,6 +1121,7 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
   ]);
   const sends = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).origin === 'https://api.github.com') return Response.json(openReviewedPull());
     assert.equal(new URL(url).origin, 'https://pubsub.example.test');
     const envelope = JSON.parse(options.body);
     if (envelope.type === 'work_order.merge_pr') sends.push({ url, envelope });
@@ -1056,14 +1143,14 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
       adapterType: 'copilot-cli',
       status: 'online',
       lastSeenAt: now,
-      capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+      capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
     });
     const order = makeUnifiedOrder({
       workOrderId: 'wo_l3_explicit_sha',
       roomId: 'sm_l3_gate',
       dispatchedBySuperMasterSessionId: 'sm_l3_gate',
       riskTier: 'L3',
-      verificationPrecheck: passingStage1({ riskTier: 'L3' }),
+      verificationPrecheck: { ...passingStage1({ riskTier: 'L3' }), reviewBase: REVIEW_BASE },
       verificationStatus: 'escalated',
       escalationTier: 'needs_human_decision',
       pendingHumanApproval: true,
@@ -1085,6 +1172,8 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
         verdict: 'verified',
         isolatedVerifier: true,
         reviewedSha: SHA_A,
+        reviewedBase: REVIEW_BASE,
+        verificationRunId: 'sm_verify_wo_unified_1_r1',
         evidence: `VERDICT: PASS on ${SHA_A}`,
         at: now,
       }],

@@ -5,7 +5,7 @@ import {
   resolveGitHubProfile,
 } from './githubAuth.mjs';
 
-export const UNIFIED_PREMERGE_CONTRACT_VERSION = 1;
+export const UNIFIED_PREMERGE_CONTRACT_VERSION = 2;
 export const VERIFICATION_STRATEGIES = Object.freeze({
   LEGACY_DUAL: 'legacy_dual',
   HUB_UNIFIED_PREMERGE: 'hub_unified_premerge',
@@ -105,6 +105,12 @@ export function validateMergePrRequest(payload) {
   if (!expectedHeadSha) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'expectedHeadSha must be a full 40-character commit SHA.' };
   }
+  const { expectedBaseRef } = payload;
+  const expectedBaseSha = normalizeFullSha(payload.expectedBaseSha);
+  if ((expectedBaseRef !== undefined || payload.expectedBaseSha !== undefined)
+    && (typeof expectedBaseRef !== 'string' || !expectedBaseRef || expectedBaseRef.length > 255 || !expectedBaseSha)) {
+    return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'Expected PR base requires a ref and a full commit SHA.' };
+  }
   const riskTier = String(payload.riskTier || '').trim().toUpperCase();
   if (!RISK_TIERS.has(riskTier)) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'riskTier must be L1, L2, or L3.' };
@@ -131,6 +137,8 @@ export function validateMergePrRequest(payload) {
       prNumber,
       prUrl: String(payload.prUrl || '').trim(),
       expectedHeadSha,
+      expectedBaseRef,
+      expectedBaseSha,
       riskTier,
       approvedHeadSha,
       requiredChecks,
@@ -138,7 +146,7 @@ export function validateMergePrRequest(payload) {
   };
 }
 
-export function evaluatePrMergeReadiness(prData, { expectedHeadSha, requiredChecks = [] } = {}) {
+export function evaluatePrMergeReadiness(prData, { expectedHeadSha, expectedBaseRef, expectedBaseSha, requiredChecks = [] } = {}) {
   const targetSha = normalizeFullSha(expectedHeadSha);
   if (!targetSha) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'expectedHeadSha must be a full 40-character SHA.' };
@@ -147,6 +155,15 @@ export function evaluatePrMergeReadiness(prData, { expectedHeadSha, requiredChec
     return { ok: false, code: 'PR_STATE_UNAVAILABLE', error: 'GitHub PR metadata could not be read.' };
   }
   const state = String(prData.state || '').trim().toUpperCase();
+  if (expectedBaseRef) {
+    const actualBaseSha = normalizeFullSha(prData.baseRefOid);
+    if (!prData.baseRefName || (state === 'OPEN' && !actualBaseSha)) {
+      return { ok: false, code: 'PR_STATE_UNAVAILABLE', error: 'GitHub did not report the PR base.' };
+    }
+    if (prData.baseRefName !== expectedBaseRef || (state === 'OPEN' && actualBaseSha !== expectedBaseSha)) {
+      return { ok: false, code: 'STALE_BASE', error: 'The PR base no longer matches the independent review.' };
+    }
+  }
   if (state === 'MERGED') {
     const mergeCommitSha = normalizeFullSha(prData.mergeCommit?.oid || prData.mergeCommitSha || '');
     const actualHeadSha = normalizeFullSha(prData.headRefOid || '');
@@ -279,7 +296,7 @@ export async function executeHostPrMerge(payload, options = {}) {
   const viewArgs = [
     'pr', 'view', String(req.prNumber),
     '--repo', req.repo,
-    '--json', 'number,url,state,isDraft,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit',
+    '--json', 'number,url,state,isDraft,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,baseRefName,baseRefOid',
   ];
   const preView = await runGh(viewArgs, { env: childEnv, timeoutMs: options.timeoutMs || 30000 });
   if (!preView || preView.code !== 0) {
@@ -307,10 +324,7 @@ export async function executeHostPrMerge(payload, options = {}) {
       error: 'Unable to parse gh pr view JSON output.',
     };
   }
-  const readiness = evaluatePrMergeReadiness(prData, {
-    expectedHeadSha: req.expectedHeadSha,
-    requiredChecks: req.requiredChecks,
-  });
+  const readiness = evaluatePrMergeReadiness(prData, req);
   if (!readiness.ok) {
     return {
       ok: false,
@@ -363,7 +377,7 @@ export async function executeHostPrMerge(payload, options = {}) {
   const confirmArgs = [
     'pr', 'view', String(req.prNumber),
     '--repo', req.repo,
-    '--json', 'state,mergeCommit,headRefOid,url',
+    '--json', 'state,mergeCommit,headRefOid,url,baseRefName',
   ];
   const confirmView = await runGh(confirmArgs, { env: childEnv, timeoutMs: options.timeoutMs || 30000 });
   if (!confirmView || confirmView.code !== 0) {
@@ -393,7 +407,8 @@ export async function executeHostPrMerge(payload, options = {}) {
   }
   const confirmedState = String(confirmData?.state || '').trim().toUpperCase();
   const mergeCommitSha = normalizeFullSha(confirmData?.mergeCommit?.oid || '');
-  if (confirmedState !== 'MERGED' || !mergeCommitSha) {
+  if (confirmedState !== 'MERGED' || !mergeCommitSha || normalizeFullSha(confirmData?.headRefOid) !== req.expectedHeadSha
+    || (req.expectedBaseRef && confirmData.baseRefName !== req.expectedBaseRef)) {
     return {
       ok: false,
       merged: false,
@@ -401,7 +416,7 @@ export async function executeHostPrMerge(payload, options = {}) {
       expectedHeadSha: req.expectedHeadSha,
       headSha: normalizeFullSha(confirmData?.headRefOid || '') || req.expectedHeadSha,
       code: 'MERGE_UNCONFIRMED',
-      error: `GitHub did not confirm MERGED state with a full mergeCommit SHA (state=${confirmedState || 'unknown'}).`,
+      error: 'GitHub did not confirm a merge of the expected PR head into the expected target.',
     };
   }
   return {

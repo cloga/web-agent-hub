@@ -125,7 +125,7 @@ function makeHost(hostId, adapterType, nowMs, { online = true } = {}) {
       github: true,
       superMaster: true,
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
     controlPlane: {
       autoUpdateEnabled: true,
@@ -134,7 +134,7 @@ function makeHost(hostId, adapterType, nowMs, { online = true } = {}) {
       canCreatePr: true,
       canGitPush: true,
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
     workspaceTree: [{
       workspaceId: `ws_${hostId}`,
@@ -1231,6 +1231,8 @@ export async function runFactoryFaultDrill({
     const prNumber = 403;
     const prUrl = `https://github.com/${REPO}/pull/${prNumber}`;
     const ghVerification = makePassingGithubVerification(prNumber, headSha, 9403);
+    const baseSha = '7'.repeat(40);
+    const reviewBase = { repo: REPO, prNumber, ref: 'main', sha: baseSha, mergeBaseSha: baseSha };
 
     const woBase = await store.createWorkOrder(smSession.sessionId, {
       workOrderId: 'wo_drill_merge_dedup',
@@ -1265,6 +1267,7 @@ export async function runFactoryFaultDrill({
         isolatedVerifier: true,
         verificationRunId: 'vrun_403',
         reviewedSha: headSha,
+        reviewedBase: reviewBase,
         at: new Date(injectMs).toISOString(),
       }],
       configSnapshot: { projectRepo: { repo: REPO } },
@@ -1277,21 +1280,36 @@ export async function runFactoryFaultDrill({
       githubVerification: ghVerification,
     });
     const prepared = (await store.mutateWorkOrder(smSession.sessionId, woBase.workOrderId, () => ({
-      patch: { verificationPrecheck: precheck },
+      patch: { verificationPrecheck: { ...precheck, reviewBase } },
     }))).workOrder;
 
     // Dispatch merge command once; host callback is dropped (simulated missing merge receipt).
     let hostMergeDispatchCount = 0;
-    const dispatched = await dispatchHostPrMerge({
-      store,
-      workOrder: prepared,
-      hosts: hostSpecs,
-      nowMs: injectMs,
-      sendToUser: async () => {
-        hostMergeDispatchCount += 1;
-        return { sent: true };
-      },
-    });
+    const prevFetch = globalThis.fetch;
+    let dispatched;
+    try {
+      globalThis.fetch = async (url) => {
+        if (String(url) !== `https://api.github.com/repos/${REPO}/pulls/${prNumber}`) {
+          throw new Error(`Unexpected external fetch during isolated drill: ${url}`);
+        }
+        return Response.json({
+          number: prNumber, html_url: prUrl, state: 'open', draft: false, head: { sha: headSha },
+          base: { ref: reviewBase.ref, sha: baseSha, repo: { full_name: REPO } },
+        });
+      };
+      dispatched = await dispatchHostPrMerge({
+        store,
+        workOrder: prepared,
+        hosts: hostSpecs,
+        nowMs: injectMs,
+        sendToUser: async () => {
+          hostMergeDispatchCount += 1;
+          return { sent: true };
+        },
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
     const reqId = dispatched.requestId;
 
     // Out-of-order / stale receipt & wrong host receipt must be rejected.
@@ -1314,7 +1332,6 @@ export async function runFactoryFaultDrill({
 
     // Advance past 2m merge lease -> reconcileMergeReceipt confirms via read-only GitHub PR read WITHOUT replaying host merge.
     const detectMs = await advanceTo(17 * HOUR_MS + 3 * MINUTE_MS);
-    const prevFetch = globalThis.fetch;
     const prevToken = process.env.GITHUB_TOKEN;
     const prevMembers = process.env.HUB_MEMBERS_JSON;
     process.env.GITHUB_TOKEN = 'isolated-drill-readonly-token';
@@ -1335,7 +1352,7 @@ export async function runFactoryFaultDrill({
               merged_at: new Date(injectMs + 60_000).toISOString(),
               merge_commit_sha: mergeCommitSha,
               head: { sha: headSha },
-              base: { repo: { full_name: REPO } },
+              base: { ref: reviewBase.ref, repo: { full_name: REPO } },
               html_url: prUrl,
             }),
           };

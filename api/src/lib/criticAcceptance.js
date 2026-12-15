@@ -775,6 +775,7 @@ function validateDeliveryBindingMatch({
 
   const expectedRepo = String(
     workOrder?.verificationPrecheck?.prReady?.repo
+    || workOrder?.verificationPrecheck?.reviewBase?.repo
     || workOrder?.configSnapshot?.projectRepo?.repo
     || workOrder?.projectRepo?.repo
     || '',
@@ -790,7 +791,8 @@ function validateDeliveryBindingMatch({
   }
 
   const expectedPr = normalizePositiveInt(
-    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.prNumber,
+    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.verificationPrecheck?.reviewBase?.prNumber
+    || workOrder?.prNumber,
   );
   const gotPr = normalizePositiveInt(body?.prNumber || objectiveEvidence?.prNumber || binding.prNumber);
   if (expectedPr && gotPr && expectedPr !== gotPr) {
