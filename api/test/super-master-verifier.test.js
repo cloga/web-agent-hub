@@ -4,8 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
+const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -2319,17 +2321,63 @@ test('heartbeats deduct pre-sweep IO from the scan budget and skip below 500ms',
   };
   const quick = await heartbeat(100);
   const slow = await heartbeat(2_500);
-  const edge = await heartbeat(5_500);
-  await heartbeat(5_501);
+  const edge = await heartbeat(4_500);
+  await heartbeat(4_501);
   assert.deepEqual(sweep.calls.map(({ arguments: [, nowMs, options] }) => [nowMs, options?.deadlineAtMs]), [
     [quick + 100, quick + 100 + 4_500],
-    [slow + 2_500, slow + 6_000],
-    [edge + 5_500, edge + 6_000],
+    [slow + 2_500, slow + 5_000],
+    [edge + 4_500, edge + 5_000],
   ]);
   assert.equal(pending.callCount(), 4);
 });
 
-test('a slow SWA sweep cancels its read and a cold heartbeat resumes and flushes follow-ups', async (t) => {
+test('heartbeat with a slow sweep and a slow pending-turn page replies in under 9 seconds', async (t) => {
+  const { store, smSession } = await fixture(t);
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
+  let sweepAborted = false;
+  t.mock.method(store, 'listWorkOrders', async (_id, _limit, { abortSignal } = {}) => {
+    try { await delay(12_000, null, { signal: abortSignal }); }
+    finally { sweepAborted = abortSignal?.aborted; }
+    return [];
+  });
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const pending = { turnId: 'live', sessionId: smSession.sessionId, expiresAt, createdAt: new Date().toISOString() };
+  let slowPageStarted = false;
+  let queueAborted = false;
+  let deletes = 0;
+  let downloads = 0;
+  const azure = Object.assign(Object.create(storeModule.AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    async _downloadJsonBlob() { downloads += 1; return Buffer.from(JSON.stringify(pending)); },
+    messagesTable: {
+      async *listEntities({ abortSignal }) {
+        yield { rowKey: 'expired', expiresAt: new Date(0).toISOString() };
+        yield { rowKey: 'acked', expiresAt, ackedAt: pending.createdAt };
+        yield { ...pending, rowKey: pending.turnId, payloadBlobKey: 'pending-turns/sm-host/live.json' };
+        slowPageStarted = true;
+        try { await delay(5_100, null, { signal: abortSignal }); }
+        finally { queueAborted = abortSignal?.aborted; }
+      },
+      async deleteEntity() { deletes += 1; },
+    },
+  });
+  t.mock.method(store, 'listPendingTurns', azure.listPendingTurns.bind(azure));
+  const started = performance.now();
+  const response = await handleHostHeartbeat(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
+  }));
+  const elapsed = performance.now() - started;
+  t.diagnostic(`Heartbeat: ${Math.round(elapsed)}ms; pendingTurnCount=${response.jsonBody.pendingTurnCount}`);
+  assert.ok(elapsed < 9_000, `heartbeat took ${elapsed}ms`);
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.pendingTurnCount, 1);
+  assert.ok(sweepAborted && slowPageStarted && queueAborted);
+  assert.equal(deletes, 0, 'heartbeat must not delete expired rows');
+  assert.equal(downloads, 0, 'a persisted overflow turn should count without loading its payload');
+});
+
+test('persistent slow room across cold SWA heartbeats cannot starve due wakes or later rooms', async (t) => {
   const f = await fixture(t);
   const nowMs = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: nowMs });
@@ -2362,18 +2410,18 @@ test('a slow SWA sweep cancels its read and a cold heartbeat resumes and flushes
     nextGoal: 'Read the other review.', nowMs,
   })).ok, true);
   t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS);
-  const entered = Promise.withResolvers();
   const visited = [];
   let activeReads = 0;
-  const list = f.store.listWorkOrders.bind(f.store);
-  t.mock.method(f.store, 'listWorkOrders', async (id, limit, options) => {
-    visited.push(id);
-    if (id !== 'bbb_slow') return list(id, limit, options);
+  const keepSlow = (store) => t.mock.method(store, 'listWorkOrders', async (id, limit, options) => {
+    if (options?.sweepAfterId !== undefined) visited.push(id);
+    if (id !== 'bbb_slow') {
+      return storeModule.MemoryStore.prototype.listWorkOrders.call(store, id, limit, options);
+    }
     activeReads += 1;
-    entered.resolve();
     try {
       await new Promise((_, reject) => {
-        const signal = options?.abortSignal;
+        const signal = roomSweepSignal(options?.abortSignal);
+        assert.ok(signal, 'slow order scan must carry an abort signal');
         if (signal?.aborted) reject(signal.reason);
         else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
@@ -2383,42 +2431,104 @@ test('a slow SWA sweep cancels its read and a cold heartbeat resumes and flushes
     headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
     body: { models: ['gemini-4-neon', 'gpt-6.3-astra'], modelsSource: 'live' },
   }));
-  const first = heartbeat();
-  await entered.promise;
-  t.mock.timers.tick(4_500);
-  const response = await Promise.race([first, new Promise((resolve) => setImmediate(resolve))]);
-  assert.equal(response?.status, 200, 'the HTTP response must not wait on an uncancellable scan');
+  let current = f.store;
+  const coldStart = () => {
+    current = Object.assign(new storeModule.MemoryStore(), structuredClone(Object.fromEntries(
+      Object.entries(current).filter(([, value]) => typeof value !== 'function'),
+    )));
+    storeModule.resetStoreForTest(current);
+    keepSlow(current);
+  };
+  const tick = async () => {
+    const result = heartbeat();
+    await new Promise((resolve) => setImmediate(resolve));
+    if (activeReads) t.mock.timers.tick(4_500);
+    const response = await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]);
+    assert.equal(response?.status, 200, `heartbeat did not settle after visiting ${visited.join(', ')}`);
+    assert.equal(activeReads, 0, 'the SDK scan must be settled, not simply unawaited');
+    return response.jsonBody;
+  };
+  keepSlow(current);
+  await tick();
   assert.deepEqual(visited, ['aaa_completed', 'bbb_slow']);
-  assert.equal(activeReads, 0, 'the old SDK scan must be settled, not simply unawaited');
-  assert.equal((await f.store.getSession('zzz_final')).activeHopChain.phase, 'worker_batch');
+  assert.equal((await current.getSession('zzz_final')).activeHopChain.phase, 'worker_batch');
 
-  // Carry only persisted records to the new instance, dropping any per-instance throttles and mocks.
-  const cold = Object.assign(new storeModule.MemoryStore(), structuredClone(Object.fromEntries(
-    Object.entries(f.store).filter(([, value]) => typeof value !== 'function'),
-  )));
-  storeModule.resetStoreForTest(cold);
-  const resumed = t.mock.method(cold, 'listWorkOrders').mock;
-  const sweepRooms = () => resumed.calls.filter(({ arguments: [, , options] }) => options?.sweepAfterId !== undefined)
-    .map(({ arguments: [id] }) => id);
-  const resumedHeartbeat = await heartbeat();
-  assert.equal(resumedHeartbeat.status, 200);
-  assert.equal(resumedHeartbeat.jsonBody.pendingTurnCount, 1);
-  assert.deepEqual(sweepRooms(), ['bbb_slow', roomId, 'zzz_final']);
-  assert.equal((await cold.getSession('zzz_final')).activeHopChain.phase, 'done');
-  const initial = (await cold.getWorkOrder(roomId, workOrderId)).followupHook;
-  assert.equal(initial.status, 'enqueued');
-  assert.equal((await cold.getWorkOrder(early.roomId, early.workOrderId)).followupHook.wakeTurnId, initial.wakeTurnId,
-    'Due same-scope hooks on either side of the checkpoint must flush together');
-  assert.ok(await cold.getPendingTurn('sm-host', initial.wakeTurnId));
-  await cold.ackPendingTurn('sm-host', initial.wakeTurnId);
+  coldStart();
+  assert.equal((await tick()).pendingTurnCount, 1, 'flush the due wake before retrying the slow room');
+  assert.deepEqual(visited, ['aaa_completed', 'bbb_slow', 'bbb_slow']);
+  const earlyHook = (await current.getWorkOrder(early.roomId, early.workOrderId)).followupHook;
+  assert.equal(earlyHook.status, 'enqueued');
+  const wake = await current.getPendingTurn('sm-host', earlyHook.wakeTurnId);
+  assert.ok(wake);
+  assert.match(wake.envelope.payload.prompt, /工单摘要未包含暂缓巡检的房间/);
 
-  t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
-  assert.equal((await heartbeat()).status, 200);
-  assert.equal(sweepRooms()[3], 'aaa_completed', 'completed sweep resets the checkpoint');
-  const recovered = (await cold.getWorkOrder(roomId, workOrderId)).followupHook;
-  assert.equal(recovered.wakeAttempts, 2);
-  assert.notEqual(recovered.wakeTurnId, initial.wakeTurnId);
-  assert.ok(await cold.getPendingTurn('sm-host', recovered.wakeTurnId));
+  coldStart();
+  await tick();
+  assert.deepEqual(visited.slice(3), [roomId, 'zzz_final']);
+  assert.equal((await current.getSession('zzz_final')).activeHopChain.phase, 'done');
+  const laterHook = (await current.getWorkOrder(roomId, workOrderId)).followupHook;
+  assert.equal(laterHook.status, 'enqueued');
+  assert.ok(await current.getPendingTurn('sm-host', laterHook.wakeTurnId));
+
+  const slowReads = () => visited.filter((id) => id === 'bbb_slow').length;
+  t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);
+  coldStart();
+  await tick();
+  assert.equal(slowReads(), 2, 'backoff survives a completed pass and another cold instance');
+  t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);
+  coldStart();
+  await tick();
+  assert.equal(slowReads(), 3, 'a due slow room is retried rather than dropped');
+});
+
+test('room sweep replays a lead summary interrupted before enqueue and after its first durable write', async (t) => {
+  const { store, network } = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: nowMs });
+  const roomId = 'room_summary_replay';
+  await store.createSession({ sessionId: roomId, kind: 'room', memberId: 'owner', leadHostId: 'worker',
+    participants: ['worker'] });
+  await store.updateSession(roomId, { activeHopChain: {
+      rootTurnId: 'summary_root', phase: 'worker_batch', activeTurns: {},
+      member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      activeBatch: { batchId: 'summary_batch', kind: 'worker_batch', tasks: {}, deadlineAt: new Date(nowMs).toISOString() },
+    } });
+  let interruptTransition = true;
+  const mutate = store.mutateSession.bind(store);
+  t.mock.method(store, 'mutateSession', async (id, action) => {
+    const saved = await mutate(id, action);
+    if (interruptTransition && id === roomId && saved.session?.activeHopChain?.phase === 'lead_summary') {
+      interruptTransition = false;
+      t.mock.timers.tick(100);
+      roomSweepSignal()?.throwIfAborted();
+    }
+    return saved;
+  });
+  const sweep = (cursor) => sessions.reconcileAllExpiredRoomBatches(store, Date.now(), { deadlineAtMs: Date.now() + 100, cursor });
+  const first = await sweep();
+  const batch = async () => (await store.getSession(roomId)).activeHopChain.activeBatch;
+  const { summaryTurnId } = await batch();
+  assert.ok(summaryTurnId);
+  assert.equal(await store.getPendingTurn('worker', summaryTurnId), null);
+  const enqueue = store.enqueuePendingTurn.bind(store);
+  let firstWrite;
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    const pending = await enqueue(...args);
+    if (args[1] === summaryTurnId && !firstWrite) {
+      firstWrite = pending;
+      t.mock.timers.tick(100);
+      roomSweepSignal()?.throwIfAborted();
+    }
+    return pending;
+  });
+  const second = await sweep(first.cursor);
+  assert.ok(firstWrite, 'reconcile the unqueued summary immediately, without waiting for its lead deadline');
+  const third = await sweep(second.cursor);
+  await sweep(third.cursor);
+  assert.equal((await batch()).summaryTurnId, summaryTurnId);
+  assert.ok((await batch()).summaryDispatchedAt);
+  assert.deepEqual(await store.listPendingTurns('worker'), [firstWrite], 'same row must not be overwritten on replay');
+  assert.equal(network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === summaryTurnId).length, 1);
 });
 
 test('reconciliation does not redispatch verification for a previously completed readonly review', async (t) => {

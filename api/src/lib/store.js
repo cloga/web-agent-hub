@@ -860,20 +860,23 @@ class MemoryStore {
     return { ...record };
   }
 
-  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '', metadataOnly = false, deadlineMs = Infinity } = {}) {
     const safeHostId = sanitizeId(hostId);
     if (!safeHostId) return [];
     const bucket = this.pendingTurns.get(safeHostId);
     if (!bucket || bucket.size === 0) return [];
     const out = [];
     for (const [tid, rec] of bucket.entries()) {
+      if (Date.now() >= deadlineMs) break;
       const exp = Date.parse(rec.expiresAt || '');
       if (Number.isFinite(exp) && exp <= now) {
-        bucket.delete(tid);
+        if (!metadataOnly) bucket.delete(tid);
         continue;
       }
       if (rec.ackedAt) continue;
-      if (!sessionId || rec.sessionId === sessionId) out.push({ ...rec });
+      if (!sessionId || rec.sessionId === sessionId) {
+        out.push(metadataOnly ? { turnId: tid, createdAt: rec.createdAt } : { ...rec });
+      }
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
     const cap = Math.max(1, Math.min(50, Number(limit) || 20));
@@ -2459,15 +2462,54 @@ class AzureStorageStore {
     throw new Error('Concurrent pending turn update conflict exceeded retries.');
   }
 
-  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '' } = {}) {
-    await this._ensureInit();
+  async _listPendingTurnRefs(filter, cap, now, deadlineMs) {
+    if (Date.now() >= deadlineMs) return [];
+    const out = [];
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stopped = () => signal.aborted || Date.now() >= deadlineMs;
+    const scan = async () => {
+      await this._ensureInit();
+      if (stopped()) return;
+      // The queue row is committed after its payload, so the count needs neither Blob reads nor cleanup.
+      for await (const entity of this.messagesTable.listEntities({
+        queryOptions: { filter, select: ['RowKey', 'createdAt', 'expiresAt', 'ackedAt'] },
+        abortSignal: signal,
+      })) {
+        if (stopped()) break;
+        if (entity.ackedAt || !(Date.parse(entity.expiresAt) > now)) continue;
+        out.push({ turnId: entity.rowKey, createdAt: entity.createdAt });
+        if (out.length >= cap) break;
+      }
+    };
+    let timer;
+    try {
+      const read = scan().catch((error) => { if (!stopped()) throw error; });
+      if (Number.isFinite(deadlineMs)) {
+        await Promise.race([read, new Promise((resolve) => {
+          timer = setTimeout(() => { controller.abort(); resolve(); }, Math.max(0, deadlineMs - Date.now()));
+        })]);
+      } else {
+        await read;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return out;
+  }
+
+  async listPendingTurns(hostId, { limit = 20, now = Date.now(), sessionId = '', metadataOnly = false, deadlineMs = Infinity } = {}) {
     const safeHostId = sanitizeId(hostId);
     if (!safeHostId) return [];
     const pk = `pendingTurn:${safeHostId}`;
+    const filter = `PartitionKey eq '${pk}'${sessionId ? ` and sessionId eq '${escapeOdata(sanitizeId(sessionId))}'` : ''}`;
+    const cap = Math.max(1, Math.min(50, Number(limit) || 20));
+    if (metadataOnly) return this._listPendingTurnRefs(filter, cap, now, deadlineMs);
+    await this._ensureInit();
     const out = [];
     const expiredRowKeys = [];
     for await (const entity of this.messagesTable.listEntities({
-      queryOptions: { filter: `PartitionKey eq '${pk}'${sessionId ? ` and sessionId eq '${escapeOdata(sanitizeId(sessionId))}'` : ''}` },
+      queryOptions: { filter },
     })) {
       const exp = Date.parse(entity.expiresAt || '');
       if (Number.isFinite(exp) && exp <= now) {
@@ -2497,7 +2539,6 @@ class AzureStorageStore {
       await this.messagesTable.deleteEntity(pk, rk).catch(() => {});
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
-    const cap = Math.max(1, Math.min(50, Number(limit) || 20));
     return out.slice(0, cap);
   }
 

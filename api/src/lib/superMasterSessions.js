@@ -38,12 +38,12 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {
   }
 }
 
-async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
+async function loadSuperMasterActiveWorkOrders(store, member, nodeMap, includeRoom = () => true) {
   const owners = (await store.listSessionsForMember(member.memberId, true)).filter((s) => (
     (s.kind === 'room' || s.isSuperMaster) && !s.hidden && s.sessionRole !== 'super_master_verifier'
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
-  const lists = await Promise.all(owners.map(async (owner) => (
+  const lists = await Promise.all(owners.filter((owner) => includeRoom(owner.sessionId)).map(async (owner) => (
     (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true }))
       .filter((order) => {
         const targets = order.targetHostIds || Object.keys(order.nodes || {});
@@ -257,10 +257,18 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   } };
 }
 
-async function prepareSuperMasterHandover(store, session, member, nodeMap, messages) {
+async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms } = {}) {
   if (!buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages })) return '';
-  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
-  return buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 });
+  let partial = false;
+  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap, (roomId) => {
+    if (!deferredRooms?.has(roomId)) return true;
+    partial = true;
+    return false;
+  });
+  const note = partial ? '工单摘要未包含暂缓巡检的房间，请按需查询。\n' : '';
+  return note + buildSuperMasterHandoverContext({
+    session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 - note.length,
+  });
 }
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {

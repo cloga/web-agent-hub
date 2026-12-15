@@ -23,8 +23,9 @@ const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
-// Both adapters abort heartbeat HTTP at 10s. Leave 4s for checkpointing, pending turns and the response.
-const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 6_000;
+// Both adapters abort heartbeat HTTP at 10s. Reserve checkpoint, pending-turn scan and response time.
+const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
+const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const heartbeatRuntimeState = new WeakMap();
@@ -540,7 +541,12 @@ async function handleHostHeartbeat(request) {
   }
   await sweep;
   const pendingTurns = typeof store.listPendingTurns === 'function'
-    ? await store.listPendingTurns(hostAuth.hostId, { limit: 50 }).catch(() => [])
+    ? await store.listPendingTurns(hostAuth.hostId, {
+      limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
+    }).catch((error) => {
+      console.error('[hosts.heartbeat] Pending-turn scan degraded; heartbeat continues.', error.message);
+      return [];
+    })
     : [];
   return {
     status: 200,

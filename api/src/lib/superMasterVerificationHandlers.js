@@ -139,7 +139,7 @@ function createSuperMasterVerificationHandlers({
     return hostMap.has(session.hostId) && canAccessLeadTriage(store, member, session, bound, nodeMap);
   };
 
-  const handbackOptions = (store) => ({
+  const handbackOptions = (store, { deferredRooms } = {}) => ({
     dispatch: dispatchTurnStartReliably,
     authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
     buildRunnerContext: async (session, { prepareCheckpoint = false } = {}) => {
@@ -154,7 +154,7 @@ function createSuperMasterVerificationHandlers({
         : { session };
       if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;
       return { runnerSession, member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
-        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages) };
+        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages, { deferredRooms }) };
     },
   });
 
@@ -348,8 +348,8 @@ function createSuperMasterVerificationHandlers({
     store, order, nowMs, ...handbackOptions(store),
   });
 
-  const flushFollowupBatches = async (store, orders, nowMs = Date.now()) => flushCoalescedFollowupBatches({
-    store, orders, nowMs, ...handbackOptions(store),
+  const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options) => flushCoalescedFollowupBatches({
+    store, orders, nowMs, ...handbackOptions(store, options),
   });
 
   async function dispatchMarkedFollowup(store, order, nowMs = Date.now()) {
@@ -368,8 +368,8 @@ function createSuperMasterVerificationHandlers({
     return marked.triggered ? dispatchMarkedFollowup(store, marked.workOrder, nowMs) : (marked.workOrder || order);
   }
 
-  const detectMissedFollowups = async (store, orders, nowMs = Date.now()) => detectAndRedeliverMissedFollowups({
-    store, orders, nowMs, ...handbackOptions(store),
+  const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options) => detectAndRedeliverMissedFollowups({
+    store, orders, nowMs, ...handbackOptions(store, options),
   });
 
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
