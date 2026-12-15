@@ -2999,6 +2999,49 @@ test('WebAgentHubBridge._persistMessageWithRetry retries transient 500 and throw
   assert.equal(failAttempts, 2);
 });
 
+test('WebAgentHubBridge honors Retry-After seconds and HTTP dates within the retry backoff bounds', async (t) => {
+  const now = Date.UTC(2026, 11, 15);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const responses = [
+    new Response('busy', { status: 503, headers: { 'Retry-After': '2' } }),
+    new Response('rate limited', { status: 429, headers: { 'Retry-After': new Date(now + 60000).toUTCString() } }),
+    new Response('busy', { status: 503, headers: { 'Retry-After': '1' } }),
+    new Response(null, { status: 201 }),
+  ];
+  let attempts = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    fetchImpl: async () => responses[attempts++],
+  });
+  const pending = bridge._persistMessageWithRetry('s1', { role: 'assistant', content: 'answer' },
+    { maxAttempts: 4, baseDelayMs: 1000 });
+  for (const [index, delay] of [2000, 10000, 4000].entries()) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(delay - 1);
+    await new Promise(setImmediate);
+    assert.equal(attempts, index + 1, 'must not retry before the full delay');
+    t.mock.timers.tick(1);
+  }
+  assert.equal((await pending).status, 201);
+  assert.equal(attempts, 4);
+});
+
+test('WebAgentHubBridge does not retry a stale Super Master turn', async () => {
+  let attempts = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    fetchImpl: async () => {
+      attempts += 1;
+      return new Response('{"code":"SUPER_MASTER_STALE_TURN"}', { status: 409 });
+    },
+  });
+  await assert.rejects(
+    bridge._persistMessageWithRetry('s1', { role: 'assistant', content: 'stale' }, { baseDelayMs: 0 }),
+    /HTTP 409.*SUPER_MASTER_STALE_TURN/,
+  );
+  assert.equal(attempts, 1);
+});
+
 test('WebAgentHubBridge.flushActiveTurnsOnShutdown persists partial output and emits turn.error', async () => {
   const persisted = [];
   const published = [];
@@ -3023,6 +3066,27 @@ test('WebAgentHubBridge.flushActiveTurnsOnShutdown persists partial output and e
   assert.match(persisted[0].body.content, /已完成前3步检查/);
   assert.match(persisted[0].body.content, /进程重启中断/);
   assert.ok(published.some((p) => p.type === 'turn.error' && p.turnId === 't_live'));
+});
+
+test('WebAgentHubBridge shutdown flush does not wait on a long Retry-After or retry early', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    fetchImpl: async () => {
+      attempts += 1;
+      return new Response('busy', { status: 503, headers: { 'Retry-After': '2' } });
+    },
+    logger: { warn() {} },
+  });
+  bridge.activeSessionTurns.set('s_live', { sessionId: 's_live', turnId: 't_live' });
+
+  const flushed = bridge.flushActiveTurnsOnShutdown();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(150);
+  await new Promise(setImmediate);
+  assert.equal(attempts, 1);
+  await flushed;
 });
 
 test('WebAgentHubBridge isolates per-participant sessions on the same host without serializing independent roles', async () => {

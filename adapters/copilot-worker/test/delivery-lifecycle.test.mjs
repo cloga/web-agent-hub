@@ -187,6 +187,7 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
     hostId: 'worker',
     hostToken: 'fixture',
     workspacesBaseRoot: root,
+    runTurnPreflightImpl: async () => ({ ok: true, githubTaskContext: null }),
     runner: { runTurn: async ({ turnId, hubTools }) => {
       executed += 1;
       await hubTools.find(({ name }) => name === 'submit_pr_ready').execute({
@@ -224,10 +225,10 @@ test('bridge reuses the primary receipt key after ambiguous POSTs and does not c
   });
   await bridge._runTurn(start('primary'));
   assert.deepEqual(receipts.map((receipt) => receipt.deliveryState),
-    ['has_result', 'has_result', 'has_result', 'failed_or_timed_out']);
+    ['has_result', 'has_result', 'has_result', 'has_result', 'has_result', 'failed_or_timed_out']);
   assert.match(receipts[0].messageId, /^m_wm_[a-f0-9]{40}$/);
   assert.ok(receipts.every((receipt) => receipt.messageId === receipts[0].messageId));
-  assert.ok(receipts.slice(0, 3).every((receipt) => receipt.deliveryEvidence?.headSha === SHA_A));
+  assert.ok(receipts.slice(0, -1).every((receipt) => receipt.deliveryEvidence?.headSha === SHA_A));
   assert.equal(receipts.at(-1).deliveryEvidence, undefined);
 
   await bridge._runTurn(start('waiting'));

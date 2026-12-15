@@ -1746,6 +1746,8 @@ test('handleAppendMessage returns retryable 503 on transient superMasterLease co
   assert.equal(contended.status, 503);
   assert.equal(contended.headers['Retry-After'], '2');
   assert.equal(contended.jsonBody.code, 'SUPER_MASTER_TRANSITION_BUSY');
+  assert.match(contended.jsonBody.error, /消息暂未落库/);
+  assert.doesNotMatch(contended.jsonBody.error, /输入框/);
 
   await store.updateSession('sm', { superMasterLease: null });
   const saved = await reply(turnId, 'a', 'Completed answer');
@@ -1757,5 +1759,31 @@ test('handleAppendMessage returns retryable 503 on transient superMasterLease co
   const stale = await reply('t_retired_turn', 'a', 'Stale answer');
   assert.equal(stale.status, 409);
   assert.equal(stale.jsonBody.code, 'SUPER_MASTER_STALE_TURN');
+});
+
+test('handleSubmitTurn waits briefly for the Super Master lease and still rejects persistent contention', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const heldLease = { token: 'background-wake', expiresAt: Date.now() + 60000 };
+  await store.updateSession('sm', { superMasterLease: heldLease });
+
+  const pending = submit('Send after the background wake');
+  await new Promise(setImmediate);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 0);
+  await store.updateSession('sm', { superMasterLease: null });
+  t.mock.timers.tick(50);
+  const accepted = await pending;
+  assert.equal(accepted.status, 202);
+  assert.equal(sent.filter((event) => event.type === 'turn.start' && event.turnId === accepted.jsonBody.turnId).length, 1);
+
+  await store.updateSession('sm', { superMasterLease: heldLease });
+  const blocked = submit('Do not send while the lease remains held');
+  await new Promise(setImmediate);
+  t.mock.timers.tick(3000);
+  const busy = await blocked;
+  assert.equal(busy.status, 409);
+  assert.equal(busy.jsonBody.code, 'SUPER_MASTER_TRANSITION_BUSY');
+  assert.match(busy.jsonBody.error, /输入框/);
+  assert.equal((await store.getSession('sm')).superMasterLease.token, heldLease.token);
 });
 
