@@ -4,7 +4,7 @@ Tracks **#132** (Refs **#133**, **#124**).
 
 ## Purpose
 
-When a control plane stops heartbeating, the failed process cannot vouch for its own health. The factory metamonitor independently audits the Hub's four core control planes from read-only storage paths, records deduplicated alerts with unique ownership and bounded next actions, and ships a repeatable isolated fault-injection drill suite.
+When a control plane stops heartbeating, the failed process cannot vouch for its own health. The factory metamonitor independently audits the Hub's four core control planes, records deduplicated alerts with unique ownership and bounded next actions, and ships a repeatable isolated fault-injection drill suite.
 
 ### Non-Goals
 
@@ -17,7 +17,7 @@ When a control plane stops heartbeating, the failed process cannot vouch for its
 `api/src/lib/factoryMetamonitor.js` evaluates four planes independently:
 
 1. **`roomBatchSweep`** — Reads the persisted sweep maintenance row (`room-batch-sweep`) directly without claiming or extending its lease; detects missing receipts, missed 60s cadence windows, repeated `slowRooms` failures, and sweep execution anomalies.
-2. **`schedulerFollowup`** — Audits blocked dependencies, follow-up hooks, merge receipt reconciliation, and triage or host-restart handbacks. It flags orders verified for more than 15 minutes when the latest accepted delivery's PR is still open at the known head and has no in-flight merge receipt or active merge order. The monitor first excludes matching merge confirmations, pending human approvals, and read-only reports, then checks up to eight distinct PRs per tick using read-only GitHub lookups. Excess candidates rotate across ticks; a skipped or unavailable lookup does not clear an existing stall. `verifiedMergeChecks` distinguishes unavailable or deferred lookups from confirmed open PRs. If the bounded stall ledger overflows, the alert stays open until a full clean rotation. No alert authorizes a merge.
+2. **`schedulerFollowup`** — Audits blocked dependencies, follow-up hooks, merge receipt reconciliation, and triage or host-restart handbacks. It flags orders verified for more than 15 minutes when the latest accepted delivery's PR is still open at the known head and has no in-flight merge receipt or active merge order. The monitor first excludes matching merge confirmations, pending human approvals, and read-only reports, then checks up to eight distinct PRs per tick using read-only GitHub lookups. Excess candidates rotate across ticks; a skipped or unavailable lookup does not clear an existing verified-merge stall. `verifiedMergeChecks` distinguishes unavailable or deferred lookups from confirmed open PRs. If the bounded stall ledger overflows, the alert stays open until a full clean rotation. No alert authorizes a merge.
 3. **`verification`** — Audits verification stalls, expired leases, unflushed rework/escalation flags, and runtime failures. It also flags recent Super Master write orders with `premerge_repo_unconfigured`: their targets passed the unified pre-merge capability check, but no valid repo allowlist was configured when the order was negotiated.
 4. **`cadence`** — Audits `daily_proactive` (24h) and `weekly_dreaming` (7d) tasks on each member's authoritative Super Master session for missed trigger windows, expired claim leases, stale action reservations, and explicit disable switches.
 
@@ -33,6 +33,14 @@ Each plane reports exactly one explicit state:
 
 Paused and unreadable states are never collapsed into `healthy`, and never trigger duplicate recovery actions.
 
+### Queued prerequisite recovery (2026-12-16, #325)
+
+The queue follows `supersededBy`, `continuationOf`, `pivotRoot`, and current PR bindings within the same room, repository, and owner. It preserves `dependsOn` and shows the actual successor in `dependencyState.blockers`. Unreachable branches propagate to all affected descendants from the same snapshot. A merged work order no longer reserves write conflicts. A live branch, exhausted traversal budget, or inconclusive GitHub read does not prove a dead lineage.
+
+After 15 minutes without execution or a live verification, rework, or triage lease, the persisted monitor tick can CAS-reanchor a queued dependency or mark it ready. The order retains `dependencyRecovery` with the timestamp and resolved anchors. The room scheduler still owns dispatch and rechecks dependency and host access before using its dequeue lease. Only confirmed broken lineages are grouped under `queued_blocked_dead_prereq`; successful recovery needs no model wake. The monitor limits each tick to eight repair writes and eight distinct stale-prerequisite PR lookups.
+
+Verified references: [Argo DAG dependencies](https://argo-workflows.readthedocs.io/en/latest/walk-through/dag/) and [Kubernetes controller reconciliation](https://kubernetes.io/docs/concepts/architecture/controller/) (2026-12-16). The dependency and metamonitor tests enforce bounded traversal, same-pass propagation, idempotent CAS, and fail-closed GitHub reads. Revisit if work-order identity, PR evidence, or lease ownership changes. An external workflow engine or a model-driven repair would duplicate the existing queue and lease authority.
+
 ## Alert Deduplication, Ownership & Storage Reuse
 
 - **Storage reuse**: Persists metamonitor heartbeats and deduplicated alerts under row key `!factory-metamonitor:state` in the existing `WebAgentHubSessions` table (via CAS-protected `getProtocolProbe` / `saveProtocolProbe`). Because `sanitizeId` strips `!`, this key cannot collide with any host probe.
@@ -45,7 +53,7 @@ Registered automatically by Azure Functions v4 in `api/src/functions/factoryMeta
 
 - `GET /api/super-master/factory-health` — Owner-authenticated, strictly read-only live audit across all four control planes (optional `?plane=<id>&includeResolved=1`). Performs zero storage writes, zero model calls, and zero side effects.
 - `GET /api/super-master/factory-health/heartbeat` — Owner-authenticated read of the metamonitor's own persisted heartbeat so an external probe can detect metamonitor silence itself.
-- `POST /api/super-master/factory-health/check` — Owner-authenticated manual metamonitor tick; strictly read-only toward business control planes and persists only the metamonitor heartbeat and deduplicated alert ledger.
+- `POST /api/super-master/factory-health/check` — Owner-authenticated manual metamonitor tick. Persists the heartbeat, deduplicated alert ledger, and any bounded dependency-state repairs (`readOnly: false` when a queued order was updated). It does not dispatch work.
 - Timer `factoryMetamonitorSweep` (`30 */1 * * * *`) — Independent 1-minute timer offset 30s from `roomBatchTimeoutSweep` (`0 */1 * * * *`).
 
 > **Managed SWA Hosting Note:** As documented in `api/README-proactive.md`, Azure Static Web Apps Free SKU Managed Functions support **HTTP triggers only** and do not execute `app.timer`. On timer-capable Azure Functions hosting, `factoryMetamonitorSweep` executes automatically. On Managed SWA, run an independent authenticated external scheduler (with owner credentials) calling `POST /api/super-master/factory-health/check` every 1–2 minutes and monitoring `GET /api/super-master/factory-health/heartbeat` (without adding paid cloud resources).

@@ -147,7 +147,7 @@ async function handleFactoryHealthCheckPost(request, _context, { store, env = pr
     overallStatus: result.overallStatus,
     checkedAt: result.checkedAt,
     persisted: result.persisted,
-    readOnly: true,
+    readOnly: result.readOnly,
     modelCalls: 0,
     sideEffectsDispatched: 0,
     publishTriggered: false,

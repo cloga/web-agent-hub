@@ -310,6 +310,32 @@ test('concurrent dequeue sweeps prevent double-dispatch via atomic CAS lease', a
   assert.equal((await store.listPendingTurns('worker-a')).length, 1);
 });
 
+test('dequeue does not dispatch from a PR result after the dependency was edited', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const projectRepo = { repo: 'example/project' };
+  const createdBy = { memberId: 'owner' };
+  const root = { kind: 'verified', workOrderId: 'wo_old' };
+  const newDependency = { kind: 'verified', workOrderId: 'wo_new' };
+  await store.createWorkOrder(roomId, { ...root, roomId, projectRepo, createdBy, status: 'superseded', prNumber: 29 });
+  await store.createWorkOrder(roomId, { ...newDependency, roomId, projectRepo, createdBy, status: 'running' });
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_queue', roomId, projectRepo, createdBy, status: 'queued_blocked',
+    targetHostIds: ['worker-a'], dependsOn: [root],
+  });
+  const result = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_queue', {
+    prReader: async (repo, prNumber) => {
+      assert.equal(repo, projectRepo.repo);
+      assert.equal(prNumber, 29);
+      await store.mutateWorkOrder(roomId, 'wo_queue', () => ({ patch: { dependsOn: [newDependency] } }));
+      return { state: 'closed', merged: true };
+    },
+  });
+  assert.equal(result.changed, false);
+  assert.equal((await store.getWorkOrder(roomId, 'wo_queue')).status, 'queued_blocked');
+  assert.equal(sent.length, 0);
+});
+
 test('conflictScope and conflictPaths hold overlapping orders until active order completes', async () => {
   const active = {
     workOrderId: 'wo_1', status: 'running', conflictScope: 'deploy-swa', conflictPaths: ['web/app.js'],
@@ -329,6 +355,94 @@ test('conflictScope and conflictPaths hold overlapping orders until active order
   const done = { ...active, status: 'completed' };
   assert.equal((await evaluateWorkOrderDependencies(waitingScope, { roomOrders: [done, waitingScope] })).state, 'ready');
   assert.equal((await evaluateWorkOrderDependencies(waitingPath, { roomOrders: [done, waitingPath] })).state, 'ready');
+});
+
+const lineageDate = Date.parse('2026-12-16T00:00:00Z');
+const lineageRef = (workOrderId, kind = 'verified') => ({ kind, workOrderId, roomId: 'room', repo: 'example/project' });
+const lineageOrder = (workOrderId, patch = {}) => ({
+  workOrderId, roomId: 'room', createdBy: { memberId: 'owner' }, projectRepo: { repo: 'example/project' },
+  status: 'completed', ...patch,
+});
+
+test('dependencies follow explicit, reverse, pivot and bound PR lineage to the actual live successor', async () => {
+  const root = lineageOrder('root', { status: 'superseded', supersededBy: lineageRef('pivot'), pivotRoot: lineageRef('root') });
+  const pivot = lineageOrder('pivot', { status: 'failed' });
+  const continuation = lineageOrder('continuation', { status: 'superseded', continuationOf: lineageRef('pivot') });
+  const sibling = lineageOrder('sibling', {
+    status: 'superseded', pivotRoot: lineageRef('root'), mergeState: { prNumber: 23, status: 'failed' },
+  });
+  const successor = lineageOrder('successor', { status: 'running', deliveryEvidence: { repo: 'example/project', prNumber: 23 } });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('root')] });
+  const roomOrders = [queue, continuation, root, successor, sibling, pivot];
+  const result = await evaluateWorkOrderDependencies(queue, { roomOrders });
+  assert.equal(result.state, 'waiting');
+  assert.deepEqual(result.blockers.map((b) => b.workOrderId), ['successor']);
+  successor.mergeState = { status: 'merged', repo: 'example/project', prNumber: 23 };
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders })).state, 'ready');
+  successor.mergeState = null;
+  successor.verificationStatus = 'verified';
+  queue.dependsOn = [lineageRef('root', 'terminal')];
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [...roomOrders].reverse() })).state, 'ready');
+});
+
+test('cyclic lineage and same PR evidence cannot escape room, repo, owner, or self-dependency boundaries', async () => {
+  const root = lineageOrder('root', {
+    status: 'superseded', supersededBy: lineageRef('cycle'), deliveryEvidence: { prNumber: 27 },
+  });
+  const cycle = lineageOrder('cycle', { status: 'superseded', supersededBy: lineageRef('root') });
+  const forbidden = [
+    lineageOrder('repo', { projectRepo: { repo: 'other/project' } }),
+    lineageOrder('owner', { createdBy: { memberId: 'other' } }),
+    lineageOrder('room', { roomId: 'other' }),
+  ].map((order) => ({
+    ...order, verificationStatus: 'verified', continuationOf: lineageRef('root'), mergeState: { status: 'merged', prNumber: 27 },
+  }));
+  const queue = lineageOrder('queue', {
+    status: 'queued_blocked', dependsOn: [lineageRef('root')], deliveryEvidence: { prNumber: 27 },
+  });
+  const aliases = lineageOrder('alias', {
+    status: 'queued_blocked', dependsOn: [lineageRef('root')], continuationOf: lineageRef('root'),
+  });
+  const roomOrders = [queue, cycle, ...forbidden, aliases, root];
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders })).state, 'permanently_blocked');
+  const tooWide = Array.from({ length: 70 }, (_, index) =>
+    lineageOrder(`dead-${index}`, { status: 'superseded', continuationOf: lineageRef('root') }));
+  assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [...roomOrders, ...tooWide] })).state, 'waiting');
+});
+
+test('unreachable triage or closed human decisions cascade across a cold dependency graph in one evaluation', async () => {
+  const root = lineageOrder('root', { verificationStatus: 'lead_triage_incomplete' });
+  const parent = lineageOrder('parent', { status: 'queued_blocked', dependsOn: [lineageRef('root', 'terminal')] });
+  const left = lineageOrder('left', { status: 'queued_blocked', dependsOn: [lineageRef('parent')] });
+  const right = lineageOrder('right', { status: 'queued_blocked', dependsOn: [lineageRef('parent')] });
+  const leaf = lineageOrder('leaf', { status: 'queued_blocked', dependsOn: [lineageRef('left'), lineageRef('right')] });
+  const roomOrders = [leaf, right, parent, root, left];
+  const evaluate = (order) => evaluateWorkOrderDependencies(order, { roomOrders, nowMs: lineageDate });
+  assert.deepEqual((await evaluate(leaf)).blockers.map((b) => b.workOrderId), ['left', 'right']);
+  assert.equal((await evaluate(leaf)).state, 'permanently_blocked');
+  root.triageParentHandbackLeaseUntil = lineageDate + 1;
+  assert.equal((await evaluate(leaf)).state, 'waiting');
+  root.triageParentHandbackLeaseUntil = lineageDate;
+  for (const verificationStatus of ['needs_human_decision', 'escalated']) {
+    root.verificationStatus = verificationStatus;
+    assert.equal((await evaluate(leaf)).state, 'waiting');
+    root.archivedAt = new Date(lineageDate).toISOString();
+    assert.equal((await evaluate(leaf)).state, 'permanently_blocked');
+    delete root.archivedAt;
+  }
+});
+
+test('a merged PR releases both conflict locks while the former writer is still running', async () => {
+  const writer = lineageOrder('writer', { status: 'running', conflictPaths: ['api'], conflictScope: 'rollout' });
+  const byPath = lineageOrder('path', { conflictPaths: ['api/src'] });
+  const byScope = lineageOrder('scope', { conflictScope: 'rollout' });
+  for (const candidate of [byPath, byScope]) {
+    assert.equal((await evaluateWorkOrderDependencies(candidate, { roomOrders: [writer] })).state, 'waiting');
+  }
+  writer.mergeState = { status: 'merged' };
+  for (const candidate of [byPath, byScope]) {
+    assert.equal((await evaluateWorkOrderDependencies(candidate, { roomOrders: [writer] })).state, 'ready');
+  }
 });
 
 test('dequeue skips pushHealth=blocked preferred host and falls back via compareHostCapacity', async (t) => {

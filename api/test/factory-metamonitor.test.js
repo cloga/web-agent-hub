@@ -19,6 +19,7 @@ const {
   readFactoryMetamonitorHeartbeat,
 } = require('../src/lib/factoryMetamonitor');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
 const { confirmedMergePatch } = require('../src/lib/superMasterVerifier');
 const { setSuperMasterCadence, runSuperMasterCadence } = require('../src/lib/superMasterCadence');
 const { scanSuperMasterProactive } = require('../src/lib/superMasterProactive');
@@ -108,6 +109,95 @@ function makeHttpRequest({ cookie = '', url = 'https://hub.example.test/api/supe
   if (cookie) headers.set('cookie', cookie);
   return { url, headers };
 }
+
+test('dead prerequisite sweep reanchors, releases merged dependencies, and batches only broken lineages without dispatch', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const old = BASE_MS - 20 * MINUTE_MS;
+  const nowMs = BASE_MS + 30_000;
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    status: 'completed', createdAt: new Date(old).toISOString(), updatedAt: new Date(old).toISOString(),
+    ...patch,
+  });
+  const queued = (id, root) => add(id, { status: 'queued_blocked', dependsOn: [ref(root)],
+    dependencyState: { status: 'waiting', blockers: [ref(root)], checkedAt: new Date(nowMs - 1).toISOString() } });
+  await add('pivot-root', { status: 'superseded' });
+  await add('pivot-new', { status: 'running', continuationOf: ref('pivot-root') });
+  await add('merge-root', { status: 'superseded', mergeState: { status: 'merged', repo, prNumber: 54 } });
+  await add('broken', { verificationStatus: 'lead_triage_incomplete' });
+  await add('leased', { verificationStatus: 'lead_triage_incomplete', triageParentHandbackLeaseUntil: nowMs + MINUTE_MS });
+  await add('recent', { status: 'superseded', supersededAt: new Date(nowMs - 14 * MINUTE_MS).toISOString() });
+  for (const [id, root] of [['wait-pivot', 'pivot-root'], ['wait-merge', 'merge-root'], ['wait-broken', 'broken'],
+    ['wait-child', 'wait-broken'], ['wait-lease', 'leased'], ['wait-recent', 'recent']]) {
+    await queued(id, root);
+  }
+  const options = { store, nowMs, env: ENV, members: MEMBERS };
+  await evaluateFactoryHealth(options);
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'wait-pivot')).dependencyState.blockers[0].workOrderId, 'pivot-root');
+  const report = await runFactoryMetamonitor(options);
+  assert.equal(report.modelCalls, 0);
+  assert.equal(report.sideEffectsDispatched, 0);
+  assert.equal(report.readOnly, false);
+  const pivot = await store.getWorkOrder(sm.sessionId, 'wait-pivot');
+  assert.equal(pivot.dependencyState.blockers[0].workOrderId, 'pivot-new');
+  assert.equal(pivot.dependsOn[0].workOrderId, 'pivot-root');
+  assert.equal(pivot.dependencyRecovery.resolutions[0].replacementWorkOrderId, 'pivot-new');
+  const merged = await store.getWorkOrder(sm.sessionId, 'wait-merge');
+  assert.equal(merged.dependencyState.status, 'ready');
+  assert.equal(merged.dependencyRecovery.resolutions[0].outcome, 'pr_merged');
+  assert.equal(merged.status, 'queued_blocked');
+  assert.deepEqual(report.planes.schedulerFollowup.stalledQueuedBlocked
+    .filter((item) => item.reason === 'queued_blocked_dead_prereq').map((item) => item.workOrderId).sort(),
+  ['wait-broken', 'wait-child']);
+  assert.equal(report.openedAlerts.filter((item) => item.plane === 'schedulerFollowup').length, 1);
+  const second = await runFactoryMetamonitor({ ...options, nowMs: nowMs + 1 });
+  assert.equal(second.openedAlerts.filter((item) => item.plane === 'schedulerFollowup').length, 0);
+  assert.deepEqual((await store.getWorkOrder(sm.sessionId, 'wait-pivot')).dependencyRecovery, pivot.dependencyRecovery);
+});
+
+test('a stale prerequisite is not reported dead on a failed GitHub read and a confirmed PR releases it durably', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const aged = new Date(BASE_MS - 15 * MINUTE_MS).toISOString();
+  const scope = {
+    roomId: sm.sessionId, createdBy: { memberId: 'owner' }, projectRepo: { repo }, createdAt: aged, updatedAt: aged,
+  };
+  await seedWorkOrder(store, sm.sessionId, {
+    ...scope, workOrderId: 'root', status: 'superseded', deliveryEvidence: { repo, prNumber: 92 },
+  });
+  await seedWorkOrder(store, sm.sessionId, {
+    ...scope, workOrderId: 'waiter', status: 'queued_blocked',
+    dependsOn: [{ kind: 'verified', workOrderId: 'root', roomId: sm.sessionId, repo }],
+    dependencyState: { status: 'waiting', blockers: [], checkedAt: aged },
+  });
+  const url = `https://github.com/${repo}/pull/92`;
+  let merged = false;
+  const fetch = t.mock.method(globalThis, 'fetch', async (target) => {
+    assert.equal(target, `https://api.github.com/repos/${repo}/pulls/92`);
+    return merged ? Response.json({ number: 92, html_url: url, base: { repo: { full_name: repo } }, state: 'closed', merged: true })
+      : new Response(null, { status: 503 });
+  });
+  const options = { store, nowMs: BASE_MS - 1, env: ENV, members: MEMBERS };
+  await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 0);
+  options.nowMs++;
+  const unavailable = await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(unavailable.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'waiter')).dependencyRecovery, undefined);
+  merged = true;
+  const recovered = await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(recovered.planes.schedulerFollowup.dependencyRecoveries.length, 1);
+  const waiter = await store.getWorkOrder(sm.sessionId, 'waiter');
+  const roomOrders = await store.listWorkOrders(sm.sessionId);
+  const reevaluated = await evaluateWorkOrderDependencies(waiter, { roomOrders, prReader: () => ({ unavailable: true }) });
+  assert.equal(reevaluated.state, 'ready');
+  roomOrders.find((order) => order.workOrderId === 'root').deliveryEvidence.prNumber = 93;
+  assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders, prReader: () => ({ unavailable: true }) })).state, 'waiting');
+});
 
 test('all four control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
   const { store } = await seedHealthyFactory(BASE_MS);
