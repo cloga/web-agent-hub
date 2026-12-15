@@ -141,7 +141,10 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   await store.putQueueOutbox(sessionId, outboxId, {
     createdAt, memberId: member.memberId, envelopes: [{ hostId, turnId, envelope: replacement }],
   });
-  return { outboxId, createdAt, memberId: member.memberId, hostId, turnId, attempts: 0 };
+  return {
+    outboxId, createdAt, memberId: member.memberId, hostId, turnId, attempts: 0,
+    runnerEpoch: runnerEpoch(next), sourceMessageId: failedTurn.userMessage.messageId,
+  };
 }
 
 async function switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner } = {}) {

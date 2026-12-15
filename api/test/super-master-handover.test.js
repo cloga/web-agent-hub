@@ -312,6 +312,31 @@ test('realtime failure fails over only when current health also becomes unreacha
   assert.equal(stayed.jsonBody.realtimeDispatched, false);
 });
 
+test('terminal backup denial retires the undelivered registration without starting the command', async (t) => {
+  const { store, submit, sent, rollover } = await fixture(t);
+  failRealtimeOnA(store);
+  const backup = await store.getAgentNode('b');
+  const remove = store.deletePendingTurnsForSession.bind(store);
+  t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
+    await store.saveAgentNode({ ...backup, enabled: false });
+    return remove(...args);
+  }, { times: 1 });
+  const result = await submit('No delivery after revocation');
+  const { turnId } = result.jsonBody;
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.realtimeDispatched, false);
+  const denied = await store.getSession('sm');
+  assert.equal(denied.hostId, 'b');
+  assert.match(denied.queueError, /not permitted|not authorized|no longer authorized/);
+  assert.equal(denied.queueActiveTurns?.[turnId], undefined);
+  assert.equal(denied.superMasterActiveTurns?.[turnId], undefined);
+  await store.saveAgentNode({ ...backup, enabled: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  assert.deepEqual(await store.listPendingTurns('b'), []);
+  assert.equal((await rollover()).status, 201);
+});
+
 test('old-host cleanup failure after failover keeps acceptance and is retried by polling', async (t) => {
   const { store, submit, sent } = await fixture(t);
   failRealtimeOnA(store);
@@ -940,6 +965,28 @@ test('a bounded sweep rebuilding a single wake never reads an unrelated room led
   assert.equal(result.dispatchedItems, 1);
   assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeTurnId, pending.turnId);
   assert.equal((await store.getWorkOrder('sm', 'wake_b')).followupHook.wakeAttempts, 0);
+});
+
+test('a lone legacy wake rebuilds after checkpoint retirement without revisiting a deferred room', async (t) => {
+  const { store, rollover } = await fixture(t);
+  const { pending } = await prepareHiddenWake(store, { interrupt: true });
+  assert.equal((await rollover()).status, 201);
+  assert.equal(await store.getPendingTurn('a', pending.turnId), null);
+  await store.createSession({ sessionId: 'slow', kind: 'room', memberId: 'owner', hostId: 'a' });
+  const list = store.listWorkOrders.bind(store);
+  let unrelatedReads = 0;
+  t.mock.method(store, 'listWorkOrders', (id, ...args) => {
+    if (id === 'slow' && args[1]?.includeAll) unrelatedReads++;
+    return list(id, ...args);
+  });
+  const now = Date.now();
+  await reconcileAllExpiredRoomBatches(store, now, {
+    deadlineAtMs: now + 5000,
+    cursor: { stage: 'followups', followups: [['sm', 'wake_a']], slowRooms: [{ roomId: 'slow', retryAtMs: now + 60000 }] },
+  });
+  assert.equal(unrelatedReads, 0);
+  assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
+  assert.equal((await store.getPendingTurn('a', pending.turnId)).envelope.payload.runnerEpoch, 2);
 });
 
 test('cancellation during packet persistence cannot leave an uncharged registration blocking checkpoints', async (t) => {

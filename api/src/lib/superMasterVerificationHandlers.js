@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const {
   authenticateHostRequestAsync,
@@ -156,8 +157,8 @@ function createSuperMasterVerificationHandlers({
         loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
         loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
       ]);
-      // A sweep already read and authorized this bounded bucket. Don't enumerate the live ledger again.
-      const activeWorkOrders = deferredRooms ? followupOrders : undefined;
+      // Legacy singleton reconciliation shares the sweep deadline but does not receive the batch's deferredRooms.
+      const activeWorkOrders = deferredRooms || roomSweepSignal() ? followupOrders : undefined;
       const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
         ? await compactSuperMaster(store, session, member, nodeMap, hostMap, {
           automatic: true, background: true, messages: history.messages, activeWorkOrders,

@@ -231,12 +231,22 @@ function nativeWakeRegistration(session, turnId) {
   };
 }
 
-function retireUndeliveredNativeWake(session, turnId) {
+function retireUndeliveredRegistration(session, entry) {
+  const { turnId, hostId } = entry;
   const turn = session.queueActiveTurns?.[turnId];
-  if (!turn?.followupWakeTurnId || turn.cancelRequestedAt) return {};
-  const active = { ...session.superMasterActiveTurns };
-  delete active[turnId];
-  return { superMasterActiveTurns: active };
+  // Stop still needs a terminal receipt or idle-host confirmation before advancing.
+  if (!turn || turn.hostId !== hostId || turn.cancelRequestedAt) return {};
+  const registration = session.superMasterActiveTurns?.[turnId];
+  const backup = entry.sourceMessageId && registration?.sourceMessageId === entry.sourceMessageId
+    && registration.hostId === hostId && session.hostId === hostId
+    && registration.runnerEpoch === entry.runnerEpoch && entry.runnerEpoch === runnerEpoch(session);
+  if (backup && (turn.deliveredAt || registration.deliveredAt || session.superMasterCompletedTurns?.[turnId])) return {};
+  const queueActiveTurns = { ...session.queueActiveTurns };
+  delete queueActiveTurns[turnId];
+  if (!turn.followupWakeTurnId && !backup) return { queueActiveTurns };
+  const superMasterActiveTurns = { ...session.superMasterActiveTurns };
+  delete superMasterActiveTurns[turnId];
+  return { queueActiveTurns, superMasterActiveTurns };
 }
 
 function queueRoutingBinding(session, envelope) {
@@ -557,12 +567,8 @@ function createQueueService({
           }
           const { session: rejected, result: changed } = await store.mutateSession(sessionId, (latest) => {
             if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
-            const active = { ...(latest.queueActiveTurns || {}) };
-            // Stop still needs a terminal receipt or idle-host confirmation before advancing.
-            if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
-              ...retireUndeliveredNativeWake(latest, entry.turnId),
-              queueActiveTurns: active,
+              ...retireUndeliveredRegistration(latest, entry),
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: error.message,
             };
@@ -590,11 +596,8 @@ function createQueueService({
           const detail = String(error?.message || 'dispatch error').slice(0, 220);
           const { session: abandoned, result: removed } = await store.mutateSession(sessionId, (latest) => {
             if (!latest.queueOutbox?.some((item) => item.turnId === entry.turnId && item.leaseOwner === owner)) return { abort: true };
-            const active = { ...(latest.queueActiveTurns || {}) };
-            if (!active[entry.turnId]?.cancelRequestedAt) delete active[entry.turnId];
             const patch = {
-              ...retireUndeliveredNativeWake(latest, entry.turnId),
-              queueActiveTurns: active,
+              ...retireUndeliveredRegistration(latest, entry),
               queueOutbox: latest.queueOutbox.filter((item) => item.turnId !== entry.turnId),
               queueError: `Outbox delivery abandoned after ${attempts} attempts: ${detail}`.slice(0, 300),
             };
