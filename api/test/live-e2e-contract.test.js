@@ -114,12 +114,24 @@ test('deployed and live_failed remain distinct from live_verified in both ledger
   }
 });
 
-test('only a bound confirmed merge writes merged; callback live claims do not advance the ledger', async () => {
+test('only a bound confirmed merge writes merged; callback live claims do not advance the ledger', async (t) => {
   const store = new MemoryStore();
-  await store.createWorkOrder('r', { ...order, headSha, mergeState: { headSha, hostId: 'host', requestId: 'request', prNumber },
-    verificationPrecheck: { prReady: { ...binding, live_e2e: { track: 'protocol_live' } } } });
+  const env = { ...process.env };
+  t.after(() => { process.env = env; });
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  await store.createSession({ sessionId: 'r', hostId: 'host', memberId: 'owner', isSuperMaster: true });
+  const requestId = `merge_w_${headSha.slice(0, 12)}`;
+  const at = new Date().toISOString();
+  const deliveryEvidence = { ...delivery, live_e2e: { track: 'protocol_live' } };
+  await store.createWorkOrder('r', { ...order, headSha, deliveryEvidence, targetHostIds: ['host'], ownerKind: 'super_master',
+    verificationRunId: 'review', verificationStatus: 'verified',
+    verificationHistory: [{ verdict: 'verified', isolatedVerifier: true, reviewedSha: headSha, verificationRunId: 'review', at }],
+    mergeState: { ...binding, hostId: 'host', requestId, prUrl: delivery.prUrl, riskTier: 'L1',
+      status: 'merging', dispatchedAt: at, reviewerVerified: true, reviewedHeadSha: headSha },
+    verificationPrecheck: check(deliveryEvidence, { ...binding, status: 'passed', runId: 8,
+      checkRuns: PREMERGE_REQUIRED_CHECKS.map(name => ({ name, headSha, status: 'completed', conclusion: 'success' })) }) });
   const args = { store, roomId: 'r', workOrderId: 'w', hostId: 'host', body: { ok: true, merged: true, expectedHeadSha: headSha,
-    requestId: 'request', mergeCommitSha: baseSha, liveVerified: true, stage: 'live_verified', deployedCommit: baseSha, checkedAt: '2026-12-15T00:00:00Z' } };
+    requestId, mergeCommitSha: baseSha, liveVerified: true, stage: 'live_verified', deployedCommit: baseSha, checkedAt: '2026-12-15T00:00:00Z' } };
   const stale = await recordHostPrMergeResult({ ...args, body: { ...args.body, requestId: 'stale' } });
   assert.equal(stale.status, 409);
   assert.equal((await store.getWorkOrder('r', 'w')).releaseStatus, undefined);

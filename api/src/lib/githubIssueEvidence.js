@@ -36,10 +36,9 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(rawRepo) {
+function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) } = {}) {
   const repo = normalizeRepo(rawRepo);
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
-  const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
   const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
@@ -100,6 +99,24 @@ function createGitHubIssueReader(rawRepo) {
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
     return { value, url };
+  }
+
+  async function readMergeReceipt({ prNumber, headSha, dispatchedAt }, nowMs) {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha) || !date(dispatchedAt)) {
+      return { reason: 'invalid_merge_binding' };
+    }
+    const { value: pr, unavailable } = await getPullRequest(prNumber, repoReadToken());
+    if (!pr) return { reason: unavailable ? 'github_unavailable' : 'pr_not_confirmed' };
+    if (pr.head?.sha !== headSha) return { reason: 'head_mismatch' };
+    // GitHub can return a test merge SHA for an open PR. It is not a receipt.
+    if (pr.state !== 'closed' || pr.merged !== true || pr.draft !== false) return { reason: 'merge_not_confirmed' };
+    if (!commitSha(pr.merge_commit_sha) || /^0+$/.test(pr.merge_commit_sha) || !date(pr.merged_at)) {
+      return { reason: 'incomplete_merge' };
+    }
+    const mergedAt = Date.parse(pr.merged_at);
+    const earliest = Math.floor(Date.parse(dispatchedAt) / 1000) * 1000;
+    if (!(mergedAt >= earliest && mergedAt <= nowMs)) return { reason: 'outside_dispatch_window' };
+    return { mergeCommitSha: pr.merge_commit_sha, mergedAt: pr.merged_at };
   }
 
   function snapshotFailure(page, resource) {
@@ -331,7 +348,7 @@ function createGitHubIssueReader(rawRepo) {
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
+  return { getIssue, getPullRequest, readMergeReceipt, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { redact } = require('./anomalyInbox');
+const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const {
   LEAD_TRIAGE,
   LEAD_TRIAGE_ROLE,
@@ -135,6 +136,11 @@ function hasTrustedPrMergedEvidence(evidence, precondition) {
   return hasSha || hasMergedAt;
 }
 
+function prMergeEventKey(precondition, evidence) {
+  const anchor = String(evidence.mergeCommitSha || evidence.mergedAt).trim();
+  return `pr_merged:${precondition.repo}#${precondition.prNumber}:${anchor}`;
+}
+
 function deliveryKeyOf(order) {
   const batch = Number(order?.batchAttempt || 1);
   const completedAppends = Array.isArray(order?.appends)
@@ -165,6 +171,19 @@ function shouldDeferToLeadTriage(order, nowMs = Date.now()) {
   return Boolean(anchorMs && nowMs < anchorMs + FOLLOWUP_HANDBACK_GRACE_MS);
 }
 
+function mergeForHook(order, hook) {
+  const merge = order.mergeState;
+  const pre = hook?.precondition;
+  return merge && pre?.kind === 'pr_merged' && merge.repo === pre.repo && merge.prNumber === pre.prNumber
+    && normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo) === merge.repo
+    && (!merge.verificationRunId || merge.verificationRunId === order.verificationRunId) ? merge : null;
+}
+
+function shouldDeferFollowup(order, nowMs, hook = order.followupHook) {
+  return shouldDeferToLeadTriage(order, nowMs)
+    || (hasPendingMergeReceipt(order) && Boolean(mergeForHook(order, hook)));
+}
+
 function computeFallbackBackoffMs(attempts = 0) {
   const exp = Math.max(0, Number(attempts) || 0);
   return Math.min(FOLLOWUP_FALLBACK_BACKOFF_MAX_MS, FOLLOWUP_FALLBACK_BACKOFF_BASE_MS * (2 ** exp));
@@ -182,18 +201,30 @@ function isOrderTerminal(order) {
 function evaluateAuthoritativeTrigger(order, hook, nowMs = Date.now()) {
   if (!order || !hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) return null;
   if (isOrderStoppedOrSuperseded(order)) return { cancel: true, reason: 'work_order_stopped_or_superseded' };
-  if (shouldDeferToLeadTriage(order, nowMs)) return null;
+  if (shouldDeferFollowup(order, nowMs, hook)) return null;
 
   const dk = deliveryKeyOf(order);
   if (order.verificationStatus === 'verified') {
     const runKey = order.verificationRunId || order.verifiedAt || dk;
     if (hook.precondition?.kind === 'pr_merged') {
-      const trusted = hasTrustedPrMergedEvidence(hook.prMergedEvidence || order.prMergedEvidence, hook.precondition);
+      const merge = mergeForHook(order, hook);
+      const release = order.releaseStatus?.merged;
+      const receipt = merge?.status === 'merged' && merge.reviewerVerified === true
+        && /^[0-9a-f]{40}$/i.test(merge.headSha) && /^[0-9a-f]{40}$/i.test(merge.mergeCommitSha)
+        && merge.headSha === order.headSha && merge.reviewedHeadSha === order.headSha
+        && release?.status === 'confirmed' && release.sha === merge.mergeCommitSha && release.prNumber === merge.prNumber
+        ? {
+          repo: merge.repo, prNumber: merge.prNumber, headSha: merge.headSha, state: 'merged', merged: true,
+          mergeCommitSha: merge.mergeCommitSha, mergedAt: merge.mergedAt,
+        } : null;
+      const evidence = receipt || hook.prMergedEvidence || order.prMergedEvidence;
+      const trusted = hasTrustedPrMergedEvidence(evidence, hook.precondition);
       return {
         trigger: trusted ? 'pr_merged_verified' : 'verified_pr_check',
         preconditionSatisfied: trusted,
+        ...(receipt && trusted ? { prMergedEvidence: receipt } : {}),
         blocked: false,
-        eventKey: `verified:${runKey}:${dk}`,
+        eventKey: trusted ? prMergeEventKey(hook.precondition, evidence) : `verified:${runKey}:${dk}`,
       };
     }
     return {
@@ -305,6 +336,7 @@ function buildInitialFollowupHook(order, spec, {
     base.wakeTrigger = immediate.trigger;
     base.wakeReason = immediate.reason || '';
     base.preconditionSatisfied = Boolean(immediate.preconditionSatisfied);
+    if (immediate.prMergedEvidence) base.prMergedEvidence = immediate.prMergedEvidence;
     base.auditTrail = appendAudit(base.auditTrail, {
       state: FOLLOWUP_STATUSES.WAKE_PENDING,
       at: nowIso,
@@ -682,6 +714,9 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
     if (shouldDeferToLeadTriage(latest, nowMs)) {
       return { abort: true, result: { triggered: false, deferredToTriage: true, followup: prev } };
     }
+    if (hasPendingMergeReceipt(latest) && mergeForHook(latest, prev)) {
+      return { abort: true, result: { triggered: false, deferredToMerge: true, followup: prev } };
+    }
     // A terminal hook already woken by settlement must not be rearmed by a later verdict.
     if (!isRecovery && isTerminalHook && (prev.wakeEventKey || prev.status === FOLLOWUP_STATUSES.ENQUEUED)) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
@@ -709,20 +744,22 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
     }
     const effEventKey = isRecovery
       ? (eventKey || `${trigger}:${deliveryKeyOf(latest)}`)
-      : (eventKey || evaluated.eventKey);
+      : (evaluated.prMergedEvidence ? evaluated.eventKey : eventKey || evaluated.eventKey);
     const effTrigger = isRecovery ? trigger : evaluated.trigger;
     if (prev.status === FOLLOWUP_STATUSES.ENQUEUED && prev.wakeEventKey === effEventKey) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
     }
+    const mergeEvidence = evaluated?.prMergedEvidence || prMergedEvidence;
     const next = {
       ...prev,
       status: FOLLOWUP_STATUSES.WAKE_PENDING,
+      ...(mergeEvidence && prev.wakeEventKey !== effEventKey ? { wakeLeaseUntil: 0 } : {}),
       wakeQueuedAtMs: Number(prev.wakeQueuedAtMs) > 0 && prev.status === FOLLOWUP_STATUSES.WAKE_PENDING ? prev.wakeQueuedAtMs : nowMs,
       wakeEventKey: effEventKey,
       wakeTrigger: effTrigger,
       wakeReason: redact(reason || evaluated?.reason || '', 400),
       preconditionSatisfied: Boolean(evaluated?.preconditionSatisfied),
-      ...(prMergedEvidence ? { prMergedEvidence } : {}),
+      ...(mergeEvidence ? { prMergedEvidence: mergeEvidence } : {}),
       updatedAt: nowIso,
       auditTrail: appendAudit(prev.auditTrail, { state: FOLLOWUP_STATUSES.WAKE_PENDING, at: nowIso, reason: effTrigger }),
     };
@@ -779,19 +816,77 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
   await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true, nativeWakeOutboxId });
 }
 
+// Only the pre-transport veto may unwind a wake. The runner lease also fences pending-turn polling.
+async function withdrawUnsentWake(store, runner, turnId, messageId, claims) {
+  const { sessionId, hostId } = runner;
+  // The proof event can advance after enqueue. The charge belongs to the exact turn, not the event.
+  const sameWake = (hook, claim) => hook?.followupId === claim.followupHook.followupId
+    && hook.registeredAt === claim.followupHook.registeredAt
+    && hook.wakeAttempts === Number(claim.followupHook.wakeAttempts || 0) + 1
+    && hook.wakeSessionId === sessionId && hook.wakeHostId === hostId
+    && hook.wakeTurnId === turnId && hook.wakeMessageId === messageId;
+  // Cancelling one batch member also removes the shared pending row. Absence alone is not proof.
+  const cancelledMember = async () => {
+    for (const claim of claims) {
+      const hook = (await store.getWorkOrder(claim.roomId, claim.workOrderId))?.followupHook;
+      if (hook?.status === FOLLOWUP_STATUSES.CANCELLED && sameWake(hook, claim)) return true;
+    }
+    return false;
+  };
+  const pending = await store.getPendingTurn(hostId, turnId);
+  if (pending ? pending.sessionId !== sessionId || pending.envelope?.payload?.sourceMessageId !== messageId
+    : !await cancelledMember()) return false;
+  const { result } = await store.mutateSession(sessionId, (latest) => {
+    const lease = latest.superMasterLease;
+    const active = latest.superMasterActiveTurns?.[turnId];
+    if (!lease || lease.token !== runner.superMasterLease?.token || lease.expiresAt <= Date.now()
+      || latest.hostId !== hostId || active?.hostId !== hostId || latest.queueActiveTurns?.[turnId]?.hostId !== hostId
+      || active?.sourceMessageId !== messageId || active.deliveredAt || latest.queueActiveTurns?.[turnId]?.deliveredAt
+      || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
+    const { [turnId]: queued, ...queueActiveTurns } = latest.queueActiveTurns || {};
+    const { [turnId]: removed, ...superMasterActiveTurns } = latest.superMasterActiveTurns;
+    return { patch: { queueActiveTurns, superMasterActiveTurns }, result: { outboxId: queued?.nativeWakeOutboxId } };
+  });
+  if (!result) return false;
+  const removed = !pending || await store.ackPendingTurn(hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(pending) });
+  if (!removed && (await store.getPendingTurn(hostId, turnId) || !await cancelledMember())) {
+    console.warn('[followup] Pending wake changed during withdrawal; retaining the existing attempt.', turnId);
+    return false;
+  }
+  if (result.outboxId) await store.deleteQueueOutbox(sessionId, result.outboxId);
+  for (const claim of claims) {
+    await store.mutateWorkOrder(claim.roomId, claim.workOrderId, (order) => {
+      const hook = order.followupHook;
+      if (!sameWake(hook, claim) || hook.successorReservation) return { abort: true };
+      const before = claim.followupHook;
+      if (hook.status === FOLLOWUP_STATUSES.CANCELLED || hook.status === FOLLOWUP_STATUSES.WAKE_PENDING) {
+        return { patch: { followupHook: {
+          ...hook, wakeAttempts: before.wakeAttempts, wakeTurnId: before.wakeTurnId, wakeMessageId: before.wakeMessageId,
+          wakeSessionId: before.wakeSessionId, wakeHostId: before.wakeHostId, enqueuedAt: before.enqueuedAt,
+          lastWakeAttemptAt: before.lastWakeAttemptAt, redeliveryCooldownUntil: before.redeliveryCooldownUntil,
+        } } };
+      }
+      if (hook.status !== FOLLOWUP_STATUSES.ENQUEUED || hook.wakeEventKey !== before.wakeEventKey) return { abort: true };
+      return { patch: { followupHook: { ...before, wakeLeaseUntil: 0 } } };
+    });
+  }
+  return true;
+}
+
 async function authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId) {
   return source?.hidden === true && authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId);
 }
 
 async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
   if (!isFollowupWakeMessage(source) || !isInteractiveSuperMasterSession(session)) return false;
-  for (const { roomId, workOrderId, followupId } of followupWakeTargets(source.superMasterVerificationMeta)) {
+  for (const { roomId, workOrderId, followupId, wakeEventKey } of followupWakeTargets(source.superMasterVerificationMeta)) {
     const order = roomId && workOrderId && await store.getWorkOrder(roomId, workOrderId);
     const hook = order?.followupHook;
     if (!followupId || hook?.followupId !== followupId || hook.status !== FOLLOWUP_STATUSES.ENQUEUED
       || hook.wakeTurnId !== wakeTurnId || hook.wakeMessageId !== source.messageId
+      || (wakeEventKey && wakeEventKey !== hook.wakeEventKey)
       || hook.wakeSessionId !== session.sessionId || hook.wakeHostId !== session.hostId
-      || isOrderStoppedOrSuperseded(order) || shouldDeferToLeadTriage(order, Date.now())) return false;
+      || !isCurrentFollowupClaim(order, hook, Date.now())) return false;
     const owner = await resolveFollowupOwnerSession(store, order);
     if (owner?.sessionId !== session.sessionId || owner.hostId !== session.hostId
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
@@ -803,6 +898,41 @@ function matchesFollowupWake(current, expected) {
   return current && current.followupId === expected.followupId && current.status === expected.status
     && current.wakeTurnId === expected.wakeTurnId && current.wakeMessageId === expected.wakeMessageId
     && current.wakeSessionId === expected.wakeSessionId && current.wakeHostId === expected.wakeHostId;
+}
+
+function claimFollowupWake(order, expected, nowMs, leaseUntil) {
+  const hook = order.followupHook;
+  if (!matchesFollowupWake(hook, expected) || hook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
+    || hook.wakeEventKey !== expected.wakeEventKey || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)
+    || Number(hook.wakeLeaseUntil || 0) > nowMs || Number(hook.fallbackBackoffUntil || 0) > nowMs
+    || Number(hook.wakeAttempts || 0) >= Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) return { abort: true };
+  const next = { ...hook, wakeLeaseUntil: leaseUntil };
+  // A wake may have been queued before the merge command was reserved. Never reuse its polling packet.
+  if (hook.precondition?.kind === 'pr_merged' && (!hook.preconditionSatisfied || !RECOVERY_WAKE_TRIGGERS.has(hook.wakeTrigger))) {
+    const observed = evaluateAuthoritativeTrigger(order, hook, nowMs);
+    const receipt = observed?.prMergedEvidence;
+    if (receipt) {
+      next.preconditionSatisfied = true;
+      next.prMergedEvidence = receipt;
+      next.wakeTrigger = observed.trigger;
+      next.wakeEventKey = observed.eventKey;
+      next.wakeReason = '';
+    }
+  }
+  return { patch: { followupHook: next }, result: true };
+}
+
+function isCurrentFollowupClaim(order, expected, nowMs) {
+  const hook = order?.followupHook;
+  if (!matchesFollowupWake(hook, expected) || hook.wakeLeaseUntil !== expected.wakeLeaseUntil
+    || hook.wakeEventKey !== expected.wakeEventKey || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)) return false;
+  if (hook.precondition?.kind !== 'pr_merged') return true;
+  if (hook.wakeTrigger !== expected.wakeTrigger || hook.preconditionSatisfied !== expected.preconditionSatisfied
+    || hook.prMergedEvidence?.mergeCommitSha !== expected.prMergedEvidence?.mergeCommitSha) return false;
+  const observed = evaluateAuthoritativeTrigger(order, hook, nowMs);
+  return !observed?.prMergedEvidence || (hook.preconditionSatisfied
+    && hook.prMergedEvidence?.mergeCommitSha === observed.prMergedEvidence.mergeCommitSha
+    && (RECOVERY_WAKE_TRIGGERS.has(hook.wakeTrigger) || hook.wakeEventKey === observed.eventKey));
 }
 
 async function withFollowupWakeDelivery(store, order, nowMs, action) {
@@ -853,17 +983,23 @@ async function wakeWorkOrderFollowup({
   const workOrderId = order?.workOrderId;
   if (!roomId || !workOrderId) return order;
   const latest = await store.getWorkOrder(roomId, workOrderId);
-  const hook = latest?.followupHook;
+  let hook = latest?.followupHook;
   if (!hook || hook.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return latest;
   if (isOrderStoppedOrSuperseded(latest)) {
     return (await cancelWorkOrderFollowup(store, roomId, workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(latest, nowMs)) return latest;
+  if (shouldDeferFollowup(latest, nowMs)) return latest;
   if (Number(hook.fallbackBackoffUntil || 0) > nowMs) return latest;
 
   const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
   if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
+    // Withdrawal clears the active turn before refunding the hook, both under the runner lease.
+    if (hook.precondition?.kind === 'pr_merged' && hook.wakeSessionId && hook.wakeTurnId) {
+      const runner = await store.getSession(hook.wakeSessionId);
+      if (runner?.superMasterLease?.expiresAt > Date.now()) return latest;
+    }
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
+      expectedWake: hook,
       disposition: 'blocked',
       note: '重点跟进唤醒重试次数已达上限，保留为未解决等待人工或主控核查。',
     });
@@ -883,21 +1019,10 @@ async function wakeWorkOrderFollowup({
   const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
   const nextAttempt = Number(hook.wakeAttempts || 0) + 1;
-  const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
-    const curHook = current.followupHook;
-    if (!curHook || curHook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
-      || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, nowMs)
-      || Number(curHook.wakeLeaseUntil || 0) > nowMs
-      || Number(curHook.fallbackBackoffUntil || 0) > nowMs
-      || Number(curHook.wakeAttempts || 0) >= maxAttempts) {
-      return { abort: true };
-    }
-    return {
-      patch: { followupHook: { ...curHook, wakeLeaseUntil: leaseUntil } },
-      result: true,
-    };
-  });
+  const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) =>
+    claimFollowupWake(current, hook, nowMs, leaseUntil));
   if (!claimed.result) return claimed.workOrder;
+  hook = claimed.workOrder.followupHook;
 
   const hash = createHash('sha256')
     .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${nextAttempt}`)
@@ -906,12 +1031,13 @@ async function wakeWorkOrderFollowup({
   const messageId = `m_followup_${hash}`;
   const turnId = `t_followup_${hash}`;
   const ownsLease = (current) => current?.followupHook?.status === FOLLOWUP_STATUSES.WAKE_PENDING
+    && current.followupHook.followupId === hook.followupId && current.followupHook.wakeEventKey === hook.wakeEventKey
     && current.followupHook.wakeLeaseUntil === leaseUntil;
 
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     const effectiveNowMs = nowMs + Math.max(0, Date.now() - leaseStartedAt);
-    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, effectiveNowMs)
+    if (!isCurrentFollowupClaim(current, hook, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
@@ -919,7 +1045,7 @@ async function wakeWorkOrderFollowup({
   };
 
   const recordEnqueued = (nowIso) => store.mutateWorkOrder(roomId, workOrderId, (current) => {
-    if (!ownsLease(current)) return { abort: true };
+    if (!isCurrentFollowupClaim(current, hook, nowMs)) return { abort: true };
     const cur = current.followupHook;
     const next = {
       ...cur,
@@ -1050,6 +1176,12 @@ async function wakeWorkOrderFollowup({
         saved = await activate(trigger, envelope.payload, wakePrompt);
         return Boolean(saved?.result);
       },
+      ...(hook.precondition?.kind === 'pr_merged' ? { authorizeTransport: async () => {
+        const latest = await store.getWorkOrder(roomId, workOrderId);
+        if (isCurrentFollowupClaim(latest, saved.workOrder.followupHook, nowMs)) return true;
+        if (await withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder])) saved = null;
+        return false;
+      } } : {}),
     });
     if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
       saved = await activate(trigger, envelope.payload, wakePrompt);
@@ -1123,7 +1255,7 @@ async function reconcileWorkOrderFollowup({
   if (isOrderStoppedOrSuperseded(order)) {
     return (await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(order, nowMs)) return order;
+  if (shouldDeferFollowup(order, nowMs)) return order;
 
   // Re-drive PR-merged follow-up when A already finished & verified while PR was Draft/OPEN,
   // and PR later transitions to MERGED with no second terminal event on A.
@@ -1131,8 +1263,7 @@ async function reconcileWorkOrderFollowup({
     && order.verificationStatus === 'verified' && typeof resolvePrMergedEvidence === 'function') {
     const probeEvidence = await resolvePrMergedEvidence(order, hook.precondition);
     if (hasTrustedPrMergedEvidence(probeEvidence, hook.precondition)) {
-      const mergeAnchor = String(probeEvidence.mergeCommitSha || probeEvidence.mergedAt || '').trim();
-      const mergeEventKey = `pr_merged:${hook.precondition.repo}#${hook.precondition.prNumber}:${mergeAnchor}`;
+      const mergeEventKey = prMergeEventKey(hook.precondition, probeEvidence);
       if (hook.wakeEventKey !== mergeEventKey) {
         const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
           eventKey: mergeEventKey,
@@ -1246,6 +1377,7 @@ module.exports = {
   TERMINAL_FOLLOWUP_STATUSES,
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
+  withdrawUnsentWake,
   authorizeFollowupReplay,
   authorizeFollowupWake,
   withFollowupWakeDelivery,
@@ -1256,9 +1388,13 @@ module.exports = {
   normalizeRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
+  prMergeEventKey,
   isOrderTerminal,
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
+  shouldDeferFollowup,
+  claimFollowupWake,
+  isCurrentFollowupClaim,
   evaluateAuthoritativeTrigger,
   buildInitialFollowupHook,
   registerWorkOrderFollowup,
