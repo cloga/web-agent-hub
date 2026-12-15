@@ -40,6 +40,14 @@ function mainWorkOrderReceiptFields(binding, turnId) {
     : {};
 }
 
+function messageRetryAfterMs(headers) {
+  const value = headers?.get?.('Retry-After')?.trim();
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Math.min(10000, Number(value) * 1000);
+  const date = /^[a-z]/i.test(value) ? Date.parse(value) : NaN;
+  return Number.isFinite(date) ? Math.min(10000, Math.max(0, date - Date.now())) : 0;
+}
+
 const TOOL_SUMMARY_LIMIT = 160;
 const PRESTART_PRESSURE_TTL_MS = 30_000;
 const MAX_PRESTART_PRESSURE = 256;
@@ -88,7 +96,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.99',
+    version = '0.2.100',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -1266,12 +1274,17 @@ export class WebAgentHubBridge {
         status: 'interrupted',
         content,
         ...(participantId ? { participantId } : {}),
-      }, { maxAttempts: 2, baseDelayMs: 150 }).catch(() => {});
+      }, {
+        maxAttempts: 2, baseDelayMs: 150, maxRetryDelayMs: 150, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
+      }).catch((err) => {
+        this.logger.warn('[web-agent-hub] failed to persist interrupted output:', err?.message || err);
+      });
     });
+    let timer;
     await Promise.race([
       Promise.allSettled(tasks),
-      new Promise((resolve) => setTimeout(resolve, Math.max(200, timeoutMs))),
-    ]);
+      new Promise((resolve) => { timer = setTimeout(resolve, Math.max(200, timeoutMs)); }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   stop() {
@@ -4606,44 +4619,45 @@ export class WebAgentHubBridge {
     }
   }
 
-  async _persistMessageWithRetry(sessionId, bodyObj, { maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs } = {}) {
+  async _persistMessageWithRetry(sessionId, bodyObj, {
+    maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs, maxRetryDelayMs = Infinity,
+  } = {}) {
     const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`;
     const serialized = JSON.stringify(bodyObj);
-    let lastError = null;
+    let delayMs = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const backoffMs = Math.max(0, baseDelayMs) * 2 ** (attempt - 1);
+      let res;
       try {
-        const res = await this._fetchWithTimeout(url, {
+        res = await this._fetchWithTimeout(url, {
           method: 'POST',
           headers: this._authHeaders(),
           body: serialized,
         }, timeoutMs);
-        // Support minimal test mocks that return undefined/null while strictly checking real Response objects
-        if (!res || res.ok !== false) {
-          return res;
-        }
-        const status = Number(res.status) || 0;
-        let detail = '';
-        try {
-          detail = typeof res.text === 'function' ? String(await res.text()).slice(0, 200) : '';
-        } catch {
-          // ignore
-        }
-        lastError = new Error(`云端落库消息失败 (HTTP ${status}${detail ? `: ${detail}` : ''})`);
-        const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
-        if (!retryable || attempt >= maxAttempts) {
-          throw lastError;
-        }
       } catch (err) {
-        lastError = err;
-        if (attempt >= maxAttempts) {
-          throw lastError;
-        }
+        if (attempt >= maxAttempts || backoffMs > maxRetryDelayMs) throw err;
+        delayMs = backoffMs;
+        continue;
       }
-      if (baseDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, baseDelayMs * attempt));
+      // Support minimal fetch mocks while checking real HTTP responses outside the network error handler.
+      if (res?.ok !== false) return res;
+      const status = Number(res.status) || 0;
+      const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+      const retryAfterMs = status === 503 || status === 429 ? messageRetryAfterMs(res.headers) : 0;
+      delayMs = Math.max(backoffMs, retryAfterMs);
+      let detail = '';
+      try {
+        if (typeof res.text === 'function') detail = String(await res.text()).slice(0, 200);
+      } catch {
+        // Preserve the known HTTP status if the error body cannot be read.
+      }
+      // Best-effort flushes and wait notices stop rather than retry before the server allows it.
+      if (!retryable || attempt >= maxAttempts || delayMs > maxRetryDelayMs) {
+        throw new Error(`云端落库消息失败 (HTTP ${status}${detail ? `: ${detail}` : ''})`);
       }
     }
-    throw lastError || new Error('云端落库消息失败');
+    throw new Error('云端落库消息失败');
   }
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
@@ -5041,6 +5055,9 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      const waitPersistOptions = {
+        maxAttempts: 2, baseDelayMs: 200, maxRetryDelayMs: 200, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
+      };
       const deliveryLifecycleTracker = createDeliveryLifecycleTracker({
         binding: deliveryBinding,
         onPersistWait: async (waitPayload) => {
@@ -5054,7 +5071,7 @@ export class WebAgentHubBridge {
             deliveryBinding: waitPayload.deliveryBinding,
             eventId: waitPayload.eventId,
             ...(participantId ? { participantId } : {}),
-          }, { maxAttempts: 2, baseDelayMs: 200 }).catch((err) => {
+          }, waitPersistOptions).catch((err) => {
             this.logger.warn('[web-agent-hub] failed to persist delivery in_flight wait:', err && err.message ? err.message : err);
           });
         },
@@ -5274,7 +5291,7 @@ export class WebAgentHubBridge {
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
         ...deliveryFields,
-      });
+      }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
       const persistMs = Math.max(0, Date.now() - persistStartedAt);
       const doneTurnTelemetry = { ...turnTelemetry, persistMs };
 

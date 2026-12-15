@@ -806,6 +806,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.verificationDispatchedAt ? { verificationDispatchedAt: record.verificationDispatchedAt } : {}),
     ...(record.verificationLastProgressAt ? { verificationLastProgressAt: record.verificationLastProgressAt } : {}),
     ...(record.verificationEvidence ? { verificationEvidence: truncateSummaryText(record.verificationEvidence, 2000) } : {}),
+    ...(record.reviewMetrics ? { reviewMetrics: record.reviewMetrics } : {}),
     ...(verificationHistory.length ? { verificationHistory } : {}),
     ...(record.triageState ? { triageState: record.triageState } : {}),
     ...(record.triageReason ? { triageReason: truncateSummaryText(record.triageReason, 240) } : {}),
