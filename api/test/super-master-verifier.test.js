@@ -5,20 +5,21 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
   if (request === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-let storeModule, auth, verifier, sessions, superMaster, handleListPendingTurns, sessionQueue;
+let storeModule, auth, verifier, sessions, superMaster, handleHostHeartbeat, handleListPendingTurns, sessionQueue;
 try {
   storeModule = require('../src/lib/store');
   auth = require('../src/lib/auth');
   verifier = require('../src/lib/superMasterVerifier');
   sessions = require('../src/functions/sessions');
   superMaster = require('../src/functions/superMaster');
-  ({ handleListPendingTurns } = require('../src/functions/hosts'));
+  ({ handleHostHeartbeat, handleListPendingTurns } = require('../src/functions/hosts'));
   sessionQueue = require('../src/functions/sessionQueue');
 } finally {
   Module._load = originalLoad;
@@ -2124,7 +2125,7 @@ test('an unreadable terminal receipt does not prevent reconciliation in another 
   assert.equal((await f.store.getWorkOrder(another.sessionId, 'wo_other')).status, 'offline');
 });
 
-test('terminal settlement wakes the registered follow-up once without weakening verification', async (t) => {
+test('HTTP-only terminal settlement wakes the registered follow-up once without weakening verification', async (t) => {
   for (const scenario of [
     { name: 'DSH main receipt and later verdict', adapter: 'dsh', kind: 'terminal', wake: 'enqueued', verify: true },
     { name: 'Copilot append receipt', append: true, kind: 'terminal', wakeOnTerminal: true, wake: 'wake_pending' },
@@ -2222,6 +2223,110 @@ test('terminal settlement wakes the registered follow-up once without weakening 
       }
     });
   }
+});
+
+test('HTTP heartbeats alone flush due batches and recover a lost follow-up turn', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
+  const sweepClaims = t.mock.method(f.store, 'claimRoomBatchSweep').mock;
+  const { roomId, workOrderId } = f.workOrder;
+  const loadHook = async () => (await f.store.getWorkOrder(roomId, workOrderId)).followupHook;
+  const hostHeaders = (hostId) => ({ authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId });
+  const heartbeat = async (hostId) => {
+    const result = await handleHostHeartbeat(request({ headers: hostHeaders(hostId),
+      body: { models: ['gemini-4-neon', 'gpt-6.3-astra'], modelsSource: 'live' } }));
+    assert.equal(result.status, 200);
+    return result.jsonBody;
+  };
+  await f.store.updateSession(f.execution.sessionId, { workOrderRoomId: roomId, workOrderId });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: {
+      taskType: 'review', configSnapshot: { ...order.configSnapshot, executionMode: 'readonly' },
+      status: 'running', verificationStatus: 'pending_delivery',
+      nodes: { worker: { ...order.nodes.worker, status: 'running', turnId: 't_http_batch' } },
+    },
+  }));
+  await registerWorkOrderFollowup(f.store, roomId, workOrderId, {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true, ownerMemberId: 'owner',
+    nextGoal: 'Read the readonly review.',
+  });
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: hostHeaders('worker'), params: { sessionId: f.execution.sessionId },
+    body: { role: 'assistant', status: 'completed', turnId: 't_http_batch', content: EVIDENCE },
+  }))).status, 201);
+  assert.equal((await loadHook()).status, 'wake_pending');
+
+  await Promise.all([heartbeat('sm-host'), heartbeat('worker'), heartbeat('reviewer')]);
+  assert.equal((await loadHook()).status, 'wake_pending');
+  assert.equal(sweepClaims.callCount(), 1);
+  t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS - 1);
+  await heartbeat('worker');
+  assert.equal((await loadHook()).status, 'wake_pending');
+  assert.equal(sweepClaims.callCount(), 1);
+
+  t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS);
+  const parentHeartbeat = await heartbeat('sm-host');
+  const first = await loadHook();
+  assert.equal(first.status, 'enqueued');
+  assert.equal(first.wakeAttempts, 1);
+  assert.equal(parentHeartbeat.pendingTurnCount, 1);
+  assert.ok(await f.store.getPendingTurn('sm-host', first.wakeTurnId));
+  await f.store.ackPendingTurn('sm-host', first.wakeTurnId);
+
+  t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
+  await Promise.all([heartbeat('sm-host'), heartbeat('worker')]);
+  const recovered = await loadHook();
+  assert.equal(recovered.status, 'enqueued');
+  assert.equal(recovered.wakeAttempts, 2);
+  assert.notEqual(recovered.wakeTurnId, first.wakeTurnId);
+  assert.ok(await f.store.getPendingTurn('sm-host', recovered.wakeTurnId));
+  assert.equal(sweepClaims.callCount(), 3);
+  assert.equal(f.network.filter(({ envelope }) =>
+    envelope.type === 'turn.start' && envelope.turnId.startsWith('t_followup_batch_')).length, 2);
+});
+
+test('a slow sweep does not block HTTP heartbeats or overlap with the next sweep', async (t) => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
+  const warning = t.mock.method(console, 'error', () => {}).mock;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const list = f.store.listWorkOrders.bind(f.store);
+  const scans = t.mock.method(f.store, 'listWorkOrders', async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return list(...args);
+  }).mock;
+  const finish = f.store.finishRoomBatchSweep.bind(f.store);
+  t.mock.method(f.store, 'finishRoomBatchSweep', async (...args) => {
+    const result = await finish(...args);
+    finished.resolve();
+    return result;
+  });
+  const heartbeat = (hostId) => handleHostHeartbeat(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+  }));
+  const first = heartbeat('worker');
+  await entered.promise;
+  assert.equal((await heartbeat('reviewer')).status, 200);
+  t.mock.timers.tick(8_000);
+  assert.equal((await first).status, 200);
+  assert.match(warning.calls[0].arguments.join(' '), /room batch sweep timed out/);
+  t.mock.timers.tick(60_000);
+  assert.equal((await heartbeat('reviewer')).status, 200);
+  assert.equal(scans.callCount(), 1);
+
+  release.resolve();
+  await finished.promise;
+  await new Promise(setImmediate);
+  assert.equal((await heartbeat('reviewer')).status, 200);
+  assert.equal(scans.callCount(), 2);
 });
 
 test('reconciliation does not redispatch verification for a previously completed readonly review', async (t) => {

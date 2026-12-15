@@ -35,7 +35,10 @@ const MAX_LEAD_SUMMARY_FAILOVERS = 2;
 const WORK_ORDER_RECONCILE_MAX_FAILURES = 3;
 const WORK_ORDER_RECONCILE_BACKOFF_BASE_MS = 30 * 1000;
 const WORK_ORDER_RECONCILE_MAX_BACKOFF_MS = 15 * 60 * 1000;
+const ROOM_SWEEP_INTERVAL_MS = 60 * 1000;
+const ROOM_SWEEP_LEASE_MS = 2 * ROOM_SWEEP_INTERVAL_MS;
 const workOrderReconcileFailureState = new WeakMap();
+const roomSweepState = new WeakMap();
 
 function getWorkOrderFailureMap(store) {
   let map = workOrderReconcileFailureState.get(store);
@@ -884,6 +887,24 @@ function createRoomBatchReconciler({
     };
   }
 
+  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now()) {
+    const previous = roomSweepState.get(store);
+    if (previous?.running || previous?.nextAt > nowMs) return;
+    const state = { running: true, nextAt: nowMs + ROOM_SWEEP_INTERVAL_MS };
+    roomSweepState.set(store, state);
+    try {
+      const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
+      if (!(await store.claimRoomBatchSweep(nowMs, leaseUntil))) return;
+      try {
+        await reconcileAllExpiredRoomBatches(store, nowMs);
+      } finally {
+        await store.finishRoomBatchSweep(leaseUntil, state.nextAt);
+      }
+    } finally {
+      state.running = false;
+    }
+  }
+
   return {
     pickRandomLeadHost,
     selectFallbackLeadHost,
@@ -892,6 +913,7 @@ function createRoomBatchReconciler({
     getLeadSummaryDeadlineMs,
     reconcileRoomBatchTimeout,
     reconcileAllExpiredRoomBatches,
+    runRoomBatchSweepTick,
   };
 }
 

@@ -46,3 +46,5 @@ npm run verify:fast
 4. **供另单 15 分钟无模型巡检复用的入口（`detectAndRedeliverMissedFollowups`）**：不新建定时器，复用共享原单/轮次键（`originRoundKey`）、共用 3 次无进展补发上限与 30 分钟冷却（`FOLLOWUP_REDELIVERY_COOLDOWN_MS`）。
 
 Execution receipts (including the final append) and liveness reconciliation mark eligible `terminal` hooks `wake_pending` at settlement, without waiting for verification. Direct and urgent batch wakes dispatch immediately; normal batches keep the existing coalescing window. A later verdict does not rearm the same terminal hook. Read-only `review` deliveries do not start a second verifier and are not marked `verified`; `verified` and `pr_merged` follow-ups still require their own evidence.
+
+On Azure Static Web Apps Managed API, authenticated host heartbeats drive the same room and work-order sweep as the timer on timer-capable deployments. A shared, expiring storage lease limits sweeps across hosts and API instances to one per minute; the heartbeat waits at most eight seconds for its sweep. The sweep flushes due batches and retries missed wakes under the existing cooldown and attempt limits.

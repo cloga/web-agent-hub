@@ -479,6 +479,7 @@ const {
   getLeadSummaryDeadlineMs,
   reconcileRoomBatchTimeout,
   reconcileAllExpiredRoomBatches,
+  runRoomBatchSweepTick,
 } = createRoomBatchReconciler({
   getStore,
   sendToGroup,
@@ -7221,7 +7222,7 @@ if (typeof app.timer === 'function') {
   app.timer('roomBatchTimeoutSweep', {
     schedule: '0 */1 * * * *',
     handler: async () => {
-      await reconcileAllExpiredRoomBatches(getStore(), Date.now());
+      await runRoomBatchSweepTick();
       await runSuperMasterAutomationTick();
     },
   });
@@ -7258,6 +7259,7 @@ module.exports = {
   dispatchAutomaticWorkOrder,
   repairSuperMasterFinding,
   runSuperMasterAutomationTick,
+  runRoomBatchSweepTick,
   handleAppendWorkOrder,
   appendHumanDecisionRework,
   handleStopWorkOrder,

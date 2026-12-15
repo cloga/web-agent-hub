@@ -124,6 +124,22 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
 
+test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
+  const a = createAzureStore();
+  const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });
+  const [first, second] = await Promise.all([a, b].map((store) => store.claimRoomBatchSweep(1_000, 121_000)));
+  assert.equal([first, second].filter(Boolean).length, 1);
+  const [holder, peer] = first ? [a, b] : [b, a];
+  assert.equal(await peer.claimRoomBatchSweep(61_000, 181_000), false);
+  assert.equal(await holder.finishRoomBatchSweep(121_000, 61_000), true);
+  assert.equal(await peer.claimRoomBatchSweep(60_999, 180_999), false);
+  assert.equal(await peer.claimRoomBatchSweep(61_000, 181_000), true);
+
+  assert.equal(await holder.claimRoomBatchSweep(181_000, 301_000), true);
+  assert.equal(await peer.finishRoomBatchSweep(181_000, 121_000), false);
+  assert.equal(await peer.claimRoomBatchSweep(181_001, 301_001), false);
+});
+
 function prReady(headSha = 'a'.repeat(40)) {
   return {
     state: 'pr_ready', repo: 'cloga/web-agent-hub', prNumber: 145,

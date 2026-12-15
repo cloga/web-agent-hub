@@ -650,7 +650,21 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary) {
   return { session, previousSession: archived };
 }
 
+const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+
 class MemoryStore {
+  async claimRoomBatchSweep(nowMs, leaseUntil) {
+    if (this.roomBatchSweepNotBefore > nowMs) return false;
+    this.roomBatchSweepNotBefore = leaseUntil;
+    return true;
+  }
+
+  async finishRoomBatchSweep(leaseUntil, nextAt) {
+    if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
+    this.roomBatchSweepNotBefore = nextAt;
+    return true;
+  }
+
   async getSessionFavorites(memberId) {
     return structuredClone(this.sessionFavorites.get(memberId) ?? { revision: 0, refs: [] });
   }
@@ -1860,6 +1874,43 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  async _getRoomBatchSweepEntity() {
+    await this._ensureInit();
+    try { return await this.sessionsTable.getEntity(ROOM_BATCH_SWEEP_ROW.partitionKey, ROOM_BATCH_SWEEP_ROW.rowKey); }
+    catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async claimRoomBatchSweep(nowMs, leaseUntil) {
+    const previous = await this._getRoomBatchSweepEntity();
+    if (Date.parse(previous?.notBefore) > nowMs) return false;
+    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString() };
+    try {
+      if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
+      else await this.sessionsTable.createEntity(entity);
+      return true;
+    } catch (error) {
+      if (error.statusCode === (previous ? 412 : 409)) return false;
+      throw error;
+    }
+  }
+
+  async finishRoomBatchSweep(leaseUntil, nextAt) {
+    const previous = await this._getRoomBatchSweepEntity();
+    if (Date.parse(previous?.notBefore) !== leaseUntil) return false;
+    try {
+      await this.sessionsTable.updateEntity({
+        ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(nextAt).toISOString(),
+      }, 'Replace', { etag: previous.etag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 412) return false;
+      throw error;
+    }
+  }
+
   async _getSessionFavoritesEntity(memberId) {
     await this._ensureInit();
     try { return await this.sessionsTable.getEntity('session-favorites', memberId); }

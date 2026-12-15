@@ -482,6 +482,11 @@ async function handleHostHeartbeat(request) {
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
+  // Managed SWA lacks timer triggers. Share the sweep across hosts and overlap it with existing heartbeat work.
+  const sweep = runWithTimeout(require('./sessions').runRoomBatchSweepTick(store, nowMs),
+    HEARTBEAT_BG_TIMEOUT_MS, 'room batch sweep').catch((error) => {
+    console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
+  });
   const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
   let automationFailure;
   if ((nowMs - lastCadenceAt) >= HEARTBEAT_CADENCE_INTERVAL_MS) {
@@ -497,9 +502,6 @@ async function handleHostHeartbeat(request) {
       automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
     }
   }
-  const pendingTurns = typeof store.listPendingTurns === 'function'
-    ? await store.listPendingTurns(hostAuth.hostId, { limit: 50 }).catch(() => [])
-    : [];
   const activeSessionIds = Array.isArray(body.activeSessionIds)
     ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
@@ -527,6 +529,10 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
     }
   }
+  await sweep;
+  const pendingTurns = typeof store.listPendingTurns === 'function'
+    ? await store.listPendingTurns(hostAuth.hostId, { limit: 50 }).catch(() => [])
+    : [];
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
