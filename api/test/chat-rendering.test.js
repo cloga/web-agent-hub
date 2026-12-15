@@ -59,11 +59,11 @@ const hostGitHubSuffix = [
   '[/Host GitHub task context]',
 ].join('\n');
 
-const windowsGitHubSuffix = hostGitHubSuffix.replace('/example/gh', JSON.stringify('C:\\Users\\Example\\GitHub').slice(1, -1));
+const windowsGitHubSuffix = hostGitHubSuffix.replace('/example/gh', JSON.stringify('C:\\Users\\demo\\repo').slice(1, -1));
 const azureSuffix = [
   '[Host Azure task context - explicit command scoping required; not a security sandbox]',
   'Profile: example',
-  `Set AZURE_CONFIG_DIR=${JSON.stringify('C:\\Users\\Example\\Azure')} on EACH Azure CLI child command; never change the parent process environment.`,
+  `Set AZURE_CONFIG_DIR=${JSON.stringify('C:\\example\\workspace')} on EACH Azure CLI child command; never change the parent process environment.`,
   'No target subscription supplied; do not assume or change the global default.',
   '',
   'NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.',
