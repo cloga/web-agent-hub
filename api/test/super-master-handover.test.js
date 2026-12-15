@@ -771,6 +771,31 @@ test('Super Master: a durable ACK suppresses redelivery even when pending deleti
   await assert.rejects(ackWake(wakeTurnId), /Deletion interrupted/);
   assert.ok(await store.getPendingTurn('a', wakeTurnId));
   assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  await recoverHostQueues(store, 'a', { activeSessionIds: ['sm'], activeTurnIds: [wakeTurnId] });
+  assert.equal(await store.getPendingTurn('a', wakeTurnId), null);
+  assert.ok((await store.getSession('sm')).superMasterActiveTurns[wakeTurnId]);
+});
+
+test('Super Master: settling a sibling does not overwrite a split ACK or delete a replacement row', async (t) => {
+  const { store, submit, reply } = await fixture(t);
+  const user = (await submit('Sibling')).jsonBody.turnId;
+  const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false });
+  const active = (await store.getSession('sm')).queueActiveTurns;
+  await store.updateSession('sm', { queueActiveTurns: { [user]: active[user] } });
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (...args) => {
+    const saved = await append(...args);
+    t.mock.method(store, 'ackPendingTurn', async () => { throw new Error('Lost after ACK'); }, { times: 1 });
+    await assert.rejects(ackWake(wakeTurnId), /Lost after ACK/);
+    return saved;
+  }, { times: 1 });
+  assert.equal((await reply(user)).status, 201);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  const replacement = structuredClone(pending.envelope);
+  replacement.payload.prompt = 'Replacement command';
+  await store.enqueuePendingTurn('a', wakeTurnId, replacement);
+  await recoverHostQueues(store, 'a', { idle: true, now: Date.now() + 120000 });
+  assert.equal((await store.getPendingTurn('a', wakeTurnId)).envelope.payload.prompt, 'Replacement command');
 });
 
 test('Super Master: pending removal during authorization does not resurrect a split wake', async (t) => {
@@ -802,7 +827,8 @@ test('Super Master: an idle split native replay cannot strand Continue or consum
   const env = await fixture(t);
   const { store, reply, submit, headers, sent } = env;
   const { turnId, wakeTurnId, order } = await splitNativeWake(env);
-  assert.equal((await ackWake(turnId)).jsonBody.acked, true);
+  t.mock.method(store, 'ackPendingTurn', async () => { throw new Error('Lost after ACK'); }, { times: 1 });
+  await assert.rejects(ackWake(turnId), /Lost after ACK/);
   const user = (await submit('Interrupted user instruction')).jsonBody;
   const queued = await queueTwoUserMessages(store, headers);
   await reply(user.turnId, 'a', 'Checkpoint required', 'sm', nativeContextLoss);
@@ -810,6 +836,7 @@ test('Super Master: an idle split native replay cannot strand Continue or consum
   assert.equal(paused.interruptedTurnId, user.turnId);
   const now = Date.now() + 2 * 3600000;
   await recoverHostQueues(store, 'a', { idle: true, now });
+  assert.equal(await store.getPendingTurn('a', turnId), null, 'an acknowledged replay must not block for its seven-day TTL');
   await recoverHostQueues(store, 'a', { idle: true, now: now + 1000 });
   assert.ok((await store.getSession('sm')).superMasterActiveTurns[turnId]);
   await recoverHostQueues(store, 'a', { idle: true, now: now + 30000 });
@@ -856,6 +883,21 @@ test('Super Master: a real receipt before split replay repair settles the origin
   assert.equal(result.status, 201);
   assert.equal((await store.getSession('sm')).superMasterCompletedTurns[turnId].followupWakeTurnId, wakeTurnId);
   assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.receivedMessageId, result.jsonBody.message.messageId);
+});
+
+test('Super Master: a persisted terminal prevents polling a split replay before bookkeeping finishes', async (t) => {
+  const env = await fixture(t);
+  const { store } = env;
+  const { turnId, order } = await splitNativeWake(env);
+  const pending = await store.getPendingTurn('a', turnId);
+  const receipt = await store.appendMessage('sm', {
+    turnId, messageId: 'terminal-before-index', role: 'assistant', status: 'completed', content: 'Done',
+  });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.receivedMessageId, receipt.messageId);
+  assert.equal(await store.getPendingTurn('a', turnId), null);
 });
 
 test('Super Master: terminal saved during the idle scan wins over retirement', async (t) => {

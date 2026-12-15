@@ -141,7 +141,7 @@ const {
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
 } = require('../lib/workOrders');
-const { getStore } = require('../lib/store');
+const { getStore, pendingTurnDigest } = require('../lib/store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('../lib/sessionFavorites');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
@@ -1472,8 +1472,8 @@ async function handleAppendMessage(request, {
           && latest.superMasterActiveTurns[body.turnId].runnerEpoch !== runnerEpoch(latest))) {
         return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
       }
-      const active = { ...(latest.superMasterActiveTurns || {}) };
-      const sourceMessageId = active[body.turnId]?.sourceMessageId;
+      const activeTurn = latest.superMasterActiveTurns?.[body.turnId];
+      const sourceMessageId = activeTurn?.sourceMessageId;
       const { isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
@@ -1492,7 +1492,7 @@ async function handleAppendMessage(request, {
       const reasoningMeta = entry.role === 'assistant'
         || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
         ? buildMessageReasoningMeta({
-          routing: active[body.turnId]?.reasoning || null,
+          routing: activeTurn?.reasoning || null,
           turnTelemetry: body.turnTelemetry || null,
           fallbackDurationMs: durationMs,
         })
@@ -1515,13 +1515,16 @@ async function handleAppendMessage(request, {
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
       const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
-      for (const id of steeredTurnIds) {
-        if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
-      }
-      delete active[body.turnId];
-      if (saved.status === 'failed') {
-        for (const [id, turn] of Object.entries(active)) {
-          if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
+      // Leave the wake tracked if storage fails after the receipt landed.
+      // Heartbeat can then finish this receipt instead of delivering it again.
+      const backgroundWake = isBackgroundWake(body.turnId);
+      if (backgroundWake) {
+        const pending = await store.getPendingTurn(hostAuth.hostId, body.turnId);
+        if (pending?.sessionId === sessionId && pending.envelope?.payload?.sourceMessageId === sourceMessageId
+          && pending.envelope.payload.runnerEpoch === runnerEpoch(latest)) {
+          await store.ackPendingTurn(hostAuth.hostId, body.turnId, {
+            expectedDigest: activeTurn.pendingAckDigest || pendingTurnDigest(pending),
+          });
         }
       }
       const observedNativeContextId = saved.role === 'assistant' && !['failed', 'stopped', 'cancelled'].includes(saved.status)
@@ -1533,21 +1536,39 @@ async function handleAppendMessage(request, {
         && (body.externalSessionId == null || body.externalSessionId === '' || body.externalSessionId === previousNativeContextId);
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
         || Boolean(previousNativeContextId && !sameContextBeforeSend && previousNativeContextId !== observedNativeContextId);
-      await store.updateSession(sessionId, {
-        superMasterActiveTurns: active,
-        ...(isOrdinarySuperMaster(latest) && sourceMessageId && (observedNativeContextId || contextLost) ? {
-          nativeContextSessionId: contextLost ? '' : observedNativeContextId,
-          nativeContextNeedsCheckpoint: contextLost,
-        } : {}),
-        superMasterCompletedTurns: Object.fromEntries([...Object.entries(latest.superMasterCompletedTurns || {}),
-          [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: latest.superMasterHostEpoch || 0,
-            runnerEpoch: runnerEpoch(latest), ...(followupWakeTurnId ? { followupWakeTurnId } : {}) }]].slice(-50)),
-        ...(saved.role === 'assistant' && saved.status !== 'failed' ? {
-          hostWatermarks: advanceHostWatermark(latest, hostAuth.hostId, saved),
-          lastSuperMasterHostId: hostAuth.hostId,
-        } : {}),
+      const { result: committed } = await store.mutateSession(sessionId, (current) => {
+        if (current.superMasterLease?.token !== latest.superMasterLease.token || current.hostId !== hostAuth.hostId
+          || runnerEpoch(current) !== runnerEpoch(latest)
+          || current.superMasterActiveTurns?.[body.turnId]?.sourceMessageId !== sourceMessageId) return { abort: true };
+        // ACKs do not take the runner lease. Settle only this turn against
+        // the current map, preserving any concurrent sibling acknowledgement.
+        const active = { ...current.superMasterActiveTurns };
+        for (const id of steeredTurnIds) {
+          if (active[id]?.steerParentTurnId === body.turnId) delete active[id];
+        }
+        delete active[body.turnId];
+        if (saved.status === 'failed') {
+          for (const [id, turn] of Object.entries(active)) {
+            if (turn.steerParentTurnId === body.turnId) active[id] = { ...turn, parentFailedAt: new Date().toISOString() };
+          }
+        }
+        return { patch: {
+          superMasterActiveTurns: active,
+          ...(isOrdinarySuperMaster(current) && sourceMessageId && (observedNativeContextId || contextLost) ? {
+            nativeContextSessionId: contextLost ? '' : observedNativeContextId,
+            nativeContextNeedsCheckpoint: contextLost,
+          } : {}),
+          superMasterCompletedTurns: Object.fromEntries([...Object.entries(current.superMasterCompletedTurns || {}),
+            [body.turnId, { messageId: saved.messageId, sourceMessageId, hostId: hostAuth.hostId, epoch: current.superMasterHostEpoch || 0,
+              runnerEpoch: runnerEpoch(current), ...(followupWakeTurnId ? { followupWakeTurnId } : {}) }]].slice(-50)),
+          ...(saved.role === 'assistant' && saved.status !== 'failed' ? {
+            hostWatermarks: advanceHostWatermark(current, hostAuth.hostId, saved),
+            lastSuperMasterHostId: hostAuth.hostId,
+          } : {}),
+        }, result: true };
       });
-      await store.ackPendingTurn(hostAuth.hostId, body.turnId);
+      if (!committed) return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
+      if (!backgroundWake) await store.ackPendingTurn(hostAuth.hostId, body.turnId);
       return { status: 201, jsonBody: { message: saved }, sourceMessageId, followupWakeTurnId };
     }, { waitMs: 5000 });
     if (persisted.status !== 201) return persisted;

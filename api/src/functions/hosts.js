@@ -11,7 +11,7 @@ const {
   toPublicMember,
 } = require('../lib/auth');
 const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
-const { getStore, sanitizeHostCapabilities } = require('../lib/store');
+const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
@@ -626,6 +626,8 @@ async function handleAckPendingTurn(request) {
     return { status: 400, jsonBody: { error: 'Invalid turnId.' } };
   }
   const pending = await store.getPendingTurn(hostAuth.hostId, turnId);
+  const wakeAck = isBackgroundWake(turnId);
+  const expectedDigest = wakeAck && pending ? pendingTurnDigest(pending) : undefined;
   if (pending?.sessionId) {
     // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
     await store.mutateSession(pending.sessionId, (latest) => {
@@ -637,16 +639,18 @@ async function handleAckPendingTurn(request) {
       }
       // Fence a concurrent poll even when the old queue index was lost.
       const wake = latest.superMasterActiveTurns?.[turnId];
-      if (isBackgroundWake(turnId) && wake?.hostId === hostAuth.hostId && wake.runnerEpoch === runnerEpoch(latest)
+      if (wakeAck && wake?.hostId === hostAuth.hostId && wake.runnerEpoch === runnerEpoch(latest)
         && pending.envelope?.payload?.runnerEpoch === wake.runnerEpoch
         && pending.envelope.payload.sourceMessageId === wake.sourceMessageId) {
-        patch.superMasterActiveTurns = { ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt } };
+        patch.superMasterActiveTurns = {
+          ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt, pendingAckDigest: expectedDigest },
+        };
       }
       return Object.keys(patch).length ? { patch } : { abort: true };
     });
   }
-  const acked = typeof store.ackPendingTurn === 'function'
-    ? await store.ackPendingTurn(hostAuth.hostId, turnId)
+  const acked = typeof store.ackPendingTurn === 'function' && (!wakeAck || pending)
+    ? await store.ackPendingTurn(hostAuth.hostId, turnId, { expectedDigest })
     : false;
   return {
     status: 200,

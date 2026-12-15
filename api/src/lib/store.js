@@ -21,6 +21,10 @@ function hasPendingLeaseFence(record) {
   return Number(record?.dispatchLeaseUntil || 0) > 0 || Number(record?.dispatchLeaseSeq || 0) > 0;
 }
 
+function pendingTurnDigest(record) {
+  return crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
+}
+
 function pendingLeaseCompare(existing, fence) {
   const exSeq = Number(existing?.dispatchLeaseSeq || 0);
   const fSeq = Number(fence?.dispatchLeaseSeq || 0);
@@ -931,14 +935,14 @@ class MemoryStore {
     return record && !record.ackedAt && Date.parse(record.expiresAt) > Date.now() ? structuredClone(record) : null;
   }
 
-  async ackPendingTurn(hostId, turnId) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
     if (!safeHostId || !safeTurnId) return false;
     const bucket = this.pendingTurns.get(safeHostId);
     if (!bucket) return false;
     const existing = bucket.get(safeTurnId);
-    if (!existing || existing.ackedAt) return false;
+    if (!existing || existing.ackedAt || (expectedDigest && pendingTurnDigest(existing) !== expectedDigest)) return false;
     if (hasPendingLeaseFence(existing)) {
       bucket.set(safeTurnId, {
         hostId: safeHostId,
@@ -2597,7 +2601,7 @@ class AzureStorageStore {
     return this._readPendingTurnEntity(entity);
   }
 
-  async ackPendingTurn(hostId, turnId) {
+  async ackPendingTurn(hostId, turnId, { expectedDigest } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(hostId);
     const safeTurnId = sanitizeId(turnId);
@@ -2612,6 +2616,11 @@ class AzureStorageStore {
         throw error;
       }
       if (existing.ackedAt) return false;
+      if (expectedDigest) {
+        const pending = await this._readPendingTurnEntity(existing);
+        if (!pending || pendingTurnDigest(pending) !== expectedDigest) return false;
+        if (!existing.etag) throw new Error('Missing ETag on pending turn acknowledgement.');
+      }
       if (hasPendingLeaseFence(existing)) {
         const tombstone = {
           partitionKey: pk,
@@ -2638,10 +2647,10 @@ class AzureStorageStore {
         }
       }
       try {
-        await this.messagesTable.deleteEntity(pk, safeTurnId);
+        await this.messagesTable.deleteEntity(pk, safeTurnId, expectedDigest ? { etag: existing.etag } : undefined);
         return true;
       } catch (error) {
-        if (error.statusCode === 404) return false;
+        if (error.statusCode === 404 || (expectedDigest && error.statusCode === 412)) return false;
         throw error;
       }
     }
@@ -4584,6 +4593,7 @@ module.exports = {
   fitHostRecordToBudget,
   sanitizeHostCapabilities,
   sanitizeHostProbes,
+  pendingTurnDigest,
   ALLOWED_MIME_TYPES,
   EXTENSION_TO_MIME,
   sanitizeRelativePath,

@@ -55,7 +55,10 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    Visible urgent batches are still system turns, not user prompts. Pending
    delivery repairs require the original command, source, epoch and current ACL.
    ACKs also mark the Super Master record, so a concurrent poll cannot restore
-   an acknowledged command. A native wake replay keeps its original follow-up
+   an acknowledged command. After an interrupted delete, heartbeat may only
+   remove the exact acknowledged row (matching digest and storage ETag). A
+   stored receipt suppresses polling even before its completion is indexed.
+   A native wake replay keeps its original follow-up
    binding and spent retry even if the queue index is lost. Its failures,
    including startup failures, never become user recovery actions.
    Only after the idle grace period and two confirmed idle observations may

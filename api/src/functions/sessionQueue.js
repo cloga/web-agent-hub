@@ -281,6 +281,24 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
   return result;
 }
 
+function isQueueReceipt(message) {
+  return message.workOrderWait !== true && (message.role === 'assistant' || message.role === 'system');
+}
+
+// The transcript can commit before the completion index. Only examine the
+// suffix after this wake's own trigger, which is not itself a receipt.
+async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
+  let after = sourceMessageId;
+  for (;;) {
+    const page = await store.listMessagePage(sessionId, { after, limit: 100 });
+    if (!page) throw new Error('Background wake receipt cursor is missing.');
+    const receipt = page.messages.find((entry) => entry.turnId === turnId && isQueueReceipt(entry));
+    if (receipt || !page.hasMore) return receipt;
+    if (!page.nextAfterCursor || page.nextAfterCursor === after) throw new Error('Background wake receipt cursor did not advance.');
+    after = page.nextAfterCursor;
+  }
+}
+
 // A poll can race a late ACK even after its queue registration was repaired.
 // Check the original binding on every poll; only rebuild a missing index.
 async function pendingWakeRegistration(store, session, record) {
@@ -289,7 +307,8 @@ async function pendingWakeRegistration(store, session, record) {
   const existing = session.queueActiveTurns?.[turnId];
   const payload = envelope?.payload;
   if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
-    || session.superMasterCompletedTurns?.[turnId] || wake.deliveredAt || existing?.deliveredAt
+    || session.superMasterCompletedTurns?.[turnId] || session.superMasterLease?.expiresAt > Date.now()
+    || wake.deliveredAt || existing?.deliveredAt
     || (existing && existing.hostId !== hostId)
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
     || envelope.sessionId !== sessionId || envelope.turnId !== turnId
@@ -362,6 +381,9 @@ async function filterQueuePendingTurns(store, records) {
           currentRef?.memberId || record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope, liveVerifier)
           && (!steeredBy || await resolveQueueMember(store, steeredBy, current, record.hostId, record.envelope));
         if (restored) {
+          if (permitted && await findWakeReceipt(store, record.sessionId, record.turnId, record.envelope.payload.sourceMessageId)) {
+            return { abort: true, result: 'stale' };
+          }
           const pending = await store.getPendingTurn(record.hostId, record.turnId);
           if (!isDeepStrictEqual(pending, record)) return { abort: true, result: 'stale' };
         }
@@ -716,22 +738,38 @@ async function recoverHostQueues(store, hostId, {
             });
           }
         }
-        for (const [turnId] of activeForHost) {
-          const pending = await store.getPendingTurn(hostId, turnId);
-          if (pending) await filterQueuePendingTurns(store, [pending]);
-        }
         const trackedTurns = new Set(activeForHost.map(([id]) => id));
         for (const id of wakes) {
           const wake = session.superMasterActiveTurns[id];
           if (wake?.hostId === hostId && wake.runnerEpoch === runnerEpoch(session)) trackedTurns.add(id);
         }
+        for (const turnId of trackedTurns) {
+          const wake = session.superMasterActiveTurns?.[turnId];
+          if (wake?.pendingAckDigest && wake.hostId === hostId && wake.runnerEpoch === runnerEpoch(session)) {
+            // A crash between recording an ACK and deleting its row must not
+            // block a checkpoint until TTL, or remove a replacement delivery.
+            await store.ackPendingTurn(hostId, turnId, { expectedDigest: wake.pendingAckDigest });
+          } else if (session.queueActiveTurns?.[turnId]?.hostId === hostId) {
+            const pending = await store.getPendingTurn(hostId, turnId);
+            if (pending) await filterQueuePendingTurns(store, [pending]);
+          }
+        }
         const messages = trackedTurns.size ? await store.listMessages(session.sessionId, 500) : [];
         const workOrderExecution = Boolean(session.workOrderId && session.workOrderRoomId);
         const receipts = new Map(messages
-          .filter((m) => m.workOrderWait !== true && (m.role === 'assistant' || m.role === 'system')
+          .filter((m) => isQueueReceipt(m)
             && !(wakes.has(m.turnId) && m.messageId === session.superMasterActiveTurns[m.turnId].sourceMessageId)
             && (!workOrderExecution || isTerminalExecutionReceipt(m)))
           .map((m) => [m.turnId, m]));
+        if (messages.length === 500 && interactive) {
+          for (const turnId of trackedTurns) {
+            const sourceId = session.superMasterActiveTurns?.[turnId]?.sourceMessageId;
+            if (!sourceId || !isBackgroundWake(turnId) || receipts.has(turnId)
+              || messages.some((m) => m.messageId === sourceId)) continue;
+            const receipt = await findWakeReceipt(store, session.sessionId, turnId, sourceId);
+            if (receipt) receipts.set(turnId, receipt);
+          }
+        }
         if (workOrderExecution) {
           for (const [turnId] of activeForHost) {
             const canonical = await getMainReceipt(store, session.sessionId, turnId);
