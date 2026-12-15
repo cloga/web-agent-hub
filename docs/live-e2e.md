@@ -13,6 +13,14 @@
 
 No production trigger or dashboard is installed by Part 1. A local fixture passing, a successful PubSub send, or a missing historical declaration is **not** a live pass. An exempt change does not acquire a synthetic probe receipt.
 
+## Missing merge callbacks
+
+For [unified pre-merge orders](https://github.com/cloga/web-agent-hub/issues/251), the existing minute sweep checks an expired merge lease or `MERGE_UNCONFIRMED` result without waiting for the original DSH or Copilot host to reconnect. Managed SWA still needs an authenticated heartbeat from a host. The sweep only [reads the PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request); it never sends another merge command. A registered `pr_merged` follow-up for that PR waits for confirmation instead of using a model to poll.
+
+Use `get_task_status` with the original work-order ID to inspect `mergeState.reconciliation`. The Hub reserves at most three reads, one and then two minutes apart, within 15 minutes of the first claim. Restarts do not reset the budget. Unknown evidence leaves the order in flight with an owner, reason and next check. At exhaustion the next action is `inspect_merge_evidence`, not another write. A matching late host receipt can still settle the order.
+
+Only a non-draft merged PR matching the repository, PR number, reviewed head and dispatch window, with a full merge commit SHA, can settle the read-back. The Hub rechecks access, delivery generation, CI, review and applicable head-bound approval. As in [Symphony's reconciliation loop](https://github.com/openai/symphony/blob/main/SPEC.md#85-active-run-reconciliation) and [Argo's inconclusive analysis](https://argo-rollouts.readthedocs.io/en/latest/features/analysis/#inconclusive-runs), a failed read is not evidence of execution failure. Confirmation records `merged` and retains the declared probe track; deployment, host rollout and live acceptance still require separate evidence.
+
 ## Declare the track at PR delivery
 
 Add `"live_e2e": { "track": "protocol_live" }` to the `pr_ready` JSON object, alongside `prNumber` and `headSha`. Choose the observation that can actually establish the feature works:

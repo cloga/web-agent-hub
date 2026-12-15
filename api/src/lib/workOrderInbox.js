@@ -25,8 +25,20 @@ function isWorkOrderActive(order) {
     || (order.appends || []).some((append) => ['queued', 'running'].includes(append.status));
 }
 
+function hasPendingMergeReceipt(order) {
+  const merge = order.mergeState;
+  return order.verificationStrategy === 'hub_unified_premerge'
+    && (merge?.status === 'merging' || merge?.status === 'inconclusive'
+      || (merge?.status === 'failed' && merge.code === 'MERGE_UNCONFIRMED'))
+    && order.status === 'completed' && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt
+    && !order.pendingHumanApproval && !order.pendingApproval
+    && (!merge.verificationRunId || merge.verificationRunId === order.verificationRunId)
+    && (order.verificationStatus === 'verified' || (order.verificationStatus === 'escalated'
+      && order.escalationMeta?.blockerCategory === 'l3_human_approval' && Boolean(order.humanApprovedAt)));
+}
+
 function hasLiveWork(order) {
-  return isWorkOrderActive(order) || order.verificationReworkPending === true
+  return isWorkOrderActive(order) || hasPendingMergeReceipt(order) || order.verificationReworkPending === true
     || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
 }
@@ -447,6 +459,6 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, projectWorkOrderInbox, buildDecisionBrief,
-  hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
   failureReferenceTime, normalizeReleaseStatus,
 };

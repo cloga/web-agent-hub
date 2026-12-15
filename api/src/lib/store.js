@@ -769,6 +769,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
+    ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
     ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),
     ...(record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
     ...(record.verificationRunId ? { verificationRunId: record.verificationRunId } : {}),
@@ -794,6 +795,9 @@ function buildWorkOrderListSummary(record) {
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(record.mergeState ? { mergeState: {
+      status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+    } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
     ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),

@@ -13,7 +13,7 @@ const {
   FOLLOWUP_LEASE_MS,
   MAX_FOLLOWUP_WAKE_ATTEMPTS,
   isOrderStoppedOrSuperseded,
-  shouldDeferToLeadTriage,
+  shouldDeferFollowup,
   evaluateAuthoritativeTrigger,
   markFollowupWakePending,
   disposeWorkOrderFollowup,
@@ -288,7 +288,7 @@ async function dispatchBatchBucket({
     const claim = await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => {
       const h = cur.followupHook;
       if (!h || h.status !== FOLLOWUP_STATUSES.WAKE_PENDING
-        || isOrderStoppedOrSuperseded(cur) || shouldDeferToLeadTriage(cur, nowMs)
+        || isOrderStoppedOrSuperseded(cur) || shouldDeferFollowup(cur, nowMs)
         || Number(h.wakeLeaseUntil || 0) > nowMs || Number(h.fallbackBackoffUntil || 0) > nowMs
         || Number(h.wakeAttempts || 0) >= maxAttempts) {
         return { abort: true };
@@ -488,7 +488,7 @@ async function flushCoalescedFollowupBatches({
       await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: 'work_order_stopped_or_superseded' });
       continue;
     }
-    if (shouldDeferToLeadTriage(order, nowMs)) continue;
+    if (shouldDeferFollowup(order, nowMs)) continue;
     if (hook.status === FOLLOWUP_STATUSES.REGISTERED) {
       const ev = evaluateAuthoritativeTrigger(order, hook, nowMs);
       if (!ev) continue;
@@ -564,7 +564,7 @@ async function detectAndRedeliverMissedFollowups({
   for (const order of orders) {
     const hook = order?.followupHook;
     if (!hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) continue;
-    if (shouldDeferToLeadTriage(order, nowMs)) continue;
+    if (shouldDeferFollowup(order, nowMs)) continue;
     scanned += 1;
 
     // Trusted PR merge transition after A already verified (no second terminal event on A)

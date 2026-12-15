@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
 const { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff } = require('./missedHandoffs');
+const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { batchScopeKeyOf } = require('./workOrderFollowupBatch');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
@@ -851,9 +852,13 @@ function createRoomBatchReconciler({
           failureMap.delete(failureKey);
           return;
         }
-        const next = wo.status === 'running'
-          ? await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap })
-          : wo;
+        let next = wo;
+        if (wo.status === 'running') {
+          next = await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap });
+        } else if (wo.mergeState) {
+          next = await reconcileMergeReceipt({ store, order: wo, nowMs, send: sendToGroup });
+          if (!next) return;
+        }
         checkDeadline();
         const runFollowupReconcile = async (targetOrder) => {
           if (targetOrder?.followupHook

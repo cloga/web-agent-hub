@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
+const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 
@@ -221,7 +221,7 @@ function summarizeWorkOrder(workOrder) {
 
 function isActiveWorkOrderForStatus(wo) {
   const status = String(wo.status || '').toLowerCase();
-  return !TERMINAL_STATUSES.has(status)
+  return !TERMINAL_STATUSES.has(status) || hasPendingMergeReceipt(wo)
     || (!wo.humanResolvedAt && status !== 'stopped' && (wo.verificationReworkPending === true
       || ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(wo.verificationStatus)))
     || (Array.isArray(wo.appends) && wo.appends.some(

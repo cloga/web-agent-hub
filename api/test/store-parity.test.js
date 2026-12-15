@@ -28,6 +28,7 @@ const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workO
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
+const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -351,6 +352,22 @@ test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, in
     const fromBlob = await store.getWorkOrder('room', 'evidence');
     assert.deepEqual(fromBlob.deliveryEvidence, original);
     assert.deepEqual(fromBlob.appends[0].deliveryEvidence, followup);
+  }
+});
+
+test('ledger projections keep a missing merge receipt in flight even when the order overflows to Blob', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    await store.createWorkOrder('room', {
+      workOrderId: 'merge', status: 'completed', verificationStatus: 'verified', verificationRunId: 'review',
+      verificationStrategy: 'hub_unified_premerge',
+      mergeState: { status: 'inconclusive', verificationRunId: 'review' },
+      appends: [{ content: 'x'.repeat(340_000), status: 'completed' }],
+    });
+    if (store instanceof AzureStorageStore) {
+      assert.ok((await store.sessionsTable.getEntity('wo_room', 'merge')).listSummaryJson);
+    }
+    const [projected] = await store.listWorkOrders('room', 1, { projection: 'summary' });
+    assert.equal(classifyWorkOrder(projected), 'in_flight');
   }
 });
 

@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { redact } = require('./anomalyInbox');
+const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const {
   LEAD_TRIAGE,
   LEAD_TRIAGE_ROLE,
@@ -165,6 +166,19 @@ function shouldDeferToLeadTriage(order, nowMs = Date.now()) {
   return Boolean(anchorMs && nowMs < anchorMs + FOLLOWUP_HANDBACK_GRACE_MS);
 }
 
+function mergeForHook(order, hook) {
+  const merge = order.mergeState;
+  const pre = hook?.precondition;
+  return merge && pre?.kind === 'pr_merged' && merge.repo === pre.repo && merge.prNumber === pre.prNumber
+    && normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo) === merge.repo
+    && (!merge.verificationRunId || merge.verificationRunId === order.verificationRunId) ? merge : null;
+}
+
+function shouldDeferFollowup(order, nowMs, hook = order.followupHook) {
+  return shouldDeferToLeadTriage(order, nowMs)
+    || (hasPendingMergeReceipt(order) && Boolean(mergeForHook(order, hook)));
+}
+
 function computeFallbackBackoffMs(attempts = 0) {
   const exp = Math.max(0, Number(attempts) || 0);
   return Math.min(FOLLOWUP_FALLBACK_BACKOFF_MAX_MS, FOLLOWUP_FALLBACK_BACKOFF_BASE_MS * (2 ** exp));
@@ -182,16 +196,27 @@ function isOrderTerminal(order) {
 function evaluateAuthoritativeTrigger(order, hook, nowMs = Date.now()) {
   if (!order || !hook || TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) return null;
   if (isOrderStoppedOrSuperseded(order)) return { cancel: true, reason: 'work_order_stopped_or_superseded' };
-  if (shouldDeferToLeadTriage(order, nowMs)) return null;
+  if (shouldDeferFollowup(order, nowMs, hook)) return null;
 
   const dk = deliveryKeyOf(order);
   if (order.verificationStatus === 'verified') {
     const runKey = order.verificationRunId || order.verifiedAt || dk;
     if (hook.precondition?.kind === 'pr_merged') {
-      const trusted = hasTrustedPrMergedEvidence(hook.prMergedEvidence || order.prMergedEvidence, hook.precondition);
+      const merge = mergeForHook(order, hook);
+      const release = order.releaseStatus?.merged;
+      const receipt = merge?.status === 'merged' && merge.reviewerVerified === true
+        && /^[0-9a-f]{40}$/i.test(merge.headSha) && /^[0-9a-f]{40}$/i.test(merge.mergeCommitSha)
+        && merge.headSha === order.headSha && merge.reviewedHeadSha === order.headSha
+        && release?.status === 'confirmed' && release.sha === merge.mergeCommitSha && release.prNumber === merge.prNumber
+        ? {
+          repo: merge.repo, prNumber: merge.prNumber, headSha: merge.headSha, state: 'merged', merged: true,
+          mergeCommitSha: merge.mergeCommitSha, mergedAt: merge.mergedAt,
+        } : null;
+      const trusted = hasTrustedPrMergedEvidence(receipt || hook.prMergedEvidence || order.prMergedEvidence, hook.precondition);
       return {
         trigger: trusted ? 'pr_merged_verified' : 'verified_pr_check',
         preconditionSatisfied: trusted,
+        ...(receipt && trusted ? { prMergedEvidence: receipt } : {}),
         blocked: false,
         eventKey: `verified:${runKey}:${dk}`,
       };
@@ -305,6 +330,7 @@ function buildInitialFollowupHook(order, spec, {
     base.wakeTrigger = immediate.trigger;
     base.wakeReason = immediate.reason || '';
     base.preconditionSatisfied = Boolean(immediate.preconditionSatisfied);
+    if (immediate.prMergedEvidence) base.prMergedEvidence = immediate.prMergedEvidence;
     base.auditTrail = appendAudit(base.auditTrail, {
       state: FOLLOWUP_STATUSES.WAKE_PENDING,
       at: nowIso,
@@ -682,6 +708,9 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
     if (shouldDeferToLeadTriage(latest, nowMs)) {
       return { abort: true, result: { triggered: false, deferredToTriage: true, followup: prev } };
     }
+    if (hasPendingMergeReceipt(latest) && mergeForHook(latest, prev)) {
+      return { abort: true, result: { triggered: false, deferredToMerge: true, followup: prev } };
+    }
     // A terminal hook already woken by settlement must not be rearmed by a later verdict.
     if (!isRecovery && isTerminalHook && (prev.wakeEventKey || prev.status === FOLLOWUP_STATUSES.ENQUEUED)) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
@@ -714,6 +743,7 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
     if (prev.status === FOLLOWUP_STATUSES.ENQUEUED && prev.wakeEventKey === effEventKey) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
     }
+    const mergeEvidence = evaluated?.prMergedEvidence || prMergedEvidence;
     const next = {
       ...prev,
       status: FOLLOWUP_STATUSES.WAKE_PENDING,
@@ -722,7 +752,7 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
       wakeTrigger: effTrigger,
       wakeReason: redact(reason || evaluated?.reason || '', 400),
       preconditionSatisfied: Boolean(evaluated?.preconditionSatisfied),
-      ...(prMergedEvidence ? { prMergedEvidence } : {}),
+      ...(mergeEvidence ? { prMergedEvidence: mergeEvidence } : {}),
       updatedAt: nowIso,
       auditTrail: appendAudit(prev.auditTrail, { state: FOLLOWUP_STATUSES.WAKE_PENDING, at: nowIso, reason: effTrigger }),
     };
@@ -791,7 +821,7 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
     if (!followupId || hook?.followupId !== followupId || hook.status !== FOLLOWUP_STATUSES.ENQUEUED
       || hook.wakeTurnId !== wakeTurnId || hook.wakeMessageId !== source.messageId
       || hook.wakeSessionId !== session.sessionId || hook.wakeHostId !== session.hostId
-      || isOrderStoppedOrSuperseded(order) || shouldDeferToLeadTriage(order, Date.now())) return false;
+      || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, Date.now())) return false;
     const owner = await resolveFollowupOwnerSession(store, order);
     if (owner?.sessionId !== session.sessionId || owner.hostId !== session.hostId
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
@@ -858,7 +888,7 @@ async function wakeWorkOrderFollowup({
   if (isOrderStoppedOrSuperseded(latest)) {
     return (await cancelWorkOrderFollowup(store, roomId, workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(latest, nowMs)) return latest;
+  if (shouldDeferFollowup(latest, nowMs)) return latest;
   if (Number(hook.fallbackBackoffUntil || 0) > nowMs) return latest;
 
   const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
@@ -886,7 +916,7 @@ async function wakeWorkOrderFollowup({
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
     const curHook = current.followupHook;
     if (!curHook || curHook.status !== FOLLOWUP_STATUSES.WAKE_PENDING
-      || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, nowMs)
+      || isOrderStoppedOrSuperseded(current) || shouldDeferFollowup(current, nowMs)
       || Number(curHook.wakeLeaseUntil || 0) > nowMs
       || Number(curHook.fallbackBackoffUntil || 0) > nowMs
       || Number(curHook.wakeAttempts || 0) >= maxAttempts) {
@@ -911,7 +941,7 @@ async function wakeWorkOrderFollowup({
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     const effectiveNowMs = nowMs + Math.max(0, Date.now() - leaseStartedAt);
-    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferToLeadTriage(current, effectiveNowMs)
+    if (!ownsLease(current) || isOrderStoppedOrSuperseded(current) || shouldDeferFollowup(current, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
@@ -1123,7 +1153,7 @@ async function reconcileWorkOrderFollowup({
   if (isOrderStoppedOrSuperseded(order)) {
     return (await cancelWorkOrderFollowup(store, order.roomId, order.workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
-  if (shouldDeferToLeadTriage(order, nowMs)) return order;
+  if (shouldDeferFollowup(order, nowMs)) return order;
 
   // Re-drive PR-merged follow-up when A already finished & verified while PR was Draft/OPEN,
   // and PR later transitions to MERGED with no second terminal event on A.
@@ -1259,6 +1289,7 @@ module.exports = {
   isOrderTerminal,
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
+  shouldDeferFollowup,
   evaluateAuthoritativeTrigger,
   buildInitialFollowupHook,
   registerWorkOrderFollowup,

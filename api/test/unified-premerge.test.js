@@ -5,6 +5,11 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { boundOperationCandidate, dispatchDeliveryContract, extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
+const { classifyWorkOrder, normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
+const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
+const { registerWorkOrderFollowup, markFollowupWakePending } = require('../src/lib/workOrderFollowup');
+const { sendToUser } = require('../src/lib/webPubSub');
+const { WireSocket, negotiateResponse } = require('./helpers/pubsub-wire');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -560,6 +565,289 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   });
   assert.equal(l3ExactSha.eligible, true);
   assert.equal(l3ExactSha.payload.approvedHeadSha, SHA_A);
+});
+
+async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2' } = {}) {
+  const env = { ...process.env };
+  t.after(() => { process.env = env; });
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const store = new storeModule.MemoryStore();
+  const start = Date.now();
+  const at = new Date(start).toISOString();
+  const order = makeUnifiedOrder({
+    riskTier, verificationStatus: 'verified',
+    ...(riskTier === 'L3' ? {
+      humanApprovedAt: at, approvedHeadSha: SHA_A, verificationStatus: 'escalated',
+      escalationMeta: { blockerCategory: 'l3_human_approval' }, escalationTier: 'needs_human_decision',
+    } : {}),
+  });
+  order.deliveryEvidence.live_e2e = { track: 'api_live' };
+  order.verificationPrecheck = verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() });
+  order.verificationHistory.push({
+    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, at, verificationRunId: order.verificationRunId,
+  });
+  const { roomId, workOrderId } = order;
+  const host = { ...makeCapableHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
+  await store.createSession({ sessionId: roomId, hostId: host.hostId, memberId: 'owner', isSuperMaster: true });
+  await store.upsertHost(host);
+  await store.createWorkOrder(roomId, order);
+  const commands = [];
+  let wire;
+  const sent = await verifier.dispatchHostPrMerge({
+    store, workOrder: order, hosts: [host], nowMs: start,
+    sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
+      wire = { url, options };
+      commands.push(JSON.parse(options.body));
+      return new Response(null, { status: 202 });
+    } }),
+  });
+  assert.equal(sent.dispatched, true);
+  const due = Date.parse(sent.workOrder.mergeState.leaseUntil);
+  const pull = {
+    number: 145, html_url: order.deliveryEvidence.prUrl, base: { repo: { full_name: order.deliveryEvidence.repo } },
+    state: 'closed', draft: false, merged: true, head: { sha: SHA_A },
+    merged_at: new Date(start + 1000).toISOString(), merge_commit_sha: MERGE_SHA,
+  };
+  const reads = [];
+  const fixture = {
+    store, start, due, roomId, workOrderId, pull, commands, reads, wire,
+    observe: () => Response.json(pull),
+    read: () => store.getWorkOrder(roomId, workOrderId),
+    sweep: (now = due) => sessions.reconcileAllExpiredRoomBatches(store, now),
+    callback: (body) => verifier.recordHostPrMergeResult({
+      store, roomId, workOrderId, hostId: host.hostId, nowIso: at,
+      body: { requestId: sent.requestId, expectedHeadSha: SHA_A, ...body },
+    }),
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).origin === 'https://pubsub.example.test') {
+      const envelope = JSON.parse(options.body);
+      if (['work_order.merge_pr', 'turn.start'].includes(envelope.type)) commands.push(envelope);
+      return new Response(null, { status: 202 });
+    }
+    reads.push([url, options.method, options.redirect]);
+    return fixture.observe(options);
+  });
+  return fixture;
+}
+
+for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: the minute sweep recovers a lost merge receipt once, not a deployment`, async (t) => {
+    const f = await dispatchedMerge(t, { adapterType });
+    const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+    const callbacks = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test', hostId: 'host-a', hostToken: 'test-only', adapterType,
+      WebSocketImpl: WireSocket,
+      fetchImpl: async (url, options) => {
+        if (url.endsWith('/negotiate')) return negotiateResponse();
+        callbacks.push({ path: new URL(url).pathname, body: JSON.parse(options.body) });
+        return new Response(null, { status: 503 });
+      },
+      executeHostPrMergeImpl: async (payload) => ({
+        ok: true, merged: true, requestId: payload.requestId, expectedHeadSha: SHA_A, mergeCommitSha: MERGE_SHA,
+      }),
+    });
+    await bridge._connect();
+    await bridge.ws.deliver(f.wire.url, f.wire.options, 'host-a');
+    assert.equal(callbacks.length, 1);
+    assert.equal(callbacks[0].path, `/api/sessions/${f.roomId}/work-orders/${f.workOrderId}/merge-result`);
+    assert.equal(callbacks[0].body.merged, true);
+    for (let i = 0; i < 70; i++) {
+      await f.store.createWorkOrder(f.roomId, { workOrderId: `done_${i}`, status: 'completed', verificationStatus: 'verified' });
+    }
+    await f.sweep(f.due - 1);
+    assert.equal(f.reads.length, 0);
+    assert.equal(classifyWorkOrder(await f.read()), 'in_flight');
+    await Promise.all([f.sweep(), f.sweep()]);
+    await f.sweep(f.due + 60_000);
+    const saved = await f.read();
+    assert.deepEqual(f.reads, [['https://api.github.com/repos/cloga/web-agent-hub/pulls/145', 'GET', 'manual']]);
+    assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr']);
+    assert.equal(saved.mergeState.status, 'merged');
+    assert.equal(saved.mergeState.mergedAt, f.pull.merged_at);
+    assert.equal(saved.mergeState.reconciliation.attempts, 1);
+    assert.equal(saved.mergeState.reconciliation.source, 'github_pull_request');
+    const release = normalizeReleaseStatus(saved);
+    assert.equal(release.merged.sha, MERGE_SHA);
+    assert.equal(release.merged.status, 'confirmed');
+    assert.equal(release.stage, 'merged');
+    assert.equal(release.probeTrack, 'api_live');
+    assert.equal(release.liveVerified, false);
+    assert.equal(release.deployed.status, 'unconfirmed');
+    assert.equal(release.hostUpdated.status, 'unconfirmed');
+    assert.equal(classifyWorkOrder(saved), 'completed_digest');
+    const dependent = { dependsOn: [{ kind: 'pr_merged', repo: saved.mergeState.repo, prNumber: 145 }] };
+    assert.equal((await evaluateWorkOrderDependencies(dependent, { roomOrders: [saved] })).state, 'ready');
+    await f.callback({ ok: false, code: 'MERGE_UNCONFIRMED' });
+    assert.deepEqual((await f.read()).mergeState, saved.mergeState);
+  });
+}
+
+test('unconfirmed merge reads are bounded across restart and retain an owned unresolved action', async (t) => {
+  const f = await dispatchedMerge(t);
+  await f.callback({ ok: false, merged: false, code: 'MERGE_UNCONFIRMED' });
+  f.observe = () => new Response(null, { status: 403 });
+  await f.sweep(f.start);
+  const first = await f.read();
+  assert.equal(first.mergeState.status, 'inconclusive');
+  assert.equal(first.mergeState.reconciliation.ownerSessionId, f.roomId);
+  assert.equal(first.mergeState.reconciliation.attempts, 1);
+  assert.equal(first.mergeState.reconciliation.reason, 'github_unavailable');
+  assert.equal(verifier.planHostPrMerge(first, { nowMs: f.due }).eligible, false);
+  const cold = new storeModule.MemoryStore();
+  await cold.createSession(await f.store.getSession(f.roomId));
+  await cold.createWorkOrder(f.roomId, first);
+  const read = () => cold.getWorkOrder(f.roomId, f.workOrderId);
+  const next = Date.parse(first.mergeState.reconciliation.nextCheckAt);
+  await sessions.reconcileAllExpiredRoomBatches(cold, next - 1);
+  assert.equal(f.reads.length, 1);
+  f.observe = () => Response.json({ ...f.pull, merged: false, state: 'open' });
+  await sessions.reconcileAllExpiredRoomBatches(cold, next);
+  const second = (await read()).mergeState.reconciliation;
+  assert.equal(second.deadlineAt, first.mergeState.reconciliation.deadlineAt);
+  assert.equal(second.attempts, 2);
+  await sessions.reconcileAllExpiredRoomBatches(cold, Date.parse(second.nextCheckAt));
+  await sessions.reconcileAllExpiredRoomBatches(cold, next + 3600_000);
+  const saved = await read();
+  assert.equal(f.reads.length, 3);
+  assert.equal(saved.mergeState.status, 'inconclusive');
+  assert.ok(saved.mergeState.reconciliation.exhaustedAt);
+  assert.equal(saved.mergeState.reconciliation.nextAction, 'inspect_merge_evidence');
+  assert.equal(saved.mergeState.reconciliation.nextCheckAt, '');
+  assert.equal(saved.releaseStatus?.merged, undefined);
+  assert.equal(saved.verificationAttempts, 0);
+  assert.equal(workOrders.isActiveWorkOrderForStatus(saved), true);
+  assert.equal(classifyWorkOrder(saved), 'in_flight');
+  assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr']);
+});
+
+test('a read failure can converge on the next check, but a missed deadline never reopens the window', async (t) => {
+  for (const late of [false, true]) await t.test(late ? 'deadline' : 'recovered', async (t) => {
+    const f = await dispatchedMerge(t, { riskTier: 'L3' });
+    f.observe = () => { throw new TypeError('Network unavailable'); };
+    await f.sweep();
+    const check = (await f.read()).mergeState.reconciliation;
+    f.observe = () => Response.json(f.pull);
+    await f.sweep(Date.parse(late ? check.deadlineAt : check.nextCheckAt));
+    const saved = await f.read();
+    assert.equal(f.reads.length, late ? 1 : 2);
+    assert.equal(saved.mergeState.status, late ? 'inconclusive' : 'merged');
+    assert.equal(Boolean(saved.mergeState.reconciliation.exhaustedAt), late);
+    assert.equal(saved.approvedHeadSha, SHA_A);
+    assert.equal(saved.verificationAttempts, 0);
+    assert.equal(f.commands.length, 1);
+  });
+});
+
+test('a replacement review of the same head does not inherit a late merge callback', async (t) => {
+  const f = await dispatchedMerge(t);
+  const prior = await f.read();
+  const { workOrder } = await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({ patch: {
+    verificationRunId: 'replacement', mergeState: null,
+    verificationHistory: [{ ...prior.verificationHistory.at(-1), verificationRunId: 'replacement' }],
+  } }));
+  const next = await verifier.dispatchHostPrMerge({
+    store: f.store, workOrder, hosts: [makeCapableHost('host-a')], sendToUser: async () => ({ sent: true }),
+  });
+  assert.equal(next.dispatched, true);
+  const stale = await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA });
+  assert.equal(stale.code, 'STALE_MERGE_REQUEST');
+  assert.deepEqual((await f.read()).mergeState, next.workOrder.mergeState);
+});
+
+test('pre-upgrade unconfirmed merges require the original isolated review and current access before any read', async (t) => {
+  for (const scenario of ['valid', 'missing review', 'wrong run', 'rebound room', 'revoked', 'unapproved', 'no CI']) {
+    await t.test(scenario, async (t) => {
+      const f = await dispatchedMerge(t, { riskTier: 'L3' });
+      await f.store.mutateWorkOrder(f.roomId, f.workOrderId, (order) => {
+        const { verificationRunId, deliveryKey, ...legacy } = order.mergeState;
+        return { patch: {
+          mergeState: { ...legacy, requestId: `merge_${f.workOrderId}_${SHA_A.slice(0, 12)}`,
+            status: 'failed', code: 'MERGE_UNCONFIRMED', leaseUntil: '' },
+          ...({
+            'missing review': { verificationHistory: [] },
+            'wrong run': { verificationRunId: 'newer' },
+            unapproved: { approvedHeadSha: SHA_B },
+            'no CI': { verificationPrecheck: { ...order.verificationPrecheck, githubVerification: null } },
+          }[scenario]),
+        } };
+      });
+      if (scenario === 'rebound room') await f.store.updateSession(f.roomId, { projectRepo: { repo: 'other/repo' } });
+      if (scenario === 'revoked') process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'other', role: 'owner' }]);
+      await f.sweep();
+      assert.equal(f.reads.length, scenario === 'valid' ? 1 : 0);
+      assert.equal((await f.read()).releaseStatus?.merged?.sha, scenario === 'valid' ? MERGE_SHA : undefined);
+      assert.equal(f.commands.length, 1);
+    });
+  }
+});
+
+test('only a complete GitHub record for the dispatched repository, PR, head and time can confirm a merge', async (t) => {
+  for (const [label, change] of [
+    ['different base repository', { base: { repo: { full_name: 'elsewhere/repo' } } }],
+    ['different PR', { number: 146 }], ['wrong URL', { html_url: 'https://github.com/elsewhere/repo/pull/145' }],
+    ['different head', { head: { sha: SHA_B } }], ['draft', { draft: true }],
+    ['no merge SHA', { merge_commit_sha: null }], ['test merge on an open PR', { state: 'open', merged: false }],
+    ['predates dispatch', { merged_at: '2000-01-01T00:00:00Z' }], ['future', { merged_at: '2099-01-01T00:00:00Z' }],
+  ]) {
+    await t.test(label, async (t) => {
+      const f = await dispatchedMerge(t);
+      f.observe = () => Response.json({ ...f.pull, ...change });
+      await f.sweep();
+      assert.equal(f.reads.length, 1);
+      const saved = await f.read();
+      assert.equal(saved.mergeState.status, 'inconclusive');
+      assert.equal(saved.releaseStatus?.merged, undefined);
+      assert.equal(f.commands.length, 1);
+    });
+  }
+});
+
+test('an in-flight merge read cannot overtake a callback, stop, new delivery, ACL change or L3 withdrawal', async (t) => {
+  for (const scenario of ['callback', 'stop', 'run', 'append', 'ACL', 'L3']) {
+    await t.test(scenario, async (t) => {
+      const f = await dispatchedMerge(t, { riskTier: 'L3' });
+      f.observe = async () => {
+        if (scenario === 'callback') await f.callback({ ok: true, merged: true, mergeCommitSha: SHA_B });
+        else if (scenario === 'ACL') process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'other', role: 'owner' }]);
+        else await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({
+          patch: {
+            stop: { stoppedAt: new Date().toISOString() }, run: { verificationRunId: 'replacement' },
+            append: { appends: [{ appendId: 'changed', status: 'completed' }] }, L3: { approvedHeadSha: '' },
+          }[scenario],
+        }));
+        return Response.json(f.pull);
+      };
+      await f.sweep();
+      assert.equal(f.reads.length, 1);
+      const saved = await f.read();
+      assert.equal(saved.releaseStatus?.merged?.sha, scenario === 'callback' ? SHA_B : undefined);
+      assert.equal(f.commands.length, 1);
+    });
+  }
+});
+
+test('a registered same-PR follow-up waits for the receipt, not a model merge check', async (t) => {
+  const f = await dispatchedMerge(t);
+  await registerWorkOrderFollowup(f.store, f.roomId, f.workOrderId, {
+    precondition: { kind: 'pr_merged', repo: 'cloga/web-agent-hub', prNumber: 145 },
+    nextGoal: 'Check the next deployment', ownerMemberId: 'owner', ownerSuperMasterSessionId: f.roomId,
+    wakeOnTerminal: true,
+  });
+  const early = await markFollowupWakePending(f.store, f.roomId, f.workOrderId);
+  assert.equal(early.triggered, false);
+  await f.sweep();
+  const saved = await f.read();
+  assert.equal(saved.followupHook.preconditionSatisfied, true);
+  assert.equal(saved.followupHook.wakeTrigger, 'pr_merged_verified');
+  assert.equal(saved.followupHook.prMergedEvidence.mergeCommitSha, MERGE_SHA);
+  assert.equal(f.commands.length, 1, 'the registered batch still observes its coalescing window');
+  await f.sweep(f.due + 60_000);
+  await f.sweep(f.due + 61_000);
+  assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr', 'turn.start']);
+  assert.equal((await f.read()).followupHook.wakeAttempts, 1);
 });
 
 test('recordHostPrMergeResult invalidates L3 approval on STALE_HEAD and rejects unconfirmed merge', async () => {
