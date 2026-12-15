@@ -590,6 +590,8 @@ function stalledVerifiedMerge(order, mergeOrders, nowMs) {
     || hasPendingMergeReceipt(order)) return null;
   const pr = boundWorkOrderPr(order);
   if (!pr) return null;
+  const receipt = order.verificationPrecheck?.githubMergeReceipt;
+  if (receipt?.repo === pr.repo && receipt.prNumber === pr.prNumber && receipt.headSha === pr.headSha) return null;
   const owners = mergeOrders.get(`${pr.repo}#${pr.prNumber}`);
   if (owners && (!pr.headSha || owners.has(pr.headSha))) return null;
   return { roomId: order.roomId, workOrderId: order.workOrderId, repo: pr.repo, prNumber: pr.prNumber, lagMs: ageMs };

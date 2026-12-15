@@ -20,6 +20,8 @@ const FAILED_CHECK_CONCLUSIONS = ['failure', 'timed_out', 'startup_failure', 'ac
 const commitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
 const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const matchesUrl = (value, expected) => typeof value === 'string' && value.toLowerCase() === expected;
+const hasCompleteMergeReceipt = (pr) => commitSha(pr.merge_commit_sha) && !/^0+$/.test(pr.merge_commit_sha)
+  && date(pr.merged_at);
 
 function unknownPullRequest(number) {
   return {
@@ -118,7 +120,15 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     const reviewable = (pr.state === 'open' || (allowMerged && pr.state === 'closed' && pr.merged === true)) && pr.draft === false;
     if (pr.head?.sha !== headSha || !reviewable) return { status: 'changed' };
     const base = pullRequestBase(pr);
-    return base ? { status: 'confirmed', base } : { status: 'unavailable' };
+    if (!base) return { status: 'unavailable' };
+    const merged = pr.state === 'closed' && pr.merged === true
+      && hasCompleteMergeReceipt(pr) && Date.parse(pr.merged_at) <= Date.now();
+    return {
+      status: 'confirmed', base,
+      ...(merged ? { githubMergeReceipt: {
+        repo, prNumber, headSha, mergeCommitSha: pr.merge_commit_sha, mergedAt: pr.merged_at,
+      } } : {}),
+    };
   }
 
   async function readCompare(baseSha, headSha, limit) {
@@ -166,7 +176,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     if (expectedBaseRef && pr.base?.ref !== expectedBaseRef) return { reason: 'base_mismatch' };
     // GitHub can return a test merge SHA for an open PR. It is not a receipt.
     if (pr.state !== 'closed' || pr.merged !== true || pr.draft !== false) return { reason: 'merge_not_confirmed' };
-    if (!commitSha(pr.merge_commit_sha) || /^0+$/.test(pr.merge_commit_sha) || !date(pr.merged_at)) {
+    if (!hasCompleteMergeReceipt(pr)) {
       return { reason: 'incomplete_merge' };
     }
     const mergedAt = Date.parse(pr.merged_at);
