@@ -67,6 +67,19 @@ function reclaim(slot, now, staleMs, log) {
   }
 }
 
+async function retryWindowsSlotAccess(operation, syscall, pollMs, signal) {
+  for (let retries = 3; ; retries -= 1) {
+    try {
+      return operation();
+    } catch (error) {
+      // Windows can deny access while another process deletes the slot or its owner file.
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code) ||
+          error.syscall !== syscall || retries === 0) throw error;
+      await sleep(Math.min(pollMs, 50), undefined, { signal });
+    }
+  }
+}
+
 export async function acquireLocalCiLock({
   env = process.env, args = process.argv.slice(2), cwd = process.cwd(),
   pool, lockDir = pool === 'fast' ? FAST_LOCK_DIR : DEFAULT_LOCK_DIR,
@@ -96,20 +109,10 @@ export async function acquireLocalCiLock({
     for (let index = 0; index < slots; index += 1) {
       const slot = path.join(lockDir, `slot-${index}`);
       try {
-        fs.mkdirSync(slot);
+        await retryWindowsSlotAccess(() => fs.mkdirSync(slot), 'mkdir', pollMs, signal);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        for (let retries = 3; ; retries -= 1) {
-          try {
-            reclaim(slot, Date.now(), staleMs, report);
-            break;
-          } catch (error) {
-            // Windows can deny an owner open while another process unlinks it.
-            if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code) ||
-                error.syscall !== 'open' || retries === 0) throw error;
-            await sleep(Math.min(pollMs, 50), undefined, { signal });
-          }
-        }
+        await retryWindowsSlotAccess(() => reclaim(slot, Date.now(), staleMs, report), 'open', pollMs, signal);
         continue;
       }
       const owner = `owner-${randomUUID()}.json`;
