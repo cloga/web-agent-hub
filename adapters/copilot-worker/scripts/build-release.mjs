@@ -65,6 +65,8 @@ function getGitCommit(repoRoot) {
 export function buildCopilotWorkerRelease({
   repoRoot = REPO_ROOT,
   outDir = DEFAULT_OUT_DIR,
+  commit: commitOverride,
+  builtAt: builtAtOverride,
 } = {}) {
   const pkgPath = path.join(repoRoot, 'adapters', 'copilot-worker', 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -79,13 +81,14 @@ export function buildCopilotWorkerRelease({
     files[rel] = fs.readFileSync(abs, 'utf8');
   }
 
-  const builtAt = new Date().toISOString();
-  const commit = getGitCommit(repoRoot);
+  const builtAt = builtAtOverride !== undefined ? String(builtAtOverride) : new Date().toISOString();
+  const commit = commitOverride !== undefined ? String(commitOverride) : getGitCommit(repoRoot);
+  // Keep bundle.bin strictly content-deterministic: commit and builtAt stay in
+  // manifest.json so API/web-only or repeated deploys do not churn bundle sha256
+  // and trigger false supervisor by-turn drain restarts on hosts.
   const bundlePayload = {
     format: 'web-agent-hub-copilot-worker-bundle-v1',
     version,
-    commit,
-    builtAt,
     entry: 'adapters/copilot-worker/src/index.mjs',
     supervisorEntry: 'adapters/copilot-worker/src/supervisor.mjs',
     files,
@@ -94,6 +97,7 @@ export function buildCopilotWorkerRelease({
   const jsonBuffer = Buffer.from(JSON.stringify(bundlePayload), 'utf8');
   const uncompressedSha256 = crypto.createHash('sha256').update(jsonBuffer).digest('hex');
   const gzBuffer = zlib.gzipSync(jsonBuffer, { level: 9 });
+  if (gzBuffer.length >= 10) gzBuffer[9] = 0x03; // Canonical RFC 1952 OS byte for cross-OS determinism
   const sha256 = crypto.createHash('sha256').update(gzBuffer).digest('hex');
 
   fs.mkdirSync(outDir, { recursive: true });

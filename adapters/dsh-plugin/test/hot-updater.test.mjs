@@ -127,6 +127,62 @@ test('buildDshPluginRelease & verifyAndExtractDshBundle: builds valid bundle and
   }
 });
 
+test('buildDshPluginRelease: deterministic bundle.bin keeps sha256 stable across commit/builtAt changes while preserving manifest commit fallback', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rel-det-'));
+  const out1 = path.join(tmpDir, 'out1');
+  const out2 = path.join(tmpDir, 'out2');
+  const extractDir = path.join(tmpDir, 'extracted');
+  try {
+    const manifest1 = buildDshPluginRelease({
+      outDir: out1,
+      commit: 'aaaaaaaaaaaa',
+      builtAt: '2026-12-16T00:00:00.000Z',
+    });
+    const manifest2 = buildDshPluginRelease({
+      outDir: out2,
+      commit: 'bbbbbbbbbbbb',
+      builtAt: '2026-12-16T00:30:00.000Z',
+    });
+
+    assert.equal(manifest1.commit, 'aaaaaaaaaaaa');
+    assert.equal(manifest2.commit, 'bbbbbbbbbbbb');
+    assert.equal(manifest1.sha256, manifest2.sha256);
+    assert.equal(manifest1.uncompressedSha256, manifest2.uncompressedSha256);
+
+    const gz1 = fs.readFileSync(path.join(out1, 'bundle.bin'));
+    const gz2 = fs.readFileSync(path.join(out2, 'bundle.bin'));
+    assert.equal(gz1.equals(gz2), true, 'DSH bundle.bin must be byte-for-byte identical for unchanged sources');
+    assert.equal(gz1[9], 0x03, 'gzip header OS byte must be canonicalized');
+
+    const bundle = JSON.parse(zlib.gunzipSync(gz1).toString('utf8'));
+    assert.equal(Object.hasOwn(bundle, 'builtAt'), false);
+    assert.equal(Object.hasOwn(bundle, 'commit'), false);
+
+    const extracted = verifyAndExtractDshBundle(gz2, manifest2, extractDir);
+    assert.equal(extracted.commit, 'bbbbbbbbbbbb', 'verifyAndExtractDshBundle should fall back to manifest.commit');
+
+    // Negative check: mutating any packaged DSH source file must change both hashes
+    const repoCopy = path.join(tmpDir, 'repo-copy');
+    const out3 = path.join(tmpDir, 'out3');
+    for (const rel of Object.keys(bundle.files)) {
+      const dest = path.join(repoCopy, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, bundle.files[rel], 'utf8');
+    }
+    fs.appendFileSync(path.join(repoCopy, 'adapters/dsh-plugin/src/runtime.mjs'), '\n// content change\n', 'utf8');
+    const manifest3 = buildDshPluginRelease({
+      repoRoot: repoCopy,
+      outDir: out3,
+      commit: 'aaaaaaaaaaaa',
+      builtAt: '2026-12-16T00:00:00.000Z',
+    });
+    assert.notEqual(manifest3.sha256, manifest1.sha256);
+    assert.notEqual(manifest3.uncompressedSha256, manifest1.uncompressedSha256);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('DshHotUpdater: defers hot-swap while busy, swaps automatically on idle with zero listener leaks, and preserves session bindings', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-busy-'));
   const ctx = createTrackingCtx();
