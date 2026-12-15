@@ -59,6 +59,17 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
     await t.test(scenario, async (t) => {
       const store = new MemoryStore();
       const append = scenario === 'append green';
+      const readRepoKey = 'HUB_GITHUB_PREMERGE_READ_REPO';
+      const readTokenKey = 'HUB_GITHUB_PREMERGE_READ_TOKEN';
+      const priorEnv = { [readRepoKey]: process.env[readRepoKey], [readTokenKey]: process.env[readTokenKey] };
+      process.env[readRepoKey] = append ? repo : 'other/project';
+      process.env[readTokenKey] = 'fixture-read-only-token';
+      t.after(() => {
+        for (const [key, value] of Object.entries(priorEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      });
       const smSession = await store.createSession({ sessionId: 'owner-room', hostId: 'critic', memberId: 'owner' });
       await store.createSession({
         sessionId: 'execution', hostId: 'worker', memberId: 'owner', workOrderRoomId: smSession.sessionId, workOrderId: 'order',
@@ -85,6 +96,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
       t.mock.method(globalThis, 'fetch', async (url, options) => {
         assert.equal(options.method, 'GET');
         assert.equal(options.redirect, 'manual');
+        assert.equal(options.headers.Authorization, append ? 'Bearer fixture-read-only-token' : undefined);
         const path = String(url).slice(`https://api.github.com/repos/${repo}`.length);
         assert.ok(String(url).startsWith(`https://api.github.com/repos/${repo}/`));
         if (path === '/pulls/196') {

@@ -35,11 +35,14 @@ function createGitHubIssueReader(repo) {
   const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-  async function read(path) {
+  async function read(path, accessToken = '') {
     try {
       const response = await fetch(`${prefix}${path}`, {
         method: 'GET', redirect: 'manual', signal,
-        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        headers: {
+          Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
       });
       if (response.status === 404 || (response.status >= 300 && response.status < 400)) return { missing: true };
       if (!response.ok) return { unavailable: true };
@@ -69,9 +72,9 @@ function createGitHubIssueReader(repo) {
     } };
   }
 
-  async function getPullRequest(number) {
+  async function getPullRequest(number, accessToken = '') {
     const url = `${web}/pull/${number}`;
-    const { value, unavailable } = await read(`/pulls/${number}`);
+    const { value, unavailable } = await read(`/pulls/${number}`, accessToken);
     if (unavailable) return { unavailable: true };
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
@@ -84,13 +87,15 @@ function createGitHubIssueReader(repo) {
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
       return blocked('Invalid PR number or head SHA.');
     }
-    const { value: pr, unavailable } = await getPullRequest(prNumber);
-    if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable.' : 'PR was not found in the bound repository.');
+    const accessToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
+      ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+    const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
+    if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
     if (pr.head?.sha !== headSha) return blocked('GitHub PR head SHA does not match the delivery.');
 
     const { value: workflows, hasNext } = await read(
-      `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`,
+      `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`, accessToken,
     );
     if (hasNext || !Array.isArray(workflows?.workflow_runs) || workflows.total_count !== workflows.workflow_runs.length) {
       return blocked('GitHub CI workflow data is unavailable or incomplete.');
@@ -110,7 +115,7 @@ function createGitHubIssueReader(repo) {
       return blocked('The latest GitHub CI workflow run did not complete successfully.');
     }
 
-    const checks = await read(`/check-suites/${run.check_suite_id}/check-runs?per_page=100&filter=latest`);
+    const checks = await read(`/check-suites/${run.check_suite_id}/check-runs?per_page=100&filter=latest`, accessToken);
     const runs = checks.value?.check_runs;
     if (checks.hasNext || !Array.isArray(runs) || checks.value.total_count !== runs.length) {
       return blocked('GitHub CI check runs are unavailable or incomplete.');
@@ -124,7 +129,7 @@ function createGitHubIssueReader(repo) {
       }
       requiredRuns.push({ name, headSha, status: matches[0].status, conclusion: matches[0].conclusion });
     }
-    const { value: current } = await getPullRequest(prNumber);
+    const { value: current } = await getPullRequest(prNumber, accessToken);
     if (current?.head?.sha !== headSha || current.state !== 'open' || current.draft !== false) {
       return blocked('GitHub PR changed or became unavailable while verifying CI.');
     }

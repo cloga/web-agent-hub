@@ -385,8 +385,11 @@ supply PR-ready evidence.
 The reply identifies a candidate, not a CI result. Before pre-merge review the
 Hub independently reads GitHub for the bound repository and verifies an open,
 non-draft PR at the exact head SHA and all five required GitHub Actions checks
-from its `CI` pull-request run as completed/success. Repositories or CI records
-not readable by the Hub's public GitHub reader fail closed.
+from its `CI` pull-request run as completed/success. Unavailable PR or CI data
+fails closed. To avoid anonymous rate limits or read a private repository,
+configure `HUB_GITHUB_PREMERGE_READ_REPO` (`owner/repo`) and
+`HUB_GITHUB_PREMERGE_READ_TOKEN` (a repository-scoped token with read-only
+Pull Requests, Actions and Checks permissions) in the Hub service environment.
 
 ### Super Master escalation and self-healing (2026-12-12)
 
