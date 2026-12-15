@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
@@ -25,6 +26,7 @@ function temporary(t) {
 }
 
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
+const execFileAsync = promisify(execFile);
 
 test('restricted tool policy admits code search and GitHub Actions queries only', () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
@@ -175,6 +177,8 @@ test('capability-pack gh helper overrides never persist in a real clone config',
     GIT_CONFIG_COUNT: String(count + 1),
     [`GIT_CONFIG_KEY_${count}`]: `url.${pathToFileURL(source).href}.insteadOf`,
     [`GIT_CONFIG_VALUE_${count}`]: 'https://github.com/example-owner/example-toolkit.git',
+    GIT_CONFIG_GLOBAL: path.join(dir, 'no-global-config'),
+    GIT_CONFIG_NOSYSTEM: '1',
   };
   for (const [key, value] of Object.entries(values)) {
     const previous = process.env[key];
@@ -188,7 +192,14 @@ test('capability-pack gh helper overrides never persist in a real clone config',
     workspaceDir: dir,
     homeDir: dir,
     packs: [{ repo: 'example-owner/example-toolkit' }],
+    timeoutMs: 60000,
     execGh: async () => ({ stdout: 'example-owner' }),
+    async execGit(args, { cwd, env }) {
+      // This fixture checks the persisted clone config, not the live HEAD probe deadline.
+      assert.ok(args[0] === 'rev-parse' || (args[0] === 'clone' && args.at(-2).startsWith('https:')));
+      const { stdout } = await execFileAsync(git, args, { cwd, env, timeout: 60000, windowsHide: true });
+      return stdout;
+    },
   });
   assert.equal(result.status, 'synced', result.error);
   const config = fs.readFileSync(path.join(dir, '.hub-capabilities', 'example-owner-example-toolkit', '.git', 'config'), 'utf8');
@@ -311,17 +322,30 @@ test('capability-pack commit refs retain shallow fetch fallback without retrying
 test('capability pack network Git leaves timers and IPC-style callbacks responsive', async (t) => {
   const dir = temporary(t);
   let requests = 0;
+  let timerRan = false;
+  let ipcRan = false;
+  const ipc = new EventEmitter();
   const server = createServer((_req, res) => {
     requests++;
-    setTimeout(() => { res.writeHead(503); res.end('offline'); }, 50);
+    // Keep Git waiting on the request until both callbacks have run.
+    ipc.once('status', () => {
+      ipcRan = true;
+      res.writeHead(503).end('offline');
+    });
+    setTimeout(() => {
+      timerRan = true;
+      setImmediate(() => ipc.emit('status'));
+    }, 0);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const port = server.address().port;
   const config = {
-    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_COUNT: '2',
     GIT_CONFIG_KEY_0: `url.http://127.0.0.1:${port}/.insteadOf`,
     GIT_CONFIG_VALUE_0: 'https://github.com/',
+    GIT_CONFIG_KEY_1: `url.http://127.0.0.1:${port}/.insteadOf`,
+    GIT_CONFIG_VALUE_1: 'git@github.com:',
     GIT_CONFIG_GLOBAL: path.join(dir, 'no-global-config'),
     GIT_CONFIG_NOSYSTEM: '1',
   };
@@ -333,21 +357,15 @@ test('capability pack network Git leaves timers and IPC-style callbacks responsi
       else process.env[key] = previous;
     });
   }
-  let timerRan = false;
-  let ipcRan = false;
-  const timer = setTimeout(() => { timerRan = true; }, 10);
-  t.after(() => clearTimeout(timer));
-  const ipc = new EventEmitter();
-  ipc.on('status', () => { ipcRan = true; });
-  setImmediate(() => ipc.emit('status'));
   const results = await syncCapabilityPacks({
     workspaceDir: dir,
+    homeDir: dir,
     packs: [{ repo: 'example/offline' }],
-    timeoutMs: 15000,
+    timeoutMs: 60000,
     execGh: unavailableGh,
   });
+  assert.ok(requests > 0, `exercise the production asynchronous Git network path (${results[0].errorCode})`);
   assert.ok(timerRan && ipcRan, 'network Git must yield before sync settles');
-  assert.ok(requests > 0, 'exercise the production asynchronous Git network path');
   assert.equal(results[0].status, 'degraded');
   assert.equal(results[0].staleCache, false);
   assert.ok(results[0].error);
@@ -360,7 +378,7 @@ test('workspace Git inspection yields and preserves synchronous injected mocks',
   execFileSync(git, ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'test'], { stdio: 'ignore' });
   let ipcRan = false;
   setImmediate(() => { ipcRan = true; });
-  const result = await inspectGitWorkspace(dir, { cacheTtlMs: 0 });
+  const result = await inspectGitWorkspace(dir, { cacheTtlMs: 0, timeoutMs: 15000 });
   assert.ok(ipcRan, 'production workspace inspection must yield to IPC callbacks');
   assert.ok(result.commit);
   const mocked = await inspectGitWorkspace(dir, {
@@ -461,6 +479,16 @@ test('workspace Git inspection reports only the effective push transport', async
     }
     const { dir, run } = fixtures.get(fixture);
     const settings = config.flatMap((value) => ['-c', value]);
+    const drivePushPath = /^remote\.origin\.pushurl=([a-z]:.*)$/i.exec(config[0] ?? '')?.[1];
+    let gitFailure;
+    const runProbe = (args) => {
+      try {
+        return run([...settings, ...args]);
+      } catch (error) {
+        gitFailure = `${args[2]} ${args[3] ?? ''}: ${error.code ?? error.status ?? error.signal}`;
+        throw error;
+      }
+    };
     const result = await inspectGitWorkspace(dir, {
       cacheTtlMs: 0,
       env: {}, probeSsh: async () => 'example',
@@ -473,7 +501,7 @@ test('workspace Git inspection reports only the effective push transport', async
           }
           if (realHead) {
             try {
-              return run([...settings, ...args]);
+              return runProbe(args);
             } catch (error) {
               if (typeof error.status === 'number') error.code = error.status;
               throw error;
@@ -483,6 +511,13 @@ test('workspace Git inspection reports only the effective push transport', async
         }
         if (args.includes('config') && args.includes('--get')) throw Object.assign(new Error('unset'), { code: 1 });
         if (!args.includes('remote') && !args.includes('--get-regexp')) return '';
+        if (drivePushPath) {
+          // Drive-path classification only needs Git's output framing; URL rewrites still use real Git.
+          if (args.includes('--get-regexp')) return `remote.origin.url\n${fetchUrl}\0remote.origin.pushurl\n${drivePushPath}\0`;
+          if (args.includes('--push')) return `${drivePushPath}\n`;
+          if (args.includes('get-url')) return `${fetchUrl}\n`;
+          return 'origin\n';
+        }
         if (args.includes('--null') && failure === 'config-timeout') {
           throw Object.assign(new Error('config probe timed out'), { code: 'ETIMEDOUT' });
         }
@@ -492,10 +527,10 @@ test('workspace Git inspection reports only the effective push transport', async
             throw Object.assign(new Error(privatePush), { code: failure === 'timeout' ? 'ETIMEDOUT' : 2 });
           }
         }
-        return run([...settings, ...args]);
+        return runProbe(args);
       },
     });
-    assert.equal(result?.pushTransport, expected, name);
+    assert.equal(result?.pushTransport, expected, gitFailure ? `${name} (Git ${gitFailure})` : name);
     if (health) {
       assert.equal(result.pushHealth, health, name);
       assert.equal(result.canGitPush, health === 'ok', name);
@@ -675,7 +710,7 @@ test('shared Git inspection and capability packs use explicit Git executable wit
   const previousPath = process.env[pathKey];
   process.env[pathKey] = '';
   try {
-    assert.ok((await inspectGitWorkspace(dir, { cacheTtlMs: 0 })).commit);
+    assert.ok((await inspectGitWorkspace(dir, { cacheTtlMs: 0, timeoutMs: 15000 })).commit);
     assert.ok((await inspectCapabilityPackDir(dir)).commit);
   } finally {
     process.env[pathKey] = previousPath;

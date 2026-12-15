@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
 import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains } from '../../shared/toolchains.mjs';
@@ -293,13 +293,27 @@ test('toolchains cache respects TTL, disabled caching, executor isolation and ex
   assert.equal(calls.length, count * 4);
 });
 
-test('background readiness never waits for process probes and becomes available to subsequent heartbeats', async (t) => {
+test('background readiness never waits for process probes and becomes available to subsequent heartbeats', { timeout: 60000 }, async (t) => {
   clearToolchainsCache();
   t.after(clearToolchainsCache);
-  assert.equal(getCachedHostToolchains(), null);
-  let value;
-  const deadline = Date.now() + 15000;
-  while (!(value = getCachedHostToolchains()) && Date.now() < deadline) await delay(25);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-background-readiness-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: home, PATH: home, TEMP: home, TMP: home,
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+  };
+  let probe;
+  const WorkerImpl = class extends Worker {
+    constructor(url, options) {
+      super(url, { ...options, env });
+      probe = this;
+    }
+  };
+  const ready = Promise.withResolvers();
+  assert.equal(getCachedHostToolchains(console, { onReady: ready.resolve, WorkerImpl }), null);
+  probe?.ref();
+  await ready.promise;
+  const value = getCachedHostToolchains();
   assert.ok(value, 'background worker must publish readiness without blocking the event loop');
   assert.match(value.node, /^\d+\.\d+$/);
   assert.ok(Buffer.byteLength(JSON.stringify(value)) < 768);
@@ -346,7 +360,7 @@ test('Playwright requires an executable matching the installed Chromium revision
   assert.deepEqual(probeHostToolchains(options).probes.playwrightBrowser, { ok: true });
   fs.writeFileSync(path.join(packageDir, 'package.json'), '{broken');
   assert.equal(probeHostToolchains(options).playwright, false);
-  assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/.test(binary)));
+  assert.ok(!calls.some(({ binary }) => /npx|npm|playwright/i.test(path.basename(binary))));
 });
 
 test('ghPrOwners records only successful sanitized accounts, independently of Git transport', () => {

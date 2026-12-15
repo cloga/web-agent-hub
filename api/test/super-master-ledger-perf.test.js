@@ -356,12 +356,18 @@ test('projectWorkOrderInbox O(N) successor indexing handles 700 orders with fail
       updatedAt: new Date(baseMs + i * 1000).toISOString(),
     });
   }
+  // Measure synchronous projection work, not time Windows spends scheduling parallel CI lanes.
+  const windows = process.platform === 'win32';
+  const cpuStart = process.cpuUsage();
   const t0 = performance.now();
   const projected = projectWorkOrderInbox(orders, Date.now());
-  const elapsedMs = performance.now() - t0;
+  const wallMs = performance.now() - t0;
+  const { user, system } = process.cpuUsage(cpuStart);
+  const elapsedMs = windows ? (user + system) / 1000 : wallMs;
   assert.equal(projected.length, 700);
   assert.equal(projected.filter((o) => o.autoArchivedReason === 'superseded').length, 450);
-  assert.ok(elapsedMs < 1000, `expected O(N) projection <1000ms for 700 orders, got ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(elapsedMs < 1000,
+    `expected O(N) projection <1000ms ${windows ? 'CPU' : 'wall time'} for 700 orders, got ${elapsedMs.toFixed(1)}ms`);
 });
 
 test('bulk-resolve scope=stale returns accurate candidate/limit/excluded feedback for zero, small, >100, and needs_decision sets', async () => {

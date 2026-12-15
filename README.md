@@ -80,7 +80,10 @@ npm run verify:fast
 
 Fast verification uses Git changes to select checks and strips inherited
 `COPILOT_WORKER_*` variables. It targets feedback within 60 seconds, without
-running Playwright or other real-browser suites. Use `npm run verify:fast -- --dry-run`
+running Playwright or other real-browser suites. Non-browser fast verification
+runs independent stages in parallel, including on Windows. Set
+`HUB_LOCAL_CI_SERIAL=1` only to diagnose differences from a serial run.
+Use `npm run verify:fast -- --dry-run`
 to inspect the plan; `--base <ref>` overrides the change baseline and `--files <csv>`
 supplies explicit repository-relative paths. Without a trusted main baseline,
 fast mode runs all non-browser core checks; pass `--base HEAD~1` explicitly to

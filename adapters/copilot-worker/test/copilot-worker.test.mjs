@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 
 import { extractToolDetail, sanitizeRelayText, stripSystemInjections } from '../src/sanitize.mjs';
 import { DEFAULT_COPILOT_MODELS, normalizeModelId, serializeModelList } from '../src/models.mjs';
@@ -1339,7 +1341,7 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
     // 2. Transparently decompressed bundle verifies via uncompressedSha256 and updates cleanly
     bundleMode = 'decompressed';
     const decompRes = await supervisor.checkForUpdate({ force: true });
-    assert.equal(decompRes.status, 'updated');
+    assert.equal(decompRes.status, 'updated', decompRes.reason);
     assert.equal(decompRes.mode, 'http');
     assert.equal(spawnedEntries.length, 2);
     assert.ok(spawnedEntries[1].startsWith(runtimeDir), 'updated worker should launch from isolated runtimeDir');
@@ -2618,6 +2620,13 @@ function nextWorkerManifest(manifest) {
   return { ...manifest, version: `${major}.${minor}.${patch + 1}` };
 }
 
+function workerDrainRelease() {
+  const entry = 'worker.mjs';
+  const bundleBuf = gzipSync(JSON.stringify({ entry, files: { [entry]: 'export {};\n' } }));
+  const sha256 = createHash('sha256').update(bundleBuf).digest('hex');
+  return { bundleBuf, manifest: { version: '1.0.0', sha256, bundlePath: 'bundle.bin' } };
+}
+
 test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while old busy worker drains in-flight turns', async () => {
   const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sup-drain-'));
@@ -2686,7 +2695,7 @@ test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while 
     const oldChild = spawned[0];
 
     const res = await supervisor.checkForUpdate();
-    assert.equal(res.status, 'updated');
+    assert.equal(res.status, 'updated', res.reason);
     assert.equal(res.drained, true);
     assert.equal(res.drainingTurns, 1);
     assert.equal(spawned.length, 2, 'must spawn new worker immediately without waiting for old worker to finish');
@@ -2712,12 +2721,9 @@ test('supervisor (HTTP mode): by-turn drain spawns new worker immediately while 
 });
 
 test('supervisor (HTTP mode): releases finished draining sessions individually while other sessions keep draining and strips stale env', async () => {
-  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sup-drain-per-session-'));
-  const releaseOut = path.join(tmpDir, 'dist');
   const runtimeDir = path.join(tmpDir, 'runtime');
-  const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
-  const bundleBuf = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+  const { manifest, bundleBuf } = workerDrainRelease();
 
   const spawned = [];
   const supervisor = new CopilotWorkerSupervisor({
@@ -2785,7 +2791,7 @@ test('supervisor (HTTP mode): releases finished draining sessions individually w
     assert.equal(spawned[0].spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, undefined, 'initial worker must not inherit stale draining env');
 
     const res = await supervisor.checkForUpdate();
-    assert.equal(res.status, 'updated');
+    assert.equal(res.status, 'updated', res.reason);
     assert.equal(res.drained, true);
 
     const oldChild = spawned[0];
@@ -3003,12 +3009,9 @@ test('supervisor retries timed-out IPC and removes per-attempt listeners', async
 });
 
 test('supervisor only falls back to fresh current-child snapshots for connected by-turn draining', async (t) => {
-  const { buildCopilotWorkerRelease } = await import('../scripts/build-release.mjs');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-status-cache-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const releaseOut = path.join(root, 'dist');
-  const manifest = buildCopilotWorkerRelease({ outDir: releaseOut });
-  const bundleBuf = fs.readFileSync(path.join(releaseOut, 'bundle.bin'));
+  const { manifest, bundleBuf } = workerDrainRelease();
   for (const scenario of ['fresh', 'idle', 'stale', 'missing', 'foreign', 'disconnected', 'disabled', 'expires-during-download']) {
     await t.test(scenario, async () => {
       const spawned = [];
@@ -3057,7 +3060,7 @@ test('supervisor only falls back to fresh current-child snapshots for connected 
       try {
         const result = await supervisor.checkForUpdate({ force: true });
         if (['fresh', 'idle'].includes(scenario)) {
-          assert.equal(result.status, 'updated');
+          assert.equal(result.status, 'updated', result.reason);
           assert.equal(result.drained, true);
           assert.equal(spawned.length, 2);
           assert.equal(spawned[1].spawnEnv.COPILOT_WORKER_DRAINING_SESSIONS, scenario === 'idle' ? undefined : 'active-session,queued-session');

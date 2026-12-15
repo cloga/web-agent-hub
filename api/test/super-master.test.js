@@ -1673,7 +1673,8 @@ const sourceHeartbeat = (startedAt, askRuntimeId, workspaceTree = [sourceWorkspa
 }));
 
 async function sourceAttemptForTest(ask, store) {
-  const res = await ask({ targets: ['worker'], async: true, projectRepo: 'sample/example', workspaceId: 'ws' });
+  const res = await ask({ targets: ['worker'], async: true, overallTimeoutMs: 75000,
+    projectRepo: 'sample/example', workspaceId: 'ws' });
   assert.equal(res.status, 200);
   const { runId } = res.jsonBody;
   const [{ id, runtimeId, dispatchHash }] = (await store.getSuperMasterRun(runId)).sourceAttempts;
@@ -1752,6 +1753,7 @@ test('Azure heartbeat retry rechecks the runtime fence after losing the storage 
 
 test('terminal evidence and a successful source reply stay consistent in either arrival order', async (t) => {
   const { store, ask, reply } = await createAskFixture(t, ['sm', 'worker']);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   await sourceHeartbeat(new Date().toISOString(), SOURCE_RUNTIME);
   t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
   for (const proofOrder of ['before', 'during', 'after']) {
@@ -1780,7 +1782,10 @@ test('terminal evidence and a successful source reply stay consistent in either 
       assert.equal((await (proofOrder === 'before' ? success : proof)()).status, 409);
     }
     if (proofOrder !== 'after') {
-      assert.equal((await reply(runId, 'worker', { status: 'failed', attempt, error: 'Not submitted' })).status, 200);
+      // Cross the generic fixture's short deadline without sleeping.
+      t.mock.timers.tick(101);
+      const failed = await reply(runId, 'worker', { status: 'failed', attempt, error: 'Not submitted' });
+      assert.equal(failed.status, 200, failed.jsonBody?.code);
     } else {
       assert.equal((await reply(runId, 'worker', { kind: 'attempt.terminal', attempt, outcome: 'completed' })).status, 200);
     }

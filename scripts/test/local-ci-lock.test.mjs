@@ -197,6 +197,36 @@ test('CI semaphore renews long-running leases instead of evicting active owners'
   await second.finish();
 });
 
+test('Windows waiters retry a delete-pending slot mkdir without hiding persistent access errors', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const { dir } = setup(t);
+  const options = { pool: 'fast', lockDir: dir, args: [], env: {}, pollMs: 1, log() {} };
+  const slot = path.join(dir, 'slot-0');
+  const mkdirSync = fs.mkdirSync;
+  for (const [code, failures] of [['EPERM', 1], ['EACCES', Infinity]]) {
+    const error = Object.assign(new Error('slot mkdir denied'), { code, syscall: 'mkdir' });
+    let attempts = 0;
+    const pending = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+      if (file === slot && ++attempts <= failures) throw error;
+      return mkdirSync(file, ...args);
+    });
+    try {
+      if (failures === 1) {
+        const owner = await acquireLocalCiLock(options);
+        owner.release();
+        assert.equal(attempts, 2);
+      } else {
+        await assert.rejects(async () => (await acquireLocalCiLock(options)).release(), (actual) => actual === error);
+        assert.equal(attempts, 4);
+      }
+      assert.deepEqual(fs.readdirSync(dir), []);
+    } finally {
+      pending.mock.restore();
+    }
+  }
+});
+
 test('Windows waiters retry a delete-pending owner read', { skip: process.platform !== 'win32' }, async (t) => {
   const { dir } = setup(t);
   const options = { pool: 'browser', lockDir: dir, args: [], env: {}, pollMs: 1, log() {} };

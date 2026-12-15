@@ -2770,6 +2770,7 @@ test('failover on sdkAvailable=false includes the reason, clears old active turn
 
 test('aborted room sweep still releases superMasterLease and bounds sweep lease TTL', async (t) => {
   const { store } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const { withSuperMasterLease } = require('../src/lib/superMasterSessions');
   const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
   const origMutate = store.mutateSession.bind(store);
@@ -2783,11 +2784,13 @@ test('aborted room sweep still releases superMasterLease and bounds sweep lease 
   await assert.rejects(
     withRoomSweepDeadline(Date.now() + 60, () => withSuperMasterLease(store, 'sm', async (session) => {
       observedLeaseTtl = session.superMasterLease.expiresAt - Date.now();
-      await new Promise((_, reject) => {
+      const aborted = new Promise((_, reject) => {
         const sig = roomSweepSignal();
         if (sig.aborted) reject(sig.reason);
         else sig.addEventListener('abort', () => reject(sig.reason), { once: true });
       });
+      t.mock.timers.tick(60);
+      await aborted;
     })),
     { name: 'TimeoutError' },
   );
@@ -2797,6 +2800,7 @@ test('aborted room sweep still releases superMasterLease and bounds sweep lease 
 
 test('aborted claim after lease write releases only its own token and never another holder', async (t) => {
   const { store } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const { withSuperMasterLease } = require('../src/lib/superMasterSessions');
   const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
   const origMutate = store.mutateSession.bind(store);
@@ -2815,6 +2819,7 @@ test('aborted claim after lease write releases only its own token and never anot
     withRoomSweepDeadline(Date.now() + 200, () => withSuperMasterLease(store, 'sm', async () => {})),
     { name: 'TimeoutError' },
   );
+  assert.ok(injected, 'exercise cancellation after the lease write');
   assert.equal((await store.getSession('sm')).superMasterLease, null);
 
   // Another active holder's token must never be disturbed when our claim aborts before writing.
