@@ -1842,6 +1842,22 @@ export class WebAgentHubBridge {
     } catch { throw new Error('Azure task context authorization failed.'); }
   }
 
+  _steerSnapshot(running) {
+    const ids = running.steeredTurnIds;
+    return ids?.length ? { steerRevision: ids.length, steeredTurnIds: ids.slice(-10) } : {};
+  }
+
+  _publishSteeredTurn(running, steeredTurnId) {
+    if (steeredTurnId) {
+      running.steeredTurnIds ||= [];
+      if (!running.steeredTurnIds.includes(steeredTurnId)) running.steeredTurnIds.push(steeredTurnId);
+    }
+    this._publishToolProgress(running.sessionId, running.turnId, '⚡ 已插队注入新指令，正在转向当前任务…', {
+      ...(steeredTurnId ? { steeredTurnId, ...this._steerSnapshot(running) } : {}),
+      ...(running.participantId ? { participantId: running.participantId } : {}),
+    });
+  }
+
   _publishActiveTurnStates(sessionId) {
     let count = 0;
     for (const running of this.activeSessionTurns.values()) {
@@ -1856,7 +1872,7 @@ export class WebAgentHubBridge {
         ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
         traceStartedAt: running.startedAt,
-        ...(running.steeredTurnIds?.length ? { steeredTurnIds: running.steeredTurnIds.slice(-10) } : {}),
+        ...this._steerSnapshot(running),
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
     }
@@ -2161,15 +2177,8 @@ export class WebAgentHubBridge {
               if (env.turnId) {
                 this._markTurnSeen(env.turnId);
                 this._ackPendingTurn(env.turnId);
-                if (!Array.isArray(running.steeredTurnIds)) running.steeredTurnIds = [];
-                if (!running.steeredTurnIds.includes(env.turnId)) {
-                  running.steeredTurnIds.push(env.turnId);
-                }
               }
-              this._publishToolProgress(env.sessionId, running.turnId, '⚡ 已插队注入新指令，正在转向当前任务…', {
-                ...(env.turnId ? { steeredTurnId: env.turnId } : {}),
-                ...(running.participantId ? { participantId: running.participantId } : {}),
-              });
+              this._publishSteeredTurn(running, env.turnId);
             }
           }
         }
@@ -2320,16 +2329,7 @@ export class WebAgentHubBridge {
               this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
             ).catch(() => false);
             if (steered) {
-              if (env.turnId) {
-                if (!Array.isArray(running.steeredTurnIds)) running.steeredTurnIds = [];
-                if (!running.steeredTurnIds.includes(env.turnId)) {
-                  running.steeredTurnIds.push(env.turnId);
-                }
-              }
-              this._publishToolProgress(sid, running.turnId, '⚡ 已插队注入新指令，正在转向当前任务…', {
-                ...(env.turnId ? { steeredTurnId: env.turnId } : {}),
-                ...(running.participantId ? { participantId: running.participantId } : {}),
-              });
+              this._publishSteeredTurn(running, env.turnId);
               return;
             }
           }

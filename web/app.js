@@ -138,6 +138,7 @@
     const saved = loadExecutionTraceSnapshots().find(([id, trace]) => id === sessionId && trace.turnId === turnId)?.[1];
     return saved ? { turnId, ...restoreExecutionTrace({ tools: [] }, saved),
       ...(Number.isSafeInteger(saved.traceStartedAt) && saved.traceStartedAt > 0 ? { traceStartedAt: saved.traceStartedAt } : {}),
+      ...(Number.isSafeInteger(saved.steerRevision) ? { steerRevision: saved.steerRevision } : {}),
       ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}) } : null;
   }
 
@@ -148,7 +149,7 @@
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
-        steeredTurnIds: stream.steeredTurnIds }]);
+        steerRevision: stream.steerRevision, steeredTurnIds: stream.steeredTurnIds }]);
     }
     try {
       localStorage.setItem(executionTraceStorageKey(), JSON.stringify(entries.slice(-EXECUTION_TRACE_LIMIT)));
@@ -15107,8 +15108,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steeredTurnIds])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steeredTurnIds])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steerRevision, prev.steeredTurnIds])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steerRevision, next.steeredTurnIds])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
@@ -15297,20 +15298,22 @@
     const eventAt = executionStepAt(env.ts);
     const progressAt = env.type === 'turn.delta' || env.type === 'turn.tool'
       ? eventAt : Array.isArray(p.tools) && p.tools.reduce((latest, step) => Math.max(latest, executionStepAt(step.at) || 0), 0);
-    const steered = (env.type === 'turn.state' && Array.isArray(p.steeredTurnIds) ? p.steeredTurnIds
-      : env.type === 'turn.tool' ? [p.steeredTurnId] : []).filter((id) => typeof id === 'string' && id);
-    const previous = stream.steeredTurnIds || [];
-    const steerOrder = !steered.length ? null : eventAt !== null && eventAt < (stream.steeredAt || 0)
-      ? [...steered.filter((id) => !previous.includes(id)), ...previous]
-      : [...previous.filter((id) => !steered.includes(id)), ...steered];
+    let steering = {};
+    if (Number.isSafeInteger(p.steerRevision) && p.steerRevision > (stream.steerRevision || 0)
+      && Array.isArray(p.steeredTurnIds)) {
+      const ids = p.steeredTurnIds.filter((id) => typeof id === 'string' && id).slice(-10);
+      if (ids.length) steering = { steerRevision: p.steerRevision, steeredTurnIds: ids };
+    } else if (env.type === 'turn.tool' && !p.steerRevision && !stream.steerRevision
+      && typeof p.steeredTurnId === 'string' && p.steeredTurnId && !stream.steeredTurnIds?.includes(p.steeredTurnId)) {
+      steering = { steeredTurnIds: [...(stream.steeredTurnIds || []), p.steeredTurnId].slice(-10) };
+    }
     return {
+      ...steering,
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
       ...(progressAt > 0 ? { lastProgressAt: Math.max(stream.lastProgressAt || 0, progressAt) } : {}),
-      ...(steerOrder ? { steeredTurnIds: [...new Set(steerOrder)].slice(-10),
-        steeredAt: Math.max(stream.steeredAt || 0, eventAt || 0) } : {}),
       ...(Number.isSafeInteger(startedAt) && startedAt > 0 && !stream.traceStartedAt
         ? { traceStartedAt: startedAt, startedAt } : {}),
     };

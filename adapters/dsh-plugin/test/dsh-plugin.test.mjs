@@ -2456,6 +2456,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         const steering = events.at(-1).payload;
         assert.equal(steering.steeredTurnId, steeredTurnId);
         assert.equal(steering.totalCount, total);
+        assert.equal(steering.steerRevision, draining ? 2 : 1);
         const beforeSync = events.length;
         await bridge.handleEnvelope({ type: 'session.sync', sessionId: 'trace-session', payload: { dshSessionId: 'native' } });
         const [stateEvent, historyEvent] = events.slice(beforeSync);
@@ -2465,6 +2466,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         assert.equal(historyEvent.payload.messages[0].messageId, 'prompt-native-trace-session');
         const snapshot = stateEvent.payload;
         assert.deepEqual(snapshot.steeredTurnIds, draining ? ['steer-false', 'steer-true'] : ['steer-false']);
+        assert.deepEqual([snapshot.steerRevision, snapshot.steeredTurnIds],
+          [steering.steerRevision, steering.steeredTurnIds], 'state and live acknowledgment share one steer revision');
         assert.equal(Object.hasOwn(snapshot, 'prompt'), false);
         const steps = events.flatMap((event) => event.payload.step ? [event.payload.step] : []);
         assert.deepEqual(snapshot.tools, steps.slice(-80));

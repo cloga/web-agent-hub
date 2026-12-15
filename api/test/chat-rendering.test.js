@@ -732,16 +732,24 @@ test('live turns keep their anchors and label only evidenced sources at the bott
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
 });
 
-test('a delta cannot make a newer steer look stale and a late snapshot cannot reorder it', () => {
+test('steer acknowledgments and snapshots use revision order, not stream timestamps', () => {
   const start = source.indexOf('  function observeLiveTurn(');
   const end = source.indexOf('  function handleRoomStreamText(', start);
   const observe = vm.runInNewContext(`${source.slice(start, end)}\nobserveLiveTurn`, { executionStepAt: (ts) => ts });
-  let stream = { steeredTurnIds: ['first'], steeredAt: 10, eventAt: 10 };
+  let stream = {};
   const apply = (event) => { stream = { ...stream, ...observe(stream, event) }; };
+  const first = { steeredTurnId: 'first', steerRevision: 1, steeredTurnIds: ['first'] };
+  apply({ type: 'turn.tool', ts: 10, payload: first });
   apply({ type: 'turn.delta', ts: 30 });
-  apply({ type: 'turn.tool', ts: 20, payload: { steeredTurnId: 'second' } });
-  apply({ type: 'turn.state', ts: 15, payload: { steeredTurnIds: ['first'] } });
+  apply({ type: 'turn.tool', ts: 20, payload: {
+    steeredTurnId: 'second', steerRevision: 2, steeredTurnIds: ['first', 'second'],
+  } });
+  apply({ type: 'turn.state', ts: 20, payload: first });
+  apply({ type: 'turn.tool', ts: 20, payload: first });
   assert.deepEqual(Array.from(stream.steeredTurnIds), ['first', 'second']);
+  stream = { steeredTurnIds: ['first', 'second'] };
+  apply({ type: 'turn.tool', ts: 20, payload: { steeredTurnId: 'first' } });
+  assert.deepEqual(Array.from(stream.steeredTurnIds), ['first', 'second'], 'older adapters still deduplicate acknowledgments');
 });
 
 test('real browser: late persisted steer prompt anchors the same direct live row without another bubble', async () => {
@@ -770,7 +778,7 @@ test('real browser: late persisted steer prompt anchors the same direct live row
         await load();
         const emit = (type, payload, ts) => page.evaluate((env) => window.uxFixture.handleHubEvent(env),
           { type, payload, ts, turnId: original, hostId: 'host-0', sessionId: 'chat' });
-        await emit('turn.state', { active: true, steeredTurnIds: [steer], traceStartedAt: Date.parse(at(5)),
+        await emit('turn.state', { active: true, steerRevision: 1, steeredTurnIds: [steer], traceStartedAt: Date.parse(at(5)),
           traceRevision: 1, totalCount: 1, tools: [{ ordinal: 1, revision: 1, status: 'running', label: 'Reading' }] }, at(12));
         const live = page.locator('[data-live-single-stream]');
         const status = live.getByRole('status');
