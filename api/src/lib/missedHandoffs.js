@@ -8,6 +8,18 @@ const { loadMembers } = require('./auth');
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
 
+function beginHandoffPage(room, nowMs) {
+  if (room.archivedAt || room.handoffSweep?.nextAt > nowMs) return null;
+  return { afterOrderId: room.handoffSweep?.afterOrderId || '', remaining: PAGE_SIZE };
+}
+
+async function finishHandoffPage(store, room, nowMs, afterOrderId) {
+  await store.mutateSession(room.sessionId, (current) => {
+    if (current.archivedAt || current.handoffSweep?.nextAt > nowMs) return { abort: true };
+    return { patch: { handoffSweep: { nextAt: nowMs + INTERVAL, afterOrderId } } };
+  }, { preserveUpdatedAt: true });
+}
+
 function eligible(order) {
   return order && !hasHandbackBoundary(order) && !order.humanApprovedAt
     && !order.continuationReservation && !order.supersededByWorkOrderId
@@ -126,26 +138,13 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
   if (claim.result) await wakeTriage(store, claim.workOrder);
 }
 
-// Page the existing minute sweep's snapshot. Never start another historical store scan.
-async function reconcileMissedHandoffs({ store, room, orders, nowMs, ...deps }) {
-  if (room.archivedAt || room.handoffSweep?.nextAt > nowMs) return;
-  if (!orders.length) return;
-  const { result } = await store.mutateSession(room.sessionId, current => {
-    if (current.archivedAt || current.handoffSweep?.nextAt > nowMs) return { abort: true };
-    const start = (current.handoffSweep?.offset || 0) % orders.length;
-    const end = Math.min(start + PAGE_SIZE, orders.length);
-    return { patch: { handoffSweep: { nextAt: nowMs + INTERVAL, offset: end % orders.length } },
-      result: { start, end } };
-  }, { preserveUpdatedAt: true });
-  if (!result) return;
-  for (const order of orders.slice(result.start, result.end)) {
-    if (!missedExit(order, nowMs) && !dueHandback(order, nowMs)) continue;
-    try {
-      await recover({ store, order, nowMs, ...deps });
-    } catch (error) {
-      console.warn('[handoff] Recovery deferred', error.name);
-    }
+async function reconcileMissedHandoff({ store, room, order, nowMs, ...deps }) {
+  if (room.archivedAt || (!missedExit(order, nowMs) && !dueHandback(order, nowMs))) return;
+  try {
+    await recover({ store, order, nowMs, ...deps });
+  } catch (error) {
+    console.warn('[handoff] Recovery deferred', error.name);
   }
 }
 
-module.exports = { reconcileMissedHandoffs };
+module.exports = { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff };

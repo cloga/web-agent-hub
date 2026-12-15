@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { DEFAULT_PUBSUB_HUB } = require('./protocol');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 
 function parseConnectionString(connectionString) {
   const raw = String(connectionString || '').trim();
@@ -81,11 +82,13 @@ async function sendMessage({
   const url = `${aud}?api-version=2024-01-01`;
   const now = Math.floor(Date.now() / 1000);
   const jwt = signHs256Jwt({ aud, iat: now, exp: now + 300 }, parsed.accessKey);
+  const abortSignal = roomSweepSignal(signal);
+  abortSignal?.throwIfAborted();
 
   if (authorizeTransport && !await authorizeTransport()) return { sent: false, reason: 'already_delivered' };
   const res = await fetchImpl(url, {
     method: 'POST',
-    ...(signal ? { signal } : {}),
+    ...(abortSignal ? { signal: abortSignal } : {}),
     headers: {
       Authorization: `Bearer ${jwt}`,
       'Content-Type': 'application/json',

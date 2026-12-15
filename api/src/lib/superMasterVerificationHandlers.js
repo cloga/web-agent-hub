@@ -66,7 +66,9 @@ const {
   tryDeterministicHostRestartRecovery,
 } = require('./hostRestartRecovery');
 const {
+  FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
+  isOrderTerminal,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
@@ -83,6 +85,11 @@ const {
   validateDeliveryBindingMatch,
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
+
+function isReadonlyReview(order) {
+  return (order.taskType || order.configSnapshot?.taskType) === 'review'
+    && order.configSnapshot?.executionMode === 'readonly';
+}
 
 async function loadSuperMasterPolicy(store, member) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
@@ -132,22 +139,28 @@ function createSuperMasterVerificationHandlers({
     return hostMap.has(session.hostId) && canAccessLeadTriage(store, member, session, bound, nodeMap);
   };
 
-  const handbackOptions = (store) => ({
+  const handbackOptions = (store, { deferredRooms } = {}) => ({
     dispatch: dispatchTurnStartReliably,
     authorizeRunner: (session, bound) => authorizeTriageRunner(store, session, bound),
-    buildRunnerContext: async (session, { prepareCheckpoint = false } = {}) => {
+    buildRunnerContext: async (session, { prepareCheckpoint = false, followupOrders } = {}) => {
       const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
       if (!member) return null;
       const [policy, memory, { nodeMap, hostMap }, history] = await Promise.all([
         loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
         loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
       ]);
+      // A sweep already read and authorized this bounded bucket. Don't enumerate the live ledger again.
+      const activeWorkOrders = deferredRooms ? followupOrders : undefined;
       const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
-        ? await compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic: true, messages: history.messages })
+        ? await compactSuperMaster(store, session, member, nodeMap, hostMap, {
+          automatic: true, messages: history.messages, activeWorkOrders,
+        })
         : { session };
       if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;
       return { runnerSession, member: toPublicMember(member), policy, superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
-        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages) };
+        handoverContext: await prepareSuperMasterHandover(store, runnerSession, member, nodeMap, history.messages, {
+          deferredRooms, activeWorkOrders,
+        }) };
     },
   });
 
@@ -341,12 +354,28 @@ function createSuperMasterVerificationHandlers({
     store, order, nowMs, ...handbackOptions(store),
   });
 
-  const flushFollowupBatches = async (store, orders, nowMs = Date.now()) => flushCoalescedFollowupBatches({
-    store, orders, nowMs, ...handbackOptions(store),
+  const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options) => flushCoalescedFollowupBatches({
+    store, orders, nowMs, ...handbackOptions(store, options),
   });
 
-  const detectMissedFollowups = async (store, orders, nowMs = Date.now()) => detectAndRedeliverMissedFollowups({
-    store, orders, nowMs, ...handbackOptions(store),
+  async function dispatchMarkedFollowup(store, order, nowMs = Date.now()) {
+    if (!order.followupHook.wakeOnTerminal) return wakeFollowup(store, order, nowMs);
+    if (!isUrgentFollowupTrigger(order, order.followupHook)) return order;
+    await flushFollowupBatches(store, [order], nowMs);
+    return await store.getWorkOrder(order.roomId, order.workOrderId) || order;
+  }
+
+  async function wakeTerminalFollowup(store, order, nowMs = Date.now()) {
+    if (order.followupHook?.status !== FOLLOWUP_STATUSES.REGISTERED
+      || order.followupHook.precondition?.kind !== 'terminal'
+      || order.followupHook.wakeEventKey
+      || !isOrderTerminal(order)) return order;
+    const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, { terminalOnly: true, nowMs });
+    return marked.triggered ? dispatchMarkedFollowup(store, marked.workOrder, nowMs) : (marked.workOrder || order);
+  }
+
+  const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options) => detectAndRedeliverMissedFollowups({
+    store, orders, nowMs, ...handbackOptions(store, options),
   });
 
   async function routeTriage(store, order, trigger, reason, guard, investigation = {}) {
@@ -437,6 +466,7 @@ function createSuperMasterVerificationHandlers({
     if (opts.preparationGuard && !opts.preparationGuard(workOrder)) return { workOrder };
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
+    const readonlyReview = isReadonlyReview(workOrder);
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
@@ -455,7 +485,7 @@ function createSuperMasterVerificationHandlers({
     if (workOrder.triageState === LEAD_TRIAGE && workOrder.verificationStatus === LEAD_TRIAGE) {
       return { workOrder: await wakeTriage(store, workOrder) };
     }
-    if (workOrder.verificationStatus === 'pending_verification'
+    if (!readonlyReview && workOrder.verificationStatus === 'pending_verification'
       && Date.parse(workOrder.verificationSerial?.deadlineAt || '') <= (opts.nowMs ?? Date.now())
       && workOrder.verificationSerial.deliveryKey === serialDeliveryParts(workOrder).join(':')) {
       return { workOrder: await reconcileSerialVerification(store, workOrder,
@@ -510,11 +540,29 @@ function createSuperMasterVerificationHandlers({
     const executionFailed = (order) => !['running', 'queued', 'retrying'].includes(order.status)
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
       && (failureStatuses.includes(order.status) || failureStatuses.includes(latestDeliveryAppend(order.appends)?.status));
-    const routeBlockedToIsolatedVerifier = isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
+    const routeBlockedToIsolatedVerifier = !readonlyReview && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy });
     if (executionFailed(workOrder) && !routeBlockedToIsolatedVerifier && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行未完成，请核查失败节点和工作区。',
-        (latest) => executionFailed(latest) && !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+        (latest) => executionFailed(latest) && (isReadonlyReview(latest) || !isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy }))
           && !latest.pendingHumanApproval && !latest.pendingApproval) };
+    }
+    if (readonlyReview) {
+      const awaitingVerification = (order) => ['pending_delivery', 'pending_verification'].includes(order.verificationStatus)
+        && !order.pendingHumanApproval && !order.pendingApproval;
+      if (!isOrderTerminal(workOrder) || !awaitingVerification(workOrder)) return { workOrder };
+      const { workOrder: updated, result } = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
+        if (!isReadonlyReview(latest) || !isOrderTerminal(latest) || !awaitingVerification(latest)
+          || latest.stoppedAt || latest.supersededBy || latest.humanResolvedAt || latest.humanApprovedAt) return { abort: true };
+        // A review is itself a delivery, not a Hub acceptance verdict.
+        return { patch: { verificationStatus: '', verificationSerial: null }, result: true };
+      });
+      if (result) {
+        await sendToGroup({
+          group: sessionGroup(roomId),
+          message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated, summary: summarizeWorkOrder(updated) }, { sessionId: roomId }),
+        });
+      }
+      return { workOrder: updated };
     }
     if (policy.parallelVerification) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
@@ -1387,20 +1435,7 @@ function createSuperMasterVerificationHandlers({
       && ['verified', 'escalated'].includes(verifyResult.effectiveVerdict)
       && !TERMINAL_FOLLOWUP_STATUSES.has(updatedWo.followupHook.status)) {
       const marked = await markFollowupWakePending(store, sessionId, workOrderId);
-      if (marked.triggered) {
-        if (marked.workOrder?.followupHook?.wakeOnTerminal) {
-          if (isUrgentFollowupTrigger(marked.workOrder, marked.workOrder.followupHook)) {
-            await flushFollowupBatches(store, [marked.workOrder]);
-            updatedWo = await store.getWorkOrder(sessionId, workOrderId) || marked.workOrder;
-          } else {
-            updatedWo = marked.workOrder;
-          }
-        } else {
-          updatedWo = await wakeFollowup(store, marked.workOrder);
-        }
-      } else if (marked.workOrder) {
-        updatedWo = marked.workOrder;
-      }
+      updatedWo = marked.triggered ? await dispatchMarkedFollowup(store, marked.workOrder) : (marked.workOrder || updatedWo);
     }
 
     return {
@@ -1460,6 +1495,7 @@ function createSuperMasterVerificationHandlers({
     returnVerifierRework,
     wakeTriage,
     wakeFollowup,
+    wakeTerminalFollowup,
     reconcileFollowup,
     flushFollowupBatches,
     detectMissedFollowups,

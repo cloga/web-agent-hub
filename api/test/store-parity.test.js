@@ -52,15 +52,34 @@ function createMockTableClient({ supportsCas = true } = {}) {
       if (opts?.etag && current.etag !== opts.etag) throw makeError(412);
       rows.delete(key);
     },
-    async *listEntities({ queryOptions } = {}) {
+    listEntities({ queryOptions, abortSignal } = {}) {
       const filter = String(queryOptions?.filter || '');
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
-      for (const row of [...rows.values()]) {
-        if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
-        if (memberMatch && row.memberId !== memberMatch[1]) continue;
-        yield structuredClone(row);
-      }
+      const after = /RowKey gt '([^']*)'/.exec(filter);
+      const scan = async function* () {
+        const candidates = [...rows.values()];
+        if (after) candidates.sort((a, b) => a.rowKey < b.rowKey ? -1 : a.rowKey > b.rowKey ? 1 : 0);
+        for (const row of candidates) {
+          abortSignal?.throwIfAborted();
+          if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
+          if (memberMatch && row.memberId !== memberMatch[1]) continue;
+          if (after && row.rowKey <= after[1]) continue;
+          yield structuredClone(row);
+        }
+      };
+      return Object.assign(scan(), {
+        async *byPage({ maxPageSize }) {
+          let page = [];
+          for await (const row of scan()) {
+            page.push(row);
+            if (page.length !== maxPageSize) continue;
+            yield page;
+            page = [];
+          }
+          if (page.length) yield page;
+        },
+      });
     },
   };
 
@@ -125,6 +144,64 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
+  const a = createAzureStore();
+  const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });
+  const [first, second] = await Promise.all([a, b].map((store) => store.claimRoomBatchSweep(1_000, 121_000)));
+  assert.equal([first, second].filter(Boolean).length, 1);
+  const [holder, peer] = first ? [a, b] : [b, a];
+  assert.equal(await peer.claimRoomBatchSweep(61_000, 181_000), false);
+  assert.equal(await holder.finishRoomBatchSweep(121_000, 61_000), true);
+  assert.equal(await peer.claimRoomBatchSweep(60_999, 180_999), false);
+  assert.deepEqual(await peer.claimRoomBatchSweep(61_000, 181_000), { cursor: null });
+
+  assert.deepEqual(await holder.claimRoomBatchSweep(181_000, 301_000), { cursor: null });
+  assert.equal(await peer.finishRoomBatchSweep(181_000, 121_000), false);
+  assert.equal(await peer.claimRoomBatchSweep(181_001, 301_001), false);
+});
+
+test('an Azure room sweep losing the CAS on an expired row cannot erase its checkpoint', async (t) => {
+  const a = createAzureStore();
+  const b = Object.assign(createAzureStore(), { sessionsTable: a.sessionsTable });
+  const cursor = { roomId: 'room_b', stage: 'orders', afterOrderId: 'order_a' };
+  assert.ok(await a.claimRoomBatchSweep(1_000, 121_000));
+  assert.equal(await a.finishRoomBatchSweep(121_000, 2_000, cursor), true);
+
+  const update = a.sessionsTable.updateEntity.bind(a.sessionsTable);
+  const conflicts = [];
+  t.mock.method(a.sessionsTable, 'updateEntity', async (...args) => {
+    try { return await update(...args); }
+    catch (error) { conflicts.push(error.statusCode); throw error; }
+  });
+  const claims = await Promise.all([a, b].map((store) => store.claimRoomBatchSweep(2_000, 122_000)));
+  assert.deepEqual(conflicts, [412]);
+  assert.deepEqual(claims.filter(Boolean), [{ cursor }]);
+  assert.equal(await b.finishRoomBatchSweep(121_000, 2_001, null), false);
+  assert.deepEqual(await a.claimRoomBatchSweep(122_000, 242_000), { cursor }, 'expired replacement lease retains cursor');
+});
+
+test('room sweep keyset pages agree across stores despite inserts, deletes and reordered activity', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    for (const id of ['z', 'a', 'Z']) {
+      await store.createSession({ sessionId: id, memberId: 'owner' });
+      await store.createWorkOrder('room', { workOrderId: id });
+    }
+    const sessionsAfter = async (id) => (await store.listSessionsForMember('', true, { sweepAfterId: id, limit: 1 }))
+      .map((row) => row.sessionId);
+    const ordersAfter = async (id) => (await store.listWorkOrders('room', 1, { sweepAfterId: id }))
+      .map((row) => row.workOrderId);
+    assert.deepEqual(await sessionsAfter(''), ['Z']);
+    assert.deepEqual(await ordersAfter(''), ['Z']);
+    await store.deleteSession('Z');
+    await store.createSession({ sessionId: 'A', memberId: 'owner' });
+    await store.createWorkOrder('room', { workOrderId: 'A' });
+    await store.mutateWorkOrder('room', 'z', () => ({ patch: { title: 'still last' } }));
+    assert.deepEqual(await sessionsAfter('Z'), ['a']);
+    assert.deepEqual(await ordersAfter('Z'), ['a']);
+    assert.deepEqual(await ordersAfter('a'), ['z']);
+  }
+});
 
 function prReady(headSha = 'a'.repeat(40)) {
   return {

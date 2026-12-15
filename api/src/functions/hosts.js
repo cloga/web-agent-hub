@@ -23,7 +23,11 @@ const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
-const HEARTBEAT_BG_TIMEOUT_MS = 8 * 1000;
+// Both adapters abort heartbeat HTTP at 10s. Reserve checkpoint, pending-turn scan and response time.
+const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
+const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
+const HEARTBEAT_SWEEP_MAX_MS = 4_500;
+const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -435,6 +439,7 @@ async function handleListHosts(request) {
 }
 
 async function handleHostHeartbeat(request) {
+  const requestStartedAtMs = Date.now();
   const store = getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store);
   if (!hostAuth) {
@@ -482,13 +487,22 @@ async function handleHostHeartbeat(request) {
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
+  const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
+  const deadlineAtMs = Math.min(maintenanceDeadlineAt, nowMs + HEARTBEAT_SWEEP_MAX_MS);
+  // Managed SWA has no timer. Await the cooperative sweep and its durable checkpoint before replying.
+  const sweep = deadlineAtMs - nowMs >= HEARTBEAT_MAINTENANCE_MIN_MS
+    ? require('./sessions').runRoomBatchSweepTick(store, nowMs, { deadlineAtMs }).catch((error) => {
+      console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
+    })
+    : null;
   const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
   let automationFailure;
-  if ((nowMs - lastCadenceAt) >= HEARTBEAT_CADENCE_INTERVAL_MS) {
+  const cadenceBudgetMs = maintenanceDeadlineAt - Date.now();
+  if (cadenceBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && (nowMs - lastCadenceAt) >= HEARTBEAT_CADENCE_INTERVAL_MS) {
     try {
       await runWithTimeout(
         Promise.resolve().then(() => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostAuth.hostId })),
-        HEARTBEAT_BG_TIMEOUT_MS,
+        cadenceBudgetMs,
         'super-master cadence',
       );
       hbState.lastCadenceSuccessAt.set(hostAuth.hostId, nowMs);
@@ -497,16 +511,14 @@ async function handleHostHeartbeat(request) {
       automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
     }
   }
-  const pendingTurns = typeof store.listPendingTurns === 'function'
-    ? await store.listPendingTurns(hostAuth.hostId, { limit: 50 }).catch(() => [])
-    : [];
   const activeSessionIds = Array.isArray(body.activeSessionIds)
     ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
   const activeTurnIds = Array.isArray(body.activeTurnIds)
     ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
-  if (!hbState.recoverInFlight.has(hostAuth.hostId)) {
+  const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
+  if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostAuth.hostId)) {
     const recoveryPromise = Promise.resolve()
       .then(() => require('./sessionQueue').recoverHostQueues(store, hostAuth.hostId, {
         // The per-session activity list includes turns owned by an older draining worker.
@@ -522,11 +534,20 @@ async function handleHostHeartbeat(request) {
       });
     hbState.recoverInFlight.set(hostAuth.hostId, recoveryPromise);
     try {
-      await runWithTimeout(recoveryPromise, HEARTBEAT_BG_TIMEOUT_MS, 'host queue recovery');
+      await runWithTimeout(recoveryPromise, recoveryBudgetMs, 'host queue recovery');
     } catch (error) {
       console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
     }
   }
+  await sweep;
+  const pendingTurns = typeof store.listPendingTurns === 'function'
+    ? await store.listPendingTurns(hostAuth.hostId, {
+      limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
+    }).catch((error) => {
+      console.error('[hosts.heartbeat] Pending-turn scan degraded; heartbeat continues.', error.message);
+      return [];
+    })
+    : [];
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },

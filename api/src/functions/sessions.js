@@ -146,7 +146,7 @@ const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require(
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
-const { createRoomBatchReconciler } = require('../lib/roomBatchReconciler');
+const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
@@ -163,7 +163,7 @@ const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
   authorizeTransport,
-  dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '',
+  dispatchLeaseUntil = 0, dispatchLeaseSeq = 0, dispatchLeaseToken = '', reportAcknowledged = false,
 } = {}) {
   const safeHostId = sanitizeId(targetHostId);
   envelope = await prepareHostEnvelope(store, safeHostId, envelope);
@@ -215,10 +215,11 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
-      ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken,
+      ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken, reportAcknowledged,
     });
     if (fenced) {
-      if (!pending) return { sent: false, reason: 'already_delivered' };
+      if (reportAcknowledged && pending?.acknowledged) return { sent: false, reason: 'already_acknowledged' };
+      if (!pending) return { sent: false, reason: reportAcknowledged ? 'dispatch_not_reserved' : 'already_delivered' };
       envelope = pending.envelope;
     }
   }
@@ -465,6 +466,7 @@ const {
   returnVerifierRework,
   wakeTriage,
   wakeFollowup,
+  wakeTerminalFollowup,
   reconcileFollowup,
   flushFollowupBatches,
   detectMissedFollowups,
@@ -493,6 +495,7 @@ const {
   getLeadSummaryDeadlineMs,
   reconcileRoomBatchTimeout,
   reconcileAllExpiredRoomBatches,
+  runRoomBatchSweepTick,
 } = createRoomBatchReconciler({
   getStore,
   sendToGroup,
@@ -1715,12 +1718,15 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           && (b.kind === 'worker_batch' || (b.kind === 'all_discussion' && c.autoSummarizeAll))
         );
 
-        const summaryTurnId = shouldSummarize ? `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}` : '';
+        const summaryTurnId = shouldSummarize ? roomSummaryTurnId(sessionId, c) : '';
         const nextBatch = {
           ...b,
           tasks: nextTasks,
           summaryTriggered: Boolean(b.summaryTriggered || shouldSummarize),
-          ...(summaryTurnId ? { summaryTurnId, summaryDeadlineAt: new Date(Date.now() + resolveLeadSummaryTimeoutMs(timeoutMs)).toISOString() } : {}),
+          ...(summaryTurnId ? {
+            summaryTurnId, summaryDispatchedAt: '', summaryDispatchHostId: '',
+            summaryDeadlineAt: new Date(Date.now() + resolveLeadSummaryTimeoutMs(timeoutMs)).toISOString(),
+          } : {}),
         };
         const nextSummaryTurnIds = { ...(c.summaryTurnIds || {}) };
         if (summaryTurnId) {
@@ -2332,15 +2338,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
           woResult.completedAppendIndex || 1,
         ).catch(() => {});
       }
-      if (
-        updatedWo.dispatchedBySuperMasterSessionId
-        && updatedWo.status !== WORK_ORDER_NODE_STATUSES.RUNNING
-      ) {
-        await triggerSuperMasterWorkOrderVerification(store, session.workOrderRoomId, updatedWo, {
-          completedAppend: woResult && woResult.completedAppend ? woResult.completedAppend : null,
-          completedAppendIndex: (woResult && woResult.completedAppendIndex) || 0,
-        });
-      }
+      await settleWorkOrderFollowupAndVerification(store, session.workOrderRoomId, updatedWo);
     }
   }
 
@@ -3940,6 +3938,20 @@ function isHostOfflineBeyondGrace(hostRecord, startedAt, nowMs, graceMs) {
   return Number.isFinite(startedMs) && (nowMs - startedMs) >= graceMs;
 }
 
+async function settleWorkOrderFollowupAndVerification(store, roomId, order, nowMs = Date.now()) {
+  let updated = order;
+  try {
+    if (order.dispatchedBySuperMasterSessionId && order.status !== WORK_ORDER_NODE_STATUSES.RUNNING) {
+      const verification = await triggerSuperMasterWorkOrderVerification(store, roomId, order);
+      if (verification?.workOrder) updated = verification.workOrder;
+    }
+  } finally {
+    // Let synchronous failure routing claim triage before attempting a terminal wake.
+    updated = await wakeTerminalFollowup(store, updated, nowMs);
+  }
+  return updated;
+}
+
 // Reconcile running WorkOrder nodes purely on host liveness (heartbeat offline grace).
 // Never enforce a fixed wall-clock execution deadline or auto-cancel active tasks.
 async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date.now(), options = {}) {
@@ -4032,10 +4044,7 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   if (result.shouldPostSummary) {
     await postWorkOrderSummaryToRoom(store, roomId, updated).catch(() => {});
   }
-  if (updated.dispatchedBySuperMasterSessionId && updated.status !== 'running') {
-    await triggerSuperMasterWorkOrderVerification(store, roomId, updated);
-  }
-  return updated;
+  return settleWorkOrderFollowupAndVerification(store, roomId, updated, nowMs);
 }
 
 const reconcileWorkOrderTimeout = reconcileWorkOrderLiveness;
@@ -7234,7 +7243,7 @@ if (typeof app.timer === 'function') {
   app.timer('roomBatchTimeoutSweep', {
     schedule: '0 */1 * * * *',
     handler: async () => {
-      await reconcileAllExpiredRoomBatches(getStore(), Date.now());
+      await runRoomBatchSweepTick();
       await runSuperMasterAutomationTick();
     },
   });
@@ -7271,6 +7280,7 @@ module.exports = {
   dispatchAutomaticWorkOrder,
   repairSuperMasterFinding,
   runSuperMasterAutomationTick,
+  runRoomBatchSweepTick,
   handleAppendWorkOrder,
   appendHumanDecisionRework,
   handleStopWorkOrder,

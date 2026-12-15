@@ -25,7 +25,7 @@ const {
   registerWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('../src/lib/workOrderFollowup');
-const { reconcileMissedHandoffs } = require('../src/lib/missedHandoffs');
+const { reconcileMissedHandoff } = require('../src/lib/missedHandoffs');
 const { scanSuperMasterProactive } = require('../src/lib/superMasterProactive');
 const { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence } = require('../src/lib/superMasterCadence');
 const { buildWorkOrderPrompt } = require('../src/lib/workOrders');
@@ -299,10 +299,10 @@ test('Red->Green #3: missedHandoffs recovers inherited maxed triageAttempts and 
     });
 
     const wokenIds = [];
-    await reconcileMissedHandoffs({
+    for (const order of [inheritedMaxed, expiredLease, activeLease]) await reconcileMissedHandoff({
       store,
       room: sm,
-      orders: [inheritedMaxed, expiredLease, activeLease],
+      order,
       nowMs,
       loadNodeAndHostMaps: async () => ({
         nodeMap: new Map([['h1', await store.getAgentNode('h1')]]),

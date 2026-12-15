@@ -10,12 +10,16 @@ const {
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 
 async function withSuperMasterLease(store, sessionId, action, { waitMs = 0 } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
-  const deadline = Date.now() + waitMs;
+  const signal = roomSweepSignal();
+  // A bounded sweep can retry a busy runner on its next pass.
+  const deadline = Date.now() + (signal ? 0 : waitMs);
   let claim;
   do {
+    signal?.throwIfAborted();
     claim = await store.mutateSession(sessionId, (latest) => {
       if (latest.superMasterLease?.expiresAt > Date.now()) return { abort: true };
       return { patch: { superMasterLease: { token, expiresAt: Date.now() + 120000 } }, result: true };
@@ -65,10 +69,10 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
   return message;
 }
 
-async function runnerTransitionPatch(store, session, target, member, nodeMap, messages) {
+async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, activeWorkOrders) {
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
-  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+  activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
@@ -214,7 +218,7 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   return compactSuperMaster(store, session, member, nodeMap, hostMap);
 }
 
-async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages } = {}) {
+async function compactSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false, messages, activeWorkOrders } = {}) {
   messages ||= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   const host = hostMap.get(session.hostId);
   const nativeSession = (host?.workspaceTree || []).flatMap((ws) => ws.sessions || [])
@@ -243,7 +247,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   if (automatic && !(isOrdinarySuperMaster(session) && session.nativeContextNeedsCheckpoint)
     && !contextPressure(session, messages, { nativeContext })) return { session };
   const updated = await store.updateSession(session.sessionId, {
-    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages),
+    ...await runnerTransitionPatch(store, session, session, member, nodeMap, messages, activeWorkOrders),
   });
   const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
   const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
@@ -253,10 +257,15 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, { au
   } };
 }
 
-async function prepareSuperMasterHandover(store, session, member, nodeMap, messages) {
+async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms, activeWorkOrders } = {}) {
   if (!buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages })) return '';
-  const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
-  return buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 });
+  const note = !activeWorkOrders ? '' : deferredRooms?.size
+    ? '工单摘要未包含暂缓巡检的房间，仅列出本批跟进工单，请按需查询。\n'
+    : '工单摘要仅列出本批跟进工单，请按需查询。\n';
+  activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
+  return note + buildSuperMasterHandoverContext({
+    session, targetHostId: session.hostId, messages, activeWorkOrders, maxChars: 24 * 1024 - note.length,
+  });
 }
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
