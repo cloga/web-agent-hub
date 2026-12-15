@@ -968,10 +968,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       || ((operationCandidate || currentOperation) && !sameOperationBinding(operationCandidate, currentOperation))) {
       return { abort: true };
     }
+    if (latest.verificationDeliveryKey === deliveryKey) {
+      if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
+    } else if (['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
+    const recovering = latest.verificationDeliveryKey === deliveryKey && latest.verificationStatus === 'preparing';
     const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
-    if (latest.verificationBaseRetry && (githubVerification?.retryable
-      || (precheck.passed && observedPrNumber !== undefined && !observedReviewBase?.mergeBaseSha))) {
+    if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
+      && latest.verificationRunId === workOrder.verificationRunId && (githubVerification?.retryable
+        || (precheck.passed && observedPrNumber !== undefined && !observedReviewBase?.mergeBaseSha))) {
       return { patch: retryPrReviewPatch(latest, 'unavailable'), result: { deferredBaseRetry: true } };
     }
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
@@ -981,11 +986,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         return { abort: true, result: { deduplicated: true } };
       }
     }
-    if (latest.verificationDeliveryKey === deliveryKey) {
-      if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
-    } else if (['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
-    const recovering = latest.verificationDeliveryKey === deliveryKey && latest.verificationStatus === 'preparing';
-    if (recovering && normalizeFullSha(latest.verificationPrecheck?.headSha) !== normalizeFullSha(precheck.headSha)) {
+    if (recovering && (githubVerification?.retryable
+      || normalizeFullSha(latest.verificationPrecheck?.headSha) !== normalizeFullSha(precheck.headSha))) {
       return { abort: true };
     }
     const ordinal = recovering ? Number(latest.verificationRunAttempt || 1) : Number(latest.verificationRunAttempt || 0) + 1;
@@ -1153,7 +1155,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationStartedAt: recovering ? latest.verificationStartedAt : now,
         verificationLeaseUntil: new Date(Date.now() + 120000).toISOString(),
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
-        verificationPrecheck: { ...precheck, reviewBase },
+        verificationPrecheck: recovering && latest.verificationPrecheck
+          ? latest.verificationPrecheck : { ...precheck, reviewBase },
         ...(scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {}),
         verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
@@ -1382,7 +1385,7 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
 }
 
 function selectMergeHost({ workOrder, hosts = [] }) {
-  const eligible = hosts.filter((h) => h && h.online === true && isHostUnifiedPremergeCapable(h)
+  const eligible = hosts.filter((h) => h && h.online === true && isHostUnifiedPremergeCapable(h, { minVersion: 2 })
     && h.health !== 'unhealthy' && h.health !== 'failed');
   if (!eligible.length) return null;
   const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
@@ -1545,9 +1548,12 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
   }
   const currentBaseReview = (order) => {
     const reviewed = order.verificationHistory?.at(-1);
+    const { reviewBase } = order.verificationPrecheck;
     return reviewed?.verdict === 'verified' && reviewed.isolatedVerifier === true
+      && reviewed.stage1ShortCircuit !== true && Boolean(order.verificationRunId)
       && reviewed.verificationRunId === order.verificationRunId && reviewed.reviewedSha === order.verificationPrecheck.headSha
-      && sameReviewBase(reviewed.reviewedBase, order.verificationPrecheck.reviewBase);
+      && reviewBase?.repo === plan.payload.repo && reviewBase.prNumber === plan.payload.prNumber
+      && sameReviewBase(reviewed.reviewedBase, reviewBase);
   };
   const baseReviewed = currentBaseReview(workOrder);
   const targetHost = selectMergeHost({ workOrder, hosts });
@@ -1569,6 +1575,8 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
       return ['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status)
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
     }
+    const { ref, sha } = latest.verificationPrecheck.reviewBase;
+    const payload = { ...rechecked.payload, expectedBaseRef: ref, expectedBaseSha: sha };
     return {
       patch: {
         mergeState: {
@@ -1580,6 +1588,7 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
           repo: rechecked.payload.repo,
           prNumber: rechecked.payload.prNumber,
           prUrl: rechecked.payload.prUrl,
+          expectedBaseRef: ref,
           headSha: rechecked.payload.expectedHeadSha,
           reviewedHeadSha: rechecked.payload.expectedHeadSha,
           reviewerVerified: true,
@@ -1590,7 +1599,7 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
           error: '',
         },
       },
-      result: { claimed: true, payload: rechecked.payload },
+      result: { claimed: true, payload },
     };
   });
   if (!claim.result?.claimed) {
@@ -1729,6 +1738,9 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
       };
     }
     const code = String(body.code || (body.merged === true ? 'MERGE_UNCONFIRMED' : 'MERGE_FAILED')).trim().slice(0, 64);
+    if (code === 'STALE_BASE' && ms.expectedBaseRef && ms.status === 'merging') {
+      return { patch: retryPrReviewPatch(latest, 'changed', Date.parse(nowIso)), result: { ok: true, merged: false, code } };
+    }
     if (code === 'MERGE_UNCONFIRMED' && ms.status === 'inconclusive') {
       return { abort: true, result: { ok: true, deduplicated: true, merged: false, code } };
     }

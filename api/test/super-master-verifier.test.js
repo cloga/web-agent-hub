@@ -221,7 +221,7 @@ test('isolated verification dispatches merge as a server frame and the bridge re
     hostId: 'worker',
     adapterType: 'copilot-cli',
     lastSeenAt: new Date().toISOString(),
-    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+    capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
   });
   const deliveryEvidence = {
     state: 'pr_ready', repo: 'example/project', prNumber: 123,
@@ -246,6 +246,8 @@ test('isolated verification dispatches merge as a server frame and the bridge re
   assert.equal(sends.length, 1);
   const [{ url, options, envelope }] = sends;
   assert.equal(envelope.payload.expectedHeadSha, SHA);
+  assert.equal(envelope.payload.expectedBaseRef, PR_BASE.ref);
+  assert.equal(envelope.payload.expectedBaseSha, PR_BASE.sha);
   const recipient = new URL(url).pathname;
 
   const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
@@ -4792,6 +4794,43 @@ test('a legacy PR with unavailable scope cannot be accepted as a commit-only del
   const queued = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
   assert.equal(queued.verificationStatus, 'pending_verification');
   assert.equal(queued.verificationAttempts || 0, 0);
+});
+
+test('a legacy Critic verdict cannot cite a different PR at the reviewed head', async (t) => {
+  const f = await fixture(t);
+  const started = await f.start();
+  const result = await f.verify(started, { prNumber: PR_BASE.prNumber + 1, headSha: SHA });
+  assert.equal(result.jsonBody.code, 'PR_BINDING_MISMATCH');
+  assert.equal((await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId)).verificationStatus, 'verifying');
+});
+
+test('a slow GitHub failure cannot reset a newer active base retry', async (t) => {
+  const f = await fixture(t);
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationBaseRetry: { forceFull: false, notBefore: 0 } },
+  }));
+  const transport = globalThis.fetch;
+  const { promise: reading, resolve: markReading } = Promise.withResolvers();
+  const { promise: failedRead, resolve: releaseFailure } = Promise.withResolvers();
+  let blocked = false;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (!blocked && new URL(url).pathname.endsWith(`/pulls/${PR_BASE.prNumber}`)) {
+      blocked = true;
+      markReading();
+      return failedRead;
+    }
+    return transport(url, options);
+  });
+  const slow = f.start({ workOrder });
+  await reading;
+  const fast = await f.start({ workOrder });
+  releaseFailure(new Response(null, { status: 503 }));
+  await slow;
+  const current = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(current.verificationStatus, 'verifying');
+  assert.equal(current.verificationRunId, fast.workOrder.verificationRunId);
+  assert.deepEqual(current.verificationPrecheck.reviewBase, PR_BASE);
+  assert.equal(f.dispatched.length, 1);
 });
 
 for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = PR_BASE.mergeBaseSha] of [

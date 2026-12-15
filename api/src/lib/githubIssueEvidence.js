@@ -144,13 +144,14 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { verified: false };
   }
 
-  async function readMergeReceipt({ prNumber, headSha, dispatchedAt }, nowMs) {
+  async function readMergeReceipt({ prNumber, headSha, dispatchedAt, expectedBaseRef }, nowMs) {
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha) || !date(dispatchedAt)) {
       return { reason: 'invalid_merge_binding' };
     }
     const { value: pr, unavailable } = await getPullRequest(prNumber, repoReadToken());
     if (!pr) return { reason: unavailable ? 'github_unavailable' : 'pr_not_confirmed' };
     if (pr.head?.sha !== headSha) return { reason: 'head_mismatch' };
+    if (expectedBaseRef && pr.base?.ref !== expectedBaseRef) return { reason: 'base_mismatch' };
     // GitHub can return a test merge SHA for an open PR. It is not a receipt.
     if (pr.state !== 'closed' || pr.merged !== true || pr.draft !== false) return { reason: 'merge_not_confirmed' };
     if (!commitSha(pr.merge_commit_sha) || /^0+$/.test(pr.merge_commit_sha) || !date(pr.merged_at)) {

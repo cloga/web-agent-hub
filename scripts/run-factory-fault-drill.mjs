@@ -125,7 +125,7 @@ function makeHost(hostId, adapterType, nowMs, { online = true } = {}) {
       github: true,
       superMaster: true,
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
     controlPlane: {
       autoUpdateEnabled: true,
@@ -134,7 +134,7 @@ function makeHost(hostId, adapterType, nowMs, { online = true } = {}) {
       canCreatePr: true,
       canGitPush: true,
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
     workspaceTree: [{
       workspaceId: `ws_${hostId}`,
@@ -1352,7 +1352,7 @@ export async function runFactoryFaultDrill({
               merged_at: new Date(injectMs + 60_000).toISOString(),
               merge_commit_sha: mergeCommitSha,
               head: { sha: headSha },
-              base: { repo: { full_name: REPO } },
+              base: { ref: reviewBase.ref, repo: { full_name: REPO } },
               html_url: prUrl,
             }),
           };

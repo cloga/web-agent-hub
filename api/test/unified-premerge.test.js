@@ -60,7 +60,7 @@ function makeCapableHost(hostId, adapterType = 'copilot-cli') {
     online: true,
     controlPlane: {
       unifiedPremerge: true,
-      unifiedPremergeContractVersion: 1,
+      unifiedPremergeContractVersion: 2,
     },
   };
 }
@@ -532,6 +532,12 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   const { githubVerification: _untrusted, ...unverifiedPrecheck } = baseOrder.verificationPrecheck;
   assert.equal(verifier.planHostPrMerge({ ...baseOrder, verificationPrecheck: unverifiedPrecheck }).reason, 'github_premerge_unverified');
 
+  const legacy = makeCapableHost('host-a');
+  legacy.controlPlane.unifiedPremergeContractVersion = 1;
+  const blocked = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts: [legacy], sendToUser: send, nowMs });
+  assert.equal(blocked.reason, 'no_capable_merge_host');
+  assert.deepEqual(sentEnvelopes, []);
+
   // First dispatch succeeds with zero LLM turns
   const first = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts, sendToUser: send, nowMs });
   assert.equal(first.dispatched, true);
@@ -675,7 +681,8 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   assert.equal(sent.dispatched, transport === 202);
   const due = Date.parse(sent.workOrder.mergeState.leaseUntil);
   const pull = {
-    number: 145, html_url: order.deliveryEvidence.prUrl, base: { repo: { full_name: order.deliveryEvidence.repo } },
+    number: 145, html_url: order.deliveryEvidence.prUrl,
+    base: { ref: REVIEW_BASE.ref, repo: { full_name: order.deliveryEvidence.repo } },
     state: 'closed', draft: false, merged: true, head: { sha: SHA_A },
     merged_at: new Date(start + 1000).toISOString(), merge_commit_sha: MERGE_SHA,
   };
@@ -825,6 +832,18 @@ test('a read failure can converge on the next check, but a missed deadline never
   });
 });
 
+test('a base change detected at the merge host queues fresh review and approval', async (t) => {
+  const f = await dispatchedMerge(t, { riskTier: 'L3' });
+  const result = await f.callback({ ok: false, merged: false, code: 'STALE_BASE' });
+  assert.equal(result.ok, true);
+  const saved = await f.read();
+  assert.equal(saved.verificationStatus, 'pending_verification');
+  assert.equal(saved.mergeState, null);
+  assert.equal(saved.verificationBaseRetry.forceFull, true);
+  assert.equal(saved.approvedHeadSha, '');
+  assert.equal(saved.verificationAttempts, 0);
+});
+
 test('a replacement review of the same head does not inherit a late merge callback', async (t) => {
   const f = await dispatchedMerge(t);
   f.observe = () => Response.json(openReviewedPull());
@@ -872,6 +891,7 @@ test('pre-upgrade unconfirmed merges require the original isolated review and cu
 test('only a complete GitHub record for the dispatched repository, PR, head and time can confirm a merge', async (t) => {
   for (const [label, change] of [
     ['different base repository', { base: { repo: { full_name: 'elsewhere/repo' } } }],
+    ['different target branch', { base: { ref: 'release', repo: { full_name: PREMERGE_REPO } } }],
     ['different PR', { number: 146 }], ['wrong URL', { html_url: 'https://github.com/elsewhere/repo/pull/145' }],
     ['different head', { head: { sha: SHA_B } }], ['draft', { draft: true }],
     ['no merge SHA', { merge_commit_sha: null }], ['test merge on an open PR', { state: 'open', merged: false }],
@@ -1121,7 +1141,7 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
       adapterType: 'copilot-cli',
       status: 'online',
       lastSeenAt: now,
-      capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+      capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
     });
     const order = makeUnifiedOrder({
       workOrderId: 'wo_l3_explicit_sha',

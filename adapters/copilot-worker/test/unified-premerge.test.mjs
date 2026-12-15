@@ -21,6 +21,8 @@ function basePayload(overrides = {}) {
     prNumber: 145,
     prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
     expectedHeadSha: SHA_A,
+    expectedBaseRef: 'main',
+    expectedBaseSha: SHA_B,
     riskTier: 'L2',
     requiredChecks: ['API + Adapter Unit Tests'],
     ...overrides,
@@ -30,6 +32,7 @@ function basePayload(overrides = {}) {
 test('copilot-worker shared premerge: validates request and enforces L3 approvedHeadSha binding', () => {
   assert.equal(validateMergePrRequest(basePayload()).ok, true);
   assert.equal(validateMergePrRequest(basePayload({ expectedHeadSha: '1234567' })).code, 'INVALID_MERGE_REQUEST');
+  assert.equal(validateMergePrRequest(basePayload({ expectedBaseSha: undefined })).code, 'INVALID_MERGE_REQUEST');
   assert.equal(validateMergePrRequest(basePayload({ riskTier: 'L3' })).code, 'L3_APPROVAL_REQUIRED');
   assert.equal(validateMergePrRequest(basePayload({ riskTier: 'L3', approvedHeadSha: SHA_B })).code, 'STALE_HEAD');
   assert.equal(validateMergePrRequest(basePayload({ riskTier: 'L3', approvedHeadSha: SHA_A })).ok, true);
@@ -40,6 +43,8 @@ test('copilot-worker shared premerge: evaluatePrMergeReadiness fails closed on h
     state: 'OPEN',
     isDraft: false,
     headRefOid: SHA_A,
+    baseRefName: 'main',
+    baseRefOid: SHA_B,
     mergeStateStatus: 'CLEAN',
     url: 'https://github.com/cloga/web-agent-hub/pull/145',
     statusCheckRollup: [
@@ -74,6 +79,8 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
           state: 'OPEN',
           isDraft: false,
           headRefOid: SHA_A,
+          baseRefName: 'main',
+          baseRefOid: SHA_B,
           mergeStateStatus: 'CLEAN',
           statusCheckRollup: [{ name: 'API + Adapter Unit Tests', status: 'COMPLETED', conclusion: 'SUCCESS' }],
         }),
@@ -92,6 +99,7 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
         state: 'MERGED',
         mergeCommit: { oid: MERGE_SHA },
         headRefOid: SHA_A,
+        baseRefName: 'main',
         url: 'https://github.com/cloga/web-agent-hub/pull/145',
       }),
     };
@@ -104,7 +112,7 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
   assert.equal(calls.length, 3);
 });
 
-test('copilot-worker bridge: advertises unifiedPremerge v1 in heartbeat and handles work_order.merge_pr idempotently', async () => {
+test('copilot-worker bridge: advertises unified pre-merge in heartbeat and handles work_order.merge_pr idempotently', async () => {
   const posted = [];
   const published = [];
   let mergeExecCount = 0;
