@@ -708,7 +708,8 @@ async function recoverHostQueues(store, hostId, {
             await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
             continue;
           }
-          const pauseInteractiveQueue = isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
+          const pauseInteractiveQueue = !turn.followupWakeTurnId
+            && isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
           const receipt = await persistExecutionReceipt(store, session, hostId, {
             messageId: `m_orphan_${turnId}`,
             turnId,

@@ -896,6 +896,10 @@ function createQueueService({
     if (handled.includes(safeTurnId)) return null;
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
+    // The completion record preserves the wake binding for duplicate receipts after queue settlement.
+    if (receipt.failurePhase === 'orphan' && (effectiveActiveTurn?.followupWakeTurnId
+      || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId)) return null;
+
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;
     const sourceMessageId = effectiveActiveTurn?.nativeReplayMessageId;
     const originalUserMsg = (sourceMessageId && await store.getMessage(latest.sessionId, sourceMessageId))

@@ -653,6 +653,55 @@ test('both patrols preserve an acknowledged active replay past the original wake
   assert.equal((await store.getWorkOrder('sm', workOrderId)).followupHook.receivedMessageId, completed.jsonBody.message.messageId);
 });
 
+test('host restart reclaims an acknowledged background wake replay without pausing two queued user turns', async (t) => {
+  const { store, reply, sent, headers } = await fixture(t);
+  const { recoverHostQueues } = require('../src/functions/sessionQueue');
+  const { DRAIN_RECOVERY_GRACE_MS } = require('../src/lib/sessionQueue');
+  const { wakeTurnId, wakeMessageId, currentOrders: [{ workOrderId }] } = await enqueueHiddenWake(store);
+  const result = await reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
+  assert.equal(result.jsonBody.nativeContextReplayed, true);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  const [replay] = starts();
+  assert.equal(replay.payload.sourceMessageId, wakeMessageId);
+  assert.ok(await store.getPendingTurn('a', replay.turnId));
+  await store.ackPendingTurn('a', replay.turnId);
+  assert.equal(Boolean(await store.getPendingTurn('a', replay.turnId)), false);
+  const queued = await queueTwoUserMessages(store, headers);
+  assert.deepEqual(starts().map((event) => event.turnId), [replay.turnId]);
+
+  const active = (await store.getSession('sm')).queueActiveTurns[replay.turnId];
+  assert.equal(active.followupWakeTurnId, wakeTurnId);
+  assert.ok(!(await store.listMessages('sm')).some((message) => message.turnId === replay.turnId));
+  const now = Date.parse(active.deliveredAt || active.createdAt) + DRAIN_RECOVERY_GRACE_MS;
+  await recoverHostQueues(store, 'a', {
+    idle: true, activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now).toISOString(), now,
+  });
+
+  const receipt = await store.getMessage('sm', `m_orphan_${replay.turnId}`);
+  assert.equal(receipt.status, 'failed');
+  assert.equal(receipt.failurePhase, 'orphan');
+  assert.equal(receipt.zeroSideEffect, false);
+  assert.doesNotMatch(receipt.content, /暂停/);
+  const { followupHook } = await store.getWorkOrder('sm', workOrderId);
+  assert.equal(followupHook.receivedMessageId, receipt.messageId);
+  assert.equal(followupHook.auditTrail.at(-1).reason, 'wake_turn_failed');
+  const recovered = await store.getSession('sm');
+  assert.equal(recovered.queueActiveTurns[replay.turnId], undefined);
+  assert.equal(recovered.superMasterActiveTurns[replay.turnId], undefined);
+  assert.equal(Boolean(recovered.queuePaused), false);
+
+  const duplicate = await reply(replay.turnId, 'a', 'Duplicate terminal report', 'sm', {
+    role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
+  });
+  assert.equal(duplicate.jsonBody.message?.messageId, receipt.messageId);
+  await assertUserQueueContinues({ store, reply, sent }, queued);
+  assert.equal((await reply(starts().at(-1).turnId)).status, 201);
+  assert.deepEqual(starts().map((event) => event.turnId), [replay.turnId, ...queued.map((item) => `t_${item.id}`)]);
+  const settled = await store.getSession('sm');
+  assert.deepEqual(settled.queueActiveTurns, {});
+  assert.equal(Boolean(settled.queuePaused), false);
+});
+
 test('native context preserves the wake prompt when activating an existing pending trigger', async (t) => {
   const { store, reply, sent } = await fixture(t);
   const { wakeTurnId, wakeMessageId, pending } = await enqueueHiddenWake(store, { resumePending: true });
