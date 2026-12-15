@@ -240,6 +240,19 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await checkLayout(page); await checkCopy(page, initial); await checkCurrent(page, '.tree-session-row');
     const sm = await page.locator('.sm-entry-btn').evaluate(el => { const s = getComputedStyle(el); return [s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth,s.boxShadow]; });
     assert.deepEqual(sm, ['0px','0px','0px','0px','none'], 'inactive Super Master has no permanent outline');
+    const [smIcon, favIcon] = await Promise.all([
+      page.locator('.super-master-section .sm-entry-icon').evaluate(el => ({
+        tags: [...el.children].map(c => c.tagName.toLowerCase()),
+        html: el.innerHTML,
+      })),
+      page.locator('.favorites-section .sidebar-section-icon').evaluate(el => ({
+        tags: [...el.children].map(c => c.tagName.toLowerCase()),
+        html: el.innerHTML,
+      })),
+    ]);
+    assert.deepEqual(smIcon.tags, ['circle', 'polygon'], 'Super Master uses compass icon (circle + needle), not star');
+    assert.deepEqual(favIcon.tags, ['path'], 'Favorites keeps star path icon');
+    assert.notEqual(smIcon.html, favIcon.html, 'Super Master and Favorites use distinct icons');
     assert.equal(await page.locator('.favorite-row .session-status-dot').count(), 1, 'only busy Build, not idle history, shows a dot');
     const dots = await page.locator('.favorite-row .session-status-dot,.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
       const s = getComputedStyle(n), r = n.getBoundingClientRect(); return [r.width, r.height, s.backgroundColor];
