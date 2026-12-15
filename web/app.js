@@ -5150,20 +5150,9 @@
     if (isSuperMasterActive) smEntryBtn.setAttribute('aria-current', 'true');
     smEntryBtn.title = nav('openMaster');
 
-    const smIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    smIcon.setAttribute('width', '15');
-    smIcon.setAttribute('height', '15');
-    smIcon.setAttribute('viewBox', '0 0 24 24');
-    smIcon.setAttribute('fill', 'none');
-    smIcon.setAttribute('stroke', 'currentColor');
-    smIcon.setAttribute('stroke-width', '2');
-    smIcon.setAttribute('stroke-linecap', 'round');
-    smIcon.setAttribute('stroke-linejoin', 'round');
+    const smIcon = createActionSvg('compass', 15);
+    smIcon.setAttribute('stroke-width', '1.9');
     smIcon.setAttribute('class', 'sm-entry-icon');
-    smIcon.setAttribute('aria-hidden', 'true');
-    const smPath = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-    smPath.setAttribute('points', '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2');
-    smIcon.appendChild(smPath);
     smEntryBtn.appendChild(smIcon);
 
     const smLabel = document.createElement('span');
@@ -8037,6 +8026,9 @@
       add('rect', { x: 2, y: 14, width: 20, height: 8, rx: 2, ry: 2 });
       add('line', { x1: 6, y1: 6, x2: 6.01, y2: 6 });
       add('line', { x1: 6, y1: 18, x2: 6.01, y2: 18 });
+    } else if (name === 'compass') {
+      add('circle', { cx: 12, cy: 12, r: 10 });
+      add('polygon', { points: '16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76' });
     }
     return svg;
   }
