@@ -3629,6 +3629,8 @@ for (const { report, hasReviewedBaseline = false } of [
   { report: 'It is unclear whether CI failed.' },
   { report: 'It is uncertain whether CI failed.' },
   { report: 'It is uncertain whether CI failed and 3 tests failed locally.' },
+  { report: 'It is uncertain whether CI failed, or whether 3 tests failed locally.', hasReviewedBaseline: true },
+  { report: 'It is uncertain whether CI failed and I independently verified that 3 tests passed locally.' },
   { report: 'It is unclear whether the --reporter output says 3 tests failed.' },
   { report: 'I am not certain if any required checks failed.' },
   { report: 'It is not clear if any required checks failed.' },
@@ -3694,6 +3696,7 @@ for (const { evidence, findings, severity } of [
   { evidence: 'No tests failed, but CI failed on api-unit.', severity: 'P0' },
   { evidence: 'No browser trace was available and CI failed on api-unit.', severity: 'P0' },
   { evidence: 'It is unclear whether CI failed; 3 tests failed locally.', severity: 'P0' },
+  { evidence: 'It is uncertain whether CI failed and I independently verified that 3 tests failed locally.', severity: 'P0' },
   ...[' \u2014 ', ' \u2013 ', ' -- ', '; ', '. ', '\r\n', ' yet ', ' and '].map((separator) => ({
     evidence: `It is unclear whether CI failed${separator}local output confirms 3 tests failed.`,
     severity: 'P0',

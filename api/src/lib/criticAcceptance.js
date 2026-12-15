@@ -19,9 +19,10 @@ const NEGATED_GATE_FAILURE_RE = new RegExp(
   String.raw`\b(?:no|none[ \t]+of|zero|0|without|neither|nor|not|never)[ \t]+(?:(?:evidence|confirmation|indication)[ \t]+that[ \t]+)?(?:(?:the|an?|any|all|both|of|required|exact-head|api|integration|browser|\d+)[ \t]+)*${GATE_FAILURE_CLAIM}\b`,
   'gi',
 );
-// A bare "and" can coordinate two uncertain claims; a new reporting clause can assert a failure.
-const GATE_CLAUSE_BOUNDARY = String.raw`[.!?](?=\s|$)|[,;\r\n\u2013\u2014]|(?<!\S)--(?!\S)|\b(?:but|however|whereas|yet)\b`
-  + String.raw`|\band(?=[ \t]+(?:the[ \t]+)?(?:local[ \t]+)?(?:(?:CI|test|build|command)[ \t]+)?(?:output|logs?|results?)[ \t]+(?:confirms?|shows?|reports?)\b)`;
+// Coordinated "whether" alternatives stay uncertain; a new reporting clause can assert a failure.
+const GATE_CLAUSE_BOUNDARY = String.raw`[.!?](?=\s|$)|,(?![ \t]*(?:and|or)[ \t]+whether\b)|[;\r\n\u2013\u2014]|(?<!\S)--(?!\S)|\b(?:but|however|whereas|yet)\b`
+  + String.raw`|\band(?=[ \t]+(?:(?:the[ \t]+)?(?:local[ \t]+)?(?:(?:CI|test|build|command)[ \t]+)?(?:output|logs?|results?)[ \t]+(?:confirms?|shows?|reports?)`
+  + String.raw`|(?:I|we)[ \t]+(?:independently[ \t]+)?(?:verified|confirmed)[ \t]+that)\b)`;
 const UNCONFIRMED_GATE_CLAUSE_RE = new RegExp(
   String.raw`\b(?:unclear|unknown|unsure|uncertain|unverified|unconfirmed|not[ \t]+(?:clear|known|sure|certain|verified|confirmed)`
   + String.raw`|(?:cannot|can['\u2019]t|could[ \t]+not|couldn['\u2019]t|unable[ \t]+to)[ \t]+(?:tell|determine|verify|confirm))`
