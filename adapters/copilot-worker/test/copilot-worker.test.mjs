@@ -294,6 +294,7 @@ test('runner native context resumes after restart and fences older queued envelo
       return this.session();
     }
     session() {
+      let emit;
       return {
         sessionId: outcome === 'forked' ? 'different-sdk-session' : 'native-existing',
         rpc: {
@@ -311,12 +312,15 @@ test('runner native context resumes after restart and fences older queued envelo
           eventLog: { read: async ({ max }) => {
             assert.equal(max, 1);
             if (outcome === 'transient' && journalReads++ === 0) throw new Error('RPC timed out');
+            if (outcome === 'closeout-converges' && journalReads++ === 4) {
+              emit({ type: 'session.compaction_complete', data: { compactionAttemptId: 'running', success: true } });
+            }
             return { cursorStatus: 'ok', events: outcome === 'late-failure'
               ? [{ type: 'session.compaction_complete', data: { success: false } }] : [] };
           } },
         },
         on(cb) {
-          this.emit = cb;
+          this.emit = emit = cb;
           if (outcome === 'start-during-read' || outcome === 'transient') {
             const read = this.rpc.eventLog.read;
             let reads = 0;
@@ -336,7 +340,9 @@ test('runner native context resumes after restart and fences older queued envelo
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
           if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
-          if (outcome === 'compaction-pending') this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+          if (['compaction-pending', 'closeout-converges'].includes(outcome)) {
+            this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'running' } });
+          }
           this.emit({ type: 'assistant.message', data: { messageId: 'm', content: 'Finished' } });
         },
       };
@@ -365,6 +371,9 @@ test('runner native context resumes after restart and fences older queued envelo
   outcome = 'ok';
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   const resumed = { ...turn, nativeContextSessionId: 'native-existing' };
+  outcome = 'closeout-converges';
+  journalReads = 0;
+  assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, true);
   for (outcome of ['unknown', 'ignored-config', 'compaction-failed', 'compaction-pending']) {
     assert.equal((await makeRunner().runTurn({ ...resumed, sessionId: outcome })).nativeContext, undefined);
   }
@@ -389,7 +398,7 @@ test('runner native context resumes after restart and fences older queued envelo
     failurePhase: 'native_context', zeroSideEffect: true,
   });
   assert.equal(initialized, 1);
-  assert.equal(sent, 9);
+  assert.equal(sent, 10);
 });
 
 test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across worker restarts', async () => {

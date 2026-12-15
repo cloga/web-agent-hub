@@ -7,15 +7,17 @@ const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
-const { authenticateMemberRequest, canMemberAccessSession, findMemberById } = require('../lib/auth');
+const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
   createQueueService,
+  queueRoutingBinding,
   queueSnapshot,
   queuePressureSnapshot,
   isInteractiveHumanSession,
+  isNativeReplaySource,
   QueueError,
   ORPHAN_GRACE_MS,
   ORPHAN_IDLE_GRACE_MS,
@@ -24,8 +26,12 @@ const {
   STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
-const { isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch } = require('../lib/superMaster');
-const { runnerTransitionPatch } = require('../lib/superMasterSessions');
+const { buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
+  superMasterRunnerPayload } = require('../lib/superMaster');
+const { prepareSuperMasterHandover, runnerTransitionPatch } = require('../lib/superMasterSessions');
+const { authorizeFollowupReplay } = require('../lib/workOrderFollowup');
+const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
+const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
 const GLOBAL_BLOB_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_OUTBOX_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -135,6 +141,14 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
     nodeMap.get(targetHostId) || null, nodeMap)) return null;
+  const wakeTurnId = session.queueActiveTurns?.[envelope?.turnId]?.followupWakeTurnId;
+  if (wakeTurnId) {
+    const active = session.superMasterActiveTurns?.[envelope.turnId];
+    if (!active || active.runnerEpoch !== runnerEpoch(session) || envelope.payload.runnerEpoch !== active.runnerEpoch
+      || envelope.payload.sourceMessageId !== active.sourceMessageId) return null;
+    const source = await store.getMessage(session.sessionId, active.sourceMessageId);
+    if (!await authorizeFollowupReplay(store, session, member, nodeMap, source, wakeTurnId)) return null;
+  }
   if (targetHostId) {
     const host = (await store.listHosts()).find((host) => host.hostId === targetHostId);
     const node = nodeMap.get(targetHostId);
@@ -189,6 +203,35 @@ function serviceFor(store, overrides = {}) {
       if (retireTurnId && nodeMap.get(hostId)?.adapterType !== 'copilot-cli') return null;
       if (!canMemberAccessSession(member, session, nodeMap.get(hostId) || null, nodeMap)) return null;
       return runnerTransitionPatch(store, session, session, member, nodeMap, history.messages);
+    },
+    prepareNativeWakeReplay: async (session, member, source, wake, turnId) => {
+      const { sessionId, hostId } = session;
+      const nodes = await store.listAgentNodes();
+      const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+      if (!await authorizeFollowupReplay(store, session, member, nodeMap, source, wake.turnId)) return null;
+      const [policy, memory, history] = await Promise.all([
+        loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
+        store.listMessagePage(sessionId, { limit: 80 }),
+      ]);
+      const handover = await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages);
+      const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+        ...superMasterRunnerPayload(session),
+        prompt: [handover, wake.prompt].filter(Boolean).join('\n'),
+        workspacePath: session.workspacePath || undefined,
+        member: toPublicMember(member),
+        sourceMessageId: source.messageId,
+        isSuperMaster: true,
+        superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
+        localEditPolicy: policy.localEditPolicy || 'orchestrate_only',
+        executionMode: 'readonly',
+        autoApprove: false,
+        queueManaged: true,
+        deliveryMode: 'queue',
+        reportFailureToHub: true,
+        ...(wake.model ? { model: wake.model, autoWakeModelRouting: wake.autoWakeModelRouting } : {}),
+      }, { sessionId, turnId, hostId, sessionGroup: sessionGroup(sessionId) });
+      envelope.payload.queueBinding = queueRoutingBinding(session, envelope);
+      return envelope;
     },
     publish: broadcastQueue,
     publishPressure: (session) => Promise.all(Object.entries(session.queueActiveTurns || {})
@@ -373,6 +416,7 @@ function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
 
 async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   receipt = null,
+  sourceMessage = null,
   now = Date.now(),
   preStartMaxAutoRetries,
   preStartRetryDelaysMs,
@@ -384,6 +428,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const parentTurnId = turnIds[0];
   const nativeContextStop = receipt?.role === 'system' && receipt.status === 'failed'
     && receipt.failurePhase === 'native_context' && receipt.zeroSideEffect === true;
+  const backgroundNativeFailure = nativeContextStop && sourceMessage && !isNativeReplaySource(sourceMessage);
   const priorOrphanTurnIds = [];
   let activeTurnSnapshot = null;
   if (parentTurnId && hostId) {
@@ -409,7 +454,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   }
   const shouldRecoverFailure = Boolean(
     receipt && receipt.role === 'system' && receipt.status === 'failed'
-    && parentTurnId && !isInternalHandbackTurn(parentTurnId),
+    && parentTurnId && !isInternalHandbackTurn(parentTurnId) && !backgroundNativeFailure,
   );
   const settled = await service.settle(sessionId, turnIds, hostId, {
     priorOrphanTurnIds,
@@ -663,8 +708,9 @@ async function recoverHostQueues(store, hostId, {
             await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
             continue;
           }
-          const pauseInteractiveQueue = isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
-          const receipt = await persistExecutionReceipt(store, session, hostId, {
+          const pauseInteractiveQueue = !turn.followupWakeTurnId
+            && isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
+          const receipt = {
             messageId: `m_orphan_${turnId}`,
             turnId,
             role: 'system',
@@ -675,17 +721,16 @@ async function recoverHostQueues(store, hostId, {
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
-          }, { orphanedAt: now });
-          if (!receipt) continue;
-          if (receipt.failurePhase === 'orphan') {
-            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
-          }
-          receipts.set(turnId, receipt);
+          };
           const result = await require('./sessions').handleAppendMessage({
             params: { sessionId: session.sessionId },
             json: async () => receipt,
-          }, { authenticatedHost: { hostId }, persistedMessage: receipt, store });
+          }, { authenticatedHost: { hostId }, orphanedAt: now, store });
           if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
+          const saved = result.jsonBody?.message;
+          if (saved?.failurePhase === 'orphan') {
+            console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+          }
         }
         const pendingConfirmItems = (session.queuedTurns || []).filter(
           (item) => item && item.awaitingSettleConfirm && item.retryOfTurnId,

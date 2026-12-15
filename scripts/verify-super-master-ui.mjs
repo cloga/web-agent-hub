@@ -416,6 +416,21 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         payload: { participantId: 'sm_epoch_2', message: 'A checkpoint is needed', failurePhase: 'native_context',
           zeroSideEffect: true, turnTelemetry: { turnProfile: 'super_master_interactive' } } });
       check(!state.messages.some((message) => message.turnId === 'native-rejected'), 'recovering native context has no error bubble');
+      app.handleHubEvent({ type: 'turn.error', sessionId: old.sessionId, hostId: old.hostId, turnId: 'hidden-wake-rejected',
+        payload: { participantId: 'sm_epoch_2', message: 'Hidden wake requires a checkpoint',
+          failurePhase: 'native_context', zeroSideEffect: true } });
+      check(!state.messages.some((message) => message.turnId === 'hidden-wake-rejected')
+        && !document.querySelector('#messages').textContent.includes('Hidden wake requires a checkpoint'),
+        'hidden wake without interactive telemetry waits silently for the durable recovery outcome');
+      app.handleHubEvent({ type: 'session.message', sessionId: old.sessionId, payload: { message: {
+        messageId: 'native-wake-terminal', turnId: 'native-wake-exhausted', role: 'system', status: 'failed',
+        failurePhase: 'native_context', zeroSideEffect: true,
+        content: '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。',
+        recoveryMeta: { canResume: false },
+      } } });
+      check(document.querySelector('.system-event-strip')?.textContent.includes('后台跟进未能恢复上下文')
+        && !document.querySelector('#messages [data-queue-recover="resume_interrupted"]'),
+        'persisted followup exhaustion is localized and does not offer a human replay');
       const staleStatus = app.refreshSessionsStatus();
       app.handleHubEvent({ type: 'session.queue.updated', sessionId: old.sessionId, payload: {
         sessionId: old.sessionId, queueVersion: ${++nativeReplayQueueVersion}, queuedTurns: [],

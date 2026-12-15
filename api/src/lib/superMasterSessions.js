@@ -294,6 +294,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         [turnId]: {
           ...latest.queueActiveTurns?.[turnId],
           hostId: session.hostId, createdAt: latest.queueActiveTurns?.[turnId]?.createdAt || new Date().toISOString(),
+          ...(reasoningOrOpts.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
         },
       } } : {}),
       superMasterActiveTurns: {

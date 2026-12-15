@@ -1948,15 +1948,14 @@ export function createCopilotRunner({
       const effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
       const pendingCompactions = new Set();
-      const readNativeCompactionState = async () => {
-        if (typeof session.rpc?.eventLog?.read !== 'function') return false;
+      const readNativeCompactionState = async (probe) => {
         const pendingAtRead = new Set(pendingCompactions);
         try {
-          const { events, cursorStatus } = await withBoundedTimeout(session.rpc.eventLog.read({
+          const { events, cursorStatus } = await probe(() => session.rpc.eventLog.read({
             direction: 'backward', max: 1, agentScope: 'primary',
             types: ['session.compaction_start', 'session.compaction_complete'],
-          }), Math.min(lifecycleTimeoutMs, 2000), 'SDK compaction journal read timed out.');
-          if (cursorStatus !== 'ok' || !Array.isArray(events)) return false;
+          }));
+          if (cursorStatus !== 'ok' || !Array.isArray(events)) return 'journal_unverified';
           const last = events.at(-1);
           if (last?.type === 'session.compaction_complete') {
             if (last.data?.success !== true) nativeCompactionFailed = true;
@@ -1964,43 +1963,59 @@ export function createCopilotRunner({
               pendingCompactions.delete(last.data.compactionAttemptId);
             }
           }
-          return !last || (last.type === 'session.compaction_complete' && last.data?.success === true);
-        } catch (error) {
-          logger.warn('[copilot-worker] SDK compaction journal could not be verified:', error.message);
-          return false;
+          if (nativeCompactionFailed) return 'compaction_failed';
+          if (last?.type === 'session.compaction_start' || pendingCompactions.size > 0) return 'compaction_pending';
+          return !last || last.type === 'session.compaction_complete' ? '' : 'journal_unverified';
+        } catch {
+          return 'journal_read_failed';
         }
       };
       const verifyNativeContext = async ({ verifyThreshold = false } = {}) => {
-        if (typeof session.rpc?.eventLog?.read !== 'function'
-          || (verifyThreshold && typeof session.rpc?.metadata?.contextInfo !== 'function')) return false;
+        const stage = verifyThreshold ? 'closeout' : 'resume';
+        const reject = (reason) => {
+          if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}.`);
+          return false;
+        };
+        if (typeof session.rpc?.eventLog?.read !== 'function') return reject('journal_unsupported');
+        if (verifyThreshold && typeof session.rpc?.metadata?.contextInfo !== 'function') return reject('threshold_unsupported');
+        const deadline = verifyThreshold ? performance.now() + 2000 : Infinity;
+        const delays = verifyThreshold ? [0, 200, 400, 800] : [0, 200, 200];
+        const probe = (read) => {
+          const timeout = Math.floor(Math.min(2000, deadline - performance.now()));
+          if (timeout <= 0) throw new Error('SDK native context probe budget exhausted.');
+          return withBoundedTimeout(withAbortSignal(read, ctx.signal), timeout, 'SDK native context probe timed out.');
+        };
         let thresholdVerified = !verifyThreshold;
+        let reason = 'threshold_unverified';
         // The journal and live events can straddle background compaction. Retry
         // missing evidence, but never override a known failure in this session.
-        for (let attempt = 0; attempt < 3 && !nativeCompactionFailed && !ctx.signal?.aborted; attempt++) {
+        for (const delay of delays) {
+          if (nativeCompactionFailed || ctx.signal?.aborted || performance.now() + delay >= deadline) break;
+          if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+          if (nativeCompactionFailed || ctx.signal?.aborted) break;
           if (!thresholdVerified) {
             try {
-              const { contextInfo } = await withBoundedTimeout(
-                session.rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }),
-                Math.min(lifecycleTimeoutMs, 2000),
-                'SDK context info timed out.',
-              );
+              const { contextInfo } = await probe(() => session.rpc.metadata.contextInfo({
+                promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false,
+              }));
               const { compactionThreshold, promptTokenLimit } = contextInfo || {};
+              reason = 'threshold_unverified';
               if (Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
                 && Number.isFinite(compactionThreshold) && compactionThreshold > 0) {
-                if (Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) > 1) return false;
+                if (Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) > 1) return reject('threshold_mismatch');
                 thresholdVerified = true;
               }
-            } catch (error) {
-              logger.warn('[copilot-worker] SDK native context could not be verified:', error.message);
+            } catch {
+              reason = 'threshold_read_failed';
             }
           }
-          if (thresholdVerified && await readNativeCompactionState()
-            && !nativeCompactionFailed && pendingCompactions.size === 0) return true;
-          if (attempt < 2 && !nativeCompactionFailed && !ctx.signal?.aborted) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
+          if (thresholdVerified && !nativeCompactionFailed && !ctx.signal?.aborted) {
+            reason = await readNativeCompactionState(probe);
+            if (!reason && !nativeCompactionFailed && pendingCompactions.size === 0
+              && !ctx.signal?.aborted && performance.now() < deadline) return true;
           }
         }
-        return false;
+        return reject(nativeCompactionFailed ? 'compaction_failed' : (reason || 'probe_budget_exhausted'));
       };
       const mcpMeta = { servers: new Map() };
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
