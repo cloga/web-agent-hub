@@ -911,7 +911,7 @@ async function withdrawUnsentWake(store, runner, turnId, messageId, claims, unch
     && hook.wakeAttempts === Number(claim.followupHook.wakeAttempts || 0) + 1
     && hook.wakeSessionId === sessionId && hook.wakeHostId === hostId
     && hook.wakeTurnId === turnId && hook.wakeMessageId === messageId;
-  // Cancelling one batch member also removes the shared pending row. Absence alone is not proof.
+  // Cancellation may remove the pending row. Charged wakes still need proof of the exact cancellation.
   const cancelledMember = async () => {
     for (const claim of claims) {
       const hook = (await store.getWorkOrder(claim.roomId, claim.workOrderId))?.followupHook;
@@ -921,7 +921,7 @@ async function withdrawUnsentWake(store, runner, turnId, messageId, claims, unch
   };
   const pending = await store.getPendingTurn(hostId, turnId);
   if (pending ? pending.sessionId !== sessionId || pending.envelope?.payload?.sourceMessageId !== messageId
-    : !await cancelledMember()) return false;
+    : !unchargedPacketId && !await cancelledMember()) return false;
   const { result } = await store.mutateSession(sessionId, (latest) => {
     const lease = latest.superMasterLease;
     const active = latest.superMasterActiveTurns?.[turnId];
@@ -943,7 +943,7 @@ async function withdrawUnsentWake(store, runner, turnId, messageId, claims, unch
   const removed = !pending || await store.ackPendingTurn(hostId, turnId, {
     expectedDigest: pendingTurnDigest(pending), retireUnsent: true,
   });
-  if (!removed && (await store.getPendingTurn(hostId, turnId) || !await cancelledMember())) {
+  if (!removed && (await store.getPendingTurn(hostId, turnId) || (!unchargedPacketId && !await cancelledMember()))) {
     console.warn('[followup] Pending wake changed during withdrawal; retaining the existing attempt.', turnId);
     return false;
   }

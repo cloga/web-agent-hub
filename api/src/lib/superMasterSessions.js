@@ -231,11 +231,13 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
     if (retry) await store.deleteQueueOutbox(session.sessionId, retry.outboxId);
     return null;
   }
-  const cleanup = { beforeRunnerEpoch: transition.runnerEpoch };
-  await store.deletePendingTurnsForSession(oldHostId, session.sessionId, cleanup);
   for (const foreignHostId of retired.foreignHostIds) {
-    if (foreignHostId && foreignHostId !== oldHostId && foreignHostId !== target.hostId) {
-      await store.deletePendingTurnsForSession(foreignHostId, session.sessionId, cleanup);
+    if (!foreignHostId || foreignHostId === target.hostId) continue;
+    try {
+      await store.deletePendingTurnsForSession(foreignHostId, session.sessionId, { beforeRunnerEpoch: transition.runnerEpoch });
+    } catch (error) {
+      // The switch and any retry are committed. The old host's next poll can retire the exact row.
+      console.warn('[super-master] Deferred retired host cleanup.', session.sessionId, foreignHostId, error.message);
     }
   }
   if (typeof store.deleteQueueOutbox === 'function') {

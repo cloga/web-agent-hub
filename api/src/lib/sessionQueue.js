@@ -353,8 +353,12 @@ function createQueueService({
         if (method === 'DELETE') {
           if (lock && !ownsLock) throw new QueueError(409, 'Queue is being edited in another window.');
           if (preparing) throw new QueueError(409, 'A queued message is being dispatched.');
-          patch = { queuedTurns: queue.filter((item) => item.nativeReplayMessageId),
-            queueCollapsed: false, queueEditLock: null, queueDispatch: null, queueError: '', queuePaused: null };
+          patch = {
+            queuedTurns: queue.filter((item) => item.nativeReplayMessageId),
+            queueCollapsed: false, queueEditLock: null, queueError: '', queuePaused: null,
+            // Clear only owns queue items. Stop is the cancellation path for an accepted immediate input.
+            ...(latest.isSuperMaster && latest.queueDispatch?.inputOutboxId ? {} : { queueDispatch: null }),
+          };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
           patch = { queueCollapsed: body.queueCollapsed };
         } else {
@@ -738,8 +742,15 @@ function createQueueService({
     return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);
   }
 
+  function acceptedInput(turnId, message) {
+    return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+      turnId, message, realtimeDispatched: false,
+    } };
+  }
+
   async function finishPreparation(sessionId, session, claim, owner) {
     let savedInput;
+    let accepted = false;
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
@@ -766,6 +777,7 @@ function createQueueService({
               });
               const result = await finishPreparation(sessionId, session, claim, owner);
               completedDuringSubmit = true;
+              accepted = result.status === 202;
               return result;
             },
           } : {}),
@@ -784,6 +796,9 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
+        if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
+          throw new QueueError(409, response.jsonBody.error);
+        }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
             latest.queueDispatch?.leaseOwner === owner ? {
@@ -854,6 +869,7 @@ function createQueueService({
         };
       });
       if (!committedByUs) throw new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+      accepted = true;
       if (claim.reservation.inputOutboxId) {
         await cleanupOutboxes(sessionId, { completedOutboxIds: [claim.reservation.inputOutboxId] });
       }
@@ -873,10 +889,17 @@ function createQueueService({
       };
     } catch (error) {
       const { turnId, inputOutboxId } = claim.reservation;
-      const inputConflict = session.isSuperMaster && inputOutboxId && error instanceof QueueError && error.status === 409;
+      const immediate = session.isSuperMaster && inputOutboxId;
+      const inputConflict = immediate && error instanceof QueueError && error.status === 409;
       // Keep the insert receipt: a later transcript scan can miss a temporarily unavailable Blob.
-      const message = inputConflict ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
+      const message = immediate && accepted ? savedInput
+        : inputConflict ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
       const saved = message?.role === 'user' && message.turnId === turnId && message.messageId === `m_${turnId}`;
+      // Once the durable handoff commits, notification and transport errors cannot undo acceptance.
+      if (accepted && saved) {
+        console.error('[session.queue] Post-commit delivery failed; input already accepted.', sessionId, turnId, error.message);
+        return acceptedInput(turnId, message);
+      }
       // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
       const release = (error instanceof QueueError && error.status === 403) || (inputConflict && !saved && !claim.recoveredInput);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
@@ -905,9 +928,7 @@ function createQueueService({
       // A 409 restores the client's draft. A retained or already claimed input must not be resubmitted.
       if (saved && ((failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
         || failed?.queueActiveTurns?.[turnId] || failed?.superMasterCompletedTurns?.[turnId]?.sourceMessageId === message.messageId)) {
-        return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
-          turnId, message, realtimeDispatched: false,
-        } };
+        return acceptedInput(turnId, message);
       }
       throw error;
     }

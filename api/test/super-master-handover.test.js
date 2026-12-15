@@ -284,16 +284,19 @@ test('all-hosts-offline retains the instruction and exposes an honest recovery n
   assert.equal((await store.listPendingTurns('a')).length, 1);
 });
 
+function failRealtimeOnA(store) {
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
+    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
+    return { ok: false, status: 503, text: async () => 'Unavailable' };
+  };
+}
+
 test('realtime failure fails over only when current health also becomes unreachable, not on shared PubSub fallback', async (t) => {
   const { store, submit, reply } = await fixture(t);
-  globalThis.fetch = async (_url, options) => {
-    const event = JSON.parse(options.body);
-    if (event.type === 'turn.start' && event.hostId === 'a') {
-      store.hosts.get('a').status = 'unreachable';
-      return { ok: false, status: 503, text: async () => 'Unavailable' };
-    }
-    return { ok: true, status: 202 };
-  };
+  failRealtimeOnA(store);
   const moved = await submit('Dispatch during host failure');
   assert.equal(moved.jsonBody.session.hostId, 'b');
   assert.equal(moved.jsonBody.realtimeDispatched, true);
@@ -307,6 +310,41 @@ test('realtime failure fails over only when current health also becomes unreacha
   const stayed = await submit('Storage fallback');
   assert.equal(stayed.jsonBody.session.hostId, 'b');
   assert.equal(stayed.jsonBody.realtimeDispatched, false);
+});
+
+test('old-host cleanup failure after failover keeps acceptance and is retried by polling', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  failRealtimeOnA(store);
+  t.mock.method(store, 'deletePendingTurnsForSession', async () => {
+    throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+  }, { times: 1 });
+  const result = await submit('Committed on B');
+  assert.equal(result.status, 202);
+  const { turnId } = result.jsonBody;
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', turnId]]);
+  assert.deepEqual(await filterQueuePendingTurns(store, await store.listPendingTurns('a')), []);
+  assert.equal(await store.getPendingTurn('a', turnId), null);
+  assert.ok(await store.getPendingTurn('b', turnId));
+});
+
+test('a failed notice cannot reject a committed backup outbox before heartbeat delivery', async (t) => {
+  const { store, submit, sent } = await fixture(t);
+  failRealtimeOnA(store);
+  const append = store.appendMessage.bind(store);
+  t.mock.method(store, 'appendMessage', async (id, message, options) => {
+    if (message.role === 'system' && (await store.getSession(id)).hostId === 'b') {
+      throw Object.assign(new Error('Notice storage unavailable'), { statusCode: 503 });
+    }
+    return append(id, message, options);
+  });
+  const result = await submit('Keep the backup receipt');
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.realtimeDispatched, false);
+  assert.equal((await store.getSession('sm')).queueOutbox[0].turnId, result.jsonBody.turnId);
+  await recoverHostQueues(store, 'b', { idle: true });
+  await recoverHostQueues(store, 'b', { idle: true });
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start').map((e) => [e.hostId, e.turnId]), [['b', result.jsonBody.turnId]]);
 });
 
 test('a late A-to-B cleanup cannot remove a new polling delivery after returning to A', async (t) => {
@@ -332,13 +370,7 @@ test('a late A-to-B cleanup cannot remove a new polling delivery after returning
 test('Stop after the failover commit fences both polling and realtime delivery on the backup', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { store, submit, headers, sent } = await fixture(t);
-  const fetch = globalThis.fetch;
-  globalThis.fetch = async (url, options) => {
-    const event = JSON.parse(options.body);
-    if (event.type !== 'turn.start' || event.hostId !== 'a') return fetch(url, options);
-    await store.upsertHost({ hostId: 'a', status: 'unreachable' });
-    return { ok: false, status: 503, text: async () => 'Unavailable' };
-  };
+  failRealtimeOnA(store);
   const remove = store.deletePendingTurnsForSession.bind(store);
   let stopped;
   t.mock.method(store, 'deletePendingTurnsForSession', async (...args) => {
@@ -879,6 +911,24 @@ test('native context: a room sweep retries an interrupted single wake before bat
   }
 });
 
+test('cancellation during packet persistence cannot leave an uncharged registration blocking checkpoints', async (t) => {
+  const { store, rollover, sent } = await fixture(t);
+  const { orders: [order], wakeOptions } = await prepareHiddenWake(store);
+  const put = store.putQueueOutbox.bind(store);
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const packet = await put(...args);
+    assert.equal((await cancelWorkOrderFollowup(store, 'sm', order.workOrderId)).ok, true);
+    return packet;
+  }, { times: 1 });
+  const stopped = await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+  assert.equal(stopped.followupHook.status, 'cancelled');
+  assert.equal(stopped.followupHook.wakeAttempts, 0);
+  assert.deepEqual(sent.filter((e) => e.type === 'turn.start'), []);
+  assert.deepEqual(await store.listPendingTurns('a'), []);
+  assert.equal((await rollover()).status, 201);
+  assert.deepEqual(await store.listQueueOutboxes('sm'), []);
+});
+
 test('a cancelled single wake cannot supply the goal of a new same-key registration', async (t) => {
   const { store } = await fixture(t);
   const { orders: [first], pending, wakeOptions } = await prepareHiddenWake(store, { interrupt: true });
@@ -1148,6 +1198,45 @@ test('native context: an immediate input saved before lease loss stays accepted 
   assert.equal(starts()[0].payload.sourceMessageId, message.messageId);
   assert.equal(starts()[0].payload.prompt.split('Execute exactly once').length, 2);
   assert.deepEqual((await store.listMessages('sm')).filter((m) => m.role === 'user'), [message]);
+});
+
+test('clearing queued messages leaves the accepted immediate input for heartbeat recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent, headers } = await fixture(t);
+  const first = await retainBusyInput(t, store, submit);
+  assert.equal(first.status, 202);
+  await queueTwoUserMessages(store, headers);
+  const clear = await handleSessionQueue(req({}, headers, { sessionId: 'sm' }), { operation: 'DELETE' });
+  assert.equal(clear.status, 200);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns, []);
+  await store.updateSession('sm', { superMasterLease: null });
+  await recoverHostQueues(store, 'a', { idle: true });
+  assert.deepEqual(sent.filter((event) => event.type === 'turn.start').map((e) => e.turnId), [first.jsonBody.turnId]);
+});
+
+test('heartbeat can finish the twentieth registered input without admitting a twenty-first', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, submit, sent } = await fixture(t);
+  for (let i = 1; i < 20; i++) assert.equal((await submit(`Sibling ${i}`)).status, 202);
+  const put = store.putQueueOutbox.bind(store);
+  let reclaimed;
+  t.mock.method(store, 'putQueueOutbox', async (...args) => {
+    const packet = await put(...args);
+    if (!reclaimed && packet.envelopes) {
+      reclaimed = packet.envelopes[0].turnId;
+      t.mock.timers.tick(120001);
+      await store.upsertHost({ hostId: 'a' });
+      await recoverHostQueues(store, 'a', { idle: false });
+    }
+    return packet;
+  });
+  const result = await submit('Last free slot');
+  assert.equal(result.status, 202);
+  assert.equal(result.jsonBody.turnId, reclaimed);
+  assert.equal(sent.filter((e) => e.type === 'turn.start' && e.turnId === reclaimed).length, 1);
+  assert.ok(await store.getPendingTurn('a', reclaimed));
+  assert.equal((await submit('Over limit')).status, 409);
+  assert.equal((await store.getSession('sm')).queueDispatch, null);
 });
 
 test('a later submission cannot evict an accepted immediate input when the host goes offline', async (t) => {

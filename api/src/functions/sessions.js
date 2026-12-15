@@ -3145,7 +3145,9 @@ async function submitDirectTurn({
     compactNotice = compacted.message;
     if (compactNotice) history = [...history, compactNotice];
   }
-  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).length >= 20) {
+  const ownSlot = inputOutboxId && session.superMasterActiveTurns?.[options.turnId]?.sourceMessageId === inputMessageId
+    ? options.turnId : null;
+  if (session.isSuperMaster && Object.keys(session.superMasterActiveTurns || {}).filter((id) => id !== ownSlot).length >= 20) {
     return { status: 409, jsonBody: { error: '待处理指令较多，请等待当前轮次或切换宿主后重试。', code: 'SUPER_MASTER_QUEUE_FULL' } };
   }
   const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
