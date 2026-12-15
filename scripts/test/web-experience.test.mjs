@@ -509,6 +509,60 @@ test('completed execution traces never attach to hidden, stripped-system, empty-
   assert.equal(attached[attIdx + 1]._traceAnchorMessage, messages[9]);
 });
 
+test('mergeIdentifiedTrace preserves known step timestamps across restore and late updates without borrowing (#128)', () => {
+  const { context } = traceFixture();
+  const t1 = 1765780001000;
+  const t2 = 1765780005000;
+  const initial = {
+    traceRevision: 2,
+    totalCount: 2,
+    tools: [
+      { ordinal: 1, revision: 1, label: 'read', at: t1, status: 'running' },
+      { ordinal: 2, revision: 2, label: 'read', at: null, status: 'running' },
+    ],
+  };
+  const merged = context.restoreExecutionTrace(initial, {
+    traceRevision: 4,
+    totalCount: 3,
+    tools: [
+      { ordinal: 1, revision: 3, label: 'read', at: null, status: 'success', durationMs: 25 },
+      { ordinal: 2, revision: 3, label: 'read', at: null, status: 'success' },
+      { ordinal: 3, revision: 4, label: 'grep', at: t2, status: 'running' },
+    ],
+  });
+  assert.deepEqual(Array.from(merged.tools, (s) => s.at), [t1, null, t2]);
+  assert.equal(merged.tools[0].status, 'success');
+  assert.equal(merged.tools[0].durationMs, 25);
+
+  const backfilled = context.mergeIdentifiedTrace(merged, { traceRevision: 4, totalCount: 3 }, [
+    { ordinal: 2, revision: 1, label: 'read', at: t1 + 500, status: 'running' },
+  ]);
+  assert.equal(backfilled.tools[1].at, t1 + 500);
+  assert.equal(backfilled.tools[1].status, 'success', 'late revision does not downgrade settled status');
+});
+
+test('persistExecutionTraceSnapshot persists authoritative traceStartedAt even before first tool step (#79)', () => {
+  const storage = new Map();
+  const state = { member: { memberId: 'owner' }, activeSessionId: 's1', sessionStreams: new Map() };
+  const context = vm.createContext({
+    state,
+    localStorage: { getItem: (k) => storage.get(k) || null, setItem: (k, v) => storage.set(k, v) },
+    computeMessagesRenderSignature: JSON.stringify,
+  });
+  vm.runInContext(helpers, context);
+  vm.runInContext(app.slice(app.indexOf('  function applyActiveStreamSnapshot('),
+    app.indexOf('  let liveTurnTimerInterval')), context);
+  vm.runInContext(app.slice(app.indexOf('  function upsertSessionStream('),
+    app.indexOf('  const SESSION_READ_STORAGE_KEY')), context);
+
+  const hostStart = 1765780000000;
+  context.upsertSessionStream('s1', (s) => ({ ...s, turnId: 'turn-79', text: 'working' }), 'turn-79');
+  context.upsertSessionStream('s1', (s) => ({ ...s, turnId: 'turn-79', traceStartedAt: hostStart, startedAt: hostStart }), 'turn-79');
+  assert.equal(state.sessionStreams.get('s1').startedAt, hostStart);
+  const restored = context.restoreExecutionTraceSnapshot('s1', 'turn-79');
+  assert.equal(restored?.traceStartedAt, hostStart);
+});
+
 test('renderMessages guards hidden messages, empty assistant rows, and orphan completed execution traces', () => {
   const renderStart = app.indexOf('  function renderMessages(');
   const renderEnd = app.search(/\r?\n  \}\r?\n(?=\s*(?:\/\/|function ))/m) > renderStart

@@ -90,8 +90,14 @@
     const rows = new Map();
     for (const raw of [...stream.tools, ...incoming]) {
       const step = normalizeExecutionStep(raw);
-      if (step.ordinal > Math.max(0, totalCount - EXECUTION_TRACE_LIMIT) && step.ordinal <= totalCount
-        && step.revision >= (rows.get(step.ordinal)?.revision || 0)) rows.set(step.ordinal, step);
+      if (step.ordinal > Math.max(0, totalCount - EXECUTION_TRACE_LIMIT) && step.ordinal <= totalCount) {
+        const existing = rows.get(step.ordinal);
+        if (!existing || step.revision >= existing.revision) {
+          rows.set(step.ordinal, existing?.at != null && step.at === null ? { ...step, at: existing.at } : step);
+        } else if (existing.at === null && step.at !== null) {
+          rows.set(step.ordinal, { ...existing, at: step.at });
+        }
+      }
     }
     return {
       traceRevision, totalCount,
@@ -131,12 +137,14 @@
   function restoreExecutionTraceSnapshot(sessionId, turnId) {
     const saved = loadExecutionTraceSnapshots().find(([id, trace]) => id === sessionId && trace.turnId === turnId)?.[1];
     return saved ? { turnId, ...restoreExecutionTrace({ tools: [] }, saved),
+      ...(Number.isSafeInteger(saved.traceStartedAt) && saved.traceStartedAt > 0 ? { traceStartedAt: saved.traceStartedAt } : {}),
       ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}) } : null;
   }
 
   function persistExecutionTraceSnapshot(sessionId, stream) {
     const entries = loadExecutionTraceSnapshots().filter(([id]) => id !== sessionId);
-    if (stream?.turnId && (stream.tools.length || Number.isSafeInteger(stream.traceRevision) || stream.steeredTurnIds?.length)) {
+    const hasStartedAt = Number.isSafeInteger(stream?.traceStartedAt) && stream.traceStartedAt > 0;
+    if (stream?.turnId && (stream.tools.length || Number.isSafeInteger(stream.traceRevision) || hasStartedAt || stream.steeredTurnIds?.length)) {
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
@@ -14869,8 +14877,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.steeredTurnIds])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.steeredTurnIds])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steeredTurnIds])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steeredTurnIds])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
