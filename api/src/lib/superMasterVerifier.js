@@ -483,9 +483,13 @@ function reviewPrNumber(workOrder, precheck, repo) {
     ? numbers[0] : null;
 }
 
-function samePrTarget(left, right) {
+function samePrScope(left, right) {
   return Boolean(left && right && left.repo === right.repo && left.prNumber === right.prNumber
-    && left.ref === right.ref && left.sha === right.sha);
+    && left.ref === right.ref);
+}
+
+function samePrTarget(left, right) {
+  return samePrScope(left, right) && left.sha === right.sha;
 }
 
 function sameReviewBase(left, right) {
@@ -497,7 +501,8 @@ async function checkLiveReviewBase(workOrder) {
   if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
   const observed = await createGitHubIssueReader(reviewBase.repo)
     .readPullRequestBase(reviewBase.prNumber, headSha, { allowMerged: !isUnifiedPremergeOrder(workOrder) });
-  return observed.status === 'confirmed' && !samePrTarget(reviewBase, observed.base) ? { status: 'changed' } : observed;
+  return observed.status === 'confirmed' && !samePrTarget(reviewBase, observed.base)
+    ? { status: 'changed', scopeChanged: !samePrScope(reviewBase, observed.base) } : observed;
 }
 
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase } = {}) {
@@ -803,7 +808,8 @@ function resetHumanDecisionState() {
   };
 }
 
-function retryPrReviewPatch(workOrder, status, nowMs = Date.now()) {
+function retryPrReviewPatch(workOrder, { status, scopeChanged }, nowMs = Date.now()) {
+  const priorRetry = workOrder.verificationBaseRetry;
   return {
     ...resetHumanDecisionState(),
     verificationStatus: 'pending_verification',
@@ -813,7 +819,9 @@ function retryPrReviewPatch(workOrder, status, nowMs = Date.now()) {
     verificationEvidence: status === 'changed' ? 'The PR binding changed; a full independent review is required.'
       : 'GitHub could not confirm the PR binding; independent review will retry.',
     verificationBaseRetry: {
-      forceFull: status === 'changed' || workOrder.verificationBaseRetry?.forceFull === true,
+      forceFull: status === 'changed' || priorRetry?.forceFull === true,
+      scopeChanged: scopeChanged === true || (priorRetry?.scopeChanged ?? (priorRetry?.forceFull ? undefined : false)),
+      previousBase: priorRetry?.previousBase || workOrder.verificationPrecheck?.reviewBase || null,
       notBefore: status === 'changed' ? nowMs : nowMs + 60000,
     },
     acceptedDelivery: null,
@@ -982,7 +990,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
       && (githubVerification?.retryable
         || (precheck.passed && observedPrNumber !== undefined && !observedReviewBase?.mergeBaseSha))) {
-      return { patch: retryPrReviewPatch(latest, 'unavailable'), result: { deferredBaseRetry: true } };
+      return { patch: retryPrReviewPatch(latest, { status: 'unavailable' }), result: { deferredBaseRetry: true } };
     }
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
@@ -1142,10 +1150,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const lastReviewedBase = (latest.verificationHistory || []).findLast((entry) => (
       entry?.isolatedVerifier && entry.reviewedBase && entry.stage1ShortCircuit !== true
     ))?.reviewedBase;
+    const baseRetry = latest.verificationBaseRetry;
+    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
+    const scopeChanged = priorBases.some((base) => (
+      (latestPrNumber && base.prNumber !== latestPrNumber) || (reviewBase && !samePrScope(base, reviewBase))
+    ));
+    // Legacy full retries did not record whether GitHub had reported a retarget.
+    const unclassifiedRetry = baseRetry?.forceFull === true && (baseRetry.scopeChanged === undefined || !priorBases.length);
     const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
-      && (latest.verificationBaseRetry?.forceFull === true || Boolean(lastReviewedBase && reviewBase
-        && (lastReviewedBase.prNumber !== reviewBase.prNumber || lastReviewedBase.ref !== reviewBase.ref
-          || lastReviewedBase.mergeBaseSha !== reviewBase.mergeBaseSha)));
+      && (scopeChanged || baseRetry?.scopeChanged === true || unclassifiedRetry);
     const claimReviewScope = routeHost
       ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, { isAncestor, reviewBase }) : null;
     return {
@@ -1565,7 +1578,7 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
   if (!targetHost) {
     return { dispatched: false, reason: 'no_capable_merge_host', workOrder };
   }
-  const liveBase = baseReviewed ? (await checkLiveReviewBase(workOrder)).status : 'changed';
+  const liveBase = baseReviewed ? await checkLiveReviewBase(workOrder) : { status: 'changed' };
   const nowIso = new Date(nowMs).toISOString();
   const leaseUntil = new Date(nowMs + MERGE_LEASE_MS).toISOString();
   const claim = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
@@ -1573,10 +1586,10 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
     if (!rechecked.eligible || rechecked.requestId !== plan.requestId) {
       return { abort: true, result: { ...rechecked, dispatched: false } };
     }
-    if (liveBase !== 'confirmed' || !currentBaseReview(latest)
+    if (liveBase.status !== 'confirmed' || !currentBaseReview(latest)
       || !sameReviewBase(workOrder.verificationPrecheck?.reviewBase, latest.verificationPrecheck?.reviewBase)) {
       const result = { dispatched: false, reason: !baseReviewed ? 'missing_independent_review_for_base'
-        : liveBase === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
+        : liveBase.status === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
       return ['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status)
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
     }
@@ -1744,7 +1757,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
     }
     const code = String(body.code || (body.merged === true ? 'MERGE_UNCONFIRMED' : 'MERGE_FAILED')).trim().slice(0, 64);
     if (code === 'STALE_BASE' && ms.expectedBaseRef && ['merging', 'inconclusive'].includes(ms.status)) {
-      return { patch: retryPrReviewPatch(latest, 'changed', Date.parse(nowIso)), result: { ok: true, merged: false, code } };
+      return { patch: retryPrReviewPatch(latest, { status: 'changed' }, Date.parse(nowIso)), result: { ok: true, merged: false, code } };
     }
     if (code === 'MERGE_UNCONFIRMED' && ms.status === 'inconclusive') {
       return { abort: true, result: { ok: true, deduplicated: true, merged: false, code } };
@@ -1783,7 +1796,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
 
 module.exports = {
   VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
-  verifiedPremergePr, evaluatePremergeFindings, checkLiveReviewBase, sameReviewBase, retryPrReviewPatch,
+  verifiedPremergePr, evaluatePremergeFindings, checkLiveReviewBase, samePrScope, sameReviewBase, retryPrReviewPatch,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildCategorySweepReworkEvidence, updateReviewMetrics, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

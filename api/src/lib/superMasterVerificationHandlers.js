@@ -51,6 +51,7 @@ const {
   verifiedPremergePr,
   evaluatePremergeFindings,
   checkLiveReviewBase,
+  samePrScope,
   sameReviewBase,
   retryPrReviewPatch,
   startIsolatedVerification,
@@ -1207,12 +1208,14 @@ function createSuperMasterVerificationHandlers({
       if (staleRun) return { abort: true, result: { strictGate: { allowed: false, ...staleRun } } };
       let githubMergeReceipt;
       if (needsBaseConfirmation(latest)) {
-        const status = liveBase?.status === 'confirmed'
-          && (!sameReviewBase(existing.verificationPrecheck?.reviewBase, latest.verificationPrecheck.reviewBase)
-            || existing.verificationPrecheck.headSha !== latest.verificationPrecheck.headSha)
-          ? 'changed' : liveBase?.status;
-        if (status !== 'confirmed') {
-          return { patch: retryPrReviewPatch(latest, status || 'unavailable'), result: { retryPrReview: true, liveBase: status } };
+        const previousBase = existing.verificationPrecheck?.reviewBase;
+        const currentBase = latest.verificationPrecheck.reviewBase;
+        const observation = liveBase?.status === 'confirmed'
+          && (!sameReviewBase(previousBase, currentBase) || existing.verificationPrecheck.headSha !== latest.verificationPrecheck.headSha)
+          ? { status: 'changed', scopeChanged: Boolean(currentBase && !samePrScope(previousBase, currentBase)) }
+          : liveBase || { status: 'unavailable' };
+        if (observation.status !== 'confirmed') {
+          return { patch: retryPrReviewPatch(latest, observation), result: { retryPrReview: true, liveBase: observation.status } };
         }
         githubMergeReceipt = liveBase.githubMergeReceipt;
       }
