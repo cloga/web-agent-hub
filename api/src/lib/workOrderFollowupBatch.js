@@ -25,6 +25,7 @@ const {
   reconcileFollowupTurnCompleted,
   recordFollowupWakeDelivery,
   withdrawUnsentWake,
+  retireStaleWakeTurns,
   withFollowupWakeDelivery,
 } = require('./workOrderFollowup');
 
@@ -265,7 +266,7 @@ async function dispatchBatchBucket({
     policy: contextPreview.policy || {},
   });
 
-  if (!modelRouting.allowed && isLegacyOnlyBucket) {
+  if (!modelRouting.allowed && isLegacyOnlyBucket && modelRouting.source !== 'explicit_lock') {
     modelRouting = {
       ...modelRouting,
       allowed: true,
@@ -477,6 +478,14 @@ async function dispatchBatchBucket({
         return false;
       } } : {}),
     });
+    if (!ok) {
+      const orphan = await store.getPendingTurn(parent.hostId, turnId);
+      const latestSession = orphan ? await store.getSession(parent.sessionId) : null;
+      if (orphan && orphan.sessionId === parent.sessionId && orphan.envelope?.payload?.sourceMessageId === trigger.messageId
+        && !latestSession?.superMasterActiveTurns?.[turnId]) {
+        await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(orphan) }).catch(() => {});
+      }
+    }
     return { saved: ok };
   }, { waitMs: 5000 });
 
@@ -502,6 +511,7 @@ async function flushCoalescedFollowupBatches({
   authorizeRunner,
   buildRunnerContext,
   candidateHosts = [],
+  immediateBacklog = false,
 }) {
   const pendingOrders = [];
   for (const order of orders) {
@@ -551,12 +561,20 @@ async function flushCoalescedFollowupBatches({
     }
   }
 
-  // Normal buckets flush once fixed 60s window anchored to first item's arrival elapses (starvation-free)
-  for (const bucket of normalBuckets.values()) {
-    const firstQueuedAtMs = Math.min(...bucket.map((o) => (
-      Number(o.followupHook.wakeQueuedAtMs) || Date.parse(o.followupHook.updatedAt || '') || nowMs
-    )));
-    if (nowMs < firstQueuedAtMs + FOLLOWUP_BATCH_WINDOW_MS) continue;
+  // Normal buckets flush once fixed 60s window anchored to first item's arrival elapses (starvation-free);
+  // dispatch oldest due bucket first and break ties in favor of larger coalesced batches.
+  const dueNormalBuckets = Array.from(normalBuckets.values())
+    .map((bucket) => ({
+      bucket,
+      firstQueuedAtMs: Math.min(...bucket.map((o) => (
+        Number(o.followupHook.wakeQueuedAtMs) || Date.parse(o.followupHook.updatedAt || '') || nowMs
+      ))),
+      legacyBacklogReady: immediateBacklog && bucket.length >= 2 && bucket.every((o) => !o.followupHook?.wakeOnTerminal),
+    }))
+    .filter(({ firstQueuedAtMs, legacyBacklogReady }) => legacyBacklogReady || nowMs >= firstQueuedAtMs + FOLLOWUP_BATCH_WINDOW_MS)
+    .sort((a, b) => (a.firstQueuedAtMs - b.firstQueuedAtMs) || (b.bucket.length - a.bucket.length));
+
+  for (const { bucket } of dueNormalBuckets) {
     const res = await dispatchBatchBucket({
       store, bucketOrders: bucket, urgent: false, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts,
     });
@@ -578,6 +596,7 @@ async function detectAndRedeliverMissedFollowups({
   buildRunnerContext,
   candidateHosts = [],
   resolvePrMergedEvidence = null,
+  immediateBacklog = false,
 }) {
   let scanned = 0;
   let redelivered = 0;
@@ -622,6 +641,7 @@ async function detectAndRedeliverMissedFollowups({
       let current = latest.followupHook;
       const { session, turnId, receipt, pending, replayTurnId, replayHeld } = delivery;
       if (replayHeld) return {};
+      let ackedByPatrol = false;
       if (receipt) {
         const settled = await reconcileFollowupTurnCompleted(store, {
           roomId: order.roomId, workOrderId: order.workOrderId, followupId: current.followupId,
@@ -631,34 +651,32 @@ async function detectAndRedeliverMissedFollowups({
           || settled.followupHook.wakeTurnId !== current.wakeTurnId) return {};
         current = settled.followupHook;
       } else if (pending) {
-        await store.ackPendingTurn(current.wakeHostId, turnId);
-      }
-      if (!receipt && session?.sessionId && turnId
-        && (session.queueActiveTurns?.[turnId] || session.superMasterActiveTurns?.[turnId])) {
-        await store.mutateSession(session.sessionId, (s) => {
-          const { [turnId]: qRemoved, ...queueActiveTurns } = s.queueActiveTurns || {};
-          const { [turnId]: smRemoved, ...superMasterActiveTurns } = s.superMasterActiveTurns || {};
-          return qRemoved || smRemoved ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
-        });
+        ackedByPatrol = Boolean(await store.ackPendingTurn(current.wakeHostId, turnId));
       }
 
       const attempts = Number(current.wakeAttempts || 0);
+      const wakeSessionId = session?.sessionId || current.wakeSessionId;
+      const staleTurnIds = [current.wakeTurnId, turnId].filter(Boolean);
+      const wasDelivered = current.status === FOLLOWUP_STATUSES.ENQUEUED && !receipt && !ackedByPatrol;
       if (attempts >= Number(current.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS)) {
         const result = await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
           expectedWake: current,
           disposition: 'blocked',
           note: '15 分钟巡检确认跟进无进展且共用 3 次补发上限耗尽，保留为未解决。',
         });
+        if (result.ok) await retireStaleWakeTurns(store, wakeSessionId, staleTurnIds, { wasDelivered });
         return { wasExhausted: result.ok };
       }
 
-      return markFollowupWakePending(store, order.roomId, order.workOrderId, {
+      const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
         expectedWake: current,
         trigger: current.status === FOLLOWUP_STATUSES.RECEIVED ? 'received_without_disposition' : 'missed_enqueue_recovery',
         eventKey: `${originRoundKeyOf(latest)}:patrol:${attempts + 1}`,
         reason: '巡检检测到跟进超时无处置且已过 30 分钟冷却，执行幂等补发。',
         nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS, // ready for immediate patrol flush
       });
+      if (marked.triggered) await retireStaleWakeTurns(store, wakeSessionId, staleTurnIds, { wasDelivered });
+      return marked;
     };
 
     let rearmed;
@@ -666,8 +684,8 @@ async function detectAndRedeliverMissedFollowups({
       rearmed = await withFollowupWakeDelivery(store, order, nowMs, recover);
     } else {
       const owner = await resolveFollowupOwnerSession(store, order);
-      if (shouldDeferBackgroundWake(owner)) continue;
-      rearmed = await recover(order);
+      if (shouldDeferBackgroundWake(owner, { ignoreTurnIds: [hook.wakeTurnId] })) continue;
+      rearmed = await recover(order, { session: owner, turnId: hook.wakeTurnId });
     }
     if (rearmed.wasExhausted) exhausted += 1;
     if (rearmed.triggered && rearmed.workOrder) toFlush.push(rearmed.workOrder);
@@ -675,7 +693,7 @@ async function detectAndRedeliverMissedFollowups({
 
   if (toFlush.length > 0) {
     const flushed = await flushCoalescedFollowupBatches({
-      store, orders: toFlush, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts,
+      store, orders: toFlush, nowMs, dispatch, authorizeRunner, buildRunnerContext, candidateHosts, immediateBacklog,
     });
     redelivered = flushed.dispatchedItems;
   }

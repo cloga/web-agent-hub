@@ -199,6 +199,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     throw new Error('Verification dispatch requires a valid durable pending-turn queue.');
   }
   const fenced = Number(dispatchLeaseUntil) > 0 || Number(dispatchLeaseSeq) > 0;
+  let enqueuedPending = null;
   if (store && typeof store.enqueuePendingTurn === 'function' && safeHostId && turnId) {
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
     if (registerActive) {
@@ -228,17 +229,29 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
       if (fenced && !registered) return { sent: false, reason: 'already_delivered' };
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-    const pending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
+    enqueuedPending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
       ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken, reportAcknowledged,
     });
     if (fenced) {
-      if (reportAcknowledged && pending?.acknowledged) return { sent: false, reason: 'already_acknowledged' };
-      if (!pending) return { sent: false, reason: reportAcknowledged ? 'dispatch_not_reserved' : 'already_delivered' };
-      envelope = pending.envelope;
+      if (reportAcknowledged && enqueuedPending?.acknowledged) return { sent: false, reason: 'already_acknowledged' };
+      if (!enqueuedPending) return { sent: false, reason: reportAcknowledged ? 'dispatch_not_reserved' : 'already_delivered' };
+      envelope = enqueuedPending.envelope;
     }
   }
-  if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
-  if (beforeSend && await beforeSend() === false) return { sent: false, reason: 'already_delivered' };
+  const cleanupUnactivatedBackgroundPending = async () => {
+    if (!enqueuedPending || fenced || registerActive || !isBackgroundWake(turnId)) return;
+    const latest = await store.getSession(envelope.sessionId).catch(() => null);
+    if (latest?.superMasterActiveTurns?.[turnId]) return;
+    await store.ackPendingTurn(safeHostId, turnId, { expectedDigest: pendingTurnDigest(enqueuedPending) }).catch(() => {});
+  };
+  if (authorizeDispatch && await authorizeDispatch() === false) {
+    await cleanupUnactivatedBackgroundPending();
+    return { sent: false, reason: 'already_delivered' };
+  }
+  if (beforeSend && await beforeSend() === false) {
+    await cleanupUnactivatedBackgroundPending();
+    return { sent: false, reason: 'already_delivered' };
+  }
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });
@@ -1497,7 +1510,7 @@ async function handleAppendMessage(request, {
         ? await store.getMessage(sessionId, sourceMessageId) : null;
       const visibleRecoverySource = isNativeReplaySource(source);
       const hiddenFollowup = source?.hidden === true && isFollowupWakeMessage(source);
-      const hiddenTriageHandback = source?.hidden === true && isLeadTriageHandbackMessage(source);
+      const hiddenTriageHandback = isLeadTriageHandbackMessage(source);
       const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
@@ -1615,7 +1628,9 @@ async function handleAppendMessage(request, {
       const ref = sourceMessage?.superMasterVerificationMeta;
       if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(sourceMessage)) {
         if (isFollowupWakeMessage(sourceMessage)) {
-          await reconcileFollowupTurnCompleted(store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message);
+          await reconcileFollowupTurnCompleted(
+            store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message, { retireActiveTurn: false },
+          );
         } else {
           await reconcileSerialVerification(store, ref, sessionId, body.turnId);
         }

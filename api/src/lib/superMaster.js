@@ -68,13 +68,17 @@ function hasUserRecovery(session) {
     || Object.values(session?.queueActiveTurns || {}).some((turn) => turn.nativeReplayMessageId));
 }
 
-function shouldDeferBackgroundWake(session, { ignoreTurnId = '' } = {}) {
+function shouldDeferBackgroundWake(session, { ignoreTurnId = '', ignoreTurnIds = [] } = {}) {
   if (!session) return false;
-  const otherKeys = (map) => Object.keys(map || {}).some((id) => !ignoreTurnId || id !== ignoreTurnId);
+  const ignored = (ignoreTurnId || ignoreTurnIds?.length)
+    ? new Set([ignoreTurnId, ...(Array.isArray(ignoreTurnIds) ? ignoreTurnIds : [])].filter(Boolean))
+    : null;
+  const isIgnored = (id) => Boolean(ignored && id && ignored.has(id));
+  const otherKeys = (map) => Object.keys(map || {}).some((id) => !isIgnored(id));
   return hasUserRecovery(session)
     || (Array.isArray(session.queuedTurns) && session.queuedTurns.length > 0)
-    || (Array.isArray(session.queueOutbox) && session.queueOutbox.some((entry) => !ignoreTurnId || entry?.turnId !== ignoreTurnId))
-    || Boolean(session.queueDispatch && (!ignoreTurnId || session.queueDispatch.turnId !== ignoreTurnId))
+    || (Array.isArray(session.queueOutbox) && session.queueOutbox.some((entry) => !isIgnored(entry?.turnId)))
+    || Boolean(session.queueDispatch && !isIgnored(session.queueDispatch.turnId))
     || otherKeys(session.queueActiveTurns)
     || otherKeys(session.superMasterActiveTurns);
 }

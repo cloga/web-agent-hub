@@ -4802,3 +4802,139 @@ for (const { evidence, findings, severity } of [
     assert.equal(saved.verificationHistory.at(-1).effectiveSeverity, severity);
   });
 }
+
+test('issue-280: room sweep prioritizes urgent L3 scope, coalesces mixed legacy backlogs immediately, and honors explicit_lock', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const smId = f.smSession.sessionId;
+  await f.store.upsertHost({
+    hostId: 'sm-host',
+    models: ['claude-sonnet-4.5', 'gemini-4-neon', 'gpt-6.3-astra'],
+    modelsSource: 'live',
+  });
+  await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationStatus: 'verified' },
+  }));
+
+  // Part A: wo_a_normal (even alongside an older still-running urgent ledger_wave hook!) sorts BEFORE wo_b_urgent_l3;
+  // only genuinely ready urgent L3 hooks may win the single-flight slot.
+  await f.store.createWorkOrder(smId, delivery({
+    workOrderId: 'wo_a_running_wave_280',
+    dispatchedBySuperMasterSessionId: smId,
+    ownerKind: 'super_master',
+    status: 'running',
+    verificationStatus: 'pending_delivery',
+    automationMeta: { kind: 'ledger_wave' },
+    configSnapshot: { projectRepo: { repo: 'example/repo-a' }, executionMode: 'readonly' },
+  }));
+  await registerWorkOrderFollowup(f.store, smId, 'wo_a_running_wave_280', {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true,
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: smId,
+    nextGoal: 'Still running wave must not poison priority', nowMs: nowMs - 10 * FOLLOWUP_BATCH_WINDOW_MS,
+  });
+
+  await f.store.createWorkOrder(smId, delivery({
+    workOrderId: 'wo_a_normal_280',
+    dispatchedBySuperMasterSessionId: smId,
+    ownerKind: 'super_master',
+    taskType: 'review',
+    verificationStatus: 'verified',
+    configSnapshot: { projectRepo: { repo: 'example/repo-a' }, executionMode: 'readonly' },
+  }));
+  await registerWorkOrderFollowup(f.store, smId, 'wo_a_normal_280', {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true,
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: smId,
+    nextGoal: 'Normal review', nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+
+  await f.store.createWorkOrder(smId, delivery({
+    workOrderId: 'wo_b_urgent_l3_280',
+    dispatchedBySuperMasterSessionId: smId,
+    ownerKind: 'super_master',
+    status: 'blocked',
+    verificationStatus: 'escalated',
+    escalationTier: 'needs_human_decision',
+    pendingHumanApproval: true,
+    configSnapshot: { projectRepo: { repo: 'example/repo-b' }, executionMode: 'readonly' },
+  }));
+  await registerWorkOrderFollowup(f.store, smId, 'wo_b_urgent_l3_280', {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true,
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: smId,
+    nextGoal: 'Urgent L3 human approval', nowMs,
+  });
+
+  await sessions.reconcileAllExpiredRoomBatches(f.store, nowMs);
+  assert.equal((await f.store.getWorkOrder(smId, 'wo_b_urgent_l3_280')).followupHook.status, 'enqueued');
+  assert.equal((await f.store.getWorkOrder(smId, 'wo_a_normal_280')).followupHook.status, 'wake_pending');
+
+  // Settle urgent L3 wake and dispose wo_a_normal_280.
+  const urgentTurnId = (await f.store.getWorkOrder(smId, 'wo_b_urgent_l3_280')).followupHook.wakeTurnId;
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
+    params: { sessionId: smId },
+    body: { role: 'assistant', status: 'completed', turnId: urgentTurnId, content: 'Handled urgent L3.' },
+  }))).status, 201);
+  await f.store.mutateWorkOrder(smId, 'wo_a_normal_280', (cur) => ({
+    patch: { followupHook: { ...cur.followupHook, status: 'disposed' } },
+  }));
+  await f.store.mutateWorkOrder(smId, 'wo_a_running_wave_280', (cur) => ({
+    patch: { followupHook: { ...cur.followupHook, status: 'disposed' } },
+  }));
+
+  // Part B: 2 legacy (!wakeOnTerminal) + 1 wakeOnTerminal:true in the SAME repo on a static catalog:
+  // partitioning keeps legacy coalescing immediately while keeping wakeOnTerminal:true strict.
+  await f.store.upsertHost({ hostId: 'sm-host', models: ['claude-sonnet-4.5'], modelsSource: 'static' });
+  for (const [id, wakeOnTerminal] of [['wo_mix_legacy_1', false], ['wo_mix_legacy_2', false], ['wo_mix_native_1', true]]) {
+    await f.store.createWorkOrder(smId, delivery({
+      workOrderId: id, dispatchedBySuperMasterSessionId: smId, ownerKind: 'super_master',
+      taskType: 'review', verificationStatus: 'verified',
+      configSnapshot: { projectRepo: { repo: 'example/repo-mixed' }, executionMode: 'readonly' },
+    }));
+    await registerWorkOrderFollowup(f.store, smId, id, {
+      precondition: { kind: 'terminal' }, wakeOnTerminal,
+      ownerMemberId: 'owner', ownerSuperMasterSessionId: smId,
+      nextGoal: `Mixed ${id}`, nowMs,
+    });
+  }
+  await sessions.reconcileAllExpiredRoomBatches(f.store, nowMs);
+  const leg1 = (await f.store.getWorkOrder(smId, 'wo_mix_legacy_1')).followupHook;
+  const leg2 = (await f.store.getWorkOrder(smId, 'wo_mix_legacy_2')).followupHook;
+  const nat1 = (await f.store.getWorkOrder(smId, 'wo_mix_native_1')).followupHook;
+  assert.equal(leg1.status, 'enqueued');
+  assert.equal(leg2.status, 'enqueued');
+  assert.equal(leg1.wakeTurnId, leg2.wakeTurnId);
+  assert.match(leg1.wakeTurnId, /^t_followup_batch_/);
+  assert.equal(nat1.status, 'wake_pending', 'wakeOnTerminal:true must remain strict even when sharing a scope with legacy items');
+
+  // Part C: explicit_lock on a legacy bucket must NEVER be bypassed by legacy fallback.
+  assert.equal((await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
+    params: { sessionId: smId },
+    body: { role: 'assistant', status: 'completed', turnId: leg1.wakeTurnId, content: 'Processed legacy mix.' },
+  }))).status, 201);
+  for (const id of ['wo_mix_legacy_1', 'wo_mix_legacy_2', 'wo_mix_native_1']) {
+    await f.store.mutateWorkOrder(smId, id, (cur) => ({
+      patch: { followupHook: { ...cur.followupHook, status: 'disposed' } },
+    }));
+  }
+  await f.store.updateSession(smId, { modelLocked: true, preferredModel: 'locked-unavailable-model' });
+  await f.store.upsertHost({ hostId: 'sm-host', models: ['claude-sonnet-4.5'], modelsSource: 'live' });
+  for (const id of ['wo_locked_legacy_1', 'wo_locked_legacy_2']) {
+    await f.store.createWorkOrder(smId, delivery({
+      workOrderId: id, dispatchedBySuperMasterSessionId: smId, ownerKind: 'super_master',
+      taskType: 'review', verificationStatus: 'verified',
+      configSnapshot: { projectRepo: { repo: 'example/repo-locked' }, executionMode: 'readonly' },
+    }));
+    await registerWorkOrderFollowup(f.store, smId, id, {
+      precondition: { kind: 'terminal' }, wakeOnTerminal: false,
+      ownerMemberId: 'owner', ownerSuperMasterSessionId: smId,
+      nextGoal: `Locked ${id}`, nowMs,
+    });
+  }
+  await sessions.reconcileAllExpiredRoomBatches(f.store, nowMs);
+  const locked1 = (await f.store.getWorkOrder(smId, 'wo_locked_legacy_1')).followupHook;
+  assert.equal(locked1.status, 'wake_pending');
+  assert.equal(locked1.modelRouting?.code, 'EXPLICIT_MODEL_LOCK_UNENTITLED');
+});
+

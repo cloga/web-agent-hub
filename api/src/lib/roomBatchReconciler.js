@@ -5,7 +5,8 @@ const { redact } = require('./anomalyInbox');
 const { beginHandoffPage, finishHandoffPage, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
-const { batchScopeKeyOf } = require('./workOrderFollowupBatch');
+const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
+const { evaluateAuthoritativeTrigger, isOrderStoppedOrSuperseded, shouldDeferFollowup } = require('./workOrderFollowup');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 const { loadMembers } = require('./auth');
 const {
@@ -979,23 +980,80 @@ function createRoomBatchReconciler({
       }
       checkDeadline();
       flushingRefs = null;
-      for (const items of groups.values()) {
+      const isReadyFollowup = (order) => {
+        const h = order?.followupHook;
+        if (!h || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)) return false;
+        if (h.status === 'wake_pending') {
+          return !(Number(h.wakeLeaseUntil || 0) > nowMs) && !(Number(h.fallbackBackoffUntil || 0) > nowMs);
+        }
+        if (h.status === 'registered') {
+          const ev = evaluateAuthoritativeTrigger(order, h, nowMs);
+          return Boolean(ev && !ev.cancel);
+        }
+        return false;
+      };
+      const isDueUrgent = (order) => isReadyFollowup(order) && isUrgentFollowupTrigger(order, order.followupHook);
+      const queuedAtMsOf = (order) => (order.followupHook.status === 'registered'
+        ? nowMs
+        : (Number(order.followupHook.wakeQueuedAtMs) || Date.parse(order.followupHook.updatedAt || '') || nowMs));
+      const sortedGroups = Array.from(groups.values())
+        .map((items) => {
+          const orders = items.map(({ order }) => order);
+          const ready = orders.filter(isReadyFollowup);
+          const urgentReady = ready.filter((o) => isUrgentFollowupTrigger(o, o.followupHook));
+          const timingPool = urgentReady.length > 0 ? urgentReady : ready;
+          const oldestMs = timingPool.length ? Math.min(...timingPool.map(queuedAtMsOf)) : Infinity;
+          return {
+            items,
+            hasUrgent: urgentReady.length > 0 ? 0 : 1,
+            oldestMs,
+            readyCount: ready.length,
+          };
+        })
+        .sort((a, b) => (a.hasUrgent - b.hasUrgent) || (a.oldestMs - b.oldestMs) || (b.readyCount - a.readyCount));
+      const runBatchNative = async (batchNative) => {
+        if (batchNative.length === 0) return;
+        await flushFollowupBatches(store, batchNative, nowMs, { deferredRooms });
+        checkDeadline();
+        if (typeof detectMissedFollowups === 'function') {
+          await detectMissedFollowups(store, batchNative, nowMs, { deferredRooms });
+        }
+        checkDeadline();
+      };
+      const runLegacy = async (legacy) => {
+        if (legacy.length >= 2) {
+          await flushFollowupBatches(store, legacy, nowMs, { deferredRooms, immediateBacklog: true });
+          checkDeadline();
+          if (typeof detectMissedFollowups === 'function') {
+            await detectMissedFollowups(store, legacy, nowMs, { deferredRooms, immediateBacklog: true });
+          }
+          checkDeadline();
+        } else if (legacy.length === 1) {
+          if (typeof reconcileFollowup === 'function') {
+            await reconcileFollowup(store, legacy[0], nowMs);
+          } else {
+            await flushFollowupBatches(store, legacy, nowMs, { deferredRooms });
+            checkDeadline();
+            if (typeof detectMissedFollowups === 'function') {
+              await detectMissedFollowups(store, legacy, nowMs, { deferredRooms });
+            }
+          }
+          checkDeadline();
+        }
+      };
+      for (const { items } of sortedGroups) {
         checkDeadline();
         flushingRefs = items.map(({ ref }) => ref);
         const orders = items.map(({ order }) => order);
-        const shouldCoalesce = orders.length >= 2 || orders.some((order) => order.followupHook?.wakeOnTerminal);
-        if (shouldCoalesce) {
-          await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
-          checkDeadline();
-          if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
-        } else if (typeof reconcileFollowup === 'function') {
-          await reconcileFollowup(store, orders[0], nowMs);
+        const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal);
+        const legacy = orders.filter((order) => order.followupHook && !order.followupHook.wakeOnTerminal);
+        if (legacy.some(isDueUrgent) && !batchNative.some(isDueUrgent)) {
+          await runLegacy(legacy);
+          await runBatchNative(batchNative);
         } else {
-          await flushFollowupBatches(store, orders, nowMs, { deferredRooms });
-          checkDeadline();
-          if (typeof detectMissedFollowups === 'function') await detectMissedFollowups(store, orders, nowMs, { deferredRooms });
+          await runBatchNative(batchNative);
+          await runLegacy(legacy);
         }
-        checkDeadline();
         const finishedRefs = new Set(flushingRefs);
         checkpoint.followups = checkpoint.followups.filter((ref) => !finishedRefs.has(ref));
         flushingRefs = null;

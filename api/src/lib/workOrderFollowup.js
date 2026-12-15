@@ -13,7 +13,7 @@ const {
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
-  shouldDeferBackgroundWake,
+  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
   nativeWakeOutboxId: wakePacketId } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
@@ -936,6 +936,45 @@ function isCurrentFollowupClaim(order, expected, nowMs) {
     && (RECOVERY_WAKE_TRIGGERS.has(hook.wakeTrigger) || hook.wakeEventKey === observed.eventKey));
 }
 
+async function retireStaleWakeTurns(store, sessionId, turnIds, { wasDelivered = false } = {}) {
+  const ids = [...new Set((Array.isArray(turnIds) ? turnIds : [turnIds]).filter(Boolean))];
+  if (!sessionId || !ids.length) return;
+  const { result } = await store.mutateSession(sessionId, (latest) => {
+    if (!latest) return { abort: true };
+    const queueActiveTurns = { ...(latest.queueActiveTurns || {}) };
+    const superMasterActiveTurns = { ...(latest.superMasterActiveTurns || {}) };
+    const retired = [];
+    const outboxIds = [];
+    let changed = false;
+    for (const id of ids) {
+      const queued = queueActiveTurns[id];
+      const active = superMasterActiveTurns[id];
+      if (!queued && !active) continue;
+      changed = true;
+      if (queued?.nativeWakeOutboxId) outboxIds.push(queued.nativeWakeOutboxId);
+      const hostId = active?.hostId || queued?.hostId || latest.hostId || '';
+      if (wasDelivered && hostId) retired.push({ hostId, turnId: id });
+      if (queued) delete queueActiveTurns[id];
+      if (active) delete superMasterActiveTurns[id];
+    }
+    if (!changed) return { abort: true };
+    const patch = { queueActiveTurns, superMasterActiveTurns };
+    if (wasDelivered) {
+      if (retired.length) {
+        patch.superMasterRetiredTurns = [...(latest.superMasterRetiredTurns || []), ...retired].slice(-50);
+      }
+      if (latest.nativeContextSessionId) {
+        patch.nativeContextSessionId = '';
+        patch.nativeContextNeedsCheckpoint = true;
+      }
+    }
+    return { patch, result: { outboxIds } };
+  });
+  for (const outboxId of result?.outboxIds || []) {
+    await store.deleteQueueOutbox(sessionId, outboxId).catch(() => {});
+  }
+}
+
 async function withFollowupWakeDelivery(store, order, nowMs, action) {
   const expected = order.followupHook;
   const inspect = async (session) => {
@@ -953,7 +992,7 @@ async function withFollowupWakeDelivery(store, order, nowMs, action) {
     const turnId = replayTurnId || hook.wakeTurnId;
     const done = completed[turnId];
     const receipt = done?.messageId ? await store.getMessage(session.sessionId, done.messageId) : null;
-    if (!receipt && shouldDeferBackgroundWake(session, { ignoreTurnId: turnId })) return { workOrder: latest };
+    if (!receipt && shouldDeferBackgroundWake(session, { ignoreTurnIds: [hook.wakeTurnId, turnId] })) return { workOrder: latest };
     const pending = hook.wakeHostId && turnId && Boolean(await store.getPendingTurn(hook.wakeHostId, turnId));
     const active = Boolean(queueActive[turnId] || smActive[turnId]);
     const replayScope = replayTurnId && session && !session.archivedAt && !session.rolloverTargetId
@@ -1071,7 +1110,7 @@ async function wakeWorkOrderFollowup({
     return { patch: { followupHook: next }, result: true };
   });
 
-  const { saved: delivered } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) {
       const saved = await recordEnqueued(new Date().toISOString());
@@ -1091,13 +1130,22 @@ async function wakeWorkOrderFollowup({
       return saved;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
-    const pendingPayload = existingTrigger && (await store.getPendingTurn(parent.hostId, turnId))?.envelope?.payload;
+    const existingPending = existingTrigger ? await store.getPendingTurn(parent.hostId, turnId) : null;
+    const pendingPayload = existingPending?.envelope?.payload;
     if (pendingPayload?.prompt && pendingPayload.sourceMessageId === existingTrigger.messageId
-      && pendingPayload.runnerEpoch === runnerEpoch(runner)) {
+      && pendingPayload.runnerEpoch === runnerEpoch(runner) && !runner.nativeContextNeedsCheckpoint) {
       return { saved: await activate(existingTrigger, pendingPayload, pendingPayload.prompt) };
     }
+    if (existingPending && existingPending.sessionId === parent.sessionId
+      && pendingPayload?.sourceMessageId === existingTrigger.messageId) {
+      await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(existingPending) }).catch(() => {});
+    }
     const context = await buildRunnerContext(runner, { prepareCheckpoint: true });
-    if (!context || !(await authorizeDispatch())) return {};
+    if (!context) {
+      if (shouldDeferNativeBackgroundCheckpoint(runner)) deferredByBusyRunner = true;
+      return {};
+    }
+    if (!(await authorizeDispatch())) return {};
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
     const current = await store.getWorkOrder(roomId, workOrderId);
@@ -1189,12 +1237,24 @@ async function wakeWorkOrderFollowup({
         return false;
       } } : {}),
     });
+    if (!saved && delivery?.reason === 'already_delivered') {
+      const orphan = await store.getPendingTurn(parent.hostId, turnId);
+      const latestSession = orphan ? await store.getSession(parent.sessionId) : null;
+      if (orphan && orphan.sessionId === parent.sessionId && orphan.envelope?.payload?.sourceMessageId === trigger.messageId
+        && !latestSession?.superMasterActiveTurns?.[turnId]) {
+        await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(orphan) }).catch(() => {});
+      }
+    }
     if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
       saved = await activate(trigger, envelope.payload, wakePrompt);
     }
     return { saved };
   }, { waitMs: 5000 });
 
+  if (leaseResult?.status === 409 && leaseResult?.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
+    deferredByBusyRunner = true;
+  }
+  const delivered = leaseResult?.saved;
   if (delivered?.result) return delivered.workOrder;
   const released = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
     if (!ownsLease(current)) return { abort: true };
@@ -1222,7 +1282,7 @@ async function wakeWorkOrderFollowup({
   return released.workOrder;
 }
 
-async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}) {
+async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}, { retireActiveTurn = true } = {}) {
   if (!meta?.roomId || !meta?.workOrderId) return null;
   const nowIso = new Date().toISOString();
   const targets = followupWakeTargets(meta);
@@ -1253,6 +1313,9 @@ async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, me
       return { patch: { followupHook: next } };
     });
     if (workOrder) lastOrder = workOrder;
+  }
+  if (retireActiveTurn && lastOrder && sessionId && turnId) {
+    await retireStaleWakeTurns(store, sessionId, [turnId], { wasDelivered: false });
   }
   return lastOrder;
 }
@@ -1332,26 +1395,32 @@ async function reconcileWorkOrderFollowup({
         || ((pending || active) && age < FOLLOWUP_MISSED_CHECK_MS)) return { workOrder: latest };
       const maxAttempts = Number(current.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
       if (Number(current.wakeAttempts || 0) >= maxAttempts) {
-        return disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
+        const ackedByPatrol = pending ? Boolean(await store.ackPendingTurn(current.wakeHostId, turnId)) : false;
+        const disposed = await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
           expectedWake: current,
           disposition: 'blocked',
           note: '跟进唤醒已入队但 15 分钟内未获处置且重试耗尽，保留为未解决。',
         });
+        if (disposed.ok) {
+          await retireStaleWakeTurns(
+            store, session?.sessionId || current.wakeSessionId, [current.wakeTurnId, turnId], { wasDelivered: !ackedByPatrol },
+          );
+        }
+        return disposed;
       }
-      if (pending) await store.ackPendingTurn(current.wakeHostId, turnId);
-      if (session?.sessionId && (session.queueActiveTurns?.[turnId] || session.superMasterActiveTurns?.[turnId])) {
-        await store.mutateSession(session.sessionId, (s) => {
-          const { [turnId]: qRemoved, ...queueActiveTurns } = s.queueActiveTurns || {};
-          const { [turnId]: smRemoved, ...superMasterActiveTurns } = s.superMasterActiveTurns || {};
-          return qRemoved || smRemoved ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
-        });
-      }
-      return markFollowupWakePending(store, order.roomId, order.workOrderId, {
+      const ackedByPatrol = pending ? Boolean(await store.ackPendingTurn(current.wakeHostId, turnId)) : false;
+      const rearmed = await markFollowupWakePending(store, order.roomId, order.workOrderId, {
         expectedWake: current,
         trigger: 'missed_enqueue_recovery',
         eventKey: `${current.wakeEventKey}:retry`,
         reason: '先前跟进唤醒未在窗口内完成，触发有界补偿唤醒。',
       });
+      if (rearmed.triggered) {
+        await retireStaleWakeTurns(
+          store, session?.sessionId || current.wakeSessionId, [current.wakeTurnId, turnId], { wasDelivered: !ackedByPatrol },
+        );
+      }
+      return rearmed;
     });
     if (!triggered) return workOrder || order;
     return wakeWorkOrderFollowup({ store, order: workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs });
@@ -1360,6 +1429,8 @@ async function reconcileWorkOrderFollowup({
   if (hook.status === FOLLOWUP_STATUSES.RECEIVED) {
     const receivedMs = Date.parse(hook.receivedAt || '') || 0;
     if (receivedMs && nowMs - receivedMs < FOLLOWUP_MISSED_CHECK_MS) return order;
+    const owner = await resolveFollowupOwnerSession(store, order);
+    if (shouldDeferBackgroundWake(owner, { ignoreTurnIds: [hook.wakeTurnId] })) return order;
     const maxAttempts = Number(hook.maxWakeAttempts || MAX_FOLLOWUP_WAKE_ATTEMPTS);
     if (Number(hook.wakeAttempts || 0) >= maxAttempts) {
       return (await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
@@ -1372,6 +1443,9 @@ async function reconcileWorkOrderFollowup({
       eventKey: `${hook.wakeEventKey}:undisposed`,
       reason: '上一轮已收到跟进通知但未关联后继单或落盘处置结论，请立即核对并清账。',
     });
+    if (rearmed.triggered) {
+      await retireStaleWakeTurns(store, owner?.sessionId || hook.wakeSessionId, [hook.wakeTurnId], { wasDelivered: false });
+    }
     return wakeWorkOrderFollowup({ store, order: rearmed.workOrder, dispatch, authorizeRunner, buildRunnerContext, nowMs });
   }
 
@@ -1401,6 +1475,7 @@ module.exports = {
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
   withdrawUnsentWake,
+  retireStaleWakeTurns,
   authorizeFollowupReplay,
   authorizeFollowupWake,
   withFollowupWakeDelivery,
