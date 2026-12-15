@@ -97,56 +97,56 @@ test('pageContext: /turns keeps canonical text and dispatches execution-only con
   });
 });
 
-      test('pageContext: dequeued and steered prompts are visible in GET /messages before host delivery', async () => {
-        await fixture(async (store, cookie) => {
-          const context = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [
-            `field${i}`, 'PRIVATE_CONTEXT '.repeat(30),
-          ]));
-          for (const hostId of ['copilot', 'dsh']) {
-            const { sessionId } = await store.createSession({ memberId: 'owner', hostId });
-            await store.updateSession(sessionId, { queuePaused: { reason: 'test' } });
-            const enqueue = store.enqueuePendingTurn.bind(store);
-            const observed = [];
-            store.enqueuePendingTurn = async (...args) => {
-              const [, , envelope] = args;
-              const history = await handleListMessages(request(sessionId, cookie));
-              const matching = history.jsonBody.messages.filter((row) => row.turnId === envelope.turnId && row.role === 'user');
-              assert.equal(matching.length, 1);
-              assert.equal(matching[0].messageId, envelope.payload.sourceMessageId);
-              assert.ok(envelope.payload.prompt.length > 3000);
-              observed.push([envelope.payload.deliveryMode, matching[0].content]);
-              return enqueue(...args);
-            };
-            try {
-              const queued = await handleSubmitTurn(request(sessionId, cookie, {
-                prompt: 'Dequeue my prompt', deliveryMode: 'queue', clientItemId: 'queued', pageContext: context,
-              }));
-              assert.equal(queued.status, 202);
-              assert.deepEqual(observed, []);
-              await store.updateSession(sessionId, { queuePaused: null });
-              await drainSessionQueue(store, sessionId);
-              const steered = await handleSubmitTurn(request(sessionId, cookie, {
-                prompt: 'Replace the active instruction', deliveryMode: 'steer', pageContext: context,
-              }));
-              assert.equal(steered.status, 202);
-              assert.deepEqual(observed, [
-                ['normal', 'Dequeue my prompt'],
-                ['steer', 'Replace the active instruction'],
-              ]);
-            } finally {
-              store.enqueuePendingTurn = enqueue;
-            }
-          }
-        });
-      });
+test('pageContext: dequeued and steered prompts are visible in GET /messages before host delivery', async () => {
+  await fixture(async (store, cookie) => {
+    const context = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [
+      `field${i}`, 'PRIVATE_CONTEXT '.repeat(30),
+    ]));
+    for (const hostId of ['copilot', 'dsh']) {
+      const { sessionId } = await store.createSession({ memberId: 'owner', hostId });
+      await store.updateSession(sessionId, { queuePaused: { reason: 'test' } });
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      const observed = [];
+      store.enqueuePendingTurn = async (...args) => {
+        const [, , envelope] = args;
+        const history = await handleListMessages(request(sessionId, cookie));
+        const matching = history.jsonBody.messages.filter((row) => row.turnId === envelope.turnId && row.role === 'user');
+        assert.equal(matching.length, 1);
+        assert.equal(matching[0].messageId, envelope.payload.sourceMessageId);
+        assert.ok(envelope.payload.prompt.length > 3000);
+        observed.push([envelope.payload.deliveryMode, matching[0].content]);
+        return enqueue(...args);
+      };
+      try {
+        const queued = await handleSubmitTurn(request(sessionId, cookie, {
+          prompt: 'Dequeue my prompt', deliveryMode: 'queue', clientItemId: 'queued', pageContext: context,
+        }));
+        assert.equal(queued.status, 202);
+        assert.deepEqual(observed, []);
+        await store.updateSession(sessionId, { queuePaused: null });
+        await drainSessionQueue(store, sessionId);
+        const steered = await handleSubmitTurn(request(sessionId, cookie, {
+          prompt: 'Replace the active instruction', deliveryMode: 'steer', pageContext: context,
+        }));
+        assert.equal(steered.status, 202);
+        assert.deepEqual(observed, [
+          ['normal', 'Dequeue my prompt'],
+          ['steer', 'Replace the active instruction'],
+        ]);
+      } finally {
+        store.enqueuePendingTurn = enqueue;
+      }
+    }
+  });
+});
 
-      test('pageContext: project-room fanout preserves clean timeline for both host types and all delivery modes', async () => {
-        await fixture(async (store, cookie) => {
-          for (const deliveryMode of ['normal', 'queue', 'steer']) {
-            const session = await store.createSession({
-              memberId: 'owner', hostId: 'dsh', kind: 'room', participants: ['dsh', 'copilot'],
-              leadHostId: 'dsh', title: 'Project', projectRepo: { repo: 'example-owner/example' },
-            });
+test('pageContext: project-room fanout preserves clean timeline for both host types and all delivery modes', async () => {
+  await fixture(async (store, cookie) => {
+    for (const deliveryMode of ['normal', 'queue', 'steer']) {
+      const session = await store.createSession({
+        memberId: 'owner', hostId: 'dsh', kind: 'room', participants: ['dsh', 'copilot'],
+        leadHostId: 'dsh', title: 'Project', projectRepo: { repo: 'example-owner/example' },
+      });
       const prompt = '@all 请解释项目';
       const response = await handleSubmitTurn(request(session.sessionId, cookie, {
         prompt, deliveryMode, clientItemId: `room-${deliveryMode}`, pageContext: { path: '/projects', detail: 'ROOM_PRIVATE_CONTEXT' },
