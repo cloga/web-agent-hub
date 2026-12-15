@@ -1,0 +1,47 @@
+# PR Governance Patrol (P0 First Slice)
+
+Implements the P0 first slice of Issue #124 (part of roadmap #133; Refs #98, #31, #49): a zero-model, 15-minute backend patrol that reverse-scans all open Pull Requests (including Draft PRs and ledger-unlinked PRs) across every member-authorized visible GitHub repository.
+
+## Policy & Non-Destructive Boundaries
+
+- **Zero model calls**: The patrol is strictly deterministic HTTP `GET` readback and storage reconciliation; no LLM or runner turn is invoked.
+- **Read-only on GitHub**: Never comments, labels, approves, merges, or closes PRs.
+- **Unlinked PRs stay `pending_review`**: Open PRs without a matching same-repo work order in the delivery ledger are marked `ledgerState: "unlinked"` and `governanceStatus: "pending_review"`. They are never auto-claimed, written back to GitHub, closed by age, or redispatched.
+- **No age-based closure and no hard PR count cap**: Pagination follows GitHub `Link: rel="next"` across all pages (validated to stay on `https://api.github.com/repos/<owner>/<repo>/pulls` with cycle protection and `redirect: "manual"`). Every open PR is persisted in its own Azure Table row so PR counts are not bounded by a single-row payload limit.
+
+## Readback States
+
+Every authorized visible repository records one of three explicit readback states (or `unpatrolled` before its first run):
+
+| State | Meaning | Effect on Tracked PRs & Timers |
+| --- | --- | --- |
+| `complete` | All open-PR pages fetched and validated without truncation or error (including an actual empty `[]` list). | Updates open PR rows, removes PRs confirmed closed/merged, advances evidenced timers for PRs whose check-runs are also `complete`. |
+| `unreadable` | HTTP `429`, rate-limited `403`, `5xx`, `3xx` redirect, timeout, network error, invalid JSON/payload, cyclic/invalid `Link`, or truncated pagination. | Preserves existing tracked PR rows, saves `pageCheckpoint` when mid-pagination, and **pauses timing**. |
+| `permission_denied` | HTTP `401`, non-rate-limit `403`, or `404` (private or inaccessible repository under current credentials). | Preserves existing tracked PR rows and **pauses timing**. |
+
+At the PR level, if check-runs are incomplete (`runs.length < total_count`, truncated, timed out, or permission-denied), `observationState` is set to `incomplete_checks`, `unreadable`, or `permission_denied` and that PR's timers are likewise **paused**.
+
+## Evidenced Timing & Deduplicated Alerts
+
+Timers advance **only** across consecutive `complete` observations (`[t_complete_prev, t_complete_now]`). Any unknown window (`unreadable`, `permission_denied`, or `incomplete_checks`) clears `lastTickAt`, adds `0 ms` during the unknown gap and on the first recovery tick, and never counts as continuous unmanaged duration.
+
+- **Unmanaged follow-up milestones**: `2h`, `24h`, and `48h` of evidenced unmanaged duration for open PRs without an active managing work order (`unlinked` or linked only to non-live work orders). Deduplicated per `(repo, prNumber, unmanagedStreakId, milestone)` in persisted per-PR storage rows so restarts never emit duplicate alerts.
+- **Ready + gate-satisfied unhandled reminder (`ready_gate_30m`)**: Tracked separately in `readyUnhandled` for non-draft open PRs whose complete check-runs all passed (`total > 0 && passed === total`), are not marked dirty/blocked, and remain unhandled for `>= 30 minutes` of evidenced duration. Strictly bound to `headSha` (a new commit resets the 30-minute timer for the new SHA).
+
+## Storage, Cursor & Restart Safety
+
+Reuses existing `WebAgentHubSessions` (`store.sessionsTable` on `AzureStorageStore`, with an identical CAS `WeakMap` table emulator on `MemoryStore`) with zero new cloud resources or dependencies:
+
+- `pr_gov_cursor` / `<scopeHash>`: patrol lease (`4m` TTL), 15-minute schedule (`nextDueAt`), `inProgressRunId`, `completedReposInRun` mid-run checkpoint, `repoCursor`, and `pageCheckpoint`.
+- `pr_gov_repo_<scopeHash>` / `<repoHash>`: per-repo readback state and pagination metadata.
+- `pr_gov_pr_<scopeHash>_<repoHash24>` / `pr_<10-digit-number>`: per-PR evidenced timing state and deduplicated alert watermarks (partition-isolated per member and per repo).
+
+## Endpoints & Schedule
+
+- **Timer trigger**: `prGovernancePatrolSweep` (`0 */15 * * * *`) runs `runPrGovernancePatrolTick` across configured members with visible GitHub workspaces, respecting each member's 15-minute schedule and ETag lease.
+- **`GET /api/super-master/pr-governance[?repo=owner/repo]`**: Authenticated read-only snapshot (`Cache-Control: no-store`). Supports member session auth and main Super Master host auth (rejects verifier/lead-triage roles and hidden/restricted repos with `403`). Makes zero GitHub requests and zero storage mutations.
+- **`POST /api/super-master/pr-governance`**: Controlled zero-model patrol run for the caller's authorized visible repositories (optional `{ "repo": "owner/repo", "respectSchedule": false }`). Returns `409` if a patrol lease is already active.
+
+## Verification Boundary
+
+Unit and parity tests (`api/test/pr-governance-patrol.test.js`) provide **synthetic verification** using injectable clocks, mocked GitHub pagination/error responses, and both `MemoryStore` and `AzureStorageStore` (including cold-restart storage persistence). Synthetic verification does **not** prove live production deployment or scheduled Azure timer execution until independently observed in production.

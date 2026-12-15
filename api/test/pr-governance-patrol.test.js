@@ -1,0 +1,1089 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const Module = require('node:module');
+
+const originalLoad = Module._load;
+Module._load = function (request) {
+  if (request === '@azure/functions') {
+    return { app: { http() {}, timer() {}, hook: { postInvocation() {} } } };
+  }
+  return originalLoad.apply(this, arguments);
+};
+
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const {
+  PATROL_INTERVAL_MS,
+  UNMANAGED_MILESTONES,
+  READY_GATE_UNHANDLED_MS,
+  READBACK_STATES,
+  runPrGovernancePatrol,
+  readPrGovernanceSnapshot,
+  runPrGovernancePatrolTick,
+} = require('../src/lib/prGovernancePatrol');
+const {
+  handlePrGovernance,
+  handlePrGovernanceGet,
+  handlePrGovernanceRun,
+} = require('../src/functions/prGovernancePatrol');
+
+const HOUR_MS = 60 * 60 * 1000;
+const MIN_MS = 60 * 1000;
+const BASE_TIME = Date.parse('2026-12-15T00:00:00.000Z');
+const sha = (n, prefix = 'a') => n.toString(16).padStart(40, prefix);
+
+function createMockTableClient() {
+  const rows = new Map();
+  let version = 0;
+  const makeError = (statusCode) => Object.assign(new Error(`MockTable ${statusCode}`), { statusCode });
+  const keyOf = (pk, rk) => `${pk}\u0000${rk}`;
+
+  const table = {
+    async getEntity(pk, rk) {
+      const row = rows.get(keyOf(pk, rk));
+      if (!row) throw makeError(404);
+      return structuredClone(row);
+    },
+    async createEntity(entity) {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      if (rows.has(key)) throw makeError(409);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    },
+    async updateEntity(entity, _mode, { etag } = {}) {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      const current = rows.get(key);
+      if (!current) throw makeError(404);
+      if (etag && current.etag !== etag) throw makeError(412);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    },
+    async upsertEntity(entity) {
+      const key = keyOf(entity.partitionKey, entity.rowKey);
+      rows.set(key, { ...structuredClone(entity), etag: String(++version) });
+    },
+    async deleteEntity(pk, rk, opts) {
+      const key = keyOf(pk, rk);
+      const current = rows.get(key);
+      if (!current) throw makeError(404);
+      if (opts?.etag && current.etag !== opts.etag) throw makeError(412);
+      rows.delete(key);
+    },
+    async submitTransaction(actions) {
+      for (const [kind, entry, mode, condition] of actions) {
+        assert.equal(entry.partitionKey, actions[0][1].partitionKey);
+        const current = rows.get(keyOf(entry.partitionKey, entry.rowKey));
+        if (kind === 'create') {
+          if (current) throw makeError(409);
+        } else {
+          assert.equal(kind, 'update');
+          assert.equal(mode, 'Replace');
+          if (!current) throw makeError(404);
+          if (current.etag !== condition.etag) throw makeError(412);
+        }
+      }
+      for (const [, entry] of actions) {
+        rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) });
+      }
+    },
+    listEntities({ queryOptions, abortSignal } = {}) {
+      const filter = String(queryOptions?.filter || '');
+      const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
+      const memberMatch = /memberId eq '([^']+)'/.exec(filter);
+      const lower = /RowKey ge '([^']*)'/.exec(filter);
+      const upper = /RowKey lt '([^']*)'/.exec(filter);
+      const after = /RowKey gt '([^']*)'/.exec(filter);
+      const scan = async function* () {
+        const candidates = [...rows.values()].sort((a, b) =>
+          (a.partitionKey < b.partitionKey ? -1 : a.partitionKey > b.partitionKey ? 1 : 0)
+          || (a.rowKey < b.rowKey ? -1 : a.rowKey > b.rowKey ? 1 : 0));
+        for (const row of candidates) {
+          abortSignal?.throwIfAborted();
+          if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
+          if (memberMatch && row.memberId !== memberMatch[1]) continue;
+          if (lower && row.rowKey < lower[1]) continue;
+          if (upper && row.rowKey >= upper[1]) continue;
+          if (after && row.rowKey <= after[1]) continue;
+          yield structuredClone(row);
+        }
+      };
+      return Object.assign(scan(), {
+        async *byPage({ maxPageSize }) {
+          let page = [];
+          for await (const row of scan()) {
+            page.push(row);
+            if (page.length === maxPageSize) {
+              yield page;
+              page = [];
+            }
+          }
+          if (page.length) yield page;
+        },
+      });
+    },
+  };
+  return { table, rows };
+}
+
+function createMockBlobContainer() {
+  const blobs = new Map();
+  return {
+    async *listBlobsFlat({ prefix = '' } = {}) {
+      for (const name of blobs.keys()) {
+        if (name.startsWith(prefix)) yield { name };
+      }
+    },
+    getBlockBlobClient(key) {
+      return {
+        async uploadData(buf) {
+          blobs.set(key, Buffer.isBuffer(buf) ? Buffer.from(buf) : Buffer.from(String(buf), 'utf8'));
+        },
+        async downloadToBuffer() {
+          if (!blobs.has(key)) throw Object.assign(new Error('BlobNotFound'), { statusCode: 404 });
+          return Buffer.from(blobs.get(key));
+        },
+        async deleteIfExists() {
+          blobs.delete(key);
+        },
+      };
+    },
+  };
+}
+
+function createAzureBacking() {
+  return {
+    authTable: createMockTableClient().table,
+    hostsTable: createMockTableClient().table,
+    sessionsTable: createMockTableClient().table,
+    messagesTable: createMockTableClient().table,
+    blobContainer: createMockBlobContainer(),
+  };
+}
+
+function createAzureStore(backing = createAzureBacking()) {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  store.authTable = backing.authTable;
+  store.hostsTable = backing.hostsTable;
+  store.sessionsTable = backing.sessionsTable;
+  store.messagesTable = backing.messagesTable;
+  store.blobContainer = backing.blobContainer;
+  return { store, backing };
+}
+
+function makePr(repo, number, {
+  draft = false,
+  headSha = sha(number),
+  title = `PR #${number}`,
+  author = 'dev',
+  createdAt = '2026-12-14T12:00:00.000Z',
+  updatedAt = '2026-12-14T18:00:00.000Z',
+  state = 'open',
+} = {}) {
+  return {
+    number,
+    title,
+    state,
+    draft,
+    user: { login: author },
+    html_url: `https://github.com/${repo}/pull/${number}`,
+    head: { sha: headSha, ref: `feat-${number}` },
+    base: { ref: 'main', repo: { full_name: repo } },
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+}
+
+function makeWorkspace(workspaceId, repo, remoteHost = 'github.com') {
+  return {
+    workspaceId,
+    title: workspaceId,
+    path: path.resolve('workspaces', workspaceId),
+    git: { repo, remoteHost },
+  };
+}
+
+function setEnv(t, values) {
+  const before = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, values);
+  t.after(() => {
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+function createStoreFactoryList() {
+  return [
+    { name: 'MemoryStore', create: () => ({ store: new MemoryStore(), restart: (prev) => prev }) },
+    {
+      name: 'AzureStorageStore',
+      create: () => {
+        const backing = createAzureBacking();
+        const { store } = createAzureStore(backing);
+        return { store, backing, restart: () => createAzureStore(backing).store };
+      },
+    },
+  ];
+}
+
+const OWNER = { memberId: 'owner', displayName: 'Owner', role: 'owner', allowedHosts: ['*'] };
+const FAMILY = { memberId: 'family', displayName: 'Family', role: 'family', allowedHosts: ['shared'] };
+
+async function seedStandardHosts(store) {
+  await store.saveAgentNode({
+    agentId: 'shared',
+    displayName: 'Shared',
+    adapterType: 'copilot-cli',
+    allowedMembers: ['owner', 'family'],
+    hiddenWorkspaces: { family: ['ws-hidden'] },
+  });
+  await store.upsertHost({
+    hostId: 'shared',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [
+      makeWorkspace('ws-alpha', 'acme/alpha', 'github.com'),
+      makeWorkspace('ws-beta', 'acme/beta', 'ssh.github.com'),
+      makeWorkspace('ws-hidden', 'acme/hidden', 'github.com'),
+      makeWorkspace('ws-gitlab', 'acme/gitlab-mirror', 'gitlab.com'),
+      { workspaceId: 'ws-nogit', title: 'acme/no-git', path: path.resolve('workspaces', 'nogit') },
+    ],
+  });
+  await store.saveAgentNode({
+    agentId: 'private-host',
+    displayName: 'Private',
+    adapterType: 'dsh',
+    allowedMembers: ['owner'],
+  });
+  await store.upsertHost({
+    hostId: 'private-host',
+    adapterType: 'dsh',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [makeWorkspace('ws-gamma', 'acme/gamma', 'github.com')],
+  });
+}
+
+test('constants match #124 P0 acceptance specification', () => {
+  assert.equal(PATROL_INTERVAL_MS, 15 * MIN_MS);
+  assert.equal(READY_GATE_UNHANDLED_MS, 30 * MIN_MS);
+  assert.deepEqual(
+    UNMANAGED_MILESTONES.map((m) => [m.key, m.thresholdMs]),
+    [['2h', 2 * HOUR_MS], ['24h', 24 * HOUR_MS], ['48h', 48 * HOUR_MS]],
+  );
+  assert.deepEqual(READBACK_STATES, {
+    COMPLETE: 'complete',
+    UNREADABLE: 'unreadable',
+    PERMISSION_DENIED: 'permission_denied',
+  });
+});
+
+for (const factory of createStoreFactoryList()) {
+  test(`[${factory.name}] multi-page pagination (>1 page, no hard PR cap) discovers all Draft and unlinked PRs with zero writes`, async () => {
+    const { store } = factory.create();
+    await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+    await store.upsertHost({
+      hostId: 'h1',
+      adapterType: 'copilot-cli',
+      lastSeenAt: new Date(BASE_TIME).toISOString(),
+      workspaceTree: [makeWorkspace('ws-big', 'acme/big-repo')],
+    });
+    await store.createSession({
+      sessionId: 'sm-owner',
+      memberId: 'owner',
+      hostId: 'h1',
+      isSuperMaster: true,
+    });
+    // Link PR #2 via active work order, PR #4 via explicit issue link on terminal order.
+    await store.createWorkOrder('sm-owner', {
+      workOrderId: 'wo-active',
+      roomId: 'sm-owner',
+      status: 'running',
+      configSnapshot: { projectRepo: { repo: 'acme/big-repo' } },
+      deliveryEvidence: { state: 'pr_ready', repo: 'acme/big-repo', prNumber: 2, prUrl: 'https://github.com/acme/big-repo/pull/2', headSha: sha(2) },
+      createdAt: new Date(BASE_TIME - HOUR_MS).toISOString(),
+      updatedAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+    });
+    await store.createWorkOrder('sm-owner', {
+      workOrderId: 'wo-ended',
+      roomId: 'sm-owner',
+      status: 'completed',
+      configSnapshot: { projectRepo: { repo: 'acme/big-repo' } },
+      createdAt: new Date(BASE_TIME - 5 * HOUR_MS).toISOString(),
+      updatedAt: new Date(BASE_TIME - 4 * HOUR_MS).toISOString(),
+    });
+    await store.saveWorkOrderIssueLink({
+      issue: { repo: 'acme/big-repo', number: 99, key: 'acme/big-repo#99' },
+      roomId: 'sm-owner',
+      workOrderId: 'wo-ended',
+      sourceCreatedAt: new Date(BASE_TIME - 5 * HOUR_MS).toISOString(),
+      prNumbers: [4],
+      linkedAt: new Date(BASE_TIME - 4 * HOUR_MS).toISOString(),
+    }, async () => true);
+
+    // Create 35 open PRs (>30 to verify no hard PR count cap) across 4 pages of 10.
+    const totalPrs = 35;
+    const allPrs = Array.from({ length: totalPrs }, (_, idx) =>
+      makePr('acme/big-repo', idx + 1, { draft: (idx + 1) % 3 === 0 }));
+    const seenMethods = new Set();
+    const pageRequests = [];
+
+    const fetchImpl = async (input, options) => {
+      seenMethods.add(options.method);
+      assert.equal(options.redirect, 'manual');
+      const url = new URL(input);
+      if (url.pathname === '/repos/acme/big-repo/pulls') {
+        const page = Number(url.searchParams.get('page') || 1);
+        const perPage = Number(url.searchParams.get('per_page') || 10);
+        pageRequests.push(page);
+        const slice = allPrs.slice((page - 1) * perPage, page * perPage);
+        const hasNext = page * perPage < allPrs.length;
+        const headers = hasNext
+          ? { Link: `<https://api.github.com/repos/acme/big-repo/pulls?state=open&sort=created&direction=asc&per_page=${perPage}&page=${page + 1}>; rel="next"` }
+          : {};
+        return Response.json(slice, { headers });
+      }
+      if (url.pathname.endsWith('/check-runs')) {
+        const headSha = url.pathname.split('/')[5];
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+        });
+      }
+      throw new Error(`Unexpected URL: ${input}`);
+    };
+
+    const res = await runPrGovernancePatrol({
+      store,
+      member: OWNER,
+      nowMs: BASE_TIME,
+      fetchImpl,
+      perPage: 10,
+      respectSchedule: false,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.skipped, false);
+    assert.deepEqual([...seenMethods], ['GET']);
+    assert.deepEqual(pageRequests, [1, 2, 3, 4]);
+    assert.equal(res.snapshot.repos.length, 1);
+    assert.equal(res.snapshot.repos[0].readbackState, 'complete');
+    assert.equal(res.snapshot.repos[0].pagesFetched, 4);
+    assert.equal(res.snapshot.pullRequests.length, totalPrs);
+    assert.equal(res.snapshot.summary.openPrCount, totalPrs);
+    assert.equal(res.snapshot.summary.draftPrCount, 11);
+    assert.equal(res.snapshot.summary.linkedCount, 2);
+    assert.equal(res.snapshot.summary.unlinkedCount, totalPrs - 2);
+    assert.equal(res.snapshot.summary.pendingReviewCount, totalPrs - 2);
+
+    const pr2 = res.snapshot.pullRequests.find((p) => p.prNumber === 2);
+    const pr3 = res.snapshot.pullRequests.find((p) => p.prNumber === 3);
+    const pr4 = res.snapshot.pullRequests.find((p) => p.prNumber === 4);
+    assert.equal(pr2.ledgerState, 'linked');
+    assert.equal(pr2.governanceStatus, 'managed');
+    assert.equal(pr3.isDraft, true);
+    assert.equal(pr3.ledgerState, 'unlinked');
+    assert.equal(pr3.governanceStatus, 'pending_review');
+    assert.equal(pr4.ledgerState, 'linked');
+    assert.equal(pr4.governanceStatus, 'unmanaged');
+
+    // Verify zero work orders were created or mutated.
+    const ordersAfter = await store.listWorkOrders('sm-owner', 200, { includeAll: true });
+    assert.equal(ordersAfter.length, 2);
+    assert.equal(res.snapshot.policy.zeroModelCalls, true);
+    assert.equal(res.snapshot.policy.autoClaimUnlinked, false);
+    assert.equal(res.snapshot.policy.autoWriteBackGitHub, false);
+    assert.equal(res.snapshot.policy.autoCloseByAge, false);
+    assert.equal(res.snapshot.policy.autoRedispatch, false);
+    assert.equal(res.snapshot.policy.maxPrCountCap, null);
+  });
+
+  test(`[${factory.name}] distinguishes complete (incl. empty), unreadable, and permission_denied without leaking credentials`, async () => {
+    const { store } = factory.create();
+    const secretToken = 'patrol-secret-token-xyz-999';
+    await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+    await store.upsertHost({
+      hostId: 'h1',
+      adapterType: 'copilot-cli',
+      lastSeenAt: new Date(BASE_TIME).toISOString(),
+      workspaceTree: [
+        makeWorkspace('w1', 'acme/empty-ok'),
+        makeWorkspace('w2', 'acme/private-404'),
+        makeWorkspace('w3', 'acme/forbidden-403'),
+        makeWorkspace('w4', 'acme/unauthorized-401'),
+        makeWorkspace('w5', 'acme/ratelimit-403'),
+        makeWorkspace('w6', 'acme/ratelimit-429'),
+        makeWorkspace('w7', 'acme/timeout-repo'),
+        makeWorkspace('w8', 'acme/truncated-repo'),
+        makeWorkspace('w9', 'acme/redirect-repo'),
+        makeWorkspace('w10', 'acme/cycle-repo'),
+        makeWorkspace('w11', 'acme/ssrf-link-repo'),
+      ],
+    });
+
+    const authHeadersByRepo = new Map();
+    const fetchImpl = async (input, options) => {
+      const url = new URL(input);
+      const repo = `${url.pathname.split('/')[2]}/${url.pathname.split('/')[3]}`;
+      authHeadersByRepo.set(repo, options.headers.Authorization || null);
+      if (repo === 'acme/empty-ok') return Response.json([]);
+      if (repo === 'acme/private-404') return Response.json({ message: `Not Found ${secretToken}` }, { status: 404 });
+      if (repo === 'acme/forbidden-403') return Response.json({ message: `Resource not accessible ${secretToken}` }, { status: 403 });
+      if (repo === 'acme/unauthorized-401') return Response.json({ message: 'Bad credentials' }, { status: 401 });
+      if (repo === 'acme/ratelimit-403') {
+        return Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+      }
+      if (repo === 'acme/ratelimit-429') return Response.json({ message: 'Too many requests' }, { status: 429, headers: { 'retry-after': '60' } });
+      if (repo === 'acme/timeout-repo') throw new DOMException(`Timed out ${secretToken}`, 'TimeoutError');
+      if (repo === 'acme/truncated-repo') {
+        const page = Number(url.searchParams.get('page') || 1);
+        return Response.json([makePr(repo, page)], {
+          headers: { Link: `<https://api.github.com/repos/${repo}/pulls?state=open&sort=created&direction=asc&per_page=1&page=${page + 1}>; rel="next"` },
+        });
+      }
+      if (repo === 'acme/redirect-repo') return new Response('', { status: 302, headers: { Location: 'https://evil.invalid/steal' } });
+      if (repo === 'acme/cycle-repo') {
+        return Response.json([makePr(repo, 1)], {
+          headers: { Link: `<${input}>; rel="next"` },
+        });
+      }
+      if (repo === 'acme/ssrf-link-repo') {
+        return Response.json([makePr(repo, 1)], {
+          headers: { Link: '<https://evil.invalid/repos/acme/ssrf-link-repo/pulls?page=2>; rel="next"' },
+        });
+      }
+      throw new Error(`Unexpected repo ${repo}`);
+    };
+
+    const res = await runPrGovernancePatrol({
+      store,
+      member: OWNER,
+      nowMs: BASE_TIME,
+      fetchImpl,
+      perPage: 1,
+      maxPagesPerRun: 2,
+      respectSchedule: false,
+      resolveToken: (r) => (r === 'acme/empty-ok' ? secretToken : ''),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(authHeadersByRepo.get('acme/empty-ok'), `Bearer ${secretToken}`);
+    assert.equal(authHeadersByRepo.get('acme/private-404'), null);
+    assert.doesNotMatch(JSON.stringify(res), new RegExp(secretToken));
+
+    const byRepo = new Map(res.snapshot.repos.map((r) => [r.repo, r]));
+    assert.equal(byRepo.get('acme/empty-ok').readbackState, 'complete');
+    assert.equal(byRepo.get('acme/empty-ok').openPrCount, 0);
+
+    for (const r of ['acme/private-404', 'acme/forbidden-403', 'acme/unauthorized-401']) {
+      assert.equal(byRepo.get(r).readbackState, 'permission_denied', `${r} must be permission_denied`);
+    }
+    for (const r of ['acme/ratelimit-403', 'acme/ratelimit-429', 'acme/timeout-repo', 'acme/truncated-repo', 'acme/redirect-repo', 'acme/cycle-repo', 'acme/ssrf-link-repo']) {
+      assert.equal(byRepo.get(r).readbackState, 'unreadable', `${r} must be unreadable`);
+    }
+    assert.equal(byRepo.get('acme/truncated-repo').truncated, true);
+    assert.ok(byRepo.get('acme/truncated-repo').pageCheckpoint?.nextUrl);
+    assert.equal(res.snapshot.summary.completeRepos, 1);
+    assert.equal(res.snapshot.summary.permissionDeniedRepos, 3);
+    assert.equal(res.snapshot.summary.unreadableRepos, 7);
+  });
+
+  test(`[${factory.name}] 2h / 24h / 48h unmanaged milestones, Ready 30m separate reminder, and no age-based closure`, async () => {
+    const { store } = factory.create();
+    await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+    await store.upsertHost({
+      hostId: 'h1',
+      adapterType: 'copilot-cli',
+      lastSeenAt: new Date(BASE_TIME).toISOString(),
+      workspaceTree: [makeWorkspace('w1', 'acme/timing')],
+    });
+
+    let prReadySha = sha(10);
+    let prReadyChecks = [{ id: 1, name: 'ci', status: 'completed', conclusion: 'success' }];
+    let prReadyTotal = 1;
+    let includePr20 = true;
+
+    const fetchImpl = async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/repos/acme/timing/pulls') {
+        const list = [
+          makePr('acme/timing', 10, { draft: false, headSha: prReadySha }),
+          makePr('acme/timing', 11, { draft: true, headSha: sha(11) }),
+          makePr('acme/timing', 12, { draft: false, headSha: sha(12) }), // zero checks -> not gate-satisfied
+          ...(includePr20 ? [makePr('acme/timing', 20, { draft: false, headSha: sha(20) })] : []),
+        ];
+        return Response.json(list);
+      }
+      const headSha = url.pathname.split('/')[5];
+      if (headSha === prReadySha) {
+        return Response.json({
+          total_count: prReadyTotal,
+          check_runs: prReadyChecks.map((c) => ({ ...c, head_sha: headSha })),
+        });
+      }
+      if (headSha === sha(11)) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ id: 2, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+        });
+      }
+      if (headSha === sha(12)) {
+        return Response.json({ total_count: 0, check_runs: [] });
+      }
+      return Response.json({
+        total_count: 1,
+        check_runs: [{ id: 3, name: 'ci', head_sha: headSha, status: 'in_progress', conclusion: null }],
+      });
+    };
+
+    const tick = (offsetMs) => runPrGovernancePatrol({
+      store, member: OWNER, nowMs: BASE_TIME + offsetMs, fetchImpl, respectSchedule: false,
+    });
+
+    // t = 0: initial observation -> 0 alerts.
+    let res = await tick(0);
+    assert.equal(res.newAlerts.length, 0);
+    assert.equal(res.snapshot.readyUnhandled.length, 0);
+
+    // t = 29m59s: just below 30m -> still no Ready-30m alert.
+    res = await tick(30 * MIN_MS - 1000);
+    assert.equal(res.newAlerts.length, 0);
+    assert.equal(res.snapshot.readyUnhandled.length, 0);
+
+    // t = 30m: Ready + green PR #10 triggers ready_gate_30m separately; Draft #11, zero-checks #12, pending #20 do NOT.
+    res = await tick(30 * MIN_MS);
+    assert.equal(res.newAlerts.length, 1);
+    assert.equal(res.newAlerts[0].alertType, 'ready_gate_30m');
+    assert.equal(res.newAlerts[0].prNumber, 10);
+    assert.equal(res.snapshot.readyUnhandled.length, 1);
+    assert.equal(res.snapshot.readyUnhandled[0].prNumber, 10);
+
+    // t = 45m: deduplicated — no repeat ready_gate_30m alert.
+    res = await tick(45 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+    assert.equal(res.snapshot.readyUnhandled.length, 1);
+
+    // t = 1h59m59s: just below 2h -> no unmanaged milestone yet.
+    res = await tick(2 * HOUR_MS - 1000);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 2h: all 4 unmanaged PRs emit 2h milestone once.
+    res = await tick(2 * HOUR_MS);
+    assert.equal(res.newAlerts.length, 4);
+    assert.ok(res.newAlerts.every((a) => a.alertType === 'unmanaged_milestone' && a.milestone === '2h'));
+
+    // t = 2h15m: deduplicated — zero new alerts.
+    res = await tick(2 * HOUR_MS + 15 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+
+    // PR #20 closes cleanly on GitHub -> removed on complete readback.
+    includePr20 = false;
+    res = await tick(3 * HOUR_MS);
+    assert.equal(res.snapshot.pullRequests.some((p) => p.prNumber === 20), false);
+
+    // New commit pushed to PR #10 -> ready_gate_30m timer resets for the new headSha.
+    prReadySha = sha(10, 'b');
+    res = await tick(3 * HOUR_MS + 15 * MIN_MS);
+    assert.equal(res.snapshot.readyUnhandled.length, 0);
+    res = await tick(3 * HOUR_MS + 45 * MIN_MS);
+    assert.equal(res.newAlerts.length, 1);
+    assert.equal(res.newAlerts[0].alertType, 'ready_gate_30m');
+    assert.equal(res.newAlerts[0].headSha, prReadySha);
+
+    // t = 24h: emits 24h milestone for remaining 3 open PRs.
+    res = await tick(24 * HOUR_MS);
+    assert.equal(res.newAlerts.length, 3);
+    assert.ok(res.newAlerts.every((a) => a.milestone === '24h'));
+
+    // t = 48h: emits 48h milestone for remaining 3 open PRs.
+    res = await tick(48 * HOUR_MS);
+    assert.equal(res.newAlerts.length, 3);
+    assert.ok(res.newAlerts.every((a) => a.milestone === '48h'));
+
+    // t = 720h (30 days): never closes PRs by age, never duplicates milestones.
+    res = await tick(720 * HOUR_MS);
+    assert.equal(res.newAlerts.length, 0);
+    assert.equal(res.snapshot.pullRequests.length, 3);
+  });
+
+  test(`[${factory.name}] unknown states (unreadable, permission_denied, incomplete checks) pause timing and never count as continuous unmanaged`, async () => {
+    const { store } = factory.create();
+    await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+    await store.upsertHost({
+      hostId: 'h1',
+      adapterType: 'copilot-cli',
+      lastSeenAt: new Date(BASE_TIME).toISOString(),
+      workspaceTree: [makeWorkspace('w1', 'acme/pause-repo')],
+    });
+
+    let mode = 'complete'; // 'complete' | 'unreadable' | 'permission_denied' | 'incomplete_checks'
+    const fetchImpl = async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/repos/acme/pause-repo/pulls') {
+        if (mode === 'unreadable') return Response.json({ message: 'Server error' }, { status: 503 });
+        if (mode === 'permission_denied') return Response.json({ message: 'Forbidden' }, { status: 403 });
+        return Response.json([makePr('acme/pause-repo', 7, { draft: false, headSha: sha(7) })]);
+      }
+      if (mode === 'incomplete_checks') {
+        // total_count > returned check_runs -> incomplete check readback.
+        return Response.json({
+          total_count: 5,
+          check_runs: [{ id: 1, name: 'ci', head_sha: sha(7), status: 'completed', conclusion: 'success' }],
+        });
+      }
+      return Response.json({
+        total_count: 1,
+        check_runs: [{ id: 1, name: 'ci', head_sha: sha(7), status: 'completed', conclusion: 'success' }],
+      });
+    };
+
+    const tick = (offsetMs) => runPrGovernancePatrol({
+      store, member: OWNER, nowMs: BASE_TIME + offsetMs, fetchImpl, respectSchedule: false,
+    });
+
+    // t = 0m: complete observation (0ms accumulated).
+    let res = await tick(0);
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 0);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 0);
+
+    // t = 15m: complete -> 15m evidenced unmanaged & 15m readyGate.
+    res = await tick(15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 30m -> 150m (2 hours wall-clock!): unreadable -> PR preserved, timing PAUSED, zero alerts!
+    mode = 'unreadable';
+    res = await tick(30 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests.length, 1, 'PR must not be dropped during unreadable readback');
+    assert.equal(res.snapshot.pullRequests[0].timingPaused, true);
+    assert.equal(res.snapshot.pullRequests[0].observationState, 'unreadable');
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 150m: permission_denied -> still paused, still 15m evidenced!
+    mode = 'permission_denied';
+    res = await tick(150 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].timingPaused, true);
+    assert.equal(res.snapshot.pullRequests[0].observationState, 'permission_denied');
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 210m: incomplete_checks -> still paused, still 15m evidenced!
+    mode = 'incomplete_checks';
+    res = await tick(210 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].timingPaused, true);
+    assert.equal(res.snapshot.pullRequests[0].observationState, 'incomplete_checks');
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.paused.length, 1);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 240m (4 hours wall-clock!): recovers to complete -> unknown window adds 0ms!
+    mode = 'complete';
+    res = await tick(240 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].timingPaused, false);
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 15 * MIN_MS);
+    assert.equal(res.newAlerts.length, 0);
+
+    // t = 255m (+15m new complete evidence -> total 30m readyGate!): now Ready-30m fires, still no 2h milestone!
+    res = await tick(255 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 30 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 30 * MIN_MS);
+    assert.equal(res.newAlerts.length, 1);
+    assert.equal(res.newAlerts[0].alertType, 'ready_gate_30m');
+
+    // t = 345m (+90m more complete evidence -> total 120m = 2h): now 2h milestone fires!
+    res = await tick(345 * MIN_MS);
+    assert.equal(res.snapshot.pullRequests[0].unmanagedEvidenceMs, 120 * MIN_MS);
+    assert.equal(res.newAlerts.length, 1);
+    assert.equal(res.newAlerts[0].milestone, '2h');
+  });
+
+  test(`[${factory.name}] cross-repo isolation, member ACL, and restart checkpoint deduplication`, async () => {
+    const instance = factory.create();
+    let store = instance.store;
+    await seedStandardHosts(store);
+    await store.createSession({
+      sessionId: 'sm-owner',
+      memberId: 'owner',
+      hostId: 'shared',
+      isSuperMaster: true,
+    });
+    // Active work order for acme/alpha#5 must NOT link acme/beta#5!
+    await store.createWorkOrder('sm-owner', {
+      workOrderId: 'wo-alpha-5',
+      roomId: 'sm-owner',
+      status: 'running',
+      configSnapshot: { projectRepo: { repo: 'acme/alpha' } },
+      mergeState: { status: 'merging', repo: 'acme/alpha', prNumber: 5, prUrl: 'https://github.com/acme/alpha/pull/5', headSha: sha(5) },
+      createdAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+      updatedAt: new Date(BASE_TIME - MIN_MS).toISOString(),
+    });
+
+    const fetchImpl = async (input) => {
+      const url = new URL(input);
+      if (url.pathname === '/repos/acme/alpha/pulls') {
+        return Response.json([makePr('acme/alpha', 5, { draft: false, headSha: sha(5) })]);
+      }
+      if (url.pathname === '/repos/acme/beta/pulls') {
+        return Response.json([makePr('acme/beta', 5, { draft: false, headSha: sha(55) })]);
+      }
+      if (url.pathname === '/repos/acme/hidden/pulls') {
+        return Response.json([makePr('acme/hidden', 1, { draft: true, headSha: sha(1) })]);
+      }
+      if (url.pathname === '/repos/acme/gamma/pulls') {
+        return Response.json({ message: 'Forbidden' }, { status: 403 });
+      }
+      if (url.pathname.endsWith('/check-runs')) {
+        const headSha = url.pathname.split('/')[5];
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+        });
+      }
+      throw new Error(`Unexpected URL: ${input}`);
+    };
+
+    // Owner patrols all 4 GitHub repos (gitlab and nogit excluded).
+    let res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME, fetchImpl, respectSchedule: false });
+    assert.deepEqual(res.snapshot.repos.map((r) => r.repo), ['acme/alpha', 'acme/beta', 'acme/gamma', 'acme/hidden']);
+    const alpha5 = res.snapshot.pullRequests.find((p) => p.repo === 'acme/alpha' && p.prNumber === 5);
+    const beta5 = res.snapshot.pullRequests.find((p) => p.repo === 'acme/beta' && p.prNumber === 5);
+    assert.equal(alpha5.ledgerState, 'linked');
+    assert.equal(alpha5.governanceStatus, 'managed');
+    assert.equal(beta5.ledgerState, 'unlinked');
+    assert.equal(beta5.governanceStatus, 'pending_review');
+    assert.equal(res.snapshot.repos.find((r) => r.repo === 'acme/gamma').readbackState, 'permission_denied');
+
+    // Family member ONLY sees acme/alpha and acme/beta (never acme/hidden or acme/gamma).
+    const famRes = await runPrGovernancePatrol({ store, member: FAMILY, nowMs: BASE_TIME, fetchImpl, respectSchedule: false });
+    assert.deepEqual(famRes.snapshot.repos.map((r) => r.repo), ['acme/alpha', 'acme/beta']);
+    assert.equal(famRes.snapshot.pullRequests.some((p) => p.repo === 'acme/hidden' || p.repo === 'acme/gamma'), false);
+
+    // Advance owner 2h -> beta#5 and hidden#1 emit Ready-30m / 2h milestones; alpha#5 stays managed (0 alerts).
+    res = await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS, fetchImpl, respectSchedule: false });
+    assert.equal(res.newAlerts.some((a) => a.repo === 'acme/alpha'), false);
+    assert.equal(res.newAlerts.filter((a) => a.repo === 'acme/beta' && a.milestone === '2h').length, 1);
+    assert.equal(res.newAlerts.filter((a) => a.repo === 'acme/beta' && a.alertType === 'ready_gate_30m').length, 1);
+    assert.equal(res.newAlerts.filter((a) => a.repo === 'acme/hidden' && a.milestone === '2h').length, 1);
+
+    // Simulate cold restart (brand-new AzureStorageStore instance on same backing Table!).
+    store = instance.restart(store);
+
+    // Respects 15-minute schedule on restart: +10m is skipped (not_due).
+    const skipped = await runPrGovernancePatrol({
+      store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS + 10 * MIN_MS, fetchImpl, respectSchedule: true,
+    });
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.reason, 'not_due');
+
+    // +15m after restart runs cleanly: ZERO duplicate alerts, exact preserved duration (2h15m)!
+    const afterRestart = await runPrGovernancePatrol({
+      store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS + 15 * MIN_MS, fetchImpl, respectSchedule: true,
+    });
+    assert.equal(afterRestart.skipped, false);
+    assert.equal(afterRestart.newAlerts.length, 0);
+    const beta5After = afterRestart.snapshot.pullRequests.find((p) => p.repo === 'acme/beta' && p.prNumber === 5);
+    assert.equal(beta5After.unmanagedEvidenceMs, 2 * HOUR_MS + 15 * MIN_MS);
+    assert.equal(beta5After.readyGateEvidenceMs, 2 * HOUR_MS + 15 * MIN_MS);
+
+    // Revoke family access to acme/beta -> read-only snapshot immediately hides persisted acme/beta state.
+    await store.saveAgentNode({
+      agentId: 'shared',
+      displayName: 'Shared',
+      adapterType: 'copilot-cli',
+      allowedMembers: ['owner', 'family'],
+      hiddenWorkspaces: { family: ['ws-hidden', 'ws-beta'] },
+    });
+    const famSnap = await readPrGovernanceSnapshot({ store, member: FAMILY, nowMs: BASE_TIME + 3 * HOUR_MS });
+    assert.deepEqual(famSnap.repos.map((r) => r.repo), ['acme/alpha']);
+    assert.equal(famSnap.pullRequests.some((p) => p.repo === 'acme/beta'), false);
+  });
+}
+
+test('mid-run interruption resumes remaining repos on cold restart without duplicating completed repo alerts', async () => {
+  const backing = createAzureBacking();
+  let { store } = createAzureStore(backing);
+  await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+  await store.upsertHost({
+    hostId: 'h1',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [makeWorkspace('w1', 'acme/first'), makeWorkspace('w2', 'acme/second')],
+  });
+
+  let crashOnSecond = false;
+  const requestedRepos = [];
+  const fetchImpl = async (input) => {
+    const url = new URL(input);
+    const parts = url.pathname.split('/');
+    const repo = `${parts[2]}/${parts[3]}`;
+    if (url.pathname.endsWith('/pulls')) {
+      requestedRepos.push(repo);
+      if (crashOnSecond && repo === 'acme/second') {
+        throw new Error('Simulated process crash mid-patrol');
+      }
+      return Response.json([makePr(repo, 1, { draft: false, headSha: sha(repo === 'acme/first' ? 1 : 2) })]);
+    }
+    const headSha = parts[5];
+    return Response.json({
+      total_count: 1,
+      check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+    });
+  };
+
+  // Baseline at t = 0.
+  await runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME, fetchImpl, respectSchedule: false });
+
+  // At t = 2h, crash mid-run right after acme/first finishes (persisting its 2h + ready_gate_30m alerts).
+  requestedRepos.length = 0;
+  crashOnSecond = true;
+  await assert.rejects(
+    () => runPrGovernancePatrol({ store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS, fetchImpl, respectSchedule: false }),
+    /Simulated process crash/,
+  );
+
+  // Cold restart with fresh store instance; while lease is still active (+1m), concurrent tick skips.
+  store = createAzureStore(backing).store;
+  const blocked = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS + MIN_MS, fetchImpl, respectSchedule: true,
+  });
+  assert.equal(blocked.skipped, true);
+  assert.equal(blocked.reason, 'lease_active');
+
+  // After lease expires (+5m), resumed tick skips already-completed acme/first and finishes acme/second!
+  requestedRepos.length = 0;
+  crashOnSecond = false;
+  const resumed = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 2 * HOUR_MS + 5 * MIN_MS, fetchImpl, respectSchedule: true,
+  });
+  assert.equal(resumed.skipped, false);
+  assert.deepEqual(requestedRepos, ['acme/second']);
+  assert.equal(resumed.newAlerts.every((a) => a.repo === 'acme/second'), true);
+  assert.equal(resumed.newAlerts.filter((a) => a.milestone === '2h').length, 1);
+  assert.equal(resumed.newAlerts.filter((a) => a.alertType === 'ready_gate_30m').length, 1);
+  assert.equal(resumed.snapshot.cursor.interrupted, false);
+});
+
+test('HTTP GET/POST /api/super-master/pr-governance enforces auth, ACL, read-only GET, and 15m timer sweep', async (t) => {
+  setEnv(t, {
+    HUB_SESSION_SECRET: 'pr-governance-http-test-secret-1234',
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'shared-host-token', 'private-host': 'priv-token' }),
+    HUB_MEMBERS_JSON: JSON.stringify([OWNER, FAMILY]),
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  await seedStandardHosts(store);
+  await store.createSession({ sessionId: 'sm-family', memberId: 'family', hostId: 'shared', isSuperMaster: true });
+  await store.createSession({
+    sessionId: 'sm-verifier', memberId: 'family', hostId: 'shared', isSuperMaster: true, sessionRole: 'super_master_verifier',
+  });
+
+  const ownerCookie = `hub_session=${signSessionToken('owner')}`;
+  const familyCookie = `hub_session=${signSessionToken('family')}`;
+  let fetchCount = 0;
+  const fetchImpl = async (input) => {
+    fetchCount += 1;
+    const url = new URL(input);
+    const repo = `${url.pathname.split('/')[2]}/${url.pathname.split('/')[3]}`;
+    if (url.pathname.endsWith('/pulls')) {
+      return Response.json([makePr(repo, 3, { draft: true, headSha: sha(3) })]);
+    }
+    const headSha = url.pathname.split('/')[5];
+    return Response.json({
+      total_count: 1,
+      check_runs: [{ id: 1, name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+    });
+  };
+
+  // Unauthenticated -> 401
+  assert.equal((await handlePrGovernanceGet({ url: 'http://localhost/api/super-master/pr-governance', headers: {} }, { store })).status, 401);
+  assert.equal((await handlePrGovernanceRun({ url: 'http://localhost/api/super-master/pr-governance', headers: {} }, { store, fetchImpl })).status, 401);
+
+  // Invalid repo -> 400; hidden or restricted repo -> 403 without touching GitHub
+  assert.equal((await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?repo=https://bad.invalid/x',
+    headers: { cookie: familyCookie },
+  }, { store })).status, 400);
+  assert.equal((await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?repo=acme/hidden',
+    headers: { cookie: familyCookie },
+  }, { store })).status, 403);
+  assert.equal((await handlePrGovernanceRun({
+    method: 'POST',
+    url: 'http://localhost/api/super-master/pr-governance',
+    headers: { cookie: familyCookie },
+    async text() { return JSON.stringify({ repo: 'acme/gamma' }); },
+  }, { store, fetchImpl })).status, 403);
+  assert.equal((await handlePrGovernanceRun({
+    method: 'POST',
+    url: 'http://localhost/api/super-master/pr-governance',
+    headers: { cookie: familyCookie },
+    async text() { return '{invalid json'; },
+  }, { store, fetchImpl })).status, 400);
+  assert.equal(fetchCount, 0);
+
+  // GET before any patrol is strictly read-only (0 GitHub calls).
+  const initialGet = await handlePrGovernance({
+    method: 'GET',
+    url: 'http://localhost/api/super-master/pr-governance',
+    headers: { cookie: ownerCookie },
+  }, { store, nowMs: BASE_TIME });
+  assert.equal(initialGet.status, 200);
+  assert.equal(initialGet.headers['Cache-Control'], 'no-store');
+  assert.equal(initialGet.jsonBody.summary.unpatrolledRepos, 4);
+  assert.equal(fetchCount, 0);
+
+  // Controlled POST triggers one zero-model patrol cycle for family's authorized repo.
+  const postRes = await handlePrGovernance({
+    method: 'POST',
+    url: 'http://localhost/api/super-master/pr-governance',
+    headers: { cookie: familyCookie },
+    async text() { return JSON.stringify({ repo: 'acme/alpha' }); },
+  }, { store, fetchImpl, nowMs: BASE_TIME });
+  assert.equal(postRes.status, 200);
+  assert.equal(postRes.jsonBody.repos.length, 1);
+  assert.equal(postRes.jsonBody.repos[0].repo, 'acme/alpha');
+  assert.equal(postRes.jsonBody.pullRequests.length, 1);
+  assert.ok(fetchCount >= 2);
+
+  // Super Master host auth works for main session, blocked for verifier role and wrong host.
+  const hostHeaders = { authorization: 'Bearer shared-host-token', 'x-hub-host-id': 'shared' };
+  const hostGet = await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=sm-family&repo=acme/alpha',
+    headers: hostHeaders,
+  }, { store, nowMs: BASE_TIME });
+  assert.equal(hostGet.status, 200);
+  assert.equal(hostGet.jsonBody.pullRequests.length, 1);
+
+  assert.equal((await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=sm-verifier',
+    headers: hostHeaders,
+  }, { store, nowMs: BASE_TIME })).status, 403);
+  assert.equal((await handlePrGovernanceGet({
+    url: 'http://localhost/api/super-master/pr-governance?superMasterSessionId=sm-family',
+    headers: { authorization: 'Bearer priv-token', 'x-hub-host-id': 'private-host' },
+  }, { store, nowMs: BASE_TIME })).status, 403);
+
+  // 15-minute timer sweep executes for members with visible repos and respects cadence.
+  const tick1 = await runPrGovernancePatrolTick({ store, nowMs: BASE_TIME + PATROL_INTERVAL_MS, fetchImpl });
+  assert.equal(tick1.ok, true);
+  assert.equal(tick1.runsExecuted, 2);
+  const tick2 = await runPrGovernancePatrolTick({ store, nowMs: BASE_TIME + PATROL_INTERVAL_MS + 5 * MIN_MS, fetchImpl });
+  assert.equal(tick2.runsExecuted, 0);
+  assert.equal(tick2.runsSkipped, 2);
+});
+
+test('multi-page check-runs, truncated->complete recovery, and linked awaiting_l3_approval Ready 30m reminder', async () => {
+  const { store } = createAzureStore();
+  await store.saveAgentNode({ agentId: 'h1', allowedMembers: ['owner'] });
+  await store.upsertHost({
+    hostId: 'h1',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date(BASE_TIME).toISOString(),
+    workspaceTree: [makeWorkspace('w1', 'acme/checks-repo')],
+  });
+  await store.createSession({ sessionId: 'sm-owner', memberId: 'owner', hostId: 'h1', isSuperMaster: true });
+  await store.createWorkOrder('sm-owner', {
+    workOrderId: 'wo-l3-pr1',
+    roomId: 'sm-owner',
+    status: 'completed',
+    verificationStrategy: 'hub_unified_premerge',
+    verificationStatus: 'escalated',
+    headSha: sha(1),
+    configSnapshot: { projectRepo: { repo: 'acme/checks-repo' } },
+    mergeState: {
+      status: 'awaiting_l3_approval',
+      repo: 'acme/checks-repo',
+      prNumber: 1,
+      prUrl: 'https://github.com/acme/checks-repo/pull/1',
+      headSha: sha(1),
+    },
+    createdAt: new Date(BASE_TIME - HOUR_MS).toISOString(),
+    updatedAt: new Date(BASE_TIME - HOUR_MS).toISOString(),
+  });
+
+  const prs = [makePr('acme/checks-repo', 1, { draft: false, headSha: sha(1) }), makePr('acme/checks-repo', 2, { draft: true, headSha: sha(2) })];
+  const fetchImpl = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === '/repos/acme/checks-repo/pulls') {
+      const page = Number(url.searchParams.get('page') || 1);
+      const perPage = Number(url.searchParams.get('per_page') || 100);
+      const slice = prs.slice((page - 1) * perPage, page * perPage);
+      const hasNext = page * perPage < prs.length;
+      return Response.json(slice, {
+        headers: hasNext
+          ? { Link: `<https://api.github.com/repos/acme/checks-repo/pulls?state=open&sort=created&direction=asc&per_page=${perPage}&page=${page + 1}>; rel="next"` }
+          : {},
+      });
+    }
+    const headSha = url.pathname.split('/')[5];
+    const page = Number(url.searchParams.get('page') || 1);
+    if (headSha === sha(1)) {
+      // Two pages of check-runs totaling 2 successful checks.
+      if (page === 1) {
+        return Response.json({
+          total_count: 2,
+          check_runs: [{ id: 101, name: 'api-unit', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+        }, {
+          headers: { Link: `<https://api.github.com/repos/acme/checks-repo/commits/${headSha}/check-runs?per_page=1&filter=latest&page=2>; rel="next"` },
+        });
+      }
+      return Response.json({
+        total_count: 2,
+        check_runs: [{ id: 102, name: 'adapters-guardrails', head_sha: headSha, status: 'completed', conclusion: 'success' }],
+      });
+    }
+    return Response.json({ total_count: 0, check_runs: [] });
+  };
+
+  // t = 0: full complete readback with 2-page check-runs!
+  let res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME, fetchImpl, respectSchedule: false, perPage: 1, maxPagesPerRun: 5, checkPerPage: 1,
+  });
+  assert.equal(res.snapshot.repos[0].readbackState, 'complete');
+  assert.equal(res.snapshot.pullRequests.length, 2);
+  const pr1 = res.snapshot.pullRequests.find((p) => p.prNumber === 1);
+  assert.equal(pr1.ledgerState, 'linked');
+  assert.equal(pr1.governanceStatus, 'unmanaged');
+  assert.equal(pr1.ciStatus, 'passed');
+  assert.equal(pr1.gateSatisfied, true);
+
+  // t = 15m: truncated pagination (maxPagesPerRun=1) -> unreadable, pageCheckpoint saved, PRs preserved & paused!
+  res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 15 * MIN_MS, fetchImpl, respectSchedule: false, perPage: 1, maxPagesPerRun: 1, checkPerPage: 1,
+  });
+  assert.equal(res.snapshot.repos[0].readbackState, 'unreadable');
+  assert.equal(res.snapshot.repos[0].reason, 'truncated');
+  assert.ok(res.snapshot.cursor.pageCheckpoint?.nextUrl);
+  assert.equal(res.snapshot.pullRequests.length, 2);
+  assert.equal(res.snapshot.pullRequests[0].timingPaused, true);
+  assert.equal(res.snapshot.pullRequests[0].readyGateEvidenceMs, 0);
+
+  // t = 30m: recover to complete -> pageCheckpoint clears, unknown gap adds 0ms.
+  res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 30 * MIN_MS, fetchImpl, respectSchedule: false, perPage: 1, maxPagesPerRun: 5, checkPerPage: 1,
+  });
+  assert.equal(res.snapshot.repos[0].readbackState, 'complete');
+  assert.equal(res.snapshot.cursor.pageCheckpoint, null);
+  assert.equal(res.newAlerts.length, 0);
+
+  // t = 60m (+30m complete evidence after recovery) -> awaiting_l3_approval Ready PR #1 surfaces in readyUnhandled!
+  res = await runPrGovernancePatrol({
+    store, member: OWNER, nowMs: BASE_TIME + 60 * MIN_MS, fetchImpl, respectSchedule: false, perPage: 1, maxPagesPerRun: 5, checkPerPage: 1,
+  });
+  assert.equal(res.newAlerts.length, 1);
+  assert.equal(res.newAlerts[0].alertType, 'ready_gate_30m');
+  assert.equal(res.newAlerts[0].prNumber, 1);
+  assert.equal(res.newAlerts[0].ledgerState, 'linked');
+  assert.equal(res.newAlerts[0].recommendedAction, 'ready_pr_needs_disposition');
+  assert.equal(res.snapshot.readyUnhandled.length, 1);
+});
+
