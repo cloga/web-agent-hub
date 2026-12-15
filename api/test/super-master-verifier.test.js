@@ -151,7 +151,7 @@ async function fixture(t, adapterType = 'copilot-cli') {
   const network = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.match(String(url), /^https:\/\/pubsub\.example\.test\//, 'No live cloud or host requests');
-    network.push({ url: String(url), envelope: JSON.parse(options.body) });
+    network.push({ url: String(url), options, envelope: JSON.parse(options.body) });
     return { ok: true, status: 202, async text() { return ''; } };
   });
   const token = 'isolated-verifier-host-token';
@@ -226,25 +226,30 @@ test('isolated verification dispatches merge as a server frame and the bridge re
   assert.equal(result.jsonBody.workOrder.mergeState.status, 'merging');
   const sends = f.network.filter(({ envelope }) => envelope.type === 'work_order.merge_pr');
   assert.equal(sends.length, 1);
-  const [{ url, envelope }] = sends;
+  const [{ url, options, envelope }] = sends;
   assert.equal(envelope.payload.expectedHeadSha, SHA);
   const recipient = new URL(url).pathname;
 
   const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const { WireSocket, negotiateResponse } = require('./helpers/pubsub-wire');
   const executed = [];
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test-token', adapterType: 'copilot-cli',
-    fetchImpl: async () => ({ ok: true, status: 200 }),
+    WebSocketImpl: WireSocket,
+    fetchImpl: async (target) => target.endsWith('/negotiate') ? negotiateResponse() : { ok: true, status: 200 },
     executeHostPrMergeImpl: async (payload) => {
       executed.push(payload.requestId);
       return { ok: true, merged: true, requestId: payload.requestId, expectedHeadSha: SHA, mergeCommitSha: NEXT_SHA };
     },
   });
-  await bridge._handlePubSubMessage({ type: 'message', from: 'group', data: envelope });
+  await bridge._connect();
+  // Negative control uses a real group POST, not an asserted origin injected into the parser.
+  await require('../src/lib/webPubSub').sendToGroup({ group: 'host:worker', message: envelope });
+  const wrongSend = f.network.at(-1);
+  await bridge.ws.deliver(wrongSend.url, wrongSend.options, 'worker');
   assert.deepEqual(executed, []);
-  const frame = { type: 'message', from: recipient.includes('/users/') ? 'server' : 'group', data: envelope };
-  await bridge._handlePubSubMessage(frame);
-  await bridge._handlePubSubMessage(frame);
+  await bridge.ws.deliver(url, options, 'worker');
+  await bridge.ws.deliver(url, options, 'worker');
   assert.deepEqual(executed, [envelope.payload.requestId]);
   assert.match(recipient, /\/users\/host%3Aworker\/:send$/);
 });

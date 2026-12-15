@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
+import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
 import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -576,6 +577,8 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: public root commit ${publicRoot.mode === 'verified' ? publicRoot.expectedRoot : `not verified (${publicRoot.mode}: ${publicRoot.reason})`}.`);
   verifyHumanApprovalPolicy(repoRoot);
   log('[verify-repo-guardrails] OK: Opt-In approval policy and self-protected files.');
+  const frames = verifyServerFrameDelivery(repoRoot);
+  log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
   const runtimeFiles = verifyReleaseIncludes(repoRoot);
   log(`[verify-repo-guardrails] OK: ${runtimeFiles.length} runtime .mjs files registered in INCLUDE_FILES.`);
   const versions = verifyAdapterVersions(repoRoot);

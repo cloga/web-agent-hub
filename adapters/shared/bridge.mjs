@@ -1536,7 +1536,7 @@ export class WebAgentHubBridge {
           this._probeExternalDrainingSessions({ force: true });
           return;
         }
-        this._handlePubSubMessage(frame).catch((err) => {
+        return this._handlePubSubMessage(frame).catch((err) => {
           this.logger.error('[web-agent-hub] envelope error:', err);
         });
       });
@@ -1850,11 +1850,29 @@ export class WebAgentHubBridge {
   async _handlePubSubMessage(frame) {
     if (frame.type !== 'message' || !frame.data) return;
     // Azure marks management sends to a user as server messages; clients can only publish to groups.
-    await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server' });
+    await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server', serverFrame: frame.from === 'server' && frame.dataType === 'json' });
   }
 
-  async handleEnvelope(env, { fromHub = false } = {}) {
+  async handleEnvelope(env, { fromHub = false, serverFrame = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'host.protocol_probe') {
+      // HTTP pending-turn fallback is also Hub-authenticated but must never stand in for a live WS delivery.
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId) return;
+      const p = env.payload;
+      if (p?.dryRun !== true || p.track !== 'protocol_live' || typeof p.runId !== 'string'
+        || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(p.runId)
+        || typeof p.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(p.nonce)
+        || typeof p.targetDeploymentCommit !== 'string' || !/^[0-9a-f]{40}$/.test(p.targetDeploymentCommit)
+        || !(Date.parse(p.expiresAt) > Date.now())) return;
+      // Fixed receipt path and allowlisted data: no callbacks, runner, merge or turn/session persistence.
+      const response = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/${encodeURIComponent(this.hostId)}/protocol-probes/${p.runId}/receipt`, {
+        method: 'POST', headers: this._authHeaders(), body: JSON.stringify({ runId: p.runId, nonce: p.nonce,
+          hostId: this.hostId, track: 'protocol_live', dryRun: true, targetDeploymentCommit: p.targetDeploymentCommit,
+          adapterType: this.adapterType, adapterVersion: this.version }),
+      }, this.httpTimeoutMs);
+      if (!response.ok) this.logger.warn('[web-agent-hub] Protocol probe receipt not accepted:', response.status);
+      return;
+    }
     if (env.type === 'turn.start' && env.payload?.queuePressure != null
       && (!fromHub || env.hostId !== this.hostId)) return;
 

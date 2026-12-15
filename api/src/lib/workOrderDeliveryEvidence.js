@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeRepo } = require('./githubAuth');
+const { parseLiveE2e } = require('./liveE2e');
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
@@ -28,7 +29,7 @@ function dispatchDeliveryContract(acceptanceCriteria) {
 }
 
 function normalizeOperation(value, contract, repo) {
-  if (!isObject(value) || !repo || !contract || value.state !== contract.state
+  if (!isObject(value) || Object.hasOwn(value, 'live_e2e') || !repo || !contract || value.state !== contract.state
     || (hasValue(value.status) && value.status !== contract.state)
     || (hasValue(value.repo) && normalizeRepo(value.repo) !== repo)) return null;
   if (contract.state === 'issue_created') {
@@ -204,8 +205,11 @@ function normalizeEvidence(value, boundRepo, contract) {
 
   const runs = Array.isArray(value.checkRuns) ? value.checkRuns : Array.isArray(value.checks) ? value.checks : [];
   const riskTier = text(value.riskTier).toUpperCase();
+  const declaration = parseLiveE2e(value);
+  if (declaration === null) return null;
   return {
     state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha,
+    ...(declaration ? { live_e2e: declaration } : {}),
     ...(['L1', 'L2', 'L3'].includes(riskTier) ? { riskTier } : {}),
     ...(value.requiresHumanApproval === true || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
     ...outcomes,
@@ -232,11 +236,19 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
   const contract = order.configSnapshot?.deliveryContract;
   const fromText = textEvidence(sources, contract?.state || 'pr_ready');
-  if (!fromText || (legacyCompletion && (!boundRepo || !fromText.length))) return null;
-  const candidates = [
+  const raw = [
     ...(receipt.deliveryEvidence == null ? [] : [receipt.deliveryEvidence]),
-    ...fromText,
-  ].map((value) => normalizeEvidence(value, boundRepo, contract));
+    ...(fromText || []),
+  ];
+  // An opted-in receipt must never disappear into the legacy text-only
+  // fallback. The failure marker contains no usable PR or acceptance evidence.
+  const invalid = raw.some(value => isObject(value) && Object.hasOwn(value, 'live_e2e'))
+    ? { deliveryEvidenceError: 'invalid_live_e2e' } : null;
+  if (!fromText || (legacyCompletion && (!boundRepo || !fromText.length))) return invalid;
+  return combineEvidence(raw.map(value => normalizeEvidence(value, boundRepo, contract)), binding) || invalid;
+}
+
+function combineEvidence(candidates, binding) {
   const [first] = candidates;
   if (!first || (hasValue(binding?.repo) && normalized(binding.repo) !== first.repo)
     || (hasValue(binding?.prNumber) && binding.prNumber !== first.prNumber)
@@ -250,7 +262,10 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   let ciStatus;
   let testsPassed;
   let riskTier;
+  let liveE2e;
   for (const candidate of candidates) {
+    if (liveE2e && candidate.live_e2e && liveE2e.track !== candidate.live_e2e.track) return null;
+    liveE2e ??= candidate.live_e2e;
     const passed = candidate.tests?.passed;
     if ((ciStatus !== undefined && candidate.ciStatus !== undefined && candidate.ciStatus !== ciStatus)
       || (testsPassed !== undefined && passed !== undefined && passed !== testsPassed)
@@ -268,6 +283,7 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   }
   return {
     ...first, requiredChecks: [...required.values()], checkRuns: [...checkRuns.values()],
+    ...(liveE2e ? { live_e2e: liveE2e } : {}),
     ...(ciStatus !== undefined ? { ciStatus } : {}),
     ...(testsPassed !== undefined ? { tests: { passed: testsPassed } } : {}),
     ...(riskTier !== undefined ? { riskTier } : {}),

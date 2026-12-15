@@ -934,6 +934,17 @@ async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
 }
 
 class MemoryStore {
+  async getProtocolProbe(hostId) {
+    return structuredClone(this.protocolProbes.get(hostId) || null);
+  }
+
+  async saveProtocolProbe(hostId, expectedEtag, value) {
+    const previous = this.protocolProbes.get(hostId);
+    if (previous?.etag !== expectedEtag) return false;
+    this.protocolProbes.set(hostId, { etag: (expectedEtag || 0) + 1, value: structuredClone(value) });
+    return true;
+  }
+
   async claimRoomBatchSweep(nowMs, leaseUntil) {
     if (this.roomBatchSweepNotBefore > nowMs) return false;
     this.roomBatchSweepNotBefore = leaseUntil;
@@ -988,6 +999,7 @@ class MemoryStore {
   }
   constructor() {
     this.hosts = new Map();
+    this.protocolProbes = new Map();
     this.sessions = new Map();
     this.sessionFavorites = new Map();
     this.messages = new Map();
@@ -2193,6 +2205,31 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  // One overwriteable slot per host, shared by all Function instances. No new resource or business record.
+  async getProtocolProbe(hostId) {
+    await this._ensureInit();
+    try {
+      const row = await this.sessionsTable.getEntity('protocol-probe', hostId);
+      return { etag: row.etag, value: JSON.parse(row.payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveProtocolProbe(hostId, expectedEtag, value) {
+    await this._ensureInit();
+    const row = { partitionKey: 'protocol-probe', rowKey: hostId, payloadJson: JSON.stringify(value) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === 409 || error.statusCode === 412) return false;
+      throw error;
+    }
+  }
+
   async _getRoomBatchSweepEntity() {
     await this._ensureInit();
     try { return await this.sessionsTable.getEntity(ROOM_BATCH_SWEEP_ROW.partitionKey, ROOM_BATCH_SWEEP_ROW.rowKey); }

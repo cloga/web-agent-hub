@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { TERMINAL_STATUSES } = require('./workOrderInbox');
+const { TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 
@@ -202,6 +202,7 @@ function summarizeWorkOrder(workOrder) {
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     ...(workOrder.mergeState ? { mergeState: workOrder.mergeState } : {}),
+    ...(workOrder.releaseStatus ? { releaseStatus: normalizeReleaseStatus(workOrder) } : {}),
     ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
     ...(Array.isArray(workOrder.dependsOn) && workOrder.dependsOn.length > 0 ? { dependsOn: workOrder.dependsOn } : {}),
     ...(workOrder.conflictScope ? { conflictScope: workOrder.conflictScope } : {}),
@@ -266,6 +267,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     verificationAttempts: summary.verificationAttempts,
     ...(wo.verificationStrategy ? { verificationStrategy: wo.verificationStrategy } : {}),
     ...(wo.mergeState ? { mergeState: wo.mergeState } : {}),
+    ...(summary.releaseStatus ? { releaseStatus: summary.releaseStatus } : {}),
     headSha: wo.headSha,
     targetHostIds: Array.isArray(wo.targetHostIds) ? wo.targetHostIds : nodeEntries.map(([id]) => id),
     createdAt: wo.createdAt,

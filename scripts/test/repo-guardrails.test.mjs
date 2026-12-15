@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { before, test as nodeTest } from 'node:test';
 import { stampWebAssetHashes } from '../configure-swa-deployment.mjs';
+import './server-frame-delivery.cases.mjs';
 import {
   PUBLIC_ROOT_COMMIT,
   collectRuntimeModules,
@@ -530,7 +531,8 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 7);
+  assert.equal(output.length, 8);
+  assert.ok(output.some((line) => line.includes('server-frame routing')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version bumps verified against ')));

@@ -27,6 +27,7 @@ const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedD
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
+const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
 
@@ -71,6 +72,7 @@ function normalizePrReadyEvidence(workOrder) {
     headSha,
     riskTier,
     requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
+    ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
   };
 }
 
@@ -99,6 +101,8 @@ function verifiedPremergePr(workOrder) {
   if (!precheck?.passed || precheck.inFlight
     || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
     || !samePrBinding(candidate, precheck.prReady) || !samePrBinding(candidate, precheck.githubVerification)
+    || candidate.live_e2e === null || candidate.live_e2e?.track !== precheck.prReady.live_e2e?.track
+    || (candidate.live_e2e?.track === 'exempt' && precheck.githubVerification.docsTestsOnly !== true)
     || !hasPassingGitHubChecks(precheck.githubVerification)) return null;
   return precheck.prReady;
 }
@@ -297,6 +301,13 @@ function runStage1DeterministicPrecheck(workOrder, {
   const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
   const boundCandidate = unified ? boundPrCandidate(workOrder) : null;
   const verifiedGitHub = samePrBinding(boundCandidate, githubVerification) ? githubVerification : null;
+  const declaration = parseLiveE2e(structured);
+  if (declaration === null || structured?.deliveryEvidenceError === 'invalid_live_e2e') {
+    blockers.push('Delivery reports an error: invalid or conflicting live_e2e receipt.');
+  }
+  if (declaration?.track === 'exempt' && !(verifiedGitHub?.status === 'passed' && verifiedGitHub.docsTestsOnly === true)) {
+    blockers.push('Delivery reports an error: live_e2e exempt requires independent verification of a complete docs/test-only PR diff.');
+  }
   const checkRuns = unified ? [] : reportedChecks;
   const failedChecks = checkRuns.filter((check) => {
     if (!check || typeof check !== 'object') return false;
@@ -391,6 +402,7 @@ function runStage1DeterministicPrecheck(workOrder, {
   const hasHardGateBlocker = blockers.some((b) => /CI check\b|Structured CI status|Structured test evidence|Delivery reports an error|explicit error or failing test|测试失败|门禁(?:失败|故障)|ACL/i.test(String(b || '')));
   return {
     passed, inFlight, warnings, blockers, detectedAnchors,
+    ...(declaration ? { live_e2e: declaration } : {}),
     hostRestartInterrupted,
     ...(hostRestartInterrupted ? { recoveryClass: 'host_restart_recoverable' } : {}),
     prematureBackgroundCriticHandoff,
@@ -405,6 +417,7 @@ function runStage1DeterministicPrecheck(workOrder, {
         || detectedAnchors.commits.find((sha) => sha.length === 40) || detectedAnchors.commits[0] || ''),
     ...(unified && prReady ? {
       prReady: {
+        ...(declaration ? { live_e2e: declaration } : {}),
         prNumber: prReady.prNumber,
         prUrl: prReady.prUrl,
         prUrlValid: prReady.prUrlValid,
@@ -1273,6 +1286,7 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
           },
           releaseStatus: {
             ...(latest.releaseStatus || {}),
+            ...mergedReleaseFields(latest.verificationPrecheck?.prReady?.live_e2e?.track),
             merged: {
               status: 'confirmed',
               prNumber: ms.prNumber,

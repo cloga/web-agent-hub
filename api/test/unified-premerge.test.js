@@ -516,6 +516,9 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   assert.equal(confirmed.workOrder.mergeState.status, 'merged');
   assert.equal(confirmed.workOrder.releaseStatus.merged.status, 'confirmed');
   assert.equal(confirmed.workOrder.releaseStatus.merged.sha, MERGE_SHA);
+  const { merged, ...liveStatus } = confirmed.workOrder.releaseStatus;
+  assert.deepEqual(liveStatus, { stage: 'merged', deployedCommit: '', liveVerified: false,
+    probeTrack: '', probeEvidence: '', checkedAt: '' });
 
   // Head race: reviewed SHA !== current headSha blocks merge
   const driftedOrder = {
