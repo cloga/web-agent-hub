@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
+import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -18,7 +19,7 @@ const DSH_PACKAGE_FILE = 'adapters/dsh-plugin/package.json';
 const COPILOT_PACKAGE_FILE = 'adapters/copilot-worker/package.json';
 const BRIDGE_FILE = 'adapters/shared/bridge.mjs';
 const DSH_PATCH_FILE = 'adapters/dsh-plugin/cordis.patch.yml';
-const CACHE_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+const REQUIRED_WEB_ASSETS = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
 export const PUBLIC_ROOT_COMMIT = '9e0a70a3f472e38c0f36276d7166b467cacdb1c6';
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/;
@@ -339,20 +340,6 @@ export async function verifyReleaseBuild(repoRoot = ROOT) {
   }
 }
 
-function cacheVersions(html, strict) {
-  const versions = {};
-  for (const asset of CACHE_ASSETS) {
-    const attribute = asset.endsWith('.css') ? 'href' : 'src';
-    const escaped = asset.replaceAll('.', '\\.');
-    const matches = [...html.matchAll(new RegExp(`\\b${attribute}\\s*=\\s*(["'])/${escaped}\\?v=([a-zA-Z0-9._-]+)\\1`, 'g'))];
-    if (strict && matches.length !== 1) {
-      throw new Error(`web/index.html: /${asset} must have exactly one valid cache-busting ?v=... reference`);
-    }
-    versions[asset] = matches[0]?.[2] || '';
-  }
-  return versions;
-}
-
 function gitResult(repoRoot, git, args, env = process.env) {
   const result = spawnSync(git, args, {
     cwd: repoRoot, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
@@ -519,43 +506,58 @@ export function verifyPublicRootCommit({ repoRoot = ROOT, expectedRoot = PUBLIC_
   return { mode: 'verified', expectedRoot, roots };
 }
 
-export function verifyCacheBusting({
-  repoRoot = ROOT,
-  baseRef = process.env.REPO_GUARDRAILS_BASE || '',
-  git = 'git',
-} = {}) {
-  if (/^0{40,64}$/.test(baseRef)) baseRef = '';
-  const versions = cacheVersions(fs.readFileSync(path.join(repoRoot, 'web', 'index.html'), 'utf8'), true);
-  const staticOnly = (reason) => ({ mode: 'static', reason, checkedAssets: [] });
-  if (!fs.existsSync(path.join(repoRoot, '.git'))) return staticOnly('no Git metadata');
-  const head = gitResult(repoRoot, git, ['rev-parse', '--verify', 'HEAD']);
-  if (head.error?.code === 'ENOENT') return staticOnly('Git executable unavailable');
-  if (head.status !== 0) return staticOnly('no comparable HEAD commit');
-
-  let baseline = baseRef;
-  if (!baseline) {
-    const mergeBase = gitResult(repoRoot, git, ['merge-base', 'origin/main', 'HEAD']);
-    baseline = mergeBase.status === 0 ? mergeBase.stdout.trim() : 'HEAD^';
-  }
-  const resolved = gitResult(repoRoot, git, ['rev-parse', '--verify', '--end-of-options', `${baseline}^{commit}`]);
-  if (resolved.status !== 0) {
-    if (baseRef) throw new Error(`Cache-busting baseline is not a commit: ${baseRef}`);
-    return staticOnly('no comparable base commit');
-  }
-  baseline = resolved.stdout.trim();
-  const changed = gitResult(repoRoot, git, ['diff', '--name-only', baseline, '--', ...CACHE_ASSETS.map((asset) => `web/${asset}`)]);
-  if (changed.status !== 0) throw new Error(`Cache-busting git diff failed: ${changed.stderr.trim()}`);
-  const checkedAssets = changed.stdout.trim().split(/\r?\n/).filter(Boolean);
-  if (checkedAssets.length) {
-    const previousHtml = gitResult(repoRoot, git, ['show', `${baseline}:web/index.html`]);
-    if (previousHtml.status !== 0) throw new Error(`Cannot read baseline web/index.html: ${previousHtml.stderr.trim()}`);
-    const previous = cacheVersions(previousHtml.stdout, false);
-    const missing = checkedAssets.filter((file) => versions[path.basename(file)] === previous[path.basename(file)]);
-    if (missing.length) {
-      throw new Error(`web/index.html: update each changed asset's ?v= parameter relative to ${baseline}:\n${missing.join('\n')}`);
+export function verifyCacheBusting({ repoRoot = ROOT } = {}) {
+  const web = path.join(repoRoot, 'web');
+  const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
+  const references = readWebAssetReferences(html);
+  for (const { asset, url } of references) {
+    if (url.searchParams.has('v')) {
+      throw new Error(`web/index.html: /${asset} has a manual ?v= parameter; SWA deployment adds it automatically`);
     }
   }
-  return { mode: 'diff', baseRef: baseline, checkedAssets };
+  for (const asset of REQUIRED_WEB_ASSETS) {
+    if (references.filter((ref) => ref.asset === asset).length !== 1) {
+      throw new Error(`web/index.html: expected exactly one local reference to /${asset}`);
+    }
+  }
+
+  const bytes = new Map();
+  const stamped = stampWebAssetHashes(html, (asset) => {
+    const source = fs.readFileSync(path.join(web, asset));
+    bytes.set(asset, source);
+    return source;
+  });
+  if (stampWebAssetHashes(stamped, (asset) => bytes.get(asset)) !== stamped) {
+    throw new Error('web/index.html: deployment asset stamping must be idempotent');
+  }
+  const changedAsset = references[0].asset;
+  const changedBytes = Buffer.concat([bytes.get(changedAsset), Buffer.from([0])]);
+  const changed = stampWebAssetHashes(html, (asset) => asset === changedAsset ? changedBytes : bytes.get(asset));
+  const before = readWebAssetReferences(stamped);
+  const after = readWebAssetReferences(changed);
+  if (before.length !== references.length || after.length !== references.length) {
+    throw new Error('web/index.html: deployment stamping changed the local asset reference count');
+  }
+  for (const [index, { asset }] of references.entries()) {
+    const baseVersion = before[index].url.searchParams.getAll('v');
+    const newVersion = after[index].url.searchParams.getAll('v');
+    if (before[index].asset !== asset || after[index].asset !== asset
+      || [baseVersion, newVersion].some((versions) => versions.length !== 1 || !/^[0-9a-f]{12}$/.test(versions[0]))
+      || (baseVersion[0] !== newVersion[0]) !== (asset === changedAsset)) {
+      throw new Error(`web/index.html: /${asset} must have a deterministic 12-hex deployment hash based on its own bytes`);
+    }
+  }
+
+  return { checkedAssets: [...bytes.keys()] };
+}
+
+function verifySwaDeploymentWiring(repoRoot) {
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'deploy-swa.yml'), 'utf8');
+  const preflight = workflow.search(/^[ \t]*run: node scripts\/configure-swa-deployment\.mjs[ \t]*\r?$/m);
+  const upload = workflow.search(/^[ \t]*npx --yes @azure\/static-web-apps-cli deploy \.\/web\s/m);
+  if (preflight < 0 || upload <= preflight) {
+    throw new Error('deploy-swa.yml: run the default configure-swa-deployment.mjs preflight before uploading ./web');
+  }
 }
 
 export function verifyHumanApprovalPolicy(repoRoot = ROOT) {
@@ -582,8 +584,9 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: adapter version bumps verified against ${versionBumps.baseRef.slice(0, 12)} (required: ${versionBumps.requiredAdapters.join(', ') || 'none'}).`);
   const release = await verifyReleaseBuild(repoRoot);
   log(`[verify-repo-guardrails] OK: temporary release built (${release.sizeBytes} bytes) and cleaned.`);
-  const cache = verifyCacheBusting({ repoRoot, baseRef });
-  log(`[verify-repo-guardrails] OK: ${CACHE_ASSETS.join('/')} cache-busting; ${cache.mode === 'diff' ? `base ${cache.baseRef}, ${cache.checkedAssets.length} changed assets` : `static only (${cache.reason})`}.`);
+  verifySwaDeploymentWiring(repoRoot);
+  const cache = verifyCacheBusting({ repoRoot });
+  log(`[verify-repo-guardrails] OK: deploy-time cache hashes for ${cache.checkedAssets.length} local assets.`);
   return { runtimeFiles, versions, versionBumps, release, cache, publicRoot };
 }
 

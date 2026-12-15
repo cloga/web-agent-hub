@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { before, test as nodeTest } from 'node:test';
+import { stampWebAssetHashes } from '../configure-swa-deployment.mjs';
 import {
   PUBLIC_ROOT_COMMIT,
   collectRuntimeModules,
@@ -102,11 +103,17 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
 }
 
-function html({ css = '1', queue = '1', azure = '1', github = '1', inbox = '1', app = '1', qr = '1' } = {}) {
-  return `<link href="/styles.css?v=${css}"><script src="/queue-manager.js?v=${queue}"></script><script src="/azure-auth.js?v=${azure}"></script><script src="/github-auth.js?v=${github}"></script><script src="/decision-inbox.js?v=${inbox}"></script><script src="/app.js?v=${app}"></script><script src="/qr.js?v=${qr}"></script>`;
-}
-
 const assets = ['styles.css', 'queue-manager.js', 'azure-auth.js', 'github-auth.js', 'decision-inbox.js', 'app.js', 'qr.js'];
+
+function cacheFixture(t) {
+  const root = fixture(t);
+  const checkedAssets = [...assets, 'new-helper.js'];
+  const html = '<link rel="stylesheet" href="/styles.css">\n'
+    + checkedAssets.slice(1).map((asset) => `<script defer src="/${asset}"></script>`).join('\n');
+  write(root, 'web/index.html', html);
+  for (const asset of checkedAssets) write(root, `web/${asset}`, asset);
+  return { root, checkedAssets, html };
+}
 
 test('release dependency scan follows both entry points, multiline re-exports, side effects, shared modules and cycles without executing code', (t) => {
   const root = fixture(t);
@@ -200,70 +207,29 @@ for (const fail of [false, true]) {
   });
 }
 
-test('cache gate validates tracked asset URLs even without Git metadata', (t) => {
-  const root = fixture(t);
-  write(root, 'web/index.html', html());
-  assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '' }).mode, 'static');
-  for (const asset of assets) {
-    write(root, 'web/index.html', html().replace(`${asset}?v=1`, asset));
-    assert.throws(() => verifyCacheBusting({ repoRoot: root, baseRef: '' }), /valid cache-busting/);
-  }
-  write(root, 'web/index.html', html({ qr: '' }));
-  assert.throws(() => verifyCacheBusting({ repoRoot: root, baseRef: '' }), /qr\.js/);
+test('cache gate accepts clean paths for every asset without Git metadata', (t) => {
+  const { root, checkedAssets, html } = cacheFixture(t);
+  assert.deepEqual(verifyCacheBusting({ repoRoot: root }).checkedAssets, checkedAssets);
+  assert.equal(fs.readFileSync(path.join(root, 'web/index.html'), 'utf8'), html);
 });
 
-test('cache gate compares per-asset versions across unstaged, staged and committed changes, with explicit and automatic baselines', (t) => {
-  const root = fixture(t);
-  const git = (...args) => runGit(root, ...args);
-  git('init', '--quiet');
-  write(root, 'web/index.html', html());
-  for (const asset of assets) write(root, `web/${asset}`, 'original');
-  git('add', '.');
-  git('commit', '--quiet', '-m', 'baseline');
-  const baseRef = git('rev-parse', 'HEAD');
-  for (const length of [40, 64]) {
-    assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '0'.repeat(length) }).reason, 'no comparable base commit');
-  }
-  git('update-ref', 'refs/remotes/origin/main', baseRef);
-  const check = (options = {}) => verifyCacheBusting({ repoRoot: root, baseRef, ...options });
-  assert.deepEqual(check().checkedAssets, []);
-
-  for (const asset of assets) write(root, `web/${asset}`, 'changed');
-  assert.throws(() => check(), (error) => {
-    for (const asset of assets) assert.ok(error.message.includes(`web/${asset}`));
-    return true;
-  });
-  write(root, 'web/index.html', `${html()}\n<!-- unrelated HTML edit -->`);
-  assert.throws(() => check(), /update each changed asset/);
-  write(root, 'web/index.html', html({ css: '2', app: '2' }));
-  assert.throws(() => check(), /web\/qr\.js/);
-  write(root, 'web/index.html', html({ css: '2', app: '2', qr: '2' }));
-  assert.throws(() => check(), /web\/queue-manager\.js/);
-  write(root, 'web/index.html', html({ css: '2', queue: '2', app: '2', qr: '2' }));
-  assert.throws(() => check(), /web\/azure-auth\.js/);
-  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', app: '2', qr: '2' }));
-  assert.throws(() => check(), /web\/decision-inbox\.js/);
-  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', inbox: '2', app: '2', qr: '2' }));
-  assert.throws(() => check(), /web\/github-auth\.js/);
-  write(root, 'web/index.html', html({ css: '2', queue: '2', azure: '2', github: '2', inbox: '2', app: '2', qr: '2' }));
-  assert.equal(check().checkedAssets.length, assets.length);
-  git('add', '.');
-  assert.equal(check().checkedAssets.length, assets.length);
-  git('commit', '--quiet', '-m', 'update assets');
-  assert.equal(check().checkedAssets.length, assets.length);
-  assert.equal(check({ baseRef: '' }).baseRef, baseRef);
-  assert.equal(check({ baseRef: '0'.repeat(40) }).baseRef, baseRef);
-  assert.throws(() => check({ baseRef: 'not-a-commit' }), /baseline is not a commit/);
-  assert.equal(check({ git: path.join(root, 'nonexistent-git') }).reason, 'Git executable unavailable');
-  git('update-ref', '-d', 'refs/remotes/origin/main');
-  assert.equal(check({ baseRef: '' }).baseRef, baseRef);
+test('cache gate rejects manually versioned and missing files outside the core asset list', (t) => {
+  const { root, html } = cacheFixture(t);
+  write(root, 'web/index.html', html.replace('/new-helper.js', '/new-helper.js?theme=dark&amp;v=old'));
+  assert.throws(() => verifyCacheBusting({ repoRoot: root }), /new-helper\.js.*manual.*\?v=/i);
+  write(root, 'web/index.html', html.replace('/new-helper.js', '/missing.js'));
+  assert.throws(() => verifyCacheBusting({ repoRoot: root }), /missing\.js/);
 });
 
-test('cache gate degrades to static validation when a repository has no comparable commits', (t) => {
-  const root = fixture(t);
-  runGit(root, 'init', '--quiet');
-  write(root, 'web/index.html', html());
-  assert.equal(verifyCacheBusting({ repoRoot: root, baseRef: '' }).reason, 'no comparable HEAD commit');
+test('changing only a newly added script invalidates only its own deployed URL', () => {
+  const html = `<script src="/app.js" defer></script>
+<script src="./new-helper.js?mode=dark&amp;v=old#entry" defer></script>`;
+  const stamp = (helper) => stampWebAssetHashes(html, (asset) => Buffer.from(asset === 'app.js' ? 'abc' : helper));
+  const original = `<script src="/app.js?v=ba7816bf8f01" defer></script>
+<script src="/new-helper.js?v=2cf24dba5fb0&amp;mode=dark#entry" defer></script>`;
+  assert.equal(stamp('hello'), original);
+  assert.equal(stamp('hello'), original);
+  assert.equal(stamp('abc'), original.replace('2cf24dba5fb0', 'ba7816bf8f01'));
 });
 
 function runGit(root, ...args) {

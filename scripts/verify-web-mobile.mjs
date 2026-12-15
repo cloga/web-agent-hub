@@ -128,7 +128,7 @@ if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/
 // 3. Mobile cache-busting for the shared main/embed entry point.
 try {
   const cache = verifyCacheBusting({ repoRoot: root });
-  if (cache.mode === 'static') console.log(`[verify-web-mobile] Cache diff skipped: ${cache.reason}; static URL validation passed.`);
+  console.log(`[verify-web-mobile] Clean source URLs and deploy-time hashes verified for ${cache.checkedAssets.length} local assets.`);
 } catch (error) {
   errors.push(error.message);
 }

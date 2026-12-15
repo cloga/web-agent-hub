@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -63,7 +63,7 @@ test('production preflight rejects absent, empty, or malformed deployment variab
   }
   const deploy = read('.github/workflows/deploy-swa.yml');
   for (const key of keys) assert.ok(deploy.includes(`${key}: \${{ vars.${key} }}`));
-  assert.match(deploy, /id: config[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs/);
+  assert.match(deploy, /id: config[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs[ \t]*\r?$/m);
   assert.match(deploy, /if: \$\{\{ success\(\) && steps\.config\.outcome == 'success' && steps\.dsh_assets\.outcome == 'success' \}\}[\s\S]*?npx .* deploy /);
 });
 
@@ -99,6 +99,7 @@ test('retrying staged CSP generation removes origins dropped from the variables'
   t.after(() => rm(dir, { recursive: true, force: true }));
   const output = join(dir, 'staticwebapp.config.json');
   const original = read('web/staticwebapp.config.json');
+  const originalHtml = read('web/index.html');
   for (const host of ['previous.example.test', 'current.example.test']) {
     const origins = JSON.stringify([`https://${host}`]);
     const result = spawnSync(process.execPath, ['scripts/configure-swa-deployment.mjs', '--out', output], {
@@ -117,11 +118,84 @@ test('retrying staged CSP generation removes origins dropped from the variables'
     if (host.startsWith('current')) assert.doesNotMatch(staged, /previous\.example\.test/);
   }
   assert.equal(read('web/staticwebapp.config.json'), original);
+  assert.equal(read('web/index.html'), originalHtml);
   const bootstrap = read('scripts/bootstrap-swa.ps1');
   assert.match(bootstrap, /Join-Path \$web 'staticwebapp\.config\.json'/);
-  assert.match(bootstrap, /configure-swa-deployment\.mjs --out \$config/);
+  assert.match(bootstrap, /configure-swa-deployment\.mjs --out \$config --html-out \$html/);
   assert.match(bootstrap, /static-web-apps-cli deploy \$web --swa-config-location \$web/);
   assert.match(read('.github/workflows/deploy-swa.yml'), /static-web-apps-cli deploy \.\/web --swa-config-location \.\/web/);
+});
+
+test('deployment CLI stamps default and explicit staged HTML without rewriting custom-output source', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wah-asset-stamp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const script = join(dir, 'scripts', 'configure-swa-deployment.mjs');
+  const web = join(dir, 'web');
+  await mkdir(join(dir, 'scripts'));
+  await mkdir(join(web, 'nested'), { recursive: true });
+  await copyFile(new URL('../configure-swa-deployment.mjs', import.meta.url), script);
+  const baseline = read('web/staticwebapp.config.json');
+  const config = join(web, 'staticwebapp.config.json');
+  const index = join(web, 'index.html');
+  const stagedConfig = join(dir, 'config.json');
+  const stagedHtml = join(dir, 'index.html');
+  const externalScript = 'https://cdn.example.test/remote.js';
+  const html = [
+    `<LINK href='/nested/theme.css' media="screen > print" rel="stylesheet">`,
+    `<script data-src="/ignored.js" defer src=/app.js?v=manual></script>`,
+    `<script src="${externalScript}"></script>`,
+    `<link rel="stylesheet" href="http://cdn.example.test/remote.css">`,
+    `<script src="${externalScript.slice('https:'.length)}"></script>`,
+    `<!-- <script src="/comment.js"></script> -->`,
+    `<div data-example='<script src="/example.js"></script>'></div>`,
+  ].join('\n');
+  const app = Buffer.from([0xff, 0x0d, 0x0a, 0x00]);
+  const appHash = createHash('sha256').update(app).digest('hex').slice(0, 12);
+  const expected = html.replace('/nested/theme.css', '/nested/theme.css?v=ba7816bf8f01')
+    .replace('/app.js?v=manual', `"/app.js?v=${appHash}"`);
+  await writeFile(index, html);
+  await writeFile(config, baseline);
+  await writeFile(join(web, 'nested', 'theme.css'), 'abc');
+  await writeFile(join(web, 'app.js'), app);
+  const run = (...args) => {
+    const htmlOnly = args.includes('--html-only');
+    return spawnSync(process.execPath, [script, ...args], {
+      cwd: dir, encoding: 'utf8',
+      env: {
+        ...process.env, GITHUB_OUTPUT: '',
+        HUB_DEPLOY_URL: htmlOnly ? '' : 'https://hub.example.test',
+        HUB_DEPLOY_CONNECT_ORIGINS_JSON: htmlOnly ? '' : '["https://connect.example.test"]',
+        HUB_DEPLOY_FRAME_ANCESTORS_JSON: htmlOnly ? '' : '["https://embed.example.test"]',
+      },
+    });
+  };
+  const succeeds = (...args) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  succeeds('--out', stagedConfig);
+  assert.equal(await readFile(index, 'utf8'), html);
+  assert.equal(await readFile(config, 'utf8'), baseline);
+  succeeds('--out', stagedConfig, '--html-out', stagedHtml);
+  assert.equal(await readFile(stagedHtml, 'utf8'), expected);
+  assert.equal(await readFile(index, 'utf8'), html);
+  succeeds('--html-only');
+  assert.equal(await readFile(index, 'utf8'), expected);
+  assert.equal(await readFile(config, 'utf8'), baseline, 'export stamping retains the checked-in CSP');
+  await writeFile(index, html);
+  succeeds();
+  assert.equal(await readFile(index, 'utf8'), expected);
+  succeeds();
+  assert.equal(await readFile(index, 'utf8'), expected, 'rerunning the same deployment is idempotent');
+
+  const missing = html.replace('/app.js', '/missing.js');
+  await writeFile(index, missing);
+  await writeFile(config, baseline);
+  const result = run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /missing\.js/);
+  assert.equal(await readFile(index, 'utf8'), missing);
+  assert.equal(await readFile(config, 'utf8'), baseline, 'validate all assets before writing either output');
 });
 
 test('bootstrap refuses a used, ambiguous or mismatched Azure target before touching upload credentials', () => {

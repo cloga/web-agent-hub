@@ -62,6 +62,7 @@ test('export-opensource-repo: transforms open-source workflows and scripts witho
   const deployYml = mod.transformExportedFile('.github/workflows/deploy-swa.yml', 'runs-on: [self-hosted]');
   assert.match(deployYml, /runs-on:\s*ubuntu-latest/);
   assert.match(deployYml, /adapters\/shared\/\*\*/);
+  assert.match(deployYml, /run: node scripts\/configure-swa-deployment\.mjs --html-only\r?\n[\s\S]*?\bdeploy \.\/web\b/);
   assert.doesNotMatch(deployYml, /self-hosted/i);
   assert.doesNotMatch(deployYml, /dsh-plugin/i);
 
