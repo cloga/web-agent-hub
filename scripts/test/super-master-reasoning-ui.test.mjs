@@ -402,7 +402,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
   }
 });
 
-test('compact composer: Escape closes an open menu before dismissing embedded chat', async () => {
+test('embed-only controls stay out of the main page and Escape closes the menu before dismissing embedded chat', async () => {
   const site = await serveLocalSite();
   let browser;
   try {
@@ -410,6 +410,15 @@ test('compact composer: Escape closes an open menu before dismissing embedded ch
     const page = await browser.newPage({ viewport: { width: 420, height: 900 }, serviceWorkers: 'block' });
     page.setDefaultTimeout(6000);
     await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    assert.equal(await page.locator('body.embed-mode').count(), 0);
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      const shown = await page.locator('.embed-only').evaluateAll(nodes => nodes
+        .filter(node => getComputedStyle(node).display !== 'none').map(node => node.id || node.className));
+      assert.deepEqual(shown, [], `${width}px main page must hide every embed-only element`);
+    }
+    await page.setViewportSize({ width: 420, height: 900 });
     await page.evaluate(() => {
       const frame = document.createElement('iframe');
       frame.src = '/?site=synthetic';
@@ -430,6 +439,14 @@ test('compact composer: Escape closes an open menu before dismissing embedded ch
       window.uxFixture.embedState.site = { allowedOrigins: [location.origin] };
     });
     await embed.evaluate(renderLocalState, 'idle');
+    for (const selector of ['#embed-open-main', '#embed-close']) {
+      const control = frame.locator(selector);
+      assert.ok(await control.isVisible(), `${selector} is visible in the embedded topbar`);
+      // The flex parent blockifies the authored inline-flex display value.
+      assert.equal(await control.evaluate(node => getComputedStyle(node).display), 'flex');
+      const { width, height } = await control.boundingBox();
+      assert.deepEqual([width, height], [36, 36], `${selector} keeps its embedded touch target`);
+    }
     const more = frame.locator('#composer-more-btn');
     await more.click();
     await frame.locator('#composer-mode-status').click();
@@ -444,6 +461,8 @@ test('compact composer: Escape closes an open menu before dismissing embedded ch
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.embedCloses > 0);
     assert.equal(await page.evaluate(() => window.embedCloses), 1, 'only Escape without a menu dismisses the drawer');
+    await frame.locator('#embed-close').click();
+    await page.waitForFunction(() => window.embedCloses === 2);
   } finally {
     if (browser) await browser.close();
     await site.close();
