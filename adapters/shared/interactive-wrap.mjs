@@ -216,7 +216,8 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       const room = canonicalHubId(roomId);
       // Let the first direct write publish its receipt before a same-turn review can race it.
       if (room === canonicalHubId(body.superMasterSessionId) && body.projectRepo
-        && !body.independentTask && !body.followupOf && ['implementation', 'refactor', 'review'].includes(body.taskType)) {
+        && !body.independentTask && !body.followupOf && !body.dependsOn?.length
+        && ['implementation', 'refactor', 'review'].includes(body.taskType)) {
         const { repo } = canonicalAskScope({ projectRepo: body.projectRepo });
         return serialize(JSON.stringify(['feature', room, repo.toLowerCase()]), () => send(body));
       }

@@ -399,7 +399,7 @@ persisted. An append associates its source message with that same executor.
 The Hub also checks merge-only requests against independently confirmed
 PR numbers and full head SHAs, including linked follow-ups.
 Use `independentTask: true` for a genuinely separate parallel goal;
-other repositories, linked dependencies (`followupOf`), recovery continuations,
+other repositories, linked dependencies (`dependsOn` or `followupOf`), recovery continuations,
 explicit project rooms and legacy delivery retain their own routes. Routine
 instructions to preserve existing gates do not raise reasoning effort by
 themselves. This changes the Hub's requested effort, not the risk classifier

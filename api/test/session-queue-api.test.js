@@ -15,7 +15,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
 const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
-const { handleCreateWorkOrder, handleAppendWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+const { handleCreateWorkOrder, handleAppendWorkOrder, promoteQueuedBlockedWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
   reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
 const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
@@ -507,6 +507,23 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
   assert.equal(issueTurn.payload.verificationStrategy, undefined);
   assert.doesNotMatch(issueTurn.payload.prompt, /submit_pr_ready/);
   assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
+});
+
+test('native dependencies keep their own executor and negotiate delivery when a worker is selected', async (t) => {
+  const { store, dispatch, events } = await singleRepoFixture(t);
+  const parent = (await dispatch()).jsonBody.workOrder;
+  const dependsOn = [parent.workOrderId];
+  const queued = (await dispatch({ dependsOn, prompt: 'Child requiring verification.' })).jsonBody.workOrder;
+  assert.equal(queued.status, 'queued_blocked');
+  await store.mutateWorkOrder('s', parent.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+  const promoted = await promoteQueuedBlockedWorkOrder(store, 's', queued.workOrderId);
+  assert.equal(promoted.state, 'dispatched');
+  const payload = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === queued.workOrderId).payload;
+  assert.equal(payload.verificationStrategy, 'hub_unified_premerge');
+  assert.equal(payload.reasoningEffort, 'high');
+  assert.equal((await dispatch({ dependsOn, prompt: 'Another ready dependency.' })).status, 201);
 });
 
 test('concurrent review and legacy dispatch respect the pending unified executor reservation', async (t) => {

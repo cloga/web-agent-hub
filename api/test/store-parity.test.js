@@ -56,6 +56,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const filter = String(queryOptions?.filter || '');
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
+      const lower = /RowKey ge '([^']*)'/.exec(filter);
       const after = /RowKey gt '([^']*)'/.exec(filter);
       const scan = async function* () {
         const candidates = [...rows.values()];
@@ -64,6 +65,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
           abortSignal?.throwIfAborted();
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
+          if (lower && row.rowKey < lower[1]) continue;
           if (after && row.rowKey <= after[1]) continue;
           yield structuredClone(row);
         }
@@ -84,6 +86,23 @@ function createMockTableClient({ supportsCas = true } = {}) {
   };
 
   if (supportsCas) {
+    table.submitTransaction = async (actions) => {
+      for (const [kind, entry, mode, condition] of actions) {
+        assert.equal(entry.partitionKey, actions[0][1].partitionKey);
+        const current = rows.get(keyOf(entry.partitionKey, entry.rowKey));
+        if (kind === 'create') {
+          if (current) throw makeError(409);
+        } else {
+          assert.equal(kind, 'update');
+          assert.equal(mode, 'Replace');
+          if (!current) throw makeError(404);
+          if (current.etag !== condition.etag) throw makeError(412);
+        }
+      }
+      for (const [, entry] of actions) {
+        rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) });
+      }
+    };
     table.createEntity = async (entity) => {
       const key = keyOf(entity.partitionKey, entity.rowKey);
       if (rows.has(key)) throw makeError(409);
@@ -149,25 +168,80 @@ test('a stale executor cannot publish a work order or release a newer claim for 
   for (const store of [new MemoryStore(), createAzureStore()]) {
     const workOrderId = 'task';
     const reserve = (leaseId) => store.reserveWorkOrderDispatch('room', 'feature', { workOrderId, leaseId }, {
-      allowReplace: (prior) => prior.leaseId === 'old',
+      allowReplace: (prior) => !prior.committed && prior.leaseId === 'old',
     });
     assert.ok((await reserve('old')).reserved);
     assert.ok((await reserve('current')).reserved);
     assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'old'), false);
-    const read = () => store.getWorkOrderDispatch('room', 'feature');
-    assert.equal((await read()).leaseId, 'current');
     const record = { workOrderId, appends: [{ content: 'x'.repeat(340_000) }] };
     const save = (id) => store.createWorkOrder('room', record, {
-      ifAbsent: true, authorizeWrite: async () => (await read())?.leaseId === id,
+      ifAbsent: true, executor: { key: 'feature', leaseId: id, expiresAt: Date.now() + 60000 },
     });
     assert.equal(await save('old'), null);
     assert.equal(await store.getWorkOrder('room', workOrderId), null);
     if (store.blobContainer) assert.deepEqual(await Array.fromAsync(store.blobContainer.listBlobsFlat()), []);
     assert.equal((await save('current')).workOrderId, workOrderId);
-    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'current'), true);
-    assert.equal(await read(), null);
+    assert.equal(await store.releaseWorkOrderDispatch('room', 'feature', workOrderId, 'current'), false);
+    assert.equal((await reserve('next')).reserved, false);
+    for (const opts of [{ includeAll: true }, { sweepAfterId: '' }]) {
+      assert.deepEqual((await store.listWorkOrders('room', 1, opts)).map((o) => o.workOrderId), ['task']);
+    }
   }
 });
+
+for (const append of [false, true]) for (const takeoverWins of [false, true]) {
+  test(`Azure ${append ? 'append' : 'creation'}: ${takeoverWins ? 'takeover' : 'publication'} wins one atomic claim`, async (t) => {
+    const store = createAzureStore();
+    const table = store.sessionsTable;
+    const workOrderId = 'initial';
+    const executor = { key: 'slot', leaseId: 'first', expiresAt: Date.now() + 120000 };
+    if (append) await store.createWorkOrder('room', { workOrderId, appends: [] });
+    await store.reserveWorkOrderDispatch('room', 'slot', { workOrderId, leaseId: 'first' });
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const original = table.submitTransaction;
+    t.mock.method(table, 'submitTransaction', async (actions) => {
+      entered.resolve();
+      await resume.promise;
+      return original(actions);
+    }, { times: 1 });
+    const save = append
+      ? store.mutateWorkOrder('room', workOrderId, () => ({
+        patch: { appends: [{ appendId: 'repair', status: 'queued' }] }, result: { saved: true },
+      }), { executor })
+      : store.createWorkOrder('room', { workOrderId }, { ifAbsent: true, executor });
+    await Promise.race([entered.promise, save.then(() => assert.fail('Expected atomic publication.'))]);
+    const replacing = Promise.withResolvers();
+    const replace = Promise.withResolvers();
+    const update = table.updateEntity;
+    t.mock.method(table, 'updateEntity', async (...args) => {
+      replacing.resolve();
+      await replace.promise;
+      return update(...args);
+    }, { times: 1 });
+    const takeover = store.reserveWorkOrderDispatch('room', 'slot', { workOrderId: 'replacement', leaseId: 'second' },
+      { allowReplace: (prior) => !prior.committed });
+    await Promise.race([replacing.promise, takeover.then(() => assert.fail('Expected conditional takeover.'))]);
+    if (takeoverWins) {
+      replace.resolve();
+      await takeover;
+      resume.resolve();
+    } else {
+      resume.resolve();
+      await save;
+      replace.resolve();
+    }
+    assert.equal((await takeover).reserved, takeoverWins);
+    const result = await save;
+    if (append) {
+      assert.equal(Boolean(result.result.staleExecutor), takeoverWins);
+      assert.equal((await store.getWorkOrder('room', workOrderId)).appends.length, takeoverWins ? 0 : 1);
+    } else {
+      assert.equal(Boolean(result), !takeoverWins);
+      assert.equal(Boolean(await store.getWorkOrder('room', workOrderId)), !takeoverWins);
+    }
+  });
+}
 
 test('room sweep lease deduplicates Azure workers and recovers after a lost invocation', async () => {
   const a = createAzureStore();
