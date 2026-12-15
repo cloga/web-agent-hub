@@ -1033,7 +1033,8 @@ for (const mode of [
   for (const lifecycle of ['create', 'resume', 'live']) {
     test(`DSH: scoped tool hiding, denial and continuation (${JSON.stringify(mode)}, ${lifecycle})`, async () => {
       const ctx = createFakeCordisContext();
-      const inherited = ['view', 'grep', 'glob', 'web_fetch', 'github-mcp-server-get_file_contents', 'powershell', 'write_file', 'run_code'];
+      const denied = ['powershell', 'write_file', 'run_code', 'task_complete', 'report_intent'];
+      const inherited = ['view', 'grep', 'glob', 'web_fetch', 'github-mcp-server-get_file_contents', ...denied];
       const local = new Map();
       let allow;
       let guard;
@@ -1067,7 +1068,7 @@ for (const mode of [
         followup(msg) {
           capturedPrompt = msg.content[0].text;
           const names = scopedTools.schemas().map((spec) => spec.name);
-          for (const name of ['powershell', 'write_file', 'run_code']) {
+          for (const name of denied) {
             assert.ok(!names.includes(name), `${name} must be hidden before the model runs`);
             assert.match(guard({ name }), /Read-only/);
           }

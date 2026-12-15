@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
 /**
@@ -326,6 +327,80 @@ test('non-ask readonly preserves native MCP on fresh sessions and forces ask onl
   });
   assert.equal(fallbackPreWorkiq, undefined);
 });
+
+for (const [executionMode, localEditPolicy] of [
+  ['readonly', 'readonly'],
+  ['autopilot', 'orchestrate_only'],
+  ['no_tools', 'orchestrate_only'],
+]) {
+  test(`resumed session lifecycle tools: ${executionMode}/${localEditPolicy}`, async (t) => {
+    const isolated = executionMode === 'no_tools';
+    const signal = new AbortController().signal;
+    const wrap = executionMode === 'readonly'
+      ? createInteractiveWrap({ turnId: 'resumed', signal, onRequest() {} }) : undefined;
+    if (wrap) t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    const calls = [];
+    let notice;
+    const { runner, clients } = createMockSdkHarness(t, {
+      idleTimeoutMs: 0,
+      softWrapUpMs: 0,
+      onSendAndWait: async ({ options, emit }) => {
+        if (wrap) {
+          t.mock.timers.tick(150_000);
+          notice = options.hooks.onPostToolUse()?.additionalContext;
+        }
+        for (const toolName of ['report_intent', 'task_complete']) {
+          const nativeRequest = { kind: 'hook', toolName };
+          const gate = await simulateSdkToolGate(options, { toolName, nativeRequest });
+          const directHook = await options.onPermissionRequest(nativeRequest);
+          const invalidSources = [
+            { serverName: toolName, readOnly: true },
+            { kind: 'mcp', readOnly: true },
+            { readOnly: false },
+            { managedApprovalRequired: true },
+            { requestSandboxBypass: true },
+          ];
+          const blockedPre = invalidSources.map((source) => options.hooks.onPreToolUse({ toolName, ...source }));
+          const blockedPermissions = await Promise.all(invalidSources.map((source) =>
+            options.onPermissionRequest({ ...nativeRequest, ...source })));
+          calls.push({ toolName, gate, directHook, blockedPre, blockedPermissions });
+        }
+        for (const toolName of ['write_file', 'powershell']) {
+          const gate = await simulateSdkToolGate(options, { toolName, nativeRequest: { kind: 'hook', toolName } });
+          calls.push({ toolName, gate });
+        }
+        if (calls[1].gate.allowed) {
+          emit({ type: 'session.task_complete', data: { summary: 'Finished the read-only turn.' } });
+        }
+        emit({ type: 'session.idle', data: {} });
+      },
+    });
+    const result = await runner.runTurn({
+      sessionId: 'ro-lifecycle',
+      externalSessionId: 'existing-lifecycle-session',
+      executionMode, localEditPolicy, signal, interactiveWrap: wrap,
+      prompt: 'Summarize the result',
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+    });
+    assert.deepEqual(clients.flatMap((client) => client.resumedSessions.map(({ existingSid }) => existingSid)),
+      ['existing-lifecycle-session']);
+    if (wrap) assert.match(notice, /150 seconds.*advisory/s);
+    for (const { toolName, gate, directHook, blockedPre, blockedPermissions } of calls) {
+      if (directHook && !isolated) {
+        assert.equal(gate.preResult, undefined, toolName);
+        assert.deepEqual(directHook, { kind: 'approve-once' });
+      }
+      if (isolated) assert.equal(gate.preResult?.permissionDecision, 'deny', toolName);
+      if (directHook && isolated) assert.match(directHook.message, /No-tools game isolation/);
+      assert.equal(gate.allowed, Boolean(directHook) && !isolated, toolName);
+      for (const pre of blockedPre || []) assert.equal(pre?.permissionDecision, 'deny', toolName);
+      for (const permission of blockedPermissions || []) assert.match(permission.kind, /^denied/, toolName);
+    }
+    if (!isolated) assert.equal(result.text, 'Finished the read-only turn.');
+  });
+}
 
 test('readonly Copilot questions pass the SDK gate on fresh, warm, and resumed sessions only with a handler', async (t) => {
   const results = [];

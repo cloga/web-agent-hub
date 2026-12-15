@@ -23,6 +23,12 @@ export function isBuiltinReadTool(name) {
   return SAFE_READ_TOOLS.has(String(name || '').trim().toLowerCase());
 }
 
+const BUILTIN_TURN_LIFECYCLE_TOOLS = new Set(['task_complete', 'report_intent']);
+
+export function isTurnLifecycleToolName(name) {
+  return BUILTIN_TURN_LIFECYCLE_TOOLS.has(String(name || '').trim().toLowerCase());
+}
+
 export const READONLY_EXCLUDED_TOOLS = Object.freeze([
   'powershell', 'bash', 'shell', 'cmd', 'exec', 'execute', 'terminal',
   'pwsh', 'run_command', 'run_in_terminal', 'run_code', 'python', 'node', 'gh', 'gh_cli', 'gh-cli',
@@ -71,10 +77,13 @@ export function isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) {
   return norm === 'orchestrate_only' || norm === 'readonly';
 }
 
-export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy) {
+export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { serverName, kind } = {}) {
   if (!isSuperMasterRestrictedLocalEditPolicy(localEditPolicy)) return true;
   const name = String(toolName || '').trim().toLowerCase();
   if (!name) return false;
+  if (BUILTIN_TURN_LIFECYCLE_TOOLS.has(name)) {
+    return !serverName && String(kind || '').trim().toLowerCase() !== 'mcp';
+  }
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
@@ -103,6 +112,9 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
+  const lifecycleTool = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) && BUILTIN_TURN_LIFECYCLE_TOOLS.has(name);
+  if (lifecycleTool && !isToolAllowedUnderLocalEditPolicy(name, localEditPolicy, req)) return false;
+  if (kind === 'hook') return lifecycleTool;
   if (kind === 'mcp') {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
     if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
