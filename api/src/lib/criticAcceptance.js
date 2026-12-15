@@ -10,7 +10,19 @@ const MIN_BACKGROUND_WAIT_MAX_MS = 60 * 1000;
 const MAX_BACKGROUND_WAIT_MAX_MS = 2 * 60 * 60 * 1000;
 const MAX_SEEN_EVENT_IDS = 32;
 const MAX_ADVISORY_FINDINGS = 12;
+const MAX_BLOCKING_FINDINGS = 20;
+const MAX_FINDING_FILES = 8;
 const MAX_PROGRESS_HISTORY = 8;
+
+const EXHAUSTIVE_PASS_CATEGORIES = [
+  'boundary',
+  'security_acl',
+  'store_parity',
+  'concurrency',
+  'error_handling',
+  'test_coverage',
+  'contract',
+];
 
 const GATE_SUBJECT = String.raw`(?:CI|(?:unit[ \t]+)?tests?|builds?|(?:CI[ \t]+)?(?:checks?|jobs?)(?:[ \t]+(?!(?:not|never)[ \t])['"\x60]?[\w.-]+['"\x60]?)?)`;
 const GATE_FAILURE_CLAIM = String.raw`(?:${GATE_SUBJECT}(?:[ \t]*(?:/|\bor\b)[ \t]*${GATE_SUBJECT})*[ \t]+(?:(?:has|have)[ \t]+)?failed|exited[ \t]+with[ \t]+(?:(?:exit[ \t]+)?code[ \t]+[1-9]\d*|(?:a[ \t]+)?non[- ]?zero[ \t]+exit[ \t]+code))`;
@@ -41,20 +53,29 @@ const BLOCKING_CATEGORIES = new Set([
   'build_failure',
   'lint_failure',
   'security',
+  'security_acl',
   'acl',
   'privacy',
+  'redaction',
   'data_loss',
   'correctness',
   'regression',
   'contract',
+  'boundary',
+  'store_parity',
+  'concurrency',
+  'error_handling',
+  'test_coverage',
 ]);
 const P0_CATEGORIES = new Set([
   'gate_failure',
   'ci_failure',
   'test_failure',
   'security',
+  'security_acl',
   'acl',
   'privacy',
+  'redaction',
   'data_loss',
 ]);
 const PROTECTED_HIGH_RISK_PREFIXES = [
@@ -75,6 +96,25 @@ function resolveBackgroundWaitMaxMs(env = process.env) {
 
 function normalizePath(value) {
   return String(value || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function normalizeRepoRelativePath(value) {
+  const unwrapped = String(value || '').trim().replace(/^['"`(]+|['"`),.;:]+$/g, '');
+  const normalized = normalizePath(unwrapped).replace(/:\d+(?::\d+)?$/, '').replace(/^['"`(]+|['"`),.;:]+$/g, '');
+  if (!normalized || normalized.length > 260) return '';
+  if (normalized.includes('\0') || normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized)) return '';
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(normalized)) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) return '';
+  return normalized;
+}
+
+function normalizeFindingCategory(value) {
+  return String(value || '').trim().toLowerCase()
+    .replace(/[\s/-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
 }
 
 function pushBoundedUnique(list, value, maxLen = MAX_SEEN_EVENT_IDS) {
@@ -376,9 +416,16 @@ function evidenceIndicatesGateFailure(evidence, workOrder, {
 function normalizeCriticFinding(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const message = String(raw.message || raw.summary || raw.reason || '').trim().slice(0, 300);
-  const category = String(raw.category || '').trim().toLowerCase().slice(0, 48);
+  const category = normalizeFindingCategory(raw.category);
   const explicitRequirement = raw.explicitRequirement === true || category === 'explicit_requirement' || category === 'requirement';
   const gateFailure = raw.gateFailure === true || P0_CATEGORIES.has(category);
+  const rawFiles = [
+    ...(Array.isArray(raw.files) ? raw.files : []),
+    ...(raw.file ? [raw.file] : []),
+    ...(raw.path ? [raw.path] : []),
+  ];
+  const files = Array.from(new Set(rawFiles.map(normalizeRepoRelativePath).filter(Boolean))).slice(0, MAX_FINDING_FILES);
+  const file = files[0] || '';
   let severity = normalizeSeverityLevel(raw.severity) || 'P1';
   let upgradedFrom = '';
 
@@ -395,11 +442,90 @@ function normalizeCriticFinding(raw) {
     severity,
     ...(upgradedFrom ? { upgradedFrom } : {}),
     ...(category ? { category } : {}),
+    ...(file ? { file } : {}),
+    ...(files.length > 0 ? { files } : {}),
     message,
     explicitRequirement,
     gateFailure,
     advisory: severity === 'P2' && !explicitRequirement && !gateFailure && !BLOCKING_CATEGORIES.has(category),
   };
+}
+
+function extractFilePathsFromText(text = '') {
+  const stripped = String(text || '').replace(/https?:\/\/[^\s<>"`]+/gi, ' ');
+  const matches = stripped.match(/(?:^|[\s(`'"])((?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+)(?::\d+(?::\d+)?)?(?=$|[\s)`'",.;:])/g) || [];
+  const out = [];
+  const seen = new Set();
+  for (const token of matches) {
+    const cleaned = normalizeRepoRelativePath(token.trim());
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= MAX_FINDING_FILES) break;
+  }
+  return out;
+}
+
+function extractStructuredBlockingFindings({ findings = null, evidence = '' } = {}) {
+  if (Array.isArray(findings) && findings.length > 0) {
+    return findings
+      .map(normalizeCriticFinding)
+      .filter((f) => f && (f.severity === 'P0' || f.severity === 'P1'))
+      .slice(0, MAX_BLOCKING_FINDINGS)
+      .map((f) => ({
+        severity: f.severity,
+        ...(f.category ? { category: f.category } : {}),
+        ...(f.file ? { file: f.file } : {}),
+        ...(Array.isArray(f.files) && f.files.length ? { files: f.files } : {}),
+        message: f.message,
+      }));
+  }
+  const out = [];
+  const lines = String(evidence || '').split(/\r?\n/);
+  for (const line of lines) {
+    const sevMatch = /(?:^|\s|[-*•])(?:\[(P[01])\]|\b(P[01])\s*[:：]|\bseverity\s*[:=]\s*(P[01])\b)/i.exec(line);
+    if (!sevMatch) continue;
+    const severity = (sevMatch[1] || sevMatch[2] || sevMatch[3] || '').toUpperCase();
+    const bracketCat = /\[P[01]\]\s*\[([a-z0-9_ -]{2,48})\]/i.exec(line);
+    const kvCat = /\bcategory\s*[:=]\s*([a-z0-9_-]{2,48})/i.exec(line);
+    const category = normalizeFindingCategory((bracketCat && bracketCat[1]) || (kvCat && kvCat[1]) || '');
+    const files = extractFilePathsFromText(line);
+    const normalized = normalizeCriticFinding({
+      severity,
+      category,
+      files,
+      message: line.trim(),
+    });
+    if (!normalized || (normalized.severity !== 'P0' && normalized.severity !== 'P1')) continue;
+    out.push({
+      severity: normalized.severity,
+      ...(normalized.category ? { category: normalized.category } : {}),
+      ...(normalized.file ? { file: normalized.file } : {}),
+      ...(Array.isArray(normalized.files) && normalized.files.length ? { files: normalized.files } : {}),
+      message: normalized.message,
+    });
+    if (out.length >= MAX_BLOCKING_FINDINGS) break;
+  }
+  return out;
+}
+
+function countRepeatCategoryBlocks(priorBlockingFindings = [], currentBlockingFindings = []) {
+  const priorCategories = new Set(
+    (Array.isArray(priorBlockingFindings) ? priorBlockingFindings : [])
+      .map((f) => normalizeFindingCategory(f && f.category))
+      .filter(Boolean),
+  );
+  if (priorCategories.size === 0) return { count: 0, categories: [] };
+  let count = 0;
+  const repeated = new Set();
+  for (const finding of (Array.isArray(currentBlockingFindings) ? currentBlockingFindings : [])) {
+    const cat = normalizeFindingCategory(finding && finding.category);
+    if (cat && priorCategories.has(cat)) {
+      count += 1;
+      repeated.add(cat);
+    }
+  }
+  return { count, categories: Array.from(repeated).sort() };
 }
 
 function severityRank(level) {
@@ -891,4 +1017,10 @@ module.exports = {
   computeCriteriaDigest,
   evaluateTrustedCriticEvidenceReuse,
   isEligibleIsolatedBottleneckBlockedDelivery,
+  MAX_BLOCKING_FINDINGS,
+  EXHAUSTIVE_PASS_CATEGORIES,
+  normalizeRepoRelativePath,
+  normalizeFindingCategory,
+  extractStructuredBlockingFindings,
+  countRepeatCategoryBlocks,
 };

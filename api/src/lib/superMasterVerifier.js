@@ -25,7 +25,14 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
-const { evaluateTrustedCriticEvidenceReuse, isEligibleIsolatedBottleneckBlockedDelivery } = require('./criticAcceptance');
+const {
+  EXHAUSTIVE_PASS_CATEGORIES,
+  normalizeRepoRelativePath,
+  normalizeFindingCategory,
+  extractStructuredBlockingFindings,
+  evaluateTrustedCriticEvidenceReuse,
+  isEligibleIsolatedBottleneckBlockedDelivery,
+} = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
@@ -436,16 +443,39 @@ function runStage1DeterministicPrecheck(workOrder, {
   };
 }
 
+function isReviewedRejectionEntry(entry) {
+  return Boolean(entry && (entry.verdict === 'rejected' || entry.rawVerdict === 'rejected'));
+}
+
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {}) {
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
+  const priorIsolatedCount = history.filter((entry) => (
+    entry && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+  )).length;
+  const priorMetricsRounds = Number.isSafeInteger(Number(workOrder.reviewMetrics?.reviewRounds))
+    && Number(workOrder.reviewMetrics.reviewRounds) >= 0
+    ? Number(workOrder.reviewMetrics.reviewRounds)
+    : 0;
+  const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
   const priorEntry = history.findLast((entry) => (
-    entry && entry.verdict === 'rejected' && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+    isReviewedRejectionEntry(entry) && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
   ));
-  if (!priorEntry) return { mode: 'full' };
+  if (!priorEntry) return { mode: 'full', reviewRound };
   const reviewedSha = normalizeFullSha(priorEntry.reviewedSha);
   const evidence = String(priorEntry.evidence || '').trim().slice(0, 600);
   const priorCriticRejection = { evidence, ...(reviewedSha ? { reviewedSha } : {}) };
-  const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', priorCriticRejection, fallbackReason });
+  const priorBlockingFindings = extractStructuredBlockingFindings({
+    findings: Array.isArray(priorEntry.blockingFindings) && priorEntry.blockingFindings.length > 0
+      ? priorEntry.blockingFindings
+      : null,
+    evidence: priorEntry.evidence || '',
+  });
+  const sharedMeta = {
+    reviewRound,
+    priorCriticRejection,
+    ...(priorBlockingFindings.length > 0 ? { priorBlockingFindings } : {}),
+  };
+  const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', ...sharedMeta, fallbackReason });
   const currentSha = normalizeFullSha(headSha);
   const candidateSha = priorEntry.reviewedSha ? reviewedSha : normalizeFullSha(priorEntry.headSha);
   if (!currentSha) return repairPatch('invalid_head_sha');
@@ -459,7 +489,7 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
     return repairPatch('identical_head_sha');
   }
   const incremental = {
-    mode: 'incremental', priorCriticRejection, priorReviewedSha: candidateSha, diffRange: `${candidateSha}..${currentSha}`,
+    mode: 'incremental', ...sharedMeta, priorReviewedSha: candidateSha, diffRange: `${candidateSha}..${currentSha}`,
   };
   if (typeof isAncestor === 'function') {
     let ancestorOk = false;
@@ -478,6 +508,87 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
   );
   if (matchesPair && ancestry.isAncestor === true) return incremental;
   return repairPatch(matchesPair && ancestry.isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable');
+}
+
+function buildCategorySweepReworkEvidence({
+  evidence = '',
+  blockingFindings = [],
+  boundedPivot = false,
+  internalDesignReview = null,
+} = {}) {
+  const categories = Array.from(new Set(
+    (Array.isArray(blockingFindings) ? blockingFindings : [])
+      .map((f) => normalizeFindingCategory(f && f.category))
+      .filter(Boolean),
+  ));
+  const files = Array.from(new Set(
+    (Array.isArray(blockingFindings) ? blockingFindings : [])
+      .flatMap((f) => (Array.isArray(f?.files) ? f.files : (f?.file ? [f.file] : [])))
+      .map(normalizeRepoRelativePath)
+      .filter(Boolean),
+  )).slice(0, 8);
+  const sweepLines = [
+    '[按缺陷类别横扫返工契约]',
+    categories.length > 0
+      ? `本轮阻断缺陷类别：${categories.join(', ')}。请勿仅修单个示例行，必须按上述类别横向自查同文件与同模块同类边界、一并根治并补齐 Red→Green 回归单测后再交付。`
+      : '请勿仅修单个示例行，必须按缺陷类别横向自查同文件与同模块同类边界、一并根治并补齐 Red→Green 回归单测后再交付。',
+    ...(files.length > 0 ? [`重点涉案文件：${files.join(', ')}`] : []),
+  ];
+  const parts = [];
+  if (boundedPivot && internalDesignReview?.alternative) {
+    parts.push(
+      `[Bounded Pivot 1/1] Replace the internal design: ${internalDesignReview.alternative}\nPreserve all five lossless invariants; full local/cloud tests and independent readonly Critic VERDICT: PASS are required before delivery.`,
+    );
+  }
+  parts.push(sweepLines.join('\n'));
+  if (evidence) parts.push(String(evidence));
+  return parts.join('\n').slice(0, 3000);
+}
+
+function normalizeReviewScopeMode(value) {
+  if (value === 'incremental' || value === 'repair_patch') return value;
+  return 'full';
+}
+
+function updateReviewMetrics(existing, {
+  runId = '',
+  reviewScopeMode = 'full',
+  fallbackReason = '',
+  repeatCategoryBlockCount = 0,
+  repeatCategories = [],
+  recordRound = false,
+  recordRepeat = false,
+} = {}) {
+  const prev = existing && typeof existing === 'object' ? existing : {};
+  const normalizedMode = normalizeReviewScopeMode(reviewScopeMode);
+  const isFocused = normalizedMode === 'incremental' || normalizedMode === 'repair_patch';
+  const prevRounds = Number.isSafeInteger(Number(prev.reviewRounds)) && Number(prev.reviewRounds) >= 0 ? Number(prev.reviewRounds) : 0;
+  const prevFull = Number.isSafeInteger(Number(prev.fullReviewCount)) && Number(prev.fullReviewCount) >= 0 ? Number(prev.fullReviewCount) : 0;
+  const prevFocused = Number.isSafeInteger(Number(prev.focusedRereviewCount)) && Number(prev.focusedRereviewCount) >= 0 ? Number(prev.focusedRereviewCount) : 0;
+  const prevRepeatTotal = Number.isSafeInteger(Number(prev.repeatCategoryBlockCount)) && Number(prev.repeatCategoryBlockCount) >= 0
+    ? Number(prev.repeatCategoryBlockCount) : 0;
+  const alreadyCountedRun = Boolean(runId && prev.lastRunId && prev.lastRunId === runId);
+  const shouldCountRound = recordRound && !alreadyCountedRun;
+  const shouldCountRepeat = recordRepeat && !alreadyCountedRun && (recordRound || Boolean(runId));
+  const addRepeat = shouldCountRepeat && Number.isSafeInteger(Number(repeatCategoryBlockCount)) && Number(repeatCategoryBlockCount) > 0
+    ? Number(repeatCategoryBlockCount)
+    : 0;
+  const nextLastRunId = (shouldCountRound || shouldCountRepeat) && runId
+    ? String(runId).slice(0, 80)
+    : (prev.lastRunId ? String(prev.lastRunId).slice(0, 80) : '');
+  const updateScopeFields = shouldCountRound || !recordRound || !prev.reviewScopeMode;
+  return {
+    reviewRounds: shouldCountRound ? prevRounds + 1 : prevRounds,
+    reviewScopeMode: updateScopeFields ? normalizedMode : normalizeReviewScopeMode(prev.reviewScopeMode),
+    fallbackReason: updateScopeFields ? String(fallbackReason || '').slice(0, 80) : String(prev.fallbackReason || '').slice(0, 80),
+    fullReviewCount: shouldCountRound && !isFocused ? prevFull + 1 : prevFull,
+    focusedRereviewCount: shouldCountRound && isFocused ? prevFocused + 1 : prevFocused,
+    repeatCategoryBlockCount: prevRepeatTotal + addRepeat,
+    lastRoundRepeatCategories: shouldCountRepeat
+      ? (Array.isArray(repeatCategories) ? repeatCategories.map(normalizeFindingCategory).filter(Boolean).slice(0, 12) : [])
+      : (shouldCountRound ? [] : (Array.isArray(prev.lastRoundRepeatCategories) ? prev.lastRoundRepeatCategories.slice(0, 12) : [])),
+    ...(nextLastRunId ? { lastRunId: nextLastRunId } : {}),
+  };
 }
 
 function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAncestor }) {
@@ -515,15 +626,20 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
       ...(reviewScope.diffRange ? { diffRange: reviewScope.diffRange } : {}),
       ...(reviewScope.fallbackReason ? { fallbackReason: reviewScope.fallbackReason } : {}),
     },
+    reviewRound: reviewScope.reviewRound,
     ...(reviewScope.priorReviewedSha ? { priorReviewedSha: reviewScope.priorReviewedSha } : {}),
     ...(reviewScope.priorCriticRejection ? { priorCriticRejection: reviewScope.priorCriticRejection } : {}),
+    ...(Array.isArray(reviewScope.priorBlockingFindings) && reviewScope.priorBlockingFindings.length
+      ? { priorBlockingFindings: reviewScope.priorBlockingFindings } : {}),
     attempt: Number(workOrder.verificationAttempts || 0), maxAttempts: workOrder.boundedPivot?.count ? 3 : 2,
     boundedPivot: workOrder.boundedPivot || { count: 0 },
     ...(workOrder.pivotRoot ? { pivotRoot: workOrder.pivotRoot } : {}),
     ...(workOrder.continuationOf ? { continuationOf: workOrder.continuationOf } : {}),
-    rejectionHistory: (workOrder.verificationHistory || []).filter((entry) => entry.verdict === 'rejected').slice(-2)
+    rejectionHistory: (workOrder.verificationHistory || []).filter(isReviewedRejectionEntry).slice(-2)
       .map((entry) => ({
         verdict: entry.verdict, evidence: String(entry.evidence || '').slice(0, 600), attempt: entry.attempt, at: entry.at,
+        ...(entry.rawVerdict ? { rawVerdict: entry.rawVerdict } : {}),
+        ...(Array.isArray(entry.blockingFindings) && entry.blockingFindings.length ? { blockingFindings: entry.blockingFindings } : {}),
         ...(entry.internalDesignReview ? { internalDesignReview: entry.internalDesignReview } : {}),
       })),
     hostSnapshot: (Array.isArray(hostSnapshot) ? hostSnapshot : hostSnapshot ? [hostSnapshot] : workOrder.verificationHostSnapshot || [])
@@ -830,6 +946,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : '没有在线且具备授权的验收节点。';
     const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
     if (!routeHost && !triage) return { abort: true };
+    const claimReviewScope = routeHost ? resolveIncrementalReviewBaseline(latest, precheck.headSha, { isAncestor }) : null;
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
@@ -844,6 +961,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
+        ...(claimReviewScope ? {
+          reviewMetrics: updateReviewMetrics(latest.reviewMetrics, {
+            runId,
+            reviewScopeMode: claimReviewScope.mode || 'full',
+            fallbackReason: claimReviewScope.fallbackReason || '',
+            recordRound: false,
+          }),
+        } : {}),
         ...resetHumanDecisionState(), headSha: precheck.headSha,
         ...triage,
       }, result: { claimed: true },
@@ -941,12 +1066,13 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const { mode, diffRange, fallbackReason } = packet.reviewScope;
   const reviewInstructions = mode === 'full' ? [
-    'Round 1: Review the full delivery diff (base..headSha for a PR) and all DoD. Report all concrete P0/P1 findings together.',
+    `Round 1: Review the full delivery diff (base..headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
   ] : [
     'Round 2+: Scope freeze. Review only whether each blocker in priorCriticRejection is fully fixed with regression tests, and whether the repair delta itself introduces new regressions or violates the DoD.',
     mode === 'incremental'
       ? `Use the verified repair delta ${diffRange}.`
       : `No verified commit range (${fallbackReason}); independently verify the current repair patch against the prior review (priorCriticRejection.reviewedSha if available) and the current head. Do not trust a worker-claimed range or partial patch.`,
+    'Verify each prior blocker (priorCriticRejection / priorBlockingFindings) is root-cause-fixed per defect category without relaxing P0/P1 standards, and return structured findings [{severity, category, file, message}] if any P0/P1 remains.',
     'Do not mark verified if the prior blocker list or repair scope cannot be established from verifiable evidence.',
     'Do not reopen adversarial review of unchanged code. The only exception is a realistically triggerable P0 security, data corruption, or build blocker; provide the concrete trigger and evidence.',
   ];
@@ -1415,7 +1541,7 @@ module.exports = {
   VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
   verifiedPremergePr, evaluatePremergeFindings,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
-  resolveIncrementalReviewBaseline, buildVerificationPacket,
+  resolveIncrementalReviewBaseline, buildCategorySweepReworkEvidence, updateReviewMetrics, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
   selectMergeHost, planHostPrMerge, dispatchHostPrMerge, recordHostPrMergeResult,
   authorizedMergeOwner, confirmedMergePatch, notifyMergeResult,
