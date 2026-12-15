@@ -2071,7 +2071,7 @@ for (const reconnect of [false, true]) test(`the sweep recovers a persisted ${re
   }));
   assert.equal(started.status, 200);
   const { turnId } = started.jsonBody.append;
-  const outage = t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw new Error('Ledger temporarily unavailable'); });
+  const outage = t.mock.method(f.store, 'mutateWorkOrder', async () => { throw new Error('Ledger temporarily unavailable'); });
   try {
     await assert.rejects(sessions.handleAppendMessage(request({
       headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
