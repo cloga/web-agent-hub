@@ -566,6 +566,20 @@ if (!staticOnly) {
       assert.equal(coordinates.length, 5, `${label}: all signed-in top-level entries must render.`);
       assert.ok(Math.max(...coordinates) - Math.min(...coordinates) <= 2, `${label}: top-level axes must align within 2px (${coordinates}).`);
     }
+    assert.ok(layout.wsCounts.length >= 2, `${label}: measure both regular and Web chats workspace counts.`);
+    assert.ok(Math.max(...layout.wsCounts) - Math.min(...layout.wsCounts) <= 2, `${label}: workspace counts (including Web chats) must align within 2px (${layout.wsCounts}).`);
+    if (layout.wideSingleRow) {
+      assert.ok(layout.wideSingleRow.rowHeight <= 34, `${label} wide 340px: desktop session rows must stay compact single-row (${layout.wideSingleRow.rowHeight}px).`);
+      assert.ok(layout.wideSingleRow.titleWidth >= 110, `${label} wide 340px: title must retain >= 110px (${layout.wideSingleRow.titleWidth}px).`);
+      assert.equal(layout.wideSingleRow.clearOfTitle, true, `${label} wide 340px: actions must not cover title.`);
+      assert.equal(layout.wideSingleRow.starClear, true, `${label} wide 340px: star must not cover title or actions.`);
+    }
+    if (layout.narrowDesktop) {
+      assert.ok(layout.narrowDesktop.titleWidth >= 110, `${label} narrow desktop 768px: title must retain >= 110px (${layout.narrowDesktop.titleWidth}px).`);
+      assert.equal(layout.narrowDesktop.clearOfTitle, true, `${label} narrow desktop 768px: actions must not cover title.`);
+      assert.equal(layout.narrowDesktop.starClear, true, `${label} narrow desktop 768px: star must not cover title or actions.`);
+      assert.equal(layout.narrowDesktop.starAlignedWithActions, true, `${label} narrow desktop 768px: star must align vertically with actions.`);
+    }
     assert.equal(layout.tooltips, true, `${label}: Agent, workspace, Session and room titles need full tooltips.`);
     assert.equal(layout.idleActions, layout.touch ? '1' : '0', `${label}: touch actions must not depend on hover.`);
     assert.equal(layout.hoverActions, '1', `${label}: hover actions must be visible.`);
