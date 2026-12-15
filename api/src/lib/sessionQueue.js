@@ -639,8 +639,8 @@ function createQueueService({
     }
   }
 
-  async function cleanupOutboxes(sessionId, { completedOutboxIds = [] } = {}) {
-    const before = Date.now() - ORPHAN_GRACE_MS;
+  async function cleanupOutboxes(sessionId, { completedOutboxIds = [], includeBlobs = false, now = Date.now() } = {}) {
+    const before = now - ORPHAN_GRACE_MS;
     for (const record of await store.listQueueOutboxes(sessionId)) {
       // Only a known terminal record may bypass protection of the write-before-CAS window.
       if (!completedOutboxIds.includes(record.outboxId) && !(Date.parse(record.createdAt) < before)) continue;
@@ -653,7 +653,11 @@ function createQueueService({
         || latest?.queueOutbox?.some((ref) => ref.outboxId === record.outboxId)) continue;
       await store.deleteQueueOutbox(sessionId, record.outboxId);
     }
-    await store.cleanupQueueOutboxBlobs(sessionId, before);
+    // Normal deletes remove their exact payloadBlobKey via deleteQueueOutbox.
+    // Orphan blobs from failed Table inserts are reclaimed by the durable global sweep.
+    if (includeBlobs) {
+      await store.cleanupQueueOutboxBlobs(sessionId, before);
+    }
   }
 
   async function denyPending(sessionId, hostId, turnId, memberId) {
