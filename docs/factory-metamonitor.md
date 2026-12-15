@@ -1,0 +1,79 @@
+# Factory Metamonitor & Isolated Fault-Injection Drill
+
+Tracks **#132** (Refs **#133**, **#124**).
+
+## Purpose
+
+When a control plane stops heartbeating, the failed process cannot vouch for its own health. The factory metamonitor independently audits the Hub's four core control planes from read-only storage paths, records deduplicated alerts with unique ownership and bounded next actions, and ships a repeatable isolated fault-injection drill suite.
+
+### Non-Goals
+
+- Never injects faults into production or bypasses L3 human approvals.
+- Adds zero new Azure resources, storage tables, or paid dependencies.
+- Uses zero LLM/model calls during supervision and never triggers deployments or replays side effects.
+
+## Monitored Control Planes & Explicit States
+
+`api/src/lib/factoryMetamonitor.js` evaluates four planes independently:
+
+1. **`roomBatchSweep`** — Reads the persisted sweep maintenance row (`room-batch-sweep`) directly without claiming or extending its lease; detects missing receipts, missed 60s cadence windows, repeated `slowRooms` failures, and sweep execution anomalies.
+2. **`schedulerFollowup`** — Audits `queued_blocked` dependency promotion readiness, non-terminal `followupHook` wake/delivery/disposition stalls, pending `mergeState` reconciliations, and triage/host-restart handback leases.
+3. **`verification`** — Audits terminal orders stuck in `pending_delivery` / `pending_verification`, expired `preparing` / `verifying` leases, unflushed rework/escalation flags, and verifier runtime failures (normal Critic rejections that queue bounded rework are healthy control-plane behavior).
+4. **`cadence`** — Audits `daily_proactive` (24h) and `weekly_dreaming` (7d) tasks on each member's authoritative Super Master session for missed trigger windows, expired claim leases, stale action reservations, and explicit disable switches.
+
+Each plane reports exactly one explicit state:
+
+| State | Meaning | Reported as `ok: true`? |
+| --- | --- | --- |
+| `healthy` | Within expected cadence and zero unhandled stalls/failures | Yes (only when all 4 planes are `healthy`) |
+| `missed_trigger` | Heartbeat missing/stale or overdue item not advanced within SLA | No (`P0`) |
+| `failed` | Exhausted recovery/reconciliation, crashed lease, or runtime failure | No (`P0`) |
+| `unreadable` | Independent storage read failed or returned malformed state | No (`P0`) |
+| `paused` | Explicitly paused via `HUB_FACTORY_PAUSED_PLANES` or disabled cadence switches | No (`P2`, auto-action suppressed) |
+
+Paused and unreadable states are never collapsed into `healthy`, and never trigger duplicate recovery actions.
+
+## Alert Deduplication, Ownership & Storage Reuse
+
+- **Storage reuse**: Persists metamonitor heartbeats and deduplicated alerts under row key `!factory-metamonitor:state` in the existing `WebAgentHubSessions` table (via CAS-protected `getProtocolProbe` / `saveProtocolProbe`). Because `sanitizeId` strips `!`, this key cannot collide with any host probe.
+- **Deduplication**: Keyed per plane and state (`plane:<plane>:<state>`). Repeated checks increment `occurrences` and refresh `lastSeenAt` while preserving the original `alertId`, `firstSeenAt`, unique `owner`, `deadlineAt` (`firstSeenAt + 15m` for P0), and bounded read-only `nextAction`.
+- **SLA targets**: P0 detection `<= 5 min` (1-minute metamonitor cadence with `90s` sweep lag and `2m` scheduler/verification stall thresholds so even a crashed 2m sweep claim is detected within `4.5m`), P0 first persistent disposition `<= 15 min`. `cadence` uses a `5m` grace window aligned with `HEARTBEAT_CADENCE_INTERVAL_MS` (`api/src/functions/hosts.js`).
+
+## Independent HTTP & Timer Surface
+
+Registered automatically by Azure Functions v4 in `api/src/functions/factoryMetamonitor.js`:
+
+- `GET /api/super-master/factory-health` — Owner-authenticated, strictly read-only live audit across all four control planes (optional `?plane=<id>&includeResolved=1`). Performs zero storage writes, zero model calls, and zero side effects.
+- `GET /api/super-master/factory-health/heartbeat` — Owner-authenticated read of the metamonitor's own persisted heartbeat so an external probe can detect metamonitor silence itself.
+- `POST /api/super-master/factory-health/check` — Owner-authenticated manual metamonitor tick; strictly read-only toward business control planes and persists only the metamonitor heartbeat and deduplicated alert ledger.
+- Timer `factoryMetamonitorSweep` (`30 */1 * * * *`) — Independent 1-minute timer offset 30s from `roomBatchTimeoutSweep` (`0 */1 * * * *`).
+
+> **Managed SWA Hosting Note:** As documented in `api/README-proactive.md`, Azure Static Web Apps Free SKU Managed Functions support **HTTP triggers only** and do not execute `app.timer`. On timer-capable Azure Functions hosting, `factoryMetamonitorSweep` executes automatically. On Managed SWA, run an independent authenticated external scheduler (with owner credentials) calling `POST /api/super-master/factory-health/check` every 1–2 minutes and monitoring `GET /api/super-master/factory-health/heartbeat` (without adding paid cloud resources).
+
+## Repeatable Isolated Fault-Injection Drill
+
+`scripts/run-factory-fault-drill.mjs` runs an end-to-end isolated drill with zero browser sessions, zero user messages, and zero manual follow-up, using controlled substitutes for deployment, GitHub PR reads, host transport, and Critic evaluation.
+
+### Scenarios Covered
+
+1. Independent heartbeat stop on each of the four control planes (`roomBatchSweep`, `schedulerFollowup`, `verification`, `cadence`), plus `paused` and `unreadable` truthfulness checks.
+2. DSH (`adapterType: 'dsh'`) and Copilot CLI (`adapterType: 'copilot-cli'`) host restart interruptions and alternate-host failover.
+3. CI failure with bounded rework and green recovery.
+4. Independent Critic `P1` rejection with bounded rework and advisory-`P2` pass.
+5. Stale/out-of-order and duplicate merge receipts, missing merge receipt reconciliation via read-only GitHub PR reads (zero host merge replay), and controlled deployment probe verifying duplicate release submissions execute at most once (`duplicateProductionDeploys: 0`).
+6. Cold-start control-plane process restart verifying durable alert deduplication and 100% incomplete-goal ownership coverage.
+7. True L3 human-approval gate sample verifying merge/deploy stops at the authorization gate (`l3Bypassed: 0`, `falseCompletions: 0`).
+
+### Running the Drill
+
+Accelerated synthetic 24h regression (fast, deterministic; explicitly marked `clockMode: "accelerated_synthetic"`, `isReal24hWallClockRun: false` — **does not substitute for a real continuous 24h wall-clock acceptance run**):
+
+```bash
+node scripts/run-factory-fault-drill.mjs --json
+```
+
+Real continuous 24h wall-clock run in an authorized isolated environment:
+
+```bash
+node scripts/run-factory-fault-drill.mjs --mode=realtime --hours=24 --output factory-drill-24h-report.json
+```

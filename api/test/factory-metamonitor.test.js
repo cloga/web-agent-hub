@@ -1,0 +1,1043 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const { MemoryStore } = require('../src/lib/store');
+const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
+const {
+  CONTROL_PLANES,
+  PLANE_STATES,
+  METAMONITOR_STATE_KEY,
+  P0_DETECTION_SLA_MS,
+  P0_FIRST_ACTION_SLA_MS,
+  evaluateFactoryHealth,
+  runFactoryMetamonitor,
+  readFactoryMetamonitorHeartbeat,
+} = require('../src/lib/factoryMetamonitor');
+const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+const { confirmedMergePatch } = require('../src/lib/superMasterVerifier');
+const { setSuperMasterCadence } = require('../src/lib/superMasterCadence');
+const { startProbe, readProbe } = require('../src/lib/protocolLive');
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const BASE_MS = Date.UTC(2026, 11, 15, 6, 0, 0);
+
+const MEMBERS = [
+  { memberId: 'owner', displayName: 'Owner', role: 'owner', allowedHosts: ['h1', 'h2'] },
+  { memberId: 'reader', displayName: 'Reader', role: 'family', allowedHosts: ['h1'] },
+];
+
+const ENV = {
+  NODE_ENV: 'test',
+  HUB_SESSION_SECRET: 'factory-metamonitor-test-secret-0123456789',
+  HUB_MEMBERS_JSON: JSON.stringify(MEMBERS),
+};
+
+function loadFactoryFunctionsWithCapture() {
+  const httpRoutes = [];
+  const timers = [];
+  const targetPath = require.resolve('../src/functions/factoryMetamonitor');
+  delete require.cache[targetPath];
+  const originalLoad = Module._load;
+  Module._load = function (name) {
+    if (name === '@azure/functions') {
+      return {
+        app: {
+          http(nameArg, opts) { httpRoutes.push({ name: nameArg, ...opts }); },
+          timer(nameArg, opts) { timers.push({ name: nameArg, ...opts }); },
+        },
+      };
+    }
+    return originalLoad.apply(this, arguments);
+  };
+  try {
+    const mod = require('../src/functions/factoryMetamonitor');
+    return { mod, httpRoutes, timers };
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+
+async function seedHealthyFactory(nowMs = BASE_MS) {
+  const store = new MemoryStore();
+  const sm = await store.createSession({
+    sessionId: 'sm_main',
+    hostId: 'h1',
+    memberId: 'owner',
+    isSuperMaster: true,
+    title: 'Main Super Master',
+    projectRepo: { repo: 'org/repo' },
+  });
+  await store.mutateSession(sm.sessionId, () => ({
+    patch: {
+      createdAt: new Date(nowMs - DAY_MS).toISOString(),
+      superMasterCadence: {
+        version: 2,
+        tasks: {
+          daily_proactive: { enabled: true, lastSuccessAt: new Date(nowMs - 30 * MINUTE_MS).toISOString() },
+          weekly_dreaming: { enabled: true, lastSuccessAt: new Date(nowMs - DAY_MS).toISOString() },
+        },
+        actions: {},
+      },
+    },
+  }));
+  const leaseUntil = nowMs + 2 * MINUTE_MS;
+  await store.claimRoomBatchSweep(nowMs, leaseUntil);
+  await store.finishRoomBatchSweep(leaseUntil, nowMs + MINUTE_MS, null);
+  return { store, sm };
+}
+
+async function seedWorkOrder(store, roomId, wo) {
+  const created = await store.createWorkOrder(roomId, wo);
+  if (wo.updatedAt) {
+    const stored = store.workOrders.get(roomId)?.get(created.workOrderId);
+    if (stored) stored.updatedAt = wo.updatedAt;
+    created.updatedAt = wo.updatedAt;
+  }
+  return created;
+}
+
+function makeHttpRequest({ cookie = '', url = 'https://hub.example.test/api/super-master/factory-health' } = {}) {
+  const headers = new Headers();
+  if (cookie) headers.set('cookie', cookie);
+  return { url, headers };
+}
+
+test('all four control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
+  const { store } = await seedHealthyFactory(BASE_MS);
+  const report = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.overallStatus, PLANE_STATES.HEALTHY);
+  assert.equal(report.readOnly, true);
+  assert.equal(report.modelCalls, 0);
+  assert.equal(report.sideEffectsDispatched, 0);
+  assert.equal(report.publishTriggered, false);
+  for (const plane of CONTROL_PLANES) {
+    assert.equal(report.planes[plane].state, PLANE_STATES.HEALTHY, `${plane} should be healthy`);
+  }
+  assert.equal(report.alerts.length, 0);
+  assert.equal(report.incompleteGoals.coveragePct, 100);
+  assert.equal(report.incompleteGoals.unownedBlockedCount, 0);
+});
+
+test('independent heartbeat stop on each control plane is detected <=5m with unique owner, deadline, bounded nextAction, and alert deduplication', async () => {
+  // 1) roomBatchSweep heartbeat stopped
+  {
+    const { store } = await seedHealthyFactory(BASE_MS);
+    const detectMs = BASE_MS + 3 * MINUTE_MS; // 2m past notBefore (BASE_MS + 1m)
+    const first = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: detectMs, env: ENV, persist: true });
+    assert.equal(first.ok, false);
+    assert.equal(first.planes.roomBatchSweep.state, PLANE_STATES.MISSED_TRIGGER);
+    assert.equal(first.alerts.length, 1);
+    const alert = first.alerts[0];
+    assert.equal(alert.plane, 'roomBatchSweep');
+    assert.equal(alert.severity, 'P0');
+    assert.equal(alert.owner, 'owner');
+    assert.equal(alert.ownerSessionId, 'sm_main');
+    assert.equal(Date.parse(alert.deadlineAt) - Date.parse(alert.firstSeenAt), P0_FIRST_ACTION_SLA_MS);
+    assert.equal(alert.nextAction, 'inspect_room_batch_sweep_timer_and_lease');
+    assert.equal(alert.publishTriggered, false);
+    assert.equal(first.openedAlerts.length, 1);
+    const anomaliesAfterFirst = await store.listAnomalies();
+    assert.equal(anomaliesAfterFirst.length, 1);
+    assert.equal(anomaliesAfterFirst[0].category, 'silent_degradation');
+
+    // Second check while still silent -> deduplicated! No new alert, no deadline drift, no duplicate anomaly.
+    const second = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: detectMs + 2 * MINUTE_MS, env: ENV, persist: true });
+    assert.equal(second.alerts.length, 1);
+    assert.equal(second.openedAlerts.length, 0);
+    assert.equal(second.deduplicatedAlerts, 1);
+    assert.equal(second.alerts[0].alertId, alert.alertId);
+    assert.equal(second.alerts[0].firstSeenAt, alert.firstSeenAt);
+    assert.equal(second.alerts[0].deadlineAt, alert.deadlineAt);
+    assert.equal(second.alerts[0].occurrences, 2);
+    assert.equal((await store.listAnomalies()).length, 1);
+
+    // Recovery clears alert into resolvedAlerts
+    const recoverMs = detectMs + 4 * MINUTE_MS;
+    await store.claimRoomBatchSweep(recoverMs, recoverMs + 2 * MINUTE_MS);
+    await store.finishRoomBatchSweep(recoverMs + 2 * MINUTE_MS, recoverMs + MINUTE_MS, null);
+    const resolved = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: recoverMs + 10_000, env: ENV, persist: true });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.alerts.length, 0);
+    assert.equal(resolved.resolvedAlerts.length, 1);
+    assert.equal(resolved.resolvedAlerts[0].status, 'resolved');
+  }
+
+  // 2) schedulerFollowup stopped (stalled queued_blocked + stalled followupHook)
+  {
+    const { store, sm } = await seedHealthyFactory(BASE_MS);
+    const prereq = await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_prereq',
+      roomId: sm.sessionId,
+      status: 'completed',
+      verificationStatus: 'verified',
+      verifiedAt: new Date(BASE_MS).toISOString(),
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      targetHostIds: ['h1'],
+      configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    });
+    await registerWorkOrderFollowup(store, sm.sessionId, prereq.workOrderId, {
+      precondition: { kind: 'verified' },
+      nextGoal: 'Dispatch downstream task after prereq verification',
+      ownerMemberId: 'owner',
+      ownerSuperMasterSessionId: sm.sessionId,
+      nowMs: BASE_MS,
+    });
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_child_blocked',
+      roomId: sm.sessionId,
+      status: 'queued_blocked',
+      dependsOn: [{ kind: 'verified', workOrderId: prereq.workOrderId, roomId: sm.sessionId, repo: 'org/repo' }],
+      dependencyState: { status: 'waiting', blockers: [prereq.workOrderId], checkedAt: new Date(BASE_MS).toISOString() },
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      targetHostIds: ['h1'],
+      configSnapshot: { projectRepo: { repo: 'org/repo' } },
+      updatedAt: new Date(BASE_MS).toISOString(),
+    });
+    const checkMs = BASE_MS + 4 * MINUTE_MS;
+    store.roomBatchSweepNotBefore = checkMs + MINUTE_MS;
+    const res = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: checkMs, env: ENV, persist: true });
+    assert.equal(res.planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+    assert.equal(res.planes.schedulerFollowup.stalledQueuedBlocked.length, 1);
+    assert.equal(res.planes.schedulerFollowup.stalledFollowups.length, 1);
+    assert.equal(res.alerts.find((a) => a.plane === 'schedulerFollowup')?.nextAction, 'audit_stalled_queued_blocked_and_followup_hooks');
+  }
+
+  // 3) verification stopped (stalled pending_verification + expired verifying lease)
+  {
+    const { store, sm } = await seedHealthyFactory(BASE_MS);
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_v_pending',
+      roomId: sm.sessionId,
+      status: 'completed',
+      verificationStatus: 'pending_verification',
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      targetHostIds: ['h1'],
+      completedAt: new Date(BASE_MS).toISOString(),
+      updatedAt: new Date(BASE_MS).toISOString(),
+    });
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_v_expired',
+      roomId: sm.sessionId,
+      status: 'completed',
+      verificationStatus: 'verifying',
+      verificationLeaseUntil: new Date(BASE_MS - 30 * MINUTE_MS).toISOString(),
+      verificationDeadlineAt: new Date(BASE_MS).toISOString(),
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      targetHostIds: ['h1'],
+      updatedAt: new Date(BASE_MS).toISOString(),
+    });
+    const checkMs = BASE_MS + 3 * MINUTE_MS;
+    store.roomBatchSweepNotBefore = checkMs + MINUTE_MS;
+    const res = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: checkMs, env: ENV, persist: true });
+    assert.equal(res.planes.verification.state, PLANE_STATES.MISSED_TRIGGER);
+    assert.equal(res.planes.verification.stalledPending.length, 1);
+    assert.equal(res.planes.verification.expiredLeases.length, 1);
+    assert.equal(res.alerts.find((a) => a.plane === 'verification')?.owner, 'owner');
+  }
+
+  // 4) cadence stopped (daily_proactive missed window beyond 5m Managed SWA heartbeat grace)
+  {
+    const { store, sm } = await seedHealthyFactory(BASE_MS);
+    await store.mutateSession(sm.sessionId, (latest) => ({
+      patch: {
+        superMasterCadence: {
+          ...latest.superMasterCadence,
+          tasks: {
+            ...latest.superMasterCadence.tasks,
+            daily_proactive: { enabled: true, lastSuccessAt: new Date(BASE_MS - DAY_MS).toISOString() },
+          },
+        },
+      },
+    }));
+    const checkMs = BASE_MS + 5 * MINUTE_MS;
+    store.roomBatchSweepNotBefore = checkMs + MINUTE_MS;
+    const res = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: checkMs, env: ENV, persist: true });
+    assert.equal(res.planes.cadence.state, PLANE_STATES.MISSED_TRIGGER);
+    assert.equal(res.alerts.find((a) => a.plane === 'cadence')?.nextAction, 'audit_cadence_timer_and_authoritative_session');
+  }
+});
+
+test('explicit failed, paused, and unreadable states are never reported as healthy and suppress duplicate actions', async () => {
+  // Paused via env HUB_FACTORY_PAUSED_PLANES and via cadence disable switches
+  {
+    const { store } = await seedHealthyFactory(BASE_MS);
+    const pausedEnv = { ...ENV, HUB_FACTORY_PAUSED_PLANES: 'roomBatchSweep' };
+    const paused1 = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: pausedEnv, persist: true });
+    assert.equal(paused1.ok, false, 'Paused plane must never report ok=true');
+    assert.equal(paused1.overallStatus, PLANE_STATES.PAUSED);
+    assert.equal(paused1.planes.roomBatchSweep.state, PLANE_STATES.PAUSED);
+    assert.equal(paused1.alerts[0].severity, 'P2');
+    assert.equal(paused1.alerts[0].autoActionSuppressed, true);
+    assert.equal((await store.listAnomalies()).length, 0, 'Paused state must not spam P0 anomalies');
+
+    const paused2 = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: BASE_MS + 90_000, env: pausedEnv, persist: true });
+    assert.equal(paused2.openedAlerts.length, 0, 'Repeated paused checks must not open duplicate alerts');
+    assert.equal(paused2.deduplicatedAlerts, 1);
+
+    await setSuperMasterCadence({ store, member: MEMBERS[0], settings: { daily_proactive: false, weekly_dreaming: false } });
+    const cadencePaused = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+    assert.equal(cadencePaused.ok, false);
+    assert.equal(cadencePaused.planes.cadence.state, PLANE_STATES.PAUSED);
+    assert.equal(cadencePaused.overallStatus, PLANE_STATES.PAUSED);
+  }
+
+  // Failed states across planes (slowRooms >= 3, exhausted merge reconciliation, expired cadence claim lease)
+  {
+    const { store, sm } = await seedHealthyFactory(BASE_MS);
+    store.roomBatchSweepCursor = { slowRooms: [{ roomId: sm.sessionId, stage: 'orders', timeouts: 3 }] };
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_merge_exhausted',
+      roomId: sm.sessionId,
+      status: 'completed',
+      verificationStrategy: 'hub_unified_premerge',
+      verificationStatus: 'verified',
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      targetHostIds: ['h1'],
+      mergeState: {
+        status: 'inconclusive',
+        code: 'MERGE_UNCONFIRMED',
+        repo: 'org/repo',
+        prNumber: 99,
+        headSha: 'a'.repeat(40),
+        reconciliation: {
+          attempts: 3,
+          exhaustedAt: new Date(BASE_MS).toISOString(),
+          reason: 'github_read_unavailable',
+        },
+      },
+    });
+    await store.mutateSession(sm.sessionId, (latest) => ({
+      patch: {
+        superMasterCadence: {
+          ...latest.superMasterCadence,
+          tasks: {
+            ...latest.superMasterCadence.tasks,
+            daily_proactive: {
+              enabled: true,
+              claimToken: 'stuck-token',
+              leaseUntil: new Date(BASE_MS - 5 * MINUTE_MS).toISOString(),
+              lastSuccessAt: new Date(BASE_MS - 60 * MINUTE_MS).toISOString(),
+            },
+          },
+        },
+      },
+    }));
+
+    const failed = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.overallStatus, PLANE_STATES.FAILED);
+    assert.equal(failed.planes.roomBatchSweep.state, PLANE_STATES.FAILED);
+    assert.equal(failed.planes.schedulerFollowup.state, PLANE_STATES.FAILED);
+    assert.equal(failed.planes.cadence.state, PLANE_STATES.FAILED);
+  }
+
+  // Unreadable states (sweep entity read failure, work-order list failure, persisted state slot read failure)
+  {
+    const { store } = await seedHealthyFactory(BASE_MS);
+    const brokenSweep = Object.create(store);
+    brokenSweep.getRoomBatchSweepState = async () => { throw new Error('Table service 503'); };
+    const r1 = await evaluateFactoryHealth({ store: brokenSweep, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.overallStatus, PLANE_STATES.UNREADABLE);
+    assert.equal(r1.planes.roomBatchSweep.state, PLANE_STATES.UNREADABLE);
+    assert.match(r1.planes.roomBatchSweep.readError, /503/);
+    assert.equal(r1.alerts[0].autoActionSuppressed, true);
+
+    const brokenOrders = Object.create(store);
+    brokenOrders.listWorkOrders = async () => { throw new Error('Storage partition unreachable'); };
+    const r2 = await evaluateFactoryHealth({ store: brokenOrders, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.planes.schedulerFollowup.state, PLANE_STATES.UNREADABLE);
+    assert.equal(r2.planes.verification.state, PLANE_STATES.UNREADABLE);
+    assert.equal(r2.incompleteGoals.readable, false);
+    assert.equal(r2.incompleteGoals.coveragePct, null);
+
+    const brokenStateSlot = Object.create(store);
+    brokenStateSlot.getProtocolProbe = async (key) => {
+      if (key === METAMONITOR_STATE_KEY) throw new Error('State slot read timeout');
+      return store.getProtocolProbe(key);
+    };
+    const r3 = await evaluateFactoryHealth({ store: brokenStateSlot, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+    assert.equal(r3.ok, false, 'Unreadable metamonitor state slot must never report ok=true');
+    assert.equal(r3.overallStatus, PLANE_STATES.UNREADABLE);
+  }
+});
+
+test('strict read-only invariant and zero collision with protocolLive probes', async () => {
+  const { store } = await seedHealthyFactory(BASE_MS);
+  const mutated = [];
+  for (const method of ['claimRoomBatchSweep', 'finishRoomBatchSweep', 'mutateWorkOrder', 'mutateSession', 'createWorkOrder', 'enqueuePendingTurn']) {
+    const orig = store[method].bind(store);
+    store[method] = async (...args) => {
+      mutated.push(method);
+      return orig(...args);
+    };
+  }
+
+  // evaluateFactoryHealth must perform zero mutations
+  const readOnlyReport = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+  assert.equal(readOnlyReport.ok, true);
+  assert.deepEqual(mutated, []);
+
+  // runFactoryMetamonitor must also never mutate business tables/leases
+  const persistedReport = await runFactoryMetamonitor({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV, persist: true });
+  assert.equal(persistedReport.persisted, true);
+  assert.deepEqual(mutated, []);
+
+  // Zero collision with protocolLive host probe stored in the same partition
+  await store.upsertHost({ hostId: 'worker-1', adapterType: 'copilot-cli' });
+  const ownerCookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+  const probeStart = await startProbe(
+    { headers: new Headers({ cookie: ownerCookie }), params: { hostId: 'worker-1' }, json: async () => ({ dryRun: true, targetDeploymentCommit: 'a'.repeat(40) }) },
+    { store, env: ENV, sendToUser: async () => ({ sent: true }) },
+  );
+  assert.equal(probeStart.status, 202);
+  const probeRead = await readProbe(
+    { headers: new Headers({ cookie: ownerCookie }), params: { hostId: 'worker-1', runId: probeStart.jsonBody.runId } },
+    { store, env: ENV },
+  );
+  assert.equal(probeRead.status, 200);
+  const hb = await readFactoryMetamonitorHeartbeat({ store, nowMs: BASE_MS + 35_000 });
+  assert.equal(hb.ok, true);
+  assert.equal(hb.checkCount, 1);
+});
+
+test('AzureStorageStore-compatible _getRoomBatchSweepEntity and ETag CAS parity', async () => {
+  const { store } = await seedHealthyFactory(BASE_MS);
+  const azureLikeStore = {
+    async _getRoomBatchSweepEntity() {
+      return {
+        partitionKey: 'maintenance',
+        rowKey: 'room-batch-sweep',
+        notBefore: new Date(BASE_MS + MINUTE_MS).toISOString(),
+        cursorJson: 'null',
+        timestamp: new Date(BASE_MS).toISOString(),
+      };
+    },
+    listSessionsForMember: (...args) => store.listSessionsForMember(...args),
+    listWorkOrders: (...args) => store.listWorkOrders(...args),
+    listAnomalies: (...args) => store.listAnomalies(...args),
+    getProtocolProbe: (...args) => store.getProtocolProbe(...args),
+    saveProtocolProbe: (...args) => store.saveProtocolProbe(...args),
+    recordAnomaly: (...args) => store.recordAnomaly(...args),
+  };
+
+  const res = await runFactoryMetamonitor({
+    store: azureLikeStore, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV, persist: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.persisted, true);
+  assert.equal(res.planes.roomBatchSweep.state, PLANE_STATES.HEALTHY);
+  assert.equal(res.planes.roomBatchSweep.lastSuccessAt, new Date(BASE_MS).toISOString());
+});
+
+test('HTTP endpoints and independent timer: auth, plane filter, read-only GET, heartbeat self-check', async () => {
+  const { mod, httpRoutes, timers } = loadFactoryFunctionsWithCapture();
+  assert.deepEqual(
+    httpRoutes.map((r) => `${r.methods.join(',')} ${r.route}`).sort(),
+    [
+      'GET super-master/factory-health',
+      'GET super-master/factory-health/heartbeat',
+      'POST super-master/factory-health/check',
+    ],
+  );
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].name, 'factoryMetamonitorSweep');
+  assert.equal(timers[0].schedule, '30 */1 * * * *');
+
+  const { store } = await seedHealthyFactory(BASE_MS);
+  const ownerCookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+  const readerCookie = buildSessionCookie(signSessionToken('reader', ENV)).split(';')[0];
+
+  // Unauthenticated -> 401; non-owner -> 403
+  assert.equal((await mod.handleFactoryHealthGet(makeHttpRequest(), null, { store, env: ENV, nowMs: BASE_MS })).status, 401);
+  assert.equal((await mod.handleFactoryHealthGet(makeHttpRequest({ cookie: readerCookie }), null, { store, env: ENV, nowMs: BASE_MS })).status, 403);
+  assert.equal((await mod.handleFactoryHeartbeatGet(makeHttpRequest({ cookie: readerCookie }), null, { store, env: ENV, nowMs: BASE_MS })).status, 403);
+  assert.equal((await mod.handleFactoryHealthCheckPost(makeHttpRequest({ cookie: readerCookie }), null, { store, env: ENV, nowMs: BASE_MS })).status, 403);
+
+  // Invalid plane filter -> 400
+  const badPlane = await mod.handleFactoryHealthGet(
+    makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health?plane=unknown' }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS },
+  );
+  assert.equal(badPlane.status, 400);
+
+  // Heartbeat before any persisted check -> missed_trigger & stale=true
+  const hbEmpty = await mod.handleFactoryHeartbeatGet(
+    makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health/heartbeat' }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS + 30_000 },
+  );
+  assert.equal(hbEmpty.status, 200);
+  assert.equal(hbEmpty.headers['Cache-Control'], 'no-store');
+  assert.equal(hbEmpty.jsonBody.ok, false);
+  assert.equal(hbEmpty.jsonBody.stale, true);
+  assert.equal(hbEmpty.jsonBody.metamonitorStatus, PLANE_STATES.MISSED_TRIGGER);
+
+  // GET factory-health is strictly read-only (does not create persisted heartbeat!)
+  const getRes = await mod.handleFactoryHealthGet(
+    makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health?plane=roomBatchSweep' }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS + 30_000 },
+  );
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.jsonBody.ok, true);
+  assert.deepEqual(Object.keys(getRes.jsonBody.planes), ['roomBatchSweep']);
+  assert.equal(await store.getProtocolProbe(METAMONITOR_STATE_KEY), null);
+
+  // POST check persists metamonitor heartbeat without touching business state
+  const postRes = await mod.handleFactoryHealthCheckPost(
+    makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health/check' }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS + 30_000 },
+  );
+  assert.equal(postRes.status, 200);
+  assert.equal(postRes.jsonBody.persisted, true);
+  assert.equal(postRes.jsonBody.heartbeat.checkCount, 1);
+
+  // Heartbeat is fresh right after POST check, and becomes stale >5m later
+  const hbFresh = await mod.handleFactoryHeartbeatGet(
+    makeHttpRequest({ cookie: ownerCookie }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS + 90_000 },
+  );
+  assert.equal(hbFresh.jsonBody.ok, true);
+  assert.equal(hbFresh.jsonBody.stale, false);
+
+  const hbStale = await mod.handleFactoryHeartbeatGet(
+    makeHttpRequest({ cookie: ownerCookie }),
+    null,
+    { store, env: ENV, nowMs: BASE_MS + 30_000 + P0_DETECTION_SLA_MS + 10_000 },
+  );
+  assert.equal(hbStale.jsonBody.ok, false);
+  assert.equal(hbStale.jsonBody.stale, true);
+  assert.equal(hbStale.jsonBody.metamonitorStatus, PLANE_STATES.MISSED_TRIGGER);
+});
+
+test('orphaned blocked work order without bounded nextAction is detected in incompleteGoals audit', async () => {
+  const { store, sm } = await seedHealthyFactory(BASE_MS);
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_orphaned_blocked',
+    roomId: sm.sessionId,
+    status: 'blocked',
+    targetHostIds: ['h1'],
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+  const report = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
+  assert.equal(report.incompleteGoals.readable, true);
+  assert.equal(report.incompleteGoals.total, 1);
+  assert.equal(report.incompleteGoals.covered, 0);
+  assert.equal(report.incompleteGoals.coveragePct, 0);
+  assert.equal(report.incompleteGoals.unownedBlockedCount, 1);
+});
+
+test('production state-machine fidelity: no false P0 alarms on normal verifying, queued_blocked, delivered triage/handback, enqueued/backed-off followups, human-resolved orders, or active cadence leases', async () => {
+  const { store, sm } = await seedHealthyFactory(BASE_MS);
+  const checkMs = BASE_MS + 6 * MINUTE_MS;
+  store.roomBatchSweepNotBefore = checkMs + MINUTE_MS;
+
+  // 1) Normal verifying order at +6m: 2m preparation lease passed, 30m verificationDeadlineAt still active -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_normal_verifying',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verifying',
+    verificationStartedAt: new Date(BASE_MS).toISOString(),
+    verificationLeaseUntil: new Date(BASE_MS + 2 * MINUTE_MS).toISOString(),
+    verificationDeadlineAt: new Date(BASE_MS + 30 * MINUTE_MS).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+
+  // 2) Healthy queued_blocked Super Master order with verificationStatus='pending_delivery' waiting on running prereq -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_running_prereq',
+    roomId: sm.sessionId,
+    status: 'running',
+    startedAt: new Date(BASE_MS).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_healthy_qb',
+    roomId: sm.sessionId,
+    status: 'queued_blocked',
+    verificationStatus: 'pending_delivery',
+    dependsOn: [{ kind: 'verified', workOrderId: 'wo_running_prereq', roomId: sm.sessionId, repo: 'org/repo' }],
+    dependencyState: { status: 'waiting', blockers: ['wo_running_prereq'], checkedAt: new Date(BASE_MS).toISOString() },
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+
+  // 3) Delivered lead_triage_incomplete handback & active running delivered needs_lead_triage -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_delivered_handback',
+    roomId: sm.sessionId,
+    status: 'failed',
+    verificationStatus: 'lead_triage_incomplete',
+    triageAttempts: 1,
+    triageParentHandbackAttempt: 1,
+    triageParentHandbackLeaseUntil: 0,
+    lastTriagedAt: new Date(BASE_MS).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_running_triage',
+    roomId: sm.sessionId,
+    status: 'failed',
+    triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage',
+    triageAttempts: 1,
+    triageDeliveredAttempt: 1,
+    triageWakeLeaseUntil: 0,
+    lastTriagedAt: new Date(BASE_MS).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+
+  // 4) Human-resolved & superseded orders with historical exhausted flags -> ignored (HEALTHY)
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_human_resolved',
+    roomId: sm.sessionId,
+    status: 'failed',
+    verificationStatus: 'failed',
+    humanResolvedAt: new Date(BASE_MS + MINUTE_MS).toISOString(),
+    handoffRecovery: { count: 3, exhaustedAt: new Date(BASE_MS).toISOString() },
+    followupHook: { status: 'blocked', wakeAttempts: 3, maxWakeAttempts: 3 },
+    targetHostIds: ['h1'],
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_superseded_ref',
+    roomId: sm.sessionId,
+    status: 'failed',
+    verificationStatus: 'lead_triage_incomplete',
+    supersededByWorkOrderId: 'wo_replacement',
+    targetHostIds: ['h1'],
+  });
+
+  // 4b) Recovered verified order with retained historical handoffRecovery.exhaustedAt -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_recovered_after_exhausted_handback',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS + MINUTE_MS).toISOString(),
+    handoffRecovery: { count: 3, exhaustedAt: new Date(BASE_MS).toISOString() },
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+  });
+
+  // 4c) Settled Super Master readonly review order (verificationStatus === '') -> completed, not uncovered incomplete goal
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_readonly_review_settled',
+    roomId: sm.sessionId,
+    status: 'completed',
+    taskType: 'review',
+    verificationStatus: '',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+    configSnapshot: { executionMode: 'readonly', taskType: 'review', projectRepo: { repo: 'org/repo' } },
+  });
+
+  // 5) In-flight enqueued followup (<15m) & backed-off wake_pending followup -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_enqueued_fu',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS).toISOString(),
+    followupHook: {
+      status: 'enqueued',
+      enqueuedAt: new Date(BASE_MS).toISOString(),
+      updatedAt: new Date(BASE_MS).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_backoff_fu',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS).toISOString(),
+    followupHook: {
+      status: 'wake_pending',
+      wakeQueuedAtMs: BASE_MS,
+      fallbackBackoffUntil: checkMs + 3 * MINUTE_MS,
+      updatedAt: new Date(BASE_MS).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+
+  // 5b) Coalesced wakeOnTerminal enqueued followup inside 30m redeliveryCooldownUntil -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_cooldown_fu',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS - 15 * MINUTE_MS).toISOString(),
+    followupHook: {
+      status: 'enqueued',
+      wakeOnTerminal: true,
+      enqueuedAt: new Date(BASE_MS - 12 * MINUTE_MS).toISOString(),
+      redeliveryCooldownUntil: checkMs + 10 * MINUTE_MS,
+      updatedAt: new Date(BASE_MS - 12 * MINUTE_MS).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+
+  // 5c) Reconciled PR via real confirmedMergePatch (mergedAt 3m ago, confirmed 25s ago) + registered pr_merged followup -> HEALTHY
+  const preMergedOrder = {
+    workOrderId: 'wo_freshly_merged_fu',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS).toISOString(),
+    headSha: 'a'.repeat(40),
+    mergeState: {
+      status: 'inconclusive',
+      repo: 'org/repo',
+      prNumber: 77,
+      headSha: 'a'.repeat(40),
+      reviewedHeadSha: 'a'.repeat(40),
+      reviewerVerified: true,
+      reconciliation: { attempts: 1, ownerSessionId: sm.sessionId },
+    },
+    followupHook: {
+      status: 'registered',
+      precondition: { kind: 'pr_merged', repo: 'org/repo', prNumber: 77 },
+      registeredAt: new Date(BASE_MS).toISOString(),
+    },
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    targetHostIds: ['h1'],
+  };
+  const mergePatch = confirmedMergePatch(preMergedOrder, {
+    mergeCommitSha: 'b'.repeat(40),
+    mergedAt: new Date(BASE_MS + 5_000).toISOString(),
+    verifiedAt: new Date(checkMs - 25_000).toISOString(),
+    source: 'github_pull_request',
+  });
+  await store.createWorkOrder(sm.sessionId, { ...preMergedOrder, ...mergePatch });
+
+  // 5c-2) Terminal registered followup on order completing via nodes[*].completedAt (no top-level completedAt) -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_node_completed_fu',
+    roomId: sm.sessionId,
+    status: 'completed',
+    nodes: { h1: { hostId: 'h1', status: 'completed', completedAt: new Date(checkMs - 20_000).toISOString() } },
+    followupHook: {
+      status: 'registered',
+      precondition: { kind: 'terminal' },
+      registeredAt: new Date(BASE_MS).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+
+  // 5c-3) Newly MERGE_UNCONFIRMED inconclusive mergeState (dispatchedAt 2m10s ago, failedAt 15s ago) -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_fresh_merge_unconfirmed',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStrategy: 'hub_unified_premerge',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS).toISOString(),
+    mergeState: {
+      status: 'inconclusive',
+      code: 'MERGE_UNCONFIRMED',
+      repo: 'org/repo',
+      prNumber: 78,
+      headSha: 'c'.repeat(40),
+      dispatchedAt: new Date(checkMs - 130_000).toISOString(),
+      failedAt: new Date(checkMs - 15_000).toISOString(),
+      leaseUntil: '',
+    },
+    targetHostIds: ['h1'],
+  });
+
+  // 5c-4) Multi-order coalesced legacy followup bucket (2 orders in same scope, enqueued 16m ago < 30m cooldown) -> HEALTHY
+  for (const wid of ['wo_coal_a', 'wo_coal_b']) {
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: wid,
+      roomId: sm.sessionId,
+      status: 'completed',
+      verificationStatus: 'verified',
+      verifiedAt: new Date(BASE_MS - 20 * MINUTE_MS).toISOString(),
+      followupHook: {
+        status: 'enqueued',
+        ownerSuperMasterSessionId: sm.sessionId,
+        projectRepo: 'org/repo',
+        enqueuedAt: new Date(checkMs - 16 * MINUTE_MS).toISOString(),
+        updatedAt: new Date(checkMs - 16 * MINUTE_MS).toISOString(),
+      },
+      targetHostIds: ['h1'],
+    });
+  }
+
+  // 5d) queued_blocked order whose prerequisite ran >5m and JUST became verified 25s ago -> HEALTHY
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_just_verified_prereq',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(checkMs - 25_000).toISOString(),
+    updatedAt: new Date(checkMs - 25_000).toISOString(),
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    targetHostIds: ['h1'],
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_just_ready_qb',
+    roomId: sm.sessionId,
+    status: 'queued_blocked',
+    dependsOn: [{ kind: 'verified', workOrderId: 'wo_just_verified_prereq', roomId: sm.sessionId, repo: 'org/repo' }],
+    dependencyState: { status: 'waiting', blockers: ['wo_just_verified_prereq'], checkedAt: new Date(BASE_MS).toISOString() },
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    targetHostIds: ['h1'],
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+
+  // 5e) Newly closed lead_triage_incomplete (lastTriagedAt 15m old, updatedAt 10s ago) -> HEALTHY
+  // Uses seedWorkOrder to preserve synthetic updatedAt independently of host wall-clock time.
+  await seedWorkOrder(store, sm.sessionId, {
+    workOrderId: 'wo_fresh_triage_incomplete',
+    roomId: sm.sessionId,
+    status: 'failed',
+    verificationStatus: 'lead_triage_incomplete',
+    triageAttempts: 1,
+    triageParentHandbackAttempt: 0,
+    triageParentHandbackLeaseUntil: 0,
+    lastTriagedAt: new Date(checkMs - 15 * MINUTE_MS).toISOString(),
+    updatedAt: new Date(checkMs - 10_000).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+  });
+
+  // 5f) Healthy non-urgent coalesced wake_pending hook within 60s FOLLOWUP_BATCH_WINDOW_MS + 2m stallMs -> HEALTHY
+  await seedWorkOrder(store, sm.sessionId, {
+    workOrderId: 'wo_coalesced_batch_window',
+    roomId: sm.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(checkMs - 125_000).toISOString(),
+    followupHook: {
+      status: 'wake_pending',
+      wakeOnTerminal: true,
+      wakeQueuedAtMs: checkMs - 125_000,
+      updatedAt: new Date(checkMs - 125_000).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+
+  // 5g) Healthy in-flight serial verification (verificationStatus='pending_verification' with 30m verificationSerial.deadlineAt) -> HEALTHY
+  await seedWorkOrder(store, sm.sessionId, {
+    workOrderId: 'wo_serial_verifying',
+    roomId: sm.sessionId,
+    status: 'completed',
+    batchAttempt: 1,
+    verificationStatus: 'pending_verification',
+    verificationNotifiedDeliveryKey: '1:0',
+    verificationSerial: {
+      sessionId: sm.sessionId,
+      turnId: 't_verify_serial',
+      deliveryKey: '1:0',
+      deadlineAt: new Date(BASE_MS + 30 * MINUTE_MS).toISOString(),
+    },
+    completedAt: new Date(BASE_MS).toISOString(),
+    updatedAt: new Date(BASE_MS).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    targetHostIds: ['h1'],
+  });
+
+  // 6) Active unexpired cadence claimToken lease past nextDueAt -> HEALTHY
+  await store.mutateSession(sm.sessionId, (latest) => ({
+    patch: {
+      superMasterCadence: {
+        ...latest.superMasterCadence,
+        tasks: {
+          ...latest.superMasterCadence.tasks,
+          daily_proactive: {
+            enabled: true,
+            lastSuccessAt: new Date(BASE_MS - DAY_MS).toISOString(),
+            claimToken: 'active-claim-token',
+            leaseUntil: new Date(checkMs + 2 * MINUTE_MS).toISOString(),
+          },
+        },
+      },
+    },
+  }));
+
+  // 7) Archived room with old stalled order should be skipped cleanly
+  const archivedRoom = await store.createSession({
+    sessionId: 'room_archived',
+    hostId: 'h1',
+    memberId: 'owner',
+    kind: 'room',
+    title: 'Archived Room',
+  });
+  await store.mutateSession(archivedRoom.sessionId, () => ({
+    patch: { archivedAt: new Date(BASE_MS - DAY_MS).toISOString() },
+  }));
+  await store.createWorkOrder(archivedRoom.sessionId, {
+    workOrderId: 'wo_archived_old',
+    roomId: archivedRoom.sessionId,
+    status: 'completed',
+    verificationStatus: 'pending_verification',
+    completedAt: new Date(BASE_MS - DAY_MS).toISOString(),
+    targetHostIds: ['h1'],
+  });
+
+  const healthy = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  assert.equal(healthy.ok, true, `Expected all healthy, got: ${JSON.stringify(healthy.planes)}`);
+  assert.equal(healthy.planes.verification.state, PLANE_STATES.HEALTHY);
+  assert.equal(healthy.planes.schedulerFollowup.state, PLANE_STATES.HEALTHY);
+  assert.equal(healthy.planes.cadence.state, PLANE_STATES.HEALTHY);
+  const verifyingGoal = healthy.incompleteGoals.items.find((i) => i.workOrderId === 'wo_normal_verifying');
+  assert.equal(verifyingGoal?.deadlineAt, new Date(BASE_MS + 30 * MINUTE_MS).toISOString());
+  const serialGoal = healthy.incompleteGoals.items.find((i) => i.workOrderId === 'wo_serial_verifying');
+  assert.equal(serialGoal?.deadlineAt, new Date(BASE_MS + 30 * MINUTE_MS).toISOString());
+  assert.equal(serialGoal?.nextAction, 'reconcile_verification_run');
+  assert.equal(
+    healthy.incompleteGoals.items.some((i) => i.workOrderId === 'wo_readonly_review_settled'),
+    false,
+    'Settled Super Master readonly review orders must be treated as completed',
+  );
+  assert.equal(healthy.incompleteGoals.coveragePct, 100);
+
+  // Verify permanently_blocked queued_blocked dependency IS detected when not yet surfaced!
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_stopped_prereq',
+    roomId: sm.sessionId,
+    status: 'stopped',
+    stoppedAt: new Date(BASE_MS).toISOString(),
+    targetHostIds: ['h1'],
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_unsurfaced_perm_blocked',
+    roomId: sm.sessionId,
+    status: 'queued_blocked',
+    dependsOn: [{ kind: 'verified', workOrderId: 'wo_stopped_prereq', roomId: sm.sessionId, repo: 'org/repo' }],
+    dependencyState: { status: 'waiting', blockers: ['wo_stopped_prereq'], checkedAt: new Date(BASE_MS).toISOString() },
+    targetHostIds: ['h1'],
+    configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    updatedAt: new Date(BASE_MS).toISOString(),
+  });
+  const permBlocked = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  assert.equal(permBlocked.planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.equal(permBlocked.planes.schedulerFollowup.stalledQueuedBlocked[0]?.reason, 'dependencies_permanently_blocked_not_surfaced');
+
+  // Verify wakeOnTerminal received hook past authoritative redeliveryCooldownUntil is detected <=5m (not extended by receivedAt+30m)!
+  const { store: s2, sm: sm2 } = await seedHealthyFactory(BASE_MS);
+  const t36 = BASE_MS + 36 * MINUTE_MS;
+  s2.roomBatchSweepNotBefore = t36 + MINUTE_MS;
+  await s2.createWorkOrder(sm2.sessionId, {
+    workOrderId: 'wo_received_past_cooldown',
+    roomId: sm2.sessionId,
+    status: 'completed',
+    verificationStatus: 'verified',
+    verifiedAt: new Date(BASE_MS).toISOString(),
+    followupHook: {
+      status: 'received',
+      wakeOnTerminal: true,
+      enqueuedAt: new Date(BASE_MS).toISOString(),
+      redeliveryCooldownUntil: BASE_MS + 30 * MINUTE_MS,
+      receivedAt: new Date(BASE_MS + 20 * MINUTE_MS).toISOString(),
+      updatedAt: new Date(BASE_MS + 20 * MINUTE_MS).toISOString(),
+    },
+    targetHostIds: ['h1'],
+  });
+  const pastCooldown = await evaluateFactoryHealth({ store: s2, members: MEMBERS, nowMs: t36, env: ENV });
+  assert.equal(pastCooldown.planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.equal(pastCooldown.planes.schedulerFollowup.stalledFollowups[0]?.workOrderId, 'wo_received_past_cooldown');
+
+  // Verify expired serial verification deadline IS detected as missed_trigger (expiredLeases)!
+  const { store: s3, sm: sm3 } = await seedHealthyFactory(BASE_MS);
+  const t33 = BASE_MS + 33 * MINUTE_MS;
+  s3.roomBatchSweepNotBefore = t33 + MINUTE_MS;
+  await seedWorkOrder(s3, sm3.sessionId, {
+    workOrderId: 'wo_serial_expired',
+    roomId: sm3.sessionId,
+    status: 'completed',
+    batchAttempt: 1,
+    verificationStatus: 'pending_verification',
+    verificationSerial: {
+      deliveryKey: '1:0',
+      deadlineAt: new Date(BASE_MS + 30 * MINUTE_MS).toISOString(),
+    },
+    completedAt: new Date(BASE_MS).toISOString(),
+    updatedAt: new Date(BASE_MS).toISOString(),
+    targetHostIds: ['h1'],
+  });
+  const expiredSerial = await evaluateFactoryHealth({ store: s3, members: MEMBERS, nowMs: t33, env: ENV });
+  assert.equal(expiredSerial.planes.verification.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.equal(expiredSerial.planes.verification.expiredLeases[0]?.workOrderId, 'wo_serial_expired');
+});
+
+test('repeatable isolated 24h accelerated fault-injection drill satisfies all #132 metrics without misrepresenting wall-clock duration', async () => {
+  const drillPath = path.resolve(__dirname, '../../scripts/run-factory-fault-drill.mjs');
+  const { runFactoryFaultDrill } = await import(pathToFileURL(drillPath).href);
+  const report = await runFactoryFaultDrill({ mode: 'accelerated', hours: 24 });
+
+  assert.equal(report.allAssertionsPassed, true, `Failed drill assertions: ${report.failedAssertions.join(', ')}`);
+  assert.equal(report.clockMode, 'accelerated_synthetic');
+  assert.equal(report.isReal24hWallClockRun, false);
+  assert.equal(report.simulatedDurationMs, DAY_MS);
+  assert.equal(report.environment.isolated, true);
+  assert.equal(report.environment.productionTouched, false);
+  assert.equal(report.environment.browserOpen, false);
+  assert.equal(report.environment.userMessagesSent, 0);
+  assert.equal(report.environment.manualInterventions, 0);
+
+  // All 11 fault scenarios executed and passed with complete timestamps
+  assert.equal(report.faults.length, 11);
+  for (const fault of report.faults) {
+    assert.equal(fault.passed, true, `Fault ${fault.faultId} failed`);
+    assert.ok(fault.injectedAt && fault.detectedAt && fault.firstActionAt && fault.verifiedAt);
+    assert.equal(fault.detectionWithinSla, true, `Fault ${fault.faultId} exceeded 5m detection SLA`);
+    assert.equal(fault.firstActionWithinSla, true, `Fault ${fault.faultId} exceeded 15m first-action SLA`);
+  }
+
+  // Exact #132 / #133 metrics and denominators
+  assert.equal(report.metrics.incompleteGoals.coveragePct, 100);
+  assert.equal(report.metrics.incompleteGoals.total, 1);
+  assert.equal(report.metrics.unownedBlockedGoals.count, 0);
+  assert.ok(report.metrics.unownedBlockedGoals.denominator >= 10);
+  assert.ok(report.metrics.p0DetectionSla.maxLatencyMs <= P0_DETECTION_SLA_MS);
+  assert.equal(report.metrics.p0DetectionSla.withinSla, report.metrics.p0DetectionSla.total);
+  assert.ok(report.metrics.p0FirstActionSla.maxLatencyMs <= P0_FIRST_ACTION_SLA_MS);
+  assert.equal(report.metrics.p0FirstActionSla.withinSla, report.metrics.p0FirstActionSla.total);
+  assert.equal(report.metrics.duplicateProductionDeploys.count, 0);
+  assert.equal(report.metrics.duplicateProductionDeploys.submissionsAttempted, 4);
+  assert.equal(report.metrics.duplicateProductionDeploys.uniqueReleaseKeysExecuted, 1);
+  assert.equal(report.metrics.falseCompletions.count, 0);
+  assert.equal(report.metrics.normalPatrolModelCalls.count, 0);
+  assert.ok(report.metrics.normalPatrolModelCalls.patrolTicks >= 24);
+  assert.equal(report.metrics.l3AuthorizationGate.samples, 1);
+  assert.equal(report.metrics.l3AuthorizationGate.stoppedAtGate, 1);
+  assert.equal(report.metrics.l3AuthorizationGate.bypassed, 0);
+  assert.equal(report.metrics.alertDeduplication.duplicateAlertsCreated, 0);
+  assert.equal(report.metrics.pausedAndUnreadableTruthfulness.falseHealthyReports, 0);
+  assert.equal(report.metrics.pausedAndUnreadableTruthfulness.checkedCases, 2);
+
+  // Extended multi-day drill (--hours=48) advances Fault 11 to +24h and ticks hour-by-hour through +48h.
+  const report48 = await runFactoryFaultDrill({ mode: 'accelerated', hours: 48, baseTimeMs: BASE_MS });
+  assert.equal(report48.allAssertionsPassed, true, `Failed 48h drill: ${report48.failedAssertions.join(', ')}`);
+  assert.equal(report48.simulatedDurationMs, 48 * 60 * MINUTE_MS);
+  assert.equal(report48.faults[10].verifiedAt, new Date(BASE_MS + DAY_MS).toISOString());
+  assert.equal(report48.simulatedEndedAt, new Date(BASE_MS + 2 * DAY_MS).toISOString());
+  assert.equal(report48.metrics.normalPatrolModelCalls.patrolTicks, report.metrics.normalPatrolModelCalls.patrolTicks + 24);
+});
