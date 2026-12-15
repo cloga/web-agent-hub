@@ -923,4 +923,67 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(fetched.appends.length, 1);
     assert.equal(fetched.appends[0].appendId, 'app_1');
   });
+
+  test(`store parity [${name}]: workOrder round-trip preserves host-restart recovery and handback boundary fields`, async () => {
+    const store = create();
+    await store.createSession({
+      sessionId: 'sm_restart_room',
+      memberId: 'owner',
+      hostId: 'parity-host-1',
+      isSuperMaster: true,
+      sessionRole: 'super_master',
+    });
+    await store.createWorkOrder('sm_restart_room', {
+      workOrderId: 'wo_restart_1',
+      status: 'failed',
+      verificationStatus: 'needs_lead_triage',
+      triageState: 'needs_lead_triage',
+      hostRestartRecoveryAttempts: 1,
+      maxHostRestartRecoveries: 2,
+      triageHistory: [{
+        roomId: 'sm_restart_room',
+        workOrderId: 'wo_restart_1',
+        failureKey: 'exec:1',
+        reason: 'host restart interrupted',
+        recoveryKind: 'host_restart',
+        deterministicRecovery: {
+          kind: 'same_host_resume',
+          hostId: 'parity-host-1',
+          at: '2026-12-15T00:00:00.000Z',
+          appendId: 'app_restart_1',
+        },
+        handbackBoundary: {
+          boundary: 'missing_project_repo',
+          reason: 'No repo bound',
+          checkedControlPlanes: ['directory'],
+        },
+        at: '2026-12-15T00:00:00.000Z',
+      }],
+      handoffRecovery: {
+        retryCount: 2,
+        nextRetryAt: 1765757000000,
+        lastFailedAt: '2026-12-15T00:01:00.000Z',
+      },
+    });
+    const fetched = await store.getWorkOrder('sm_restart_room', 'wo_restart_1');
+    assert.equal(fetched.hostRestartRecoveryAttempts, 1);
+    assert.equal(fetched.maxHostRestartRecoveries, 2);
+    assert.equal(fetched.triageHistory[0].recoveryKind, 'host_restart');
+    assert.deepEqual(fetched.triageHistory[0].deterministicRecovery, {
+      kind: 'same_host_resume',
+      hostId: 'parity-host-1',
+      at: '2026-12-15T00:00:00.000Z',
+      appendId: 'app_restart_1',
+    });
+    assert.deepEqual(fetched.triageHistory[0].handbackBoundary, {
+      boundary: 'missing_project_repo',
+      reason: 'No repo bound',
+      checkedControlPlanes: ['directory'],
+    });
+    assert.deepEqual(fetched.handoffRecovery, {
+      retryCount: 2,
+      nextRetryAt: 1765757000000,
+      lastFailedAt: '2026-12-15T00:01:00.000Z',
+    });
+  });
 }

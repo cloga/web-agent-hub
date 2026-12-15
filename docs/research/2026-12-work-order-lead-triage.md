@@ -40,6 +40,20 @@ The regression tests enforce the allowlist, directory proof, replay/concurrency
 ownership and the absence of an action card for internal triage. An external
 orchestrator, new table, and generic failure-to-alert fallback are out of scope.
 
+**2026-12-15 — Host restart reassignment (Path B).** Register an active
+follow-up on the replacement through the normal `nextGoal` / `dedupeKey`
+contract. The same source recovery lease must still own the reservation, the
+realtime send, and the archive mutation. Immediately before publishing, an
+ETag-conditional write binds the replacement order, host, execution session,
+and turn on the source row. Stopping the source also stops its reserved or
+bound replacement, removes the pending turn, and sends `turn.cancel`.
+Dispatch checks the replacement before publishing and checks both orders
+afterward. If a stop raced the POST, dispatch sends another cancel for the
+same turn and does not archive the source. A polling host may only claim the
+initial turn after the source is superseded by the exact replacement.
+`api/test/super-master-verifier.test.js` exercises the stop races before and
+after the binding commits, including a cancel overtaken by an in-flight start.
+
 ## Appends after acceptance
 
 An append binds to its target execution session and has its own turn, receipt and result; it does not

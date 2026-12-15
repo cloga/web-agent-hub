@@ -81,7 +81,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.90',
+    version = '0.2.91',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -1737,8 +1737,6 @@ export class WebAgentHubBridge {
 
   async _authorizeAzureTaskContext(env) {
     try {
-      if (typeof env.sessionId !== 'string' || !env.sessionId || env.sessionId.length > 256
-        || typeof env.turnId !== 'string' || !env.turnId || env.turnId.length > 256) throw new Error();
       const query = new URLSearchParams({ sessionId: env.sessionId, turnId: env.turnId });
       const res = await this.fetchImpl(`${this.hubUrl}/api/hosts/azure/task-context?${query}`, {
         method: 'GET', headers: this._authHeaders(), signal: AbortSignal.timeout(8000),
@@ -1845,7 +1843,8 @@ export class WebAgentHubBridge {
       if (!fromHub || env.hostId !== this.hostId || typeof env.turnId !== 'string' || !env.turnId
         || typeof env.sessionId !== 'string' || !env.sessionId) return;
       const active = this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId);
-      if (active) {
+      // While Azure authorization is pending, keep buffering pressure as pre-start state.
+      if (active?.acceptsQueuePressure !== undefined) {
         if (active.acceptsQueuePressure && active.sessionId === env.sessionId) {
           active.interactiveWrap?.updateQueuePressure(env.turnId, env.payload);
         }
@@ -1896,7 +1895,31 @@ export class WebAgentHubBridge {
     }
 
     if (env.payload?.azureContext != null && !this._authorizedAzureEnvelopes.has(env)) {
-      env = await this._authorizeAzureTaskContext(env);
+      const { sessionId, turnId } = env;
+      if (env.type !== 'turn.start' || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
+        || typeof turnId !== 'string' || !turnId || turnId.length > 256) {
+        throw new Error('Azure task context authorization failed.');
+      }
+      if (this._preparingTurns.has(turnId)) return;
+      const preparing = {
+        sessionId,
+        startedAt: Date.now(),
+        cancelled: false,
+        cancel() { this.cancelled = true; },
+      };
+      this._preparingTurns.set(turnId, preparing);
+      this._notifyActiveSessions();
+      try {
+        env = await this._authorizeAzureTaskContext(env);
+        if (preparing.cancelled || this.stopped) return;
+      } finally {
+        if (this._preparingTurns.get(turnId) === preparing) {
+          this._preparingTurns.delete(turnId);
+          this._notifyActiveSessions();
+          if (this.draining) this._maybeReleaseDrainingSession(sessionId);
+          this._checkDrainComplete();
+        }
+      }
     }
 
     if (env.type === 'host.drain.released') {

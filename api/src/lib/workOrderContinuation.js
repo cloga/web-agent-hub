@@ -4,8 +4,9 @@ const { canMemberAccessSession, findMemberById } = require('./auth');
 
 const sameOrder = (a, b) => Boolean(a && b && a.roomId === b.roomId && a.workOrderId === b.workOrderId);
 
-async function reserveWorkOrderContinuation(store, source, key, replacement) {
+async function reserveWorkOrderContinuation(store, source, key, replacement, authorize = () => true) {
   const { result } = await store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => {
+    if (latest.stoppedAt || !authorize(latest)) return { abort: true };
     const existing = latest.continuationReservation;
     if (existing) return { abort: true, result: existing.key === key ? existing.replacement : null };
     if (latest.supersededBy) return { abort: true };
@@ -45,8 +46,8 @@ async function canAccessContinuation(store, member, sourceRef, rootRef, target, 
     seen.add(key);
     const [order, room] = await Promise.all([store.getWorkOrder(ref.roomId, ref.workOrderId), store.getSession(ref.roomId)]);
     if (!sameOrder(order, ref) || !room) return false;
-    if (replacement && sameOrder(ref, sourceRef) && order.continuationReservation
-      && !sameOrder(order.continuationReservation.replacement, replacement)) return false;
+    if (sameOrder(ref, sourceRef) && (order.stoppedAt || (replacement && order.continuationReservation
+      && !sameOrder(order.continuationReservation.replacement, replacement)))) return false;
     const creatorId = Object.hasOwn(order, 'createdBy') ? order.createdBy?.memberId : room.memberId;
     const creator = creatorId === member.memberId ? member : findMemberById(creatorId);
     if (!creator || !access(member, room) || !access(creator, room) || !access(creator, target)) return false;

@@ -406,6 +406,45 @@ for (const adapterType of ['copilot', 'dsh']) {
       assert.ok(context.prompt.startsWith('deploy safely'));
     }
   });
+
+  test(`shared ${adapterType} does not run a cancelled turn after late Azure authorization`, async (t) => {
+    const homeDir = fixture(t);
+    const requested = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    const azureContext = { profileId: 'team', subscriptionId: uuid };
+    const scope = { hostId: 'host1', sessionId: 'session', turnId: 'recovery' };
+    const envelope = {
+      type: 'turn.start', ...scope,
+      payload: {
+        prompt: 'Resume work', workOrderId: 'wo-1',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, azureContext,
+      },
+    };
+    const runner = t.mock.fn(async () => ({ text: '' }));
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'token',
+      azureAuthOptions: { homeDir, execute: async () => '[]' }, workspacesMap: { owner: homeDir },
+      fetchImpl: async (url) => {
+        if (new URL(url).pathname === '/api/hosts/azure/task-context') {
+          requested.resolve();
+          return response.promise;
+        }
+        return { ok: true, text: async () => '{}' };
+      },
+      runner: { runTurn: runner },
+    });
+    t.after(() => bridge.stop());
+    bridge.publishToSession = () => {};
+
+    const starting = bridge.handleEnvelope(envelope, { fromHub: true });
+    await requested.promise;
+    await bridge.handleEnvelope({ type: 'turn.cancel', ...scope }, { fromHub: true });
+    response.resolve({ ok: true, json: async () => ({ envelope, azureContext }) });
+    await starting;
+
+    assert.equal(runner.mock.callCount(), 0);
+    assert.equal(bridge.hasActiveWork(), false);
+  });
 }
 
 test('steering cannot retain an isolated environment after a binding is removed', async (t) => {

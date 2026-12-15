@@ -310,6 +310,253 @@ test('stop racing durable verifier enqueue removes pending turn before host disp
   assert.equal((await f.store.getWorkOrder('sm_parent', 'wo_delivery')).verificationStatus, 'stopped');
 });
 
+async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
+  const f = await fixture(t, adapterType);
+  const { recordLeadTriage } = require('../src/lib/leadTriage');
+  const { normalizeFollowupSpec, buildInitialFollowupHook } = require('../src/lib/workOrderFollowup');
+  await f.store.deleteHost('worker');
+  await f.store.upsertHost({
+    hostId: 'reviewer', adapterType, version: '99.0.0',
+    workspaceTree: [{ workspaceId: 'alternate', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' } }],
+  });
+  const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
+  const root = { roomId: source.roomId, workOrderId: 'wo_root' };
+  const configSnapshot = {
+    ...f.workOrder.configSnapshot, taskType: 'implementation',
+    nodes: { worker: { hostId: 'worker', workspaceId: 'original', workspacePath: 'C:\\work\\repo' } },
+  };
+  await f.store.createWorkOrder(root.roomId, {
+    ...delivery({ workOrderId: root.workOrderId, configSnapshot }), status: 'failed',
+  });
+  const spec = normalizeFollowupSpec({
+    precondition: { kind: 'pr_merged', prNumber: 123 },
+    nextGoal: 'Verify the deployment after merge.',
+    dedupeKey: 'verify-deploy-explicit-key',
+  }, { boundRepo: 'example/project' });
+  const followupHook = withFollowup ? buildInitialFollowupHook(f.workOrder, spec, {
+    ownerMemberId: 'owner', wakeOnTerminal: true,
+  }) : null;
+  const followupOf = { ...root, followupId: 'fu_previous' };
+  const { workOrder } = await f.store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => ({ patch: {
+    status: 'failed', taskType: 'implementation', configSnapshot,
+    continuationOf: root, pivotRoot: root, followupOf,
+    ...(followupHook ? { followupHook } : {}),
+    nodes: { worker: { ...latest.nodes.worker, status: 'failed', interruptionKind: 'host_restart' } },
+  } }));
+  const { workOrder: triaged } = await recordLeadTriage(f.store, workOrder, {
+    failureKey: 'worker:host-restart:1',
+    reason: 'Execution interrupted by host restart',
+    hostRestartInterrupted: true,
+    now: new Date(Date.now() - 60_000).toISOString(),
+  });
+  return {
+    ...f, source, root, followupOf, followupHook,
+    recover: () => sessions.triggerSuperMasterWorkOrderVerification(f.store, source.roomId, triaged),
+    stop: () => sessions.handleStopWorkOrder(request({
+      headers: { cookie: cookie() }, params: { sessionId: source.roomId, workOrderId: source.workOrderId },
+    })),
+  };
+}
+
+test('Path B reassigns through real creation and inherits lineage, criteria and the active follow-up', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli', { withFollowup: true });
+  const { workOrder: retired } = await f.recover();
+  assert.ok(retired.supersededBy, 'Real continuation creation must succeed instead of handing back');
+  const replacement = await f.store.getWorkOrder(retired.supersededBy.roomId, retired.supersededBy.workOrderId);
+  assert.deepEqual(replacement.continuationOf, f.source);
+  assert.deepEqual(replacement.pivotRoot, f.root);
+  assert.deepEqual(replacement.acceptanceCriteria, f.workOrder.acceptanceCriteria);
+  assert.deepEqual(replacement.followupOf, f.followupOf);
+  const { precondition, nextGoal, dedupeKey, wakeOnTerminal, status, followupId, workOrderId } = replacement.followupHook;
+  assert.deepEqual(precondition, f.followupHook.precondition);
+  assert.equal(nextGoal, f.followupHook.nextGoal);
+  assert.equal(dedupeKey, f.followupHook.dedupeKey);
+  assert.equal(wakeOnTerminal, true);
+  assert.equal(status, 'registered');
+  assert.equal(workOrderId, replacement.workOrderId);
+  assert.notEqual(followupId, f.followupHook.followupId);
+  assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'reviewer').length, 1);
+  assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, await f.store.listPendingTurns('reviewer'))).length, 1);
+});
+
+test('Path B: losing the recovery lease before reservation does not create a replacement', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  const list = f.store.listWorkOrders.bind(f.store);
+  let displaced = false;
+  t.mock.method(f.store, 'listWorkOrders', async (...args) => {
+    const orders = await list(...args);
+    const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    if (source.triageWakeLeaseToken && !source.continuationReservation && !displaced) {
+      await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, (latest) => ({
+        patch: { triageWakeLeaseSeq: latest.triageWakeLeaseSeq + 1, triageWakeLeaseToken: 'new-lease' },
+      }));
+      displaced = true;
+    }
+    return orders;
+  });
+  const { workOrder } = await f.recover();
+  assert.equal(displaced, true);
+  assert.equal(workOrder.triageWakeLeaseToken, 'new-lease');
+  assert.equal(Boolean(workOrder.continuationReservation), false);
+  assert.equal((await list(f.source.roomId)).some((order) => order.continuationOf?.workOrderId === f.source.workOrderId), false);
+});
+
+for (const [adapterType, boundary] of [['copilot-cli', 'enqueue'], ['dsh', 'transport routing']]) {
+  test(`Path B: ${adapterType} stop during ${boundary} prevents sending and archiving`, async (t) => {
+    const f = await hostRestartPathB(t, adapterType);
+    let stopped = false;
+    const stopAfterEnqueue = async () => {
+      const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+      assert.ok(source.triageWakeLeaseToken);
+      assert.ok(source.continuationReservation);
+      const pending = await f.store.listPendingTurns('reviewer');
+      assert.equal(pending.length, 1, 'Stop must race a real pending row');
+      assert.equal((await f.stop()).status, 200);
+      assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+      // A poll that read the row before stop must also reject it.
+      assert.deepEqual(await sessionQueue.filterQueuePendingTurns(f.store, pending), []);
+      const { replacement } = source.continuationReservation;
+      const child = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      assert.ok(child.stoppedAt);
+      assert.equal(child.verificationStatus, 'stopped');
+      assert.ok(f.network.some(({ envelope }) => envelope.type === 'turn.cancel' && envelope.turnId === pending[0].turnId));
+      stopped = true;
+    };
+    if (boundary === 'enqueue') {
+      const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+      t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+        const pending = await enqueue(...args);
+        if (args[0] === 'reviewer' && !stopped) await stopAfterEnqueue();
+        return pending;
+      });
+    } else {
+      const routing = require('../src/lib/authRouting');
+      const prepare = routing.prepareHostEnvelope;
+      t.mock.method(routing, 'prepareHostEnvelope', async (store, hostId, envelope) => {
+        if (hostId === 'reviewer' && !stopped && envelope.type === 'turn.start'
+          && await store.getPendingTurn(hostId, envelope.turnId)) await stopAfterEnqueue();
+        return prepare(store, hostId, envelope);
+      });
+    }
+    await f.recover();
+    assert.equal(stopped, true, 'Stop must run after reservation and enqueue, but before transport');
+    assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start').length, 0);
+    assert.equal((await f.store.listPendingTurns('reviewer')).length, 0);
+    const saved = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    assert.ok(saved.stoppedAt);
+    assert.equal(saved.verificationStatus, 'stopped');
+    assert.equal(saved.continuationReservation, null);
+    assert.equal(saved.triageWakeLeaseUntil, 0);
+    assert.equal(saved.triageWakeLeaseToken, '');
+    assert.equal(Boolean(saved.supersededBy || saved.archivedAt), false);
+  });
+}
+
+test('Path B: stop invalidates the source snapshot already read for transport confirmation', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  const routing = require('../src/lib/authRouting');
+  const prepare = routing.prepareHostEnvelope;
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  let routed = false, stopped = false;
+  t.mock.method(routing, 'prepareHostEnvelope', async (store, hostId, envelope) => {
+    const prepared = await prepare(store, hostId, envelope);
+    if (hostId === 'reviewer' && envelope.type === 'turn.start') routed = true;
+    return prepared;
+  });
+  t.mock.method(f.store, 'mutateWorkOrder', (roomId, workOrderId, mutator, options) =>
+    mutate(roomId, workOrderId, async (snapshot) => {
+      const outcome = await mutator(snapshot);
+      if (routed && !stopped && roomId === f.source.roomId && workOrderId === f.source.workOrderId) {
+        assert.ok(snapshot.triageWakeLeaseToken);
+        assert.ok(snapshot.continuationReservation);
+        stopped = true;
+        assert.equal((await f.stop()).status, 200);
+      }
+      return outcome;
+    }, options));
+
+  const { workOrder } = await f.recover();
+  assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start').length, 0);
+  assert.equal(stopped, true, 'Stop must commit after the transport confirmation has read the live lease');
+  assert.equal((await f.store.listPendingTurns('reviewer')).length, 0);
+  assert.equal(workOrder.verificationStatus, 'stopped');
+  assert.equal(workOrder.triageWakeLeaseToken, '');
+  assert.equal(workOrder.continuationReservation, null);
+  assert.equal(Boolean(workOrder.supersededBy || workOrder.archivedAt), false);
+});
+
+for (const [adapterType, boundary, expected] of [
+  ['copilot-cli', 'after the source ETag commit, before POST', ['turn.cancel']],
+  ['dsh', 'with the POST in flight, before it reaches the host', ['turn.cancel', 'turn.start', 'turn.cancel']],
+  ['copilot-cli', 'after the host receives the POST', ['turn.start', 'turn.cancel', 'turn.cancel']],
+]) {
+  test(`Path B: ${adapterType} stop ${boundary} leaves no live recovery turn or archive`, async (t) => {
+    const f = await hostRestartPathB(t, adapterType, { withFollowup: true });
+    const mutate = f.store.mutateWorkOrder.bind(f.store);
+    const send = globalThis.fetch;
+    let binding, publishedBinding;
+    const stop = async () => {
+      const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+      const { replacement } = source.continuationReservation;
+      const child = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      const { hostId, execSessionId, turnId } = child.nodes.reviewer;
+      binding = { ...replacement, hostId, execSessionId, turnId };
+      publishedBinding = source.hostRestartReplacement;
+      assert.ok(await f.store.getPendingTurn(hostId, turnId));
+      assert.equal((await f.stop()).status, 200);
+      const stoppedChild = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+      assert.equal(stoppedChild.verificationStatus, 'stopped', 'stop_task itself must stop the replacement');
+      assert.equal(stoppedChild.followupHook.status, 'cancelled');
+      assert.equal(await f.store.getPendingTurn(hostId, turnId), null);
+    };
+    if (expected.length === 1) {
+      t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+        const [roomId, workOrderId] = args;
+        const outcome = await mutate(...args);
+        // Pause after the store commits, but before dispatch receives the successful CAS result.
+        if (!binding && roomId === f.source.roomId && workOrderId === f.source.workOrderId
+          && outcome.result === true && outcome.workOrder.continuationReservation) {
+          assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start'), false);
+          await stop();
+        }
+        return outcome;
+      });
+    } else {
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (JSON.parse(options.body).type !== 'turn.start') return send(url, options);
+        if (expected[0] === 'turn.cancel') await stop();
+        const response = await send(url, options);
+        if (expected[0] === 'turn.start') await stop();
+        return response;
+      });
+    }
+
+    await f.recover();
+    assert.ok(binding, 'Stop must run at the selected transport boundary');
+    assert.deepEqual(publishedBinding, binding);
+    const { roomId, workOrderId, hostId, execSessionId, turnId } = binding;
+    const commands = f.network.filter(({ envelope }) => envelope.turnId === turnId);
+    assert.deepEqual(commands.map(({ envelope }) => envelope.type), expected);
+    for (const { url, envelope } of commands) {
+      assert.match(url, /\/groups\/host%3Areviewer\/:send\?/);
+      assert.equal(envelope.hostId, hostId);
+      assert.equal(envelope.sessionId, execSessionId);
+      if (envelope.type === 'turn.cancel') assert.equal(envelope.payload.workOrderId, workOrderId);
+    }
+    const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    assert.ok(source.stoppedAt);
+    assert.equal(source.verificationStatus, 'stopped');
+    assert.equal(source.supersededBy, undefined);
+    assert.equal(source.archivedAt, undefined);
+    const child = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.ok(child.stoppedAt);
+    assert.equal(child.verificationStatus, 'stopped');
+    assert.equal(child.automationDispatchComplete, undefined);
+    assert.deepEqual(await f.store.listPendingTurns(hostId), []);
+    assert.equal((await f.store.getSession(execSessionId)).queueActiveTurns?.[turnId], undefined);
+  });
+}
+
 for (const boundary of ['append', 'enqueue']) {
     test(`stop racing automatic rework ${boundary} prevents a new turn and pending delivery`, async (t) => {
       const f = await fixture(t), started = await f.start();

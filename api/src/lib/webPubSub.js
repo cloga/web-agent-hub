@@ -71,6 +71,7 @@ async function sendMessage({
   recipient,
   message,
   signal,
+  authorizeTransport,
   fetchImpl = globalThis.fetch,
 }) {
   const parsed = parseConnectionString(connectionString);
@@ -81,6 +82,7 @@ async function sendMessage({
   const now = Math.floor(Date.now() / 1000);
   const jwt = signHs256Jwt({ aud, iat: now, exp: now + 300 }, parsed.accessKey);
 
+  if (authorizeTransport && !await authorizeTransport()) return { sent: false, reason: 'already_delivered' };
   const res = await fetchImpl(url, {
     method: 'POST',
     ...(signal ? { signal } : {}),
