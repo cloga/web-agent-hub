@@ -241,8 +241,11 @@ Case-only aliases of existing profile directories are rejected on every platform
 so bindings cannot collapse into one Windows credential store. `default`
 only probes the existing CLI configuration; management never changes it.
 Background status probes require `gh auth status --no-refresh` (verified with
-gh 2.107.0). If the installed CLI rejects the flag, authentication stays
-unverified; the adapters do not retry with automatic credential refresh enabled.
+gh 2.107.0). If the installed CLI rejects `--no-refresh`, `--json`, or `--active`,
+authentication stays unverified and the adapters do not retry with automatic
+credential refresh enabled; instead they surface `cliUpgradeRequired: true` (with
+a sanitized semver `cliVersion`), `gh_upgrade_required` in toolchain probes, and
+the `cli_upgrade_required` operation status so owners know to upgrade `gh`.
 Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
 without starting the GitHub CLI login command. Register an OAuth app, enable Device
 Flow, and save its public Client ID once in the Owner's **GitHub 多账号治理** settings.

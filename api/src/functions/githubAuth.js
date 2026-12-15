@@ -354,7 +354,7 @@ async function handleUpdateGithubOperation(request) {
   const aliases = { awaiting_device_login: 'code_ready', timeout: 'timed_out' };
   if (Object.hasOwn(aliases, body.status)) body = { ...body, status: aliases[body.status] };
   if (body.status === 'timed_out') body = { ...body, error: 'timeout' };
-  if (['login_failed', 'cli_unavailable', 'auth_required', 'device_login_unconfigured'].includes(body.status)) {
+  if (['login_failed', 'cli_unavailable', 'cli_upgrade_required', 'auth_required', 'device_login_unconfigured'].includes(body.status)) {
     body = { ...body, error: body.status, status: 'failed' };
   }
   const repairing = (r) => r.state.status === 'succeeded' && r.successProjectionPending && body.status === 'succeeded';
