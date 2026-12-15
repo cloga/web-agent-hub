@@ -1592,7 +1592,10 @@ async function handleAppendMessage(request, {
       return {
         status: 503,
         headers: { 'Cache-Control': 'no-store', 'Retry-After': '2' },
-        jsonBody: persisted.jsonBody,
+        jsonBody: {
+          code: persisted.jsonBody.code,
+          error: 'Super Master 正在更新会话，宿主消息暂未落库，请稍后重试。',
+        },
       };
     }
     if (persisted.status !== 201) return persisted;
@@ -2568,7 +2571,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     });
   }
   if (session.isSuperMaster) {
-    return submitTurnForMember(store, session, member, body, { queueIngress: true });
+    return submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
   }
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }
@@ -3062,7 +3065,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         return result;
       };
       return submit(latest);
-    });
+    }, { waitMs: options.superMasterLeaseWaitMs });
   }
   return submitDirectTurn({
     store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
