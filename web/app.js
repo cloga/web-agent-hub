@@ -10001,6 +10001,13 @@
     return { label: '异常', cls: 'is-err' };
   }
 
+  function isIncompleteSuperMasterReceipt(item) {
+    if (item.status !== 'ok') return false;
+    const answer = String(item.answer || '').trimStart().replace(/^(?:#{1,6}\s+|[-*]\s+|\*\*|__)+/u, '');
+    // An OK transport receipt can still explicitly disclaim a lookup.
+    return /^(?:(?:核查(?:结论|结果)|结论|结果)[：:]\s*(?:\*\*|__)?\s*)?(?:(?:我|本节点|当前节点|本次)\s*)?(?:未查到|没(?:有)?查到|查不到|未能查到|无法(?:查询|核查|查证)|缺(?:少|乏)?(?:必要的?|所需的?)?(?:工具|MCP)|(?:所需\s*)?MCP\s*(?:不可用|未登录|未配置|权限受限))/iu.test(answer);
+  }
+
   function extractSmVerificationWorkOrderTitle(msg) {
     const meta = msg && msg.superMasterVerificationMeta;
     if (meta && typeof meta.workOrderTitle === 'string' && meta.workOrderTitle.trim()) {
@@ -10198,7 +10205,8 @@
   function refreshRenderedWorkOrderCards() {
     for (const row of els.messages.querySelectorAll('[data-work-order-id]')) {
       const id = row.dataset.workOrderId;
-      const msg = state.messages.findLast((m) => (m.workOrderMeta || m.dispatchMeta)?.workOrderId === id);
+      const msg = state.messages.find((m) => row.dataset.messageId && m.messageId === row.dataset.messageId)
+        || state.messages.findLast((m) => (m.workOrderMeta || m.dispatchMeta)?.workOrderId === id);
       if (!msg) continue;
       const info = getWorkOrderNoticePresentation(msg.workOrderMeta || msg.dispatchMeta, findRoomWorkOrder(state.activeSessionId, id));
       const badge = row.querySelector('.wo-status-pill');
@@ -10210,6 +10218,10 @@
       }
       if (text && text.textContent !== info.text) text.textContent = info.text;
       if (ownershipBadge) applyWorkOrderNoticeOwnership(ownershipBadge, info.ownership);
+      row._dispatchPresentation = info;
+    }
+    for (const row of els.messages.children) {
+      if (row._hasActivityDispatches) refreshDispatchActivitySummary(row.firstElementChild);
     }
     refreshRenderedSmVerificationCards();
   }
@@ -10455,17 +10467,42 @@
     return Array.from(replacement?.querySelectorAll('a[href]') || []).filter(matches)[linkIndex];
   }
 
-  function buildSuperMasterRunCard(runs) {
+  function refreshDispatchActivitySummary(details) {
+    const target = details.querySelector('.dispatch-activity-statuses');
+    const counts = new Map();
+    for (const row of details.children) {
+      const info = row._dispatchPresentation;
+      if (!info) continue;
+      const add = (key) => counts.set(key, (counts.get(key) || 0) + 1);
+      if (info.ownership?.kind === 'human' || info.status === 'escalated') add('human');
+      if (info.status === 'blocked' || info.status === 'failed') add(info.status);
+    }
+    const badges = [];
+    for (const [key, label] of [['human', '需你介入'], ['blocked', '阻塞'], ['failed', '失败']]) {
+      const count = counts.get(key);
+      if (!count) continue;
+      const badge = document.createElement('span');
+      badge.className = `sm-pill ${key === 'human' ? 'is-warn' : 'is-err'}`;
+      badge.textContent = count === 1 ? label : `${label} ${count}`;
+      badges.push(badge);
+    }
+    if (target.childElementCount !== badges.length
+      || badges.some((badge, index) => !badge.isEqualNode(target.children[index]))) target.replaceChildren(...badges);
+  }
+
+  function buildSuperMasterRunCard(runs, entries = runs.map(buildSuperMasterRunBatch)) {
     const row = document.createElement('div');
     row.className = 'sm-collab-row';
     row._collabRuns = runs;
+    const dispatchCount = entries.filter((entry) => entry.classList.contains('dispatch-notice-row')).length;
+    row._hasActivityDispatches = dispatchCount > 0;
 
     const details = document.createElement('details');
     details.className = 'sm-collab-card';
     const summary = document.createElement('summary');
     summary.className = 'sm-collab-summary';
 
-    const totals = { checked: 0, ok: 0, pending: 0, missing: 0 };
+    const totals = { checked: 0, ok: 0, pending: 0, missing: 0, incomplete: 0 };
     const sources = new Set();
     let severity = 0;
     let running = false;
@@ -10474,88 +10511,204 @@
       const results = Array.isArray(run.results) ? run.results : [];
       const receipts = results.length ? results : unavailable;
       const checked = Number(run.checkedCount ?? receipts.length);
-      const ok = Number(run.okCount ?? results.filter((r) => r.status === 'ok').length);
+      const incomplete = results.filter(isIncompleteSuperMasterReceipt).length;
+      const received = Number(run.okCount ?? results.filter((r) => r.status === 'ok').length);
       const pending = receipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
-      const missing = Math.max(0, checked - ok - pending, Number(run.unavailableCount ?? unavailable.length) - pending);
+      const missing = Math.max(0, checked - received - pending, Number(run.unavailableCount ?? unavailable.length) - pending);
       totals.checked += checked;
-      totals.ok += ok;
+      totals.ok += Math.max(0, received - incomplete);
       totals.pending += pending;
       totals.missing += missing;
+      totals.incomplete += incomplete;
       running ||= pending > 0 || run.status === 'running' || run.status === 'pending';
       if (receipts.concat(unavailable).some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
           || ['failed', 'forbidden'].includes(run.status)) severity = 2;
-      else if (missing || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
+      else if (missing || incomplete || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
       for (const item of receipts) {
         if (item.hostId) sources.add(item.hostId);
       }
     }
-    for (const text of ['协作核查', `${runs.length} 批`, `${totals.ok} 返回`, `${totals.missing} 未返回`,
-      ...(totals.pending ? [`${totals.pending} 核查中`] : [])]) {
+    const stats = dispatchCount
+      ? [...(runs.length ? [`协查 ${runs.length} 批`] : []), `派单 ${dispatchCount} 条`]
+      : ['协作核查', `${runs.length} 批`, `${totals.ok} 返回`, `${totals.missing} 未返回`,
+        ...(totals.incomplete ? [`${totals.incomplete} 未查到`] : []),
+        ...(totals.pending ? [`${totals.pending} 核查中`] : [])];
+    for (const text of stats) {
       const part = document.createElement('span');
       part.className = 'sm-collab-stat';
       part.textContent = text;
       summary.appendChild(part);
     }
-    const statusPill = document.createElement('span');
-    statusPill.className = `sm-pill ${severity === 2 ? 'is-err' : severity || running ? 'is-warn' : 'is-ok'}`;
-    const statusLabel = severity === 2 ? '核查异常' : totals.missing || (severity && !running) ? '未查全' : '';
-    statusPill.textContent = [statusLabel, running ? '核查中' : ''].filter(Boolean).join(' · ') || '全部已回执';
-    summary.appendChild(statusPill);
+    details.appendChild(summary);
+    if (dispatchCount) {
+      const statuses = document.createElement('span');
+      statuses.className = 'dispatch-activity-statuses';
+      summary.appendChild(statuses);
+    }
     const counts = document.createElement('div');
     counts.className = 'sm-collab-counts';
-    counts.textContent = `${totals.checked} 次来源核查 · ${sources.size} 个已识别独立来源`;
-    details.append(summary, counts, ...runs.map(buildSuperMasterRunBatch));
+    counts.hidden = runs.length === 0;
+    if (runs.length) {
+      const statusPill = document.createElement('span');
+      statusPill.className = `sm-pill ${severity === 2 ? 'is-err' : severity || running ? 'is-warn' : 'is-ok'}`;
+      const statusLabel = severity === 2 ? '核查异常'
+        : totals.missing || totals.incomplete || (severity && !running) ? '未查全' : '';
+      statusPill.textContent = [statusLabel, running ? '核查中' : ''].filter(Boolean).join(' · ') || '全部已回执';
+      summary.appendChild(statusPill);
+      counts.textContent = `${totals.checked} 次来源核查 · ${sources.size} 个已识别独立来源`;
+    }
+    details.append(counts, ...entries);
+    if (dispatchCount) refreshDispatchActivitySummary(details);
     row.appendChild(details);
     return row;
+  }
+
+  function activityEntryKey(entry) {
+    if (entry._activityRun) return entry.dataset.runId ? `run:${entry.dataset.runId}` : entry._activityRun;
+    return `dispatch:${entry.dataset.renderKey}`;
+  }
+
+  function reconcileTimelineActivities(container, output) {
+    const isDispatch = (row) => row?.classList.contains('dispatch-notice-row');
+    const entriesOf = (row) => row._collabRuns
+      ? Array.from(row.firstElementChild.children).slice(2) : [row];
+    const previousGroups = new Map();
+    const openEntries = new Set();
+    const usedKeys = new Set();
+    const prefix = `${state.activeSessionId}:message:collab:`;
+    const active = document.activeElement;
+    const activeGroup = active?.closest('.sm-collab-row');
+    const activeEntry = active?.closest('.sm-collab-body, .dispatch-notice-row');
+    const activeKey = activeGroup?.dataset.renderKey.startsWith(prefix) && !activeEntry
+      ? activityEntryKey(entriesOf(activeGroup)[0])
+      : activeEntry && container.contains(activeEntry) ? activityEntryKey(activeEntry) : null;
+    for (const row of container.children) {
+      if (!row._collabRuns || !row.dataset.renderKey.startsWith(prefix)) continue;
+      for (const entry of entriesOf(row)) {
+        const key = activityEntryKey(entry);
+        previousGroups.set(key, row.dataset.renderKey);
+        if (row.firstElementChild.open) openEntries.add(key);
+      }
+    }
+
+    const rows = Array.from(output.children);
+    for (let index = 0; index < rows.length; index += 1) {
+      const first = rows[index];
+      if (!first._collabRuns && !isDispatch(first)) continue;
+      let turn = first._activityTurn;
+      const members = [first];
+      while (index + 1 < rows.length) {
+        const next = rows[index + 1];
+        if ((!next._collabRuns && !isDispatch(next))
+          || (members.at(-1)._collabRuns && next._collabRuns)
+          || next._activitySession !== first._activitySession
+          || (turn && next._activityTurn && turn !== next._activityTurn)) break;
+        turn ||= next._activityTurn;
+        members.push(next);
+        index += 1;
+      }
+      if (members.length === 1 && isDispatch(first)) continue;
+      const entries = members.flatMap(entriesOf);
+      const keys = entries.map(activityEntryKey);
+      const runs = members.flatMap((member) => member._collabRuns || []);
+      let group = first;
+      if (members.length > 1) {
+        const after = rows[index].nextElementSibling;
+        let batch = 0;
+        for (const entry of entries) {
+          if (entry._activityRun) entry.firstElementChild.textContent = formatSuperMasterBatchLabel(entry._activityRun, batch++);
+        }
+        group = buildSuperMasterRunCard(runs, entries);
+        group._renderSignature = JSON.stringify(members.map((member) => member._renderSignature));
+        output.insertBefore(group, after);
+        for (const member of members) {
+          if (member.parentNode === output) member.remove();
+        }
+      }
+      const baseKey = prefix + (runs[0]?.runId || first.dataset.renderKey);
+      group.dataset.renderKey = keys.map((key) => previousGroups.get(key))
+        .find((key) => key && !usedKeys.has(key))
+        || (usedKeys.has(baseKey) ? `${baseKey}:${index}` : baseKey);
+      usedKeys.add(group.dataset.renderKey);
+      restoreMessageDetails(group, group.dataset.renderKey);
+      if (keys.some((key) => openEntries.has(key)) || (!activeGroup && keys.includes(activeKey))) {
+        group.firstElementChild.open = true;
+      }
+    }
+    const reused = reconcileMessageRows(container, output);
+    if (activeKey && document.activeElement !== active) {
+      const entry = Array.from(container.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
+        .find((item) => activityEntryKey(item) === activeKey);
+      const summary = entry?.closest('.sm-collab-card')?.firstElementChild;
+      const target = (activeEntry && findActivityEntryFocus(activeEntry, entry, active))
+        || summary || entry?.querySelector('.dispatch-notice-btn');
+      target?.focus({ preventScroll: true });
+    }
+    return reused;
+  }
+
+  function findActivityEntryFocus(previous, next, active) {
+    if (previous?._activityRun) return findSuperMasterBatchFocus(previous, next, active);
+    if (!next) return null;
+    return next.querySelector(active.matches('.dispatch-notice-quote-btn')
+      ? '.dispatch-notice-quote-btn' : '.dispatch-notice-btn:not(.dispatch-notice-quote-btn)');
   }
 
   function patchSuperMasterRunCard(row, candidate) {
     const details = row.firstElementChild;
     const nextDetails = candidate.firstElementChild;
     details.open = nextDetails.open;
-    const [summary, counts, ...batches] = details.children;
-    const [nextSummary, nextCounts, ...nextBatches] = nextDetails.children;
+    const [summary, counts, ...entries] = details.children;
+    const [nextSummary, nextCounts, ...nextEntries] = nextDetails.children;
     if (!summary.isEqualNode(nextSummary)) summary.replaceChildren(...nextSummary.childNodes);
     if (counts.textContent !== nextCounts.textContent) counts.textContent = nextCounts.textContent;
-    const oldBatches = new Map(row._collabRuns.map((run, index) => [run.runId || run, batches[index]]));
+    counts.hidden = nextCounts.hidden;
+    const oldEntries = new Map(entries.map((entry) => [activityEntryKey(entry), entry]));
     const active = document.activeElement;
     let restoreFocus = null;
-    const nextRows = candidate._collabRuns.map((run, index) => {
-      const old = oldBatches.get(run.runId || run);
-      const next = nextBatches[index];
-      if (old && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
+    const nextRows = nextEntries.map((next) => {
+      const old = oldEntries.get(activityEntryKey(next));
+      if (old && next._activityRun && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
         old.firstElementChild.textContent = next.firstElementChild.textContent;
       }
-      const batch = old?.isEqualNode(next) ? old : next;
-      if (old && old !== batch && old.contains(active)) {
-        restoreFocus = findSuperMasterBatchFocus(old, batch, active) || summary;
+      const entry = old && (next._activityRun ? old.isEqualNode(next)
+        : old._renderSignature === next._renderSignature && old.firstElementChild.isEqualNode(next.firstElementChild))
+        ? old : next;
+      if (old?.contains(active)) {
+        restoreFocus = old === entry ? active : findActivityEntryFocus(old, entry, active) || summary;
       }
-      return batch;
+      return entry;
     });
     const keep = new Set(nextRows);
-    const lostFocus = active && batches.some((batch) => !keep.has(batch) && batch.contains(active));
-    for (const batch of batches) {
-      if (!keep.has(batch)) batch.remove();
+    const lostFocus = active && entries.some((entry) => !keep.has(entry) && entry.contains(active));
+    for (const entry of entries) {
+      if (!keep.has(entry)) entry.remove();
     }
     let cursor = counts.nextElementSibling;
-    for (const batch of nextRows) {
-      if (batch !== cursor) details.insertBefore(batch, cursor);
+    for (const entry of nextRows) {
+      if (entry !== cursor) details.insertBefore(entry, cursor);
       else cursor = cursor.nextElementSibling;
     }
-    if (restoreFocus || lostFocus) {
+    if ((restoreFocus || lostFocus) && document.activeElement !== (restoreFocus || summary)) {
       (restoreFocus || summary).focus({ preventScroll: true });
     }
     row._collabRuns = candidate._collabRuns;
+    row._hasActivityDispatches = candidate._hasActivityDispatches;
     row._renderSignature = candidate._renderSignature;
+  }
+
+  function formatSuperMasterBatchLabel(run, index) {
+    return `第 ${index + 1} 批${run.createdAt ? ` · ${String(run.createdAt).replace('T', ' ').slice(0, 19)}` : ''}`;
   }
 
   function buildSuperMasterRunBatch(run, index) {
     const body = document.createElement('div');
     body.className = 'sm-collab-body';
+    body._activityRun = run;
     if (run.runId) body.dataset.runId = run.runId;
     const batchLabel = document.createElement('div');
     batchLabel.className = 'sm-collab-batch-label';
-    batchLabel.textContent = `第 ${index + 1} 批${run.createdAt ? ` · ${String(run.createdAt).replace('T', ' ').slice(0, 19)}` : ''}`;
+    batchLabel.textContent = formatSuperMasterBatchLabel(run, index);
     body.appendChild(batchLabel);
 
     const unavailable = Array.isArray(run.unavailableSources) ? run.unavailableSources : [];
@@ -10591,7 +10744,8 @@
         nameEl.textContent = item.displayName || item.hostId || 'Agent';
         head.appendChild(nameEl);
 
-        const st = formatSuperMasterSourceStatus(item.status);
+        const st = isIncompleteSuperMasterReceipt(item)
+          ? { label: '未查到', cls: 'is-warn' } : formatSuperMasterSourceStatus(item.status);
         const badge = document.createElement('span');
         badge.className = `sm-pill ${st.cls}`;
         badge.textContent = st.label;
@@ -10699,7 +10853,12 @@
             : `status:${output.children.length}`;
       row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
       row._renderSignature = row._collabRuns || m ? computeMessagesRenderSignature(row._collabRuns || [m]) : '';
-      restoreMessageDetails(row, row.dataset.renderKey);
+      if (row._collabRuns || row.classList.contains('dispatch-notice-row')) {
+        row._activityTurn = m?.turnId;
+        row._activitySession = m?.sessionId || m?.superMasterRun?.sessionId || state.activeSessionId;
+      } else {
+        restoreMessageDetails(row, row.dataset.renderKey);
+      }
       output.appendChild(row);
     };
     if (state.messagePaging.hasMore) {
@@ -10875,24 +11034,6 @@
       }
     }
 
-    const usedCollabKeys = new Set();
-    const existingCollabKeys = new Map();
-    const collabKeyPrefix = `${state.activeSessionId}:message:collab:`;
-    const openRuns = new Set();
-    const activeCollabControl = document.activeElement;
-    const activeCollabRow = activeCollabControl?.closest('.sm-collab-row');
-    const activeBatch = activeCollabControl?.closest('.sm-collab-body');
-    const focusedRunId = activeCollabRow?.dataset.renderKey.startsWith(collabKeyPrefix)
-      ? activeBatch?.dataset.runId || activeCollabRow._collabRuns[0]?.runId
-      : null;
-    for (const row of els.messages.children) {
-      if (!row._collabRuns || !row.dataset.renderKey.startsWith(collabKeyPrefix)) continue;
-      for (const run of row._collabRuns) {
-        if (!run.runId) continue;
-        existingCollabKeys.set(run.runId, row.dataset.renderKey);
-        if (row.firstElementChild.open) openRuns.add(run.runId);
-      }
-    }
     for (let msgIdx = 0; msgIdx < orderedMessages.length; msgIdx += 1) {
       const m = orderedMessages[msgIdx];
       renderingMessage = m;
@@ -10928,15 +11069,7 @@
         continue;
       }
       if (m._collabRuns) {
-        const runs = m._collabRuns;
-        const row = buildSuperMasterRunCard(runs);
-        const baseKey = collabKeyPrefix + (m.superMasterRun.runId || m.messageId || renderingMessageIndex);
-        row.dataset.renderKey = runs.map((run) => existingCollabKeys.get(run.runId))
-          .find((key) => key && !usedCollabKeys.has(key))
-          || (usedCollabKeys.has(baseKey) ? `${baseKey}:${renderingMessageIndex}` : baseKey);
-        usedCollabKeys.add(row.dataset.renderKey);
-        appendRow(row);
-        if (runs.some((run) => openRuns.has(run.runId))) row.firstElementChild.open = true;
+        appendRow(buildSuperMasterRunCard(m._collabRuns));
         continue;
       }
       const rawContentTrimmed = typeof m.content === 'string' ? m.content.trim() : '';
@@ -10968,6 +11101,7 @@
         const statusVal = presentation.status;
         const noticeRow = document.createElement('div');
         noticeRow.className = 'dispatch-notice-row';
+        noticeRow._dispatchPresentation = presentation;
         if (m.messageId) noticeRow.dataset.messageId = m.messageId;
         const card = document.createElement('div');
         card.className = 'dispatch-notice-card';
@@ -10981,12 +11115,10 @@
         const ownershipBadge = document.createElement('span');
         applyWorkOrderNoticeOwnership(ownershipBadge, presentation.ownership);
         badges.appendChild(ownershipBadge);
-        card.appendChild(badges);
-
         const text = document.createElement('span');
         text.className = 'dispatch-notice-text';
         text.textContent = presentation.text;
-        card.appendChild(text);
+        card.append(text, badges);
 
         const jumpBtn = document.createElement('button');
         jumpBtn.type = 'button';
@@ -11449,13 +11581,7 @@
       });
       appendRow(latest);
     }
-    const reused = reconcileMessageRows(els.messages, output);
-    if (focusedRunId && document.activeElement !== activeCollabControl) {
-      const batch = Array.from(els.messages.querySelectorAll('.sm-collab-body'))
-        .find((item) => item.dataset.runId === focusedRunId);
-      const link = findSuperMasterBatchFocus(activeBatch, batch, activeCollabControl);
-      (link || batch?.parentElement.querySelector('summary'))?.focus({ preventScroll: true });
-    }
+    const reused = reconcileTimelineActivities(els.messages, output);
     for (const entry of userTurnEntries) entry.el = reused.get(entry.el) || entry.el;
     state.isProgrammaticScroll = true;
     const jumpedToTarget = maybeScrollToPendingTurn();
@@ -11743,6 +11869,8 @@
       }
     }
     if (!targetEl) return false;
+    const activity = targetEl.closest('.sm-collab-card');
+    if (activity) activity.open = true;
     state.autoScrollPinned = false;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     targetEl.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
@@ -15004,7 +15132,7 @@
           state.messages[index] = update;
           const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
           const reparent = existing.turnId !== update.turnId || existing.superMasterRun.turnId !== update.superMasterRun.turnId;
-          if (row && !reparent && !hasActiveSelectionInMessages()) {
+          if (row && !row._hasActivityDispatches && !reparent && !hasActiveSelectionInMessages()) {
             const runs = row._collabRuns.map((batch) => batch.runId === run.runId ? update.superMasterRun : batch);
             const candidate = buildSuperMasterRunCard(runs);
             candidate.firstElementChild.open = row.firstElementChild.open;
@@ -15588,12 +15716,14 @@
       const top = els.messages.getBoundingClientRect().top;
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
-      const anchorBatch = anchor?.firstElementChild?.open && Array.from(anchor.querySelectorAll('.sm-collab-body[data-run-id]'))
-        .find((batch) => {
-          const bounds = batch.getBoundingClientRect();
+      const anchorEntry = anchor?.firstElementChild?.open && Array.from(anchor.firstElementChild.children).slice(2)
+        .find((entry) => {
+          const bounds = entry.getBoundingClientRect();
           return bounds.top <= top && bounds.bottom > top;
         });
-      const offset = (anchorBatch || anchor)?.getBoundingClientRect().top;
+      const activityKey = anchorEntry || anchor?.matches('.dispatch-notice-row')
+        ? activityEntryKey(anchorEntry || anchor) : null;
+      const offset = (anchorEntry || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
       const incoming = data.messages || [];
@@ -15607,9 +15737,10 @@
       renderMessages();
       const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
         .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      const restoredBatch = anchorBatch && Array.from(els.messages.querySelectorAll('.sm-collab-body[data-run-id]'))
-        .find((batch) => batch.dataset.runId === anchorBatch.dataset.runId && batch.parentElement.open);
-      const target = restoredBatch || (anchorBatch ? null : restored);
+      const restoredEntry = activityKey && Array.from(els.messages.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
+        .find((entry) => activityEntryKey(entry) === activityKey);
+      const group = restoredEntry && restoredEntry.closest('.sm-collab-card');
+      const target = (group && !group.open ? group : restoredEntry) || (anchorEntry ? null : restored);
       els.messages.scrollTop = target
         ? els.messages.scrollTop + target.getBoundingClientRect().top - offset
         : previousTop + els.messages.scrollHeight - previousHeight;

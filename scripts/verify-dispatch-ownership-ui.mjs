@@ -31,31 +31,25 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
       [{ status: 'failed', verificationStatus: 'escalated', bucket: 'completed_digest', humanResolvedAt: 'resolved' }, '已归档'],
       [{ status: 'running', verificationStatus: 'escalated', bucket: 'in_flight' }, '系统自动推进中'],
     ];
+    const separate = (messages) => messages.flatMap((message, index) => index
+      ? [{ role: 'assistant', messageId: 'separator-' + index, content: 'Between notices' }, message]
+      : [message]);
     let checks = 0;
     state.sessions = [...previous.sessions, { sessionId, kind: 'room', participants: [] }];
     state.activeSessionId = sessionId;
-    state.messages = cases.map(([fields], index) => ({
-      role: 'system', messageId: 'ownership-' + index,
-      dispatchMeta: { workOrderId: 'ownership-' + index,
-        kind: index % 2 ? 'work_order_summary' : 'work_order',
-        title: '<script>unsafe</script> ' + 'Long task title without separators'.repeat(8),
-        status: fields.status,
-        ...(index % 2 ? { summary: fields } : fields),
-      },
-    }));
     try {
       document.querySelectorAll('.modal-backdrop').forEach((el) => el.classList.add('hidden'));
       document.querySelector('.sidebar').classList.remove('open');
       for (const adapter of ['dsh', 'copilot-cli']) {
         state.hosts[0].adapterType = adapter;
         state.roomWorkOrders.delete(sessionId);
-        state.messages = cases.map(([fields], index) => ({
+        state.messages = separate(cases.map(([fields], index) => ({
           role: 'system', messageId: 'ownership-' + index,
           dispatchMeta: { workOrderId: 'ownership-' + index,
             kind: index % 2 ? 'work_order_summary' : 'work_order',
             title: '<script>unsafe</script> ' + 'Long task title without separators'.repeat(8),
             status: fields.status, ...(index % 2 ? { summary: fields } : fields) },
-        }));
+        })));
         for (const theme of ['tech', 'business', 'playful']) {
           document.documentElement.dataset.theme = theme;
           renderMessages();
@@ -73,6 +67,10 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
               check(box.left >= 0 && box.right <= innerWidth, 'notice fits viewport');
             }
             check(!row.querySelector('script'), 'metadata remains text');
+            const card = row.querySelector('.dispatch-notice-card');
+            check(!row.closest('details') && card.firstElementChild.matches('.dispatch-notice-text')
+              && getComputedStyle(card).borderTopLeftRadius !== '999px'
+              && Math.abs(card.clientWidth - row.clientWidth) <= 2, 'standalone notice is compact and full width');
             const quote = row.querySelector('[aria-label="引用该派单"]');
             check(quote && quote.parentElement.classList.contains('dispatch-notice-actions'), 'quote next to jump');
             check(row.dataset.messageId === 'ownership-' + index, 'notice message anchor');
@@ -116,13 +114,13 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
             'quote click reads realtime status');
           checks++;
         });
-        state.messages = [
+        state.messages = separate([
           { role: 'system', messageId: 'meta-notice', workOrderMeta: {
             workOrderId: 'meta-order', title: 'Legacy work order', status: 'blocked', targetHostIds: ['executor'] } },
           { role: 'system', messageId: 'session-notice', dispatchMeta: {
             sessionId: 'execution', hostId: 'executor', workspaceTitle: 'Workspace' } },
           { role: 'system', dispatchMeta: { sessionId: 'execution', hostId: 'executor' } },
-        ];
+        ]);
         renderMessages();
         for (const id of ['meta-notice', 'session-notice']) {
           const row = document.querySelector('.dispatch-notice-row[data-message-id="' + id + '"]');
@@ -142,6 +140,67 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
         checks++;
         state.roomWorkOrders.delete(sessionId);
       }
+      const first = { role: 'system', messageId: 'group-first', workOrderMeta: {
+        workOrderId: 'group-first', title: 'First dispatch', status: 'running' } };
+      const second = { role: 'system', messageId: 'group-second', dispatchMeta: {
+        workOrderId: 'group-second', title: 'Second dispatch', status: 'blocked' } };
+      const third = { role: 'system', messageId: 'group-third', dispatchMeta: {
+        workOrderId: 'group-third', title: 'Third dispatch', status: 'failed', verificationStatus: 'escalated' } };
+      const run = { runId: 'group-check', status: 'completed', checkedCount: 2, okCount: 2,
+        results: [{ hostId: 'missing', status: 'ok', answer: '未查到：缺工具，无法核查。' },
+          { hostId: 'found', status: 'ok', answer: '已核实。' }],
+        relatedWorkOrders: [{ roomId: 'fixture-group' }] };
+      const reply = { role: 'assistant', messageId: 'group-reply', content: 'Between activity groups' };
+      const last = { ...first, messageId: 'group-last', workOrderMeta: { ...first.workOrderMeta, workOrderId: 'group-last' } };
+      const receipt = { role: 'system', messageId: 'smrun_group-check', superMasterRun: run };
+      for (const theme of ['tech', 'business', 'playful']) {
+        state.messages = [first, receipt, second, third, reply, last];
+        document.documentElement.dataset.theme = theme;
+        renderMessages();
+        const group = document.querySelector('.sm-collab-card');
+        const summary = group?.querySelector('summary');
+        check(group && !group.open && /协查 1 批.*派单 3 条/.test(summary.textContent), 'mixed group starts collapsed');
+        check(group.parentElement.nextElementSibling?.dataset.messageId === 'group-reply'
+          && !document.querySelector('[data-message-id="group-last"]').closest('details'), 'a reply stays between activities');
+        check(['需你介入', '阻塞', '失败', '未查全'].every((label) => summary.textContent.includes(label)),
+          'collapsed header exposes every actionable state');
+        check(group.clientHeight <= summary.offsetHeight + 1, 'collapsed contents occupy no timeline space');
+        summary.click();
+        const rows = [...group.querySelectorAll('.dispatch-notice-row, .sm-collab-body')];
+        check(rows.map((row) => row.dataset.messageId || row.dataset.runId).join(',') ===
+          'group-first,group-check,group-second,group-third', 'expansion preserves timeline order');
+        const missing = group.querySelector('[data-host-id="missing"]');
+        check(missing.querySelector('.sm-pill.is-warn') && missing.textContent.includes('缺工具')
+          && !summary.textContent.includes('全部已回执'), 'negative receipt remains readable, not green');
+        check(group.querySelector('[data-host-id="found"] .sm-pill.is-ok'), 'positive receipt stays green');
+        for (const el of [group, summary, ...rows]) {
+          const box = el.getBoundingClientRect();
+          check(box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1, 'group fits ' + theme);
+        }
+        rows[2].querySelector('[aria-label="引用该派单"]').click();
+        group.open = false;
+        document.querySelector('.reply-quote-main').click();
+        check(group.open && rows[2].classList.contains('is-jump-highlight')
+          && state.pendingReplyTo.messageId === 'group-second', 'quote jump opens and highlights the correct dispatch');
+        const focus = group.querySelector('.sm-jump-btn');
+        focus.focus();
+        handleHubEvent({ type: 'room.work_order', sessionId, payload: { workOrder: {
+          workOrderId: 'group-first', status: 'failed', verificationStatus: 'escalated', updatedAt: new Date().toISOString(),
+        } } });
+        check(document.activeElement === focus && /需你介入[^·]*2/.test(summary.textContent),
+          'realtime ownership refresh updates the visible count without moving focus');
+        handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: {
+          ...run, completedAt: new Date().toISOString(), checkedCount: 3,
+          results: [...run.results, { hostId: 'failure', status: 'forbidden' }],
+        } } });
+        const currentFocus = group.querySelector('.sm-jump-btn');
+        check(group.open && document.activeElement === currentFocus && rows[2].isConnected
+          && rows[2].classList.contains('is-jump-highlight')
+          && summary.textContent.includes('核查异常'), 'late receipt preserves focus and dispatch while exposing the new error');
+        state.roomWorkOrders.delete(sessionId);
+        group.open = false;
+        checks++;
+      }
     } finally {
       state.roomWorkOrders.delete(sessionId);
       state.activeSessionId = previous.sessionId;
@@ -156,6 +215,6 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
     }
     return checks;
   })()`);
-  assert.equal(count, 118, `${viewport}px: 17 ownership states, realtime transitions and all quote variants / three themes / both adapters`);
-  console.log(`[verify-dispatch-ownership-ui] ${viewport}px: ownership badges, metadata fallback, human warnings, realtime transitions and three-theme containment passed.`);
+  assert.equal(count, 121, `${viewport}px: standalone and grouped dispatches, ownership, realtime and quote jumps`);
+  console.log(`[verify-dispatch-ownership-ui] ${viewport}px: standalone/mixed notices, exposed warnings, quote jumps, realtime focus and three-theme containment passed.`);
 }
