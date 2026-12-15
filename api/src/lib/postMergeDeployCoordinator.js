@@ -1,0 +1,265 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { mergedReleaseFields } = require('./liveE2e');
+const { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE: SOURCE, createPostMergeDeployReader, sha } = require('./postMergeDeployEvidence');
+
+const BATCH_QUIET_MS = 120_000;
+const BATCH_MAX_WAIT_MS = 300_000;
+const BATCH_LIMIT = 24;
+const key = (ref) => `${ref.roomId}:${ref.workOrderId}:${ref.mergeCommitSha}`;
+const covers = (status) => status === 'identical' || status === 'ahead';
+const refTime = (ref) => Date.parse(ref.mergedAt);
+const orderOfRefs = (a, b) => refTime(a) - refTime(b) || a.prNumber - b.prNumber || key(a).localeCompare(key(b));
+
+function mergeRef(order) {
+  const merge = order?.mergeState;
+  const receipt = order?.releaseStatus?.merged;
+  const target = order?.goalGate?.dod?.deploymentTarget;
+  if (!order || order.stoppedAt || order.verificationStatus === 'stopped'
+    || (target && target !== PRODUCTION_TARGET)
+    || merge?.repo !== SOURCE_REPO || merge.status !== 'merged' || merge.reviewerVerified !== true
+    || !sha(merge.mergeCommitSha) || !sha(merge.headSha) || merge.reviewedHeadSha !== merge.headSha
+    || !Number.isSafeInteger(merge.prNumber) || merge.prNumber < 1 || !Number.isFinite(Date.parse(merge.mergedAt))
+    || receipt?.status !== 'confirmed' || receipt.sha !== merge.mergeCommitSha || receipt.prNumber !== merge.prNumber) return null;
+  return {
+    roomId: order.roomId, workOrderId: order.workOrderId, prNumber: merge.prNumber,
+    headSha: merge.headSha, mergeCommitSha: merge.mergeCommitSha, mergedAt: merge.mergedAt,
+  };
+}
+
+function needsPostMergeReconciliation(order) {
+  const ref = mergeRef(order);
+  if (!ref) return false;
+  const { deployed, hostUpdated } = order.releaseStatus;
+  if (deployed?.mergeCommitSha === ref.mergeCommitSha && deployed.note === 'merge_not_on_production_main') return false;
+  return deployed?.status !== 'confirmed' || !['confirmed', 'not_applicable'].includes(hostUpdated?.status);
+}
+
+function currentBatch(order, ref) {
+  const batch = order.releaseStatus.deploymentBatch;
+  return batch?.mergeCommitSha === ref.mergeCommitSha ? batch : null;
+}
+
+async function publishBatch(store, slot, signal) {
+  const batch = slot.value;
+  for (const ref of batch.members) {
+    signal?.throwIfAborted();
+    await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => {
+      signal?.throwIfAborted();
+      if (!isDeepStrictEqual(mergeRef(latest), ref) || currentBatch(latest, ref)) return { abort: true };
+      return { patch: { releaseStatus: { ...latest.releaseStatus, deploymentBatch: {
+        batchId: batch.batchId, targetSha: batch.targetSha, mergeCommitSha: ref.mergeCommitSha,
+        sealedAt: batch.sealedAt, channel: 'scheduled',
+      } } } };
+    });
+  }
+  signal?.throwIfAborted();
+  await store.savePostMergeDeployBatch(slot.etag, { ...batch, status: 'published' });
+}
+
+async function collectBatch(store, orders, reader, nowMs, signal) {
+  for (let retry = 0; retry < 4; retry += 1) {
+    signal?.throwIfAborted();
+    const slot = await store.getPostMergeDeployBatch();
+    if (slot?.value.status === 'sealed') {
+      await publishBatch(store, slot, signal);
+      return;
+    }
+    const open = slot?.value.status === 'collecting' ? slot.value : null;
+    const members = new Map((open?.members || []).map((ref) => [key(ref), ref]));
+    const additions = orders.map(mergeRef).sort(orderOfRefs)
+      .filter((ref) => !members.has(key(ref))).slice(0, BATCH_LIMIT - members.size);
+    await Promise.all(additions.map(async (ref) => {
+      const latest = await store.getWorkOrder(ref.roomId, ref.workOrderId);
+      if (isDeepStrictEqual(mergeRef(latest), ref) && !currentBatch(latest, ref)
+        && latest.releaseStatus.deployed?.status !== 'confirmed') members.set(key(ref), ref);
+    }));
+    if (!members.size) return;
+    const added = members.size !== (open?.members.length || 0);
+    const from = open?.openedAtMs ?? nowMs;
+    const quietUntilMs = added ? Math.min(nowMs + BATCH_QUIET_MS, from + BATCH_MAX_WAIT_MS) : open.quietUntilMs;
+    const refs = [...members.values()].sort(orderOfRefs);
+    if (added) {
+      signal?.throwIfAborted();
+      if (await store.savePostMergeDeployBatch(slot?.etag, {
+        status: 'collecting', openedAtMs: from, quietUntilMs, members: refs,
+      })) return;
+      continue;
+    }
+    if (nowMs < quietUntilMs) return;
+
+    // Verify the target and membership before committing the only batch claim.
+    const active = (await Promise.all(refs.map(async (ref) => {
+      const latest = await store.getWorkOrder(ref.roomId, ref.workOrderId);
+      return isDeepStrictEqual(mergeRef(latest), ref) && !currentBatch(latest, ref)
+        && latest.releaseStatus.deployed?.status !== 'confirmed' ? ref : null;
+    }))).filter(Boolean);
+    const checks = await Promise.all(active.map((ref) => reader.merge(ref)));
+    const candidates = active.filter((_, i) => checks[i].status === 'verified');
+    const pending = active.filter((_, i) => checks[i].status === 'unknown');
+    if (!candidates.length && pending.length === refs.length) return;
+    let target = candidates.at(-1);
+    if (target) {
+      // GitHub timestamps have second precision. PR numbers are not merge order.
+      const relations = await Promise.all(candidates.map((ref) => reader.compare(ref.mergeCommitSha, target.mergeCommitSha)));
+      if (relations.includes(null) || relations.includes('diverged')) return;
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (relations[i] !== 'behind') continue;
+        const relative = await reader.compare(target.mergeCommitSha, candidates[i].mergeCommitSha);
+        if (relative === 'ahead') target = candidates[i];
+        else if (!['behind', 'identical'].includes(relative)) return;
+      }
+    }
+    signal?.throwIfAborted();
+    if (!target) {
+      if (await store.savePostMergeDeployBatch(slot.etag, pending.length
+        ? { ...open, members: pending } : { status: 'published' })) return;
+      continue;
+    }
+    const batch = {
+      status: 'sealed',
+      batchId: `deploy-${createHash('sha256').update(JSON.stringify(candidates)).digest('hex').slice(0, 32)}`,
+      targetSha: target.mergeCommitSha,
+      workOrderIds: candidates.map((ref) => ref.workOrderId),
+      members: candidates,
+      sealedAt: new Date(nowMs).toISOString(),
+    };
+    if (await store.savePostMergeDeployBatch(slot.etag, batch)) {
+      const saved = await store.getPostMergeDeployBatch();
+      if (saved?.value.status === 'sealed' && saved.value.batchId === batch.batchId) {
+        await publishBatch(store, saved, signal);
+      }
+      return;
+    }
+  }
+  console.warn('[post-merge] Concurrent deploy batch update; retrying on the next sweep.');
+}
+
+async function deploymentStatus(reader, ref) {
+  const live = await reader.liveDeployment();
+  const relation = live ? await reader.compare(ref.mergeCommitSha, live.sha) : null;
+  if (covers(relation)) {
+    return { status: 'confirmed', source: SOURCE, mergeCommitSha: ref.mergeCommitSha,
+      comparison: relation, ...live };
+  }
+  const run = await reader.deployRun();
+  if (run.status === 'failed' && covers(await reader.compare(ref.mergeCommitSha, run.sha))) {
+    return { status: 'failed', source: SOURCE, mergeCommitSha: ref.mergeCommitSha,
+      sha: run.sha, runUrl: run.runUrl, note: 'production_upload_failed' };
+  }
+  const note = run.status === 'in_progress' ? 'production_deployment_in_progress'
+    : !live ? 'production_manifest_unavailable'
+      : !relation ? 'deployment_ancestry_unavailable' : 'live_version_does_not_contain_merge';
+  return {
+    status: run.status === 'in_progress' || relation ? 'unconfirmed' : 'inconclusive',
+    source: SOURCE, mergeCommitSha: ref.mergeCommitSha, ...(live ? { sha: live.sha } : {}), note,
+  };
+}
+
+function hostStatus(order, targets, hosts, nodes, nowMs, mergedAt) {
+  if (!targets) return { status: 'unconfirmed', note: 'adapter_scope_unavailable' };
+  if (!Object.keys(targets).length) return { status: 'not_applicable', note: 'no_adapter_changes' };
+  const heartbeats = new Map(hosts.map((host) => [host.hostId, host]));
+  const directory = new Map(nodes.map((node) => [node.agentId, node]));
+  const targetHostIds = order.goalGate?.dod?.hostRollout?.targetHostIds || {};
+  const observations = [];
+  let unknownScope = false;
+  for (const [adapter, targetVersion] of Object.entries(targets)) {
+    const explicit = targetHostIds[adapter];
+    const eligible = (id) => directory.get(id)?.enabled !== false;
+    const fresh = (host) => {
+      const lastSeen = Date.parse(host?.lastSeenAt);
+      return host?.status !== 'offline' && lastSeen <= nowMs && lastSeen > nowMs - HOST_ONLINE_TTL_MS;
+    };
+    const ids = new Set(explicit?.length ? explicit : [
+      ...hosts.filter((host) => host.adapterType === adapter && eligible(host.hostId) && fresh(host)).map((host) => host.hostId),
+      ...nodes.filter((node) => node.adapterType === adapter && eligible(node.agentId)).map((node) => node.agentId),
+      ...(order.releaseStatus.hostUpdated?.hosts || [])
+        .filter((host) => host.adapter === adapter && eligible(host.hostId)).map((host) => host.hostId),
+    ]);
+    if (!ids.size || !targetVersion) unknownScope = true;
+    for (const hostId of [...ids].sort()) {
+      const host = heartbeats.get(hostId);
+      const online = eligible(hostId) && host?.adapterType === adapter && fresh(host) && Date.parse(host.lastSeenAt) >= mergedAt;
+      const actual = online ? host.version || '' : '';
+      observations.push({ hostId, adapter, targetVersion, version: actual, status: !targetVersion ? 'target_version_unavailable'
+        : !online ? 'offline_or_stale' : actual === targetVersion ? 'confirmed' : actual ? 'version_mismatch' : 'version_unavailable' });
+    }
+  }
+  const exact = observations.filter((item) => item.status === 'confirmed').length;
+  const confirmed = !unknownScope && exact > 0 && exact === observations.length;
+  return { status: confirmed ? 'confirmed' : exact ? 'partial' : 'unconfirmed', targets, hosts: observations,
+    ...(confirmed ? {} : { note: unknownScope ? 'adapter_targets_unconfirmed' : 'hosts_not_converged' }) };
+}
+
+function updateStage(previous, observed, nowMs) {
+  const { verifiedAt, ...old } = previous || {};
+  if (isDeepStrictEqual(old, observed)) return previous;
+  return { ...observed, verifiedAt: new Date(nowMs).toISOString() };
+}
+
+async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal) {
+  const ref = mergeRef(order);
+  const release = order.releaseStatus;
+  const merge = await reader.merge(ref);
+  let deployed;
+  let hostUpdated;
+  if (merge.status === 'verified') {
+    const [deployment, targets] = await Promise.all([
+      release.deployed?.status === 'confirmed' ? null : deploymentStatus(reader, ref),
+      ['confirmed', 'not_applicable'].includes(release.hostUpdated?.status) ? null : reader.hostTargets(ref, merge),
+    ]);
+    deployed = deployment;
+    if (!['confirmed', 'not_applicable'].includes(release.hostUpdated?.status)) {
+      const { hosts, nodes } = targets && Object.keys(targets).length ? await getDirectory() : { hosts: [], nodes: [] };
+      hostUpdated = hostStatus(order, targets, hosts, nodes, nowMs, refTime(ref));
+    }
+  } else {
+    deployed = { status: 'inconclusive', source: SOURCE, mergeCommitSha: ref.mergeCommitSha,
+      note: merge.status === 'outside_main' ? 'merge_not_on_production_main' : 'github_merge_evidence_unavailable' };
+  }
+  signal?.throwIfAborted();
+  await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => {
+    signal?.throwIfAborted();
+    if (!isDeepStrictEqual(mergeRef(latest), ref) || !isDeepStrictEqual(latest.goalGate?.dod?.hostRollout, order.goalGate?.dod?.hostRollout)) {
+      return { abort: true };
+    }
+    const current = latest.releaseStatus;
+    const next = { ...current };
+    if (deployed && (deployed.status !== 'confirmed' || currentBatch(latest, ref)) && current.deployed?.status !== 'confirmed'
+      && !(Date.parse(current.deployed?.verifiedAt) > nowMs)) {
+      next.deployed = updateStage(current.deployed, deployed, nowMs);
+      if (deployed.status === 'confirmed') {
+        Object.assign(next, mergedReleaseFields(current.probeTrack), { stage: 'deployed', deployedCommit: deployed.sha });
+      }
+    }
+    if (hostUpdated && !['confirmed', 'not_applicable'].includes(current.hostUpdated?.status)
+      && !(Date.parse(current.hostUpdated?.verifiedAt) > nowMs)) next.hostUpdated = updateStage(current.hostUpdated, hostUpdated, nowMs);
+    return isDeepStrictEqual(current, next) ? { abort: true } : { patch: { releaseStatus: next } };
+  });
+}
+
+async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now(), signal, reader, hosts, nodes }) {
+  reader ||= createPostMergeDeployReader({ signal, nowMs });
+  if (!reader.enabled) return;
+  orders = orders.filter(needsPostMergeReconciliation);
+  if (!orders.length) return;
+  const waiting = orders.filter((order) => {
+    const ref = mergeRef(order);
+    return order.releaseStatus.deployed?.status !== 'confirmed' && !currentBatch(order, ref);
+  });
+  await collectBatch(store, waiting, reader, nowMs, signal);
+  let directory;
+  const getDirectory = () => directory ||= Promise.all([hosts || store.listHosts(), nodes || store.listAgentNodes()])
+    .then(([hosts, nodes]) => ({ hosts, nodes }));
+  // Use small groups so the sweep's deadline bounds fanout on large ledgers.
+  for (let i = 0; i < orders.length; i += 6) {
+    signal?.throwIfAborted();
+    await Promise.all(orders.slice(i, i + 6).map((order) => reconcileOrder(store, order, reader, getDirectory, nowMs, signal)));
+  }
+}
+
+module.exports = { SOURCE, BATCH_QUIET_MS, needsPostMergeReconciliation, runPostMergeDeployCoordinator };

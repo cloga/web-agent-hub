@@ -7,6 +7,8 @@ const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { projectLiveRelease } = require('../src/lib/liveE2e');
 const { normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
+const { BATCH_QUIET_MS, runPostMergeDeployCoordinator } = require('../src/lib/postMergeDeployCoordinator');
+const { SOURCE_REPO, createPostMergeDeployReader } = require('../src/lib/postMergeDeployEvidence');
 const {
   computeScenarioDigest,
   verifyScenarioIntegrity,
@@ -153,6 +155,8 @@ function makeReq(roomId, workOrderId, { headers = {}, body = {} } = {}) {
 }
 
 function buildVerifiedMergedWorkOrder({
+  repo = REPO,
+  prNumber = PR_NUMBER,
   roomId = 'room-1',
   workOrderId = 'wo-131',
   riskTier = 'L2',
@@ -167,11 +171,11 @@ function buildVerifiedMergedWorkOrder({
   prHeadSha = PR_HEAD_SHA,
   mergeCommitSha = MERGE_SHA,
 } = {}) {
-  const prUrl = `https://github.com/${REPO}/pull/${PR_NUMBER}`;
+  const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
   const prReady = {
     state: 'pr_ready',
-    repo: REPO,
-    prNumber: PR_NUMBER,
+    repo,
+    prNumber,
     prUrl,
     headSha: prHeadSha,
     riskTier,
@@ -195,8 +199,8 @@ function buildVerifiedMergedWorkOrder({
     nodes: {
       'copilot-host-1': { hostId: 'copilot-host-1', execSessionId: 'exec-session-1', status: 'completed' },
     },
-    projectRepo: { repo: REPO },
-    configSnapshot: { projectRepo: { repo: REPO } },
+    projectRepo: { repo },
+    configSnapshot: { projectRepo: { repo } },
     verificationStrategy: 'hub_unified_premerge',
     verificationRunId: 'sm_verify_wo_131_r1',
     verificationStatus: pendingHumanApproval ? 'escalated' : 'verified',
@@ -211,8 +215,8 @@ function buildVerifiedMergedWorkOrder({
       prReady,
       githubVerification: {
         status: ciComplete ? 'passed' : 'blocked',
-        repo: REPO,
-        prNumber: PR_NUMBER,
+        repo,
+        prNumber,
         headSha: prHeadSha,
         runId: 8801,
         docsTestsOnly,
@@ -238,8 +242,8 @@ function buildVerifiedMergedWorkOrder({
       }],
     mergeState: merged
       ? {
-        repo: REPO,
-        prNumber: PR_NUMBER,
+        repo,
+        prNumber,
         prUrl,
         headSha: prHeadSha,
         riskTier,
@@ -253,8 +257,8 @@ function buildVerifiedMergedWorkOrder({
         ...(approvedHeadSha ? { approvedHeadSha } : {}),
       }
       : {
-        repo: REPO,
-        prNumber: PR_NUMBER,
+        repo,
+        prNumber,
         prUrl,
         headSha: prHeadSha,
         riskTier,
@@ -266,7 +270,7 @@ function buildVerifiedMergedWorkOrder({
       },
     ...(merged ? {
       releaseStatus: {
-        merged: { status: 'confirmed', prNumber: PR_NUMBER, sha: mergeCommitSha, verifiedAt: isoAt(0) },
+        merged: { status: 'confirmed', prNumber, sha: mergeCommitSha, verifiedAt: isoAt(0) },
         stage: 'merged',
         deployedCommit: '',
         liveVerified: false,
@@ -279,6 +283,205 @@ function buildVerifiedMergedWorkOrder({
     updatedAt: isoAt(0),
   };
 }
+
+function coordinatorReader(overrides = {}) {
+  return {
+    enabled: true,
+    merge: async () => ({ status: 'verified' }),
+    compare: async (base, head) => base === head ? 'identical' : base < head ? 'ahead' : 'behind',
+    hostTargets: async () => ({}),
+    liveDeployment: async () => null,
+    deployRun: async () => ({ status: 'unavailable' }),
+    ...overrides,
+  };
+}
+
+function productionManifest(sha) {
+  return { sha, version: '0.2.104', sha256: DEPLOY_MANIFEST_SHA256,
+    manifestUrl: 'https://ai.cloga.cc/releases/copilot-worker/manifest.json' };
+}
+
+for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure', createAzureStore]]) {
+  test(`${name}: simultaneous sweeps persist one batch for consecutive merges and confirm exact/ancestor coverage`, async () => {
+    const store = createStore();
+    const orders = Array.from({ length: 5 }, (_, index) => buildVerifiedMergedWorkOrder({
+      repo: SOURCE_REPO, roomId: `room-${index % 2}`, workOrderId: `wo-${index}`, prNumber: 200 - index,
+      mergeCommitSha: String(index + 2).repeat(40),
+    }));
+    let live = productionManifest('1'.repeat(40));
+    const reader = coordinatorReader({ liveDeployment: async () => live });
+    const read = (order) => store.getWorkOrder(order.roomId, order.workOrderId);
+    const tick = async (nowMs, seen = orders) => runPostMergeDeployCoordinator({
+      store, orders: await Promise.all(seen.map(read)), reader, nowMs,
+    });
+    for (const order of orders) await store.createWorkOrder(order.roomId, order);
+    await tick(BASE_TIME, orders.slice(0, 2));
+    await tick(BASE_TIME + 90_000);
+    await tick(BASE_TIME + 90_000 + BATCH_QUIET_MS - 1);
+    const open = await store.getPostMergeDeployBatch();
+    assert.equal(open.value.status, 'collecting');
+    assert.equal(open.value.members.length, 5);
+    assert.equal((await read(orders[0])).releaseStatus.deployed.note, 'live_version_does_not_contain_merge');
+    assert.equal(normalizeReleaseStatus(await read(orders[0])).hostUpdated.status, 'not_applicable');
+    const sealedAt = BASE_TIME + 90_000 + BATCH_QUIET_MS;
+    live = productionManifest(orders[4].mergeState.mergeCommitSha);
+    await Promise.all([tick(sealedAt), tick(sealedAt)]);
+    const sealed = await store.getPostMergeDeployBatch();
+    assert.equal(sealed.value.status, 'published');
+    assert.equal(sealed.value.targetSha, live.sha);
+    assert.deepEqual(sealed.value.workOrderIds.toSorted(), orders.map(({ workOrderId }) => workOrderId).toSorted());
+    assert.equal(await store.savePostMergeDeployBatch(open.etag, { status: 'collecting' }), false);
+    await tick(sealedAt + 60_000);
+    assert.deepEqual(await store.getPostMergeDeployBatch(), sealed);
+    for (const [index, order] of orders.entries()) {
+      const { releaseStatus } = await read(order);
+      assert.equal(releaseStatus.deploymentBatch.batchId, sealed.value.batchId);
+      assert.equal(releaseStatus.stage, 'deployed');
+      assert.equal(releaseStatus.deployedCommit, live.sha);
+      assert.equal(releaseStatus.deployed.comparison, index === 4 ? 'identical' : 'ahead');
+      assert.equal(releaseStatus.liveVerified, false);
+    }
+  });
+
+  test(`${name}: a stalled batch publication resumes with the original claim`, async () => {
+    const store = createStore();
+    const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
+    const { roomId, workOrderId } = order;
+    const read = () => store.getWorkOrder(roomId, workOrderId);
+    const tick = async (nowMs, signal) => runPostMergeDeployCoordinator({
+      store, orders: [await read()], reader: coordinatorReader(), nowMs, signal,
+    });
+    await store.createWorkOrder(roomId, order);
+    await tick(BASE_TIME);
+    const abort = new AbortController();
+    const save = store.savePostMergeDeployBatch.bind(store);
+    store.savePostMergeDeployBatch = async (etag, value) => {
+      const written = await save(etag, value);
+      if (written && value.status === 'sealed') abort.abort();
+      return written;
+    };
+    await assert.rejects(tick(BASE_TIME + BATCH_QUIET_MS, abort.signal), { name: 'AbortError' });
+    const sealed = await store.getPostMergeDeployBatch();
+    assert.equal(sealed.value.status, 'sealed');
+    assert.equal((await read()).releaseStatus.deploymentBatch, undefined);
+    await tick(BASE_TIME + BATCH_QUIET_MS + 60_000);
+    assert.equal((await read()).releaseStatus.deploymentBatch.batchId, sealed.value.batchId);
+    assert.equal((await store.getPostMergeDeployBatch()).value.status, 'published');
+  });
+
+  test(`${name}: unknown, failed and in-flight deploy evidence cannot settle; both adapter versions must converge`, async () => {
+    const store = createStore();
+    const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
+    const { roomId, workOrderId } = order;
+    const read = () => store.getWorkOrder(roomId, workOrderId);
+    let live = null;
+    let run = { status: 'unavailable' };
+    const targets = { dsh: '0.2.100', 'copilot-cli': '0.2.104' };
+    const reader = coordinatorReader({ liveDeployment: async () => live, deployRun: async () => run, hostTargets: async () => targets });
+    const tick = async (seconds, versions) => {
+      const hosts = Object.entries(versions).map(([adapterType, version]) => ({
+        hostId: `${adapterType}-host`, adapterType, version, lastSeenAt: isoAt(seconds - 1),
+      }));
+      await runPostMergeDeployCoordinator({
+        store, orders: [await read()], reader, nowMs: Date.parse(isoAt(seconds)), hosts,
+        nodes: Object.keys(targets).map((adapterType) => ({ agentId: `${adapterType}-host`, adapterType })),
+      });
+      return normalizeReleaseStatus(await read());
+    };
+    await store.createWorkOrder(roomId, order);
+    let release = await tick(10, { dsh: targets.dsh, 'copilot-cli': '0.2.103' });
+    assert.equal(release.deployed.status, 'inconclusive');
+    assert.equal(release.hostUpdated.status, 'partial');
+    assert.deepEqual((await read()).releaseStatus.hostUpdated.hosts.map(({ status }) => status), ['confirmed', 'version_mismatch']);
+    live = productionManifest('1'.repeat(40));
+    run = { status: 'in_progress' };
+    release = await tick(130, { dsh: targets.dsh });
+    assert.equal(release.deployed.status, 'unconfirmed');
+    assert.equal(release.deployed.note, 'production_deployment_in_progress');
+    assert.equal(release.hostUpdated.status, 'partial');
+    run = { status: 'failed', sha: '1'.repeat(40) };
+    release = await tick(190, { dsh: '0.2.101', 'copilot-cli': '0.2.103' });
+    assert.equal(release.deployed.status, 'unconfirmed');
+    assert.equal(release.hostUpdated.status, 'unconfirmed');
+    run = { status: 'failed', sha: MERGE_SHA, runUrl: 'https://github.com/cloga/web-agent-hub-deploy/actions/runs/1/attempts/1' };
+    release = await tick(250, targets);
+    assert.equal(release.deployed.status, 'failed');
+    assert.equal(release.stage, 'merged');
+    assert.equal(release.hostUpdated.status, 'confirmed');
+    live = productionManifest(MERGE_SHA);
+    release = await tick(310, targets);
+    assert.equal(release.deployed.status, 'confirmed');
+    assert.equal(release.stage, 'deployed');
+  });
+}
+
+test('deployment reader verifies the public source, complete adapter diff, and merge ancestry, never the private workflow head', async () => {
+  const ref = { prNumber: 999, headSha: PR_HEAD_SHA, mergeCommitSha: MERGE_SHA };
+  const liveSha = '3'.repeat(40);
+  const baseSha = '8'.repeat(40);
+  const json = (data, options) => Response.json(data, options);
+  const reader = createPostMergeDeployReader({
+    env: { HUB_PUBLIC_URL: 'https://ai.cloga.cc' }, nowMs: BASE_TIME,
+    fetchImpl: async (url, opts) => {
+      const { pathname: path, searchParams } = new URL(url);
+      assert.equal(opts.headers.Authorization, undefined);
+      if (path.endsWith('/manifest.json')) return json({ format: 'web-agent-hub-copilot-worker-manifest-v1',
+        commit: liveSha.slice(0, 12), version: '0.2.104', sha256: DEPLOY_MANIFEST_SHA256 });
+      if (path.endsWith(`/commits/${liveSha.slice(0, 12)}`)) return json({ sha: liveSha });
+      if (path.endsWith(`/commits/${MERGE_SHA}`)) return json({ sha: MERGE_SHA, parents: [{ sha: baseSha }] });
+      if (path.endsWith(`/compare/${MERGE_SHA}...${liveSha}`)) return json({
+        status: 'ahead', base_commit: { sha: MERGE_SHA }, merge_base_commit: { sha: MERGE_SHA },
+      });
+      if (path.endsWith('/pulls/999')) return json({ number: 999, merged: true, merged_at: isoAt(0),
+        state: 'closed', base: { ref: 'main', repo: { full_name: SOURCE_REPO } },
+        merge_commit_sha: MERGE_SHA, head: { sha: PR_HEAD_SHA }, changed_files: 2 });
+      if (path.endsWith('/pulls/999/files')) return json([
+        { status: 'renamed', filename: 'docs/new', previous_filename: 'adapters/shared/retired.mjs' },
+        { status: 'modified', filename: 'api/src/server.js' },
+      ]);
+      if (path.endsWith('/contents/adapters/dsh-plugin/package.json')) return json({ version: searchParams.get('ref') === MERGE_SHA ? '0.2.100' : '0.2.99' });
+      if (path.endsWith('/contents/adapters/copilot-worker/package.json')) return json({ version: '0.2.103' });
+      assert.fail(`Unexpected request: ${path}`);
+    },
+  });
+  const merge = await reader.merge(ref);
+  assert.equal(merge.status, 'verified');
+  assert.deepEqual(await reader.hostTargets(ref, merge), { 'copilot-cli': '', dsh: '0.2.100' });
+  assert.equal((await reader.liveDeployment()).sha, liveSha);
+  assert.equal(await reader.compare(MERGE_SHA, liveSha), 'ahead');
+  assert.deepEqual(await reader.deployRun(), { status: 'unavailable' });
+});
+
+test('private workflow evidence only reports a failed upload if its public SHA is proven', async () => {
+  const deployRepo = 'cloga/web-agent-hub-deploy';
+  for (const [uploadConclusion, publicSha, expected] of [['failure', MERGE_SHA, 'failed'], ['skipped', MERGE_SHA, 'no_failed_upload'], ['failure', '', 'unavailable']]) {
+    const reader = createPostMergeDeployReader({
+      env: { HUB_PUBLIC_URL: 'https://ai.cloga.cc', HUB_GITHUB_PATROL_TOKENS_JSON: JSON.stringify({ [deployRepo]: 'test-read' }) },
+      nowMs: BASE_TIME,
+      fetchImpl: async (url, opts) => {
+        const { hostname, pathname } = new URL(url);
+        if (hostname === 'example.blob.core.windows.net') {
+          assert.equal(opts.headers, undefined);
+          return new Response(`${isoAt(2)} Checked out ${SOURCE_REPO}@${publicSha} with detached HEAD.\n`);
+        }
+        assert.equal(opts.headers.Authorization, 'Bearer test-read');
+        if (pathname.endsWith('/deploy-swa.yml/runs')) return Response.json({ workflow_runs: [{
+          id: 77, run_attempt: 2, head_branch: 'main', path: '.github/workflows/deploy-swa.yml',
+          event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', head_sha: OLD_MERGE_SHA,
+        }] });
+        if (pathname.endsWith('/runs/77/attempts/2/jobs')) return Response.json({ jobs: [{ id: 78, name: 'deploy', steps: [
+          { name: 'Resolve exact public commit', conclusion: 'success', started_at: isoAt(1), completed_at: isoAt(3) },
+          { name: 'Deploy to Azure Static Web Apps', conclusion: uploadConclusion },
+        ] }] });
+        assert.ok(pathname.endsWith('/jobs/78/logs'));
+        return Response.redirect('https://example.blob.core.windows.net/logs/78');
+      },
+    });
+    const result = await reader.deployRun();
+    assert.equal(result.status, expected);
+    assert.equal(result.sha, expected === 'failed' ? MERGE_SHA : undefined);
+  }
+});
 
 async function seedFixture(store, orderOverrides = {}, { dshBusy = false, dshShellVersion = '0.2.24' } = {}) {
   const env = makeEnv();
@@ -342,6 +545,40 @@ function baseScenarioBody(overrides = {}) {
     ...overrides,
   };
 }
+
+test('Goal Gate accepts a batch descendant for deployment, but requires a probe and independent scenario on the actual deployed SHA', async () => {
+  const store = new MemoryStore();
+  const { roomId, workOrderId, ownerHeaders, releaseHeaders, opts } = await seedFixture(store, { repo: SOURCE_REPO, liveTrack: 'api_live' });
+  const request = (headers, body) => makeReq(roomId, workOrderId, { headers, body });
+  const reg = await handleRegisterGoalGate(request(ownerHeaders, {
+    profile: 'cloud_deploy', deploymentTarget: 'production-swa', notApplicableReasons: { host_rollout: 'No runtime adapter changes' },
+  }), opts(1));
+  assert.equal(reg.status, 200);
+  const deployedSha = '3'.repeat(40);
+  for (const seconds of [2, 122]) {
+    await runPostMergeDeployCoordinator({
+      store, orders: [await store.getWorkOrder(roomId, workOrderId)], nowMs: Date.parse(isoAt(seconds)),
+      reader: coordinatorReader({ liveDeployment: async () => productionManifest(deployedSha) }),
+    });
+  }
+  const evaluation = await handleGetGoalGate(request(ownerHeaders), opts(123));
+  assert.equal(evaluation.jsonBody.evaluation.nodes.deployment.status, 'passed');
+  assert.equal(evaluation.jsonBody.evaluation.auditChain.mergeCommitSha, MERGE_SHA);
+  assert.equal(evaluation.jsonBody.evaluation.auditChain.deployedCommitSha, deployedSha);
+  assert.equal(evaluation.jsonBody.evaluation.nodes.deployment_probe.status, 'pending');
+  const probe = { kind: 'deployment_probe', deploymentTarget: 'production-swa',
+    probeTrack: 'api_live', liveVerified: true, probeEvidence: 'Verified production API behavior' };
+  const wrong = await handleRecordEvidence(request(releaseHeaders, {
+    ...probe, receiptId: 'batch-probe-wrong', deployedCommitSha: MERGE_SHA,
+  }), opts(124));
+  assert.equal(wrong.jsonBody.code, 'EVIDENCE_SHA_MISMATCH');
+  const actual = await handleRecordEvidence(request(releaseHeaders, {
+    ...probe, receiptId: 'batch-probe-actual', deployedCommitSha: deployedSha,
+  }), opts(125));
+  assert.equal(actual.status, 200);
+  assert.equal(actual.jsonBody.evaluation.nodes.deployment_probe.status, 'passed');
+  assert.notEqual(actual.jsonBody.evaluation.nodes.independent_scenario.status, 'passed');
+});
 
 test('same target blocks settlement across merge-no-deploy, deploy SHA mismatch, single-adapter rollout, and probe-pass/scenario-fail before settling once', async () => {
   const store = new MemoryStore();

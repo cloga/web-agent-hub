@@ -11,6 +11,7 @@ const { normalizeRepo } = require('./githubAuth');
 const { PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
 const { normalizeHostCapacity } = require('./hostCapacity');
 const { LIVE_E2E_TRACKS, mergedReleaseFields, projectLiveRelease } = require('./liveE2e');
+const { PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE } = require('./postMergeDeployEvidence');
 const { ROLES, sanitizeId } = require('./protocol');
 const { getStore } = require('./store');
 const { normalizeReleaseStatus } = require('./workOrderInbox');
@@ -639,6 +640,27 @@ function recordReceiptIndex(index, receiptId, entry) {
   return next;
 }
 
+function deploymentEvidence(state, ledger, releaseStatus) {
+  const recorded = state.evidence.deployment;
+  if (recorded?.status === 'confirmed' || state.dod?.deploymentTarget !== PRODUCTION_TARGET) return recorded;
+  const observation = releaseStatus?.deployed;
+  if (observation?.source !== POST_MERGE_DEPLOY_SOURCE || observation.mergeCommitSha !== ledger.mergeCommitSha) return recorded;
+  const deployedCommitSha = normalizeFullSha(observation.sha);
+  const deployedAt = normalizeIsoTimestamp(observation.verifiedAt);
+  if (!deployedCommitSha || !deployedAt) return recorded;
+  const coversMerge = observation.comparison === 'identical' && deployedCommitSha === ledger.mergeCommitSha
+    || observation.comparison === 'ahead' && deployedCommitSha !== ledger.mergeCommitSha;
+  if (!(observation.status === 'confirmed' && coversMerge) && observation.status !== 'failed') return recorded;
+  return {
+    status: observation.status, coversMerge, deployedCommitSha, deployedAt, deploymentTarget: PRODUCTION_TARGET,
+    environmentKind: 'authorized_live', version: observation.version, manifestSha256: observation.sha256,
+  };
+}
+
+function deploymentMatchesMerge(dep, ledger) {
+  return Boolean(dep?.status === 'confirmed' && (dep.deployedCommitSha === ledger.mergeCommitSha || dep.coversMerge === true));
+}
+
 function extractLedgerPremergeAndMerge(workOrder = {}) {
   const precheck = isPlainObject(workOrder.verificationPrecheck) ? workOrder.verificationPrecheck : null;
   const prReady = isPlainObject(precheck?.prReady) ? precheck.prReady : null;
@@ -933,7 +955,7 @@ function evaluateDeliveryGoalGate({
 
   // 4. Deployment node
   const deployApplicable = Boolean(dod && dod.profile !== 'merge_only');
-  const dep = state.evidence.deployment;
+  const dep = deploymentEvidence(state, ledger, workOrder?.releaseStatus);
   if (!dod) {
     nodes.deployment = {
       status: 'pending',
@@ -958,13 +980,15 @@ function evaluateDeliveryGoalGate({
       depMissing.push(makeMissing('deployment', 'WAITING_FOR_CONFIRMED_MERGE', 'Deployment verification requires a confirmed merge commit SHA.', 'reconcile_merge_evidence'));
     } else if (!dep) {
       depMissing.push(makeMissing('deployment', 'DEPLOYMENT_NOT_TRIGGERED', `Merge commit ${ledger.mergeCommitSha.slice(0, 12)} is confirmed, but no deployment manifest evidence has been recorded for target "${dod.deploymentTarget}".`, 'wait_for_deploy_manifest'));
+    } else if (dep.status === 'failed') {
+      depMissing.push(makeMissing('deployment', 'PRODUCTION_UPLOAD_FAILED', 'A verified production upload for this merge failed.', 'investigate_failed_deployment'));
     } else if (dep.status !== 'confirmed') {
       depMissing.push(makeMissing('deployment', 'DEPLOYMENT_WORKFLOW_ONLY_NOT_CONFIRMED', `Deployment status is "${dep.status}"; workflow trigger alone is not verified deployment evidence.`, 'wait_for_deploy_manifest'));
     } else {
       if (dep.synthetic === true || dep.environmentKind !== 'authorized_live') {
         depMissing.push(makeMissing('deployment', 'SYNTHETIC_DEPLOYMENT_NOT_LIVE', 'Synthetic or non-live deployment evidence cannot satisfy an authorized live deployment target.', 'record_live_deployment'));
       }
-      if (dep.deployedCommitSha !== ledger.mergeCommitSha) {
+      if (!deploymentMatchesMerge(dep, ledger)) {
         const confusedWithHead = dep.deployedCommitSha === ledger.prHeadSha && ledger.prHeadSha !== ledger.mergeCommitSha;
         depMissing.push(makeMissing(
           'deployment',
@@ -985,13 +1009,13 @@ function evaluateDeliveryGoalGate({
         depMissing.push(makeMissing('deployment', 'DEPLOYMENT_MANIFEST_METADATA_MISSING', 'Deployment evidence must include manifest digest or version.', 'wait_for_deploy_manifest'));
       }
       if (ledger.releaseProjected.stage && ledger.releaseProjected.stage !== 'merged'
-        && ledger.releaseProjected.deployedCommit !== ledger.mergeCommitSha) {
-        depMissing.push(makeMissing('deployment', 'RELEASE_LEDGER_DEPLOY_SHA_MISMATCH', 'workOrder.releaseStatus.deployedCommit does not match confirmed merge commit SHA.', 'reconcile_deploy_sha'));
+        && ledger.releaseProjected.deployedCommit !== dep.deployedCommitSha) {
+        depMissing.push(makeMissing('deployment', 'RELEASE_LEDGER_DEPLOY_SHA_MISMATCH', 'workOrder.releaseStatus.deployedCommit does not match the verified deployment SHA.', 'reconcile_deploy_sha'));
       }
     }
     const failed = depMissing.some((m) => [
       'DEPLOYMENT_SHA_MISMATCH', 'DEPLOYMENT_TARGET_MISMATCH', 'STALE_DEPLOYMENT_TIMESTAMP',
-      'SYNTHETIC_DEPLOYMENT_NOT_LIVE', 'RELEASE_LEDGER_DEPLOY_SHA_MISMATCH',
+      'SYNTHETIC_DEPLOYMENT_NOT_LIVE', 'RELEASE_LEDGER_DEPLOY_SHA_MISMATCH', 'PRODUCTION_UPLOAD_FAILED',
     ].includes(m.code));
     nodes.deployment = {
       status: depMissing.length ? (failed ? 'failed' : 'pending') : 'passed',
@@ -1327,13 +1351,13 @@ function evaluateDeliveryGoalGate({
     if (nodes.deployment.status !== 'passed') {
       probeMissing.push(makeMissing('deployment_probe', 'WAITING_FOR_CONFIRMED_DEPLOYMENT', 'Authorized deployment probe requires confirmed deployment evidence first.', 'wait_for_deploy_manifest'));
     } else if (!probe) {
-      probeMissing.push(makeMissing('deployment_probe', 'DEPLOYMENT_PROBE_MISSING', `Authorized live deployment probe has not been recorded for deployed commit ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_deployment_probe'));
+      probeMissing.push(makeMissing('deployment_probe', 'DEPLOYMENT_PROBE_MISSING', `Authorized live deployment probe has not been recorded for deployed commit ${dep.deployedCommitSha.slice(0, 12)}.`, 'run_deployment_probe'));
     } else {
       if (probe.synthetic === true || probe.environmentKind !== 'authorized_live') {
         probeMissing.push(makeMissing('deployment_probe', 'SYNTHETIC_PROBE_NOT_LIVE', 'Synthetic probe output cannot satisfy an authorized live deployment probe.', 'run_deployment_probe'));
       }
-      if (probe.deployedCommitSha !== ledger.mergeCommitSha) {
-        probeMissing.push(makeMissing('deployment_probe', 'PROBE_SHA_MISMATCH', `Probe commit ${String(probe.deployedCommitSha || '').slice(0, 12)} does not match deployed commit ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_deployment_probe'));
+      if (probe.deployedCommitSha !== dep.deployedCommitSha) {
+        probeMissing.push(makeMissing('deployment_probe', 'PROBE_SHA_MISMATCH', `Probe commit ${String(probe.deployedCommitSha || '').slice(0, 12)} does not match deployed commit ${dep.deployedCommitSha.slice(0, 12)}.`, 'run_deployment_probe'));
       }
       if (dod.deploymentTarget && probe.deploymentTarget !== dod.deploymentTarget) {
         probeMissing.push(makeMissing('deployment_probe', 'PROBE_TARGET_MISMATCH', `Probe target "${probe.deploymentTarget}" does not match deployment target "${dod.deploymentTarget}".`, 'run_deployment_probe'));
@@ -1352,26 +1376,26 @@ function evaluateDeliveryGoalGate({
           workOrderId: workOrder?.workOrderId || '',
           probeHostId: probe.probeHostId,
           probeRunId: probe.probeRunId,
-          mergeCommitSha: ledger.mergeCommitSha,
+          mergeCommitSha: dep.deployedCommitSha,
           deployedAt: dep?.deployedAt || '',
         });
         if (!probe.probeHostId || !probe.probeRunId || !snapshotValid) {
           probeMissing.push(makeMissing(
             'deployment_probe',
             'PROTOCOL_LIVE_PROBE_UNCONFIRMED',
-            `protocol_live probe requires a server-verified post-deploy protocol probe snapshot for ${ledger.mergeCommitSha.slice(0, 12)}.`,
+            `protocol_live probe requires a server-verified post-deploy protocol probe snapshot for ${dep.deployedCommitSha.slice(0, 12)}.`,
             'run_deployment_probe',
           ));
         }
       }
       if (probe.stage === 'live_failed' || probe.liveVerified !== true) {
-        probeMissing.push(makeMissing('deployment_probe', 'DEPLOYMENT_PROBE_FAILED', `Authorized live deployment probe failed on ${ledger.mergeCommitSha.slice(0, 12)}.`, 'investigate_failed_probe'));
+        probeMissing.push(makeMissing('deployment_probe', 'DEPLOYMENT_PROBE_FAILED', `Authorized live deployment probe failed on ${dep.deployedCommitSha.slice(0, 12)}.`, 'investigate_failed_probe'));
       }
       if (!normalizeText(probe.probeEvidence, 1000)) {
         probeMissing.push(makeMissing('deployment_probe', 'DEPLOYMENT_PROBE_EVIDENCE_MISSING', 'Deployment probe must include non-empty verification evidence.', 'run_deployment_probe'));
       }
       if (probeMissing.length === 0 && (ledger.releaseProjected.stage !== 'live_verified'
-        || ledger.releaseProjected.deployedCommit !== ledger.mergeCommitSha
+        || ledger.releaseProjected.deployedCommit !== dep.deployedCommitSha
         || ledger.releaseProjected.liveVerified !== true)) {
         probeMissing.push(makeMissing('deployment_probe', 'RELEASE_LEDGER_PROBE_MISMATCH', 'workOrder.releaseStatus does not confirm live_verified for the deployed commit.', 'run_deployment_probe'));
       }
@@ -1452,8 +1476,9 @@ function evaluateDeliveryGoalGate({
         || scenarioExec.scenarioDigest !== scenario.digest) {
         scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_VERSION_OR_DIGEST_MISMATCH', `Scenario execution does not match active Scenario "${scenario.scenarioId}" v${scenario.version} digest.`, 'run_independent_scenario'));
       }
-      if (scenarioExec.deployedCommitSha !== ledger.mergeCommitSha) {
-        scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_SHA_MISMATCH', `Scenario execution commit ${String(scenarioExec.deployedCommitSha || '').slice(0, 12)} does not match confirmed commit ${ledger.mergeCommitSha.slice(0, 12)}.`, 'run_independent_scenario'));
+      const expectedCommit = dod.profile === 'merge_only' ? ledger.mergeCommitSha : dep.deployedCommitSha;
+      if (scenarioExec.deployedCommitSha !== expectedCommit) {
+        scnMissing.push(makeMissing('independent_scenario', 'SCENARIO_SHA_MISMATCH', `Scenario execution commit ${String(scenarioExec.deployedCommitSha || '').slice(0, 12)} does not match confirmed commit ${expectedCommit.slice(0, 12)}.`, 'run_independent_scenario'));
       }
       if (dod.profile !== 'merge_only') {
         if (dod.deploymentTarget && scenarioExec.deploymentTarget !== dod.deploymentTarget) {
@@ -2610,8 +2635,8 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (isSynthetic || String(body.environmentKind || 'authorized_live').trim() !== 'authorized_live') {
         return persistRejected(409, 'SYNTHETIC_EVIDENCE_NOT_LIVE', 'Synthetic probe result cannot satisfy authorized live deployment probe.', { recordSynthetic: isSynthetic });
       }
-      const dep = gate.evidence.deployment;
-      if (!dep || dep.status !== 'confirmed' || dep.deployedCommitSha !== ledger.mergeCommitSha) {
+      const dep = deploymentEvidence(gate, ledger, latest.releaseStatus);
+      if (!deploymentMatchesMerge(dep, ledger)) {
         return persistRejected(409, 'DEPLOYMENT_NOT_CONFIRMED', 'Confirmed deployment matching merge commit is required before recording a deployment probe.');
       }
       const deployedCommitSha = normalizeFullSha(body.deployedCommitSha || body.commitSha || '');
@@ -2622,8 +2647,8 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
       if (typeof body.liveVerified !== 'boolean') {
         return persistRejected(400, 'INVALID_PROBE_RESULT', 'deployment_probe requires boolean liveVerified.');
       }
-      if (deployedCommitSha !== ledger.mergeCommitSha) {
-        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Probe commit "${deployedCommitSha || 'missing'}" does not match deployed commit "${ledger.mergeCommitSha}".`);
+      if (deployedCommitSha !== dep.deployedCommitSha) {
+        return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Probe commit "${deployedCommitSha || 'missing'}" does not match deployed commit "${dep.deployedCommitSha}".`);
       }
       if (deploymentTarget !== dep.deploymentTarget) {
         return persistRejected(409, 'PROBE_TARGET_MISMATCH', `Probe target "${deploymentTarget}" does not match deployment target "${dep.deploymentTarget}".`);
@@ -2656,7 +2681,7 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
         const slotReceivedAt = normalizeIsoTimestamp(value?.receivedAt || '');
         if (!value || value.runId !== probeRunId || value.hostId !== probeHostId
           || value.track !== 'protocol_live' || value.status !== 'passed'
-          || value.dryRun !== true || value.targetDeploymentCommit !== ledger.mergeCommitSha
+          || value.dryRun !== true || value.targetDeploymentCommit !== dep.deployedCommitSha
           || !slotReceivedAt || Date.parse(slotReceivedAt) < Date.parse(dep.deployedAt)) {
           return persistRejected(409, 'PROTOCOL_LIVE_PROBE_UNCONFIRMED', 'Server protocol probe ledger does not confirm a post-deploy passing run for this host and commit.');
         }
@@ -2733,12 +2758,12 @@ async function handleRecordEvidence(req, { store, env = process.env, recommended
         return persistRejected(409, 'STALE_EVIDENCE_TIMESTAMP', 'Scenario executedAt must be a valid non-future ISO timestamp.');
       }
       if (gate.dod.profile !== 'merge_only') {
-        const dep = gate.evidence.deployment;
-        if (!dep || dep.status !== 'confirmed' || dep.deployedCommitSha !== ledger.mergeCommitSha) {
+        const dep = deploymentEvidence(gate, ledger, latest.releaseStatus);
+        if (!deploymentMatchesMerge(dep, ledger)) {
           return persistRejected(409, 'DEPLOYMENT_NOT_CONFIRMED', 'Confirmed deployment is required before reporting live scenario results.');
         }
-        if (deployedCommitSha !== ledger.mergeCommitSha) {
-          return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Scenario commit "${deployedCommitSha || 'missing'}" does not match deployed commit "${ledger.mergeCommitSha}".`);
+        if (deployedCommitSha !== dep.deployedCommitSha) {
+          return persistRejected(409, 'EVIDENCE_SHA_MISMATCH', `Scenario commit "${deployedCommitSha || 'missing'}" does not match deployed commit "${dep.deployedCommitSha}".`);
         }
         if (deploymentTarget !== dep.deploymentTarget) {
           return persistRejected(409, 'SCENARIO_TARGET_MISMATCH', `Scenario target "${deploymentTarget}" does not match deployment target "${dep.deploymentTarget}".`);
