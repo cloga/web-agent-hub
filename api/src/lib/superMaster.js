@@ -1059,6 +1059,16 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       }
     }
   }
+  if (overBudget()) {
+    const indexes = new Map(directory.activeWorkOrders.map((order, index) => [order.workOrderId, index]));
+    directory.delegatedWorkOrders = directory.delegatedWorkOrders.map(({ workOrderId }) => ({ index: indexes.get(workOrderId) }));
+    directory.pendingVerifications = directory.pendingVerifications.map(({ workOrderId }) => ({ workOrderId }));
+    for (const order of directory.activeWorkOrders) {
+      delete order.targetHostId;
+      delete order.targetHostIds;
+    }
+    directory.workOrderTargetsTruncated = true;
+  }
   return !overBudget();
 }
 
@@ -1206,7 +1216,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
   const lines = [
     '[Super Master 总助手行为约束]',
     '你是用户的全局总助手（Super Master），负责全局发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
-    '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；如有 workspacesFromHostId，读取该卡片的同等工作区清单。需要完整工单详情时调用 get_task_status。优先复用足够新的定时简报或群结论并标注时间戳。',
+    '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；如有 workspacesFromHostId，读取该卡片的同等工作区清单。delegatedWorkOrders 中的 index 指向 activeWorkOrders 中从 0 开始的位置。需要完整工单详情时调用 get_task_status。优先复用足够新的定时简报或群结论并标注时间戳。',
     '- 对已登记 GitHub 工作区的 PR 列表与当前 head SHA 检查摘要，先调用 list_repo_pull_requests（无需派单或额外模型调用）。仅需列表时关闭 includeChecks；unknown 或 unavailable 不代表无 PR 或 CI 通过。缺少 GitHub 读取权限时，再使用具备授权的宿主做只读查证。',
     `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：调用 dispatch_task 默认省略 roomId 直派（传 targetHostId + projectRepo 与可选 workspaceId），不污染项目群也不自动建永久群；仅用户明确指定项目群时才传 roomId。严禁跨项目/敏感域转发私密正文。选节点前先核查 controlPlane.toolchains（node/git/python/gh/az）与匹配工作区 git.pushHealth：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。写单不派给 pushHealth=blocked 节点；开 PR/跟 CI/合并优先选 canCreatePr=true 节点（仅 canGitPush=true 适合只读校验或显式移交）。',

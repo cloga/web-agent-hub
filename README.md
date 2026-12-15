@@ -442,8 +442,10 @@ contradiction checks, both adapters, legacy markers and telemetry allowlisting.
 The AI directory is a navigation index with a hard budget below
 16,000 UTF-8 bytes, including the tool wrapper. `activeWorkOrders` contains pointers, titles capped at 80
 characters and optional summaries capped at 60. `delegatedWorkOrders` and
-`pendingVerifications` contain only `workOrderId` references and optional
+`pendingVerifications` contain `workOrderId` references and optional
 `verificationStatus`; resolve them through `activeWorkOrders` or `get_task_status`.
+At the minimum size, a delegated pointer may use a zero-based `index` into
+`activeWorkOrders`, and `workOrderTargetsTruncated` marks omitted target nodes.
 `get_task_status` compact lists default to 12 items and share the 16,000-byte
 budget. Each order has flat status fields, including `acceptanceCriteriaCount`,
 node/session pointers, and up to 120 characters of result preview. If shortening

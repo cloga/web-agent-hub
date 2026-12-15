@@ -1020,11 +1020,18 @@ test('directory progressively compacts Chinese previews without losing any concu
     if ([24, 50, 100].includes(i + 1)) {
       const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
       const bytes = Buffer.byteLength(JSON.stringify(response.jsonBody));
-      assert.equal(response.status, 200);
-      assert.ok(bytes < 25000);
+      assert.equal(response.status, 200, `${i + 1} orders need ${response.jsonBody.requiredBytes} bytes`);
+      assert.ok(toolBytes(response.jsonBody) < 16000);
       assert.deepEqual(new Set(response.jsonBody.activeWorkOrders.map((order) => order.workOrderId)), new Set(ids));
       assert.equal(response.jsonBody.delegatedWorkOrders.length, i + 1);
       assert.equal(response.jsonBody.pendingVerifications.length, (i + 1) / 2);
+      assert.deepEqual(new Set(response.jsonBody.delegatedWorkOrders.map(({ workOrderId, index }) => (
+        workOrderId ?? response.jsonBody.activeWorkOrders[index]?.workOrderId
+      ))), new Set(ids));
+      assert.ok(response.jsonBody.pendingVerifications.every(({ workOrderId }) => (
+        response.jsonBody.activeWorkOrders.some((order) => order.workOrderId === workOrderId
+          && order.verificationStatus === 'pending_verification')
+      )));
       assert.equal(response.jsonBody.workOrderSummariesCompacted, true);
       assert.ok(response.jsonBody.activeWorkOrders.every((order) => (
         !order.resultPreview && !order.error && Array.from(order.summary || '').length <= 60
@@ -1240,10 +1247,11 @@ test('six-node tool payloads keep twenty live order pointers below 16,000 UTF-8 
       hostId, adapterType, version: '0.1.1', activeTurnsCount: index % 2,
       models: Array.from({ length: 18 }, (_, i) => `provider/production-available-model-variant-${i}`),
       workspaceTree: [
-        { workspaceId: 'project', title: 'Project', path: 'C:\\Users\\test\\repos\\alice\\project',
+        { workspaceId: 'project', title: 'Project', path: '/fixtures/development/workspaces/sample/repos/alice/project',
           git: { repo: 'alice/project', remoteHost: 'github.com', canGitPush: true, pushHealth: 'ok', ghUser: 'alice' } },
         ...Array.from({ length: 4 }, (_, i) => ({
-          workspaceId: `scratch-${i}`, title: '普通目录'.repeat(5), path: `C:\\Users\\test\\Documents\\临时项目与历史实验记录\\${i}`,
+          workspaceId: `scratch-${i}`, title: '普通目录'.repeat(5),
+          path: `/fixtures/development/workspaces/scratch/临时项目与历史实验记录/${i}`,
         })),
       ],
       controlPlane: { autoUpdateEnabled: true, sdkAvailable: true, scopedTools: true,
