@@ -374,11 +374,13 @@ async function loadInboxRecords(store, member, nodeMap, { projection = 'full', u
     }
   }
   if (projection === 'summary') {
-    // Older Blob summaries omitted PR numbers. Only hydrate legacy candidates in repos with a visible merge receipt.
-    const mergedRepos = new Set(records.filter(({ order }) => hasConfirmedMerge(order)).map(({ order }) => inboxRepo(order)));
-    mergedRepos.delete('');
-    const legacy = records.flatMap(({ order }, index) => order.legacyInboxSummary && mergedRepos.has(inboxRepo(order))
-      && (hasConfirmedMerge(order) || isFailedHistory(order)) ? [index] : []);
+    // Older Blob summaries can omit both PR references and evidence contradicting the repo binding.
+    const mergedRepos = new Set(records.filter(({ order }) => hasConfirmedMerge(order))
+      .map(({ order }) => inboxRepo(order)).filter(Boolean));
+    const legacy = records.flatMap(({ order }, index) => (
+      order.legacyInboxSummary && (hasConfirmedMerge(order) || isFailedHistory(order)) && mergedRepos.has(inboxRepo(order))
+        ? [index] : []
+    ));
     for (let offset = 0; offset < legacy.length; offset += 16) {
       await Promise.all(legacy.slice(offset, offset + 16).map(async (index) => {
         const { ownerSession, order } = records[index];

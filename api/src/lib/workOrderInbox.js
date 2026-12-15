@@ -15,6 +15,7 @@ const COUNT_KEYS = { needs_decision: 'needsDecision', in_flight: 'inFlight', com
 const FAILURE_STATUSES = new Set(['failed', 'blocked', 'timed_out', 'error']);
 const ACTIVE_STATUSES = new Set(['running', 'queued', 'queued_blocked', 'preparing', 'retrying', 'reworking', 'verifying']);
 const DAY_MS = 24 * 60 * 60 * 1000;
+const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*\/[a-z0-9._-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 
 function isInternalWorkOrder(order) {
   return /^(legacy_sm_verify_|sm_verify_)/.test(order.workOrderId || '')
@@ -138,19 +139,38 @@ function hasConfirmedMerge(order) {
 }
 
 function inboxRepo(order) {
-  return normalizeRepo(repository(order) || String(order.mergeState?.repo || '').trim());
+  const snapshot = order.configSnapshot?.projectRepo;
+  const boundRepo = (typeof snapshot === 'string' ? snapshot : snapshot?.repo) || repository(order);
+  return normalizeRepo(typeof boundRepo === 'string' ? boundRepo.trim() : '');
 }
 
 function pullRequestKey(order) {
   const repo = inboxRepo(order);
-  const mergeRepo = normalizeRepo(String(order.mergeState?.repo || '').trim());
-  if (!repo || (order.mergeState?.repo && mergeRepo !== repo)) return '';
-  const numbers = [order.prNumber, order.mergeState?.prNumber, order.releaseStatus?.merged?.prNumber,
-    order.verificationPrecheck?.prReady?.prNumber, order.acceptedDelivery?.prNumber]
-    .filter((value) => typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value)))
-    .map(Number).filter((value) => Number.isSafeInteger(value) && value > 0);
-  const [pr] = numbers;
-  return pr && numbers.every((value) => value === pr) ? `${repo}#${pr}` : '';
+  if (!repo) return '';
+  const contract = order.configSnapshot?.deliveryContract;
+  const refs = [
+    order, order.mergeState, order.releaseStatus?.merged, order.releaseEvidence,
+    order.verificationPrecheck?.prReady, order.acceptedDelivery, order.acceptedDelivery?.precheck?.prReady,
+    order.deliveryEvidence, contract?.state === 'pr_merged' ? contract : null,
+    ...(order.appends || []).filter((append) => !append?.isolatedFailure).map((append) => append?.deliveryEvidence),
+  ];
+  let pr = 0;
+  for (const ref of refs) {
+    if (!ref) continue;
+    const explicitRepo = typeof ref.repo === 'string' ? ref.repo.trim() : ref.repo;
+    // A bare number from another source cannot erase contradictory repository or URL evidence.
+    if (explicitRepo != null && normalizeRepo(explicitRepo) !== repo) return '';
+    const url = typeof ref.prUrl === 'string' ? PR_URL_RE.exec(ref.prUrl.trim()) : null;
+    if (ref.prUrl != null && ref.prUrl !== '' && (!url || normalizeRepo(url[1]) !== repo)) return '';
+    for (const value of [ref.prNumber, url?.[2]]) {
+      if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) continue;
+      const number = Number(value);
+      if (!Number.isSafeInteger(number) || number < 1) continue;
+      if (pr && number !== pr) return '';
+      pr = number;
+    }
+  }
+  return pr ? `${repo}#${pr}` : '';
 }
 
 function isDecisionAbandonEligible(order) {

@@ -633,10 +633,20 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 1;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
   return value.length <= maxChars ? value : value.slice(0, maxChars);
+}
+
+function compactPrIdentity(source) {
+  const { repo, prNumber, prUrl } = source || {};
+  return {
+    ...(repo != null ? { repo: typeof repo === 'string' ? repo.trim().toLowerCase() : repo } : {}),
+    ...(prNumber != null ? { prNumber } : {}),
+    ...(prUrl != null ? { prUrl } : {}),
+  };
 }
 
 function buildWorkOrderListSummary(record) {
@@ -677,6 +687,8 @@ function buildWorkOrderListSummary(record) {
     ...(append?.completedAt ? { completedAt: append.completedAt } : {}),
     ...(append?.finishedAt ? { finishedAt: append.finishedAt } : {}),
     ...(append?.error ? { error: truncateSummaryText(append.error, 300) } : {}),
+    ...(append?.deliveryEvidence && !append.isolatedFailure
+      ? { deliveryEvidence: compactPrIdentity(append.deliveryEvidence) } : {}),
   })) : [];
   const cfg = record.configSnapshot && typeof record.configSnapshot === 'object' ? record.configSnapshot : null;
   const compactCfgNodes = cfg && cfg.nodes && typeof cfg.nodes === 'object'
@@ -687,6 +699,8 @@ function buildWorkOrderListSummary(record) {
     : undefined;
   const compactCfg = cfg ? {
     ...(cfg.projectRepo ? { projectRepo: cfg.projectRepo } : {}),
+    ...(cfg.deliveryContract?.state === 'pr_merged'
+      ? { deliveryContract: { state: 'pr_merged', ...compactPrIdentity(cfg.deliveryContract) } } : {}),
     ...(cfg.executionMode ? { executionMode: cfg.executionMode } : {}),
     ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
     ...(cfg.taskType ? { taskType: cfg.taskType } : {}),
@@ -729,12 +743,16 @@ function buildWorkOrderListSummary(record) {
   return {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
-    inboxPrIdentityIndexed: true,
-    ...(record.prNumber ? { prNumber: record.prNumber } : {}),
-    ...(record.verificationPrecheck?.prReady?.prNumber ? { verificationPrecheck: {
-      prReady: { prNumber: record.verificationPrecheck.prReady.prNumber },
+    inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
+    ...compactPrIdentity(record),
+    ...(record.verificationPrecheck?.prReady ? { verificationPrecheck: {
+      prReady: compactPrIdentity(record.verificationPrecheck.prReady),
     } } : {}),
-    ...(record.acceptedDelivery?.prNumber ? { acceptedDelivery: { prNumber: record.acceptedDelivery.prNumber } } : {}),
+    ...(record.acceptedDelivery ? { acceptedDelivery: {
+      ...compactPrIdentity(record.acceptedDelivery),
+      ...(record.acceptedDelivery.precheck?.prReady
+        ? { precheck: { prReady: compactPrIdentity(record.acceptedDelivery.precheck.prReady) } } : {}),
+    } } : {}),
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
@@ -809,7 +827,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
-      repo: record.mergeState.repo, prNumber: record.mergeState.prNumber,
+      ...compactPrIdentity(record.mergeState),
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
@@ -825,9 +843,13 @@ function buildWorkOrderListSummary(record) {
     ...(record.autoArchivedReason ? { autoArchivedReason: record.autoArchivedReason } : {}),
     ...(record.automationMeta ? { automationMeta: record.automationMeta } : {}),
     ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
-    ...(record.releaseStatus ? { releaseStatus: record.releaseStatus } : {}),
-    ...(record.releaseEvidence ? { releaseEvidence: record.releaseEvidence } : {}),
-    ...(record.deliveryEvidence ? { deliveryEvidence: record.deliveryEvidence } : {}),
+    ...(record.releaseStatus ? { releaseStatus: {
+      ...record.releaseStatus,
+      ...(record.releaseStatus.merged
+        ? { merged: { ...record.releaseStatus.merged, ...compactPrIdentity(record.releaseStatus.merged) } } : {}),
+    } } : {}),
+    ...(record.releaseEvidence ? { releaseEvidence: { ...record.releaseEvidence, ...compactPrIdentity(record.releaseEvidence) } } : {}),
+    ...(record.deliveryEvidence ? { deliveryEvidence: { ...record.deliveryEvidence, ...compactPrIdentity(record.deliveryEvidence) } } : {}),
   };
 }
 
@@ -3269,7 +3291,7 @@ class AzureStorageStore {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
-        if (!summary.inboxPrIdentityIndexed) summary.legacyInboxSummary = true;
+        if (summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) summary.legacyInboxSummary = true;
         return summary;
       } catch {}
     }

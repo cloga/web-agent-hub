@@ -168,30 +168,113 @@ test('confirmed same-PR history supersedes stopped failures, not live, unconfirm
   assert.equal(active.autoArchivedReason, undefined);
 });
 
+test('canonical PR sources and repo conflicts agree between full records and stored list summaries', async (t) => {
+  const blobStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    blobContainer: { getBlockBlobClient: () => ({ uploadData: async () => {} }) },
+  });
+  const asListSummary = async (order) => {
+    const entity = await blobStore._packWorkOrderPayload({ ...order, verificationEvidence: 'x'.repeat(340_000) });
+    assert.ok(entity.listSummaryJson, 'This case must exercise the persisted Blob summary');
+    return blobStore._readWorkOrderPayload(entity, { projection: 'summary' });
+  };
+  const projectRepo = { repo: 'bound/repo' };
+  const pr = { prNumber: 211, repo: ' Bound/Repo ', prUrl: 'https://github.com/Bound/Repo/pull/211' };
+  const foreign = { prNumber: 211, repo: 'Other/Repo' };
+  const receipt = {
+    workOrderId: 'receipt', roomId: 'other', title: 'Original delivery', projectRepo, status: 'completed',
+    mergeState: { status: 'merged', prNumber: 211 },
+  };
+  const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
+  for (const [name, patch, archived, merged = receipt] of [
+    ['failed merge-only contract', { status: 'completed', mergeState: { status: 'failed' },
+      configSnapshot: { projectRepo, deliveryContract: contract } }, true,
+    { ...receipt, mergeState: { status: 'merged' }, configSnapshot: { projectRepo, deliveryContract: contract } }],
+    ['primary delivery evidence', { deliveryEvidence: pr }, true],
+    ['non-isolated append evidence', { appends: [
+      { status: 'completed', deliveryEvidence: pr },
+      { status: 'failed', isolatedFailure: true, deliveryEvidence: foreign },
+    ] }, true],
+    ['accepted precheck', { acceptedDelivery: { precheck: { prReady: pr } } }, true],
+    ['release evidence URL', { releaseEvidence: { prUrl: pr.prUrl } }, true],
+    ['foreign verification precheck with a bare order number', { prNumber: 211,
+      verificationPrecheck: { prReady: foreign } }, false],
+    ['foreign verification precheck without another source', { verificationPrecheck: { prReady: foreign } }, false],
+    ['invalid explicit precheck repo cannot fall back to the bound repo', {
+      verificationPrecheck: { prReady: { ...pr, repo: '' } },
+    }, false],
+    ['foreign accepted receipt', { acceptedDelivery: foreign }, false],
+    ['foreign accepted precheck', { acceptedDelivery: { precheck: { prReady: foreign } } }, false],
+    ['foreign delivery evidence', { prNumber: 211, deliveryEvidence: foreign }, false],
+    ['foreign non-isolated append evidence', { prNumber: 211,
+      appends: [{ status: 'completed', deliveryEvidence: foreign }] }, false],
+    ['isolated append cannot supply a PR on its own', { appends: [
+      { status: 'failed', isolatedFailure: true, deliveryEvidence: pr },
+    ] }, false],
+    ['URL cannot disagree with an explicit same-repo identity', { deliveryEvidence: {
+      ...pr, prUrl: 'https://github.com/other/repo/pull/211',
+    } }, false],
+    ['same-repo sources disagree on PR number', { prNumber: 212, deliveryEvidence: pr }, false],
+    ['foreign confirmed release is not evidence', { prNumber: 211 }, false, {
+      ...receipt, mergeState: undefined, releaseStatus: { merged: { status: 'confirmed', ...foreign } },
+    }],
+    ['merge reference cannot substitute for a missing binding', {
+      projectRepo: undefined, mergeState: { status: 'failed', ...pr },
+    }, false],
+    ['a newer repository field cannot override the frozen binding', {
+      configSnapshot: { projectRepo: { repo: 'other/repo' } }, projectRepo, deliveryEvidence: pr,
+    }, false],
+  ]) {
+    await t.test(name, async () => {
+      const source = { ...old, title: 'Failed work', projectRepo, verificationStatus: 'escalated',
+        escalationTier: 'needs_human_decision', ...patch };
+      const orders = [source, merged];
+      const compact = await Promise.all(orders.map(asListSummary));
+      for (const [path, pair] of [['full', orders], ['listSummaryJson', compact]]) {
+        const [projected] = inbox.projectWorkOrderInbox(pair, NOW);
+        assert.equal(projected.bucket, archived ? 'completed_digest' : 'needs_decision', path);
+        assert.equal(projected.autoArchivedReason, archived ? 'superseded' : undefined, path);
+        assert.equal(projected.supersededByWorkOrderId, archived ? 'receipt' : undefined, path);
+      }
+    });
+  }
+});
+
 test('merged PR receipts from legacy summaries only supersede orders for members who can see them', async (t) => {
   const f = await fixture(t);
   await f.store.saveAgentNode({ agentId: 'shared', allowedMembers: ['kid'] });
   await f.store.createSession({ sessionId: 'sharedroom', memberId: 'kid', kind: 'room', participants: ['shared'] });
   const projectRepo = 'example/hub';
   await f.store.createWorkOrder('sharedroom', {
-    ...old, workOrderId: 'failed_merge', projectRepo, prNumber: 211, targetHostIds: ['shared'],
+    ...old, workOrderId: 'failed_merge', projectRepo, targetHostIds: ['shared'],
+    configSnapshot: { projectRepo: { repo: projectRepo }, deliveryContract: { state: 'pr_merged', prNumber: 211 } },
     escalationMeta: { blockerCategory: 'self_heal_exhausted' },
   });
-  await f.create({ workOrderId: 'confirmed_merge', projectRepo, verificationStatus: 'verified',
+  await f.store.createWorkOrder('sharedroom', {
+    ...old, workOrderId: 'foreign_precheck', projectRepo, targetHostIds: ['shared'],
+    prNumber: 211, verificationPrecheck: { prReady: { prNumber: 211, repo: 'other/repo' } },
+    escalationMeta: { blockerCategory: 'self_heal_exhausted' },
+  });
+  await f.create({ workOrderId: 'confirmed_merge', projectRepo, configSnapshot: { projectRepo: { repo: projectRepo } },
+    verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 211 } });
+  const blobStore = Object.create(AzureStorageStore.prototype);
   const list = f.store.listWorkOrders.bind(f.store);
-  t.mock.method(f.store, 'listWorkOrders', async (...args) => (await list(...args)).map((row) => {
-    if (!['failed_merge', 'confirmed_merge'].includes(row.workOrderId)) return row;
-    const { prNumber, mergeState, ...summary } = row;
-    return { ...summary, legacyInboxSummary: true, ...(mergeState ? { mergeState: { status: mergeState.status } } : {}) };
-  }));
+  t.mock.method(f.store, 'listWorkOrders', async (...args) => Promise.all((await list(...args)).map((row) => {
+    const { configSnapshot, verificationPrecheck, mergeState, ...summary } = row;
+    if (!['failed_merge', 'foreign_precheck', 'confirmed_merge'].includes(row.workOrderId)) return row;
+    return blobStore._readWorkOrderPayload({ listSummaryJson: JSON.stringify({
+      ...summary, inboxPrIdentityIndexed: true,
+      ...(mergeState ? { mergeState: { status: mergeState.status } } : {}),
+      ...(verificationPrecheck ? { verificationPrecheck: { prReady: { prNumber: 211 } } } : {}),
+    }) }, { projection: 'summary' });
+  })));
   const owner = (await f.ledger()).jsonBody;
   assert.equal(owner.workOrders.find(({ workOrderId }) => workOrderId === 'failed_merge').autoArchivedReason, 'superseded');
-  assert.equal(owner.counts.needsDecision, 1, 'Only the unrelated fixture escalation remains');
+  assert.equal(owner.workOrders.find(({ workOrderId }) => workOrderId === 'foreign_precheck').bucket, 'needs_decision');
+  assert.equal(owner.counts.needsDecision, 2, 'The foreign precheck and unrelated fixture escalation remain');
   const kid = (await f.ledger('', { cookie: cookie('kid') })).jsonBody;
-  assert.equal(kid.counts.needsDecision, 1);
-  assert.equal(kid.workOrders[0].supersededByWorkOrderId, '');
-  assert.equal(kid.workOrders[0].decisionAbandonEligible, true);
+  assert.equal(kid.counts.needsDecision, 2);
+  assert.ok(kid.workOrders.every((order) => !order.supersededByWorkOrderId && order.decisionAbandonEligible));
 });
 
 test('recent escalated failures need an approved tier to remain actionable', () => {
