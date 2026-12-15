@@ -68,6 +68,7 @@ const {
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const {
   VERIFIER_ROLE,
+  verifiedPremergePr,
   reconcileVerificationRun,
   resetHumanDecisionState,
 } = require('../lib/superMasterVerifier');
@@ -119,6 +120,7 @@ const {
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   VERIFICATION_STRATEGIES,
+  isUnifiedPremergeOrder,
   TERMINAL_NODE_STATUSES,
   RETRYABLE_NODE_STATUSES,
   isExecutionModeEscalation,
@@ -4713,7 +4715,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     && isInteractiveSuperMasterSession(session) && actor.sourceMessage?.role === 'user'
     && !automaticActor && !continuationOf && !followupSourceRef
     ? normalizeRepo(effectiveProjectRepo?.repo) : '';
-  const singleDelivery = directRepo && body.independentTask !== true
+  const singleDelivery = directRepo && body.independentTask !== true && !deliveryContract
     && ['implementation', 'refactor', 'review'].includes(taskType);
   const dispatchKeyInfo = computeDispatchKey({
     roomId: sessionId,
@@ -5020,11 +5022,15 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           },
         };
       }
-      if (singleDelivery) {
-        const owner = existingList.find((order) => order.sourceMessageId === sourceMessageId
-          && order.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
-          && !order.independentTask && !order.continuationOf && !order.followupOf
-          && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === directRepo);
+      if (singleDelivery || (directRepo && deliveryContract?.state === 'pr_merged')) {
+        const owner = existingList.find((order) => {
+          if (!isUnifiedPremergeOrder(order) || normalizeRepo(order.configSnapshot?.projectRepo?.repo) !== directRepo) return false;
+          if (deliveryContract) {
+            const pr = verifiedPremergePr(order);
+            return pr?.prNumber === deliveryContract.prNumber && pr.headSha === deliveryContract.headSha;
+          }
+          return order.sourceMessageId === sourceMessageId && !order.independentTask && !order.continuationOf && !order.followupOf;
+        });
         if (owner) return existingDelivery(owner);
       }
     }

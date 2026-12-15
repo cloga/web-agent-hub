@@ -401,8 +401,8 @@ explicit project rooms and legacy delivery retain their own routes. Routine
 instructions to preserve existing gates do not raise reasoning effort by
 themselves. This does not change the risk classifier or approval rules.
 
-Primary and appended work-order turns carry the work-order ID and negotiated
-verification strategy. On `hub_unified_premerge` writes, Copilot SDK and DSH
+Primary and appended code turns carry the work-order ID and unified strategy
+when negotiated. For `hub_unified_premerge` code delivery, Copilot SDK and DSH
 expose `submit_pr_ready` for the current turn. Supply `prNumber`, `headSha`,
 `riskTier` and `passedChecks` (names observed successful on that head).
 The bridge derives the URL from the bound repository and stages structured
@@ -412,8 +412,7 @@ is sufficient. Staging is not delivery, approval or permission to merge.
 On completion, both adapters post `status: completed` and
 `deliveryState: has_result`. Older hosts and Copilot CLI/ACP without custom
 SDK tools can still send a standalone `pr_ready` JSON object or a fenced JSON block.
-The Hub also accepts these formats in an
-older worker's final `assistant` receipt with `durationMs` and no status or
+The Hub also accepts an older worker's final `assistant` receipt with `durationMs` and no status or
 lifecycle markers. The authenticated host, execution session and turn must match
 the assignment, and any supplied work-order ID must match before settlement or
 append receipt storage. Failed, stopped, blocked or waiting replies cannot

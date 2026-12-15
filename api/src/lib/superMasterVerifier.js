@@ -17,6 +17,8 @@ const {
   VERIFICATION_STRATEGIES,
   isHostUnifiedPremergeCapable,
   isReviewWorkOrder,
+  isUnifiedPremergeOrder,
+  isDeterministicDeliveryOrder,
   deliveryAppends,
   latestDeliveryAppend,
   pendingAppendEvidence,
@@ -40,16 +42,6 @@ const MERGE_LEASE_MS = 120 * 1000;
 function normalizeFullSha(value) {
   const raw = String(value || '').trim();
   return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
-}
-
-function isUnifiedPremergeOrder(workOrder) {
-  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
-    && !isDeterministicDeliveryOrder(workOrder);
-}
-
-function isDeterministicDeliveryOrder(workOrder) {
-  return (isReviewWorkOrder(workOrder) && workOrder?.configSnapshot?.executionMode === 'readonly')
-    || Boolean(workOrder?.configSnapshot?.deliveryContract);
 }
 
 function normalizePrReadyEvidence(workOrder) {

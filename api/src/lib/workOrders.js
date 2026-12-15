@@ -404,6 +404,16 @@ function isReviewWorkOrder(workOrder) {
   return (workOrder?.configSnapshot?.taskType || workOrder?.taskType) === 'review';
 }
 
+function isDeterministicDeliveryOrder(workOrder) {
+  return (isReviewWorkOrder(workOrder) && workOrder?.configSnapshot?.executionMode === 'readonly')
+    || Boolean(workOrder?.configSnapshot?.deliveryContract);
+}
+
+function isUnifiedPremergeOrder(workOrder) {
+  return workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+    && !isDeterministicDeliveryOrder(workOrder);
+}
+
 function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
   const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 查 Git 参数统一用 `git <子命令> -h`（禁止 `git <子命令> --help` 或 `git help`，避免拉起系统浏览器）。';
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
@@ -427,7 +437,7 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
   if (contract?.state === 'pr_merged') {
     return `纯合入交付：仅针对 PR #${contract.prNumber} 的已审 head ${contract.headSha}，遵守既有审校、CI 与批准门禁，不改代码、不绕过保护。合入后以顶层 JSON 代码块返回 state: "pr_merged", prNumber, prUrl, headSha, mergeSha；Hub 将独立读取 GitHub 核验。`;
   }
-  if (workOrder && workOrder.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE) {
+  if (isUnifiedPremergeOrder(workOrder)) {
     const prefix = taskType === 'refactor'
       ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
       : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
@@ -450,7 +460,7 @@ const WORK_ORDER_EXECUTION_GUIDANCE = [
 ].join('\n');
 
 function executionGuidance(order) {
-  return order?.verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
+  return isUnifiedPremergeOrder(order)
     ? WORK_ORDER_EXECUTION_GUIDANCE
     : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
 }
@@ -820,6 +830,8 @@ module.exports = {
   isHostUnifiedPremergeCapable,
   negotiateVerificationStrategy,
   isReviewWorkOrder,
+  isUnifiedPremergeOrder,
+  isDeterministicDeliveryOrder,
   isReadOnlyWorkOrder,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,

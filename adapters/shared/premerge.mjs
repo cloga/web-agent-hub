@@ -49,6 +49,9 @@ export function createPrReadyTool(binding) {
     parameters: { type: 'object', properties, required: ['prNumber', 'headSha', 'riskTier', 'passedChecks'], additionalProperties: false },
     execute(args = {}) {
       if (closed) return { ok: false, code: 'TURN_INACTIVE', error: 'The delivery turn has ended.' };
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return { ok: false, code: 'INVALID_PR_READY', error: 'A PR candidate object is required.' };
+      }
       const { prNumber, riskTier, passedChecks, requiresHumanApproval } = args;
       const headSha = typeof args.headSha === 'string' && normalizeFullSha(args.headSha);
       if (Object.keys(args).some((name) => !Object.hasOwn(properties, name))

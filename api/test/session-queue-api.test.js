@@ -19,6 +19,7 @@ const { handleCreateWorkOrder, handleAppendWorkOrder, handleGetWorkOrderFollowup
   reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
 const { handleSuperMasterAsk } = require('../src/functions/superMaster');
 const { createQueueService } = require('../src/lib/sessionQueue');
+const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
 Module._load = originalLoad;
 
@@ -489,7 +490,46 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
   assert.equal((await dispatch({ projectRepo: 'sample/other' })).status, 201);
   assert.equal((await dispatch({ independentTask: true, prompt: 'Independent parallel change.' })).status, 201);
   const next = await store.appendMessage('s', { role: 'user', content: 'A different feature.' });
+  const issue = await dispatch({
+    sourceMessageId: next.messageId, prompt: 'Track a feature.', acceptanceCriteria: ['deliveryContract: issue_created Feature'],
+  });
+  assert.equal(issue.status, 201);
+  const issueTurn = events.find((event) => event.type === 'turn.start'
+    && event.sessionId === issue.jsonBody.workOrder.nodes.worker.execSessionId);
+  assert.equal(issueTurn.payload.verificationStrategy, undefined);
+  assert.doesNotMatch(issueTurn.payload.prompt, /submit_pr_ready/);
   assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
+});
+
+test('a separate merge order cannot duplicate the exact independently checked head of a unified delivery', async (t) => {
+  const { store } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const repo = 'sample/project';
+  await store.upsertHost({
+    hostId: 'worker', adapterType: 'copilot-cli', workspaceTree: [{ workspaceId: 'ws', path: os.tmpdir(), git: { repo } }],
+  });
+  const headSha = 'a'.repeat(40);
+  const pr = { repo, prNumber: 42, headSha, prUrl: `https://github.com/${repo}/pull/42`, riskTier: 'L2' };
+  await store.createWorkOrder('s', {
+    workOrderId: 'feature', targetHostIds: ['worker'], verificationStrategy: 'hub_unified_premerge',
+    configSnapshot: { projectRepo: { repo } }, status: 'completed', verificationStatus: 'verifying',
+    deliveryEvidence: { ...pr, state: 'pr_ready' }, verificationPrecheck: {
+      passed: true, deliveryKey: '1:0', prReady: pr,
+      githubVerification: { ...pr, status: 'passed', runId: 1, checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+        name, status: 'completed', conclusion: 'success', headSha,
+      })) },
+    },
+  });
+  const { messageId } = await store.appendMessage('s', { role: 'user', content: 'Check the delivery.' });
+  const dispatch = (number) => handleCreateWorkOrder(request({ host: 'home-pc', body: {
+    superMasterSessionId: 's', sourceMessageId: messageId, targetHostId: 'worker', projectRepo: repo,
+    taskType: 'implementation', executionMode: 'autopilot', prompt: `Merge PR #${number}.`,
+    acceptanceCriteria: [`deliveryContract: pr_merged #${number} ${headSha}`],
+  } }));
+  const duplicate = await dispatch(42);
+  assert.equal(duplicate.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  assert.equal(duplicate.jsonBody.workOrderId, 'feature');
+  assert.equal((await dispatch(43)).status, 201);
 });
 
 test('imported ungrouped DSH sessions continue without a workspace-tree entry and still honor ACL', async (t) => {
