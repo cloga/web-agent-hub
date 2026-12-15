@@ -79,6 +79,7 @@ function fencedEvidence(sources) {
         }
       } else if (delimiter && marker === delimiter && length >= fenceLength && !source.slice(cursor, lineEnd).trim()) {
         if (jsonStart >= 0) {
+          if (lineStart - jsonStart > MAX_JSON_FENCE_CHARS) return null;
           const parsed = parseFencedJson(source.slice(jsonStart, lineStart));
           if (isPrReady(parsed)) evidence.push(parsed);
         }
@@ -141,7 +142,17 @@ function extractWorkOrderDeliveryEvidence(receipt, order) {
 
   const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
   const checkRuns = new Map();
+  let ciStatus;
+  let testsPassed;
+  let riskTier;
   for (const candidate of candidates) {
+    const passed = candidate.tests?.passed;
+    if ((ciStatus !== undefined && candidate.ciStatus !== undefined && candidate.ciStatus !== ciStatus)
+      || (testsPassed !== undefined && passed !== undefined && passed !== testsPassed)
+      || (riskTier !== undefined && candidate.riskTier !== undefined && candidate.riskTier !== riskTier)) return null;
+    ciStatus ??= candidate.ciStatus;
+    testsPassed ??= passed;
+    riskTier ??= candidate.riskTier;
     for (const check of candidate.checkRuns) {
       const name = check.name.toLowerCase();
       if (check.headSha !== first.headSha || !required.has(name)) continue;
@@ -152,6 +163,9 @@ function extractWorkOrderDeliveryEvidence(receipt, order) {
   }
   return {
     ...first, requiredChecks: [...required.values()], checkRuns: [...checkRuns.values()],
+    ...(ciStatus !== undefined ? { ciStatus } : {}),
+    ...(testsPassed !== undefined ? { tests: { passed: testsPassed } } : {}),
+    ...(riskTier !== undefined ? { riskTier } : {}),
     ...(candidates.some((candidate) => candidate.requiresHumanApproval) ? { requiresHumanApproval: true } : {}),
   };
 }

@@ -262,10 +262,13 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
     }
   }
   const ciFailed = FAILED_CI_STATUSES.has(structuredCiStatus);
+  const testsFailed = structured?.tests?.passed === false;
   const waitingForCi = unified ? unifiedPendingRequired : (
     structuredState === 'in_flight' || IN_FLIGHT_CI_STATUSES.has(structuredCiStatus) || pendingChecks.length > 0
   );
-  const inFlight = activeOrderStatus || (!ciFailed && failedChecks.length === 0 && waitingForCi);
+  const inFlight = activeOrderStatus || (
+    workOrder.status === 'completed' && !ciFailed && failedChecks.length === 0 && !testsFailed && waitingForCi
+  );
   if (workOrder.status !== 'completed') blockers.push(`Terminal delivery is ${workOrder.status || 'unknown'}, not completed.`);
   if (ciFailed) {
     blockers.push(`Structured CI status reports ${structuredCiStatus}.`);
@@ -273,7 +276,7 @@ function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.ve
   for (const check of failedChecks.slice(0, 5)) {
     blockers.push(`CI check ${check.name || 'unknown'} completed with conclusion ${check.conclusion || 'missing'}.`);
   }
-  if (structured?.tests?.passed === false) {
+  if (testsFailed) {
     blockers.push('Structured test evidence reports failure.');
   }
   const latestAppend = latestDeliveryAppend(workOrder.appends);

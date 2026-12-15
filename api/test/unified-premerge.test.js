@@ -373,6 +373,27 @@ test('Stage-1 rejects explicit CI failure while an exact-head required check is 
   }
 });
 
+test('Stage-1 does not wait for CI after an explicit test or terminal order failure', async (t) => {
+  for (const [label, status, testsPassed, reason] of [
+    ['failed tests', 'completed', false, /Structured test evidence reports failure/],
+    ['failed order', 'failed', true, /Terminal delivery is failed/],
+    ['stopped order', 'stopped', true, /Terminal delivery is stopped/],
+    ['blocked order', 'blocked', true, /Terminal delivery is blocked/],
+  ]) {
+    await t.test(label, () => {
+      const order = makeUnifiedOrder({ status });
+      order.deliveryEvidence.tests.passed = testsPassed;
+      order.deliveryEvidence.checkRuns[0] = {
+        ...order.deliveryEvidence.checkRuns[0], status: 'queued', conclusion: '',
+      };
+      const result = verifier.runStage1DeterministicPrecheck(order);
+      assert.equal(result.passed, false);
+      assert.equal(result.inFlight, false);
+      assert.match(result.shortCircuitReason, reason);
+    });
+  }
+});
+
 test('Stage-1 considers only required checks bound to the delivered SHA', () => {
   const order = makeUnifiedOrder();
   const evidence = order.deliveryEvidence;

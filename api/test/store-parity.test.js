@@ -238,6 +238,36 @@ test('explicit evidence and fenced evidence must agree on PR identity and exact-
   }
 });
 
+test('delivery evidence merges missing gate fields but rejects conflicting values', async (t) => {
+  const base = prReady();
+  for (const [label, explicit, fenced, expected, blocker] of [
+    ['fenced CI failure', {}, { ciStatus: 'failure' }, { ciStatus: 'failure' }, /Structured CI status reports failure/],
+    ['fenced test failure', {}, { tests: { passed: false } }, { tests: { passed: false } }, /Structured test evidence reports failure/],
+    ['fenced L3', { riskTier: undefined }, { riskTier: ' l3 ' }, { riskTier: 'L3', requiresHumanApproval: true }],
+    ['fenced approval flag', {}, { requiresHumanApproval: true }, { requiresHumanApproval: true }],
+    ['normalized agreement', { ciStatus: ' SUCCESS ', tests: { passed: true } },
+      { ciStatus: 'success', tests: { passed: true } }, { ciStatus: 'success', tests: { passed: true } }],
+    ['conflicting CI status', { ciStatus: 'success' }, { ciStatus: 'failure' }, null],
+    ['conflicting tests', { tests: { passed: true } }, { tests: { passed: false } }, null],
+    ['conflicting risk tiers', {}, { riskTier: 'L3' }, null],
+  ]) {
+    await t.test(label, async () => {
+      const complete = await startEvidenceOrder(new MemoryStore());
+      const order = await complete('original', {
+        deliveryEvidence: { ...base, ...explicit },
+        content: `\`\`\`json\n${JSON.stringify({ ...base, ...fenced })}\n\`\`\``,
+      });
+      assert.deepEqual(order.deliveryEvidence ?? null, expected ? { ...base, ...expected } : null);
+      if (blocker || !expected) {
+        const precheck = runStage1DeterministicPrecheck(order);
+        assert.equal(precheck.passed, false);
+        assert.equal(precheck.inFlight, false);
+        assert.match(precheck.shortCircuitReason, blocker || /requires structured pr_ready evidence/);
+      }
+    });
+  }
+});
+
 test('fence markers inside JSON strings cannot hide conflicting exact-head failures', async () => {
   const explicit = prReady();
   for (const [separator, marker] of [['\u2028', '```'], ['\u2029', '~~~']]) {
@@ -323,6 +353,20 @@ test('oversized JSON fences and too many candidates do not persist evidence', as
   });
   assert.equal(order.deliveryEvidence ?? null, null);
   assert.ok(performance.now() - started < 1500, 'long malformed block must be rejected promptly');
+});
+
+test('a closing fence accepts the exact body size limit but rejects one character over it', async () => {
+  const evidence = prReady();
+  const body = JSON.stringify(evidence);
+  for (const excess of [0, 1]) {
+    const padding = ' '.repeat(64 * 1024 - body.length - 1 + excess);
+    const complete = await startEvidenceOrder(new MemoryStore());
+    const order = await complete('original', {
+      deliveryEvidence: excess ? evidence : undefined,
+      content: `~~~json\n${body}${padding}\n~~~`,
+    });
+    assert.deepEqual(order.deliveryEvidence ?? null, excess ? null : evidence);
+  }
 });
 
 test('original and append callbacks do not persist PR evidence for unsuccessful or invalid receipts', async () => {
