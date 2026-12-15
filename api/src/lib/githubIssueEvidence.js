@@ -7,6 +7,7 @@ const MAX_EVIDENCE_PRS = 4;
 const DEPLOYMENT_LIMIT = 4;
 const MAX_SNAPSHOT_PRS = 30;
 const MAX_SNAPSHOT_CHECKED_PRS = 15;
+const COMPARE_TIMEOUT_MS = 3000;
 const API = 'https://api.github.com/repos';
 const WEB = 'https://github.com';
 const PREMERGE_REQUIRED_CHECKS = Object.freeze([
@@ -43,10 +44,10 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
   const web = `${WEB}/${repo}`;
   const repoReadToken = () => normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
     ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
-  async function read(path, accessToken = '') {
+  async function read(path, accessToken = '', requestSignal = signal) {
     try {
       const response = await fetch(`${prefix}${path}`, {
-        method: 'GET', redirect: 'manual', signal,
+        method: 'GET', redirect: 'manual', signal: requestSignal,
         headers: {
           Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
           ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
@@ -100,6 +101,18 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
     return { value, url };
+  }
+
+  async function checkCommitAncestry(priorSha, headSha) {
+    if (!commitSha(priorSha) || !commitSha(headSha)) return { verified: false };
+    const { value } = await read(`/compare/${priorSha}...${headSha}?per_page=1`, repoReadToken(),
+      AbortSignal.any([signal, AbortSignal.timeout(COMPARE_TIMEOUT_MS)]));
+    const { status, behind_by: behindBy } = value || {};
+    if (status === 'diverged' || status === 'behind' || (Number.isSafeInteger(behindBy) && behindBy > 0)) {
+      return { verified: true, isAncestor: false };
+    }
+    if (behindBy === 0 && (status === 'ahead' || status === 'identical')) return { verified: true, isAncestor: true };
+    return { verified: false };
   }
 
   async function readMergeReceipt({ prNumber, headSha, dispatchedAt }, nowMs) {
@@ -352,7 +365,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, readMergeReceipt, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
+  return { getIssue, getPullRequest, checkCommitAncestry, readMergeReceipt, listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

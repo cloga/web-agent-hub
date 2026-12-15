@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, findMemberById } = require('./auth');
-const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { compareHostCapacity, isHostExecutionHealthy, normalizeHostCapacity } = require('./hostCapacity');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup, hostGroup } = require('./protocol');
 const {
@@ -34,7 +34,7 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
-const { withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
@@ -49,6 +49,7 @@ const IN_FLIGHT_CI_STATUSES = new Set(['pending', 'queued', 'in_progress', 'runn
 const FAILED_CI_STATUSES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MERGE_LEASE_MS = 120 * 1000;
+const verifierRoutingQueue = new WeakMap();
 
 function normalizeFullSha(value) {
   const raw = String(value || '').trim();
@@ -447,6 +448,28 @@ function isReviewedRejectionEntry(entry) {
   return Boolean(entry && (entry.verdict === 'rejected' || entry.rawVerdict === 'rejected'));
 }
 
+function findPriorCriticRejection(history) {
+  return history.findLast((entry) => (
+    isReviewedRejectionEntry(entry) && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
+  ));
+}
+
+function incrementalReviewPair(workOrder, headSha, priorEntry) {
+  const head = normalizeFullSha(headSha);
+  const priorSha = normalizeFullSha(priorEntry.reviewedSha || priorEntry.headSha);
+  if (!head) return { fallbackReason: 'invalid_head_sha' };
+  if (!priorSha || !String(priorEntry.evidence || '').trim()) return { fallbackReason: 'missing_persisted_baseline' };
+  const structured = structuredDeliveryEvidence(workOrder);
+  const claimedPrior = workOrder.priorReviewedSha || structured?.priorReviewedSha || '';
+  if (claimedPrior && normalizeFullSha(claimedPrior) !== priorSha) return { fallbackReason: 'baseline_mismatch' };
+  if (priorSha === head) return { fallbackReason: 'identical_head_sha' };
+  return { priorSha, headSha: head };
+}
+
+function boundReviewRepo(workOrder) {
+  return normalizeRepo(workOrder.configSnapshot?.projectRepo?.repo || workOrder.projectRepo?.repo);
+}
+
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {}) {
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
   const priorIsolatedCount = history.filter((entry) => (
@@ -457,9 +480,7 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
     ? Number(workOrder.reviewMetrics.reviewRounds)
     : 0;
   const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
-  const priorEntry = history.findLast((entry) => (
-    isReviewedRejectionEntry(entry) && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
-  ));
+  const priorEntry = findPriorCriticRejection(history);
   if (!priorEntry) return { mode: 'full', reviewRound };
   const reviewedSha = normalizeFullSha(priorEntry.reviewedSha);
   const evidence = String(priorEntry.evidence || '').trim().slice(0, 600);
@@ -476,18 +497,8 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
     ...(priorBlockingFindings.length > 0 ? { priorBlockingFindings } : {}),
   };
   const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', ...sharedMeta, fallbackReason });
-  const currentSha = normalizeFullSha(headSha);
-  const candidateSha = priorEntry.reviewedSha ? reviewedSha : normalizeFullSha(priorEntry.headSha);
-  if (!currentSha) return repairPatch('invalid_head_sha');
-  if (!candidateSha || !evidence) return repairPatch('missing_persisted_baseline');
-  const structured = structuredDeliveryEvidence(workOrder);
-  const claimedPrior = workOrder.priorReviewedSha || structured?.priorReviewedSha || '';
-  if (claimedPrior && normalizeFullSha(claimedPrior) !== candidateSha) {
-    return repairPatch('baseline_mismatch');
-  }
-  if (candidateSha === currentSha) {
-    return repairPatch('identical_head_sha');
-  }
+  const { priorSha: candidateSha, headSha: currentSha, fallbackReason } = incrementalReviewPair(workOrder, headSha, priorEntry);
+  if (fallbackReason) return repairPatch(fallbackReason);
   const incremental = {
     mode: 'incremental', ...sharedMeta, priorReviewedSha: candidateSha, diffRange: `${candidateSha}..${currentSha}`,
   };
@@ -500,7 +511,7 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor } = {
     }
     return ancestorOk ? incremental : repairPatch('not_ancestor');
   }
-  const ancestry = latestDeliveryAppend(workOrder.appends)?.verificationAncestry || workOrder.verificationAncestry || null;
+  const ancestry = workOrder.verificationAncestry;
   const matchesPair = Boolean(
     ancestry && typeof ancestry === 'object' && ancestry.verified === true
     && normalizeFullSha(ancestry.priorSha) === candidateSha
@@ -647,7 +658,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   };
 }
 
-function selectVerifierHost({ workOrder, hosts, preferredHostId }) {
+function selectVerifierHost({ workOrder, hosts, preferredHostId, inFlightCounts = new Map() }) {
   const eligible = hosts.filter((h) => h.online === true
     && isHostExecutionHealthy(h, { requireSdk: true })
     && (h.adapterType === 'copilot-cli' || h.capabilities?.superMaster === true)
@@ -658,15 +669,57 @@ function selectVerifierHost({ workOrder, hosts, preferredHostId }) {
   const machines = new Set(hosts.filter((h) => executors.has(h.hostId) && h.machine).map((h) => h.machine.toLowerCase()));
   const independent = eligible.filter((h) => !executors.has(h.hostId)
     && (!h.machine || !machines.has(h.machine.toLowerCase())));
+  const effectiveLoad = (host) => {
+    const capacity = normalizeHostCapacity(host);
+    const inFlight = inFlightCounts.get(host.hostId);
+    return Math.max(capacity.activeTurnsCount ?? Number(capacity.busy), inFlight?.verifying || 0)
+      + (inFlight?.preparing || 0);
+  };
   // Preserve the existing same-host fallback, always using an isolated verifier session.
   const pool = independent.length ? independent : eligible;
   if (pool.length) return pool.sort((a, b) => (
-    compareHostCapacity(a, b)
-    ||
-    Number(b.hostId === preferredHostId) - Number(a.hostId === preferredHostId)
+    effectiveLoad(a) - effectiveLoad(b)
+    || Number(a.hostId === preferredHostId) - Number(b.hostId === preferredHostId)
     || a.hostId.localeCompare(b.hostId)
   ))[0];
   return null;
+}
+
+async function loadInFlightVerifierCounts(store, roomId, sessions) {
+  const rooms = new Set([roomId]);
+  for (const session of sessions) {
+    if (session.sessionRole === VERIFIER_ROLE) {
+      if (session.targetWorkOrderRoomId && !session.archivedAt) rooms.add(session.targetWorkOrderRoomId);
+    } else if (session.kind === 'room' || session.isSuperMaster) {
+      rooms.add(session.sessionId);
+    }
+  }
+  const counts = new Map();
+  await Promise.all([...rooms].map(async (id) => {
+    const orders = await store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary', abortSignal: roomSweepSignal() });
+    for (const order of orders) {
+      const { verifierHostId, verificationStatus } = order;
+      if (!verifierHostId || order.stoppedAt || order.supersededBy || !['preparing', 'verifying'].includes(verificationStatus)) continue;
+      if (!counts.has(verifierHostId)) counts.set(verifierHostId, { preparing: 0, verifying: 0 });
+      counts.get(verifierHostId)[verificationStatus] += 1;
+    }
+  }));
+  return counts;
+}
+
+async function withVerifierRoutingLock(store, claim) {
+  const previous = verifierRoutingQueue.get(store);
+  let release;
+  const slot = new Promise((resolve) => { release = resolve; });
+  verifierRoutingQueue.set(store, slot);
+  try {
+    // The next local claim must see this claim's persisted preparing status, not wait for dispatch.
+    await previous;
+    return await claim();
+  } finally {
+    release();
+    if (verifierRoutingQueue.get(store) === slot) verifierRoutingQueue.delete(store);
+  }
 }
 
 function resetHumanDecisionState() {
@@ -763,23 +816,39 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
-  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, null, { includeVerifierFailures: true });
+  const sessions = store.listSessionsForMember(member.memberId);
+  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, sessions, { includeVerifierFailures: true });
   hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
   const hostSnapshot = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {})).map((id) => {
     const h = hosts.find((host) => host.hostId === id);
     return { hostId: id, online: h ? h.online : false, lastSeenAt: h?.lastSeenAt || '' };
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
-  const host = offlineExecution ? null : selectVerifierHost({ workOrder, hosts, preferredHostId: smSession.hostId });
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
   const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution
     ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
   const githubOperationVerification = operationCandidate
     ? await createGitHubIssueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
+  let observedAncestry = null;
+  const deterministicOrder = isDeterministicDeliveryOrder(workOrder);
+  const ancestryRepo = boundReviewRepo(workOrder);
+  if (typeof isAncestor !== 'function' && ancestryRepo && !offlineExecution && !deterministicOrder) {
+    const prior = findPriorCriticRejection(Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : []);
+    if (prior) {
+      const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot, githubVerification });
+      if (precheck.passed || (!precheck.inFlight && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy }))) {
+        const pair = incrementalReviewPair(workOrder, precheck.headSha, prior);
+        if (!pair.fallbackReason) {
+          const result = await createGitHubIssueReader(ancestryRepo).checkCommitAncestry(pair.priorSha, pair.headSha);
+          observedAncestry = { ...pair, ...result };
+        }
+      }
+    }
+  }
   const observedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const now = new Date().toISOString();
-  const claim = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
+  const claimVerification = () => store.mutateWorkOrder(roomId, workOrder.workOrderId, async (latest) => {
     if (preparationGuard && !preparationGuard(latest)) return { abort: true };
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
@@ -942,11 +1011,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     }
     const routeHost = offlineExecution ? null : recovering
       ? selectVerifierHost({ workOrder: latest, hosts: hosts.filter((h) => h.hostId === latest.verifierHostId) })
-      : host;
+      : selectVerifierHost({ workOrder: latest, hosts, preferredHostId: smSession.hostId,
+        inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions) });
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : '没有在线且具备授权的验收节点。';
     const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
     if (!routeHost && !triage) return { abort: true };
-    const claimReviewScope = routeHost ? resolveIncrementalReviewBaseline(latest, precheck.headSha, { isAncestor }) : null;
+    const verificationAncestry = observedAncestry && ancestryRepo === boundReviewRepo(latest)
+      && observedAncestry.headSha === normalizeFullSha(precheck.headSha) ? observedAncestry : null;
+    const claimReviewScope = routeHost
+      ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, { isAncestor }) : null;
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
@@ -954,14 +1027,15 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
         verificationAlertPending: false,
         verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
-        verifierHostId: recovering ? latest.verifierHostId : (host?.hostId || ''),
-        verifierHostName: recovering ? latest.verifierHostName : (host?.displayName || host?.hostId || ''),
+        verifierHostId: recovering ? latest.verifierHostId : (routeHost?.hostId || ''),
+        verifierHostName: recovering ? latest.verifierHostName : (routeHost?.displayName || routeHost?.hostId || ''),
         verificationStartedAt: recovering ? latest.verificationStartedAt : now,
         verificationLeaseUntil: new Date(Date.now() + 120000).toISOString(),
         verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
         ...(claimReviewScope ? {
+          verificationAncestry,
           reviewMetrics: updateReviewMetrics(latest.reviewMetrics, {
             runId,
             reviewScopeMode: claimReviewScope.mode || 'full',
@@ -974,6 +1048,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       }, result: { claimed: true },
     };
   });
+  const claim = offlineExecution || deterministicOrder ? await claimVerification() : await withVerifierRoutingLock(store, claimVerification);
   if (!claim.result?.claimed) {
     if (claim.workOrder?.verificationAlertPending && claim.workOrder.verificationStatus === 'escalated') {
       await notifyVerificationEscalation(store, claim.workOrder, send);
