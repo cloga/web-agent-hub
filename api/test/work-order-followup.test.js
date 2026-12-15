@@ -360,6 +360,7 @@ test('AC3: crash recovery, rollover successor following, received-undisposed bou
     r1.followupHook.wakeTurnId,
     { messageId: 'm_noop_1', role: 'assistant', status: 'completed' },
   );
+  await store.updateSession(sm2.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
   assert.equal(received.followupHook.status, FOLLOWUP_STATUSES.RECEIVED);
 
   // After 15 min missed-check window, reconciler re-wakes (attempt 2), then attempt 3, then exhausts -> BLOCKED
@@ -382,6 +383,7 @@ test('AC3: crash recovery, rollover successor following, received-undisposed bou
       current.followupHook.wakeTurnId,
       { messageId: `m_noop_${attempt}`, role: 'assistant', status: 'completed' },
     );
+    await store.updateSession(sm2.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
   }
   const exhausted = await reconcileWorkOrderFollowup({
     store,

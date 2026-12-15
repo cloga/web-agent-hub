@@ -390,9 +390,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     && (latest.handoffRecovery?.count || 0) === recoveryCount && handbackDelivery(latest) === deliveryKey;
   const latest = await store.getWorkOrder(roomId, workOrderId);
   if (!pending(latest)) return latest;
-  const { superMasterRunnerPayload, hasUserRecovery } = require('./superMaster');
+  const { superMasterRunnerPayload, shouldDeferBackgroundWake } = require('./superMaster');
   const parent = await resolveLeadTriageParent(store, latest);
-  if (!parent || hasUserRecovery(parent) || !await authorizeRunner(parent, latest)) return latest;
+  if (!parent || shouldDeferBackgroundWake(parent) || !await authorizeRunner(parent, latest)) return latest;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
@@ -416,11 +416,16 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
         },
       } : {}),
     }, result: true } : { abort: true });
+  let deferredByBusyRunner = false;
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current) || !pending(current) || (Number.isFinite(nowMs) ? nowMs : Date.now()) >= leaseUntil) return false;
     const resolved = await resolveLeadTriageParent(store, current);
-    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId && !hasUserRecovery(resolved)
+    if (shouldDeferBackgroundWake(resolved)) {
+      deferredByBusyRunner = true;
+      return false;
+    }
+    return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
       && await authorizeRunner(resolved, current);
   };
   const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
@@ -490,6 +495,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const failedAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
     if (!ownsLease(current)) return { abort: true };
+    if (deferredByBusyRunner) {
+      return { patch: { triageParentHandbackLeaseUntil: 0 } };
+    }
     const prev = current.handoffRecovery || {};
     const retryCount = Number(prev.retryCount || 0) + 1;
     const exhausted = retryCount >= MAX_HANDBACK_RETRIES;

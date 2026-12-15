@@ -1497,6 +1497,7 @@ async function handleAppendMessage(request, {
         ? await store.getMessage(sessionId, sourceMessageId) : null;
       const visibleRecoverySource = isNativeReplaySource(source);
       const hiddenFollowup = source?.hidden === true && isFollowupWakeMessage(source);
+      const hiddenTriageHandback = source?.hidden === true && isLeadTriageHandbackMessage(source);
       const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
@@ -1524,9 +1525,14 @@ async function handleAppendMessage(request, {
           content: FRESH_PAGE_CONTEXT_NOTICE,
           recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
         } : (hiddenFollowup && nativeContextRejection ? {
+          hidden: true,
           content: '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。',
           recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
-        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {}))),
+        } : (hiddenTriageHandback && nativeContextRejection ? {
+          hidden: true,
+          content: '后台分诊接管未能恢复上下文，本轮未执行。系统将按重试策略重新接管。',
+          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
+        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {})))),
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
