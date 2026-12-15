@@ -94,8 +94,9 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
 
   async function getPullRequest(number, accessToken = '') {
     const url = `${web}/pull/${number}`;
-    const { value, unavailable } = await read(`/pulls/${number}`, accessToken);
+    const { value, unavailable, httpStatus } = await read(`/pulls/${number}`, accessToken);
     if (unavailable) return { unavailable: true };
+    if (httpStatus === 404) return { missing: true, httpStatus };
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
     return { value, url };
@@ -224,7 +225,10 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500) }
       return blocked('Invalid PR number or head SHA.');
     }
     const accessToken = repoReadToken();
-    const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
+    const { value: pr, unavailable, httpStatus } = await getPullRequest(prNumber, accessToken);
+    if (httpStatus === 404 && !accessToken) {
+      return blocked('GitHub returned 404 without Hub cloud read credentials for this repository. The repository may be private, or the PR may not exist.');
+    }
     if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
     if (pr.head?.sha !== headSha) return blocked('GitHub PR head SHA does not match the delivery.');

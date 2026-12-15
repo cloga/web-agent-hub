@@ -49,7 +49,7 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
   const prUrl = `https://github.com/${repo}/pull/196`;
   const names = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
   for (const [scenario, blocker] of [
-    ['body only', /PR was not found/], ['unavailable', /PR data is unavailable/],
+    ['body only', /404 without Hub cloud read credentials/], ['unavailable', /PR data is unavailable/],
     ['draft', /not open and non-draft/], ['closed', /not open and non-draft/],
     ['wrong head', /head SHA does not match/], ['unrelated workflow', /workflow run is bound/],
     ['missing check', /browser-ux-suites/], ['wrong check SHA', /api-unit/],

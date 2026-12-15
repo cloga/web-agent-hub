@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
+const { normalizeRepo } = require('./githubAuth');
 const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
@@ -41,11 +42,14 @@ function negotiateVerificationStrategy({
   isSuperMasterWorkOrder = false,
   taskType = '',
   executionMode = 'hitl',
+  projectRepo = '',
   targetHosts = [],
   parallelVerification = true,
 } = {}) {
   if (!isSuperMasterWorkOrder || !parallelVerification) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
   if (isReadOnlyWorkOrder({ taskType }, executionMode)) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
+  const repo = normalizeRepo(projectRepo);
+  if (!repo || repo !== normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO)) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
   if (!Array.isArray(targetHosts) || targetHosts.length === 0) return VERIFICATION_STRATEGIES.LEGACY_DUAL;
   return targetHosts.every((host) => isHostUnifiedPremergeCapable(host))
     ? VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE
