@@ -1,0 +1,379 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const {
+  normalizeDependsOn,
+  normalizeConflictScope,
+  normalizeConflictPaths,
+  validatePrerequisiteRefs,
+  detectDependencyCycle,
+  evaluateWorkOrderDependencies,
+} = require('../src/lib/workOrderDependencies');
+
+const originalLoad = Module._load;
+Module._load = function loadWithAzureStub(request) {
+  if (request === '@azure/functions') return { app: { http() {} } };
+  return originalLoad.apply(this, arguments);
+};
+let MemoryStore, resetStoreForTest, auth, webPubSub, sessions;
+try {
+  ({ MemoryStore, resetStoreForTest } = require('../src/lib/store'));
+  auth = require('../src/lib/auth');
+  webPubSub = require('../src/lib/webPubSub');
+  sessions = require('../src/functions/sessions');
+} finally {
+  Module._load = originalLoad;
+}
+
+process.env.HUB_SESSION_SECRET ||= 'test-session-secret-work-order-deps-0123456789';
+process.env.HUB_MEMBERS_JSON ||= JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'test-passcode' }]);
+
+function ownerCookie() {
+  return auth.buildSessionCookie(auth.signSessionToken('owner'), { secure: false }).split(';')[0];
+}
+
+function makeReq({ params = {}, headers = {}, body = {} } = {}) {
+  const hdrs = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return {
+    params,
+    headers: { get: (name) => hdrs.get(String(name).toLowerCase()) || null },
+    json: async () => body,
+  };
+}
+
+async function createDependencyFixture(t) {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const sent = [];
+  const origSendToUser = webPubSub.sendToUser;
+  const origSendToGroup = webPubSub.sendToGroup;
+  webPubSub.sendToUser = async (payload) => { sent.push(payload); return { sent: true }; };
+  webPubSub.sendToGroup = async () => ({ sent: true });
+  t.after(() => {
+    webPubSub.sendToUser = origSendToUser;
+    webPubSub.sendToGroup = origSendToGroup;
+    resetStoreForTest(null);
+  });
+
+  const nowIso = new Date().toISOString();
+  await store.saveAgentNode({
+    agentId: 'worker-a',
+    displayName: 'Worker A',
+    adapterType: 'copilot-cli',
+    allowedMembers: ['owner'],
+  });
+  await store.upsertHost({
+    hostId: 'worker-a',
+    displayName: 'Worker A',
+    adapterType: 'copilot-cli',
+    lastSeenAt: nowIso,
+    online: true,
+    workspaceTree: [{
+      workspaceId: 'ws_repo',
+      title: 'web-agent-hub',
+      path: '/workspace/project',
+      git: { repo: 'example/project', pushHealth: 'ready', canCreatePr: true, canGitPush: true },
+    }],
+  });
+  const smSession = await store.createSession({
+    sessionId: 'sm_dep_test',
+    memberId: 'owner',
+    hostId: 'worker-a',
+    title: 'Super Master',
+    kind: 'single',
+    isSuperMaster: true,
+    projectRepo: { repo: 'example/project' },
+  });
+  return { store, smSession, sent };
+}
+
+test('normalizeDependsOn & detectDependencyCycle enforce same-repo refs and reject direct/indirect cycles', () => {
+  const good = normalizeDependsOn([
+    'wo_base',
+    { kind: 'terminal', workOrderId: 'wo_other' },
+    { kind: 'pr_merged', repo: 'example/project', prNumber: 207 },
+  ], { defaultRoomId: 'sm_1', boundRepo: 'example/project' });
+  assert.equal(good.ok, true);
+  assert.equal(good.dependsOn.length, 3);
+
+  const crossRepo = normalizeDependsOn([
+    { kind: 'pr_merged', repo: 'other/repo', prNumber: 5 },
+  ], { defaultRoomId: 'sm_1', boundRepo: 'example/project' });
+  assert.equal(crossRepo.ok, false);
+  assert.equal(crossRepo.code, 'CROSS_REPO_DEPENDENCY');
+
+  const unknownRef = validatePrerequisiteRefs(
+    [{ kind: 'verified', workOrderId: 'wo_missing' }],
+    new Map(),
+    { boundRepo: 'example/project' },
+  );
+  assert.equal(unknownRef.ok, false);
+  assert.equal(unknownRef.code, 'UNKNOWN_DEPENDENCY');
+
+  assert.equal(normalizeConflictScope('  deploy-swa  '), 'deploy-swa');
+  assert.deepEqual(normalizeConflictPaths(['web\\app.js', './web/app.js', 'api/src/']), ['web/app.js', 'api/src']);
+  assert.equal(normalizeConflictPaths(['../secret']), null);
+
+  // Self cycle
+  const selfCycle = detectDependencyCycle('wo_a', [{ kind: 'verified', workOrderId: 'wo_a' }], []);
+  assert.equal(selfCycle.hasCycle, true);
+
+  // 3-node indirect cycle: wo_a -> wo_b -> wo_c -> wo_a
+  const existing = [
+    { workOrderId: 'wo_b', dependsOn: [{ kind: 'verified', workOrderId: 'wo_c' }] },
+    { workOrderId: 'wo_c', dependsOn: [{ kind: 'verified', workOrderId: 'wo_a' }] },
+  ];
+  const indirect = detectDependencyCycle('wo_a', [{ kind: 'verified', workOrderId: 'wo_b' }], existing);
+  assert.equal(indirect.hasCycle, true);
+  assert.deepEqual(indirect.cycle, ['wo_a', 'wo_b', 'wo_c', 'wo_a']);
+});
+
+test('1->N fan-out and M->1 fan-in persist queued_blocked without occupying slots and auto-dequeue with zero LLM', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+
+  // Create two base running work orders (wo_base1, wo_base2)
+  const base1 = await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_base1', roomId: sessionId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+  const base2 = await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_base2', roomId: sessionId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+
+  // 1->N fan-out: fanA and fanB both depend on wo_base1
+  const dispatchQueued = (title, dependsOn, extra = {}) => sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId },
+    headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a',
+      projectRepo: 'example/project',
+      title,
+      prompt: `Execute ${title}`,
+      acceptanceCriteria: ['Run unit tests and verify'],
+      dependsOn,
+      ...extra,
+    },
+  }));
+
+  const fanARes = await dispatchQueued('Fan A', [base1.workOrderId], { idempotencyKey: 'fan-a-dedup' });
+  const fanADup = await dispatchQueued('Fan A', [base1.workOrderId], { idempotencyKey: 'fan-a-dedup' });
+  const fanBRes = await dispatchQueued('Fan B', [base1.workOrderId]);
+  assert.equal(fanARes.status, 201);
+  assert.equal(fanADup.status, 200);
+  assert.equal(fanADup.jsonBody.deduplicated, true);
+  assert.equal(fanADup.jsonBody.workOrder.workOrderId, fanARes.jsonBody.workOrder.workOrderId);
+  assert.equal(fanBRes.status, 201);
+  assert.equal(fanARes.jsonBody.workOrder.status, 'queued_blocked');
+  assert.equal(fanARes.jsonBody.summary.status, 'queued_blocked');
+  assert.equal(fanBRes.jsonBody.workOrder.status, 'queued_blocked');
+  assert.deepEqual(fanARes.jsonBody.workOrder.nodes, {});
+  assert.equal((await store.listPendingTurns('worker-a')).length, 0, 'queued_blocked must not dispatch turn.start immediately');
+
+  // M->1 fan-in: joinOrder depends on BOTH wo_base1 and wo_base2
+  const joinRes = await dispatchQueued('Join M->1', [
+    { kind: 'verified', workOrderId: base1.workOrderId },
+    { kind: 'verified', workOrderId: base2.workOrderId },
+  ]);
+  assert.equal(joinRes.status, 201);
+  const joinId = joinRes.jsonBody.workOrder.workOrderId;
+
+  // Satisfy only base1 -> fanA and fanB auto-dequeue, joinOrder stays queued_blocked
+  await store.mutateWorkOrder(sessionId, base1.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+  await sessions.reconcileAllExpiredRoomBatches(store, Date.now());
+
+  const fanA = await store.getWorkOrder(sessionId, fanARes.jsonBody.workOrder.workOrderId);
+  const fanB = await store.getWorkOrder(sessionId, fanBRes.jsonBody.workOrder.workOrderId);
+  const joinMid = await store.getWorkOrder(sessionId, joinId);
+  assert.equal(fanA.status, 'running');
+  assert.equal(fanB.status, 'running');
+  assert.equal(joinMid.status, 'queued_blocked');
+  const pendingAfterFanout = await store.listPendingTurns('worker-a');
+  assert.equal(pendingAfterFanout.length, 2);
+  assert.equal(pendingAfterFanout[0].envelope.payload.workspacePath, '/workspace/project');
+  assert.equal(pendingAfterFanout[0].envelope.payload.requireWorkspacePath, true);
+  assert.equal(pendingAfterFanout[0].envelope.payload.reportFailureToHub, true);
+  assert.match(pendingAfterFanout[0].envelope.payload.prompt, /Run unit tests and verify/);
+
+  // Satisfy base2 -> joinOrder auto-dequeues (simulating restart/next sweep)
+  await store.mutateWorkOrder(sessionId, base2.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+  await sessions.reconcileAllExpiredRoomBatches(store, Date.now() + 1000);
+  const joinAfter = await store.getWorkOrder(sessionId, joinId);
+  assert.equal(joinAfter.status, 'running');
+  assert.equal((await store.listPendingTurns('worker-a')).length, 3);
+});
+
+test('prerequisite permanent failure records visible permanently_blocked reason; update and cancel work', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_pred', roomId: sessionId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_alt', roomId: sessionId, status: 'completed', verificationStatus: 'verified',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+
+  const childRes = await sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId },
+    headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a',
+      projectRepo: 'example/project',
+      title: 'Child Task',
+      prompt: 'Do child work',
+      acceptanceCriteria: ['Pass tests'],
+      dependsOn: ['wo_pred'],
+    },
+  }));
+  const childId = childRes.jsonBody.workOrder.workOrderId;
+
+  // Fail prerequisite -> reconciler marks permanently_blocked with clear reason
+  await store.mutateWorkOrder(sessionId, 'wo_pred', () => ({
+    patch: { status: 'stopped', stoppedAt: new Date().toISOString(), verificationStatus: 'stopped' },
+  }));
+  await sessions.reconcileAllExpiredRoomBatches(store, Date.now());
+  const blocked = await store.getWorkOrder(sessionId, childId);
+  assert.equal(blocked.status, 'queued_blocked');
+  assert.equal(blocked.dependencyState.status, 'permanently_blocked');
+  assert.match(blocked.dependencyState.reason, /wo_pred/);
+
+  // Cycle rejection on PATCH /dependencies
+  const cycleRes = await sessions.handleUpdateWorkOrderDependencies(makeReq({
+    params: { sessionId, workOrderId: childId },
+    headers: { cookie: ownerCookie() },
+    body: { dependsOn: [childId] },
+  }));
+  assert.equal(cycleRes.status, 400);
+  assert.equal(cycleRes.jsonBody.code, 'DEPENDENCY_CYCLE');
+
+  // Re-point to verified wo_alt via PATCH /dependencies -> ready
+  const patchRes = await sessions.handleUpdateWorkOrderDependencies(makeReq({
+    params: { sessionId, workOrderId: childId },
+    headers: { cookie: ownerCookie() },
+    body: { dependsOn: ['wo_alt'] },
+  }));
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.jsonBody.workOrder.dependencyState.status, 'ready');
+
+  // Cancel queued_blocked cleanly
+  const stopRes = await sessions.handleStopWorkOrder(makeReq({
+    params: { sessionId, workOrderId: childId },
+    headers: { cookie: ownerCookie() },
+    body: {},
+  }));
+  assert.equal(stopRes.status, 200);
+  const stoppedChild = await store.getWorkOrder(sessionId, childId);
+  assert.ok(stoppedChild.stoppedAt);
+  assert.equal(stoppedChild.verificationStatus, 'stopped');
+});
+
+test('concurrent dequeue sweeps prevent double-dispatch via atomic CAS lease', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_done', roomId: sessionId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+  const childRes = await sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId },
+    headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a',
+      projectRepo: 'example/project',
+      title: 'Concurrent Guard',
+      prompt: 'Must dispatch only once',
+      acceptanceCriteria: ['Verify single dispatch'],
+      dependsOn: ['wo_done'],
+    },
+  }));
+  const childId = childRes.jsonBody.workOrder.workOrderId;
+
+  await store.mutateWorkOrder(sessionId, 'wo_done', () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+
+  const [r1, r2] = await Promise.all([
+    sessions.promoteQueuedBlockedWorkOrder(store, sessionId, childId, { nowMs: Date.now() }),
+    sessions.promoteQueuedBlockedWorkOrder(store, sessionId, childId, { nowMs: Date.now() }),
+  ]);
+  const dispatched = [r1, r2].filter((r) => r.state === 'dispatched');
+  assert.equal(dispatched.length, 1, 'exactly one concurrent sweeper may dispatch');
+  assert.equal((await store.listPendingTurns('worker-a')).length, 1);
+});
+
+test('conflictScope and conflictPaths hold overlapping orders until active order completes', async () => {
+  const active = {
+    workOrderId: 'wo_1', status: 'running', conflictScope: 'deploy-swa', conflictPaths: ['web/app.js'],
+    configSnapshot: { projectRepo: { repo: 'example/project' } },
+  };
+  const waitingScope = {
+    workOrderId: 'wo_2', status: 'queued_blocked', conflictScope: 'deploy-swa',
+    configSnapshot: { projectRepo: { repo: 'example/project' } },
+  };
+  const waitingPath = {
+    workOrderId: 'wo_3', status: 'queued_blocked', conflictPaths: ['web/app.js'],
+    configSnapshot: { projectRepo: { repo: 'example/project' } },
+  };
+  assert.equal((await evaluateWorkOrderDependencies(waitingScope, { roomOrders: [active, waitingScope] })).state, 'waiting');
+  assert.equal((await evaluateWorkOrderDependencies(waitingPath, { roomOrders: [active, waitingPath] })).state, 'waiting');
+
+  const done = { ...active, status: 'completed' };
+  assert.equal((await evaluateWorkOrderDependencies(waitingScope, { roomOrders: [done, waitingScope] })).state, 'ready');
+  assert.equal((await evaluateWorkOrderDependencies(waitingPath, { roomOrders: [done, waitingPath] })).state, 'ready');
+});
+
+test('dequeue skips pushHealth=blocked preferred host and falls back via compareHostCapacity', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+  const nowIso = new Date().toISOString();
+
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_pre', roomId: sessionId, status: 'running', verificationStatus: 'pending_delivery',
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, nodes: {},
+  });
+  const queued = await sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId },
+    headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a',
+      projectRepo: 'example/project',
+      title: 'Fallback Host Test',
+      prompt: 'Must route to healthy fallback host',
+      acceptanceCriteria: ['Route cleanly'],
+      dependsOn: ['wo_pre'],
+    },
+  }));
+  const queuedId = queued.jsonBody.workOrder.workOrderId;
+
+  // Mark worker-a pushHealth=blocked and register two healthy fallback hosts (worker-b busy, worker-c idle)
+  await store.upsertHost({
+    hostId: 'worker-a', displayName: 'Worker A', adapterType: 'copilot-cli', lastSeenAt: nowIso, online: true,
+    workspaceTree: [{ workspaceId: 'ws_repo', title: 'web-agent-hub', path: '/workspace/a', git: { repo: 'example/project', pushHealth: 'blocked' } }],
+  });
+  for (const [hid, activeTurnsCount] of [['worker-b', 2], ['worker-c', 0]]) {
+    await store.saveAgentNode({ agentId: hid, displayName: hid, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+    await store.upsertHost({
+      hostId: hid, displayName: hid, adapterType: 'copilot-cli', lastSeenAt: nowIso, online: true,
+      activeTurnsCount, maxConcurrentTurns: 4,
+      workspaceTree: [{ workspaceId: `ws_${hid}`, title: 'web-agent-hub', path: `/workspace/${hid}`, git: { repo: 'example/project', pushHealth: 'ready', canCreatePr: true } }],
+    });
+  }
+
+  await store.mutateWorkOrder(sessionId, 'wo_pre', () => ({
+    patch: { status: 'completed', verificationStatus: 'verified' },
+  }));
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, sessionId, queuedId, { nowMs: Date.now() });
+  assert.equal(promoted.state, 'dispatched');
+  assert.equal(promoted.hostId, 'worker-c');
+  assert.equal((await store.listPendingTurns('worker-c')).length, 1);
+  assert.equal((await store.listPendingTurns('worker-a')).length, 0);
+});

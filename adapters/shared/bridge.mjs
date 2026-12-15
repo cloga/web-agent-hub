@@ -2448,6 +2448,9 @@ export class WebAgentHubBridge {
     independentTask = false,
     followup = null,
     followupOf = null,
+    dependsOn = null,
+    conflictScope = '',
+    conflictPaths = null,
     wakeOnTerminal = false,
     explicitApproval = false,
     sourceMessageId = '',
@@ -2480,6 +2483,9 @@ export class WebAgentHubBridge {
       ...(independentTask === true ? { independentTask: true } : {}),
       ...(followup && typeof followup === 'object' ? { followup } : {}),
       ...(followupOf && typeof followupOf === 'object' ? { followupOf } : {}),
+      ...(Array.isArray(dependsOn) && dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(conflictScope ? { conflictScope: String(conflictScope).trim() } : {}),
+      ...(Array.isArray(conflictPaths) && conflictPaths.length > 0 ? { conflictPaths } : {}),
       ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
     };
     const send = (requestBody) => this._hubApiRequest('POST', `/api/sessions/${encodeURIComponent(sid)}/work-orders`, requestBody);
@@ -3032,6 +3038,31 @@ export class WebAgentHubBridge {
               },
               required: ['workOrderId'],
             },
+            dependsOn: {
+              type: 'array',
+              description: '可选：持久前置依赖清单（workOrderId 字符串或同仓对象 { kind: "verified"|"terminal"|"pr_merged", workOrderId?, prNumber?, repo? }）；未满足时以 queued_blocked 落盘并在满足后零 LLM 自动出队',
+              items: {
+                anyOf: [
+                  { type: 'string' },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: { type: 'string', enum: ['verified', 'terminal', 'pr_merged'] },
+                      workOrderId: { type: 'string' },
+                      roomId: { type: 'string' },
+                      repo: { type: 'string' },
+                      prNumber: { type: 'integer' },
+                    },
+                  },
+                ],
+              },
+            },
+            conflictScope: { type: 'string', description: '可选：互斥冲突域标识，同仓同域有运行中工单时自动排队等待' },
+            conflictPaths: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '可选：互斥相对文件路径列表，与同仓运行中工单路径重叠时自动排队等待',
+            },
             wakeOnTerminal: {
               type: 'boolean',
               description: '可选（默认 false）：轻量登记终态/验收/阻塞/人工边界持久唤醒 Super Master 对账（60 秒同域合批，紧急 L3 不延迟，不授新权）',
@@ -3063,6 +3094,9 @@ export class WebAgentHubBridge {
             independentTask: args.independentTask === true,
             followup: args.followup || null,
             followupOf: args.followupOf || null,
+            dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn : null,
+            conflictScope: args.conflictScope || '',
+            conflictPaths: Array.isArray(args.conflictPaths) ? args.conflictPaths : null,
             wakeOnTerminal: Boolean(args.wakeOnTerminal),
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
