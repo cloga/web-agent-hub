@@ -44,7 +44,7 @@ const {
   VERIFIER_ROLE,
   normalizeFullSha,
   isUnifiedPremergeOrder,
-  normalizePrReadyEvidence,
+  verifiedPremergePr,
   evaluatePremergeFindings,
   startIsolatedVerification,
   notifyVerificationEscalation,
@@ -1007,7 +1007,13 @@ function createSuperMasterVerificationHandlers({
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
       const reviewedSha = normalizeFullSha(latest.headSha || latest.verificationPrecheck?.headSha || '');
-      const prReady = unifiedOrder ? (latest.verificationPrecheck?.prReady || normalizePrReadyEvidence(latest)) : null;
+      const prReady = unifiedOrder ? verifiedPremergePr(latest) : null;
+      if (unifiedOrder && rawVerdict === 'verified' && !prReady) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'GITHUB_PREMERGE_UNVERIFIED',
+          error: 'The current delivery has no verified GitHub PR and CI evidence.',
+        } } };
+      }
       const unifiedNeedsL3Approval = Boolean(
         unifiedOrder && effectiveVerdict === 'verified' && prReady
         && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true

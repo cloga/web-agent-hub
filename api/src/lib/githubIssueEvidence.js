@@ -6,6 +6,10 @@ const MAX_EVIDENCE_PRS = 4;
 const DEPLOYMENT_LIMIT = 4;
 const API = 'https://api.github.com/repos';
 const WEB = 'https://github.com';
+const PREMERGE_REQUIRED_CHECKS = Object.freeze([
+  'api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites',
+]);
+const GITHUB_ACTIONS_APP_ID = 15368;
 const commitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
 const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const matchesUrl = (value, expected) => typeof value === 'string' && value.toLowerCase() === expected;
@@ -31,11 +35,14 @@ function createGitHubIssueReader(repo) {
   const signal = AbortSignal.timeout(8500);
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-  async function read(path) {
+  async function read(path, accessToken = '') {
     try {
       const response = await fetch(`${prefix}${path}`, {
         method: 'GET', redirect: 'manual', signal,
-        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+        headers: {
+          Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
       });
       if (response.status === 404 || (response.status >= 300 && response.status < 400)) return { missing: true };
       if (!response.ok) return { unavailable: true };
@@ -65,13 +72,68 @@ function createGitHubIssueReader(repo) {
     } };
   }
 
-  async function getPullRequest(number) {
+  async function getPullRequest(number, accessToken = '') {
     const url = `${web}/pull/${number}`;
-    const { value, unavailable } = await read(`/pulls/${number}`);
+    const { value, unavailable } = await read(`/pulls/${number}`, accessToken);
     if (unavailable) return { unavailable: true };
     if (!value || value.number !== number || !matchesUrl(value.html_url, url)
       || normalizeRepo(value.base?.repo?.full_name) !== repo) return { missing: true };
     return { value, url };
+  }
+
+  async function verifyPremerge({ prNumber, headSha }) {
+    const binding = { repo, prNumber, headSha };
+    const blocked = (reason) => ({ ...binding, status: 'blocked', reason });
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) {
+      return blocked('Invalid PR number or head SHA.');
+    }
+    const accessToken = normalizeRepo(process.env.HUB_GITHUB_PREMERGE_READ_REPO) === repo
+      ? process.env.HUB_GITHUB_PREMERGE_READ_TOKEN : '';
+    const { value: pr, unavailable } = await getPullRequest(prNumber, accessToken);
+    if (!pr) return blocked(unavailable ? 'GitHub PR data is unavailable or rate-limited.' : 'PR was not found in the bound repository.');
+    if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
+    if (pr.head?.sha !== headSha) return blocked('GitHub PR head SHA does not match the delivery.');
+
+    const { value: workflows, hasNext } = await read(
+      `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`, accessToken,
+    );
+    if (hasNext || !Array.isArray(workflows?.workflow_runs) || workflows.total_count !== workflows.workflow_runs.length) {
+      return blocked('GitHub CI workflow data is unavailable or incomplete.');
+    }
+    const run = workflows.workflow_runs.filter((item) => item?.path === '.github/workflows/ci.yml'
+      && item.event === 'pull_request' && item.head_sha === headSha
+      && Array.isArray(item.pull_requests) && item.pull_requests.some((pull) => pull?.number === prNumber
+        && pull.head?.sha === headSha))
+      .sort((a, b) => b.id - a.id)[0];
+    if (!Number.isSafeInteger(run?.id) || run.id < 1 || !Number.isSafeInteger(run.check_suite_id) || run.check_suite_id < 1) {
+      return blocked('No GitHub CI workflow run is bound to this PR and exact head SHA.');
+    }
+    if (['queued', 'in_progress', 'pending', 'requested', 'waiting'].includes(run.status)) {
+      return { ...binding, status: 'pending', runId: run.id };
+    }
+    if (run.status !== 'completed' || run.conclusion !== 'success') {
+      return blocked('The latest GitHub CI workflow run did not complete successfully.');
+    }
+
+    const checks = await read(`/check-suites/${run.check_suite_id}/check-runs?per_page=100&filter=latest`, accessToken);
+    const runs = checks.value?.check_runs;
+    if (checks.hasNext || !Array.isArray(runs) || checks.value.total_count !== runs.length) {
+      return blocked('GitHub CI check runs are unavailable or incomplete.');
+    }
+    const requiredRuns = [];
+    for (const name of PREMERGE_REQUIRED_CHECKS) {
+      const matches = runs.filter((check) => check?.name === name);
+      if (matches.length !== 1 || matches[0].head_sha !== headSha || matches[0].app?.id !== GITHUB_ACTIONS_APP_ID
+        || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
+        return blocked(`Required GitHub CI check ${name} is not completed/success for the exact head SHA.`);
+      }
+      requiredRuns.push({ name, headSha, status: matches[0].status, conclusion: matches[0].conclusion });
+    }
+    const { value: current } = await getPullRequest(prNumber, accessToken);
+    if (current?.head?.sha !== headSha || current.state !== 'open' || current.draft !== false) {
+      return blocked('GitHub PR changed or became unavailable while verifying CI.');
+    }
+    return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns };
   }
 
   async function checks(sha) {
@@ -135,7 +197,7 @@ function createGitHubIssueReader(repo) {
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, pullRequestEvidence };
+  return { getIssue, getPullRequest, pullRequestEvidence, verifyPremerge };
 }
 
-module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS };
+module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

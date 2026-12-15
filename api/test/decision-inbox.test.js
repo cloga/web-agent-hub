@@ -942,9 +942,9 @@ for (const action of ['retry', 'append']) {
       const completed = await handleAppendMessage({
         headers: { authorization: 'Bearer worker-token', 'x-hub-host-id': 'worker' },
         params: { sessionId: node.execSessionId },
-        json: async () => ({ role: 'assistant', status: 'done', turnId: id, content: 'Implementation complete.' }),
+        json: async () => ({ role: 'assistant', status: 'completed', turnId: id, content: 'Implementation complete.' }),
       });
-      assert.equal(completed.status, 201);
+      assert.equal(completed.status, id === 'old_turn' && action === 'retry' ? 409 : 201);
       assert.equal((await f.store.getWorkOrder('room', 'room_order')).status, id === 'old_turn' ? 'running' : 'completed');
     }
   });

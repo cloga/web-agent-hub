@@ -15,6 +15,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
 
 const { AzureStorageStore, MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { startIsolatedVerification } = require('../src/lib/superMasterVerifier');
 const {
   computeDispatchKey,
   evaluateDispatchGate,
@@ -40,6 +41,115 @@ const {
   handleStopSession,
   handleStopWorkOrder,
 } = require('../src/functions/sessions');
+
+test('Stage-1 verifies the bound PR and all five GitHub Actions checks independently of a terminal worker reply', async (t) => {
+  const repo = 'cloga/web-agent-hub';
+  const sha = '1'.repeat(40);
+  const newerSha = '2'.repeat(40);
+  const prUrl = `https://github.com/${repo}/pull/196`;
+  const names = ['api-unit', 'adapters-guardrails', 'browser-ux-probes', 'browser-ux-auth', 'browser-ux-suites'];
+  for (const [scenario, blocker] of [
+    ['body only', /PR was not found/], ['unavailable', /PR data is unavailable/],
+    ['draft', /not open and non-draft/], ['closed', /not open and non-draft/],
+    ['wrong head', /head SHA does not match/], ['unrelated workflow', /workflow run is bound/],
+    ['missing check', /browser-ux-suites/], ['wrong check SHA', /api-unit/],
+    ['non-Actions check', /api-unit/], ['skipped check', /api-unit/], ['failed check', /api-unit/],
+    ['head moved during lookup', /changed or became unavailable/], ['primary green'], ['append green'],
+  ]) {
+    await t.test(scenario, async (t) => {
+      const store = new MemoryStore();
+      const append = scenario === 'append green';
+      const readRepoKey = 'HUB_GITHUB_PREMERGE_READ_REPO';
+      const readTokenKey = 'HUB_GITHUB_PREMERGE_READ_TOKEN';
+      const priorEnv = { [readRepoKey]: process.env[readRepoKey], [readTokenKey]: process.env[readTokenKey] };
+      process.env[readRepoKey] = append ? repo : 'other/project';
+      process.env[readTokenKey] = 'fixture-read-only-token';
+      t.after(() => {
+        for (const [key, value] of Object.entries(priorEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      });
+      const smSession = await store.createSession({ sessionId: 'owner-room', hostId: 'critic', memberId: 'owner' });
+      await store.createSession({
+        sessionId: 'execution', hostId: 'worker', memberId: 'owner', workOrderRoomId: smSession.sessionId, workOrderId: 'order',
+      });
+      await store.createWorkOrder(smSession.sessionId, {
+        workOrderId: 'order', status: 'running', targetHostIds: ['worker'], verificationStrategy: 'hub_unified_premerge',
+        configSnapshot: { projectRepo: { repo } },
+        nodes: { worker: { status: append ? 'completed' : 'running', execSessionId: 'execution', turnId: 'primary' } },
+        appends: append ? [{ appendId: 'app', status: 'running', turnId: 'append', execSessionId: 'execution', targetHostId: 'worker' }] : [],
+      });
+      const reply = await handleAppendMessage({
+        params: { sessionId: 'execution' },
+        json: async () => ({
+          role: 'assistant', durationMs: 42, turnId: append ? 'append' : 'primary',
+          content: JSON.stringify({
+            state: 'pr_ready', prNumber: 196, prUrl, headSha: sha, riskTier: 'L2',
+            requiredChecks: ['api-unit'],
+            checkRuns: [{ name: 'api-unit', headSha: sha, status: 'completed', conclusion: 'success' }],
+          }),
+        }),
+      }, { store, authenticatedHost: { hostId: 'worker' } });
+      assert.equal(reply.status, 201);
+      let prReads = 0;
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(options.method, 'GET');
+        assert.equal(options.redirect, 'manual');
+        assert.equal(options.headers.Authorization, append ? 'Bearer fixture-read-only-token' : undefined);
+        const path = String(url).slice(`https://api.github.com/repos/${repo}`.length);
+        assert.ok(String(url).startsWith(`https://api.github.com/repos/${repo}/`));
+        if (path === '/pulls/196') {
+          prReads++;
+          if (scenario === 'body only') return new Response(null, { status: 404 });
+          if (scenario === 'unavailable') return new Response(null, { status: 503 });
+          return Response.json({
+            number: 196, html_url: prUrl, state: scenario === 'closed' ? 'closed' : 'open', draft: scenario === 'draft',
+            base: { repo: { full_name: repo } },
+            head: { sha: scenario === 'wrong head' || (scenario === 'head moved during lookup' && prReads === 2) ? newerSha : sha },
+          });
+        }
+        if (path === `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`) {
+          return Response.json({ total_count: 1, workflow_runs: [{
+            id: 11, check_suite_id: 12, path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success',
+            event: 'pull_request', head_sha: sha,
+            pull_requests: [{ number: scenario === 'unrelated workflow' ? 197 : 196, head: { sha } }],
+          }] });
+        }
+        assert.equal(path, '/check-suites/12/check-runs?per_page=100&filter=latest');
+        const checkRuns = names.map((name) => ({
+          name, head_sha: sha, app: { id: 15368 }, status: 'completed', conclusion: 'success',
+        }));
+        if (scenario === 'missing check') checkRuns.pop();
+        if (scenario === 'wrong check SHA') checkRuns[0].head_sha = newerSha;
+        if (scenario === 'non-Actions check') checkRuns[0].app.id = 1;
+        if (scenario === 'skipped check') checkRuns[0].conclusion = 'skipped';
+        if (scenario === 'failed check') checkRuns[0].conclusion = 'failure';
+        return Response.json({ total_count: checkRuns.length, check_runs: checkRuns });
+      });
+      const dispatched = [];
+      const result = await startIsolatedVerification({
+        store, smSession, roomId: smSession.sessionId, workOrder: await store.getWorkOrder(smSession.sessionId, 'order'),
+        hosts: ['worker', 'critic'].map((hostId) => ({ hostId, adapterType: 'copilot-cli', online: true })),
+        member: { memberId: 'owner', role: 'owner' }, policy: {},
+        dispatch: async (_store, hostId) => { dispatched.push(hostId); return { sent: true }; },
+        send: async () => ({ sent: true }),
+      });
+      const precheck = result.workOrder.verificationPrecheck;
+      assert.equal(precheck.passed, !blocker);
+      if (blocker) {
+        assert.match(precheck.shortCircuitReason, blocker);
+        assert.equal(result.stage1ShortCircuited, true);
+        assert.deepEqual(dispatched, []);
+      } else {
+        assert.equal(prReads, 2);
+        assert.equal(precheck.githubVerification.headSha, sha);
+        assert.deepEqual(precheck.githubVerification.checkRuns.map(({ name }) => name), names);
+        assert.deepEqual(dispatched, ['critic']);
+      }
+    });
+  }
+});
 
 const promptBuilders = [
   ['dispatch', (workOrder) => buildWorkOrderPrompt({ workOrder })],
@@ -895,6 +1005,7 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
         body: {
           role: 'assistant',
           turnId: wo.nodes['node-ok'].turnId,
+          durationMs: 42,
           content: '已完成前后端改造，npm run test:ci 全部通过。',
           effectiveModel: 'gpt-5.4',
         },
@@ -1003,6 +1114,7 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
         body: {
           role: 'assistant',
           turnId: woAfterRetry.nodes['node-off'].turnId,
+          durationMs: 42,
           content: '状态：完成\n恢复上线后回传最终结果。\n证据：测试全部通过',
           effectiveModel: 'gpt-5.4',
         },
@@ -1451,6 +1563,9 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
     assert.equal(wo.status, 'running');
     assert.equal(wo.configSnapshot.executionMode, 'hitl');
     const execSessionId = wo.nodes['slave-ok'].execSessionId;
+    const primaryEnvelope = (await store.getPendingTurn('slave-ok', wo.nodes['slave-ok'].turnId)).envelope;
+    assert.equal(primaryEnvelope.payload.workOrderId, wo.workOrderId);
+    assert.equal(primaryEnvelope.payload.workOrderRoomId, roomId);
 
     // 5. Append while running -> queued (does not interrupt), and duplicate triggers idempotency
     const humanAppendMsg = await store.appendMessage(roomId, {
@@ -1492,6 +1607,9 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
     assert.equal(append1Res.jsonBody.route, 'queue');
     assert.equal(Boolean(append1Res.jsonBody.deduplicated), false);
     assert.equal(append1Res.jsonBody.append.status, 'queued');
+    const appendEnvelope = (await store.getPendingTurn('slave-ok', append1Res.jsonBody.append.turnId)).envelope;
+    assert.equal(appendEnvelope.payload.workOrderId, wo.workOrderId);
+    assert.equal(appendEnvelope.payload.workOrderAppendId, append1Res.jsonBody.append.appendId);
 
     // 5c. Duplicate append with same idempotencyKey -> deduplicated
     const append1Dup = await handleAppendWorkOrder(
@@ -1517,6 +1635,7 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
         body: {
           role: 'assistant',
           turnId: wo.nodes['slave-ok'].turnId,
+          durationMs: 42,
           content: '初始需求已完成。',
         },
       }),
@@ -1541,6 +1660,7 @@ test('Phase 1 Master orchestration API: list_agents, delegated dispatch/append/s
         body: {
           role: 'assistant',
           turnId: append1Res.jsonBody.append.turnId,
+          durationMs: 42,
           content: '已补齐全部单元测试。',
         },
       }),

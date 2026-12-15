@@ -183,7 +183,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     const starts = (host) => events.filter((event) => event.type === 'turn.start' && event.hostId === host);
     const send = (prompt) => handleSubmitTurn(request({ body: { prompt } }));
     const finish = (event, content) => {
-      const req = request({ host: event.hostId, body: { turnId: event.turnId, content } });
+      const req = request({ host: event.hostId, body: { turnId: event.turnId, role: 'assistant', durationMs: 42, content } });
       if (event.hostId === 'researcher') req.headers['x-hub-host-token'] = 'fixture-worker-token';
       return handleAppendMessage({ ...req, params: { sessionId: event.sessionId } });
     };

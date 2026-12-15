@@ -81,7 +81,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.89',
+    version = '0.2.90',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -5007,6 +5007,7 @@ export class WebAgentHubBridge {
       await this._persistMessageWithRetry(sessionId, {
         turnId,
         role: 'assistant',
+        ...(deliveryFields.deliveryState === 'has_result' ? { status: 'completed' } : {}),
         content: finalText,
         attachments: outputAttachments,
         durationMs,

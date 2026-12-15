@@ -371,6 +371,26 @@ Missing or unverified state blocks the ask, without implying a host login
 failure. Host and runtime policy still apply. The DSH runner does not support a
 scoped MCP target and continues to reject that request.
 
+### Super Master work-order delivery evidence
+
+Primary and appended work-order turns carry the work-order ID. On completion,
+both adapters post `status: completed` and `deliveryState: has_result`. The Hub
+also accepts a standalone `pr_ready` JSON object or a fenced JSON block in an
+older worker's final `assistant` receipt with `durationMs` and no status or
+lifecycle markers. The authenticated host, execution session and turn must match
+the assignment, and any supplied work-order ID must match before settlement or
+append receipt storage. Failed, stopped, blocked or waiting replies cannot
+supply PR-ready evidence.
+
+The reply identifies a candidate, not a CI result. Before pre-merge review the
+Hub independently reads GitHub for the bound repository and verifies an open,
+non-draft PR at the exact head SHA and all five required GitHub Actions checks
+from its `CI` pull-request run as completed/success. Unavailable PR or CI data
+fails closed. To avoid anonymous rate limits or read a private repository,
+configure `HUB_GITHUB_PREMERGE_READ_REPO` (`owner/repo`) and
+`HUB_GITHUB_PREMERGE_READ_TOKEN` (a repository-scoped token with read-only
+Pull Requests, Actions and Checks permissions) in the Hub service environment.
+
 ### Super Master escalation and self-healing (2026-12-12)
 
 Strict verification now gates explicit `escalated` requests for Super Master

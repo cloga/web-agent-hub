@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
-const { extractWorkOrderDeliveryEvidence } = require('./workOrderDeliveryEvidence');
+const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 
@@ -30,8 +30,10 @@ function getAppendReceipt(store, sessionId, turnId) {
 
 async function findStoredAppendReceipt(store, order, append) {
   const { sessionId } = appendTarget(order, append);
+  const isReceipt = (message) => message && matchesExecutionReceipt(message, order, sessionId, append.turnId)
+    && isTerminalExecutionReceipt(message);
   const rawCanonical = await getAppendReceipt(store, sessionId, append.turnId);
-  const canonical = rawCanonical && !rawCanonical.workOrderWait ? rawCanonical : null;
+  const canonical = isReceipt(rawCanonical) ? rawCanonical : null;
   if (canonical || append.execSessionId || !isActiveAppend(append)) return canonical;
   const earliest = append.createdAt || append.startedAt || '';
   let before = '';
@@ -40,8 +42,7 @@ async function findStoredAppendReceipt(store, order, append) {
     const page = await store.listMessagePage(sessionId, { limit: 100, before });
     if (!page) throw new Error('Legacy append receipt cursor is missing.');
     for (const message of [...page.messages].reverse()) {
-      if (message.turnId === append.turnId && !message.workOrderWait
-        && ['assistant', 'system'].includes(message.role)) receipt = message;
+      if (isReceipt(message)) receipt = message;
     }
     if (!page.hasMore || page.messages[0]?.createdAt < earliest) return receipt;
     if (!page.nextBeforeCursor || page.nextBeforeCursor === before) throw new Error('Legacy append receipt cursor did not advance.');
@@ -51,49 +52,51 @@ async function findStoredAppendReceipt(store, order, append) {
 
 async function persistExecutionReceipt(store, session, hostId, message, persisted = null, rawReceipt = message) {
   const { sessionId, workOrderRoomId, workOrderId } = session;
-  const order = workOrderRoomId && workOrderId && message.turnId
-    ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
-  const expectedBinding = order ? {
+  if (!workOrderRoomId || !workOrderId) return persisted || store.appendMessage(sessionId, message);
+  const order = message.turnId ? await store.getWorkOrder(workOrderRoomId, workOrderId) : null;
+  const append = findBoundAppend(order, hostId, sessionId, message.turnId);
+  const node = order?.nodes?.[hostId];
+  const turnId = append?.turnId || (node?.execSessionId === sessionId ? node.turnId : '');
+  if (order?.workOrderId !== workOrderId || !matchesExecutionReceipt(rawReceipt, order, sessionId, turnId)) return null;
+  const expectedBinding = {
     workOrderId: order.workOrderId,
-    turnId: message.turnId,
+    turnId,
     repo: order.verificationPrecheck?.prReady?.repo || order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || '',
     prNumber: order.verificationPrecheck?.prReady?.prNumber || order.prNumber || 0,
     headSha: order.headSha || order.verificationPrecheck?.headSha || '',
-  } : null;
-  const append = findBoundAppend(order, hostId, sessionId, message.turnId);
-  if (!append) {
-    if (isTrustedInFlightWaitPayload(message, expectedBinding)) {
-      return persisted || store.appendMessage(sessionId, { ...message, workOrderWait: true });
-    }
-    return persisted || store.appendMessage(sessionId, message);
-  }
-  const receiptId = appendReceiptId(message.turnId);
-  if (isTrustedInFlightWaitPayload(message, expectedBinding)) {
-    const messageId = message.messageId === receiptId ? undefined : message.messageId;
+  };
+  const receiptId = append ? appendReceiptId(turnId) : '';
+  const messageId = /^m_wa_[a-f0-9]{40}$/.test(message.messageId) ? undefined : message.messageId;
+  if (isTrustedInFlightWaitPayload(rawReceipt, expectedBinding)) {
     return persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
   }
+  if (!isTerminalExecutionReceipt(rawReceipt)) return null;
+  if (!append) return persisted || store.appendMessage(sessionId, { ...message, messageId });
+  if (classifyTrustedDeliveryState(rawReceipt, { seenEventIds: append.seenDeliveryEventIds }).isDuplicate) return null;
   const prior = await findStoredAppendReceipt(store, order, append);
   if (prior?.messageId === receiptId) return prior;
   return store.appendMessage(sessionId, {
     ...(prior || persisted || {
       ...message,
       deliveryEvidenceResolved: true,
-      deliveryEvidence: readAppendOutcome(message, rawReceipt, order).deliveryEvidence,
+      deliveryEvidence: readAppendOutcome(message, rawReceipt, order, {
+        sessionId, turnId,
+      }).deliveryEvidence,
     }),
     messageId: receiptId,
   }, { insertOnly: true });
 }
 
-function readAppendOutcome(message, rawReceipt, order) {
+function readAppendOutcome(message, rawReceipt, order, binding) {
   const content = String(message.content || '');
-  const failed = message.role === 'system' || ['failed', 'cancelled', 'stopped'].includes(message.status);
+  const failed = message.role === 'system' || ['failed', 'timed_out', 'cancelled', 'stopped'].includes(message.status);
   const blocked = failed ? null : detectBlockedWorkOrderReply(content, message.status);
   const status = failed ? 'failed' : blocked?.blocked ? 'blocked' : 'completed';
   let deliveryEvidence = null;
   if (status === 'completed' && (message.status == null || message.status === 'completed') && !message.executionError) {
     // Trust only the stored resolution, including null; older receipts still need extraction.
     deliveryEvidence = message.deliveryEvidenceResolved === true
-      ? message.deliveryEvidence ?? null : extractWorkOrderDeliveryEvidence(rawReceipt, order);
+      ? message.deliveryEvidence ?? null : extractWorkOrderDeliveryEvidence(rawReceipt, order, binding);
   }
   return {
     status,
@@ -122,7 +125,8 @@ function deliveryKey(order) {
 }
 
 function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceipt = message) {
-  if (!isActiveAppend(targetAppend)) return { abort: true };
+  if (!isActiveAppend(targetAppend) || findBoundAppend(order, hostId, sessionId, rawReceipt.turnId) !== targetAppend
+    || !matchesExecutionReceipt(rawReceipt, order, sessionId, targetAppend.turnId)) return { abort: true };
   const index = order.appends.indexOf(targetAppend);
   const appends = [...order.appends];
   const nodes = { ...order.nodes };
@@ -151,14 +155,15 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
     };
     return { patch: { appends, status: deriveWorkOrderStatus(nodes, order.targetHostIds, appends) }, result: { inFlightWait: true } };
   }
-  if (trustedState.isDuplicate) return { abort: true };
+  if (trustedState.isDuplicate || (message.workOrderWait
+    ? trustedState.phase !== 'failed_or_timed_out' : !isTerminalExecutionReceipt(message))) return { abort: true };
   const effectiveMessage = trustedState.phase === 'failed_or_timed_out' ? {
     ...message,
     status: 'failed',
     ...(trustedState.reason === 'background_wait_deadline_exceeded'
       ? { executionError: '后台等待（Critic/CI）超过最大时限，已转入有界恢复。' } : {}),
   } : message;
-  const outcome = readAppendOutcome(effectiveMessage, rawReceipt, order);
+  const outcome = readAppendOutcome(effectiveMessage, rawReceipt, order, { sessionId, turnId: targetAppend.turnId });
   const acceptedDelivery = verifiedDelivery(order);
   const isolatedFailure = Boolean(acceptedDelivery && outcome.status !== 'completed' && !targetAppend.rework);
   appends[index] = {
