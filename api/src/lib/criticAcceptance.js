@@ -12,11 +12,17 @@ const MAX_SEEN_EVENT_IDS = 32;
 const MAX_ADVISORY_FINDINGS = 12;
 const MAX_PROGRESS_HISTORY = 8;
 
-const GATE_SUBJECT = String.raw`(?:CI|(?:unit[ \t]+)?tests?|builds?|(?:CI[ \t]+)?(?:checks?|jobs?)(?:[ \t]+['"\x60]?[\w.-]+['"\x60]?)?)`;
+const GATE_SUBJECT = String.raw`(?:CI|(?:unit[ \t]+)?tests?|builds?|(?:CI[ \t]+)?(?:checks?|jobs?)(?:[ \t]+(?!(?:not|never)[ \t])['"\x60]?[\w.-]+['"\x60]?)?)`;
 const GATE_FAILURE_CLAIM = String.raw`(?:${GATE_SUBJECT}(?:[ \t]*(?:/|\bor\b)[ \t]*${GATE_SUBJECT})*[ \t]+(?:(?:has|have)[ \t]+)?failed|exited[ \t]+with[ \t]+(?:(?:exit[ \t]+)?code[ \t]+[1-9]\d*|(?:a[ \t]+)?non[- ]?zero[ \t]+exit[ \t]+code))`;
 const REPORTED_GATE_FAILURE_RE = new RegExp(String.raw`\b${GATE_FAILURE_CLAIM}\b`, 'i');
-const UNCONFIRMED_GATE_FAILURE_RE = new RegExp(
-  String.raw`\b(?:cannot|can['\u2019]t|could[ \t]+not|couldn['\u2019]t|unable[ \t]+to)[ \t]+(?:tell|determine|verify|confirm)[ \t]+(?:whether|if)[ \t]+(?:(?:the|an?|any|required|exact-head|\d+)[ \t]+)*${GATE_FAILURE_CLAIM}\b`,
+const NEGATED_GATE_FAILURE_RE = new RegExp(
+  String.raw`\b(?:no|zero|0|without|neither|nor|not|never)[ \t]+(?:(?:evidence|confirmation|indication)[ \t]+that[ \t]+)?(?:(?:the|an?|any|all|both|of|required|exact-head|api|integration|browser|\d+)[ \t]+)*${GATE_FAILURE_CLAIM}\b`,
+  'gi',
+);
+const UNCONFIRMED_GATE_CLAUSE_RE = new RegExp(
+  String.raw`\b(?:unclear|unknown|unsure|unverified|unconfirmed|not[ \t]+(?:clear|known|sure|verified|confirmed)`
+  + String.raw`|(?:cannot|can['\u2019]t|could[ \t]+not|couldn['\u2019]t|unable[ \t]+to)[ \t]+(?:tell|determine|verify|confirm))`
+  + String.raw`[ \t]+(?:whether|if|that)\b(?:(?![.!?](?=\s|$)|[,;]|\b(?:but|however|whereas)\b).)*`,
   'gi',
 );
 
@@ -304,8 +310,10 @@ function evidenceIndicatesGateFailure(evidence, workOrder, {
     }
   }
   const text = String(evidence || '');
-  // Strip only the claim governed by uncertainty, not another failure in the same reply.
-  const gateEvidence = missingInputsReported ? text.replace(UNCONFIRMED_GATE_FAILURE_RE, ' ') : text;
+  // Keep independent assertions and log lines outside the non-asserting clause.
+  const gateEvidence = missingInputsReported
+    ? text.replace(UNCONFIRMED_GATE_CLAUSE_RE, ' ').replace(NEGATED_GATE_FAILURE_RE, ' ')
+    : text;
   return /\b[1-9]\d*\s+(?:tests?|checks?|jobs?)\s+failed\b|(?:^|\n)\s*(?:FAIL|ERROR|FATAL)\b|门禁(?:失败|故障)|CI\s*(?:failed|失败)|测试失败|ACL\s*(?:violation|bypass|削弱)/i.test(gateEvidence)
     || (missingInputsReported && REPORTED_GATE_FAILURE_RE.test(gateEvidence));
 }

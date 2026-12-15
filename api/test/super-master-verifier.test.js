@@ -3613,8 +3613,26 @@ test('Critic Round 2+ uses a verifiable repair patch when the latest Critic reje
   assert.deepEqual(packet.reviewScope, { mode: 'repair_patch', fallbackReason: 'missing_persisted_baseline' });
 });
 
-for (const hasReviewedBaseline of [false, true]) {
-  test(`Critic missing inputs preserve ${hasReviewedBaseline ? 'the prior BLOCK baseline' : 'Round 1'} after same-SHA resubmission`, async (t) => {
+for (const { report, hasReviewedBaseline = false } of [
+  { report: 'Cannot tell whether CI failed.' },
+  { report: 'Cannot verify whether 3 tests failed.', hasReviewedBaseline: true },
+  { report: 'No tests failed.' },
+  { report: 'No API unit tests failed.' },
+  { report: 'There is no evidence that 3 tests failed.' },
+  { report: '0 tests failed.' },
+  { report: 'Zero unit tests failed.' },
+  { report: 'The run finished without failing tests.' },
+  { report: 'Neither CI nor the build failed.' },
+  { report: 'CI checks never failed.' },
+  { report: 'CI jobs have not failed.' },
+  { report: 'It is unclear whether CI failed.' },
+  { report: 'It is not clear if any required checks failed.' },
+  { report: 'Unknown if build failed.' },
+  { report: 'It is unverified whether 3 tests failed.' },
+  { report: 'Unsure if CI failed or the build failed.' },
+  { report: 'Unable to confirm whether the test command exited with code 1.' },
+]) {
+  test(`Critic missing inputs preserve ${hasReviewedBaseline ? 'the prior BLOCK baseline' : 'Round 1'}: ${report}`, async (t) => {
     const f = await fixture(t);
     const { roomId, workOrderId } = f.workOrder;
     const headSha = hasReviewedBaseline ? NEXT_SHA : SHA;
@@ -3630,9 +3648,7 @@ for (const hasReviewedBaseline of [false, true]) {
     }));
     const reviewOptions = { isAncestor: (base, head) => base === SHA && head === NEXT_SHA };
     const started = await f.start(reviewOptions);
-    const evidence = hasReviewedBaseline
-      ? '[CRITIC_MISSING_REQUIRED_INPUTS] Test output is missing; cannot verify whether 3 tests failed.'
-      : '[CRITIC_MISSING_REQUIRED_INPUTS] The exact-head output is missing; cannot tell whether CI failed.';
+    const evidence = `[CRITIC_MISSING_REQUIRED_INPUTS] The exact-head diff is missing. ${report}`;
     const blocked = await f.verify(started, { verdict: 'rejected', evidence });
     assert.equal(blocked.status, 200);
     assert.equal(blocked.jsonBody.verdict, 'rejected');
@@ -3667,6 +3683,9 @@ for (const hasReviewedBaseline of [false, true]) {
 
 for (const { evidence, findings, severity } of [
   { evidence: 'The browser trace is missing, but CI failed on the exact SHA.', severity: 'P0' },
+  { evidence: 'No tests failed, but CI failed on api-unit.', severity: 'P0' },
+  { evidence: 'No browser trace was available and CI failed on api-unit.', severity: 'P0' },
+  { evidence: 'It is unclear whether CI failed; 3 tests failed locally.', severity: 'P0' },
   { evidence: 'The trace is missing; cannot tell whether CI failed, but CI failed for the exact SHA.', severity: 'P0' },
   { evidence: 'Cannot verify whether build failed without logs, but check `api-unit` failed on the exact SHA.', severity: 'P0' },
   { evidence: 'Cannot determine whether CI failed; the unit test command exited with code 1.', severity: 'P0' },
