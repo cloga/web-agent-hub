@@ -4887,9 +4887,12 @@
       if (index >= 0) state.sessions[index] = session;
       else state.sessions.unshift(session);
       if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
-      await selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
+      const selection = selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
       if (currentFavorites() === view && (view.openIntent === intent
-        || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) toggleSidebar(false);
+        || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) {
+        toggleSidebar(false);
+      }
+      await selection;
     } catch (error) {
       if (currentFavorites() !== view) return;
       const message = 'favoriteOpenError';
