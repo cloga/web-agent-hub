@@ -22,6 +22,9 @@ const {
   disposeWorkOrderFollowup,
   cancelWorkOrderFollowup,
   resolveFollowupOwnerSession,
+  followupWakeIds,
+  isFollowupWakeMessage,
+  wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,
   recordFollowupWakeDelivery,
   withdrawUnsentWake,
@@ -248,6 +251,21 @@ async function dispatchBatchBucket({
     }
   }
   if (!authorizedOrders.length) return { dispatched: false, count: 0 };
+
+  // A single wake persists its trigger before enqueue. Finish that attempt under
+  // its original ID even if the pending write is still in flight when the lease expires.
+  for (const order of authorizedOrders) {
+    const hook = order.followupHook;
+    if (hook.wakeLeaseSeq === 0) continue; // Older hooks have no sequence.
+    const { messageId, turnId } = followupWakeIds(order.roomId, order.workOrderId, hook);
+    if (!isFollowupWakeMessage(await store.getMessage(parent.sessionId, messageId))) continue;
+    const retried = await wakeWorkOrderFollowup({
+      store, order, expectedWake: hook, nowMs, dispatch, authorizeRunner, buildRunnerContext,
+    });
+    const dispatched = retried?.followupHook?.status === FOLLOWUP_STATUSES.ENQUEUED
+      && retried.followupHook.wakeTurnId === turnId;
+    return { dispatched, count: dispatched ? 1 : 0, turnId };
+  }
 
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;

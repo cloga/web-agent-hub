@@ -802,7 +802,7 @@ function followupWakeTargets(meta) {
   return Array.isArray(meta.batchItems) && meta.batchItems.length > 0 ? meta.batchItems : [meta];
 }
 
-function followupWakeIds(roomId, workOrderId, hook, attempt) {
+function followupWakeIds(roomId, workOrderId, hook, attempt = Number(hook.wakeAttempts || 0) + 1) {
   const hash = createHash('sha256')
     .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${attempt}`)
     .digest('hex')
@@ -1047,6 +1047,7 @@ async function wakeWorkOrderFollowup({
   dispatch,
   authorizeRunner,
   buildRunnerContext,
+  expectedWake = null,
   nowMs = Date.now(),
 }) {
   const roomId = order?.roomId;
@@ -1055,6 +1056,7 @@ async function wakeWorkOrderFollowup({
   const latest = await store.getWorkOrder(roomId, workOrderId);
   let hook = latest?.followupHook;
   if (!hook || hook.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return latest;
+  if (expectedWake && (!matchesFollowupWake(hook, expectedWake) || hook.wakeEventKey !== expectedWake.wakeEventKey)) return latest;
   if (isOrderStoppedOrSuperseded(latest)) {
     return (await cancelWorkOrderFollowup(store, roomId, workOrderId, { reason: 'work_order_stopped_or_superseded' })).workOrder;
   }
@@ -1499,6 +1501,7 @@ module.exports = {
   markFollowupWakePending,
   resolveFollowupOwnerSession,
   isFollowupWakeMessage,
+  followupWakeIds,
   reserveUnactivatedFollowup,
   wakeWorkOrderFollowup,
   reconcileFollowupTurnCompleted,
