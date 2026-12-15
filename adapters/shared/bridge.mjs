@@ -2167,18 +2167,18 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'turn.start' && fromHub && env.hostId === this.hostId && env.turnId && env.sessionId
-      && String(env.payload?.deliveryMode || '').toLowerCase() === 'steer' && !this._hasSeenTurn(env.turnId)) {
-      const key = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
-      this.activeSessionTurns.get(key)?.yieldAutopilot?.();
-    }
+    const nativeSuperMasterSteer = (running) => Boolean(running && fromHub && env.hostId === this.hostId
+      && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
+      && env.payload.superMasterSteerParentTurnId === running.turnId);
 
     if (this.draining) {
       if (env.type === 'turn.start' && env.sessionId) {
         const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
-        if (running && deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
+        const nativeSteer = nativeSuperMasterSteer(running);
+        if (running && deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
+          if (nativeSteer && this._hasSeenTurn(env.turnId)) return;
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, env.sessionId, env.turnId);
           if (this.activeSessionTurns.get(queueKey) !== running) return;
           const steerPrompt = annotateGitHubPrompt(annotateAzurePrompt(String((env.payload && env.payload.prompt) || '').trim(), env.payload?.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
@@ -2186,7 +2186,9 @@ export class WebAgentHubBridge {
             && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
             && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
             const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
+              this.runner.steer(queueKey, {
+                prompt: steerPrompt, turnId: env.turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+              }),
             ).catch(() => false);
             if (steered) {
               if (env.turnId) {
@@ -2332,7 +2334,8 @@ export class WebAgentHubBridge {
 
       if (running) {
         // Neither runner guarantees same-turn delivery for these prompts.
-        if (deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload)) {
+        const nativeSteer = nativeSuperMasterSteer(running);
+        if (deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const originalRunning = running;
           const githubContext = await this._githubContextForTurn(env.payload || {}, running.workspaceDir, sid, env.turnId);
           running = this.activeSessionTurns.get(queueKey);
@@ -2342,14 +2345,16 @@ export class WebAgentHubBridge {
             && (running.azureProfileId || '') === (env.payload?.azureContext?.profileId || '')
             && (running.githubProfileId || '') === (githubContext?.profileId || '')) {
             const steered = await Promise.resolve(
-              this.runner.steer(queueKey, { prompt: steerPrompt, turnId: env.turnId }),
+              this.runner.steer(queueKey, {
+                prompt: steerPrompt, turnId: env.turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+              }),
             ).catch(() => false);
             if (steered) {
               this._publishSteeredTurn(running, env.turnId);
               return;
             }
           }
-          return this._queueSteeredTurn(env);
+          if (!nativeSteer) return this._queueSteeredTurn(env);
         }
         // Queue behind running turn in FIFO order
         const q = this.sessionQueues.get(queueKey) || [];
@@ -4748,21 +4753,14 @@ export class WebAgentHubBridge {
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
         participantId ? { participantId } : {}, undefined, { recordActivity: false }),
     }) : undefined;
-    const acceptsQueuePressure = env[TRUSTED_PRESSURE_START] === true;
-    const backgroundAutopilot = isBackgroundSuperMaster(env.payload);
+    const acceptsQueuePressure = Boolean(interactiveWrap && env[TRUSTED_PRESSURE_START]);
     const foregroundAutopilot = interactiveWrap && (env.payload.executionMode === 'autopilot'
       || (env.payload.executionMode === 'readonly' && env.payload.superMasterNativeAutopilot === true
         && isSuperMasterRestrictedLocalEditPolicy(env.payload.localEditPolicy)));
-    const nativeAutopilot = this.adapterType === 'copilot-cli' && acceptsQueuePressure && (backgroundAutopilot || foregroundAutopilot);
-    let queuePressure;
-    let yieldAutopilot = false;
+    const nativeAutopilot = this.adapterType === 'copilot-cli' && env[TRUSTED_PRESSURE_START] === true
+      && (isBackgroundSuperMaster(env.payload) || foregroundAutopilot);
     const updateQueuePressure = (snapshot) => {
       interactiveWrap?.updateQueuePressure(env.turnId, snapshot);
-      if (!nativeAutopilot) return;
-      const next = newerQueuePressure(queuePressure?.queueVersion ?? -1, snapshot);
-      if (!next) return;
-      queuePressure = next;
-      if (next.queuedTurns > 0) yieldAutopilot = true;
     };
     if (acceptsQueuePressure) updateQueuePressure(env.payload.queuePressure);
     const activeState = {
@@ -4781,10 +4779,7 @@ export class WebAgentHubBridge {
       interactiveWrap,
       acceptsQueuePressure,
       updateQueuePressure,
-      ...(nativeAutopilot && (!backgroundAutopilot || queuePressure) ? {
-        yieldAutopilot: () => { yieldAutopilot = true; },
-        shouldYieldAutopilot: () => yieldAutopilot || this.sessionQueues.get(queueKey)?.length > 0,
-      } : {}),
+      nativeAutopilot,
     };
     // Reserve the participant before workspace discovery or any other asynchronous setup.
     this.activeSessionTurns.set(queueKey, activeState);
@@ -5130,10 +5125,7 @@ export class WebAgentHubBridge {
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
-        ...(activeState.shouldYieldAutopilot ? {
-          superMasterNativeAutopilot: true,
-          shouldYieldAutopilot: activeState.shouldYieldAutopilot,
-        } : {}),
+        ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         autoApprove: executionMode === 'autopilot',

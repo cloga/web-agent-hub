@@ -683,9 +683,14 @@ function createQueueService({
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       if (previous?.inputOutboxId && latest.isSuperMaster && latest.superMasterLease?.expiresAt > now) return { abort: true };
+      const steerSuperMaster = steerItemId && isInteractiveSuperMasterSession(latest);
+      if (steerSuperMaster && latest.queuePaused) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
-      if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) {
+        if (steerSuperMaster) return { abort: true };
+        throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
+      }
       if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
       if (!previous && ((!steerItemId && hasActiveTurns(latest))
@@ -695,6 +700,7 @@ function createQueueService({
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
         || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
       if (!item) {
+        if (steerSuperMaster) return { abort: true };
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
@@ -705,6 +711,19 @@ function createQueueService({
       }
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
+      }
+      let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
+      if (!previous && steerSuperMaster) {
+        if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
+          || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+        const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>
+          turn.hostId === latest.hostId && !turn.steerParentTurnId && !turn.cancelRequestedAt);
+        const active = latest.queueActiveTurns?.[parent?.[0]];
+        if (!parent || !active || active.cancelRequestedAt
+          || !(active.superMasterNativeAutopilot || isBackgroundWake(parent[0]))) return { abort: true };
+        const host = await store.getHost(latest.hostId);
+        if (host?.adapterType !== 'copilot-cli' || host.controlPlane?.sdkAvailable === false) return { abort: true };
+        superMasterSteerParentTurnId = parent[0];
       }
       const reservation = {
         itemId: item.id, turnId: previous?.turnId || `t_${item.id}`,
@@ -721,6 +740,7 @@ function createQueueService({
         ...(item.sourceTurnId || previous?.sourceTurnId
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
+        ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
         deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
@@ -777,6 +797,7 @@ function createQueueService({
           turnId: claim.reservation.turnId,
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
+          superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
@@ -851,6 +872,7 @@ function createQueueService({
           createdAt: active[entry.turnId]?.createdAt || nowIso,
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive'
             ? { interactivePressure: true, pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
+          ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
             ? { autoRetryCount: Number(claim.reservation.autoRetryCount) } : {}),
@@ -861,7 +883,8 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer' ? { parentTurnIds: parents } : {}),
+          ...(claim.reservation.deliveryMode === 'steer'
+            ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
         };
         return {
           patch: queuePatch(latest, {

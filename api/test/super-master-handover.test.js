@@ -1718,21 +1718,20 @@ for (const change of ['new claim', 'pending merge receipt']) {
   });
 }
 
-test('a live and polled background wake receives queue pressure without changing its readonly authorization', async (t) => {
+test('a live and polled background wake keeps readonly authorization without queue pressure', async (t) => {
   const { store, sent, headers } = await fixture(t);
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false, live: true });
   const start = sent.find((event) => event.type === 'turn.start' && event.turnId === wakeTurnId);
   assert.equal(start.payload.executionMode, 'readonly');
   assert.equal(start.payload.autoApprove, false);
-  assert.equal(start.payload.queuePressure.queuedTurns, 0);
+  assert.equal(start.payload.queuePressure, undefined);
 
   await handleSessionQueue(req({ prompt: 'New user message', clientItemId: 'queued-behind-wake' }, headers, { sessionId: 'sm' }),
     { operation: 'POST' });
-  const update = sent.find((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId);
-  assert.equal(update.payload.queuedTurns, 1);
-  assert.ok(update.payload.queueVersion > start.payload.queuePressure.queueVersion);
+  assert.deepEqual((await store.getSession('sm')).queuedTurns.map((item) => item.prompt), ['New user message']);
+  assert.equal(sent.some((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId), false);
   const [polled] = await filterQueuePendingTurns(store, [pending]);
-  assert.deepEqual(polled.envelope.payload.queuePressure, update.payload);
+  assert.equal(polled.envelope.payload.queuePressure, undefined);
 });
 
 test('native context does not rotate a cold replacement again for an adjacent background wake', async (t) => {

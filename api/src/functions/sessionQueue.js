@@ -61,7 +61,7 @@ function getRecoveryHousekeeping(store) {
 async function publishQueuePressure(session, turnId, hostId) {
   if (!session || !isInteractiveSuperMasterSession(session) || session.hostId !== hostId) return;
   const active = session.queueActiveTurns?.[turnId];
-  if (!active || !(active.interactivePressure || isBackgroundWake(turnId))
+  if (!active?.interactivePressure
     || active.hostId !== hostId || active.cancelRequestedAt) return;
   try {
     const result = await sendToUser({
@@ -80,7 +80,7 @@ async function publishQueuePressure(session, turnId, hostId) {
 
 function publishSuperMasterQueuePressure(session) {
   return Promise.all(Object.entries(session.queueActiveTurns || {})
-    .filter(([turnId, turn]) => turn.interactivePressure || isBackgroundWake(turnId))
+    .filter(([, turn]) => turn.interactivePressure)
     .map(([turnId, turn]) => publishQueuePressure(session, turnId, turn.hostId)));
 }
 
@@ -438,7 +438,7 @@ async function filterQueuePendingTurns(store, records) {
       const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
       if (!source || source.stoppedAt || !sameOrder(source.supersededBy, bound.order)) continue;
     }
-    allowed.push(['super_master_interactive', 'super_master_background'].includes(bound.envelope?.payload?.turnProfile) && session
+    allowed.push(bound.envelope?.payload?.turnProfile === 'super_master_interactive' && session
       ? { ...record, envelope: { ...bound.envelope, payload: {
         ...bound.envelope.payload, queuePressure: queuePressureSnapshot(session),
       } } }
@@ -1044,7 +1044,7 @@ function errorResponse(error) {
   };
 }
 
-async function handleSessionQueue(request, { operation, body: suppliedBody } = {}) {
+async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false } = {}) {
   try {
     const { store, member, sessionId, session } = await authorizeQueue(request);
     const service = serviceFor(store);
@@ -1074,13 +1074,13 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
       if (isInteractiveSuperMasterSession(session)) {
         if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
         if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
-        await publishSuperMasterQueuePressure(session);
-        await service.drain(sessionId);
+        const steered = await service.drain(sessionId, { steerItemId: itemId, member });
+        if (!steered) await service.drain(sessionId);
         const snapshot = queueSnapshot(await store.getSession(sessionId));
         return {
-          status: 202,
+          status: steered?.status ?? 202,
           headers: { 'Cache-Control': 'no-store' },
-          jsonBody: { ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
+          jsonBody: { ...steered?.jsonBody, ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
         };
       }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
@@ -1104,6 +1104,14 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
     }
     const body = suppliedBody || await readBody(request, method === 'DELETE');
     await service.mutate(sessionId, member, method, itemId, body);
+    if (method === 'POST' && steerOnEnqueue) {
+      const current = await store.getSession(sessionId);
+      const item = current.queuedTurns?.find((row) => row.clientItemId === body.clientItemId && row.createdBy === member.memberId);
+      if (item) {
+        const steered = await service.drain(sessionId, { steerItemId: item.id, member });
+        if (steered) return steered;
+      }
+    }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
     await service.drain(sessionId);
     return {
@@ -1116,8 +1124,8 @@ async function handleSessionQueue(request, { operation, body: suppliedBody } = {
   }
 }
 
-async function enqueueSessionTurn(request, body) {
-  const response = await handleSessionQueue(request, { operation: 'POST', body });
+async function enqueueSessionTurn(request, body, { steer = false } = {}) {
+  const response = await handleSessionQueue(request, { operation: 'POST', body, steerOnEnqueue: steer });
   return response.status === 201
     ? { ...response, status: 202, jsonBody: { ...response.jsonBody, queued: true } } : response;
 }

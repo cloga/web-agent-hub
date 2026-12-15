@@ -714,11 +714,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
 }
 
 for (const adapterType of ['copilot-cli', 'dsh']) {
-  test(`${adapterType}: authenticated Super Master wake keeps readonly policy and observes same-session backlog`, async (t) => {
+  test(`${adapterType}: authenticated Super Master wake keeps readonly policy without requiring queue pressure`, async (t) => {
     const h = harness(t, adapterType);
     h.start('wake', 'sm_epoch_1', {
       isSuperMaster: true, sourceMessageId: 'wake-source', turnProfile: 'super_master_background',
-      localEditPolicy: 'orchestrate_only', executionMode: 'readonly', queuePressure: { queuedTurns: 0, queueVersion: 10 },
+      localEditPolicy: 'orchestrate_only', executionMode: 'readonly',
     }, 'server');
     await until(() => h.calls.length === 1);
     const [ctx] = h.calls;
@@ -726,53 +726,40 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(ctx.autoApprove, false);
     assert.equal(ctx.interactiveWrap, undefined);
     assert.equal(ctx.superMasterNativeAutopilot, adapterType === 'copilot-cli' ? true : undefined);
-    if (adapterType === 'copilot-cli') {
-      const pressure = (sessionId, queueVersion, queuedTurns, from = 'server') => h.pubsub({
-        type: 'turn.queue_pressure', hostId: 'host', sessionId, turnId: 'wake', payload: { queuedTurns, queueVersion },
-      }, from);
-      await pressure('different', 11, 1);
-      await pressure('room', 9, 1);
-      await pressure('room', 11, 1, 'group');
-      assert.equal(ctx.shouldYieldAutopilot(), false);
-      await pressure('room', 12, 1);
-      await pressure('room', 13, 0);
-      assert.equal(ctx.shouldYieldAutopilot(), true);
-    }
     h.gates.get('wake')();
   });
 }
 
-test('Copilot bridge preserves frontend tool policy and yields native autopilot on authenticated pressure or Steer', async (t) => {
+test('Copilot bridge injects only authenticated Super Master Steer bound to the current turn', async (t) => {
   const h = harness(t, 'copilot-cli');
   const payload = {
     isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive',
     localEditPolicy: 'orchestrate_only', executionMode: 'readonly', superMasterNativeAutopilot: true,
     queuePressure: { queuedTurns: 0, queueVersion: 10 },
   };
-  const pressure = (turnId, sessionId, from = 'server') => h.pubsub({
-    type: 'turn.queue_pressure', hostId: 'host', sessionId, turnId, payload: { queuedTurns: 1, queueVersion: 11 },
-  }, from);
-  for (const reason of ['pressure', 'steer']) {
-    const active = h.start(reason, 'sm_epoch_1', payload, 'server');
-    await until(() => h.calls.some((ctx) => ctx.turnId === reason));
-    const ctx = h.calls.find((turn) => turn.turnId === reason);
-    assert.equal(ctx.executionMode, 'readonly');
-    assert.equal(ctx.autoApprove, false);
-    assert.ok(ctx.interactiveWrap);
-    assert.equal(ctx.superMasterNativeAutopilot, true);
-    await pressure(reason, 'elsewhere');
-    await pressure(reason, 'room', 'group');
-    assert.equal(ctx.shouldYieldAutopilot(), false);
-    if (reason === 'pressure') {
-      await pressure(reason, 'room');
-    } else {
-      await h.start('legacy-steer', 'sm_epoch_1', { deliveryMode: 'steer', executionMode: 'readonly' }, 'server');
-      assert.equal(h.steers.length, 1);
-      assert.equal(h.bridge.sessionQueues.size, 0);
-    }
-    assert.equal(ctx.shouldYieldAutopilot(), true);
-    h.gates.get(reason)();
-    await active;
+  const active = h.start('parent', 'sm_epoch_1', payload, 'server');
+  await until(() => h.calls.length === 1);
+  const [ctx] = h.calls;
+  assert.equal(ctx.executionMode, 'readonly');
+  assert.equal(ctx.autoApprove, false);
+  assert.ok(ctx.interactiveWrap);
+  assert.equal(ctx.superMasterNativeAutopilot, true);
+  const steer = (id, parent) => h.start(id, 'sm_epoch_1', {
+    ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: parent,
+  }, 'server');
+  await h.start('untrusted', 'sm_epoch_1', { ...payload, deliveryMode: 'steer', superMasterSteerParentTurnId: 'parent' }, 'group');
+  await steer('stale-steer', 'other');
+  await h.start('ordinary', 'sm_epoch_1', payload, 'server');
+  assert.equal(h.steers.length, 0);
+  await steer('live-steer', 'parent');
+  assert.equal(h.steers.length, 1);
+  assert.equal(h.steers[0].requireSuperMasterAutopilot, true);
+  assert.deepEqual([...h.bridge.sessionQueues.values()][0].map((turn) => turn.turnId), ['stale-steer', 'ordinary']);
+  h.gates.get('parent')();
+  await active;
+  for (const id of ['stale-steer', 'ordinary']) {
+    await until(() => h.gates.has(id));
+    h.gates.get(id)();
   }
 });
 

@@ -259,16 +259,6 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
     await cleanupUnactivatedBackgroundPending();
     return { sent: false, reason: 'already_delivered' };
   }
-  if (envelope.payload?.turnProfile === 'super_master_background') {
-    try {
-      const current = await store.getSession(envelope.sessionId);
-      if (current) envelope = { ...envelope, payload: {
-        ...envelope.payload, queuePressure: require('../lib/sessionQueue').queuePressureSnapshot(current),
-      } };
-    } catch (error) {
-      console.warn('[session.queue] Background start pressure unavailable:', error.message);
-    }
-  }
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
     : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });
@@ -2615,7 +2605,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
       ...body,
       clientItemId: body.clientItemId ?? crypto.randomUUID(),
       replyTo: body.replyToMessageId ? { messageId: sanitizeId(body.replyToMessageId) } : null,
-    });
+    }, { steer: true });
   }
   if (session.isSuperMaster) {
     return submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
@@ -3291,6 +3281,9 @@ async function submitDirectTurn({
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
+  const superMasterSteerParentTurnId = options.superMasterSteerParentTurnId;
+  const recordDelivery = (preparationOwner) => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode,
+    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner });
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -3314,6 +3307,7 @@ async function submitDirectTurn({
             turnProfile: 'super_master_interactive',
             ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}),
             ...(executionMode === 'autopilot' ? { superMasterNativeAutopilot: true } : {}),
+            ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
           } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,
@@ -3333,9 +3327,7 @@ async function submitDirectTurn({
   );
 
   if (options.dispatch && isSuperMasterTurn) {
-    const registered = await recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, {
-      reasoning: superMasterReasoningRouting, preparationOwner: options.preparationOwner,
-    });
+    const registered = await recordDelivery(options.preparationOwner);
     if (!registered) {
       // No envelope has left preparation. Rebuild once under a fresh lease, without appending the input again.
       const current = await store.getSession(sessionId);
@@ -3350,7 +3342,7 @@ async function submitDirectTurn({
   }
   let dispatch = await dispatchPreparedTurn(store, session.hostId, envelope, {
     requireDurability: isSuperMasterTurn,
-    ...(isSuperMasterTurn ? { beforeSend: () => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, superMasterReasoningRouting) } : {}),
+    ...(isSuperMasterTurn ? { beforeSend: () => recordDelivery() } : {}),
   });
   if (options.afterPreparation) {
     const delivered = await options.afterPreparation({ status: 202, jsonBody: { turnId, message: userMessage } });

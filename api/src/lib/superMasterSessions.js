@@ -708,6 +708,7 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
   const registerQueueActive = Boolean(reasoningOrOpts && typeof reasoningOrOpts === 'object' && reasoningOrOpts.registerQueueActive === true);
+  const steerParentTurnId = reasoningOrOpts?.superMasterSteerParentTurnId;
   const reasoningRouting = reasoningOrOpts && typeof reasoningOrOpts === 'object'
     ? (reasoningOrOpts.policyMode || reasoningOrOpts.classifiedTier ? reasoningOrOpts : (reasoningOrOpts.reasoning || null))
     : null;
@@ -747,8 +748,8 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
           hostId: session.hostId, sourceMessageId: userMessage.messageId, runnerEpoch: runnerEpoch(session), startedAt: new Date().toISOString(),
           ...(reasoningOrOpts?.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
           ...(safeReasoning ? { reasoning: safeReasoning } : {}),
-          ...(deliveryMode === 'steer' && Object.keys(latest.superMasterActiveTurns || {}).length
-            ? { steerParentTurnId: Object.keys(latest.superMasterActiveTurns)[0] } : {}),
+          ...(deliveryMode === 'steer' && (steerParentTurnId || Object.keys(latest.superMasterActiveTurns || {}).length)
+            ? { steerParentTurnId: steerParentTurnId || Object.keys(latest.superMasterActiveTurns)[0] } : {}),
         },
       },
     }, result: true };

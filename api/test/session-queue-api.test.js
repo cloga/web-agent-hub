@@ -83,10 +83,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal((await finish(starts().at(-1))).status, 201);
 
     await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
-    assert.equal((await send({ prompt: 'A', turnProfile: 'untrusted', executionMode: 'autopilot' })).status, 202);
+    const executionMode = adapterType === 'dsh' ? 'autopilot' : 'hitl';
+    assert.equal((await send({ prompt: 'A', turnProfile: 'untrusted', executionMode })).status, 202);
     const a = starts().at(-1);
     assert.equal(a.payload.turnProfile, 'super_master_interactive');
-    assert.equal(a.payload.superMasterNativeAutopilot, true);
+    assert.equal(a.payload.superMasterNativeAutopilot, adapterType === 'dsh' ? true : undefined);
     assert.equal(a.payload.executionMode, 'readonly');
     assert.equal(a.payload.autoApprove, false);
     assert.equal((await handleSessionQueue(request({ body: { prompt: 'B', clientItemId: 'b', executionMode: 'hitl',
@@ -105,11 +106,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const session = await store.getSession('s');
     assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['B', 'C']);
     assert.deepEqual(Object.keys(session.queueActiveTurns), [a.turnId]);
-    const beforeSteer = events.length;
     const queuedSteer = await handleSessionQueue(request({ itemId: session.queuedTurns[1].id }), { operation: 'STEER' });
     assert.equal(queuedSteer.status, 202);
     assert.deepEqual(queuedSteer.jsonBody.queuedTurns.map((item) => item.prompt), ['B', 'C']);
-    assert.equal(events.slice(beforeSteer).find((event) => event.type === 'turn.queue_pressure' && event.turnId === a.turnId)?.payload.queuedTurns, 2);
     assert.equal(starts().length, 2);
 
     await store.upsertHost({
@@ -174,6 +173,42 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(starts().length, 6);
   });
 }
+
+test('Super Master native Steer targets the active Copilot turn without dispatching ordinary queued messages', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const send = (body) => handleSubmitTurn(request({ body }));
+  const starts = () => events.filter((event) => event.type === 'turn.start');
+  assert.equal((await send({ prompt: 'Parent', executionMode: 'autopilot' })).status, 202);
+  const [parent] = starts();
+  await send({ prompt: 'Wait in FIFO', deliveryMode: 'queue', clientItemId: 'ordinary' });
+  const input = { prompt: 'Redirect', deliveryMode: 'steer', clientItemId: 'redirect', executionMode: 'autopilot' };
+  assert.equal((await send(input)).status, 202);
+  await send(input);
+  const redirect = starts().at(-1);
+  assert.equal(redirect.payload.deliveryMode, 'steer');
+  assert.equal(redirect.payload.superMasterSteerParentTurnId, parent.turnId);
+  assert.equal(redirect.payload.executionMode, 'readonly');
+  assert.equal(redirect.payload.autoApprove, false);
+  let session = await store.getSession('s');
+  assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['Wait in FIFO']);
+  assert.deepEqual(session.queueActiveTurns[redirect.turnId].parentTurnIds, [parent.turnId]);
+  assert.equal(session.superMasterActiveTurns[redirect.turnId].steerParentTurnId, parent.turnId);
+  assert.equal(starts().length, 2);
+  const steered = await handleSessionQueue(request({ itemId: session.queuedTurns[0].id }), { operation: 'STEER' });
+  assert.equal(steered.status, 202);
+  const moved = starts().at(-1);
+  assert.equal(moved.payload.superMasterSteerParentTurnId, parent.turnId);
+  assert.equal(starts().length, 3);
+  session = await store.getSession('s');
+  assert.deepEqual(session.queuedTurns, []);
+  await handleAppendMessage(request({ host: 'home-pc', body: {
+    turnId: parent.turnId, content: 'Done', steeredTurnIds: [redirect.turnId, moved.turnId],
+  } }));
+  session = await store.getSession('s');
+  assert.deepEqual(Object.keys(session.queueActiveTurns), []);
+  assert.deepEqual(Object.keys(session.superMasterActiveTurns), []);
+});
 
 for (const mode of ['dispatch', 'reuse', 'registration failure']) {
   test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {

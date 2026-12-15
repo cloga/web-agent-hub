@@ -62,7 +62,6 @@ import {
 export const DEFAULT_TURN_TIMEOUT_MS = 3600 * 1000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 600 * 1000;
 export const DEFAULT_AUTOPILOT_MAX_CONTINUES = 5;
-const SUPER_MASTER_AUTOPILOT_MAX_CONTINUES = 3;
 const MAX_AUTOPILOT_CONTINUES = 50;
 const NATIVE_AGENT_MODES = new Set(['interactive', 'plan', 'autopilot']);
 
@@ -72,10 +71,10 @@ function normalizeNativeAgentMode(raw) {
   return NATIVE_AGENT_MODES.has(value) ? value : '';
 }
 
-function resolveAutopilotMaxContinues(raw, fallback = DEFAULT_AUTOPILOT_MAX_CONTINUES) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+function resolveAutopilotMaxContinues(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_AUTOPILOT_MAX_CONTINUES;
   const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
+  if (!Number.isFinite(value)) return DEFAULT_AUTOPILOT_MAX_CONTINUES;
   return Math.max(0, Math.min(MAX_AUTOPILOT_CONTINUES, Math.floor(value)));
 }
 
@@ -938,7 +937,6 @@ export function createCopilotRunner({
     && autopilotMaxContinues !== null
     && String(autopilotMaxContinues).trim() !== '';
   const safeAutopilotMaxContinues = resolveAutopilotMaxContinues(autopilotMaxContinues);
-  const superMasterMaxContinues = resolveAutopilotMaxContinues(autopilotMaxContinues, SUPER_MASTER_AUTOPILOT_MAX_CONTINUES);
   const safeSkillBudgetCacheTtlMs = Number.isFinite(Number(skillBudgetCacheTtlMs))
     ? Math.max(0, Math.floor(Number(skillBudgetCacheTtlMs)))
     : 60_000;
@@ -1026,6 +1024,7 @@ export function createCopilotRunner({
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
+  const activeSuperMasterAutopilot = new Set();
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
     sdkLoader,
@@ -1890,10 +1889,7 @@ export function createCopilotRunner({
       let lastActivity = Date.now();
       let awaitingApprovalCount = 0;
       let nativeAutopilotActive = false;
-      let softWrapRequested = false;
       let aborted = false;
-      let abortSdkTurn;
-      let continuationCapped = superMasterMaxContinues === 0;
       const updateAutopilotCap = async (maxContinues) => {
         const result = await withBoundedTimeout(session.rpc.options.update({
           // A zero cap emits autopilot_stopped; disabling continuation can leave sendAndWait waiting.
@@ -1980,17 +1976,6 @@ export function createCopilotRunner({
         onPostToolUseFailure: interactiveWrap ? wrapAtToolBoundary : null,
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
-        onAgentStop: async () => {
-          if (!nativeAutopilotActive || continuationCapped
-            || !(aborted || ctx.signal?.aborted || softWrapRequested || interactiveWrap?.requested || ctx.shouldYieldAutopilot?.())) return;
-          try {
-            await updateAutopilotCap(0);
-            continuationCapped = true;
-          } catch (error) {
-            logger.warn('[copilot-worker] SDK continuation brake failed; aborting the turn:', error.message);
-            abortSdkTurn(error);
-          }
-        },
         onPermissionRequest: async (req) => {
           lastActivity = Date.now();
           const reqToolName = String((req && req.toolName) || '').trim();
@@ -2231,7 +2216,6 @@ export function createCopilotRunner({
               } : {}),
               ...(superMasterMain ? {
                 onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),
-                onAgentStop: () => turnRef.current?.onAgentStop(),
               } : {}),
             },
           } : {}),
@@ -2468,8 +2452,7 @@ export function createCopilotRunner({
             || typeof session.rpc?.options?.update !== 'function') {
             throw new Error('SDK does not expose mode readback and autopilot policy updates.');
           }
-          if (ctx.shouldYieldAutopilot?.()) continuationCapped = true;
-          await withAbortSignal(() => updateAutopilotCap(continuationCapped ? 0 : superMasterMaxContinues), ctx.signal);
+          await withAbortSignal(() => updateAutopilotCap(safeAutopilotMaxContinues), ctx.signal);
         } catch (error) {
           if (ctx.signal?.aborted || isCopilotAuthError(error.message)
             || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(error.message))) throw error;
@@ -2663,7 +2646,6 @@ export function createCopilotRunner({
           Promise.resolve().then(() => session.abort()).catch(() => {});
         }
       };
-      abortSdkTurn = triggerAbort;
       const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
       const turnStartedAt = Date.now();
       const stopLease = startTurnLease({
@@ -2672,13 +2654,8 @@ export function createCopilotRunner({
         isAwaitingApproval: () => awaitingApprovalCount > 0,
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
-        onSoftWrapUp: interactiveWrap ? undefined : (prompt) => {
-          if (nativeAutopilotActive) {
-            softWrapRequested = true;
-            return;
-          }
-          return session.send({ prompt, mode: 'immediate' });
-        },
+        onSoftWrapUp: interactiveWrap || nativeAutopilotActive
+          ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
@@ -2701,7 +2678,8 @@ export function createCopilotRunner({
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
         enteredSendAndWait = true;
         askLifecycle?.submitted();
-        interactiveWrap?.start();
+        interactiveWrap?.start({ advisories: !nativeAutopilotActive });
+        if (nativeAutopilotActive) activeSuperMasterAutopilot.add(session);
         const sendPromise = Promise.resolve(
           session.sendAndWait(
             {
@@ -2762,6 +2740,7 @@ export function createCopilotRunner({
             if (error.name !== 'TimeoutError') throw error;
           });
         }
+        activeSuperMasterAutopilot.delete(session);
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
         }
@@ -2872,9 +2851,10 @@ export function createCopilotRunner({
     getPoolStats() {
       return turnPool.stats();
     },
-    async steer(sessionId, { prompt }) {
+    async steer(sessionId, { prompt, requireSuperMasterAutopilot = false }) {
       const liveSession = activeSdkSessions.get(sessionId);
-      if (!liveSession || typeof liveSession.send !== 'function') return false;
+      if (!liveSession || typeof liveSession.send !== 'function'
+        || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
       await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
       return true;
     },

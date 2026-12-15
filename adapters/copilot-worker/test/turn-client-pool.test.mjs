@@ -814,7 +814,7 @@ test('turnPool reuses warm native autopilot session without redundant mode.set a
 });
 
 function makeSuperMasterModeFixture(t, { softWrapUpMs = 0, autopilotMaxContinues = null } = {}) {
-  const state = { creates: 0, resumes: 0, modeSets: [], caps: [], rounds: 0, aborts: 0, warnings: [] };
+  const state = { creates: 0, resumes: 0, modeSets: [], caps: [], rounds: 0, aborts: 0, warnings: [], immediate: [] };
   class Client {
     async start() {}
     async stop() {}
@@ -859,7 +859,7 @@ function makeSuperMasterModeFixture(t, { softWrapUpMs = 0, autopilotMaxContinues
         on(handler) { emit = handler; return () => { emit = undefined; }; },
         async disconnect() {},
         async abort() { state.aborts++; },
-        async send() { assert.fail('A native wake must not send a new user prompt to wrap up'); },
+        async send(input) { state.immediate.push(input); },
         async sendAndWait() {
           state.opts = opts;
           state.promptContext = opts.hooks?.onUserPromptSubmitted?.();
@@ -869,7 +869,6 @@ function makeSuperMasterModeFixture(t, { softWrapUpMs = 0, autopilotMaxContinues
             emit?.({ type: 'assistant.turn_start', data: { agentMode: mode } });
             emit?.({ type: 'assistant.message', data: { messageId: `m-${state.rounds}`, content: 'Result' } });
             await state.beforeStop?.();
-            await opts.hooks?.onAgentStop?.();
           } while (mode === 'autopilot' && state.rounds <= cap && state.aborts === 0);
         },
       };
@@ -888,7 +887,7 @@ function makeSuperMasterModeFixture(t, { softWrapUpMs = 0, autopilotMaxContinues
     onTool() {}, onDelta() {},
     ...overrides,
   });
-  return { state, turn };
+  return { state, turn, runner };
 }
 
 test('Super Master foreground and background autopilot keep the same read-only SDK session across mode changes', async (t) => {
@@ -914,7 +913,7 @@ test('Super Master foreground and background autopilot keep the same read-only S
   assert.equal(foregroundAutopilot.telemetry.effectiveAgentMode, 'autopilot');
   assert.equal(foregroundAutopilot.telemetry.sessionReused, true);
   assert.deepEqual(state.promptContext, { additionalContext: interactiveWrap.instructions });
-  assert.equal(state.rounds, 4, 'one initial foreground round plus three native continuations');
+  assert.equal(state.rounds, 6, 'one initial foreground round plus five native continuations');
   state.beforeStop = undefined;
   assert.equal((await foreground('hitl')).telemetry.effectiveAgentMode, 'interactive');
 
@@ -923,8 +922,8 @@ test('Super Master foreground and background autopilot keep the same read-only S
   assert.equal(background.telemetry.effectiveAgentMode, 'autopilot');
   assert.equal(background.telemetry.sessionReused, true);
   assert.equal(state.promptContext, undefined);
-  assert.equal(state.rounds, 4, 'one initial round plus three native continuations');
-  assert.deepEqual(state.caps, [3, 3]);
+  assert.equal(state.rounds, 6, 'one initial round plus five native continuations');
+  assert.deepEqual(state.caps, [5, 5]);
 
   state.beforeStop = undefined;
   assert.equal((await foreground('readonly')).telemetry.effectiveAgentMode, 'interactive');
@@ -970,29 +969,50 @@ test('Super Master native autopilot uses the configured continuation budget for 
   assert.deepEqual(state.caps, [4, 4]);
 });
 
-for (const reason of ['queue pressure', 'foreground soft wrap', 'background soft wrap', 'abort']) {
-  test(`Super Master native autopilot yields at the first stop boundary after ${reason}`, async (t) => {
+for (const foreground of [true, false]) {
+  test(`Super Master ${foreground ? 'foreground' : 'background'} autopilot ignores ordinary backlog and soft wrap`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { state, turn } = makeSuperMasterModeFixture(t, { softWrapUpMs: 50 });
+    const { state, turn } = makeSuperMasterModeFixture(t, { softWrapUpMs: 150_000 });
     const controller = new AbortController();
-    const interactiveWrap = reason !== 'background soft wrap'
-      ? createInteractiveWrap({ turnId: 'foreground', signal: controller.signal, onRequest() {} }) : undefined;
-    let queued = false;
+    const reminders = [];
+    const interactiveWrap = foreground
+      ? createInteractiveWrap({ turnId: 'foreground', signal: controller.signal, onRequest: (message) => reminders.push(message) })
+      : undefined;
+    interactiveWrap?.updateQueuePressure('foreground', { queuedTurns: 1, queueVersion: 1 });
     state.beforeStop = async () => {
-      if (reason === 'queue pressure') queued = true;
-      else if (reason === 'foreground soft wrap') t.mock.timers.tick(150_000);
-      else if (reason === 'background soft wrap') t.mock.timers.tick(50);
-      else controller.abort();
+      if (state.rounds !== 1) return;
+      interactiveWrap?.updateQueuePressure('foreground', { queuedTurns: 2, queueVersion: 2 });
+      t.mock.timers.tick(150_000);
+      assert.equal(state.opts.hooks?.onPostToolUse?.(), undefined);
     };
-    const result = turn({ signal: controller.signal, interactiveWrap, shouldYieldAutopilot: () => queued });
-    if (reason === 'abort') {
-      await assert.rejects(result, /取消|cancelled/i);
-      assert.equal(state.aborts, 1);
-    } else {
-      assert.equal((await result).text, 'Result');
-      assert.deepEqual(state.caps, [3, 0]);
+    assert.equal((await turn({ signal: controller.signal, interactiveWrap })).text, 'Result');
+    assert.deepEqual(state.caps, [5]);
+    assert.equal(state.rounds, 6);
+    assert.deepEqual(reminders, []);
+    assert.deepEqual(state.immediate, []);
+    if (foreground) {
+      assert.match(state.promptContext.additionalContext, /persisted receipt/);
+      assert.doesNotMatch(state.promptContext.additionalContext, /150 seconds|queue pressure/);
     }
-    assert.equal(state.rounds, 1);
   });
 }
+
+test('Super Master explicit Steer reaches the active SDK immediately, and Abort stops the turn', async (t) => {
+  const { state, turn, runner } = makeSuperMasterModeFixture(t);
+  const controller = new AbortController();
+  state.beforeStop = async () => {
+    assert.equal(await runner.steer('sm', { prompt: 'Redirect', requireSuperMasterAutopilot: true }), true);
+    controller.abort();
+    await Promise.resolve();
+  };
+  await assert.rejects(turn({ signal: controller.signal }), /取消|cancelled/i);
+  assert.deepEqual(state.immediate, [{ prompt: 'Redirect', mode: 'immediate' }]);
+  assert.equal(state.aborts, 1);
+  assert.equal(state.rounds, 1);
+  state.beforeStop = async () => {
+    assert.equal(await runner.steer('sm', { prompt: 'Not native', requireSuperMasterAutopilot: true }), false);
+  };
+  await turn({ executionMode: 'hitl' });
+  assert.equal(state.immediate.length, 1);
+});
 
