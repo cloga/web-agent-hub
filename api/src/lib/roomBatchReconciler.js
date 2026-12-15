@@ -960,6 +960,12 @@ function createRoomBatchReconciler({
       delete checkpoint.postMergeRefs;
       postMergeOrders.clear();
     };
+    const reconcileAppends = async (room, order) => {
+      const next = await reconcileWorkOrderLiveness(store, room.sessionId, order, nowMs, { hostMap, appendOnly: true });
+      const advanced = workOrderGeneration(next).key !== workOrderGeneration(order).key;
+      if (advanced) workOrdersReconciled += 1;
+      return { next, advanced };
+    };
     async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
       queuePostMerge(wo);
@@ -974,8 +980,7 @@ function createRoomBatchReconciler({
       try {
         await loadMaps();
         if (appendOnly) {
-          const next = await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap, appendOnly: true });
-          if (workOrderGeneration(next).key !== workOrderGeneration(wo).key) workOrdersReconciled += 1;
+          await reconcileAppends(room, wo);
           failureMap.delete(failureKey);
           return;
         }
@@ -1008,7 +1013,9 @@ function createRoomBatchReconciler({
             }
           }
         };
-        if (next && next.updatedAt !== wo.updatedAt) workOrdersReconciled += 1;
+        if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
+          workOrdersReconciled += 1;
+        }
         if (next.triageState === LEAD_TRIAGE && next.verificationStatus === LEAD_TRIAGE) {
           await wakeTriage(store, next, { nowMs });
         } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
@@ -1412,11 +1419,11 @@ function createRoomBatchReconciler({
             }
           }
           if (canRecoverRunningAppend(current)) {
-            current = await reconcileWorkOrderLiveness(store, room.sessionId, current, nowMs, { hostMap, appendOnly: true });
-            if (workOrderGeneration(current).key !== initialGenKey) {
-              workOrdersReconciled += 1;
-              continue;
-            }
+            const { next, advanced } = await reconcileAppends(room, current);
+            current = next;
+            checkDeadline();
+            if (advanced) continue;
+            effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
           }
           // Let deterministic verifier deadline timeout run when verifier host is online before SLA backstop probes.
           if (!isPausedByInconclusive(current)

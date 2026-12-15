@@ -197,14 +197,15 @@ function hasActiveSerialVerification(order) {
   return String(serial.deliveryKey || '') === serialDeliveryParts(order).join(':');
 }
 
+const isActiveSweepAppend = (append) => isActiveAppend(append) || append?.status === 'retrying';
+
 function activeExecutionStage(order) {
   if (!order || typeof order !== 'object') return 'main';
   if (hasPendingMergeReceipt(order)) return 'merging';
   if (['preparing', 'verifying'].includes(order.verificationStatus)) return 'verifying';
   if (hasActiveSerialVerification(order)) return 'verifying_serial';
   if (order.triageState === LEAD_TRIAGE || order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return 'triage';
-  const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
-  if (appends.some((append) => ['queued', 'running', 'retrying'].includes(append.status))) return 'append';
+  if (Array.isArray(order.appends) && order.appends.some(isActiveSweepAppend)) return 'append';
   return 'main';
 }
 
@@ -242,9 +243,8 @@ function collectCurrentGenerationTurnIds(order) {
     return [...ids];
   }
   if (stage === 'append') {
-    const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
-    for (const append of appends) {
-      if (['queued', 'running', 'retrying'].includes(append.status) && append.turnId) {
+    for (const append of order.appends) {
+      if (isActiveSweepAppend(append) && append.turnId) {
         ids.add(String(append.turnId));
       }
     }
@@ -276,8 +276,7 @@ function generationLifecyclePhase(order) {
     return isUndispatchedLeadTriage(order) ? 'triage_pending' : 'triage';
   }
   if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) return 'triage_handback';
-  const appends = Array.isArray(order.appends) ? order.appends.filter(Boolean) : [];
-  const hasActive = appends.some((append) => ['queued', 'running', 'retrying'].includes(append.status));
+  const hasActive = Array.isArray(order.appends) && order.appends.some(isActiveSweepAppend);
   const status = String(order.status || '').toLowerCase();
   if (!hasActive && !['running', 'queued', 'retrying'].includes(status)) {
     if (['pending_delivery', 'pending_verification'].includes(order.verificationStatus)) {
@@ -291,6 +290,9 @@ function generationLifecyclePhase(order) {
 function workOrderGeneration(order) {
   const batchAttempt = Math.max(1, Number(order?.batchAttempt || 1));
   const appends = Array.isArray(order?.appends) ? order.appends.filter(Boolean) : [];
+  const appendExecution = appends.filter(isActiveSweepAppend).map((append) => [
+    append.appendId || '', append.turnId || '', append.status, append.orphanRecoveryAttempts || 0,
+  ]);
   const latestAppend = appends.length ? appends[appends.length - 1] : null;
   const appendCount = appends.length;
   const latestAppendId = String(latestAppend?.appendId || '');
@@ -318,6 +320,8 @@ function workOrderGeneration(order) {
     `v${verificationRunAttempt}:${verificationRunId}`,
     `t${triageOrdinal}`,
     ...(phase !== 'exec' || dequeuedAt ? [`p${phase}:${dequeuedAt}`] : []),
+    // Keep the suffix after the final append settles so an old persisted key cannot become current again.
+    ...(appendCount ? [`x${sha256Hex(appendExecution)}`] : []),
   ].join('|');
   return {
     roomId: String(order?.roomId || ''),
