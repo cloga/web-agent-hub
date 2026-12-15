@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { setImmediate as nextTick } from 'node:timers/promises';
 import {
   validateGitHubProfileId, resolveGitHubProfile, githubChildEnvironment, probeGitHubAuth,
   parseGitHubDeviceCode, resolveGitHubProfileForRepo, annotateGitHubPrompt, createGitHubAuthController,
   launchGitHubProcess, resolveGhExecutable,
 } from '../../shared/githubAuth.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { clearToolchainsCache, getCachedHostToolchains } from '../../shared/toolchains.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
 const operationId = '11111111-2222-3333-4444-555555555555';
@@ -420,9 +422,101 @@ test('bridge retries transient device-code delivery in order and does not retry 
       return { ok: true };
     },
   });
+
   t.after(() => bridge.stop());
   await bridge.githubAuth.startDeviceCodeLogin({ operationId, profileId: 'example-owner' });
   assert.deepEqual(updates, ['pending', 'awaiting_device_login', 'awaiting_device_login', 'awaiting_device_login', 'succeeded']);
+});
+
+test('profile login, refresh, switch and logout replace cached API evidence and publish fresh readiness', async (t) => {
+  const homeDir = fixture(t);
+  const workers = [];
+  class ProbeWorker extends EventEmitter {
+    constructor() { super(); workers.push(this); }
+    terminate() { this.terminated = true; }
+    unref() {}
+  }
+  const payloads = [];
+  let login = 'example-owner';
+  const profileId = 'release';
+  const git = { repo: 'example-owner/project', remoteHost: 'github.com', pushTransport: 'https',
+    pushHealth: 'warning', canGitPush: false, pushHealthReason: 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻' };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    getToolchains: (logger, options) => getCachedHostToolchains(logger, { ...options, WorkerImpl: ProbeWorker }),
+    githubBindings: { 'example-owner/*': profileId },
+    githubAuthOptions: {
+      homeDir, env: appEnv, deviceFetch: fixtureDeviceFetch(), deviceWait: async () => {},
+      execute: async (_args, configDir) => summary(configDir === resolveGitHubProfile(profileId, { homeDir }).configDir ? login : ''),
+    },
+    getWorkspaceTree: () => [{ workspaceId: 'repo', git }],
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    logger: { warn() {}, info() {} },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => { bridge.stop(); clearToolchainsCache(); });
+  const readiness = (identity, api) => ({
+    gh: identity ? `auth:${identity}` : 'unauth', ghPrOwners: identity ? [identity] : [],
+    ghActiveProfiles: { [profileId]: identity || null }, githubCheckedAt: Date.now(),
+    probes: { spawnPipe: { ok: true }, githubApi: { ...api, profiles: { [profileId]: api } } },
+  });
+  const latestGit = () => payloads.at(-1).workspaceTree[0].git;
+  const assertUnavailable = (reason) => {
+    assert.equal(latestGit().canGitPush, false);
+    assert.equal(latestGit().canCreatePr, false);
+    assert.equal(latestGit().pushHealthReason, reason);
+  };
+  const assertHealthy = () => {
+    assert.equal(latestGit().canGitPush, true);
+    assert.equal(latestGit().canCreatePr, true);
+    assert.equal(latestGit().pushHealth, 'ok');
+  };
+
+  await bridge.sendHeartbeat();
+  assert.equal(workers.length, 1);
+  workers[0].emit('message', readiness(login, { ok: false, reason: 'github_unauthorized' }));
+  await bridge.sendHeartbeat();
+  assertUnavailable('github_unauthorized');
+
+  await bridge.githubAuth.startDeviceCodeLogin({ operationId, profileId });
+  assert.equal(workers.length, 2, 'login must start a fresh probe before TTL');
+  assert.equal(workers[0].terminated, true);
+  workers[0].emit('message', readiness(login, { ok: true }));
+  await nextTick();
+  assertUnavailable('github_probe_pending');
+  workers[1].emit('message', readiness(login, { ok: true }));
+  workers[1].emit('exit', 0);
+  await nextTick();
+  assertHealthy();
+
+  await bridge.githubAuth.probe({ force: true });
+  assert.equal(workers.length, 2, 'unchanged auth evidence does not invalidate API results');
+  await bridge.githubAuth.action({ operationId: 'refresh', profileId, action: 'refresh' });
+  assert.equal(workers.length, 3, 'explicit refresh rechecks API even when the login did not change');
+  workers[2].emit('message', readiness(login, { ok: false, reason: 'github_dns_failed' }));
+  workers[2].emit('exit', 0);
+  await nextTick();
+  assertUnavailable('github_dns_failed');
+
+  login = 'other-owner';
+  await bridge.githubAuth.probe({ force: true });
+  assert.equal(workers.length, 4, 'observed account switch invalidates the old probe');
+  workers[3].emit('message', readiness(login, { ok: true }));
+  workers[3].emit('exit', 0);
+  await nextTick();
+  assertUnavailable('github_profile_not_authenticated');
+
+  await bridge.githubAuth.action({ operationId: 'logout', profileId, action: 'logout' });
+  assert.equal(workers.length, 5);
+  await nextTick();
+  assertUnavailable('github_probe_pending');
+  workers[4].emit('message', readiness(null, { ok: false, reason: 'github_auth_required' }));
+  workers[4].emit('exit', 0);
+  await nextTick();
+  assertUnavailable('github_auth_required');
 });
 
 test('GitHub process uses shell-free launch and confirms cancellation of the owned Windows tree', async () => {

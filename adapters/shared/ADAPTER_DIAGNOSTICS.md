@@ -53,6 +53,9 @@ push anything. GitHub is checked with a read-only, 2.5-second `/rate_limit`
 request per active account, scoped to that account's CLI profile. Rate limiting
 means the API is reachable, not that the credentials are broken. An API success
 does not guarantee write access to a particular repository.
+After a profile login, logout, account change, or explicit refresh, a new
+background probe replaces the cached API result. GitHub readiness remains blocked
+while that probe is pending, and its result triggers a fresh heartbeat.
 
 Only major/minor versions and GitHub login state are published: `node`, `git`,
 `python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
@@ -74,8 +77,9 @@ itself fits. Missing summaries must always be treated as unknown readiness.
 
 An authenticated matching managed profile clears the legacy global `gh` login
 warning for a direct HTTPS GitHub workspace. A failed pipe or GitHub probe, or an
-unauthenticated bound profile, leaves it ineligible. SSH push authentication is
-independent of `gh`.
+unauthenticated bound profile, leaves it ineligible. Unbound workspaces use the
+default profile's probe; another profile's success does not override its failure.
+SSH push authentication is independent of `gh`.
 
 The bridge initializes the default member workspace on first use. An explicit
 project workspace must already exist; the bridge never creates it or silently

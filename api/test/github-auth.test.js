@@ -66,6 +66,7 @@ test('heartbeat probes are bounded and the bound HTTPS profile clears only the g
     [{ ...cleanProbes, githubApi: { ok: true, reason: 'rate_limited' } }, 'authenticated', undefined],
     [{ ...cleanProbes, spawnPipe: { ok: false, reason: 'spawn_eperm' } }, 'authenticated', 'spawn_eperm'],
     [{ ...cleanProbes, githubApi: { ok: false, reason: 'github_dns_failed' } }, 'authenticated', 'github_dns_failed'],
+    [{ ...cleanProbes, githubApi: { ok: false, reason: 'github_probe_pending' } }, 'authenticated', 'github_probe_pending'],
     [{ ...cleanProbes, githubApi: { ok: true, profiles: { work: { ok: false, reason: 'github_unauthorized' } } } },
       'authenticated', 'github_unauthorized'],
     [cleanProbes, 'auth_required', 'github_profile_not_authenticated'],
@@ -88,6 +89,40 @@ test('heartbeat probes are bounded and the bound HTTPS profile clears only the g
     assert.equal(git.canGitPush, !expected);
     assert.equal(git.pushHealthReason, expected);
     if (!extraGit) assert.equal(git.canCreatePr, !expected);
+  }
+});
+
+test('default HTTPS uses its own failed API probe, not a healthy managed profile', async (t) => {
+  const { store } = setup(t);
+  const response = await handleHostHeartbeat(hostRequest({
+    githubAuth: { cliAvailable: true, profiles: [profile()] },
+    controlPlane: { ghPrOwners: ['octocat'], canCreatePr: true, probes: {
+      githubApi: { ok: true, profiles: {
+        default: { ok: false, reason: 'github_unauthorized' }, work: { ok: true },
+        shadow: { ok: false, reason: 'github_dns_failed' },
+      } },
+    } },
+    workspaceTree: ['default', 'cloud-binding', 'local-binding'].map((repo) => ({
+      workspaceId: repo,
+      git: { repo: `octocat/${repo}`, remoteHost: 'github.com', pushTransport: 'https',
+        pushHealth: 'ok', canGitPush: true, canCreatePr: true,
+        ...(repo === 'local-binding' ? { githubProfileId: 'work' } : {}),
+        ...(repo === 'cloud-binding' ? { githubProfileId: 'shadow' } : {}) },
+    })),
+  }));
+  assert.equal(response.status, 200);
+  const config = { bindings: { 'octocat/cloud-binding': { profileId: 'work' } } };
+  const merged = mergeAgentWithHeartbeat(null, await store.getHost('pc'), Date.now(), { role: 'owner' }, config);
+  const [native, cloud, local] = merged.workspaceTree.map(({ git }) => git);
+  assert.equal(native.pushHealth, 'warning');
+  assert.equal(native.pushHealthReason, 'github_unauthorized');
+  assert.equal(native.canGitPush, false);
+  assert.equal(native.canCreatePr, false);
+  for (const git of [cloud, local]) {
+    assert.equal(git.pushHealth, 'ok');
+    assert.equal(git.canGitPush, true);
+    assert.equal(git.canCreatePr, true);
+    assert.equal(git.githubProfileId, undefined);
   }
 });
 

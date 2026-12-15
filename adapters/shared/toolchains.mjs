@@ -202,28 +202,51 @@ export function probeHostToolchains({
 }
 
 // Keep synchronous process startup and slow/missing tools off the heartbeat event loop.
-export function getCachedHostToolchains(logger = console) {
-  if (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS) {
+export function getCachedHostToolchains(logger = console, { refreshGitHub = false, onReady, WorkerImpl = Worker } = {}) {
+  if (refreshGitHub || (!pendingWorker && Date.now() - backgroundCheckedAt >= CACHE_TTL_MS)) {
     backgroundCheckedAt = Date.now();
-    backgroundCache = null;
+    let refreshFallback;
+    if (refreshGitHub) {
+      const oldWorker = pendingWorker;
+      pendingWorker = null;
+      if (oldWorker) void oldWorker.terminate();
+      const { gh, ghPrOwners, ghActiveProfiles, githubCheckedAt, probes, ...tools } = backgroundCache || {};
+      refreshFallback = { ...tools, githubCheckedAt: 0, probes: { ...probes,
+        githubApi: { ok: false, reason: 'github_probe_pending' } } };
+      backgroundCache = refreshFallback;
+    } else {
+      backgroundCache = null;
+    }
+    const failRefresh = () => {
+      if (!refreshFallback || backgroundCache !== refreshFallback) return;
+      backgroundCache = { ...refreshFallback, probes: { ...refreshFallback.probes,
+        githubApi: { ok: false, reason: 'github_api_failed' } } };
+      onReady?.();
+    };
     let worker;
     try {
-      worker = new Worker(new URL('./toolchains.mjs', import.meta.url), {
+      worker = new WorkerImpl(new URL('./toolchains.mjs', import.meta.url), {
         workerData: { probeToolchains: true },
       });
     } catch {
       logger.warn('[web-agent-hub] toolchain probe worker could not start; readiness unavailable');
-      return null;
+      failRefresh();
+      return backgroundCache;
     }
     pendingWorker = worker;
-    worker.on('message', (value) => {
-      if (pendingWorker === worker) backgroundCache = Object.freeze(value);
+    worker.once('message', (value) => {
+      if (pendingWorker !== worker) return;
+      backgroundCache = Object.freeze(value);
+      onReady?.();
     });
-    worker.on('error', () => logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable'));
-    worker.on('exit', (code) => {
+    worker.once('error', () => {
+      if (pendingWorker === worker) logger.warn('[web-agent-hub] toolchain probe worker failed; readiness unavailable');
+    });
+    worker.once('exit', (code) => {
       if (pendingWorker !== worker) return;
       pendingWorker = null;
       if (code !== 0) logger.warn('[web-agent-hub] toolchain probe worker exited without readiness');
+      failRefresh();
     });
     worker.unref();
   }

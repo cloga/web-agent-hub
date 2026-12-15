@@ -284,11 +284,8 @@ export class WebAgentHubBridge {
       ...githubAuthOptions,
       onProfileChanged: () => {
         this._invalidateGitWorkspaceReadiness();
-        setImmediate(() => {
-          if (this.stopped) return;
-          if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
-          else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
-        }).unref?.();
+        this.getToolchains?.(this.logger, { refreshGitHub: true, onReady: () => this._queueGitHubHeartbeat() });
+        this._queueGitHubHeartbeat();
       },
       emit: async ({ operationId, ...status }) => {
         const url = `${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`;
@@ -332,6 +329,16 @@ export class WebAgentHubBridge {
   _invalidateGitWorkspaceReadiness() {
     clearGitInspectCache();
     if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
+  }
+
+  _queueGitHubHeartbeat() {
+    if (this.stopped) return;
+    if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
+    else setImmediate(() => {
+      if (this.stopped) return;
+      if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
+      else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+    }).unref?.();
   }
 
   async sendHeartbeat() {
@@ -548,9 +555,10 @@ export class WebAgentHubBridge {
           if (!ws.git) return ws;
           const git = { ...ws.git };
           const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
-          const profileId = owner && git.remoteHost === 'github.com' && ghActiveProfiles
+          const profileId = owner && git.remoteHost === 'github.com'
             ? resolveGitHubProfileForRepo(git.repo, this.githubBindings, this.githubPromptOptions) || 'default' : '';
-          if (profileId) {
+          if (profileId && profileId !== 'default') git.githubProfileId = profileId;
+          if (profileId && ghActiveProfiles) {
             git.githubProfileReady = Object.hasOwn(ghActiveProfiles, profileId)
               && ghActiveProfiles[profileId]?.toLowerCase() === owner;
           }
@@ -559,7 +567,7 @@ export class WebAgentHubBridge {
             && (Boolean(profileId && profileId !== 'default' && git.githubProfileReady)
               || controlPlane.ghPrOwners?.some((login) => login.toLowerCase() === owner) === true);
           applyGitHubHttpsReadiness(git, { profileId, probes: controlPlane?.probes,
-            profileReady: profileId && profileId !== 'default' ? git.githubProfileReady : undefined });
+            profileReady: git.githubProfileId ? git.githubProfileReady : undefined });
           if (git.pushTransport === 'ssh') {
             if (git.sshIdentityVerified !== true || treeResult === TIMEOUT) {
               git.sshIdentityVerified = false;
@@ -4749,6 +4757,7 @@ export class WebAgentHubBridge {
     if (requiresPreflight) {
       const result = await this.runTurnPreflight({
         ...preflightInput, workspaceDir,
+        githubTaskContext: payload.githubContext || null,
         repo: payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '',
         githubBindings: payload.githubBindings ?? this.githubBindings,
         githubProfileOptions: { homeDir: this.githubPromptOptions.homeDir, env: this.githubPromptOptions.env },

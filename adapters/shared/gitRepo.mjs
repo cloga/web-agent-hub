@@ -305,10 +305,9 @@ const GH_HTTPS_AUTH_WARNING = 'gh 未安装或未登录 github.com，HTTPS 推�
 
 export function applyGitHubHttpsReadiness(git, { profileId, profileReady, probes } = {}) {
   if (git.remoteHost !== 'github.com' || git.pushTransport !== 'https' || git.pushHealth === 'blocked') return;
-  const githubApi = profileId && profileId !== 'default' ? probes?.githubApi?.profiles?.[profileId] : null;
+  const githubApi = probes?.githubApi?.profiles?.[profileId || 'default'] ?? probes?.githubApi;
   const failed = probes?.spawnPipe?.ok === false ? probes.spawnPipe
-    : probes?.githubApi?.ok === false ? probes.githubApi
-      : githubApi?.ok === false ? githubApi : null;
+    : githubApi?.ok === false ? githubApi : null;
   if (failed || profileReady === false) {
     git.pushHealth = 'warning';
     git.pushHealthReason = failed ? failed.reason || 'host_probe_failed' : 'github_profile_not_authenticated';

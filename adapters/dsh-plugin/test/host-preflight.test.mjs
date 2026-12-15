@@ -8,6 +8,32 @@ import { applyGitHubHttpsReadiness } from '../../shared/gitRepo.mjs';
 import { runTurnPreflight } from '../../shared/hostPreflight.mjs';
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: a GitHub context with no bindings still requires that profile locally`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-context-preflight-'));
+    const events = [];
+    let starts = 0;
+    const bridge = new WebAgentHubBridge({
+      adapterType, workspacesMap: { owner: root }, githubAuthOptions: { homeDir: root, env: {} },
+      runTurnPreflightImpl(input) {
+        return runTurnPreflight(input, { execFileSyncImpl(_file, args) {
+          return args[0] === '-e' ? 'ok' : 'git version 2.47.0';
+        } });
+      },
+      runner: { async runTurn() { starts++; return { text: 'Unexpected' }; } },
+      fetchImpl: async () => ({ ok: true }),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    t.after(() => { bridge.stop(); fs.rmdirSync(root); });
+    bridge.publishToSession = (_sid, type, _tid, payload) => { if (type === 'turn.error') events.push(payload); };
+    await bridge._runTurn({ sessionId: 'hub', turnId: 'write', payload: {
+      prompt: 'Task', executionMode: 'autopilot', taskType: 'implementation',
+      member: { role: 'owner', memberId: 'owner' },
+      githubContext: { repo: 'example-owner/project', profileId: 'missing-profile' },
+    } });
+    assert.equal(starts, 0);
+    assert.equal(events[0]?.reason, 'github_profile_unavailable');
+  });
+
   test(`${adapterType}: a first write order provisions the default member workspace, not a missing project path`, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-default-workspace-'));
     const memberWorkspace = path.join(root, 'owner');
@@ -108,5 +134,20 @@ test('only the legacy HTTPS auth warning can be cleared by a healthy managed pro
     applyGitHubHttpsReadiness(git, { ...ready, probes });
     assert.equal(git.pushHealth, expected);
     assert.equal(git.canGitPush, expected === 'ok');
+  }
+});
+
+test('default HTTPS Git push cannot inherit API health from another profile', () => {
+  const probes = { githubApi: { ok: true, profiles: {
+    default: { ok: false, reason: 'github_unauthorized' }, release: { ok: true },
+  } } };
+  for (const profileId of [undefined, 'default', 'release']) {
+    const git = { remoteHost: 'github.com', pushTransport: 'https', pushHealth: 'ok', canGitPush: true, canCreatePr: true };
+    applyGitHubHttpsReadiness(git, { profileId, probes });
+    const healthy = profileId === 'release';
+    assert.equal(git.pushHealth, healthy ? 'ok' : 'warning');
+    assert.equal(git.canGitPush, healthy);
+    assert.equal(git.canCreatePr, healthy);
+    assert.equal(git.pushHealthReason, healthy ? undefined : 'github_unauthorized');
   }
 });

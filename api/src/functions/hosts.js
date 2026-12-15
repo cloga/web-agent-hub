@@ -16,7 +16,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { normalizeControlPlaneTelemetry } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
-const { sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
+const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
@@ -151,6 +151,8 @@ function sanitizeWorkspaceTree(raw) {
           ...(typeof ws.git.sshIdentityVerified === 'boolean' ? { sshIdentityVerified: ws.git.sshIdentityVerified } : {}),
           ...(typeof ws.git.canGitPush === 'boolean' ? { canGitPush: ws.git.canGitPush } : {}),
           ...(typeof ws.git.canCreatePr === 'boolean' ? { canCreatePr: ws.git.canCreatePr } : {}),
+          ...(isValidProfileId(ws.git.githubProfileId) && !/^(?:gh[pousr]_|github_pat_)/i.test(ws.git.githubProfileId)
+            ? { githubProfileId: ws.git.githubProfileId } : {}),
           ...(typeof ws.git.githubProfileReady === 'boolean' ? { githubProfileReady: ws.git.githubProfileReady } : {}),
         };
       }
@@ -265,7 +267,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
   const filteredTree = (member ? filterWorkspaceTreeForMember(rawTree, member, node) : rawTree)
     .map((ws) => {
       if (!ws.git) return ws;
-      const git = { ...ws.git };
+      const { githubProfileId, ...git } = ws.git;
       const githubSsh = ['github.com', 'ssh.github.com'].includes(git.remoteHost) && git.pushTransport === 'ssh';
       if (git.pushTransport === 'ssh' && git.sshIdentityVerified !== true) {
         git.canGitPush = false;
@@ -283,10 +285,10 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
         && profile.login?.toLowerCase() === owner) === true : git.githubProfileReady !== false;
       if (binding) git.githubProfileReady = profileReady;
       const probes = controlPlane?.probes;
-      const profileProbe = binding ? probes?.githubApi?.profiles?.[binding.profileId] : null;
+      const profileId = binding?.profileId || githubProfileId || 'default';
+      const profileProbe = probes?.githubApi?.profiles?.[profileId] ?? probes?.githubApi;
       const failed = probes?.spawnPipe?.ok === false ? probes.spawnPipe
-        : probes?.githubApi?.ok === false ? probes.githubApi
-          : profileProbe?.ok === false ? profileProbe : null;
+        : profileProbe?.ok === false ? profileProbe : null;
       git.canCreatePr = controlPlane?.canCreatePr === true && Boolean(owner)
         && git.remoteHost === 'github.com'
         && profileReady && !failed
