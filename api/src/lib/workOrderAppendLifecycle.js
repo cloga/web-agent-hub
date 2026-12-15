@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { EVENT_TYPES } = require('./protocol');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply } = require('./workOrders');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
@@ -18,6 +19,32 @@ function findBoundAppend(order, hostId, sessionId, turnId) {
     const target = appendTarget(order, append);
     return target.hostId === hostId && target.sessionId === sessionId;
   });
+}
+
+function workOrderTurnFields(order, append) {
+  const projectRepo = order.configSnapshot?.projectRepo || order.projectRepo;
+  return {
+    workOrderId: order.workOrderId,
+    workOrderRoomId: order.roomId,
+    ...(append?.appendId ? { workOrderAppendId: append.appendId } : {}),
+    ...(projectRepo?.repo ? { projectRepo } : {}),
+  };
+}
+
+async function bindWorkOrderTurn(store, session, hostId, envelope) {
+  if (envelope?.type !== EVENT_TYPES.TURN_START || !session?.workOrderId || !session.workOrderRoomId) return { envelope };
+  if (session.hostId !== hostId || envelope.sessionId !== session.sessionId) return null;
+  const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
+  if (order?.workOrderId !== session.workOrderId || order.roomId !== session.workOrderRoomId) return null;
+  const append = findBoundAppend(order, hostId, session.sessionId, envelope.turnId);
+  const fields = workOrderTurnFields(order, append);
+  const payload = envelope.payload || {};
+  for (const key of ['workOrderId', 'workOrderRoomId', 'workOrderAppendId']) {
+    if (payload[key] && payload[key] !== fields[key]) return null;
+  }
+  if (payload.projectRepo?.repo && fields.projectRepo?.repo
+    && String(payload.projectRepo.repo).toLowerCase() !== String(fields.projectRepo.repo).toLowerCase()) return null;
+  return { order, append, envelope: { ...envelope, payload: { ...payload, ...fields } } };
 }
 
 function appendReceiptId(turnId) {
@@ -71,18 +98,17 @@ async function persistExecutionReceipt(store, session, hostId, message, persiste
     return persisted || store.appendMessage(sessionId, { ...message, messageId, workOrderWait: true });
   }
   if (!isTerminalExecutionReceipt(rawReceipt)) return null;
-  if (!append) return persisted || store.appendMessage(sessionId, { ...message, messageId });
+  const resolveReceipt = () => ({
+    ...message,
+    deliveryEvidenceResolved: true,
+    deliveryEvidence: extractWorkOrderDeliveryEvidence(rawReceipt, order, { sessionId, turnId }),
+  });
+  if (!append) return persisted || store.appendMessage(sessionId, { ...resolveReceipt(), messageId });
   if (classifyTrustedDeliveryState(rawReceipt, { seenEventIds: append.seenDeliveryEventIds }).isDuplicate) return null;
   const prior = await findStoredAppendReceipt(store, order, append);
   if (prior?.messageId === receiptId) return prior;
   return store.appendMessage(sessionId, {
-    ...(prior || persisted || {
-      ...message,
-      deliveryEvidenceResolved: true,
-      deliveryEvidence: readAppendOutcome(message, rawReceipt, order, {
-        sessionId, turnId,
-      }).deliveryEvidence,
-    }),
+    ...(prior || persisted || resolveReceipt()),
     messageId: receiptId,
   }, { insertOnly: true });
 }
@@ -214,5 +240,5 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  persistExecutionReceipt, settleAppend, verifiedDelivery,
+  bindWorkOrderTurn, persistExecutionReceipt, settleAppend, verifiedDelivery, workOrderTurnFields,
 };

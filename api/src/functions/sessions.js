@@ -1,7 +1,8 @@
 'use strict';
 
 const {
-  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt, settleAppend, verifiedDelivery,
+  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt,
+  settleAppend, verifiedDelivery, workOrderTurnFields,
 } = require('../lib/workOrderAppendLifecycle');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
@@ -1361,6 +1362,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
   }
 
   const content = stripPageContextFromHistory(body.content);
+  const isWorkOrderExecution = !isRoom && session.workOrderId && session.workOrderRoomId;
   const steeredTurnIds = Array.isArray(body.steeredTurnIds)
     ? body.steeredTurnIds.map((id) => sanitizeId(id)).filter(Boolean).slice(0, 10)
     : [];
@@ -1517,7 +1519,7 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         }
       }
     }
-  } else if (!isRoom && session.workOrderId && session.workOrderRoomId) {
+  } else if (isWorkOrderExecution) {
     const executionPhase = classifyTrustedDeliveryState(body).phase;
     message = await persistExecutionReceipt(store, session, hostAuth.hostId, {
       ...entry, executionError: typeof body.error === 'string' ? body.error.slice(0, 400) : '',
@@ -2158,14 +2160,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
     }
   }
 
-  if (body.turnId) {
-    await require('./sessionQueue').settleSessionQueue(store, sessionId, [
-      body.turnId, ...steeredTurnIds,
-    ], hostAuth.hostId, { receipt: message });
-  }
+  const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
+    body.turnId, ...steeredTurnIds,
+  ], hostAuth.hostId, { receipt: message });
+  if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
   // WorkOrder completion hook: when a backing execution session finishes a turn, update the room WorkOrder
-  if (!isRoom && session.workOrderId && session.workOrderRoomId && typeof store.mutateWorkOrder === 'function') {
+  if (isWorkOrderExecution) {
     const isFailureReply = body.role === 'system' || body.status === 'failed';
     const blockedCheck = isFailureReply ? { blocked: false, reason: '' } : detectBlockedWorkOrderReply(content, body.status);
     const isBlockedReply = Boolean(blockedCheck && blockedCheck.blocked);
@@ -2252,9 +2253,9 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
         const resolvedNodeError = waitExpired ? '后台等待（Critic/CI）超过最大时限，已转入有界恢复。'
           : executionFailed ? String(body.error || content || '执行失败').slice(0, 400) : terminalError;
         const deliveryEvidence = resolvedNodeStatus === WORK_ORDER_NODE_STATUSES.COMPLETED && !resolvedNodeError
-          ? extractWorkOrderDeliveryEvidence(body, latest, {
-            sessionId, turnId: node.turnId,
-          }) : null;
+          ? (message.deliveryEvidenceResolved === true ? message.deliveryEvidence ?? null
+            : extractWorkOrderDeliveryEvidence(body, latest, { sessionId, turnId: node.turnId }))
+          : null;
         const nextNode = {
           ...node,
           status: legacyPromotion
@@ -2285,11 +2286,13 @@ async function handleAppendMessage(request, { authenticatedHost = null, persiste
             ...(nextStatus === WORK_ORDER_NODE_STATUSES.COMPLETED ? { verificationPrecheck: null } : {}),
             ...(shouldPostSummary ? { summaryAttempt: batchAttempt } : {}),
           },
-          result: { shouldPostSummary },
+          result: { shouldPostSummary, waitExpired },
         };
       },
     );
 
+    // Keep the active turn available for heartbeat replay until the ledger has accepted the receipt.
+    if (body.turnId && (!message.workOrderWait || woResult?.waitExpired || woResult?.completedAppend)) await settleQueue();
     if (updatedWo) {
       await sendToGroup({
         group: sessionGroup(session.workOrderRoomId),
@@ -4758,7 +4761,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
           executionMode: mode, deliveryMode: 'normal', autoApprove: mode === 'autopilot',
           ...(contEffort ? { reasoningEffort: contEffort } : {}),
-          workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
+          ...workOrderTurnFields(order),
           reportFailureToHub: true, member: memberPayload,
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
@@ -5355,8 +5358,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         autoApprove: executionMode === 'autopilot',
         ...(workOrderReasoningEffort ? { reasoningEffort: workOrderReasoningEffort } : {}),
         reportFailureToHub: true,
-        workOrderId: workOrder.workOrderId,
-        workOrderRoomId: workOrder.roomId,
+        ...workOrderTurnFields(workOrder),
         member: memberPayload,
       },
       {
@@ -5515,7 +5517,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       requireWorkspacePath: Boolean(snapshot.workspacePath || order.configSnapshot.projectRepo?.repo),
       executionMode: order.configSnapshot.executionMode, deliveryMode: 'queue',
       autoApprove: order.configSnapshot.executionMode === 'autopilot', reportFailureToHub: true,
-      workOrderId: order.workOrderId, workOrderRoomId: order.roomId,
+      ...workOrderTurnFields(order),
       ...(order.reasoningEffort || order.configSnapshot?.reasoningEffort
         ? { reasoningEffort: order.reasoningEffort || order.configSnapshot.reasoningEffort } : {}),
       member: {
@@ -5965,8 +5967,7 @@ async function handleRetryWorkOrder(request) {
         ...(updatedWo.reasoningEffort || updatedWo.configSnapshot?.reasoningEffort
           ? { reasoningEffort: updatedWo.reasoningEffort || updatedWo.configSnapshot.reasoningEffort } : {}),
         reportFailureToHub: true,
-        workOrderId: updatedWo.workOrderId,
-        workOrderRoomId: updatedWo.roomId,
+        ...workOrderTurnFields(updatedWo),
         member: memberPayload,
       },
       {
@@ -6582,9 +6583,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       autoApprove: frozenExecMode === 'autopilot',
       ...(appendReasoningEffort ? { reasoningEffort: appendReasoningEffort } : {}),
       reportFailureToHub: true,
-      workOrderId: workOrder.workOrderId,
-      workOrderRoomId: workOrder.roomId,
-      workOrderAppendId: append.appendId,
+      ...workOrderTurnFields(workOrder, append),
       member: memberPayload,
     },
     {

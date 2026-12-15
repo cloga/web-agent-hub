@@ -136,3 +136,41 @@ test('Copilot runner + bridge: authoritative delivery-bound Critic/CI lifecycle 
   assert.equal(finalMsg.verifiedLifecycleResults.length, 1);
   assert.equal(finalMsg.deliveryBinding.prNumber, 90);
 });
+
+test('bridge persists failures with the same binding before and after runner setup', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-terminal-receipt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const receipts = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'worker',
+    hostToken: 'fixture',
+    workspacesBaseRoot: root,
+    runner: { runTurn: async () => { throw Object.assign(new Error('Runner timed out'), { timedOut: true }); } },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/messages')) receipts.push(JSON.parse(init.body));
+      return { ok: true, status: 201, json: async () => ({}) };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  bridge.publishToSession = () => {};
+  const member = { memberId: 'owner', role: 'owner', workspaceKey: 'owner' };
+  await bridge._runTurn({
+    sessionId: 'work', turnId: 'append', payload: {
+      member, prompt: 'Complete the work.', reportFailureToHub: true, requireWorkspacePath: true,
+      workOrderId: 'wo', workOrderRoomId: 'room', workOrderAppendId: 'a', projectRepo: { repo: 'cloga/web-agent-hub' },
+    },
+  });
+  await bridge._runTurn({
+    sessionId: 'chat', turnId: 'request',
+    payload: { member, prompt: 'Answer the question.', reportFailureToHub: true },
+  });
+  assert.deepEqual(receipts.map(({ role, status, deliveryState, deliveryBinding }) => ({
+    role, status, deliveryState, deliveryBinding,
+  })), [
+    { role: 'system', status: 'failed', deliveryState: 'failed_or_timed_out', deliveryBinding: {
+      workOrderId: 'wo', workOrderAppendId: 'a', roomId: 'room', sessionId: 'work', turnId: 'append', repo: 'cloga/web-agent-hub',
+    } },
+    { role: 'system', status: 'failed', deliveryState: 'timed_out', deliveryBinding: { sessionId: 'chat', turnId: 'request' } },
+  ]);
+});

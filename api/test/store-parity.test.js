@@ -25,6 +25,8 @@ const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../sr
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
 const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { createQueueService } = require('../src/lib/sessionQueue');
+const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 
 function createMockTableClient({ supportsCas = true } = {}) {
@@ -260,29 +262,43 @@ test('both adapters supply primary and append candidates during a rolling bridge
               v: '1.0', type: 'turn.start', sessionId: 'execution', turnId, hostId: 'worker',
               payload: {
                 prompt: 'Deliver the PR.', reportFailureToHub: true,
-                ...(isAppend ? { workOrderAppendId: 'followup' } : {}),
-                ...(legacy ? {} : { workOrderId: 'evidence', workOrderRoomId: 'room' }),
+                ...(legacy ? {} : {
+                  workOrderId: 'evidence', workOrderRoomId: 'room', projectRepo: { repo: evidence.repo },
+                  ...(isAppend ? { workOrderAppendId: 'followup' } : {}),
+                }),
                 member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
               },
             });
             assert.equal(receipts.length, 1);
             const [receipt] = receipts;
             assert.equal(receipt.role, 'assistant');
-            const order = await complete(turnId, { status: undefined, ...receipt });
+            assert.equal(receipt.status, 'completed');
+            assert.equal(receipt.deliveryState, 'has_result');
+            assert.deepEqual(receipt.deliveryBinding, {
+              sessionId: 'execution', turnId,
+              ...(legacy ? {} : {
+                workOrderId: 'evidence', roomId: 'room', repo: evidence.repo,
+                ...(isAppend ? { workOrderAppendId: 'followup' } : {}),
+              }),
+            });
+            const assigned = await store.getWorkOrder('room', 'evidence');
+            assert.deepEqual(extractWorkOrderDeliveryEvidence(receipt, assigned, { sessionId: 'execution', turnId }), evidence);
+            for (const invalid of [
+              { content: `[WORK_ORDER_BLOCKED]\n${receipt.content}` },
+              { status: 'interrupted' },
+              { deliveryState: 'in_flight' },
+              { deliveryBinding: { ...receipt.deliveryBinding, prNumber: evidence.prNumber + 1 } },
+              { deliveryBinding: { ...receipt.deliveryBinding, headSha: 'c'.repeat(40) } },
+              { deliveryBinding: { ...receipt.deliveryBinding, workOrderAppendId: 'wrong-append' } },
+            ]) {
+              assert.equal(extractWorkOrderDeliveryEvidence({ ...receipt, ...invalid }, assigned, { sessionId: 'execution', turnId }), null);
+            }
+            const order = await complete(turnId, receipt);
             const precheck = runStage1DeterministicPrecheck(order);
             assert.equal(precheck.passed, false);
             assert.match(precheck.shortCircuitReason, /Independent GitHub/);
             assert.equal(precheck.headSha, headSha);
             assert.deepEqual(isAppend ? order.appends[0].deliveryEvidence : order.deliveryEvidence, evidence);
-            if (legacy) {
-              assert.equal(receipt.status, undefined);
-              assert.equal(receipt.deliveryState, undefined);
-              assert.ok(Number.isInteger(receipt.durationMs));
-            } else {
-              assert.equal(receipt.status, 'completed');
-              assert.equal(receipt.deliveryState, 'has_result');
-              assert.equal(receipt.deliveryBinding.workOrderId, 'evidence');
-            }
           });
         }
       });
@@ -338,7 +354,75 @@ test('append receipt crash replay preserves direct Stage-1 delivery evidence on 
   }
 });
 
-test('heartbeat recovers a queue interrupted after persisting a work-order wait', async (t) => {
+test('work-order append queue drain and legacy outbox/pending replay preserve the frozen binding', async (t) => {
+  const membersJson = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  t.after(() => {
+    if (membersJson === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = membersJson;
+  });
+  for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
+    await t.test(name, async (t) => {
+      const store = create();
+      const complete = await startEvidenceOrder(store, { append: true });
+      await store.upsertHost({ hostId: 'worker' });
+      const now = new Date().toISOString();
+      const turnId = 't_queued_append';
+      await store.mutateWorkOrder('room', 'evidence', (order) => ({
+        patch: { appends: [{ ...order.appends[0], turnId }] },
+      }));
+      await store.updateSession('execution', {
+        queuedTurns: [{ id: 'queued_append', prompt: 'Complete the append.', createdBy: 'owner', createdAt: now }],
+      });
+      const crash = new Error('Interrupted after outbox commit, before pending handoff');
+      t.mock.method(store, 'enqueuePendingTurn', async () => { throw crash; }, { times: 1 });
+      await assert.rejects(sessionQueue.drainSessionQueue(store, 'execution'), crash);
+      const [ref] = (await store.getSession('execution')).queueOutbox;
+      const prepared = await store.getQueueOutbox('execution', ref.outboxId);
+      const expected = {
+        workOrderId: 'evidence', workOrderRoomId: 'room', workOrderAppendId: 'followup',
+        projectRepo: { repo: 'cloga/web-agent-hub' },
+      };
+      const assertBinding = (envelope) => {
+        assert.equal(envelope.turnId, turnId);
+        for (const [key, value] of Object.entries(expected)) assert.deepEqual(envelope.payload[key], value, key);
+      };
+      assertBinding(prepared.envelopes[0].envelope);
+
+      const legacy = structuredClone(prepared);
+      for (const key of Object.keys(expected)) delete legacy.envelopes[0].envelope.payload[key];
+      await store.deleteQueueOutbox('execution', ref.outboxId);
+      await store.putQueueOutbox('execution', ref.outboxId, legacy);
+      await sessionQueue.recoverHostQueues(store, 'worker', { activeTurnIds: [turnId] });
+      const pending = await store.getPendingTurn('worker', turnId);
+      assertBinding(pending.envelope);
+      assert.deepEqual((await store.getSession('execution')).queueOutbox, []);
+
+      const oldPending = { ...pending, envelope: legacy.envelopes[0].envelope };
+      const [replay] = await sessionQueue.filterQueuePendingTurns(store, [oldPending]);
+      assertBinding(replay.envelope);
+      const queue = createQueueService({ store });
+      await assert.rejects(queue.recover('execution', { memberId: 'owner' }, { action: 'resume_interrupted', turnId }),
+        { status: 409, message: 'Use work-order retry or append to resume this execution.' });
+
+      const evidence = prReady();
+      const deliveryBinding = {
+        workOrderId: 'evidence', roomId: 'room', workOrderAppendId: 'followup', sessionId: 'execution', turnId,
+      };
+      await complete(turnId, {
+        content: 'Append complete.', deliveryState: 'has_result', deliveryEvidence: evidence,
+        deliveryBinding: { ...deliveryBinding, workOrderAppendId: 'wrong' },
+      }, 409);
+      const settled = await complete(turnId, {
+        content: 'Append complete.', deliveryState: 'has_result', deliveryEvidence: evidence, deliveryBinding,
+      });
+      assert.deepEqual(settled.appends[0].deliveryEvidence, evidence);
+      assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [oldPending]), []);
+    });
+  }
+});
+
+test('heartbeat replays primary receipts after a crash without dropping evidence or treating waits as terminal', async (t) => {
   const membersJson = process.env.HUB_MEMBERS_JSON;
   const pubSubConnection = process.env.WEB_PUBSUB_CONNECTION_STRING;
   t.after(() => {
@@ -367,16 +451,17 @@ test('heartbeat recovers a queue interrupted after persisting a work-order wait'
           queueActiveTurns: { original: { hostId: 'worker', createdAt: new Date(now - 3600000).toISOString() } },
           queuedTurns: [{ id: 'next', prompt: 'Run the next turn', createdBy: 'owner', createdAt: new Date(now).toISOString() }],
         });
-        const crash = new Error('Interrupted after receipt write, before queue settlement');
+        const crash = new Error('Interrupted after receipt write, before ledger settlement');
         const interrupt = async (fields) => {
-          t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw crash; }, { times: 1 });
+          t.mock.method(store, 'mutateWorkOrder', async () => { throw crash; }, { times: 1 });
           await assert.rejects(complete('original', fields), crash);
         };
         const waitPayload = {
           content: 'Waiting on CI.', deliveryState: 'in_flight',
           backgroundWait: { kind: 'ci', ref: 'ci-run', status: 'in_progress' },
         };
-        await interrupt(waitPayload);
+        const waiting = await complete('original', waitPayload);
+        assert.equal(waiting.nodes.worker.deliveryPhase, 'in_flight');
         const [wait] = await store.listMessages('execution');
         assert.equal(wait.workOrderWait, true);
         assert.equal(wait.deliveryState, undefined);
@@ -388,7 +473,8 @@ test('heartbeat recovers a queue interrupted after persisting a work-order wait'
         assert.ok((await store.getSession('execution')).queueActiveTurns.original);
         assert.equal((await store.getWorkOrder('room', 'evidence')).nodes.worker.status, 'running');
 
-        if (terminal) await interrupt({ ...terminal, content: 'CI finished.' });
+        const evidence = prReady();
+        if (terminal) await interrupt({ ...terminal, content: 'CI finished.', deliveryEvidence: evidence });
         // A late wait must not mask a persisted terminal receipt.
         if (outcome === 'completed') await interrupt(waitPayload);
         await sessionQueue.recoverHostQueues(store, 'worker', {
@@ -401,6 +487,7 @@ test('heartbeat recovers a queue interrupted after persisting a work-order wait'
         assert.ok(await store.getPendingTurn('worker', 't_next'));
         const order = await store.getWorkOrder('room', 'evidence');
         assert.equal(order.nodes.worker.status, terminal ? outcome : 'failed');
+        if (outcome === 'completed') assert.deepEqual(order.deliveryEvidence, evidence);
         if (!terminal) {
           const orphan = (await store.listMessages('execution')).find((m) => m.messageId === 'm_orphan_original');
           assert.equal(orphan?.failurePhase, 'orphan');

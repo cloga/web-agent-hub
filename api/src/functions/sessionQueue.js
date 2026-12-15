@@ -1,6 +1,6 @@
 'use strict';
 
-const { findBoundAppend, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, findStoredAppendReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
 const { HOST_RESTART_CONTINUATION } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
@@ -247,23 +247,19 @@ async function filterQueuePendingTurns(store, records) {
       if (order?.verificationStatus !== 'pending_verification' || order.verificationSerial?.turnId !== record.turnId
         || !matchesSerialSource(order, { superMasterSessionId: session.sessionId }, source)) continue;
     }
-    if (session?.workOrderId && session.workOrderRoomId) {
-      const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
-      const appendId = record.envelope?.payload?.workOrderAppendId;
-      if (appendId) {
-        const append = findBoundAppend(order, record.hostId, session.sessionId, record.turnId);
-        if (append?.appendId !== appendId || !isActiveAppend(append)) {
-          await store.ackPendingTurn(record.hostId, record.turnId);
-          continue;
-        }
-        if (await findStoredAppendReceipt(store, order, append)) continue;
-      } else if (order?.automationMeta?.kind === HOST_RESTART_CONTINUATION
-        && order.nodes?.[record.hostId]?.turnId === record.turnId) {
-        // Pollers can see the enqueue before the recovery commits the handoff on the source.
-        const ref = order.continuationOf;
-        const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
-        if (!source || source.stoppedAt || !sameOrder(source.supersededBy, order)) continue;
-      }
+    const bound = await bindWorkOrderTurn(store, session, record.hostId, record.envelope);
+    if (!bound || (bound.append && !isActiveAppend(bound.append))) {
+      await store.ackPendingTurn(record.hostId, record.turnId);
+      console.warn('[session.queue] Pending turn excluded by invalid or inactive work-order binding.', record.sessionId, record.turnId);
+      continue;
+    }
+    if (bound.append && await findStoredAppendReceipt(store, bound.order, bound.append)) continue;
+    if (!bound.append && bound.order?.automationMeta?.kind === HOST_RESTART_CONTINUATION
+      && bound.order.nodes?.[record.hostId]?.turnId === record.turnId) {
+      // Pollers can see the enqueue before the recovery commits the handoff on the source.
+      const ref = bound.order.continuationOf;
+      const source = ref && await store.getWorkOrder(ref.roomId, ref.workOrderId);
+      if (!source || source.stoppedAt || !sameOrder(source.supersededBy, bound.order)) continue;
     }
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
@@ -307,11 +303,11 @@ async function filterQueuePendingTurns(store, records) {
         continue;
       }
     }
-    allowed.push(record.envelope?.payload?.turnProfile === 'super_master_interactive' && session
-      ? { ...record, envelope: { ...record.envelope, payload: {
-        ...record.envelope.payload, queuePressure: queuePressureSnapshot(session),
+    allowed.push(bound.envelope?.payload?.turnProfile === 'super_master_interactive' && session
+      ? { ...record, envelope: { ...bound.envelope, payload: {
+        ...bound.envelope.payload, queuePressure: queuePressureSnapshot(session),
       } } }
-      : record);
+      : (bound.envelope === record.envelope ? record : { ...record, envelope: bound.envelope }));
   }
   return allowed;
 }

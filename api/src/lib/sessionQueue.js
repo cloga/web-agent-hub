@@ -7,6 +7,7 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { isInteractiveSuperMasterSession, runnerEpoch } = require('./superMaster');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { bindWorkOrderTurn, isActiveAppend } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -385,9 +386,13 @@ function createQueueService({
         const active = latest.queueActiveTurns?.[entry.turnId];
         if (active && !active.cancelRequestedAt && !active.deliveredAt
           && !await store.getPendingTurn(entry.hostId, entry.turnId)) {
-          const envelope = prepared.envelope.payload?.turnProfile === 'super_master_interactive'
-            ? { ...prepared.envelope, payload: { ...prepared.envelope.payload, queuePressure: queuePressureSnapshot(latest) } }
-            : prepared.envelope;
+          const bound = await bindWorkOrderTurn(store, latest, entry.hostId, prepared.envelope);
+          if (!bound || (bound.append && !isActiveAppend(bound.append))) {
+            throw new QueueError(403, 'Queued work-order binding is no longer valid.');
+          }
+          const envelope = bound.envelope.payload?.turnProfile === 'super_master_interactive'
+            ? { ...bound.envelope, payload: { ...bound.envelope.payload, queuePressure: queuePressureSnapshot(latest) } }
+            : bound.envelope;
           const result = await dispatch(store, entry.hostId, envelope, { authorizeDispatch });
           deliveries.push({ turnId: entry.turnId, sent: Boolean(result?.sent) });
         }
@@ -651,9 +656,11 @@ function createQueueService({
             const bindingSession = (session.kind !== 'room' && hostId !== session.hostId)
               ? ((await store.getSession(sessionId)) || session)
               : session;
+            const bound = await bindWorkOrderTurn(store, bindingSession, hostId, envelope);
+            if (!bound) throw new QueueError(403, 'Queued work-order binding is no longer valid.');
             envelopes.push({ hostId, turnId: envelope.turnId, envelope: {
-              ...envelope,
-              payload: { ...envelope.payload, queueBinding: queueRoutingBinding(bindingSession, envelope) },
+              ...bound.envelope,
+              payload: { ...bound.envelope.payload, queueBinding: queueRoutingBinding(bindingSession, envelope) },
             } });
             return { sent: false, reason: 'prepared_outbox' };
           },
@@ -1226,6 +1233,9 @@ function createQueueService({
     }
     const current = await store.getSession(sessionId);
     if (!current) throw new QueueError(404, 'Session not found.');
+    if (action === 'resume_interrupted' && current.workOrderId && current.workOrderRoomId) {
+      throw new QueueError(409, 'Use work-order retry or append to resume this execution.');
+    }
 
     if (action === 'skip_and_continue') {
       const requestedTurnId = sanitizeId(turnId);

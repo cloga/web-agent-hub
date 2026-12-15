@@ -14,14 +14,14 @@ const isPrReady = (value) => isObject(value) && (value.state === 'pr_ready' || v
 
 function matchesExecutionReceipt(receipt, order, sessionId, turnId) {
   if (!order?.workOrderId || !sessionId || !turnId || receipt.turnId !== turnId) return false;
-  const expected = { workOrderId: order.workOrderId, roomId: order.roomId, workOrderRoomId: order.roomId, sessionId, turnId };
+  const workOrderAppendId = order.appends?.find((append) => append?.turnId === turnId)?.appendId;
+  const expected = { workOrderId: order.workOrderId, roomId: order.roomId, workOrderRoomId: order.roomId, workOrderAppendId, sessionId, turnId };
   return [receipt, receipt.deliveryBinding, receipt.backgroundWait?.deliveryBinding].every((binding) => binding == null
     || (isObject(binding) && Object.entries(expected).every(([key, value]) => !Object.hasOwn(binding, key) || binding[key] === value)));
 }
 
 function isLegacyAssistantCompletion(receipt) {
-  // dsh-plugin-v0.2.89 (Copilot 0.2.91), shared/bridge.mjs:5004-5025, 4484-4490:
-  // the authenticated success POST carries assistant + durationMs; failure carries system + failed.
+  // Older bridges POST assistant + durationMs on success and system + failed on failure.
   return receipt.role === 'assistant' && receipt.status == null && receipt.deliveryState == null
     && receipt.executionState == null && receipt.backgroundWait == null && !receipt.workOrderWait
     && Number.isInteger(receipt.durationMs) && receipt.durationMs >= 0 && receipt.durationMs <= 86400000
@@ -163,7 +163,7 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   const phases = [receipt.deliveryState, receipt.executionState?.phase];
   const completed = receipt.status === 'completed' || (receipt.status == null && phases.includes('has_result'));
   const legacyCompletion = isLegacyAssistantCompletion(receipt);
-  if (!matchesExecutionReceipt(receipt, order, sessionId, turnId) || receipt.role !== 'assistant'
+  if (!matchesExecutionReceipt(receipt, order, sessionId, turnId) || receipt.role !== 'assistant' || !isTerminalExecutionReceipt(receipt)
     || (!completed && !legacyCompletion) || (receipt.timedOut != null && receipt.timedOut !== false)
     || hasValue(receipt.error) || hasValue(receipt.executionError)
     || hasValue(receipt.backgroundWait) || receipt.workOrderWait === true
