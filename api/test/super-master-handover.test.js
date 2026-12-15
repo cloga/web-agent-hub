@@ -625,8 +625,12 @@ test('native context never replays without the execution-only page snapshot', as
   const skipped = await handleSessionQueue(req({ action: 'skip_and_continue', turnId }, headers, { sessionId: 'sm' }),
     { operation: 'RECOVER' });
   assert.equal(skipped.status, 200);
-  assert.equal((await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
-    { operation: 'RECOVER' })).status, 409);
+  const staleResume = await handleSessionQueue(req({ action: 'resume_interrupted', turnId }, headers, { sessionId: 'sm' }),
+    { operation: 'RECOVER' });
+  assert.equal(staleResume.status, 200);
+  assert.deepEqual(staleResume.jsonBody.recoveryResult, {
+    ...skipped.jsonBody.recoveryResult, turnId, resolvedAction: 'skipped', alreadyResolved: true,
+  });
   assert.equal(starts().length, 1);
   assert.equal(JSON.stringify(await store.listMessages('sm')).includes('Transient snapshot'), false);
 });
