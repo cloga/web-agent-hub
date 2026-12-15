@@ -535,7 +535,9 @@ async function recoverHostQueues(store, hostId, {
           if (pending) await filterQueuePendingTurns(store, [pending]);
         }
         const messages = activeForHost.length ? await store.listMessages(session.sessionId, 500) : [];
-        const receipts = new Map(messages.filter((m) => m.role === 'assistant' || m.role === 'system').map((m) => [m.turnId, m]));
+        const receipts = new Map(messages
+          .filter((m) => m.workOrderWait !== true && (m.role === 'assistant' || m.role === 'system'))
+          .map((m) => [m.turnId, m]));
         if (sessionIdle) {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;

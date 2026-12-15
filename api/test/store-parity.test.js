@@ -22,6 +22,7 @@ const {
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
 const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, reconcileWorkOrderLiveness } = require('../src/functions/sessions');
 const { findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
@@ -109,6 +110,7 @@ function createMockBlobContainer() {
 function createAzureStore({ hostsSupportsCas = true } = {}) {
   const store = Object.create(AzureStorageStore.prototype);
   store._ensureInit = async () => {};
+  store.authTable = createMockTableClient().table;
   store.hostsTable = createMockTableClient({ supportsCas: hostsSupportsCas }).table;
   store.sessionsTable = createMockTableClient({ supportsCas: true }).table;
   store.messagesTable = createMockTableClient({ supportsCas: true }).table;
@@ -331,6 +333,78 @@ test('append receipt crash replay preserves direct Stage-1 delivery evidence on 
         assert.equal(replayed.appends[0].receiptMessageId, receipt.messageId);
         assert.equal(receipt.deliveryEvidenceResolved, true);
         assert.deepEqual(receipt.deliveryEvidence, expected);
+      });
+    }
+  }
+});
+
+test('heartbeat recovers a queue interrupted after persisting a work-order wait', async (t) => {
+  const membersJson = process.env.HUB_MEMBERS_JSON;
+  const pubSubConnection = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  t.after(() => {
+    if (membersJson === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = membersJson;
+    if (pubSubConnection === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = pubSubConnection;
+  });
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://queue.example;AccessKey=test-only;';
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
+
+  for (const [name, create] of [['MemoryStore', () => new MemoryStore()], ['AzureStorageStore', createAzureStore]]) {
+    for (const [outcome, terminal] of [
+      ['orphan', null],
+      ['completed', { role: 'assistant', status: 'completed' }],
+      ['failed', { role: 'system', status: 'failed' }],
+      ['timed_out', { role: 'system', status: 'timed_out' }],
+    ]) {
+      await t.test(`${name}: ${outcome}`, async (t) => {
+        const store = create();
+        const complete = await startEvidenceOrder(store);
+        const now = Date.now();
+        await store.upsertHost({ hostId: 'worker', lastSeen: new Date(now).toISOString() });
+        await store.updateSession('execution', {
+          queueActiveTurns: { original: { hostId: 'worker', createdAt: new Date(now - 3600000).toISOString() } },
+          queuedTurns: [{ id: 'next', prompt: 'Run the next turn', createdBy: 'owner', createdAt: new Date(now).toISOString() }],
+        });
+        const crash = new Error('Interrupted after receipt write, before queue settlement');
+        const interrupt = async (fields) => {
+          t.mock.method(sessionQueue, 'settleSessionQueue', async () => { throw crash; }, { times: 1 });
+          await assert.rejects(complete('original', fields), crash);
+        };
+        const waitPayload = {
+          content: 'Waiting on CI.', deliveryState: 'in_flight',
+          backgroundWait: { kind: 'ci', ref: 'ci-run', status: 'in_progress' },
+        };
+        await interrupt(waitPayload);
+        const [wait] = await store.listMessages('execution');
+        assert.equal(wait.workOrderWait, true);
+        assert.equal(wait.deliveryState, undefined);
+        assert.equal(wait.backgroundWait, undefined);
+
+        const errors = t.mock.method(console, 'error', () => {});
+        await sessionQueue.recoverHostQueues(store, 'worker', { now, activeTurnIds: ['original'] });
+        assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
+        assert.ok((await store.getSession('execution')).queueActiveTurns.original);
+        assert.equal((await store.getWorkOrder('room', 'evidence')).nodes.worker.status, 'running');
+
+        if (terminal) await interrupt({ ...terminal, content: 'CI finished.' });
+        // A late wait must not mask a persisted terminal receipt.
+        if (outcome === 'completed') await interrupt(waitPayload);
+        await sessionQueue.recoverHostQueues(store, 'worker', {
+          now, activeSessionIds: [], activeTurnIds: [], hostStartedAt: new Date(now).toISOString(),
+        });
+        assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
+        const session = await store.getSession('execution');
+        assert.deepEqual(Object.keys(session.queueActiveTurns), ['t_next']);
+        assert.deepEqual(session.queuedTurns, []);
+        assert.ok(await store.getPendingTurn('worker', 't_next'));
+        const order = await store.getWorkOrder('room', 'evidence');
+        assert.equal(order.nodes.worker.status, terminal ? outcome : 'failed');
+        if (!terminal) {
+          const orphan = (await store.listMessages('execution')).find((m) => m.messageId === 'm_orphan_original');
+          assert.equal(orphan?.failurePhase, 'orphan');
+        }
       });
     }
   }
