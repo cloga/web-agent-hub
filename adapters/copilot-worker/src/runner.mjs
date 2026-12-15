@@ -1628,8 +1628,6 @@ export function createCopilotRunner({
     const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
-      model: safeModel,
-      reasoningEffort,
       execMode,
       localEditPolicy,
       readonly,
@@ -1661,7 +1659,7 @@ export function createCopilotRunner({
     let handle = lease?.client || turnLease?.handle || createClient();
     let { client, configDirectory } = handle;
     const clientReused = Boolean(lease?.reused || turnLease?.clientReused);
-    const sessionReused = Boolean(turnLease?.sessionReused && turnLease.warmSession);
+    let sessionReused = Boolean(turnLease?.sessionReused && turnLease.warmSession);
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
     const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
@@ -1914,17 +1912,103 @@ export function createCopilotRunner({
         },
       };
 
+      const isReasoningEffortUnsupportedError = (err) => {
+        const msg = String((err && err.message) || err || '');
+        if (!msg || isCopilotAuthError(msg)) return false;
+        return /reasoning|effort|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
+      };
+
       if (sessionReused) {
-        session = turnLease.warmSession.session;
-        turnRef = turnLease.warmSession.turnRef;
-        turnRef.current = turnBindings;
-        isResumedSession = true;
-        if (turnLease.warmSession.effortFallback) {
-          usedEffortFallback = true;
-          telemetry.recordEffortFallback();
+        const ws = turnLease.warmSession;
+        const prevModel = ws.model || '';
+        const prevEffort = ws.reasoningEffort || '';
+        const modelChanged = safeModel !== prevModel;
+        const effortChanged = reasoningEffort !== prevEffort;
+        let canKeepInPlace = !modelChanged && !effortChanged;
+        const switchStart = Date.now();
+        if (!canKeepInPlace) {
+          try {
+            if (modelChanged) {
+              if (safeModel && typeof ws.session?.setModel === 'function') {
+                try {
+                  await withBoundedTimeout(
+                    ws.session.setModel(safeModel, reasoningEffort ? { reasoningEffort } : undefined),
+                    lifecycleTimeoutMs,
+                    `Copilot SDK 切换模型超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                  );
+                  canKeepInPlace = true;
+                } catch (switchErr) {
+                  const switchMsg = switchErr?.message || String(switchErr || '');
+                  if (isCopilotAuthError(switchMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(switchMsg))) throw switchErr;
+                  if (reasoningEffort && isReasoningEffortUnsupportedError(switchErr)) {
+                    usedEffortFallback = true;
+                    telemetry.recordEffortFallback();
+                    logger.warn(`[copilot-worker] Warm session setModel(${safeModel}) rejected reasoningEffort=${reasoningEffort}, retrying without reasoningEffort:`, switchMsg);
+                    await withBoundedTimeout(
+                      ws.session.setModel(safeModel),
+                      lifecycleTimeoutMs,
+                      `Copilot SDK 切换模型超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                    );
+                    canKeepInPlace = true;
+                  } else {
+                    throw switchErr;
+                  }
+                }
+              }
+            } else if (effortChanged && reasoningEffort) {
+              const applyEffort = typeof ws.session?.rpc?.model?.setReasoningEffort === 'function'
+                ? () => ws.session.rpc.model.setReasoningEffort({ reasoningEffort })
+                : (safeModel && typeof ws.session?.setModel === 'function'
+                  ? () => ws.session.setModel(safeModel, { reasoningEffort })
+                  : null);
+              if (applyEffort) {
+                try {
+                  await withBoundedTimeout(
+                    applyEffort(),
+                    lifecycleTimeoutMs,
+                    `Copilot SDK 切换推理档位超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
+                  );
+                  canKeepInPlace = true;
+                } catch (effortErr) {
+                  const effortMsg = effortErr?.message || String(effortErr || '');
+                  if (isCopilotAuthError(effortMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(effortMsg))) throw effortErr;
+                  if (isReasoningEffortUnsupportedError(effortErr)) {
+                    usedEffortFallback = true;
+                    telemetry.recordEffortFallback();
+                    logger.warn(`[copilot-worker] Warm session effort switch (${reasoningEffort}) rejected; continuing with current effort:`, effortMsg);
+                    canKeepInPlace = true;
+                  } else {
+                    throw effortErr;
+                  }
+                }
+              }
+            }
+          } catch (switchErr) {
+            const switchMsg = switchErr?.message || String(switchErr || '');
+            if (isCopilotAuthError(switchMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(switchMsg))) throw switchErr;
+            logger.warn('[copilot-worker] Warm session in-place model/effort switch failed; falling back to resumeSession:', switchMsg);
+            canKeepInPlace = false;
+          }
         }
-        sessionOpenMs = 0;
-      } else {
+        if (canKeepInPlace) {
+          session = ws.session;
+          turnRef = ws.turnRef;
+          turnRef.current = turnBindings;
+          isResumedSession = true;
+          if (!modelChanged && !effortChanged && ws.effortFallback) {
+            usedEffortFallback = true;
+            telemetry.recordEffortFallback();
+          }
+          sessionOpenMs = modelChanged || effortChanged ? Math.max(0, Date.now() - switchStart) : 0;
+        } else {
+          sessionReused = false;
+          if (ws.turnRef) ws.turnRef.current = null;
+          if (ws.session && typeof ws.session.disconnect === 'function') {
+            await disconnectSdkSession(ws.session).catch(() => {});
+          }
+        }
+      }
+      if (!sessionReused) {
         turnRef = isAsk ? null : { current: turnBindings };
         const sdkTools = allowedHubToolSpecs.map((spec) => ({
           name: spec.name,
@@ -1993,11 +2077,6 @@ export function createCopilotRunner({
               return turnRef.current.onPermissionRequest(req);
             }
             : turnBindings.onPermissionRequest,
-        };
-        const isReasoningEffortUnsupportedError = (err) => {
-          const msg = String((err && err.message) || err || '');
-          if (!msg || isCopilotAuthError(msg)) return false;
-          return /reasoning|effort|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
         };
         const createSdkSessionWithReasoningFallback = async (opts) => {
           try {
@@ -2430,6 +2509,8 @@ export function createCopilotRunner({
             session,
             sessionId: effectiveSdkSid,
             sessionKey,
+            model: safeModel,
+            reasoningEffort,
             turnRef,
             effortFallback: usedEffortFallback,
           } : null,
