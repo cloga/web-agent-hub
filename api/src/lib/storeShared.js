@@ -1037,7 +1037,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
     const targetId = `s_${crypto.randomBytes(8).toString('hex')}`;
     const boundCarried = force
       ? (sanitizeCarriedTurns
-        ? (carryQueue ? sanitizeCarriedTurns(latest.queuedTurns || [], targetId) : [])
+        ? (carryQueue ? sanitizeCarriedTurns(latest.queuedTurns || [], targetId, latest) : [])
         : fallbackCarriedTurns.map((item) => ({ ...item, sessionId: targetId })))
       : [];
     const captured = force ? {

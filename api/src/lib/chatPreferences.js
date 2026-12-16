@@ -5,7 +5,7 @@ const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
 const DIRECT_CHAT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
-const COMPUTE_AXES = ['account', 'model', 'reasoningEffort'];
+const COMPUTE_AXES = Object.freeze(['account', 'model', 'reasoningEffort']);
 const ACCOUNT_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const isModelId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 256
   && id.trim() === id && !/[\u0000-\u001f\u007f]/.test(id);
@@ -132,6 +132,7 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
 
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
+  COMPUTE_AXES,
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
   mergeComputeSelection,

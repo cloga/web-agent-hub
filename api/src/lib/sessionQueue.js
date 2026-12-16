@@ -12,8 +12,8 @@ const {
 } = require('./superMaster');
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { deliveryPatch } = require('./superMasterHandover');
-const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { mergeComputeSelection, resolveDirectChatReasoning } = require('./chatPreferences');
+const { CONCRETE_REASONING_EFFORTS, SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { COMPUTE_AXES, computeConflictMeta, mergeComputeSelection, resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -32,6 +32,8 @@ const OUTBOX_MAX_ATTEMPTS = 8;
 const PRE_START_MAX_AUTO_RETRIES = 2;
 const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
 const NATIVE_CONTEXT_RETRY_LIMIT = 1;
+const COMPUTE_CONFLICT = 'COPILOT_COMPUTE_CONFLICT';
+const INVALID_COMPUTE = 'INVALID_COMPUTE_SELECTION';
 const NATIVE_CONTEXT_RECOVERY_NOTICE = '上下文自动恢复未成功。请选择「继续刚才那条」重新建立上下文，或跳过该回合。';
 const FRESH_PAGE_CONTEXT_NOTICE = '原回合的页面上下文无法恢复。请跳过该回合，并带当前页面上下文重新提交。';
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
@@ -193,6 +195,26 @@ function assertUnscopedSteer(item, session) {
   if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
 }
 
+function normalizeQueuedComputeBlock(message, metadata) {
+  const computeBlocked = (typeof message === 'string' && message.trim().slice(0, 300))
+    || 'Queued compute selection is blocked.';
+  const code = metadata?.code;
+  if (code !== COMPUTE_CONFLICT && code !== INVALID_COMPUTE) return { computeBlocked };
+  const axis = COMPUTE_AXES.includes(metadata.axis) ? metadata.axis : '';
+  const reason = computeConflictMeta(metadata)?.reason;
+  const minimumReasoningEffort = reason === 'role_reasoning_floor'
+    && CONCRETE_REASONING_EFFORTS.includes(metadata.minimumReasoningEffort) ? metadata.minimumReasoningEffort : '';
+  return { computeBlocked, computeBlockedMeta: {
+    code, ...(axis ? { axis } : {}), ...(reason ? { reason } : {}),
+    ...(minimumReasoningEffort ? { minimumReasoningEffort } : {}),
+  } };
+}
+
+function blockedQueueError(item) {
+  const { computeBlocked, computeBlockedMeta } = normalizeQueuedComputeBlock(item.computeBlocked, item.computeBlockedMeta);
+  return new QueueError(409, computeBlocked, computeBlockedMeta?.code || COMPUTE_CONFLICT, computeBlockedMeta);
+}
+
 function liveEditLock(session, now = Date.now()) {
   const lock = session.queueEditLock;
   return lock && Date.parse(lock.expiresAt) > now
@@ -240,7 +262,7 @@ function queuePressureSnapshot(session) {
 
 function queuedInputSize(queue = []) {
   // The bounded, server-generated rejection notice must not prevent releasing a full queue.
-  return JSON.stringify(queue.map(({ computeBlocked, ...item }) => item)).length;
+  return JSON.stringify(queue.map(({ computeBlocked, computeBlockedMeta, ...item }) => item)).length;
 }
 
 function queuePatch(session, patch) {
@@ -509,7 +531,11 @@ function createQueueService({
               throw new QueueError(409, 'Editing lease expired; acquire it again before saving.');
             }
             queue[index] = { ...queue[index], prompt: body.prompt, updatedAt: now };
-            delete queue[index].computeBlocked;
+            // Text edits cannot repair an invalid saved compute binding.
+            if (queue[index].computeBlockedMeta?.code !== INVALID_COMPUTE) {
+              delete queue[index].computeBlocked;
+              delete queue[index].computeBlockedMeta;
+            }
             patch.queuedTurns = queue;
           }
           if (body.targetIndex !== undefined) {
@@ -809,7 +835,10 @@ function createQueueService({
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
       }
-      if (steerItemId) assertUnscopedSteer(item, latest);
+      if (steerItemId) {
+        if (item.computeBlocked) throw blockedQueueError(item);
+        assertUnscopedSteer(item, latest);
+      }
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
         // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
@@ -897,6 +926,7 @@ function createQueueService({
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
+      if (!claim.reservation.inputOutboxId && claim.item.computeBlocked) throw blockedQueueError(claim.item);
       prepared ||= await store.getQueueOutbox(sessionId, claim.reservation.outboxId);
       if (!prepared) {
         if (claim.reservation.deliveryMode === 'steer') assertUnscopedSteer(claim.item, session);
@@ -943,7 +973,7 @@ function createQueueService({
         });
         if (completedDuringSubmit) return response;
         const { code } = response.jsonBody || {};
-        if (response.status >= 400 && (code === 'COPILOT_COMPUTE_CONFLICT' || code === 'INVALID_COMPUTE_SELECTION'
+        if (response.status >= 400 && (code === COMPUTE_CONFLICT || code === INVALID_COMPUTE
           || (claim.recoveredInput && session.isSuperMaster && response.status === 409))) {
           throw new QueueError(response.status, response.jsonBody.error, code, response.jsonBody);
         }
@@ -1047,7 +1077,7 @@ function createQueueService({
       const inputConflict = immediate && error instanceof QueueError && error.status === 409;
       const denied = error instanceof QueueError && error.status === 403;
       const computeRejected = error instanceof QueueError
-        && ['COPILOT_COMPUTE_CONFLICT', 'INVALID_COMPUTE_SELECTION'].includes(error.code);
+        && (error.code === COMPUTE_CONFLICT || error.code === INVALID_COMPUTE);
       const keepDraft = computeRejected && !inputOutboxId && !claim.item.nativeReplayMessageId;
       // The insert may commit before updating session counters fails. Read its exact row, not the transcript.
       const message = immediate && !denied ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
@@ -1070,7 +1100,8 @@ function createQueueService({
             queueDispatch: release ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
             ...(release ? {
               queuedTurns: parkDraft
-                ? (latest.queuedTurns || []).map((item) => item.id === claim.item.id ? { ...item, computeBlocked: errorText } : item)
+                ? (latest.queuedTurns || []).map((item) => item.id === claim.item.id
+                  ? { ...item, ...normalizeQueuedComputeBlock(errorText, error) } : item)
                 : keepDraft ? latest.queuedTurns : (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
@@ -1293,8 +1324,8 @@ function createQueueService({
         queuePaused: null,
         queueRecoveryHandled: [...handled, safeTurnId].slice(-30),
       };
-      const prevQueuedLen = JSON.stringify(latest.queuedTurns || []).length;
-      const nextQueuedLen = JSON.stringify(queue).length;
+      const prevQueuedLen = queuedInputSize(latest.queuedTurns);
+      const nextQueuedLen = queuedInputSize(queue);
       const prevSessionLen = JSON.stringify(latest).length;
       const nextSessionLen = JSON.stringify({
         ...latest,
@@ -1880,6 +1911,8 @@ module.exports = {
   belongsToSuperMasterSteer,
   createQueueService,
   sanitizeQueuedReplyTo,
+  normalizeQueuedComputeBlock,
+  queuedInputSize,
   queueSnapshot,
   persistedQueueExecutionOptions,
   queuePressureSnapshot,

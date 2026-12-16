@@ -3661,14 +3661,17 @@ test('force reset durable intent recovers a failed archive without duplicating s
       async updateEntity(row) { this.upsertEntity(row); },
     },
   });
-  const carried = [{
-    id: 'q_durable', prompt: 'Keep once across crash', attachments: [], clientItemId: 'cid-durable', createdBy: 'owner',
+  const chatPreferences = { account: { revision: 3, value: { mode: 'pinned', id: 'preferred' } } };
+  const computeSelection = { account: 'locked', model: 'exact-model', reasoningEffort: 'high' };
+  const computeBlockedMeta = { code: 'COPILOT_COMPUTE_CONFLICT', axis: 'reasoningEffort',
+    reason: 'role_reasoning_floor', minimumReasoningEffort: 'xhigh' };
+  const carried = [{ id: 'q_durable', prompt: 'Keep once across crash', attachments: [], clientItemId: 'cid-durable', createdBy: 'owner',
     executionMode: 'autopilot', superMasterOrchestrateOnly: true,
-  }];
+    computeSelection, computeBlocked: 'Below the role requirement.', computeBlockedMeta }];
   const rolloverOptions = { force: true, carryQueue: true, sanitizeCarriedTurns: sanitizeCarriedQueueTurns };
   for (const current of [store, azure]) {
     if (current === azure) await current.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
-    await current.updateSession('sm', { superMasterActiveTurns: { stuck: { hostId: 'a' } }, queuedTurns: carried });
+    await current.updateSession('sm', { superMasterActiveTurns: { stuck: { hostId: 'a' } }, chatPreferences, queuedTurns: carried });
     const update = current.updateSession.bind(current);
     let fail = true;
     current.updateSession = async (id, patch) => {
@@ -3690,9 +3693,73 @@ test('force reset durable intent recovers a failed archive without duplicating s
     assert.equal(recovered.session.queuedTurns[0].prompt, 'Keep once across crash');
     assert.equal(recovered.session.queuedTurns[0].executionMode, 'autopilot');
     assert.equal(recovered.session.queuedTurns[0].superMasterOrchestrateOnly, true);
+    assert.deepEqual(recovered.session.chatPreferences, chatPreferences);
+    assert.deepEqual(recovered.session.queuedTurns[0].computeSelection, computeSelection);
+    assert.equal(recovered.session.queuedTurns[0].computeBlocked, carried[0].computeBlocked);
+    assert.deepEqual(recovered.session.queuedTurns[0].computeBlockedMeta, computeBlockedMeta);
     assert.ok(recovered.previousSession.archivedAt);
     assert.deepEqual(recovered.previousSession.rolloverCarriedTurns, []);
   }
+});
+
+test('reset carries scoped locks and blocked drafts without dispatching a parked or invalid selection', async (t) => {
+  const { store, sent, headers, reply } = await fixture(t);
+  await store.upsertHost({ hostId: 'a', adapterType: 'copilot-cli',
+    controlPlane: { sdkAvailable: true, copilotComputeRouting: true } });
+  const preferred = { account: { revision: 1, value: { mode: 'pinned', id: 'preference-account' } } };
+  await store.updateSession('sm', { chatPreferences: preferred });
+  const enqueue = (body) => handleSessionQueue(req(body, headers, { sessionId: 'sm' }), { operation: 'POST' });
+  const parked = await enqueue({ prompt: 'Investigate the security policy', clientItemId: 'blocked',
+    account: 'blocked-account', model: 'blocked-model', reasoningEffort: 'medium' });
+  assert.equal(parked.status, 201);
+  const [blocked] = parked.jsonBody.queuedTurns;
+  assert.match(blocked.computeBlocked, /role requirement/);
+
+  const model = `provider/${'exact-'.repeat(20)}model`;
+  await store.updateSession('sm', { queuedTurns: [blocked, {
+    id: 'q_bad', createdBy: 'owner', clientItemId: 'bad', prompt: 'Invalid legacy selection',
+    account: 'one', computeSelection: { account: 'another', model: 'do-not-route', reasoningEffort: 'max' },
+  }, {
+    id: 'q_scoped', createdBy: 'owner', clientItemId: 'scoped', prompt: 'Continue the queued task',
+    reasoningEffort: 'model-default', computeSelection: { account: 'locked-account', model, reasoningEffort: 'model-default' },
+  }] });
+  const reset = await handleSuperMasterReset(req({ sessionId: 'sm', carryQueue: true }, headers));
+  assert.equal(reset.status, 201);
+  assert.equal(reset.jsonBody.carriedQueueCount, 3);
+  const nextId = reset.jsonBody.session.sessionId;
+  const starts = () => sent.filter((event) => event.type === 'turn.start' && event.sessionId === nextId);
+  assert.equal(starts().length, 1);
+  assert.match(starts()[0].payload.prompt, /Continue the queued task/);
+  assert.deepEqual(starts()[0].payload.computeSelection, {
+    account: 'locked-account', model, reasoningEffort: 'auto', minimumReasoningEffort: 'medium',
+  });
+  assert.deepEqual(reset.jsonBody.session.chatPreferences, preferred);
+  const [carriedBlock, invalid] = reset.jsonBody.queue.queuedTurns;
+  assert.notEqual(carriedBlock.id, blocked.id);
+  assert.deepEqual(carriedBlock.computeSelection, blocked.computeSelection);
+  assert.equal(carriedBlock.computeBlocked, blocked.computeBlocked);
+  assert.deepEqual(carriedBlock.computeBlockedMeta, blocked.computeBlockedMeta);
+  assert.deepEqual(carriedBlock.computeBlockedMeta, { code: 'COPILOT_COMPUTE_CONFLICT', axis: 'reasoningEffort',
+    reason: 'role_reasoning_floor', minimumReasoningEffort: 'xhigh' });
+  assert.equal(invalid.computeBlockedMeta.code, 'INVALID_COMPUTE_SELECTION');
+  assert.equal(invalid.computeSelection, undefined);
+  assert.equal((await reply(starts()[0].turnId, 'a', 'Done', nextId)).status, 201);
+  const edited = await handleSessionQueue(req({ prompt: 'Edit invalid draft' }, headers, { sessionId: nextId, itemId: invalid.id }), { operation: 'PATCH' });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.jsonBody.queuedTurns.find((item) => item.id === invalid.id)?.computeBlocked, invalid.computeBlocked);
+  const steer = await handleSessionQueue(req({}, headers, { sessionId: nextId, itemId: invalid.id }), { operation: 'STEER' });
+  assert.equal(steer.status, 409);
+  assert.equal(steer.jsonBody.code, 'INVALID_COMPUTE_SELECTION');
+  assert.equal(starts().length, 1);
+  assert.equal((await store.getSession(nextId)).queueDispatch, null);
+
+  const blockedSteer = await handleSessionQueue(req({}, headers, { sessionId: nextId, itemId: carriedBlock.id }), { operation: 'STEER' });
+  assert.equal(blockedSteer.status, 409);
+  assert.equal(blockedSteer.jsonBody.minimumReasoningEffort, 'xhigh');
+  const retry = await handleSessionQueue(req({ prompt: 'Continue' }, headers, { sessionId: nextId, itemId: carriedBlock.id }), { operation: 'PATCH' });
+  assert.equal(retry.status, 200);
+  assert.equal(starts().length, 2);
+  assert.deepEqual(starts()[1].payload.computeSelection, { ...blocked.computeSelection, minimumReasoningEffort: 'medium' });
 });
 
 test('background compactSuperMaster defers on stranded queueActiveTurns or queueOutbox so follow-up wakes do not loop', async (t) => {
