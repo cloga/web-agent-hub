@@ -47,6 +47,12 @@ function isInteractiveSuperMasterSession(session) {
     && !session.rolloverTargetId && isOrdinarySuperMaster(session);
 }
 
+function hasSuperMasterPhaseQueueWork(session) {
+  return Boolean(session.queueDispatch || session.queuePaused || session.queuedTurns?.length
+    || session.queueOutbox?.length || Object.keys(session.superMasterActiveTurns || {}).length
+    || Object.values(session.queueActiveTurns || {}).some((turn) => !turn?.cancelRequestedAt));
+}
+
 function isNativeContextBootstrap(session) {
   return session.nativeContextBootstrapEpoch === runnerEpoch(session) && !session.nativeContextSessionId;
 }
@@ -1572,6 +1578,7 @@ module.exports = {
   runnerEpoch,
   superMasterRunnerPayload,
   isOrdinarySuperMaster,
+  hasSuperMasterPhaseQueueWork,
   isInteractiveSuperMasterSession,
   isNativeContextBootstrap,
   shouldDeferNativeBackgroundCheckpoint,

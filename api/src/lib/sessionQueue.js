@@ -140,9 +140,10 @@ function buildRecoveredQueueItem(userMsg, {
 }
 
 class QueueError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -325,7 +326,7 @@ function createQueueService({
           throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
         }
         if (latest.archivedAt || latest.rolloverTargetId) {
-          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。');
+          throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。', 'SUPER_MASTER_ARCHIVED');
         }
       }
       const queue = [...(latest.queuedTurns || [])];
@@ -801,11 +802,15 @@ function createQueueService({
     };
     const { session, result } = await store.mutateSession(sessionId, (latest) =>
       latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
+        || (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId))
         || (isInteractiveSuperMasterSession(latest)
           && ((latest.queuedTurns || []).some((item) => item.nativeReplayMessageId) || hasPendingNativeWakeReplay(latest)))
         ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
     if (!result) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
+      if (session?.archivedAt || session?.rolloverTargetId) {
+        throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。', 'SUPER_MASTER_ARCHIVED');
+      }
       throw new QueueError(409, 'A queued message is being dispatched; retry shortly.');
     }
     return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);

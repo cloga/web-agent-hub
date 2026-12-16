@@ -628,8 +628,8 @@ Primary Super Master sessions persist per-host `hostWatermarks`, a
 `lastSuperMasterHostId`, and optional `previousSessionId` / `handoverSummary`.
 Cold switches and returning hosts receive a deterministic
 `[Super Master Handover Context]` prompt prefix: unanswered user instructions,
-active/pending-acceptance task references and up to 15 recent blind-spot messages.
-It is bounded to both 6,000 characters and 6,000 UTF-8 bytes. Long entries are
+active/pending-acceptance task references and recent blind-spot messages.
+It is bounded to 6,000 UTF-8 bytes, including any handover note. Long entries are
 truncated; the full session history and paginated work-order ledger remain
 authoritative. After durable delivery or a successful assistant reply advances
 the host cursor, consecutive turns do not repeat the prefix.
@@ -647,17 +647,24 @@ required; existing DSH and Copilot cancellation/turn protocols are unchanged.
 
 `POST /api/super-master/session/rollover` accepts `{ "sessionId": "..." }` using the
 owning member's cookie. It returns `{ session, previousSession, notice }`, or
-409 while this session has blocking turns. The settings action opens a new phase
-without losing composer drafts or queued instructions; its history selector
-reopens archived phases. At 200 messages, the next send automatically rolls over
-when no blocking turn is active. The old row retains `archivedAt` / `nextSessionId`;
+409 while this session has running or queued work. The settings action opens a new
+phase with the composer draft; its history selector reopens archived phases.
+At 200 messages, the next idle normal send that does not quote an old message
+automatically rolls over. The old row retains `archivedAt` / `nextSessionId`;
 the new row inherits configuration but starts with fresh native history and a
-bounded extract of up to 12 recent rounds plus pending tasks/instructions.
+bounded snapshot of up to eight recent rounds plus pending tasks/instructions.
 Retries resume the same durable rollover intent instead of creating duplicates.
-Archived sessions are not reused as the primary entry, and late sends to an old
-phase are forwarded to its current successor. Session leases serialize sends,
-switches, reply persistence and rollover; concurrent transitions return an
-explicit retryable conflict.
+Archived sessions are not reused as the primary entry. Late sends to an archived
+phase return a conflict rather than silently replaying the instruction. The
+separate `/api/super-master/session/compact` action keeps the same phase and only
+rebuilds runner context; SDK compaction and interrupted-turn recovery still apply
+within a phase. Same-host phase handover retains its two-stage summary and brief.
+Session leases serialize sends, switches, reply persistence and
+rollover. The rollover uses a stored message count, a bounded history page and a
+durable intent rather than copying the transcript into the successor ([Azure Table
+design](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-patterns),
+[Temporal Continue-As-New](https://docs.temporal.io/workflow-execution/continue-as-new),
+verified 2026-12-15; revisit if the message index or phase identity changes).
 
 When a primary Super Master session becomes stranded by stuck active/outbox
 turns or repeated native-context failures, `POST /api/super-master/session/reset`

@@ -979,6 +979,7 @@ function normalizeReplyToMeta(raw) {
 
 async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
   const { boundHandoverText, HANDOVER_BYTES } = require('./superMasterHandover');
+  const { hasSuperMasterPhaseQueueWork } = require('./superMaster');
   const force = Boolean(options && options.force === true);
   const carryQueue = options?.carryQueue === true;
   const sanitizeCarriedTurns = typeof options?.sanitizeCarriedTurns === 'function' ? options.sanitizeCarriedTurns : null;
@@ -989,7 +990,9 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
       throw new Error('Only a primary Super Master session can roll over.');
     }
     if (latest.nextSessionId || latest.rolloverTargetId) return { abort: true };
-    if (!force && Object.keys(latest.superMasterActiveTurns || {}).length) throw new Error('Super Master has active turns.');
+    if (!force && (latest.archivedAt || hasSuperMasterPhaseQueueWork(latest)
+      || (options.leaseToken && (latest.superMasterLease?.token !== options.leaseToken
+        || latest.superMasterLease.expiresAt <= Date.now())))) return { abort: true };
     const targetId = `s_${crypto.randomBytes(8).toString('hex')}`;
     const boundCarried = force
       ? (sanitizeCarriedTurns
@@ -1030,6 +1033,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
   });
   if (!previous) throw new Error('Super Master session not found.');
   const targetId = previous.nextSessionId || previous.rolloverTargetId;
+  if (!targetId) return null;
   // The intent lives on the old row so a failed create/archive can resume without a second successor.
   let session = await store.getSession(targetId);
   if (!session) {

@@ -737,6 +737,7 @@
     smPolicyStatus: document.getElementById('sm-policy-status'),
     smPolicySaveBtn: document.getElementById('sm-policy-save-btn'),
     smRolloverBtn: document.getElementById('sm-rollover-btn'),
+    smCompactBtn: document.getElementById('sm-compact-btn'),
     smResetBtn: document.getElementById('sm-reset-btn'),
     smResetConfirm: document.getElementById('sm-reset-confirm'),
     smResetConfirmText: document.getElementById('sm-reset-confirm-text'),
@@ -10355,6 +10356,9 @@
   if (els.smRolloverBtn) {
     els.smRolloverBtn.addEventListener('click', () => { rolloverSuperMasterSession(); });
   }
+  if (els.smCompactBtn) {
+    els.smCompactBtn.addEventListener('click', () => { rolloverSuperMasterSession({ compact: true }); });
+  }
   if (els.smResetBtn) {
     els.smResetBtn.addEventListener('click', () => { openSuperMasterResetConfirm(); });
   }
@@ -10401,6 +10405,9 @@
   }
 
   function isOlderRunnerSnapshot(record, current) {
+    if (current?.isSuperMaster && Boolean(record.archivedAt) !== Boolean(current.archivedAt)) {
+      return Boolean(current.archivedAt);
+    }
     return current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
   }
 
@@ -10466,7 +10473,7 @@
   }
 
   async function resetSuperMasterSession({ carryQueue, errorTarget = els.smPolicyError } = {}) {
-    if (els.smResetConfirmBtn?.disabled) return;
+    if (els.smResetConfirmBtn?.disabled || els.smRolloverBtn?.disabled || els.smCompactBtn?.disabled) return;
     const active = getActiveSession();
     if (!active?.isSuperMaster || active.archivedAt) return;
     const shouldCarry = typeof carryQueue === 'boolean'
@@ -10477,6 +10484,7 @@
     if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = true;
     if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = true;
     if (els.smRolloverBtn) els.smRolloverBtn.disabled = true;
+    if (els.smCompactBtn) els.smCompactBtn.disabled = true;
     if (errorTarget) errorTarget.classList.add('hidden');
     try {
       const data = await api('/api/super-master/session/reset', {
@@ -10512,6 +10520,7 @@
       if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = false;
       if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = false;
       if (els.smRolloverBtn) els.smRolloverBtn.disabled = false;
+      if (els.smCompactBtn) els.smCompactBtn.disabled = false;
       const currentActive = state.sessions.find((s) => s.sessionId === state.activeSessionId);
       if (els.smResetBtn) {
         els.smResetBtn.disabled = !Boolean(currentActive && currentActive.isSuperMaster && !currentActive.archivedAt);
@@ -10519,30 +10528,37 @@
     }
   }
 
-  async function rolloverSuperMasterSession() {
-    if (!els.smRolloverBtn || els.smRolloverBtn.disabled) return;
+  async function rolloverSuperMasterSession({ compact = false } = {}) {
+    const buttons = [els.smRolloverBtn, els.smCompactBtn].filter(Boolean);
+    if (buttons.some((button) => button.disabled)) return;
     const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
     if (!active || !active.isSuperMaster) return;
-    els.smRolloverBtn.disabled = true;
+    for (const button of buttons) button.disabled = true;
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     try {
-      const data = await api('/api/super-master/session/compact', {
+      const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
         method: 'POST', body: JSON.stringify({ sessionId: active.sessionId }),
       });
-      rememberSuperMasterTransition(data.session);
-      if (state.activeSessionId === active.sessionId && data.message) {
-        state.messages = mergePagedMessages(state.messages, [data.message]);
-        renderMessages();
+      rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
+      if (state.activeSessionId === active.sessionId) {
+        if (data.session.sessionId !== active.sessionId) {
+          const draft = els.promptInput.value;
+          if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
+          await selectSession(data.session.sessionId);
+        } else if (data.message) {
+          state.messages = mergePagedMessages(state.messages, [data.message]);
+          renderMessages();
+        }
       }
       closeSuperMasterPolicyModal();
-      showTurnRailPreview('Super Master', data.notice || '已原地压缩上下文，历史消息与队列完整保留。', 4000);
+      showTurnRailPreview('Super Master', data.notice || (compact ? '已原地压缩上下文。' : '已开启新阶段，旧阶段仍可回看。'), 4000);
     } catch (error) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = error.message || '压缩上下文失败，请重试。';
+        els.smPolicyError.textContent = error.message || (compact ? '压缩上下文失败，请重试。' : '开启新阶段失败，请重试。');
         els.smPolicyError.classList.remove('hidden');
       }
     } finally {
-      els.smRolloverBtn.disabled = false;
+      for (const button of buttons) button.disabled = false;
     }
   }
 
@@ -19094,16 +19110,17 @@
         return;
       }
       if (data.session && data.session.isSuperMaster) {
-        rememberSuperMasterTransition(data.session, data.previousSession);
+        rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
         if (data.session.sessionId !== targetSessionId) {
           const previousSessionId = targetSessionId;
           const wasOnTarget = state.activeSessionId === previousSessionId;
           const nextDraft = wasOnTarget ? els.promptInput.value : '';
           targetSessionId = data.session.sessionId;
           if (wasOnTarget) {
-            if (nextDraft) saveDraft(targetSessionId, nextDraft);
+            const carriedDraft = nextDraft && !readDraft(targetSessionId);
+            if (carriedDraft) saveDraft(targetSessionId, nextDraft);
             await selectSession(targetSessionId);
-            saveDraft(previousSessionId, '');
+            if (carriedDraft) saveDraft(previousSessionId, '');
             showTurnRailPreview('Super Master', '已自动开启新阶段，携带近期摘要与待办接力。', 4000);
           }
         } else if (state.activeSessionId === targetSessionId) {

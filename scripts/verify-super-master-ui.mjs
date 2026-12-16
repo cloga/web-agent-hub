@@ -430,6 +430,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       messagePaging: state.messagePaging, autoScrollPinned: state.autoScrollPinned };
     const modal = document.getElementById('sm-policy-modal');
     const button = document.getElementById('sm-rollover-btn');
+    const compactButton = document.getElementById('sm-compact-btn');
     const resetBtn = document.getElementById('sm-reset-btn');
     const resetConfirm = document.getElementById('sm-reset-confirm');
     const resetConfirmBtn = document.getElementById('sm-reset-confirm-btn');
@@ -475,10 +476,16 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         }
         if (path === '/api/super-master/session/compact') {
           calls++;
-          check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          check(JSON.parse(options.body).sessionId === old.sessionId, 'compaction submits exact active session');
           if (mode === 'busy') throw new Error('Current turn is still active');
           if (mode === 'defer') await new Promise((resolve) => { release = resolve; });
           return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
+        }
+        if (path === '/api/super-master/session/rollover') {
+          calls++;
+          check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          await new Promise((resolve) => { release = resolve; });
+          return { session: next, previousSession: { ...archived, runnerEpoch: compacted.runnerEpoch }, notice: 'New phase opened' };
         }
         if (path === '/api/super-master/session/reset') {
           resetCalls++;
@@ -555,15 +562,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       state.selectedModel = '';
       input.value = 'Preserve draft through rollover';
       await app.openSuperMasterPolicyModal();
-      await app.rolloverSuperMasterSession();
-      check(state.activeSessionId === old.sessionId && !button.disabled, 'busy rollover keeps current session and re-enables button');
+      await app.rolloverSuperMasterSession({ compact: true });
+      check(state.activeSessionId === old.sessionId && !compactButton.disabled, 'busy compaction keeps current session and re-enables button');
       check(document.getElementById('sm-policy-error').textContent.includes('still active'), 'busy failure is explicit');
       mode = 'defer';
-      const pending = app.rolloverSuperMasterSession();
+      const pending = app.rolloverSuperMasterSession({ compact: true });
       await Promise.resolve();
-      check(button.disabled, 'manual rollover disables duplicate submissions');
-      button.click();
-      check(calls === 2, 'double-click never submits a second rollover');
+      check(button.disabled && compactButton.disabled, 'pending compaction disables both phase actions');
+      compactButton.click();
+      check(calls === 2, 'double-click never submits a second compaction');
       release(); await pending;
       check(selected === '' && state.activeSessionId === old.sessionId && preview === 'Context compacted',
         'compaction never selects another session or reconnects its subscription');
@@ -579,8 +586,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         document.documentElement.dataset.theme = theme;
         const box = modal.querySelector('.modal-card').getBoundingClientRect();
         check(box.left >= 0 && box.right <= innerWidth, 'settings modal fits viewport');
-        check(button.getBoundingClientRect().height >= 32, 'rollover touch target');
-        check(![modal.querySelector('.sm-modal-body'), button, history].some((node) => node.scrollWidth > node.clientWidth + 1),
+        check([button, compactButton].every((node) => node.getBoundingClientRect().height >= 32), 'phase action touch targets');
+        check(![modal.querySelector('.sm-modal-body'), button, compactButton, history].some((node) => node.scrollWidth > node.clientWidth + 1),
           'no rollover/settings horizontal overflow: ' + theme);
       }
       modal.classList.add('hidden');
@@ -724,6 +731,23 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       await app.openSuperMasterPolicyModal();
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
+      state.activeSessionId = old.sessionId;
+      input.value = 'Carry the manual phase draft';
+      app.saveDraft(next.sessionId, '');
+      await app.openSuperMasterPolicyModal();
+      button.click();
+      button.click();
+      check(calls === 3 && button.disabled, 'manual phase action submits once');
+      release();
+      for (let i = 0; button.disabled && i < 10; i++) await Promise.resolve();
+      check(selected === next.sessionId && preview === 'New phase opened', 'manual phase action selects the successor');
+      check(input.value === 'Carry the manual phase draft', 'manual phase action preserves the draft');
+      const staleArchiveList = app.loadSessions('', { skipAutoSelect: true });
+      releaseSessionList(); await staleArchiveList;
+      await app.openSuperMasterPolicyModal();
+      check([...history.options].some((option) => option.value === old.sessionId), 'stale refresh does not hide the new archive');
+      modal.classList.add('hidden');
+      app.saveDraft(next.sessionId, '');
       mode = 'queued-steer';
       const savedAlert = window.alert;
       const originalAppend = app.serverQueue.append;
@@ -832,8 +856,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
     }
   })()`);
-  assert.equal(result.calls, 2);
+  assert.equal(result.calls, 3);
   assert.equal(result.resetCalls, 1);
   assert.equal(result.width, viewport);
-  console.log(`[verify-web-mobile] Super Master ${viewport}px: in-place compaction, duplicate/busy guards, draft/queue preservation, legacy-server compatibility, failover and 3-theme containment verified.`);
+  console.log(`[verify-web-mobile] Super Master ${viewport}px: phase rollover, in-place compaction, queue and draft preservation, failover and 3-theme containment verified.`);
 }
