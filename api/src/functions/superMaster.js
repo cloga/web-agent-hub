@@ -1303,7 +1303,11 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   const githubConfig = await loadGithubReadinessBindings(store, member);
   const now = Date.now();
   const project = triageOrder.configSnapshot?.projectRepo ?? triageOrder.projectRepo;
-  const repo = (typeof project === 'string' ? project : project?.repo)?.toLowerCase();
+  const projectName = typeof project === 'string' ? project : project?.repo;
+  const repo = typeof projectName === 'string' ? projectName.toLowerCase() : '';
+  if (project && !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+    return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
+  }
   const agents = [];
   for (const [id, heartbeat] of hbMap) {
     const node = nodeMap.get(id);

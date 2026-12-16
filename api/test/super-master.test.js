@@ -927,7 +927,7 @@ test('active lead triage directory exposes only ACL-visible routing metadata and
     await store.saveAgentNode({ ...node, agentId: hostId, allowedMembers: [hostId === 'private-host' ? 'someone-else' : memberId],
       hiddenWorkspaces: { [memberId]: ['hidden'] } });
   }
-  const route = (workspaceId, repo) => ({ workspaceId, path: `C:\\private\\${workspaceId}`, git: { repo, pushHealth: 'ok' } });
+  const route = (workspaceId, repo) => ({ workspaceId, path: `/fixtures/private-workspace/${workspaceId}`, git: { repo, pushHealth: 'ok' } });
   await store.upsertHost({
     hostId: 'candidate', controlPlane: { toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
     workspaceTree: [route('matching', 'example/project'), route('unrelated', 'example/other'), route('hidden', 'example/project')],
@@ -959,10 +959,12 @@ test('active lead triage directory exposes only ACL-visible routing metadata and
   assert.deepEqual(result.jsonBody.agents.map((host) => host.hostId), ['candidate']);
   assert.deepEqual(result.jsonBody.agents[0].workspaces.map((ws) => ws.workspaceId), ['matching']);
   assert.equal(result.jsonBody.agents[0].controlPlane.canCreatePr, true);
-  assert.doesNotMatch(JSON.stringify(result.jsonBody), /other-order|example\/other|PRIVATE_ORDER_TEXT|private-host|offline|:\\\\|scheduledTasks|referenceableSessions|groups|memory/);
+  assert.doesNotMatch(JSON.stringify(result.jsonBody), /other-order|example\/other|PRIVATE_ORDER_TEXT|private-host|offline|private-workspace|scheduledTasks|referenceableSessions|groups|memory/);
   assert.equal((await handleSuperMasterAsk(req, { log() {} })).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
 
   const change = (patch) => store.mutateWorkOrder(roomId, 'bound', () => ({ patch }));
+  await change({ configSnapshot: { projectRepo: { repo: 42 } } });
+  assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
   await change({ configSnapshot: {} });
   const unscopedRepo = await handleSuperMasterDirectory(req);
   assert.equal(unscopedRepo.status, 200);

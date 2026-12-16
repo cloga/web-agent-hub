@@ -297,6 +297,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   };
   if (typeof store.listAnomalies === 'function') {
     for (const anomaly of await store.listAnomalies()) {
+      if (anomaly.category === 'cadence_failure') continue;
       const at = time(anomaly.lastSeenAt);
       if (!at || !recent(at, nowMs)) continue;
       if (anomaly.category === 'silent_degradation' && anomaly.source === 'heartbeat_gh_probe'
