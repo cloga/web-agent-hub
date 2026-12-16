@@ -1243,26 +1243,31 @@ test('HTTPS workspace auth retries timeouts, then caches verified or definitivel
 
 test('Windows registry PATH retries a timeout without using partial output and caches only completed reads', () => {
   for (const failure of [{ code: 'ETIMEDOUT' }, { signal: 'SIGTERM' }]) {
-    const env = { SystemRoot: 'C:\\Windows', Base: 'C:\\Tools' };
+    const env = { SystemRoot: 'C:\\Windows', Base: 'C:\\local' };
     if (failure.signal) env.WEB_AGENT_HUB_WINDOWS_PATH_PROBE_TIMEOUT_MS = '2500';
     const timeoutMs = failure.signal ? 2500 : 2000;
+    const userDirs = failure.signal ? ['C:\\bin'] : [];
+    const unverified = 'C:\\other';
     let calls = 0;
     const diagnostics = [];
     const options = { platform: 'win32',
       logger: { warn: (_message, data) => diagnostics.push(data) },
       execFileSyncImpl(binary, args, settings) {
         calls++;
-        assert.equal(binary, 'C:\\Windows\\System32\\reg.exe');
+        assert.equal(binary, path.win32.join(env.SystemRoot, 'System32', 'reg.exe'));
         assert.equal(settings.timeout, timeoutMs);
-        if (args[1].startsWith('HKCU')) throw Object.assign(new Error('no user PATH'), { status: 1 });
-        if (calls === 1) throw Object.assign(new Error('private command'), failure, { stdout: '    Path REG_SZ C:\\Unverified' });
-        return '    Path    REG_EXPAND_SZ    %Base%\\bin;%PATH%';
+        if (args[1].startsWith('HKCU')) {
+          if (userDirs.length) return `    Path REG_SZ ${userDirs[0]}`;
+          throw Object.assign(new Error('no user PATH'), { status: 1 });
+        }
+        if (calls === 1) throw Object.assign(new Error('private command'), failure, { stdout: `    Path REG_SZ ${unverified}` });
+        return '    Path    REG_EXPAND_SZ    %Base%;%PATH%';
       },
     };
-    assert.deepEqual(readWindowsPath(env, options), []);
+    assert.deepEqual(readWindowsPath(env, options), userDirs);
     assert.deepEqual(diagnostics, [{ probe: 'windows-path', code: 'ETIMEDOUT', timeoutMs }]);
-    assert.deepEqual(readWindowsPath(env, options), ['C:\\Tools\\bin']);
-    assert.deepEqual(readWindowsPath(env, options), ['C:\\Tools\\bin']);
+    assert.deepEqual(readWindowsPath(env, options), [env.Base, ...userDirs]);
+    assert.deepEqual(readWindowsPath(env, options), [env.Base, ...userDirs]);
     assert.equal(calls, 4);
   }
 });
