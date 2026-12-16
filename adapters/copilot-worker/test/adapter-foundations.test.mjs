@@ -847,6 +847,8 @@ test('SSH authentication cache separates workspaces with identical relative iden
 });
 
 test('healthy non-SSH workspaces reuse the shared TTL cache for repo metadata', async (t) => {
+  // Exercise TTL reuse without another fixture's background heartbeat invalidating this cache.
+  const { inspectGitWorkspace } = await import('../../shared/gitRepo.mjs?healthy-metadata-cache');
   const dir = temporary(t);
   const git = resolveGitExecutable();
   const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
