@@ -520,9 +520,9 @@ test('legacy collaboration runs cannot bridge a known turn, message or session b
   const nested = { ...legacy, superMasterRun: { ...legacy.superMasterRun, turnId: 'a' } };
   const nestedPlaced = c.groupSuperMasterMessages([one, nested, other], 'sm', [one, other, nested]);
   assert.equal(nestedPlaced.length, 3);
-  load(c, 'attachCompletedExecutionTraces');
+  load(c, 'traceCount', 'hasExecutionEvidence', 'attachCompletedExecutionTraces');
   const timeline = [one, nested];
-  const traced = c.groupSuperMasterMessages(c.attachCompletedExecutionTraces(timeline, [{ turnId: 'a' }]),
+  const traced = c.groupSuperMasterMessages(c.attachCompletedExecutionTraces(timeline, [{ turnId: 'a', totalCount: 1 }]),
     'sm', timeline);
   assert.equal(traced.length, 3);
   assert.equal(traced[1]._completedExecutionTrace.turnId, 'a');

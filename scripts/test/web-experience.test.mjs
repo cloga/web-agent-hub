@@ -52,7 +52,7 @@ test('metadata-only Super Master reset notices can anchor a timeline receipt', (
   vm.runInContext(helpers, context);
   const reset = { role: 'system', turnId: 'reset', resetMeta: { previousSessionId: 'old' } };
   const hidden = { ...reset, hidden: true };
-  const trace = { turnId: 'reset' };
+  const trace = { turnId: 'reset', totalCount: 1 };
   const result = context.attachCompletedExecutionTraces([reset, hidden], [trace]);
   assert.equal(result[1]._traceAnchorMessage, reset);
   assert.equal(result[2], hidden);
