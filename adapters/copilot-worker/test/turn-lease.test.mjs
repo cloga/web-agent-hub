@@ -113,6 +113,16 @@ test('SDK ask_user cannot extend the hard turn limit', async (t) => {
   await answer;
 });
 
+for (const policy of [{ automatedTurn: true, executionMode: 'readonly' }, { executionMode: 'no_tools' }]) {
+  test(`SDK never binds ask_user for ${policy.automatedTurn ? 'unattended' : 'no-tools'} turns`, async (t) => {
+    const run = await sdkTurn(t, {}, { ...policy, onQuestion: () => assert.fail('Unexpected human wait') });
+    assert.equal(run.question, undefined);
+    assert.equal(run.preToolUse({ toolName: 'ask_user' }).permissionDecision, 'deny');
+    run.complete();
+    assert.ok((await run.result).value);
+  });
+}
+
 test('SDK activity renews the base lease and uses the maximum SDK wait', async (t) => {
   const run = await sdkTurn(t, { idleTimeoutMs: 0 });
   await run.tick(80);

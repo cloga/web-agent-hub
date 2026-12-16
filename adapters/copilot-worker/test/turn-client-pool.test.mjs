@@ -7,6 +7,8 @@ import { createCopilotRunner } from '../src/runner.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
+import { annotateAzurePrompt, resolveAzureProfile } from '../../shared/azureAuth.mjs';
+import { annotateGitHubPrompt, resolveGitHubProfile } from '../../shared/githubAuth.mjs';
 
 function makeSdkFixture(t, {
   onSend,
@@ -199,6 +201,42 @@ test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub
   assert.deepEqual(toolLog, [{ turn: 'turn1', n: 1 }, { turn: 'turn2', n: 2 }]);
   assert.deepEqual(approvalLog, ['approve-once', 'denied-interactively-by-user']);
   assert.deepEqual(questionLog, [{ answer: 'PDF', wasFreeform: false }, { answer: 'Plain text', wasFreeform: true }]);
+});
+
+test('changing Azure targets in the turn prompt keeps the same isolated warm SDK session', async (t) => {
+  const prompts = [];
+  const { root, clients, runner } = makeSdkFixture(t, {
+    onSend({ payload, emit }) {
+      prompts.push(payload.prompt);
+      emit({ type: 'assistant.message', data: { content: 'ok' } });
+    },
+  });
+  const profileId = 'work';
+  const tenantId = '1c2a498f-9f3f-4b14-bd9e-c4d8ec96d114';
+  const options = { homeDir: root, environmentScoped: true };
+  const { configDir: githubConfigDir } = resolveGitHubProfile(profileId, { ...options, create: true });
+  const { configDir: azureConfigDir } = resolveAzureProfile(profileId, { ...options, create: true });
+  const subscriptions = ['c28af34f-b915-4d81-9824-2cc32f595845', '7eed4811-0515-4bdd-807d-015a1713a98d'];
+  for (const subscriptionId of subscriptions) {
+    const prompt = annotateGitHubPrompt(annotateAzurePrompt('List resources', {
+      profileId, tenantId, subscriptionId,
+    }, options), { profileId, login: 'example-owner' }, options);
+    await runner.runTurn({
+      sessionId: 'scoped-chat', workspaceDir: root, member: { role: 'owner' },
+      prompt, githubConfigDir, azureConfigDir, onDelta() {}, onTool() {},
+    });
+  }
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].options.env.GH_CONFIG_DIR, githubConfigDir);
+  assert.equal(clients[0].options.env.AZURE_CONFIG_DIR, azureConfigDir);
+  assert.equal(clients[0].creates.length, 1);
+  assert.deepEqual(clients[0].resumes, []);
+  assert.equal(prompts.length, 2);
+  for (const [i, prompt] of prompts.entries()) {
+    assert.ok(prompt.includes(`--subscription ${subscriptions[i]}`));
+    assert.ok(prompt.includes(`Target tenant: ${tenantId}`));
+    assert.doesNotMatch(prompt, /on EACH (gh|Azure CLI)/);
+  }
 });
 
 test('warm session switches model and reasoningEffort in-place via setModel/setReasoningEffort without resumeSession, and invalidates on structural changes', async (t) => {

@@ -122,13 +122,17 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
           ctx.onTool('Finished', { id: 'done', phase: 'finish' });
         }
       }
-      if (ctx.turnId === 'write') {
+      if (ctx.turnId.startsWith('write')) {
         // Some transports report the lifecycle after the file already exists.
-        fs.writeFileSync(path.join(f.root, 'new.md'), 'new output');
+        fs.writeFileSync(path.join(f.root, `${ctx.turnId}.md`), 'new output');
         ctx.onTool('Shell completed', { id: 'write', phase: 'finish', name: 'powershell' });
       }
       if (ctx.turnId === 'unknown') {
         ctx.onTool('Finished unrecognized tool', { id: 'read', phase: 'finish' });
+      }
+      if (ctx.turnId === 'reference-new') {
+        fs.writeFileSync(path.join(f.root, 'linked.md'), 'linked output');
+        return { text: '[Report](linked.md)' };
       }
       return { text: ctx.turnId === 'reference' ? '[Report](prior.md)' : 'Reply' };
     });
@@ -140,9 +144,11 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     const statSync = fs.statSync;
     t.mock.method(fs, 'statSync', (file, ...args) => {
       const stat = statSync(file, ...args);
-      if (file === path.join(root, 'new.md') && stat) {
+      if (file === path.join(root, 'write.md') && stat) {
         // A filesystem can stamp a new write using the preceding kernel clock tick.
-        stat.mtimeMs = stat.birthtimeMs = now - 5;
+        stat.mtimeMs = stat.birthtimeMs = now + 995;
+      } else if (file === path.join(root, 'write-order.md') && stat) {
+        stat.mtimeMs = stat.birthtimeMs = now + 2000;
       }
       return stat;
     });
@@ -153,17 +159,26 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
       return readdirSync(dir, ...args);
     });
     await f.turn('read');
+    await f.turn('qa-order', { workOrderId: 'wo_fixture' });
+    await f.turn('qa-room', { isRoom: true });
     assert.equal(walks, 0);
     await f.turn('reference');
+    await f.turn('reference-new', { workOrderId: 'wo_fixture' });
     assert.equal(walks, 0);
-    assert.deepEqual(f.outputs, ['prior.md']);
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md']);
+    fs.utimesSync(path.join(root, 'linked.md'), new Date(0), new Date(0));
+    t.mock.timers.tick(1000);
     await f.turn('write');
     assert.equal(walks, 1);
-    assert.deepEqual(f.outputs, ['prior.md', 'new.md']);
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md']);
+    t.mock.timers.tick(1000);
+    await f.turn('write-order', { workOrderId: 'wo_fixture' });
+    assert.equal(walks, 2);
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md', 'write-order.md']);
     t.mock.timers.tick(1000);
     await f.turn('unknown');
-    assert.equal(walks, 2, 'an unmatched completion still scans; IDs are not shared across turns');
-    assert.deepEqual(f.outputs, ['prior.md', 'new.md']);
+    assert.equal(walks, 3, 'an unmatched completion still scans; IDs are not shared across turns');
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md', 'write-order.md']);
   });
 }
 
@@ -186,14 +201,15 @@ test('only environment-scoped Copilot direct turns omit repeated config-path ins
     await f.turn('sm', { ...payload, isSuperMaster: true, superMasterSystemPrompt: 'Stable system prompt' });
     await f.turn('isolated', { ...payload, executionMode: 'no_tools' });
     await f.turn('order', { ...payload, workOrderId: 'wo_fixture' });
-    assert.equal(calls.length, 6);
+    await f.turn('hidden', { ...payload, quietPolicy: { hidden: true } });
+    assert.equal(calls.length, 7);
     for (const call of calls) {
       assert.equal(call.azureConfigDir, azureConfigDir);
       assert.equal(call.githubConfigDir, githubConfigDir);
       assert.match(call.prompt, new RegExp(`--subscription ${subscriptionId}`));
       assert.match(call.prompt, new RegExp(tenantId));
       assert.match(call.prompt, /Verify gh api user/);
-      if (adapterType === 'copilot-cli' && ['one', 'two', 'isolated'].includes(call.turnId)) {
+      if (adapterType === 'copilot-cli' && ['one', 'two', 'isolated', 'hidden'].includes(call.turnId)) {
         assert.doesNotMatch(call.prompt, /on EACH (gh|Azure CLI)/);
       } else {
         assert.match(call.prompt, /on EACH gh/);

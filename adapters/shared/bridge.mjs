@@ -27,7 +27,6 @@ import {
   formatAttachmentPromptPrefix,
   materializeAttachments,
   resolveAuthorizedLocalFile,
-  snapshotWorkspaceDeliverables,
   uploadDeliverables,
 } from './attachments.mjs';
 
@@ -60,7 +59,7 @@ const TRUSTED_INTERACTIVE_START = Symbol('trusted-interactive-start');
 const MAX_DEFERRED_DRAINING_STEERS = 64;
 const DEFERRED_DRAINING_STEER_TTL_MS = 5 * 60 * 1000;
 const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
-const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
+const NON_FILE_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
 
 function summarizeToolLabel(label) {
   return stripVTControlCharacters(String(label || ''))
@@ -2370,7 +2369,7 @@ export class WebAgentHubBridge {
     let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
     if (!repo && workspaceDir) {
       if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
-      const workspace = await this.inspectGitWorkspace(workspaceDir);
+      const workspace = await this.inspectGitWorkspace(workspaceDir, { identityOnly: true });
       if (workspace?.remoteHost && workspace.remoteHost !== 'github.com') return null;
       repo = workspace?.repo || '';
     }
@@ -5698,10 +5697,10 @@ export class WebAgentHubBridge {
     let mayProduceFiles = false;
     const observedToolIds = new Map();
     const emitTool = (label, lifecycle) => {
-      if (directChat && !mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
+      if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
         const { id } = lifecycle;
-        if (name && !NON_FILE_CHAT_TOOLS.has(name) && !isToolAllowedUnderLocalEditPolicy(name, 'readonly')) {
+        if (name && !NON_FILE_TOOLS.has(name) && !isToolAllowedUnderLocalEditPolicy(name, 'readonly')) {
           mayProduceFiles = true;
         } else if (typeof id === 'string' && id.trim() && id.length <= 256
           && (observedToolIds.has(id) || observedToolIds.size < TOOL_TRACE_ID_LIMIT)) {
@@ -5750,7 +5749,6 @@ export class WebAgentHubBridge {
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
-      const beforeDeliverables = directChat ? null : snapshotWorkspaceDeliverables(workspaceDir);
       const superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
@@ -5947,7 +5945,7 @@ export class WebAgentHubBridge {
           }
         },
         onTool: emitTool,
-        ...(copilotDirectChat && executionMode !== 'no_tools' ? {
+        ...(copilotDirectChat && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
           }),
@@ -5990,8 +5988,8 @@ export class WebAgentHubBridge {
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       // Tool progress can arrive after a fast write; use the runner start time, not the event time.
-      const newlyGenerated = !directChat || mayProduceFiles || [...observedToolIds.values()].includes(false)
-        ? collectNewDeliverables(workspaceDir, beforeDeliverables, { changedSince: directChat ? runnerStartedAt : null })
+      const newlyGenerated = mayProduceFiles || [...observedToolIds.values()].includes(false)
+        ? collectNewDeliverables(workspaceDir, null, { changedSince: runnerStartedAt })
         : [];
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
       const seenPaths = new Set(newlyGenerated.map((f) => f.localPath));
