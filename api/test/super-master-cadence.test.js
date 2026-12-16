@@ -11,6 +11,7 @@ Module._load = function (name) {
 };
 const { MemoryStore } = require('../src/lib/store');
 const { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence } = require('../src/lib/superMasterCadence');
+const { captureTelemetryBaseline, loadTelemetryFlywheel } = require('../src/lib/telemetryFlywheel');
 require('../src/functions/hosts');
 const { dispatchAutomaticWorkOrder } = require('../src/functions/sessions');
 Module._load = originalLoad;
@@ -35,6 +36,71 @@ async function healthyHost(store, hostId, memberId) {
 }
 const successfulDispatch = async () => ({ status: 201, jsonBody: { workOrder: { workOrderId: 'wo_dispatched' } } });
 const tick = (args) => runSuperMasterCadence({ dispatch: successfulDispatch, ...args });
+
+test('Weekly Dreaming compares before capture and fits populated telemetry into 1800 UTF-8 bytes', async () => {
+  const store = await fixture();
+  const owner = { ...member, role: 'owner' };
+  const nowMs = Date.now() + 1000;
+  const earlier = (ms) => new Date(nowMs - ms).toISOString();
+  const host = store.hosts.get('h1');
+  host.lastSeenAt = earlier(1000);
+  host.workspaceTree[0].git.remoteHost = 'github.com';
+  for (const id of ['sm_a', 'sm_b']) store.sessions.get(id).createdAt = earlier(3600000);
+  await setSuperMasterCadence({ store, member: owner, settings: { daily_proactive: false } });
+  const manual = await loadTelemetryFlywheel({ store, member: owner, nowMs: nowMs - 60000 });
+  await captureTelemetryBaseline(store, manual, 'manual');
+  await store.saveProtocolProbe(METAMONITOR_STATE_KEY, undefined, {
+    overallStatus: 'failed',
+    alerts: { active: [{ status: 'open', severity: 'P0', plane: 'cadence', reason: 'PRIVATE_FACTORY_DETAIL' }] },
+    planeStates: { cadence: { state: 'failed' } },
+  });
+  const tools = Array.from({ length: 5 }, (_, i) => ({
+    tool: `tool_${i}_${'x'.repeat(55)}`, calls: 1, failures: { timeout: 1 },
+    latency: { buckets: [0, 0, 0, 0, 0, 0, 0, 1], totalMs: 9900 - i, maxMs: 9900 - i },
+  }));
+  await store.appendMessage('sm_a', { role: 'assistant', content: 'PRIVATE_REASONING_BODY', createdAt: earlier(1000), senderHostId: 'h1',
+    reasoningMeta: { effectiveEffort: 'high', toolCalls: 1, durationMs: 29000, ttftMs: 1200, toolBreakdown: tools } });
+  await store.createWorkOrder('sm_a', {
+    workOrderId: 'full-telemetry', targetHostId: 'h1', targetWorkspaceId: 'ws', projectRepo: { repo: 'org/repo' },
+    createdAt: earlier(5 * 3600000), completedAt: earlier(3 * 3600000), verificationStartedAt: earlier(2 * 3600000),
+    mergeState: { status: 'merged', repo: 'org/repo', prNumber: 199, mergedAt: earlier(60000) },
+    releaseStatus: { deployed: { status: 'confirmed', verifiedAt: earlier(1000) } },
+    reviewMetrics: {
+      reviewRounds: 3, repeatCategoryBlockCount: 5,
+      lastRoundRepeatCategories: Array.from({ length: 5 }, (_, i) => `category_${i}_${'y'.repeat(36)}`),
+    },
+  });
+  const prompts = [];
+  const outcome = await tick({ store, nowMs, members: [owner], dispatch: async ({ body }) => {
+    assert.equal(body.executionMode, 'readonly');
+    prompts.push(body.prompt);
+    return successfulDispatch();
+  } });
+  assert.equal(outcome.dispatched, 1);
+  assert.ok(Buffer.byteLength(prompts[0]) <= 1800);
+  const [boundary, json] = prompts[0].split('\n');
+  assert.match(boundary, /^READONLY L1\. No external communications, mail or Teams\./);
+  assert.match(boundary, /Do not read private conversations.*at most 3 readonly checks within 5 minutes/);
+  assert.doesNotMatch(json, /PRIVATE_/);
+  const { flywheelDigest, reasoningTelemetry } = JSON.parse(json);
+  assert.deepEqual(Object.values(flywheelDigest.prStageP50Ms), [7200000, 3600000, 7140000, 59000]);
+  assert.equal(flywheelDigest.firstPassRate, 0);
+  assert.equal(flywheelDigest.slowTools[0][0], tools[0].tool);
+  assert.equal(flywheelDigest.failingTools[0][1], 1);
+  assert.equal(flywheelDigest.repeatCategories[0][1], 1);
+  assert.deepEqual(flywheelDigest.openP0Planes, ['cadence']);
+  assert.equal(flywheelDigest.bottlenecks.length, 3);
+  assert.equal(flywheelDigest.deltaVsLastBaseline.capturedAt, earlier(60000));
+  assert.equal(flywheelDigest.deltaVsLastBaseline.changes.repeatCategoryBlocks, 5);
+  assert.equal(reasoningTelemetry.durP95, 29000);
+  const { report } = await loadTelemetryFlywheel({ store, member: owner, nowMs });
+  assert.deepEqual(report.baselineHistory.map((row) => row.source), ['weekly_dreaming', 'manual']);
+  assert.equal(report.toolHealth.topFailing.length, 5);
+  assert.equal(report.toolHealth.topSlow.length, 5);
+  assert.equal(report.reviewFriction.topRepeatCategories.length, 5);
+  assert.ok(flywheelDigest.slowTools.length + flywheelDigest.failingTools.length + flywheelDigest.repeatCategories.length < 15);
+});
+
 async function recordCriticalFallback(store, nowMs, sessionId = 'sm_a', repo = 'org/repo') {
   await store.updateSession(sessionId, { projectRepo: { repo } });
   await store.recordAnomaly({

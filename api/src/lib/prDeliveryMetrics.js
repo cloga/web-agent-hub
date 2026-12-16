@@ -3,6 +3,7 @@
 const { canMemberAccessAgentNode } = require('./auth');
 const { normalizeRepo } = require('./githubAuth');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
+const { ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { discoverAuthorizedVisibleRepos, filterWorkspacesForMember, readPrGovernanceSnapshot, READBACK_STATES } = require('./prGovernancePatrol');
 
@@ -11,6 +12,7 @@ const DEFAULT_WINDOW_HOURS = 24;
 const MAX_WINDOW_HOURS = 168;
 const PHASES = ['totalMs', 'codingMs', 'waitVerifyMs', 'reviewReworkMs', 'releaseMs'];
 const INTERNAL_TYPES = ['verification', 'verifier', 'internal'];
+const INTERNAL_ROLES = ['super_master_verifier', LEAD_TRIAGE_ROLE, 'verifier', ROUTED_FOLLOWUP_ROLE];
 const time = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
 const positiveInt = (value) => Number.isSafeInteger(value) && value > 0;
 const confirmed = (stage) => stage?.status === 'confirmed';
@@ -20,9 +22,9 @@ const round2 = (value) => Math.round(value * 100) / 100;
 
 function excluded(order) {
   return !order.workOrderId || isInternalWorkOrder(order) || order.internal === true
-    || ['super_master_verifier', LEAD_TRIAGE_ROLE, 'verifier'].includes(order.sessionRole)
+    || INTERNAL_ROLES.includes(order.sessionRole)
     || INTERNAL_TYPES.includes(order.taskType) || INTERNAL_TYPES.includes(order.configSnapshot?.taskType)
-    || order.automationMeta?.kind === 'dreaming'
+    || ['dreaming', 'proactive_repair'].includes(order.automationMeta?.kind)
     || order.supersededAt || order.supersededBy || order.supersededByWorkOrderId
     || order.status === 'superseded' || order.verificationStatus === 'superseded';
 }
@@ -175,6 +177,12 @@ function sessionBindings(session) {
   });
 }
 
+function canAccessTelemetrySession(member, session, scope) {
+  const bindings = sessionBindings(session);
+  return !session.hidden && !INTERNAL_ROLES.includes(session.sessionRole) && bindings.length > 0
+    && bindings.every(([id, workspace]) => canAccessWorkspace(member, id, workspace, '', scope));
+}
+
 function orderBindings(order) {
   const nodeBindings = (nodes) => Object.entries(nodes || {}).map(([id, value]) => [value?.hostId || id, value?.workspaceId]);
   return [
@@ -210,40 +218,54 @@ function stalledFromSnapshot({ repos, pullRequests }, nowMs) {
   return { stalledOpenPrCount: count, stalledOpenPrReason: null, stalledOpenPrAsOf: new Date(oldestSnapshot).toISOString() };
 }
 
-async function loadPrDeliveryMetrics({ store, member, nowMs = Date.now(), windowHours = DEFAULT_WINDOW_HOURS, repoFilter = '' }) {
-  const scope = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
+function authorizedMetricRepos(scope, repoFilter) {
   if (repoFilter && !scope.repos.includes(repoFilter)) {
     throw Object.assign(new Error('This repository is not registered in an accessible GitHub workspace.'), { status: 403, code: 'FORBIDDEN' });
   }
-  const repos = new Set(repoFilter ? [repoFilter] : scope.repos);
-  if (!repos.size) {
+  return new Set(repoFilter ? [repoFilter] : scope.repos);
+}
+
+async function loadDeliveryMetricOrders({ store, member, scope, repoFilter }) {
+  const repos = authorizedMetricRepos(scope, repoFilter);
+  const owners = scope.accessibleSessions.filter((session) => (session.kind === 'room' || session.isSuperMaster)
+    && canAccessTelemetrySession(member, session, scope));
+  const summaries = await Promise.all(owners.map(async (session) => {
+    const orders = await store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary', allowBlobRead: false });
+    return orders.flatMap((order) => {
+      if (!order || excluded(order)) return [];
+      const repo = projectRepo(order, session) || mergeReceipt(order, session)?.repo || '';
+      if (repo ? !repos.has(repo) : repoFilter) return [];
+      const allowed = ([id, workspace]) => canAccessWorkspace(member, id, workspace, repo, scope);
+      const bindings = orderBindings(order);
+      if (!bindings.length || !bindings.every(allowed) || !sessionBindings(session).every(allowed)) return [];
+      return [{ ...order, projectRepo: repo }];
+    });
+  }));
+  return summaries.flat();
+}
+
+async function loadPrDeliveryMetrics({
+  store, member, nowMs = Date.now(), windowHours = DEFAULT_WINDOW_HOURS, repoFilter = '', scope, orders,
+}) {
+  scope ||= await discoverAuthorizedVisibleRepos(store, member, { nowMs });
+  if (!authorizedMetricRepos(scope, repoFilter).size) {
     return {
       ...aggregatePrDeliveryMetrics([], { nowMs, windowHours }),
       stalledOpenPrCount: null, stalledOpenPrReason: 'no_visible_repos',
     };
   }
-  const owners = scope.accessibleSessions.filter((session) => (session.kind === 'room' || session.isSuperMaster)
-    && sessionBindings(session).every(([id, workspace]) => canAccessWorkspace(member, id, workspace, '', scope)));
-  const summaries = Promise.all(owners.map(async (session) => {
-    const orders = await store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary', allowBlobRead: false });
-    return orders.flatMap((order) => {
-      if (!order || excluded(order)) return [];
-      const receipt = mergeReceipt(order, session);
-      if (!receipt || !repos.has(receipt.repo)) return [];
-      const allowed = ([id, workspace]) => canAccessWorkspace(member, id, workspace, receipt.repo, scope);
-      const bindings = orderBindings(order);
-      if (!bindings.length || !bindings.every(allowed) || !sessionBindings(session).every(allowed)) return [];
-      return [{ ...order, projectRepo: receipt.repo }];
-    });
-  }));
-  const patrol = readPrGovernanceSnapshot({ store, member, nowMs, repoFilter, openPrAgesOnly: true })
+  const summaries = orders || loadDeliveryMetricOrders({ store, member, scope, repoFilter });
+  const patrol = readPrGovernanceSnapshot({ store, member, nowMs, repoFilter, openPrAgesOnly: true, scope })
     .then((snapshot) => stalledFromSnapshot(snapshot, nowMs), (error) => {
       if (error?.status === 403) throw error;
       console.warn('[pr-metrics] Patrol cache unavailable.', error?.name);
       return { stalledOpenPrCount: null, stalledOpenPrReason: 'patrol_unavailable' };
     });
-  const [orders, stalled] = await Promise.all([summaries, patrol]);
-  return { ...aggregatePrDeliveryMetrics(orders.flat(), { nowMs, windowHours }), ...stalled };
+  const [rows, stalled] = await Promise.all([summaries, patrol]);
+  return { ...aggregatePrDeliveryMetrics(rows.filter((order) => order.projectRepo), { nowMs, windowHours }), ...stalled };
 }
 
-module.exports = { aggregatePrDeliveryMetrics, loadPrDeliveryMetrics, DEFAULT_WINDOW_HOURS, MAX_WINDOW_HOURS };
+module.exports = {
+  aggregatePrDeliveryMetrics, loadPrDeliveryMetrics, loadDeliveryMetricOrders, authorizedMetricRepos,
+  canAccessTelemetrySession, canAccessWorkspace, sessionBindings, DEFAULT_WINDOW_HOURS, MAX_WINDOW_HOURS,
+};

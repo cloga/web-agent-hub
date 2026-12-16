@@ -230,6 +230,12 @@ async function deleteJsonEntity(table, partitionKey, rowKey, etag) {
   }
 }
 
+function registeredWorkspaceRepo(ws) {
+  if (!ws?.workspaceId || typeof ws.path !== 'string' || !ws.path.trim()) return '';
+  return ALLOWED_GITHUB_HOSTS.has(String(ws.git?.remoteHost || '').trim().toLowerCase())
+    ? normalizeRepo(ws.git?.repo) : '';
+}
+
 function filterWorkspacesForMember(tree, member, node = null) {
   const list = Array.isArray(tree) ? tree : [];
   if (!member || member.role === 'owner') return list;
@@ -289,10 +295,7 @@ async function discoverAuthorizedVisibleRepos(store, member, { nowMs = Date.now(
     const eligible = Boolean(node) || (Date.parse(hb.lastSeenAt || '') >= onlineSince);
     if (!eligible || !canMemberAccessAgentNode(member, hb.hostId, node)) continue;
     for (const ws of filterWorkspacesForMember(hb.workspaceTree, member, node)) {
-      if (!ws?.workspaceId || typeof ws.path !== 'string' || !ws.path.trim()) continue;
-      const remoteHost = String(ws.git?.remoteHost || '').trim().toLowerCase();
-      if (!ALLOWED_GITHUB_HOSTS.has(remoteHost)) continue;
-      const repo = normalizeRepo(ws.git?.repo);
+      const repo = registeredWorkspaceRepo(ws);
       if (repo) repoSet.add(repo);
     }
   }
@@ -1589,9 +1592,11 @@ async function readPrGovernanceSnapshot({
   nowMs = Date.now(),
   repoFilter = '',
   openPrAgesOnly = false,
+  scope,
 } = {}) {
   if (!member?.memberId) throw new Error('Authenticated member is required.');
-  const { repos: authorizedRepos, accessibleSessions, nodeMap } = await discoverAuthorizedVisibleRepos(store, member, { nowMs });
+  const { repos: authorizedRepos, accessibleSessions, nodeMap } = scope
+    || await discoverAuthorizedVisibleRepos(store, member, { nowMs });
   const normalizedFilter = repoFilter ? normalizeRepo(repoFilter) : '';
   if (repoFilter && !normalizedFilter) {
     throw Object.assign(new Error('Expected a valid GitHub owner/repo.'), { status: 400, code: 'INVALID_REPO' });
@@ -2136,6 +2141,7 @@ module.exports = {
   READBACK_STATES,
   GOVERNANCE_POLICY,
   discoverAuthorizedVisibleRepos,
+  registeredWorkspaceRepo,
   filterWorkspacesForMember,
   fetchRepoOpenPullRequests,
   readPrGovernanceSnapshot,

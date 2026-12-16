@@ -35,6 +35,7 @@ const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifi
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
+const { captureTelemetryBaseline, loadTelemetryFlywheel, SNAPSHOT_COOLDOWN_MS } = require('../src/lib/telemetryFlywheel');
 const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
 
 function createMockTableClient({ supportsCas = true } = {}) {
@@ -164,6 +165,45 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('telemetry baseline rings enforce cooldown and exact bounds on both durable store paths', async (t) => {
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  for (const { name, create } of STORE_FACTORIES) {
+    await t.test(name, async () => {
+      const store = create();
+      const start = Date.now() - 13 * SNAPSHOT_COOLDOWN_MS;
+      const load = (index) => loadTelemetryFlywheel({ store, member, nowMs: start + index * SNAPSHOT_COOLDOWN_MS });
+      const first = await load(0);
+      const concurrent = await Promise.all(Array.from({ length: 8 }, () => captureTelemetryBaseline(store, first, 'manual')));
+      assert.equal(concurrent.filter((result) => result.created).length, 1);
+      assert.equal(new Set(concurrent.map((result) => result.snapshot.capturedAt)).size, 1);
+      await store.createSession({ sessionId: 'created-later', memberId: 'owner', hostId: 'worker', isSuperMaster: true });
+      for (let i = 1; i < 14; i++) {
+        const flywheel = await load(i);
+        assert.equal((await captureTelemetryBaseline(store, flywheel, 'manual')).created, true);
+      }
+      const final = await loadTelemetryFlywheel({ store, member, nowMs: Date.now() + 1000 });
+      assert.equal(final.report.baselineHistory.length, 12, 'new sessions do not invalidate otherwise visible baselines');
+      assert.equal(final.report.baselineHistory[0].capturedAt, new Date(start + 13 * SNAPSHOT_COOLDOWN_MS).toISOString());
+      assert.equal(final.report.baselineHistory.at(-1).capturedAt, new Date(start + 2 * SNAPSHOT_COOLDOWN_MS).toISOString());
+      const { value } = await store.getProtocolProbe(final.baselineScope.key);
+      assert.equal(value.history.length, 12);
+      assert.ok(value.history.every((entry) => Buffer.byteLength(JSON.stringify(entry)) < 4000));
+      assert.ok(Buffer.byteLength(JSON.stringify(value), 'utf16le') < 65536);
+      assert.equal(final.report.deltaVsLastBaseline.changes.mergedCount.delta, 0);
+      assert.doesNotMatch(JSON.stringify(final.report.baselineHistory), /visibility/);
+    });
+  }
+});
+
+test('readonly Azure reasoning page does not backfill an unindexed legacy conversation', async () => {
+  const store = createAzureStore();
+  await store.createSession({ sessionId: 'legacy-sm', hostId: 'worker', memberId: 'owner', isSuperMaster: true });
+  store.messagesTable.createEntity = () => assert.fail('Read-only telemetry must not create message-index state');
+  const page = await store.listMessagePage('legacy-sm', { readOnly: true });
+  assert.equal(page.unavailable, true);
+  assert.deepEqual(page.messages, []);
+});
 
 test('restart receipt is annotated in place on both stores, including after a duplicate callback', async (t) => {
   for (const [name, create, failFirstAnnotation] of [
