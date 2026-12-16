@@ -637,13 +637,12 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   assert.equal(fetch.mock.callCount(), 1);
 });
 
-for (const preexisting of [false, true]) test(`overlapping ${preexisting ? 'pre-existing' : 'live'} base drift queues a full review`, async (t) => {
+test('overlapping post-review base drift queues a full review', async (t) => {
   const store = new storeModule.MemoryStore();
-  const reviewBase = preexisting ? { ...REVIEW_BASE, sha: MERGE_SHA } : REVIEW_BASE;
   const workOrder = makeUnifiedOrder({
-    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase },
+    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
     verificationHistory: [{
-      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: reviewBase,
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
       verificationRunId: 'sm_verify_wo_unified_1_r1',
     }],
     mergeState: { status: 'merge_eligible' },
@@ -847,6 +846,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
 
 async function dispatchedMerge(t, {
   adapterType = 'copilot-cli', riskTier = 'L2', transport = 202, advancedBase = false, alternates = [], reviewBase = REVIEW_BASE,
+  tier1Hosts = advancedBase ? ['host-a'] : [], observeInitial,
 } = {}) {
   configureMergeOwner(t);
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
@@ -871,16 +871,18 @@ async function dispatchedMerge(t, {
   });
   const { roomId, workOrderId } = order;
   const host = { ...makeMergeHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
-  if (advancedBase) host.controlPlane.unifiedPremergeContractVersion = 3;
   await store.createSession({ sessionId: roomId, hostId: host.hostId, memberId: 'owner', isSuperMaster: true });
   const hosts = [host, ...alternates.map((id) => makeMergeHost(id, 'dsh'))];
-  for (const candidate of hosts) await store.upsertHost(candidate);
+  for (const candidate of hosts) {
+    if (tier1Hosts.includes(candidate.hostId)) candidate.controlPlane.unifiedPremergeContractVersion = 3;
+    await store.upsertHost(candidate);
+  }
   await store.createWorkOrder(roomId, order);
   const commands = [];
   let wire;
   const open = openReviewedPull();
-  t.mock.method(globalThis, 'fetch', (url) => advancedBase
-    ? driftGitHub(url, { pull: open, liveBaseSha: ADVANCED_BASE }) : openPullGitHub(url, open));
+  t.mock.method(globalThis, 'fetch', (url) => observeInitial ? observeInitial(url, open)
+    : advancedBase ? driftGitHub(url, { pull: open, liveBaseSha: ADVANCED_BASE }) : openPullGitHub(url, open));
   const sent = await verifier.dispatchHostPrMerge({
     store, workOrder: order, hosts, nowMs: start,
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
@@ -922,10 +924,112 @@ async function dispatchedMerge(t, {
   return fixture;
 }
 
+async function assertTier1FailureIsTerminal(f, code, count, headSha = SHA_A) {
+  const saved = await f.read();
+  assert.equal(saved.headSha, headSha);
+  assert.equal(saved.verificationHistory.at(-1).reviewedSha, SHA_A);
+  assert.notEqual(saved.verificationStatus, 'pending_verification');
+  assert.equal(saved.mergeState?.status, 'failed');
+  assert.equal(saved.mergeState.code, code);
+  assert.equal(saved.mergeState.autoSyncCount || 0, count);
+  assert.match(saved.mergeState.error, /updated PR head/);
+  assert.equal(verifier.planHostPrMerge(saved).reason, 'merge_failed');
+  const commands = f.commands.length;
+  await f.sweep(f.start + 31 * 60_000);
+  assert.equal(f.commands.length, commands);
+  assert.deepEqual((await f.read()).mergeState, saved.mergeState);
+}
+
+test('pre-existing drift preserves the same-target PASS and requires fresh proof to authorize branch sync', async (t) => {
+  for (const scenario of ['overlap', 'too many commits', 'file cap', 'persistent 503', 'transient 503']) {
+    await t.test(scenario, async (t) => {
+      let attempts = 0;
+      const f = await dispatchedMerge(t, {
+        advancedBase: true, reviewBase: { ...REVIEW_BASE, sha: ADVANCED_BASE },
+        observeInitial: (url, pull) => {
+          const opts = { pull, liveBaseSha: ADVANCED_BASE };
+          if (!new URL(url).pathname.endsWith(`/compare/${SHA_B}...${ADVANCED_BASE}`)) return driftGitHub(url, opts);
+          attempts++;
+          if (scenario === 'persistent 503' || (scenario === 'transient 503' && attempts === 1)) {
+            return new Response(null, { status: 503 });
+          }
+          if (scenario === 'too many commits') {
+            return Response.json({ status: 'ahead', behind_by: 0, total_commits: 26,
+              commits: [{ sha: ADVANCED_BASE }], merge_base_commit: { sha: SHA_B }, files: [] });
+          }
+          if (scenario === 'file cap') {
+            opts.baseFiles = Array.from({ length: 300 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'added' }));
+          }
+          if (scenario === 'overlap') opts.baseFiles = [{ filename: 'api/pr.js', status: 'modified' }];
+          return driftGitHub(url, opts);
+        },
+      });
+      const saved = await f.read();
+      assert.equal(saved.verificationStatus, 'verified');
+      assert.equal(saved.verificationHistory.at(-1).reviewedBase.sha, ADVANCED_BASE);
+      assert.equal(attempts, scenario === 'overlap' ? 1 : 2);
+      const first = f.commands[0].payload;
+      assert.equal(first.allowTier1BranchSync, scenario === 'transient 503' ? true : undefined);
+      if (scenario === 'transient 503') return;
+      const { executeHostPrMerge } = await import('../../adapters/shared/premerge.mjs');
+      let merged = false;
+      const runGh = (mergeStateStatus) => async (args) => {
+        assert.notEqual(args[2], 'PUT');
+        if (args[0] === 'api') return { code: 0, stdout: JSON.stringify(branchRef(ADVANCED_BASE)) };
+        if (args[1] === 'merge') {
+          assert.ok(args.includes('--squash'));
+          assert.equal(args.includes('--admin'), false);
+          merged = true;
+          return { code: 0 };
+        }
+        return { code: 0, stdout: JSON.stringify({
+          state: merged ? 'MERGED' : 'OPEN', isDraft: false, headRefOid: SHA_A, baseRefName: 'main',
+          mergeStateStatus, mergeCommit: merged ? { oid: MERGE_SHA } : null,
+          statusCheckRollup: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
+        }) };
+      };
+      if (scenario === 'overlap') {
+        assert.equal((await executeHostPrMerge(first, { runGh: runGh('CLEAN') })).merged, true);
+        merged = false;
+      }
+      const blocked = await executeHostPrMerge(first, { runGh: runGh('BEHIND') });
+      assert.equal(blocked.code, 'POLICY_BLOCKED');
+      await f.callback(blocked);
+      await assertTier1FailureIsTerminal(f, 'POLICY_BLOCKED', 0);
+    });
+  }
+});
+
+test('Tier-1 dispatch prefers v3 over the v2 executor and can fall back to v2 without sync authority', async (t) => {
+  for (const hasV3 of [true, false]) await t.test(hasV3 ? 'mixed fleet' : 'v2 only', async (t) => {
+    const f = await dispatchedMerge(t, { advancedBase: true, alternates: ['host-b'], tier1Hosts: hasV3 ? ['host-b'] : [] });
+    const { hostId, payload } = f.commands[0];
+    assert.equal(hostId, hasV3 ? 'host-b' : 'host-a');
+    assert.equal(payload.allowTier1BranchSync, hasV3 ? true : undefined);
+    if (!hasV3) {
+      await f.callback({ ok: false, merged: false, code: 'POLICY_BLOCKED' });
+      await assertTier1FailureIsTerminal(f, 'POLICY_BLOCKED', 0);
+    }
+  });
+});
+
+test('merge host failover cannot reuse a cached Tier-1 grant when the current drift proof is unavailable', async (t) => {
+  const f = await dispatchedMerge(t, {
+    advancedBase: true, alternates: ['host-b'], tier1Hosts: ['host-a', 'host-b'],
+  });
+  assert.equal(f.commands[0].payload.allowTier1BranchSync, true);
+  f.observe = (_options, url) => new URL(url).pathname.endsWith(`/compare/${SHA_B}...${ADVANCED_BASE}`)
+    ? new Response(null, { status: 503 }) : driftGitHub(url, { pull: f.open, liveBaseSha: ADVANCED_BASE });
+  const result = await f.callback({ ok: false, merged: false, code: 'GH_VIEW_FAILED' });
+  assert.equal(result.workOrder.verificationStatus, 'verified');
+  assert.equal(f.commands[1].hostId, 'host-b');
+  assert.equal(f.commands[1].payload.allowTier1BranchSync, undefined);
+});
+
 test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsafe receipts never merge', async (t) => {
   for (const scenario of [
     'clean', 'pre-existing BEHIND', 'PR read retry', 'drift read retry', 'proof read retry', 'PR read timeout',
-    'unexpected parents', 'unexpected tree', 'conflict', 'retarget', 'CI timeout', 'L3',
+    'unexpected parents', 'unexpected tree', 'conflict', 'update rejected', 'policy blocked', 'retarget', 'CI timeout', 'redispatch timeout', 'L3',
   ]) {
     await t.test(scenario, async (t) => {
       const preexisting = scenario === 'pre-existing BEHIND';
@@ -946,6 +1050,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
         }
         if (args[0] === 'api') {
           if (scenario === 'conflict') return { code: 1, stderr: 'gh: Merge conflict (HTTP 422)' };
+          if (scenario === 'update rejected') return { code: 1, stderr: 'gh: HTTP 503' };
           head = SYNCED_HEAD;
           return { code: 0, stdout: 'HTTP/2 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}' };
         }
@@ -954,17 +1059,20 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
         return { code: 0, stdout: JSON.stringify({
           state: merged ? 'MERGED' : 'OPEN', isDraft: false, headRefOid: head,
           baseRefName: 'main', baseRefOid: SHA_B, mergeCommit: merged ? { oid: MERGE_SHA } : null,
-          mergeStateStatus: head === SHA_A ? 'BEHIND' : 'CLEAN',
+          mergeStateStatus: scenario === 'policy blocked' ? 'BLOCKED' : head === SHA_A ? 'BEHIND' : 'CLEAN',
           statusCheckRollup: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
         }) };
       };
       const receipt = await executeHostPrMerge(first, { runGh: gh });
       await f.callback(receipt);
-      if (scenario === 'L3' || scenario === 'conflict') {
-        assert.equal(receipt.code, scenario === 'L3' ? 'POLICY_BLOCKED' : 'BRANCH_UPDATE_CONFLICT');
-        assert.equal((await f.read()).verificationStatus, 'pending_verification');
+      if (['L3', 'policy blocked', 'conflict', 'update rejected'].includes(scenario)) {
+        assert.equal(receipt.code, { L3: 'POLICY_BLOCKED', 'policy blocked': 'POLICY_BLOCKED',
+          conflict: 'BRANCH_UPDATE_CONFLICT', 'update rejected': 'BRANCH_UPDATE_FAILED' }[scenario]);
+        const triedUpdate = scenario === 'conflict' || scenario === 'update rejected';
+        await assertTier1FailureIsTerminal(f, receipt.code, triedUpdate ? 1 : 0);
+        if (scenario === 'L3') assert.equal((await f.read()).approvedHeadSha, SHA_A);
         assert.deepEqual(calls.filter((args) => !args[1].includes('/git/ref/')).map((args) => args[0]),
-          scenario === 'L3' ? ['pr'] : ['pr', 'api']);
+          triedUpdate ? ['pr', 'api'] : ['pr']);
         return;
       }
       assert.equal(receipt.code, 'BRANCH_UPDATED_CLEAN');
@@ -1023,10 +1131,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
           const readCount = f.reads.length;
           await f.sweep(deadline);
           assert.equal(f.reads.length, readCount);
-          const saved = await f.read();
-          assert.equal(saved.mergeState, null);
-          assert.equal(saved.verificationBaseRetry.forceFull, true);
-          assert.match(saved.verificationEvidence, /CI_WAIT_EXHAUSTED/);
+          await assertTier1FailureIsTerminal(f, 'CI_WAIT_EXHAUSTED', 1);
           assert.equal(f.commands.filter((command) => command.type === 'work_order.merge_pr').length, 1);
           return;
         }
@@ -1035,13 +1140,22 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       } else if (scenario !== 'retarget') {
         assert.equal((await f.read()).mergeState.status, 'waiting_sync_ci');
         ciGreen = true;
+        if (scenario === 'redispatch timeout') {
+          const { reconcileMergeReceipt } = require('../src/lib/workOrderMergeReconciliation');
+          const ready = await reconcileMergeReceipt({ store: f.store, order: await f.read(), nowMs: f.start + 60_000, hosts: [] });
+          assert.equal(ready.mergeState.status, 'sync_ready');
+          await f.sweep(ready.mergeState.syncReadyDeadlineAt);
+          await assertTier1FailureIsTerminal(f, 'REDISPATCH_EXHAUSTED', 1, SYNCED_HEAD);
+          return;
+        }
         await f.sweep(f.start + (scenario === 'CI timeout' ? 30 * 60_000 : 60_000));
       }
       if (scenario !== 'clean' && !preexisting && !outage) {
-        const saved = await f.read();
-        assert.notEqual(saved.verificationStatus, 'verified');
-        assert.equal(saved.mergeState, null);
-        if (scenario === 'retarget') assert.equal(saved.verificationBaseRetry.scopeChanged, true);
+        await assertTier1FailureIsTerminal(f, {
+          'unexpected parents': 'unexpected_parents', 'unexpected tree': 'unexpected_tree',
+          retarget: 'BRANCH_UPDATE_BINDING_CHANGED', 'CI timeout': 'CI_WAIT_EXHAUSTED',
+        }[scenario], 1);
+        if (scenario === 'retarget') assert.equal((await f.read()).verificationBaseRetry.scopeChanged, true);
         assert.equal(f.commands.some((command) => command.type === 'work_order.merge_pr'
           && command.payload.expectedHeadSha === SYNCED_HEAD), false);
         return;
@@ -1090,9 +1204,7 @@ test('host STALE_BASE rechecks overlap and stops after two newer-base redispatch
     assert.notEqual(reissued.requestId, command.requestId);
     base = nextBase;
   }
-  const saved = await f.read();
-  assert.equal(saved.mergeState, null);
-  assert.equal(saved.verificationBaseRetry.forceFull, true);
+  await assertTier1FailureIsTerminal(f, 'STALE_BASE', 0);
   assert.equal(f.commands.filter(({ type }) => type === 'work_order.merge_pr').length, 3);
 });
 

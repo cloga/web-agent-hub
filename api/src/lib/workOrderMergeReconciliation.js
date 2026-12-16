@@ -31,7 +31,7 @@ async function reconcileTier1Sync({ store, order, nowMs, send, hosts }) {
     const reader = createGitHubIssueReader(merge.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
     order = await reconcileTier1BranchUpdate({ store, order, reader, nowMs });
     if (order.mergeState?.status !== 'sync_ready') {
-      if (order.mergeState !== merge && !order.mergeState) await notifyMergeResult(order, send);
+      if (order.mergeState?.status === 'failed') await notifyMergeResult(order, send);
       return order;
     }
   }
@@ -49,7 +49,9 @@ async function reconcileTier1Sync({ store, order, nowMs, send, hosts }) {
   const result = await dispatchHostPrMerge({
     store, workOrder: order, hosts: hosts.filter((host) => host.hostId === ready.hostId), sendToUser, nowMs,
   });
-  if (result.workOrder && !result.workOrder.mergeState) await notifyMergeResult(result.workOrder, send);
+  if (result.workOrder && (!result.workOrder.mergeState || result.workOrder.mergeState.status === 'failed')) {
+    await notifyMergeResult(result.workOrder, send);
+  }
   return result.workOrder || order;
 }
 
