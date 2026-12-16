@@ -292,8 +292,11 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
           git.pushHealthReason = 'ssh_identity_unverified';
         }
       }
-      git.canGitPush = git.pushHealth !== 'blocked'
-        && (typeof git.canGitPush === 'boolean' ? git.canGitPush : git.pushHealth === 'ok');
+      if (git.pushHealth === 'blocked') git.canGitPush = false;
+      else if (typeof git.canGitPush !== 'boolean') {
+        if (git.pushHealth === 'ok') git.canGitPush = true;
+        else if (!preserveReportedGitCapabilities) git.canGitPush = false;
+      }
       const owner = /^([^/]+)\/[^/]+$/.exec(String(git.repo || ''))?.[1].toLowerCase();
       const binding = resolveGithubBindingForRepo(githubConfig, git.repo, git.remoteHost === 'github.com' ? hb.githubAuth : null);
       const profileReady = binding ? hb?.githubAuth?.cliAvailable === true && hb.githubAuth.profiles?.some((profile) =>
@@ -305,11 +308,16 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       const profileProbe = probes?.githubApi?.profiles?.[profileId] ?? probes?.githubApi;
       const failed = probes?.spawnPipe?.ok === false ? probes.spawnPipe
         : profileProbe?.ok === false ? profileProbe : null;
-      git.canCreatePr = controlPlane?.canCreatePr === true && Boolean(owner)
-        && git.remoteHost === 'github.com'
-        && profileReady && !failed
-        && (Boolean(binding) || ((!probes || ws.git.canCreatePr !== false)
-          && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner)));
+      // Only absent telemetry may fall back to the workspace report; never undo binding resolution.
+      const reportsPrReadiness = controlPlane?.canCreatePr !== undefined || controlPlane?.toolchains?.gh !== undefined;
+      if (!preserveReportedGitCapabilities || reportsPrReadiness || failed || !profileReady) {
+        const workspaceAllowsPr = ws.git.canCreatePr !== false || (!preserveReportedGitCapabilities && !probes);
+        git.canCreatePr = controlPlane?.canCreatePr === true && Boolean(owner)
+          && git.remoteHost === 'github.com'
+          && profileReady && !failed
+          && (Boolean(binding) || (workspaceAllowsPr
+            && controlPlane.ghPrOwners.some((login) => login.toLowerCase() === owner)));
+      }
       if (git.remoteHost === 'github.com' && git.pushTransport === 'https' && git.pushHealth !== 'blocked') {
         if (failed || !profileReady) {
           git.pushHealth = 'warning';
@@ -323,21 +331,9 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
         }
       }
       const reasons = (git.pushHealthReason || '').split('; ').filter((r) => r && r !== 'ssh_push_only_no_gh_pr');
-      if (githubSsh && git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
+      if (githubSsh && git.canGitPush && git.canCreatePr === false) reasons.push('ssh_push_only_no_gh_pr');
       if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
       else delete git.pushHealthReason;
-      if (preserveReportedGitCapabilities) {
-        // Dequeue distinguishes explicit capability failures from display defaults for legacy hosts.
-        if (ws.git.canGitPush === false) git.canGitPush = false;
-        if (ws.git.canGitPush === undefined && !(git.pushTransport === 'ssh' && git.sshIdentityVerified !== true)) {
-          delete git.canGitPush;
-        }
-        if (ws.git.canCreatePr === false || failed || !profileReady) git.canCreatePr = false;
-        else if (controlPlane?.canCreatePr === undefined) {
-          if (ws.git.canCreatePr === true) git.canCreatePr = true;
-          else delete git.canCreatePr;
-        }
-      }
       return { ...ws, git };
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';

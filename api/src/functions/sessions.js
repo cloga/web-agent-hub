@@ -13,6 +13,7 @@ const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { redact, recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { observePostDeployCanary } = require('../lib/postDeployCanary');
 const { app } = require('@azure/functions');
@@ -73,7 +74,7 @@ const {
   resolveDerivedRoleReasoningEffort,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
-const { mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
+const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const {
   VERIFIER_ROLE,
   verifiedPremergePr,
@@ -7369,6 +7370,15 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
 }
 
+function queuedDequeueBasis(order) {
+  const { dependsOn, conflictScope, conflictPaths, queuedDispatchSpec, configSnapshot, targetHostIds } = order;
+  return [
+    dependsOn, conflictScope, conflictPaths, queuedDispatchSpec, targetHostIds,
+    configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
+    order.projectRepo, order.createdBy?.memberId,
+  ];
+}
+
 async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   nowMs = Date.now(), hostMap = null, nodeMap = null, prReader = null,
 } = {}) {
@@ -7376,6 +7386,9 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   if (!wo || wo.status !== 'queued_blocked' || wo.stoppedAt || wo.verificationStatus === 'stopped') {
     return { changed: false, state: 'skipped' };
   }
+  const basis = queuedDequeueBasis(wo);
+  const canApplyEvaluation = (latest) => latest?.status === 'queued_blocked' && !latest.stoppedAt
+    && latest.verificationStatus !== 'stopped' && isDeepStrictEqual(basis, queuedDequeueBasis(latest));
   const roomOrders = typeof store.listWorkOrders === 'function' ? await store.listWorkOrders(roomId, 200) : [wo];
   const resolvedPrReader = prReader || (async (depRepo, prNumber) => {
     const reader = createGitHubIssueReader(depRepo);
@@ -7390,15 +7403,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const prev = wo.dependencyState || {};
     const changed = prev.status !== depEval.state || prev.reason !== (depEval.reason || '');
     if (changed) {
-      const { workOrder: updated } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-        if (!latest || latest.status !== 'queued_blocked' || latest.stoppedAt) return { abort: true };
+      const { workOrder: updated, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+        if (!canApplyEvaluation(latest) || latest.dequeueLease?.expiresAt > nowMs) return { abort: true };
         return {
           patch: {
             dependencyState: { status: depEval.state, blockers: depEval.blockers, reason: depEval.reason || '', checkedAt: nowIso },
             updatedAt: nowIso,
           },
+          result: true,
         };
       });
+      if (!result) return { changed: false, state: 'queue_changed' };
       if (updated) {
         await sendToGroup({
           group: sessionGroup(roomId),
@@ -7413,14 +7428,15 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const leaseToken = `dq_${crypto.randomUUID().slice(0, 12)}`;
   const leaseExpiresAt = nowMs + DEQUEUE_LEASE_MS;
   const leased = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-    if (!latest || latest.status !== 'queued_blocked' || latest.stoppedAt) return { abort: true, result: null };
-    if (latest.dequeueLease?.expiresAt && latest.dequeueLease.expiresAt > nowMs) return { abort: true, result: null };
+    if (!canApplyEvaluation(latest)) return { abort: true, result: 'queue_changed' };
+    if (latest.dequeueLease?.expiresAt > nowMs) return { abort: true, result: 'lease_busy' };
     return {
       patch: { dequeueLease: { token: leaseToken, expiresAt: leaseExpiresAt } },
-      result: latest,
+      result: true,
     };
   });
-  if (!leased.result) return { changed: false, state: 'lease_busy' };
+  if (leased.result !== true) return { changed: false, state: leased.result || 'queue_changed' };
+  const canCommitRoute = (latest) => latest?.dequeueLease?.token === leaseToken && canApplyEvaluation(latest);
 
   const spec = wo.queuedDispatchSpec || {};
   let committed = false;
@@ -7435,17 +7451,19 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
     const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
     const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
+    const isWriteTask = execMode !== 'readonly';
+    const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
     const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
       ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.workspaceId || '',
-      targetRepo, isWriteTask: execMode !== 'readonly', nowMs,
-      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, null, {
+      targetRepo, isWriteTask, nowMs,
+      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
         preserveReportedGitCapabilities: true,
       }),
     });
 
     if (!chosen) {
       const waiting = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-        if (!latest || latest.dequeueLease?.token !== leaseToken) return { abort: true };
+        if (!canCommitRoute(latest)) return { abort: true };
         return {
           patch: {
             dequeueLease: null,
@@ -7530,10 +7548,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     };
 
     const promoted = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-      if (!latest || latest.status !== 'queued_blocked' || latest.stoppedAt
-        || latest.dequeueLease?.token !== leaseToken) {
-        return { abort: true, result: null };
-      }
+      if (!canCommitRoute(latest)) return { abort: true, result: null };
       return {
         patch: {
           status: 'running',

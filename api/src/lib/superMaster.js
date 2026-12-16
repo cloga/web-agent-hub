@@ -905,6 +905,8 @@ function normalizeControlPlaneTelemetry(raw) {
   } else if (/^auth:/.test(telemetry.toolchains?.gh || '')) {
     telemetry.ghPrOwners = [telemetry.toolchains.gh.slice(5)];
     telemetry.canCreatePr = raw.canCreatePr !== false;
+  } else if (raw.canCreatePr === false) {
+    telemetry.canCreatePr = false;
   }
   if (telemetry.canCreatePr && (probes?.spawnPipe?.ok === false || probes?.githubApi?.ok === false)) {
     telemetry.canCreatePr = false;

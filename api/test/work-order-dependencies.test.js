@@ -433,6 +433,93 @@ test('dequeue reroutes GitHub-auth warnings to a capable workspace without carry
   assert.equal((await store.listPendingTurns('worker-legacy')).length, 0);
 });
 
+test('owner dequeue uses the authenticated cloud binding instead of stale default GitHub readiness', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const projectRepo = { repo: 'example/project' };
+  await store.saveGithubConfig('owner', { bindings: { 'example/project': { profileId: 'bound' } } });
+  const getConfig = t.mock.method(store, 'getGithubConfig');
+  const createSession = store.createSession.bind(store);
+  t.mock.method(store, 'createSession', async (session) => {
+    assert.deepEqual(getConfig.mock.calls.map((call) => call.arguments), [['owner']]);
+    return createSession(session);
+  });
+  await store.upsertHost({
+    hostId: 'worker-a',
+    githubAuth: { cliAvailable: true, profiles: [{ profileId: 'bound', status: 'authenticated', login: 'example', host: 'github.com' }] },
+    controlPlane: { ghPrOwners: ['example'], canCreatePr: true, toolchains: { gh: 'unauth' }, probes: {
+      githubApi: { ok: true, profiles: { default: { ok: false, reason: 'github_auth_required' }, bound: { ok: true } } },
+    } },
+    workspaceTree: [{ workspaceId: 'ws_repo', path: '/workspace/bound', git: {
+      repo: projectRepo.repo, remoteHost: 'github.com', pushTransport: 'https', pushHealth: 'warning',
+      pushHealthReason: 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻',
+      canGitPush: false, canCreatePr: false, githubProfileReady: false,
+    } }],
+  });
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_bound_profile', status: 'queued_blocked', createdBy: { memberId: 'owner' },
+    queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo },
+  });
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_bound_profile');
+  assert.equal(promoted.state, 'dispatched');
+  assert.equal(promoted.hostId, 'worker-a');
+  const { matchedGit } = promoted.workOrder.configSnapshot.nodes['worker-a'];
+  assert.deepEqual([matchedGit.pushHealth, matchedGit.canGitPush, matchedGit.canCreatePr], ['ok', true, true]);
+  assert.equal(matchedGit.githubProfileId, undefined);
+  const pending = await store.listPendingTurns('worker-a');
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].envelope.payload.githubContext, { repo: projectRepo.repo, profileId: 'bound' });
+});
+
+test('dependency edits during asynchronous dequeue invalidate both pre-lease and leased routing decisions', { timeout: 5000 }, async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const projectRepo = { repo: 'example/project' };
+  const runningId = 'wo_still_running';
+  await store.createWorkOrder(roomId, {
+    workOrderId: runningId, status: 'running', configSnapshot: { projectRepo }, nodes: {},
+  });
+  for (const phase of ['pr_read', 'binding_read', 'no_healthy_host']) {
+    const workOrderId = `wo_race_${phase}`;
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const read = async () => { entered.resolve(); await resume.promise; };
+    const getConfig = phase !== 'pr_read' ? t.mock.method(store, 'getGithubConfig', read) : null;
+    if (phase === 'no_healthy_host') await store.upsertHost({ hostId: 'worker-a', draining: true });
+    await store.createWorkOrder(roomId, {
+      workOrderId, status: 'queued_blocked', createdBy: { memberId: 'owner' },
+      queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo },
+      configSnapshot: { projectRepo },
+      targetHostIds: ['worker-a'],
+      dependsOn: phase === 'pr_read' ? [{ kind: 'pr_merged', repo: projectRepo.repo, prNumber: 1 }] : [],
+    });
+    const promotion = sessions.promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
+      prReader: async () => { await read(); return { merged: true }; },
+    });
+    try {
+      const phaseReached = await Promise.race([entered.promise.then(() => true), promotion.then(() => false)]);
+      assert.equal(phaseReached, true, `${phase} must be part of the dequeue attempt`);
+      const edit = await sessions.handleUpdateWorkOrderDependencies(makeReq({
+        params: { sessionId: roomId, workOrderId },
+        headers: { cookie: ownerCookie() },
+        body: { dependsOn: [runningId] },
+      }));
+      assert.equal(edit.status, 200);
+    } finally {
+      resume.resolve();
+      getConfig?.mock.restore();
+    }
+    const result = await promotion;
+    assert.equal(result.changed, false, phase);
+    const stored = await store.getWorkOrder(roomId, workOrderId);
+    assert.equal(stored.status, 'queued_blocked');
+    assert.ok(!stored.dequeueLease);
+    assert.equal(stored.configSnapshot.dequeueRouting, undefined);
+    assert.match(stored.dependencyState.reason, new RegExp(runningId));
+    assert.equal((await store.listPendingTurns('worker-a')).length, 0);
+  }
+});
+
 test('Group dequeue waits rather than using a hidden, forbidden, or out-of-room route and retries on recovery', async (t) => {
   const { store } = await createDependencyFixture(t);
   const previousMembers = process.env.HUB_MEMBERS_JSON;
@@ -440,6 +527,7 @@ test('Group dequeue waits rather than using a hidden, forbidden, or out-of-room 
     ...JSON.parse(previousMembers), { memberId: 'guest', role: 'family', allowedHosts: ['*'] },
   ]);
   t.after(() => { process.env.HUB_MEMBERS_JSON = previousMembers; });
+  const getConfig = t.mock.method(store, 'getGithubConfig');
   const roomId = 'group_dequeue_acl';
   const projectRepo = { repo: 'example/project' };
   await store.createSession({
@@ -488,4 +576,5 @@ test('Group dequeue waits rather than using a hidden, forbidden, or out-of-room 
   const [pending] = await store.listPendingTurns('hidden');
   assert.equal(pending.envelope.payload.workspacePath, '/workspace/visible');
   assert.equal(pending.envelope.payload.model, 'model-a');
+  assert.equal(getConfig.mock.callCount(), 0, 'non-owners must not load GitHub bindings');
 });
