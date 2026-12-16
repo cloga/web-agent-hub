@@ -35,6 +35,7 @@ const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifi
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
+const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -100,21 +101,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
 
   if (supportsCas) {
     table.submitTransaction = async (actions) => {
-      for (const [kind, entry, mode, condition] of actions) {
-        assert.equal(entry.partitionKey, actions[0][1].partitionKey);
-        const current = rows.get(keyOf(entry.partitionKey, entry.rowKey));
-        if (kind === 'create') {
-          if (current) throw makeError(409);
-        } else {
-          assert.equal(kind, 'update');
-          assert.equal(mode, 'Replace');
-          if (!current) throw makeError(404);
-          if (current.etag !== condition.etag) throw makeError(412);
-        }
-      }
-      for (const [, entry] of actions) {
-        rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) });
-      }
+      applyTableActions(rows, actions, keyOf,
+        (entry) => rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) }));
     };
     table.createEntity = async (entity) => {
       const key = keyOf(entity.partitionKey, entity.rowKey);
@@ -166,7 +154,7 @@ function createAzureStore({ hostsSupportsCas = true } = {}) {
   store.authTable = createMockTableClient().table;
   store.hostsTable = createMockTableClient({ supportsCas: hostsSupportsCas }).table;
   store.sessionsTable = createMockTableClient({ supportsCas: true }).table;
-  store.messagesTable = createMockTableClient({ supportsCas: true }).table;
+  store.messagesTable = indexedTable().table;
   store.blobContainer = createMockBlobContainer();
   return store;
 }
@@ -204,9 +192,15 @@ test('restart receipt is annotated in place on both stores, including after a du
       let warnings;
       if (failFirstAnnotation) {
         warnings = t.mock.method(console, 'warn', () => {});
-        t.mock.method(store.messagesTable, 'updateEntity', async () => {
-          throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
-        }, { times: 1 });
+        const publish = store.messagesTable.submitTransaction.bind(store.messagesTable);
+        let failed = false;
+        t.mock.method(store.messagesTable, 'submitTransaction', async (actions, options) => {
+          if (!failed && actions.some(([, row]) => row.recoveryMetaJson)) {
+            failed = true;
+            throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+          }
+          return publish(actions, options);
+        });
       }
       assert.equal((await append(body)).status, 201);
       if (failFirstAnnotation) {
@@ -228,9 +222,11 @@ test('restart receipt is annotated in place on both stores, including after a du
       assert.equal(receipt.content, body.content);
       assert.equal(receipt.recoveryMeta.reason, 'worker_restart_auto_retry');
       assert.deepEqual(await store.getMessage(sessionId, messageId, { createdAt: receipt.createdAt }), receipt);
+      assert.equal(await store.getMessage(sessionId, messageId, { createdAt: '2020-01-01T00:00:00.000Z' }), null);
       const page = await store.listMessagePage(sessionId);
       assert.equal(page.totalCount, 2);
       assert.deepEqual(page.messages.filter((entry) => entry.messageId === messageId), [receipt]);
+      assert.deepEqual((await store.listMessagePage(sessionId, { after: page.messages[0].messageId })).messages, [receipt]);
       if (store instanceof AzureStorageStore) {
         const blobs = [];
         for await (const blob of store.blobContainer.listBlobsFlat({ prefix: `messages/${sessionId}/${messageId}` })) blobs.push(blob.name);

@@ -68,6 +68,11 @@ function failureReferenceTime(order) {
   return validTimes([order.failureReferenceAt, order.updatedAt, order.createdAt])[0] ?? NaN;
 }
 
+function workOrderStaleAfter(order) {
+  return FAILURE_STATUSES.has(order.status) && !order.escalationMeta && !hasHumanBoundary(order)
+    ? failureReferenceTime(order) + DAY_MS : NaN;
+}
+
 function classifyWorkOrder(order) {
   const status = String(order.status || 'queued').toLowerCase();
   const verification = order.verificationStatus;
@@ -304,8 +309,7 @@ function createWorkOrderInboxProjector(orders) {
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
-      } else if (FAILURE_STATUSES.has(raw.status) && !raw.escalationMeta
-        && !hasHumanBoundary(raw) && Number(now) - failureReferenceTime(raw) > DAY_MS) result.autoArchivedReason = 'stale';
+      } else if (Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
     }
     result.bucket = classifyWorkOrder(result, now);
     result.decisionAbandonEligible = isDecisionAbandonEligible(result);
@@ -545,5 +549,5 @@ module.exports = {
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, hasConfirmedMerge, inboxRepo,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
-  failureReferenceTime, normalizeReleaseStatus,
+  failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 };

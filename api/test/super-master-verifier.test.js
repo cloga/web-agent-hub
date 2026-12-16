@@ -3881,17 +3881,17 @@ test('durable escalation alert intent retries append and broadcast failures with
   }
 });
 
+const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
+
 test('real sender HTTP failure retains the alert outbox and Azure retry uses one stable row', async (t) => {
   const f = await fixture(t);
   const { sendToGroup } = require('../src/lib/webPubSub');
-  const rows = new Map();
+  const { table, rows } = indexedTable();
   const azure = Object.create(storeModule.AzureStorageStore.prototype);
   azure._ensureInit = async () => {};
   azure.getSession = f.store.getSession.bind(f.store);
   azure.mutateSession = f.store.mutateSession.bind(f.store);
-  azure.messagesTable = {
-    async upsertEntity(entity) { rows.set(`${entity.partitionKey}:${entity.rowKey}`, structuredClone(entity)); },
-  };
+  azure.messagesTable = table;
   const append = f.store.appendMessage.bind(f.store);
   t.mock.method(f.store, 'appendMessage', (sessionId, message) => message.dispatchMeta?.priority === 'high'
     ? azure.appendMessage(sessionId, message) : append(sessionId, message));
@@ -3912,15 +3912,14 @@ test('real sender HTTP failure retains the alert outbox and Azure retry uses one
   const pending = await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId);
   assert.equal(pending.verificationAlertPending, true);
   assert.equal(pending.verificationAlertDeliveredAt, undefined);
-  assert.equal(rows.size, 1);
-  const firstKey = [...rows.keys()][0];
+  const firstKeys = [...rows.keys()];
+  assert.equal(firstKeys.length, 4, 'one logical message has two covering rows, one cursor and one session counter');
   transportHealthy = true;
   await Promise.all([
     verifier.notifyVerificationEscalation(f.store, pending, sendToGroup),
     verifier.notifyVerificationEscalation(f.store, pending, sendToGroup),
   ]);
-  assert.equal(rows.size, 1, 'Azure upserts must target the same timestamp + message ID even when lookups race');
-  assert.equal([...rows.keys()][0], firstKey);
+  assert.deepEqual([...rows.keys()], firstKeys, 'retry does not add another logical message');
   assert.equal(calls, 2, 'Only one concurrent claimant may retry the failed human alert');
   assert.equal((await f.store.getWorkOrder(pending.roomId, pending.workOrderId)).verificationAlertPending, false);
 });
@@ -4448,7 +4447,7 @@ function azureWorkOrderFixture() {
   const tableRows = new Map(), blobs = new Map(), writes = [], uploads = [], deleted = [];
   const store = Object.create(storeModule.AzureStorageStore.prototype);
   store._ensureInit = async () => {};
-  const save = async (entity, _mode, options) => {
+  const save = (entity, _mode, options) => {
     const key = `${entity.partitionKey}:${entity.rowKey}`;
     if (options?.etag) assert.equal(options.etag, tableRows.get(key)?.etag, 'CAS must use the latest committed ETag');
     writes.push(structuredClone(entity));
@@ -4456,6 +4455,9 @@ function azureWorkOrderFixture() {
   };
   store.sessionsTable = {
     upsertEntity: save, updateEntity: save,
+    async submitTransaction(actions) {
+      applyTableActions(tableRows, actions, (pk, rk) => `${pk}:${rk}`, save);
+    },
     async createEntity(entity) {
       if (tableRows.has(`${entity.partitionKey}:${entity.rowKey}`)) {
         throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
@@ -4467,8 +4469,11 @@ function azureWorkOrderFixture() {
       if (!row) throw Object.assign(new Error('NotFound'), { statusCode: 404 });
       return structuredClone(row);
     },
-    async *listEntities() {
-      for (const row of tableRows.values()) yield structuredClone(row);
+    async *listEntities({ queryOptions }) {
+      const pk = /PartitionKey eq '([^']+)'/.exec(queryOptions.filter)[1];
+      for (const row of tableRows.values()) {
+        if (row.partitionKey === pk && row.rowKey >= '-') yield structuredClone(row);
+      }
     },
   };
   store.blobContainer = {
@@ -4490,7 +4495,7 @@ function azureWorkOrderFixture() {
       };
     },
   };
-  return { store, tableRows, blobs, writes, uploads, deleted, save };
+  return { store, tableRows, blobs, writes, uploads, deleted };
 }
 
 function largeAuditOrder() {
@@ -4507,7 +4512,7 @@ test('Azure full audit overflow roundtrips through Blob on create, point read, l
   const { store, blobs, tableRows } = azureWorkOrderFixture();
   const initial = largeAuditOrder();
   const created = await store.createWorkOrder(initial.roomId, initial);
-  const originalKey = tableRows.values().next().value.payloadBlobKey;
+  const originalKey = tableRows.get(`wo_${initial.roomId}:${initial.workOrderId}`).payloadBlobKey;
   assert.ok(originalKey && blobs.has(originalKey), 'The complete audit exceeds table chunk capacity and must be offloaded');
   assert.deepEqual(created.verificationHistory, initial.verificationHistory);
   assert.deepEqual(await store.getWorkOrder(initial.roomId, initial.workOrderId), created);
@@ -4525,7 +4530,7 @@ test('Azure full audit overflow roundtrips through Blob on create, point read, l
 });
 
 test('Azure ETag retry deletes only its conflicting Blob candidate and preserves concurrent winning audit history', async (t) => {
-  const { store, tableRows, blobs, uploads, deleted, save } = azureWorkOrderFixture();
+  const { store, tableRows, blobs, uploads, deleted } = azureWorkOrderFixture();
   const initial = largeAuditOrder();
   await store.createWorkOrder(initial.roomId, initial);
   const rowKey = `wo_${initial.roomId}:${initial.workOrderId}`;
@@ -4534,10 +4539,11 @@ test('Azure ETag retry deletes only its conflicting Blob candidate and preserves
   const concurrentDecision = { verdict: 'rejected', evidence: `Concurrent verification evidence ${'w'.repeat(2000)}` };
   const requestedDecision = { verdict: 'verified', evidence: 'Preserve the concurrent verification evidence on retry.' };
   let conflict = true, conflictingKey, winningKey, winningBytes, mutatorCalls = 0;
-  t.mock.method(store.sessionsTable, 'updateEntity', async (entity, mode, options) => {
+  const submit = store.sessionsTable.submitTransaction.bind(store.sessionsTable);
+  t.mock.method(store.sessionsTable, 'submitTransaction', async (actions) => {
     if (conflict) {
       conflict = false;
-      conflictingKey = entity.payloadBlobKey;
+      conflictingKey = actions.find(([, entity]) => entity.rowKey === initial.workOrderId)[1].payloadBlobKey;
       await store.mutateWorkOrder(initial.roomId, initial.workOrderId, (latest) => ({
         patch: { verificationHistory: [...latest.verificationHistory, concurrentDecision] },
       }));
@@ -4545,7 +4551,7 @@ test('Azure ETag retry deletes only its conflicting Blob candidate and preserves
       winningBytes = Buffer.from(blobs.get(winningKey));
       throw Object.assign(new Error('Injected ETag conflict after a concurrent audit commit'), { statusCode: 412 });
     }
-    return save(entity, mode, options);
+    return submit(actions);
   });
   const { workOrder: updated } = await store.mutateWorkOrder(initial.roomId, initial.workOrderId, (latest) => {
     mutatorCalls++;
@@ -4566,14 +4572,15 @@ test('Azure ETag retry deletes only its conflicting Blob candidate and preserves
 });
 
 test('Azure ambiguous update error after server commit preserves its referenced Blob and surfaces the original error', async (t) => {
-  const { store, tableRows, blobs, deleted, save } = azureWorkOrderFixture();
+  const { store, tableRows, blobs, deleted } = azureWorkOrderFixture();
   const initial = largeAuditOrder();
   await store.createWorkOrder(initial.roomId, initial);
   const rowKey = `wo_${initial.roomId}:${initial.workOrderId}`;
   const initialKey = tableRows.get(rowKey).payloadBlobKey;
   const ambiguous = Object.assign(new Error('Injected ambiguous response after committed audit update'), { statusCode: 503 });
-  t.mock.method(store.sessionsTable, 'updateEntity', async (...args) => {
-    await save(...args);
+  const submit = store.sessionsTable.submitTransaction.bind(store.sessionsTable);
+  t.mock.method(store.sessionsTable, 'submitTransaction', async (...args) => {
+    await submit(...args);
     throw ambiguous;
   });
   const note = `Committed verification evidence ${'c'.repeat(2000)}`;

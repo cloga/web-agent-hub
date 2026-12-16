@@ -4,55 +4,26 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore, AzureStorageStore, pendingTurnDigest } = require('../src/lib/store');
 const { createQueueService } = require('../src/lib/sessionQueue');
+const { indexedTable } = require('./helpers/indexed-table');
 
 function azureFixture() {
   const store = Object.create(AzureStorageStore.prototype);
   store._ensureInit = async () => {};
-  const rows = new Map();
+  const { table, rows } = indexedTable();
   const blobs = new Map();
   const blobTimes = new Map();
-  let version = 0;
   let conflicts = 0;
-  const key = (pk, rk) => `${pk}|${rk}`;
-  const table = {
-    async createEntity(entity) {
-      const id = key(entity.partitionKey, entity.rowKey);
-      if (rows.has(id)) throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
-      rows.set(id, { ...structuredClone(entity), etag: String(++version) });
-    },
-    async getEntity(pk, rk) {
-      const row = rows.get(key(pk, rk));
-      if (!row) throw Object.assign(new Error('ResourceNotFound'), { statusCode: 404 });
-      return structuredClone(row);
-    },
-    async upsertEntity(entity) {
-      rows.set(key(entity.partitionKey, entity.rowKey), { ...structuredClone(entity), etag: String(++version) });
-    },
-    async updateEntity(entity, mode, options) {
-      assert.equal(mode, 'Replace');
-      const id = key(entity.partitionKey, entity.rowKey);
-      if (rows.get(id)?.etag !== options.etag) {
-        conflicts++;
-        throw Object.assign(new Error('UpdateConditionNotSatisfied'), { statusCode: 412 });
-      }
+  const transaction = table.submitTransaction;
+  table.submitTransaction = async (actions) => {
+    for (const [, entity] of actions) {
       if (typeof entity.payloadJson === 'string') {
-        assert.ok(entity.payloadJson.length < 32768, 'session Table property stays below 64KiB UTF-16');
+        assert.ok(entity.payloadJson.length < 32768, 'Table property stays below 64KiB UTF-16');
       }
-      rows.set(id, { ...structuredClone(entity), etag: String(++version) });
-    },
-    async deleteEntity(pk, rk) { rows.delete(key(pk, rk)); },
-    async *listEntities({ queryOptions }) {
-      const filter = String(queryOptions?.filter || '');
-      const eqMatch = filter.match(/PartitionKey eq '([^']+)'/);
-      const geMatch = filter.match(/PartitionKey ge '([^']+)'/);
-      const ltMatch = filter.match(/PartitionKey lt '([^']+)'/);
-      for (const entity of rows.values()) {
-        if (eqMatch && entity.partitionKey !== eqMatch[1]) continue;
-        if (geMatch && entity.partitionKey < geMatch[1]) continue;
-        if (ltMatch && entity.partitionKey >= ltMatch[1]) continue;
-        yield structuredClone(entity);
-      }
-    },
+    }
+    try { await transaction(actions); } catch (error) {
+      if (error.statusCode === 412) conflicts++;
+      throw error;
+    }
   };
   store.sessionsTable = table;
   store.messagesTable = table;
@@ -86,7 +57,8 @@ test('Azure insert-only terminal receipts return the winning payload to concurre
     store.appendMessage('exec', { ...receipt, executionError }, { insertOnly: true })));
   assert.deepEqual(outputs[0], outputs[1]);
   assert.deepEqual(await store.getInsertedMessage('exec', receipt.messageId), outputs[0]);
-  assert.equal([...rows.values()].filter((row) => row.messageId === 'm_receipt').length, 1);
+  assert.equal([...rows.values()].filter((row) => row.messageId === 'm_receipt').length, 2, 'one covering row per direction');
+  assert.equal((await store.listMessagePage('exec')).messages.length, 1);
   assert.equal(blobs.size, 1);
   blobs.clear();
   await assert.rejects(store.getInsertedMessage('exec', receipt.messageId), /referenced payload Blob exists/);
@@ -95,10 +67,12 @@ test('Azure insert-only terminal receipts return the winning payload to concurre
 test('Azure insert-only receipt keeps its blob when a committed create returns a retry conflict', async (t) => {
   const { store, blobs } = azureFixture();
   await store.createSession({ sessionId: 'exec', hostId: 'host', memberId: 'owner' });
-  const create = store.messagesTable.createEntity.bind(store.messagesTable);
-  t.mock.method(store.messagesTable, 'createEntity', async (entity) => {
-    await create(entity);
-    if (entity.messageId === 'm_receipt') throw Object.assign(new Error('Retry conflict'), { statusCode: 409 });
+  const submit = store.messagesTable.submitTransaction.bind(store.messagesTable);
+  t.mock.method(store.messagesTable, 'submitTransaction', async (actions) => {
+    await submit(actions);
+    if (actions.some(([, entity]) => entity.messageId === 'm_receipt')) {
+      throw Object.assign(new Error('Retry conflict'), { statusCode: 409 });
+    }
   });
   const message = { messageId: 'm_receipt', turnId: 'turn', role: 'system', status: 'failed', content: 'a'.repeat(350000) };
   const saved = await store.appendMessage('exec', message, { insertOnly: true });

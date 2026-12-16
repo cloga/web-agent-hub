@@ -2160,7 +2160,7 @@ test('bounded ask stable polling performs no Azure writes and recovers final not
     async getEntity(partitionKey, rowKey) {
       pointReads++;
       assert.equal(partitionKey, session.sessionId);
-      assert.equal(rowKey, `${latest.createdAt.replace(/\D/g, '')}_smrun_${runId}`.slice(0, 82));
+      assert.equal(rowKey, `!m1ismrun_${runId}`.slice(0, 68));
       throw Object.assign(new Error('Synthetic message-store outage'), { statusCode: 503 });
     },
   };
