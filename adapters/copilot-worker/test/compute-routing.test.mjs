@@ -97,7 +97,7 @@ function fixture(t, { alternateGrant = true, protocolVersion = 4, onSend, onOpen
         abort: async () => {}, disconnect: async () => {},
         async sendAndWait() {
           calls.push(['send', { sid, account, opts }]);
-          await onSend?.({ account, emit, opts });
+          if (await onSend?.({ account, emit, opts }) === false) return;
           emit('assistant.message_delta', { deltaContent: 'ok' });
           emit('session.idle', {});
         },
@@ -265,6 +265,19 @@ for (const [status, errorType] of [[429, 'rate_limit'], [402, 'quota'], [401, 'a
     assert.ok(events('models').filter(({ selectionId }) => selectionId === 'selector-a').length > 1);
   });
 }
+
+test('a structured session.error survives the SDK event-only completion path', async (t) => {
+  const { runner, turn, events } = fixture(t, {
+    onSend: ({ account, emit }) => {
+      if (account !== 'a') return;
+      emit('session.error', { statusCode: 402, errorType: 'quota', message: 'synthetic quota decline' });
+      return false;
+    },
+  });
+  await runner.startComputeCatalog();
+  assert.equal((await turn(choice())).text, 'ok');
+  assert.deepEqual(events('send').map(({ account }) => account), ['a', 'b']);
+});
 
 test('never retries locked, incompatible, unauthorized, MCP, or side-effecting attempts; stops at one retry', async (t) => {
   for (const [label, { selection, onSend, alternateGrant, expected }] of Object.entries({
