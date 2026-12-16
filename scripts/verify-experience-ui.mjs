@@ -80,7 +80,9 @@ export async function verifyExperienceUi(evaluate, viewport) {
       } });
       updateLiveSingleStreamRowInPlace();
       check(list.firstElementChild.value === 920 && list.lastElementChild.value === 999, 'snapshot keeps absolute ordinals');
-      check(scrolled > 0 && list.scrollTop === scrolled, 'changed trace preserves the reader scroll position');
+      const maxScroll = list.scrollHeight - list.clientHeight;
+      check(scrolled > 0 && maxScroll > 0 && list.scrollTop === Math.min(scrolled, maxScroll),
+        'changed trace preserves the reader scroll position within the new scroll range');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.setAttribute('data-theme', theme);
         const host = { ...state.hosts[0], updateAvailable: true, recommendedVersion: '0.2.53',
