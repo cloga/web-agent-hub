@@ -63,6 +63,12 @@ function driftGitHub(url, { pull, liveBaseSha = pull.base.sha, refSha = liveBase
   if (path.endsWith(`/git/ref/heads/${pull.base.ref}`)) {
     return Response.json(branchRef(refSha, pull.base.ref));
   }
+  if (path.endsWith(`${liveBaseSha}...${liveBaseSha}`)) {
+    return Response.json({
+      status: 'identical', behind_by: 0, total_commits: 0, commits: [],
+      merge_base_commit: { sha: liveBaseSha }, files: [],
+    });
+  }
   if (path.endsWith(`${oldBaseSha}...${liveBaseSha}`) || path.endsWith(`${SHA_B}...${liveBaseSha}`)) {
     const comparedBase = path.split('/').at(-1).split('...')[0];
     return Response.json({
@@ -631,12 +637,13 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   assert.equal(fetch.mock.callCount(), 1);
 });
 
-test('overlapping live base drift queues a full review even when the PR base SHA has not refreshed', async (t) => {
+for (const preexisting of [false, true]) test(`overlapping ${preexisting ? 'pre-existing' : 'live'} base drift queues a full review`, async (t) => {
   const store = new storeModule.MemoryStore();
+  const reviewBase = preexisting ? { ...REVIEW_BASE, sha: MERGE_SHA } : REVIEW_BASE;
   const workOrder = makeUnifiedOrder({
-    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
+    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase },
     verificationHistory: [{
-      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: reviewBase,
       verificationRunId: 'sm_verify_wo_unified_1_r1',
     }],
     mergeState: { status: 'merge_eligible' },
@@ -672,7 +679,7 @@ test('disjoint live base drift supersedes a stale PR base SHA without rewriting 
   const pull = openReviewedPull();
   t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, { pull, liveBaseSha: MERGE_SHA }));
   const result = await verifier.dispatchHostPrMerge({
-    store, workOrder, hosts: [makeCapableHost('host-a')],
+    store, workOrder, hosts: [makeMergeHost('host-a')],
     sendToUser: async () => ({ sent: true }),
   });
   assert.equal(result.dispatched, true);
@@ -839,7 +846,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
 });
 
 async function dispatchedMerge(t, {
-  adapterType = 'copilot-cli', riskTier = 'L2', transport = 202, advancedBase = false, alternates = [],
+  adapterType = 'copilot-cli', riskTier = 'L2', transport = 202, advancedBase = false, alternates = [], reviewBase = REVIEW_BASE,
 } = {}) {
   configureMergeOwner(t);
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
@@ -856,10 +863,10 @@ async function dispatchedMerge(t, {
   });
   order.deliveryEvidence.live_e2e = { track: 'api_live' };
   order.verificationPrecheck = {
-    ...verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() }), reviewBase: REVIEW_BASE,
+    ...verifier.runStage1DeterministicPrecheck(order, { githubVerification: githubVerification() }), reviewBase,
   };
   order.verificationHistory.push({
-    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
+    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: reviewBase,
     at, verificationRunId: order.verificationRunId,
   });
   const { roomId, workOrderId } = order;
@@ -916,9 +923,17 @@ async function dispatchedMerge(t, {
 }
 
 test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsafe receipts never merge', async (t) => {
-  for (const scenario of ['clean', 'unexpected parents', 'unexpected tree', 'conflict', 'retarget', 'CI timeout', 'L3']) {
+  for (const scenario of [
+    'clean', 'pre-existing BEHIND', 'PR read retry', 'drift read retry', 'proof read retry', 'PR read timeout',
+    'unexpected parents', 'unexpected tree', 'conflict', 'retarget', 'CI timeout', 'L3',
+  ]) {
     await t.test(scenario, async (t) => {
-      const f = await dispatchedMerge(t, { advancedBase: true, riskTier: scenario === 'L3' ? 'L3' : 'L2' });
+      const preexisting = scenario === 'pre-existing BEHIND';
+      const outage = scenario.includes('read');
+      const f = await dispatchedMerge(t, {
+        advancedBase: true, riskTier: scenario === 'L3' ? 'L3' : 'L2',
+        reviewBase: preexisting ? { ...REVIEW_BASE, sha: ADVANCED_BASE } : REVIEW_BASE,
+      });
       const { executeHostPrMerge } = await import('../../adapters/shared/premerge.mjs');
       const first = f.commands[0].payload;
       assert.equal(first.allowTier1BranchSync, scenario === 'L3' ? undefined : true);
@@ -954,12 +969,19 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       }
       assert.equal(receipt.code, 'BRANCH_UPDATED_CLEAN');
       assert.equal((await f.read()).headSha, SHA_A);
-      assert.equal((await f.read()).mergeState.status, 'waiting_sync_ci');
-      let ciGreen = false;
+      const waiting = (await f.read()).mergeState;
+      assert.equal(waiting.status, 'waiting_sync_ci');
+      let ciGreen = outage;
+      let unavailable = outage;
       const pull = { ...f.open, head: { sha: SYNCED_HEAD },
         base: { ...f.open.base, ref: scenario === 'retarget' ? 'release' : 'main' } };
       f.observe = (_options, url) => {
         const path = new URL(url).pathname;
+        if (unavailable && (
+          (scenario.startsWith('PR') && path.endsWith('/pulls/145'))
+          || (scenario.startsWith('drift') && path.endsWith(`/compare/${SHA_B}...${ADVANCED_BASE}`))
+          || (scenario.startsWith('proof') && path.endsWith(`/git/commits/${SYNCED_HEAD}`))
+        )) return new Response(null, { status: 503 });
         if (path.includes('/actions/workflows/')) {
           const run = { id: 1, check_suite_id: 2, path: '.github/workflows/ci.yml', event: 'pull_request',
             head_sha: SYNCED_HEAD, status: ciGreen ? 'completed' : 'queued', conclusion: ciGreen ? 'success' : null,
@@ -989,12 +1011,33 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       };
       await f.sweep(f.start);
       assert.equal(f.commands.filter((command) => command.type === 'work_order.merge_pr').length, 1);
-      if (scenario !== 'retarget') {
+      if (outage) {
+        const pending = await f.read();
+        assert.equal(pending.mergeState?.status, 'waiting_sync_ci');
+        assert.equal(pending.headSha, SHA_A);
+        assert.equal(pending.mergeState.branchUpdate.deadlineAt, waiting.branchUpdate.deadlineAt);
+        if (scenario === 'PR read timeout') {
+          const deadline = waiting.branchUpdate.deadlineAt;
+          await f.sweep(deadline - 1);
+          assert.equal((await f.read()).mergeState.branchUpdate.nextCheckAt, deadline);
+          const readCount = f.reads.length;
+          await f.sweep(deadline);
+          assert.equal(f.reads.length, readCount);
+          const saved = await f.read();
+          assert.equal(saved.mergeState, null);
+          assert.equal(saved.verificationBaseRetry.forceFull, true);
+          assert.match(saved.verificationEvidence, /CI_WAIT_EXHAUSTED/);
+          assert.equal(f.commands.filter((command) => command.type === 'work_order.merge_pr').length, 1);
+          return;
+        }
+        unavailable = false;
+        await f.sweep(pending.mergeState.branchUpdate.nextCheckAt);
+      } else if (scenario !== 'retarget') {
         assert.equal((await f.read()).mergeState.status, 'waiting_sync_ci');
         ciGreen = true;
         await f.sweep(f.start + (scenario === 'CI timeout' ? 30 * 60_000 : 60_000));
       }
-      if (scenario !== 'clean') {
+      if (scenario !== 'clean' && !preexisting && !outage) {
         const saved = await f.read();
         assert.notEqual(saved.verificationStatus, 'verified');
         assert.equal(saved.mergeState, null);
@@ -1021,6 +1064,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       });
       assert.equal(result.workOrder.mergeState.status, 'merged');
       assert.deepEqual(calls.filter((args) => args[2] === 'PUT' || args[1] === 'merge').map((args) => args[0]), ['api', 'pr']);
+      assert.ok(calls.find((args) => args[2] === 'PUT').includes(`expected_head_sha=${SHA_A}`));
       assert.ok(calls.find((args) => args[1] === 'merge').includes('--squash'));
       assert.equal(calls.flat().includes('--admin'), false);
     });
@@ -1054,7 +1098,7 @@ test('host STALE_BASE rechecks overlap and stops after two newer-base redispatch
 
 test('a 401 PR view failure fails over with the same L3 approval, reviewed base and request binding', async (t) => {
   const f = await dispatchedMerge(t, { riskTier: 'L3', alternates: ['host-b', 'host-c'] });
-  f.observe = () => Response.json(openReviewedPull());
+  f.observe = (_options, url) => openPullGitHub(url);
   const failure = { ok: false, merged: false, code: 'GH_VIEW_FAILED', error: 'HTTP 401: Bad credentials' };
   const [result] = await Promise.all([f.callback(failure), f.callback(failure)]);
   assert.equal(result.workOrder.mergeState.hostId, 'host-b');
@@ -1080,7 +1124,7 @@ test('a rejected PubSub dispatch switches hosts without changing merge intent', 
 
 test('merge host failover stops after three distinct hosts', async (t) => {
   const f = await dispatchedMerge(t, { alternates: ['host-b', 'host-c', 'host-d'] });
-  f.observe = () => Response.json(openReviewedPull());
+  f.observe = (_options, url) => openPullGitHub(url);
   for (const hostId of ['host-a', 'host-b', 'host-c']) {
     const result = await f.callback({ ok: false, merged: false, code: 'GH_VIEW_FAILED' }, hostId);
     assert.equal(result.ok, true);
@@ -1093,11 +1137,13 @@ test('merge host failover stops after three distinct hosts', async (t) => {
   assert.equal(verifier.planHostPrMerge(await f.read()).reason, 'merge_hosts_exhausted');
 });
 
-test('a base advance before failover requires a new review, not a second merge command', async (t) => {
+test('an overlapping base advance before failover requires a new review, not a second merge command', async (t) => {
   const f = await dispatchedMerge(t, { riskTier: 'L3', alternates: ['host-b'] });
   const pull = openReviewedPull();
   pull.base.sha = MERGE_SHA;
-  f.observe = () => Response.json(pull);
+  f.observe = (_options, url) => driftGitHub(url, {
+    pull, baseFiles: [{ filename: 'api/pr.js', status: 'modified' }],
+  });
   const result = await f.callback({ ok: false, merged: false, code: 'GH_VIEW_FAILED' });
   assert.equal(result.workOrder.verificationStatus, 'pending_verification');
   assert.equal(result.workOrder.approvedHeadSha, '');
@@ -1106,7 +1152,7 @@ test('a base advance before failover requires a new review, not a second merge c
 
 test('an expired or unconfirmed merge cannot move to another host', async (t) => {
   const f = await dispatchedMerge(t, { alternates: ['host-b'] });
-  f.observe = () => Response.json(openReviewedPull());
+  f.observe = (_options, url) => openPullGitHub(url);
   const workOrder = await f.read();
   const noExecutor = await verifier.dispatchHostPrMerge({
     store: f.store, workOrder, nowMs: f.due, hosts: [makeMergeHost('host-b')], sendToUser: f.transportMerge,

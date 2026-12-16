@@ -540,21 +540,24 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
   const unified = isUnifiedPremergeOrder(workOrder);
   const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, unified
     ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
-  if (observed.status !== 'confirmed' || samePrTarget(reviewBase, observed.base)) return observed;
+  if (observed.status !== 'confirmed') return observed;
+  const sameTarget = samePrTarget(reviewBase, observed.base);
   const scopeChanged = !samePrScope(reviewBase, observed.base);
   const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
-  if (pr && (!mergeNeedsApproval(workOrder, pr)
-    || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
+  const needsApproval = pr && mergeNeedsApproval(workOrder, pr);
+  if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha)) return observed;
+  if (pr && (!needsApproval || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
+    const driftBaseSha = sameTarget ? reviewBase.mergeBaseSha : reviewBase.sha;
     const [drift, mergeBaseSha] = await Promise.all([
       reader.checkBaseDriftZeroOverlap({
-        oldBaseSha: reviewBase.sha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
+        oldBaseSha: driftBaseSha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
       }),
       reader.readMergeBase(observed.base.sha, headSha),
     ]);
     if (drift.status === 'zero_overlap' && mergeBaseSha === reviewBase.mergeBaseSha) {
       const reusedReviewBase = tier1ReviewBase(reviewBase, observed.base);
-      if (!mergeNeedsApproval(workOrder, pr) && !workOrder.verificationPrecheck.tier1BranchSync) {
-        const syncDrift = mergeBaseSha === reviewBase.sha ? drift : await reader.checkBaseDriftZeroOverlap({
+      if (!needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
+        const syncDrift = mergeBaseSha === driftBaseSha ? drift : await reader.checkBaseDriftZeroOverlap({
           oldBaseSha: mergeBaseSha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
         });
         if (syncDrift.status === 'zero_overlap') reusedReviewBase.branchSyncBaseSha = mergeBaseSha;
@@ -2090,7 +2093,7 @@ async function recordHostPrMergeResult({
 async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
   const { mergeState: merge } = order;
   const update = merge.branchUpdate;
-  if (update.nextCheckAt > nowMs) return order;
+  if (update.nextCheckAt > nowMs && nowMs < update.deadlineAt) return order;
   const owner = await authorizedMergeOwner(store, order);
   if (!owner || mergeNeedsApproval(order, verifiedPremergePr(order))) return order;
   const pr = verifiedPremergePr(order);
@@ -2100,7 +2103,7 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
   let code = 'CI_WAIT_EXHAUSTED';
   if (nowMs < update.deadlineAt) {
     observed = await reader.readPullRequestBase(merge.prNumber, update.headSha, { liveBaseRef: reviewBase.ref });
-    code = 'BRANCH_UPDATE_BINDING_CHANGED';
+    code = observed.status === 'unavailable' ? 'unavailable' : 'BRANCH_UPDATE_BINDING_CHANGED';
     if (observed.status === 'confirmed' && samePrTarget(observed.base, reviewBase)) {
       ci = await reader.verifyPremerge({ prNumber: merge.prNumber, headSha: update.headSha,
         live_e2e: pr.live_e2e, awaitingBranchUpdateCi: true });
@@ -2113,7 +2116,8 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
           checkDrift(reviewBase.originalReviewedBaseSha),
           ...(reviewBase.branchSyncBaseSha !== reviewBase.originalReviewedBaseSha ? [checkDrift(reviewBase.branchSyncBaseSha)] : []),
         ]);
-        const drift = reviewDrift.status === 'zero_overlap' ? (syncDrift || reviewDrift) : reviewDrift;
+        const drift = [reviewDrift, syncDrift].find((result) => result?.status === 'overlap')
+          || (reviewDrift.status === 'zero_overlap' ? (syncDrift || reviewDrift) : reviewDrift);
         if (drift.status === 'zero_overlap') {
           const proof = await reader.verifyBranchUpdate({
             reviewedHeadSha: pr.headSha, syncedHeadSha: update.headSha, newBaseSha: observed.base.sha, baseFiles: drift.baseFiles,
@@ -2133,8 +2137,10 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
       || latest.mergeState.branchUpdate?.nextCheckAt !== update.nextCheckAt
       || latest.mergeState.branchUpdate?.headSha !== update.headSha || !await authorizedMergeOwner(store, latest)
       || mergeNeedsApproval(latest, verifiedPremergePr(latest))) return { abort: true };
-    if (code === 'CI_PENDING') {
-      return { patch: { mergeState: { ...merge, branchUpdate: { ...update, nextCheckAt: nowMs + 60_000 } } } };
+    if (code === 'CI_PENDING' || code === 'unavailable') {
+      return { patch: { mergeState: { ...merge, branchUpdate: {
+        ...update, nextCheckAt: Math.min(update.deadlineAt, nowMs + 60_000),
+      } } } };
     }
     if (code) {
       return { patch: branchSyncFallback(latest, code, nowMs,
