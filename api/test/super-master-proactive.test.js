@@ -64,8 +64,10 @@ test('live probe failures produce a scoped read-only triage finding without expo
   const findings = scan.findings.filter((item) => item.defect === 'LIVE_PROBE_FAILED');
   assert.equal(findings.length, 1);
   assert.equal(findings[0].autoFixable, false);
-  assert.deepEqual(findings[0].investigation, { source: 'live_e2e', roomId: 'sm', workOrderId: 'live',
-    releaseSha: sha, probeTrack: 'api_live', checkedAt: iso(-1000) });
+  assert.equal(findings[0].investigation, undefined, 'the cadence must not dispatch an LLM investigation');
+  assert.equal(findings[0].roomId, 'sm');
+  assert.equal(findings[0].workOrderId, 'live');
+  assert.ok(findings[0].summary.includes(sha.slice(0, 12)));
   assert.doesNotMatch(JSON.stringify(findings), /PRIVATE_BODY/);
 });
 

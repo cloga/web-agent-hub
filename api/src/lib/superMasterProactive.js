@@ -188,11 +188,12 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
     const deployed = order.releaseStatus?.deployed;
     const liveRelease = projectConfirmedLiveRelease(order.releaseStatus);
     if (!order.humanResolvedAt && liveRelease?.stage === 'live_failed' && recent(time(liveRelease.checkedAt), nowMs)) {
-      add('runtime_anomaly', '', LIVE_PROBE_FAILURE_CODE, 'A post-deployment live probe failed.',
-        'Inspect the bound probe track and evidence read-only before retrying or rolling back.',
-        { project, severity: 'error', scopeId: `${session.sessionId}:${order.workOrderId}:${liveRelease.deployedCommit}`, investigation: {
-          source: 'live_e2e', roomId: session.sessionId, workOrderId: order.workOrderId,
-          releaseSha: liveRelease.deployedCommit, probeTrack: liveRelease.probeTrack, checkedAt: liveRelease.checkedAt,
+      // An investigation payload would have the cadence dispatch an LLM diagnosis.
+      add('runtime_anomaly', '', LIVE_PROBE_FAILURE_CODE,
+        `The ${liveRelease.probeTrack} probe failed for deployment ${liveRelease.deployedCommit.slice(0, 12)}.`,
+        'Inspect the recorded probe evidence before retrying or rolling back.',
+        { project, severity: 'error', scopeId: `${session.sessionId}:${order.workOrderId}:${liveRelease.deployedCommit}`, ref: {
+          roomId: session.sessionId, workOrderId: order.workOrderId,
         } });
     }
     if (project === SOURCE_REPO && !order.humanResolvedAt && deployed?.status === 'failed'
