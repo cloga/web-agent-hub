@@ -366,8 +366,19 @@ test('bridge force-probes bound GitHub profile on auth error, propagates authReq
   assert.equal(dshPosts[0].body.status, 'failed');
   assert.equal(dshPosts[0].body.error, 'unsupported_adapter');
 
-  // 401 Unauthorized is classified as github, not shadowed by Copilot auth regex.
+  // 401 Unauthorized: Bad credentials through real createCopilotRunner + bridge classifies as github (not copilot).
   const ghPublished = [];
+  class Auth401Client {
+    async start() { throw new Error('HTTP 401 Unauthorized: Bad credentials'); }
+    async stop() {}
+  }
+  const ghRunner = createCopilotRunner({
+    engine: 'sdk',
+    sessionMapPath: '',
+    copilotBin: 'fake-copilot',
+    startupMaxRetries: 0,
+    sdkLoader: async () => ({ CopilotClient: Auth401Client }),
+  });
   const ghBridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example',
     hostId: 'host-gh',
@@ -375,9 +386,7 @@ test('bridge force-probes bound GitHub profile on auth error, propagates authReq
     displayName: 'Host GH',
     adapterType: 'copilot-cli',
     workspacesBaseRoot: homeDir,
-    runner: {
-      async runTurn() { throw new Error('HTTP 401 Unauthorized: Bad credentials'); },
-    },
+    runner: ghRunner,
     fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
   });
   t.after(() => ghBridge.stop());
@@ -389,8 +398,65 @@ test('bridge force-probes bound GitHub profile on auth error, propagates authReq
     hostId: 'host-gh',
     sessionId: 'sess-gh',
     turnId: 't_gh_1',
-    payload: { prompt: 'hi', reportFailureToHub: false },
+    payload: { prompt: 'hi', reportFailureToHub: false, member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
   });
   const ghErr = ghPublished.find((e) => e.type === 'turn.error');
   assert.deepEqual(ghErr?.payload?.authRequired, { kind: 'github' });
+  assert.doesNotMatch(ghErr?.payload?.message || '', /Copilot CLI 尚未登录/);
+});
+
+test('createCopilotDeviceAuthController honors cancel and dispose arriving during cancel settle wait', async () => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+
+  // Case A: cancel(op2) arrives while op2 awaits op1 cancellation -> op2 emits cancelled without launching.
+  {
+    const events = [];
+    let launches = 0;
+    let resolveOp1;
+    const controller = createCopilotDeviceAuthController({
+      resolveLoginBin: () => 'C:\\tools\\copilot.exe',
+      launch() {
+        launches += 1;
+        return {
+          cancel() { setTimeout(() => resolveOp1({ code: null, timedOut: false }), 40); },
+          completion: new Promise((resolve) => { resolveOp1 = resolve; }),
+        };
+      },
+      emit: async (ev) => { events.push(ev); },
+    });
+    const op1 = controller.startDeviceCodeLogin({ operationId: 'op-a1', expiresAt });
+    await new Promise((r) => setTimeout(r, 10));
+    void controller.cancel({ operationId: 'op-a1', expiresAt });
+    const op2 = controller.startDeviceCodeLogin({ operationId: 'op-a2', expiresAt });
+    await new Promise((r) => setTimeout(r, 10));
+    await controller.cancel({ operationId: 'op-a2', expiresAt });
+    await Promise.all([op1, op2]);
+    assert.equal(launches, 1);
+    assert.ok(events.some((e) => e.operationId === 'op-a2' && e.status === 'cancelled'));
+    controller.dispose();
+  }
+
+  // Case B: dispose() arrives while op2 awaits op1 cancellation -> op2 exits without launching.
+  {
+    let launches = 0;
+    let resolveOp1;
+    const controller = createCopilotDeviceAuthController({
+      resolveLoginBin: () => 'C:\\tools\\copilot.exe',
+      launch() {
+        launches += 1;
+        return {
+          cancel() { setTimeout(() => resolveOp1({ code: null, timedOut: false }), 40); },
+          completion: new Promise((resolve) => { resolveOp1 = resolve; }),
+        };
+      },
+    });
+    const op1 = controller.startDeviceCodeLogin({ operationId: 'op-b1', expiresAt });
+    await new Promise((r) => setTimeout(r, 10));
+    void controller.cancel({ operationId: 'op-b1', expiresAt });
+    const op2 = controller.startDeviceCodeLogin({ operationId: 'op-b2', expiresAt });
+    await new Promise((r) => setTimeout(r, 10));
+    controller.dispose();
+    await Promise.all([op1, op2]);
+    assert.equal(launches, 1);
+  }
 });

@@ -1534,6 +1534,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           turnId: 't_gh_only',
           payload: { message: 'HTTP 401 Unauthorized: authentication required', authRequired: { kind: 'github' } },
         });
+        window.uxFixture.handleHubEvent({
+          type: 'turn.error',
+          hostId: 'host-0',
+          sessionId: 'chat',
+          turnId: 't_gh_legacy',
+          payload: { message: 'You are not logged into any GitHub hosts. To use GitHub CLI, please run: gh auth login' },
+        });
       });
       const card = page.locator('#messages .copilot-auth-card');
       assert.equal(await card.count(), 0);

@@ -29,17 +29,25 @@ const effectiveExpiryMs = (record) => {
 const live = (record) => Boolean(record && effectiveExpiryMs(record) > Date.now() && !TERMINAL.has(record.state?.status));
 const conflict = (err) => [409, 412].includes(err?.statusCode);
 
-function isValidVerificationUri(uri) {
-  if (typeof uri !== 'string') return false;
+function canonicalizeVerificationUri(uri) {
+  if (typeof uri !== 'string') return '';
+  const trimmed = uri.trim();
   try {
-    const parsed = new URL(uri.trim());
-    if (parsed.protocol !== 'https:') return false;
-    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
-    if (parsed.pathname !== '/login/device') return false;
-    return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return '';
+    if (parsed.pathname !== '/login/device') return '';
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname !== 'github.com' && !ALLOWED_GHE_HOST_RE.test(hostname)) return '';
+    const canonical = `https://${hostname}/login/device`;
+    return trimmed.toLowerCase() === canonical ? canonical : '';
   } catch {
-    return false;
+    return '';
   }
+}
+
+function isValidVerificationUri(uri) {
+  return Boolean(canonicalizeVerificationUri(uri));
 }
 
 function safeCopilotOperationState(raw, record) {
@@ -53,9 +61,9 @@ function safeCopilotOperationState(raw, record) {
     updatedAt: new Date().toISOString(),
   };
   if (status === 'code_ready') {
-    const uri = typeof raw?.verificationUri === 'string' ? raw.verificationUri.trim() : '';
+    const uri = canonicalizeVerificationUri(raw?.verificationUri);
     const code = typeof raw?.userCode === 'string' ? raw.userCode.trim().toUpperCase() : '';
-    if (!isValidVerificationUri(uri) || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+    if (!uri || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
       return null;
     }
     state.verificationUri = uri;

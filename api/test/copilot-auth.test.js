@@ -106,12 +106,17 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   // Another owner cannot inspect or cancel the operation.
   assert.equal((await handlers.handleGetCopilotOperation(memberReq({}, 'owner2', { opId: operationId }))).status, 404);
 
-  // Reject unsafe or arbitrary external verification URIs and malformed userCodes from host.
+  // Reject unsafe, non-canonical, or arbitrary external verification URIs and malformed userCodes from host.
   for (const uri of [
     'http://github.com/login/device',
     'https://evil.attacker.com/login/device',
     'https://a..b.ghe.com/login/device',
     'https://sub.sub.ghe.com/login/device',
+    'https://github.com/foo/../login/device',
+    'https://github.com/login/device?',
+    'https://github.com/login/device#',
+    'https://github.com:443/login/device',
+    'https://@github.com/login/device',
   ]) {
     const badUri = await handlers.handleUpdateCopilotOperation(hostReq({
       status: 'code_ready',
@@ -128,10 +133,10 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   }, 'pc', { opId: operationId }));
   assert.equal(badCode.status, 400);
 
-  // Valid code_ready update with single-label *.ghe.com host.
+  // Valid code_ready update canonicalizes uppercase single-label *.ghe.com host.
   const ready = await handlers.handleUpdateCopilotOperation(hostReq({
     status: 'code_ready',
-    verificationUri: 'https://acme.ghe.com/login/device',
+    verificationUri: 'https://ACME.GHE.COM/login/device',
     userCode: 'ABCD-1234',
   }, 'pc', { opId: operationId }));
   assert.equal(ready.status, 200);

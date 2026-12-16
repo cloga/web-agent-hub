@@ -39,27 +39,36 @@ export function copilotLoginChildEnvironment(env = process.env, configDir = '') 
   };
 }
 
-export function isValidCopilotVerificationUri(uri) {
-  if (typeof uri !== 'string') return false;
+export function canonicalizeCopilotVerificationUri(uri) {
+  if (typeof uri !== 'string') return '';
+  const trimmed = uri.trim();
   try {
-    const parsed = new URL(uri.trim());
-    if (parsed.protocol !== 'https:') return false;
-    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
-    if (parsed.pathname !== '/login/device') return false;
-    return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return '';
+    if (parsed.pathname !== '/login/device') return '';
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname !== 'github.com' && !ALLOWED_GHE_HOST_RE.test(hostname)) return '';
+    const canonical = `https://${hostname}/login/device`;
+    return trimmed.toLowerCase() === canonical ? canonical : '';
   } catch {
-    return false;
+    return '';
   }
+}
+
+export function isValidCopilotVerificationUri(uri) {
+  return Boolean(canonicalizeCopilotVerificationUri(uri));
 }
 
 export function parseCopilotDeviceCode(raw) {
   const cleaned = stripVTControlCharacters(String(raw || ''));
   const uriMatch = DEVICE_URI_RE.exec(cleaned);
-  if (!uriMatch || !isValidCopilotVerificationUri(uriMatch[1])) return null;
+  const verificationUri = uriMatch ? canonicalizeCopilotVerificationUri(uriMatch[1]) : '';
+  if (!verificationUri) return null;
   const codeMatch = CONTEXTUAL_DEVICE_CODE_RE.exec(cleaned);
   if (!codeMatch) return null;
   return {
-    verificationUri: uriMatch[1].toLowerCase(),
+    verificationUri,
     userCode: codeMatch[1].toUpperCase(),
   };
 }
@@ -124,7 +133,7 @@ export function createCopilotDeviceAuthController({
         return;
       }
       const expiresAt = Math.min(rawExpiry, Date.now() + MAX_TTL_MS);
-      const remainingMs = expiresAt - Date.now();
+      let remainingMs = expiresAt - Date.now();
       if (remainingMs <= 1000) {
         await report(operationId, { status: 'timed_out', error: 'timeout' });
         return;
@@ -145,6 +154,17 @@ export function createCopilotDeviceAuthController({
             }),
           ]);
           clearTimeout(waitTimer);
+          if (disposed) return;
+          pruneCancellations();
+          if (cancellations.delete(operationId)) {
+            await report(operationId, { status: 'cancelled' });
+            return;
+          }
+          remainingMs = expiresAt - Date.now();
+          if (remainingMs <= 1000) {
+            await report(operationId, { status: 'timed_out', error: 'timeout' });
+            return;
+          }
         }
         if (terminationUnconfirmed || active.size > 0) {
           await report(operationId, { status: 'failed', error: 'host_busy' });

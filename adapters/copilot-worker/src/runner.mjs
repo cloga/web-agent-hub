@@ -92,6 +92,7 @@ function configuredTurnTimeoutMs() {
 }
 
 const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|unauthorized/i;
+const GITHUB_AUTH_ERROR_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
 const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
@@ -292,7 +293,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
 }
 
 export function isCopilotAuthError(message) {
-  return COPILOT_AUTH_ERROR_RE.test(String(message || ''));
+  const text = String(message || '');
+  if (GITHUB_AUTH_ERROR_RE.test(text)) return false;
+  return COPILOT_AUTH_ERROR_RE.test(text);
 }
 
 export function isCopilotRuntimeBin(copilotBin = '') {

@@ -6,6 +6,7 @@
   const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
   const ALLOWED_GHE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com$/i;
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
+  const GITHUB_AUTH_TEXT_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
   const COPILOT_AUTH_TEXT_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证/i;
   const LABELS = {
     auth_required: '需要登录 Copilot CLI',
@@ -33,20 +34,30 @@
   };
 
   function isCopilotAuthErrorMessage(text) {
-    return COPILOT_AUTH_TEXT_RE.test(String(text || ''));
+    const raw = String(text || '');
+    if (GITHUB_AUTH_TEXT_RE.test(raw)) return false;
+    return COPILOT_AUTH_TEXT_RE.test(raw);
+  }
+
+  function canonicalizeVerificationUri(uri) {
+    if (typeof uri !== 'string') return '';
+    const trimmed = uri.trim();
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:') return '';
+      if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return '';
+      if (parsed.pathname !== '/login/device') return '';
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname !== 'github.com' && !ALLOWED_GHE_HOST_RE.test(hostname)) return '';
+      const canonical = `https://${hostname}/login/device`;
+      return trimmed.toLowerCase() === canonical ? canonical : '';
+    } catch {
+      return '';
+    }
   }
 
   function isValidVerificationUri(uri) {
-    if (typeof uri !== 'string') return false;
-    try {
-      const parsed = new URL(uri.trim());
-      if (parsed.protocol !== 'https:') return false;
-      if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
-      if (parsed.pathname !== '/login/device') return false;
-      return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
-    } catch {
-      return false;
-    }
+    return Boolean(canonicalizeVerificationUri(uri));
   }
 
   const node = (tag, text, cls) => {
@@ -385,7 +396,8 @@
           }
           entry.status = state.status || entry.status;
           if (state.status === 'code_ready') {
-            if (!isValidVerificationUri(state.verificationUri) || !CODE.test(state.userCode || '')) {
+            const canonicalUri = canonicalizeVerificationUri(state.verificationUri);
+            if (!canonicalUri || !CODE.test(state.userCode || '')) {
               entry.verificationUri = '';
               entry.userCode = '';
               entry.error = '收到无效的 Copilot 设备码或授权地址，请取消后重试';
@@ -393,7 +405,7 @@
               this.poll(entry);
               return;
             }
-            entry.verificationUri = state.verificationUri;
+            entry.verificationUri = canonicalUri;
             entry.userCode = state.userCode;
             entry.expiresAt = state.expiresAt || entry.expiresAt;
             entry.error = '';
