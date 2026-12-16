@@ -3,10 +3,13 @@
 const { createHash, randomUUID } = require('node:crypto');
 
 const MAX_PRS_PER_ORDER = 4;
+const MAX_PATROL_LINKS = 8;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const partition = (repo) => `ledger_issue_${hash(repo)}`;
 const orderKey = (roomId, workOrderId) => `order_${hash([roomId, workOrderId])}`;
 const issuePrefix = (number) => `issue_${number}_`;
+const issueRow = /^issue_([1-9]\d*)_order_[a-f0-9]{64}$/;
+const checkpointKey = 'patrol';
 const publishedLink = (entity) => entity?.payloadJson ? JSON.parse(entity.payloadJson) : null;
 
 function mergeLink(current, input) {
@@ -17,9 +20,9 @@ function mergeLink(current, input) {
   return prNumbers.length === current.prNumbers.length ? current : { ...current, prNumbers };
 }
 
-async function readEntity(table, partitionKey, rowKey) {
+async function readEntity(table, partitionKey, rowKey, signal) {
   try {
-    return await table.getEntity(partitionKey, rowKey);
+    return await table.getEntity(partitionKey, rowKey, { abortSignal: signal });
   } catch (error) {
     if (error.statusCode === 404) return null;
     throw error;
@@ -30,13 +33,68 @@ async function getAzureLink(table, repo, roomId, workOrderId) {
   return publishedLink(await readEntity(table, partition(repo), orderKey(roomId, workOrderId)));
 }
 
-async function* listAzureLinks(table, { repo, number }) {
+async function* listAzureLinks(table, { repo, number }, { signal, strict = false } = {}) {
   const partitionKey = partition(repo);
   const prefix = issuePrefix(number);
   const filter = `PartitionKey eq '${partitionKey}' and RowKey ge '${prefix}' and RowKey lt '${prefix}~'`;
-  for await (const row of table.listEntities({ queryOptions: { filter, select: ['forwardKey'] } })) {
-    const link = publishedLink(await readEntity(table, partitionKey, row.forwardKey));
+  const rows = table.listEntities({ queryOptions: { filter, select: ['forwardKey'] }, abortSignal: signal });
+  for await (const row of strict ? boundedPatrolRows(rows, MAX_PATROL_LINKS + 1) : rows) {
+    const link = publishedLink(await readEntity(table, partitionKey, row.forwardKey, signal));
+    if (!link && strict) throw new Error('Published Issue link is unreadable.');
     if (link) yield link;
+  }
+}
+
+async function* boundedPatrolRows(rows, pageSize) {
+  let pageCount = 0;
+  for await (const page of rows.byPage({ maxPageSize: pageSize })) {
+    yield* page;
+    if (++pageCount === pageSize + 8 && page.continuationToken) throw new Error('Issue index scan exceeded page budget.');
+  }
+}
+
+function patrolLowerBound(after) {
+  if (after !== null && (!Number.isSafeInteger(after) || after < 1)) throw new TypeError('Invalid Issue cursor.');
+  return after === null ? 'issue_' : `${issuePrefix(after)}~`;
+}
+
+async function nextAzurePatrolIssue(table, repo, after, signal) {
+  const filter = `PartitionKey eq '${partition(repo)}' and RowKey gt '${patrolLowerBound(after)}' and RowKey lt 'issue_~'`;
+  const rows = table.listEntities({ queryOptions: { filter, select: ['RowKey'] }, abortSignal: signal });
+  for await (const row of boundedPatrolRows(rows, 1)) {
+    const number = Number(issueRow.exec(row.rowKey)?.[1]);
+    if (!Number.isSafeInteger(number)) throw new Error('Invalid Issue index row.');
+    return number;
+  }
+  return null;
+}
+
+function nextMemoryPatrolIssue(partitions, repo, after) {
+  const lower = patrolLowerBound(after);
+  let first = 'issue_~';
+  for (const [prefix, orders] of partitions.get(repo) || []) {
+    if (!Array.isArray(orders)) continue;
+    const row = `${prefix}${orders[0]}`;
+    if (row > lower && row < first) first = row;
+  }
+  return first === 'issue_~' ? null : Number(issueRow.exec(first)[1]);
+}
+
+async function getAzurePatrolCheckpoint(table, repo, signal) {
+  const entity = await readEntity(table, partition(repo), checkpointKey, signal);
+  if (entity && (!entity.etag || entity.etag === '*')) throw new Error('Issue patrol checkpoint requires a storage ETag.');
+  return { cursor: entity ? JSON.parse(entity.payloadJson) : null, version: entity?.etag ?? null };
+}
+
+async function saveAzurePatrolCheckpoint(table, repo, version, cursor) {
+  const entity = { partitionKey: partition(repo), rowKey: checkpointKey, payloadJson: JSON.stringify(cursor) };
+  try {
+    if (version === null) await table.createEntity(entity);
+    else await table.updateEntity(entity, 'Replace', { etag: version });
+    return true;
+  } catch (error) {
+    if (error.statusCode === (version === null ? 409 : 412)) return false;
+    throw error;
   }
 }
 
@@ -110,5 +168,6 @@ async function saveMemoryLink(partitions, input, authorize) {
 }
 
 module.exports = {
-  MAX_PRS_PER_ORDER, getAzureLink, listAzureLinks, saveAzureLink, getMemoryLink, listMemoryLinks, saveMemoryLink,
+  MAX_PRS_PER_ORDER, MAX_PATROL_LINKS, getAzureLink, listAzureLinks, saveAzureLink, getMemoryLink, listMemoryLinks, saveMemoryLink,
+  nextAzurePatrolIssue, nextMemoryPatrolIssue, getAzurePatrolCheckpoint, saveAzurePatrolCheckpoint,
 };

@@ -1,6 +1,6 @@
 'use strict';
 
-const { redact } = require('./anomalyInbox');
+const { ISSUE_PATROL_CATEGORY, redact } = require('./anomalyInbox');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 
 const BOUNDARY = 'L1/L2: bounded, reversible repairs within existing repository and permissions, with tests and PR evidence. L3: credentials, access expansion, production policy, destructive actions or human approvals require a human decision. Never send external messages automatically.';
@@ -48,7 +48,9 @@ function buildReflection(orders, anomalies, { days = 7, now = Date.now() } = {})
     }
   }
   for (const anomaly of anomalies.items) {
-    if (anomaly.recurring) add('runtime', anomaly.message, { fingerprint: anomaly.fingerprint, category: anomaly.category }, anomaly.occurrences);
+    if (anomaly.recurring && anomaly.category !== ISSUE_PATROL_CATEGORY) {
+      add('runtime', anomaly.message, { fingerprint: anomaly.fingerprint, category: anomaly.category }, anomaly.occurrences);
+    }
   }
   const repeated = [...friction.values()].filter((entry) => entry.occurrences >= 2);
   const candidate = (entry) => {
