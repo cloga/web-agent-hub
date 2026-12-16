@@ -21,6 +21,9 @@ const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
+const { getProductionRelease } = require('../lib/postDeployCanary');
+const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
+const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 // Both adapters abort heartbeat HTTP at 10s. Reserve checkpoint, pending-turn scan and response time.
@@ -79,12 +82,21 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function isHostUpdateAvailable(adapterType, hb) {
-  const recommended = RECOMMENDED_ADAPTER_VERSIONS[adapterType] || '';
-  if (!recommended || !hb || !hb.lastSeenAt) return false;
+function recommendedAdapterRelease(adapterType) {
+  if (!Object.hasOwn(RECOMMENDED_ADAPTER_VERSIONS, adapterType)) return { version: '', sha: '' };
+  const stamp = getProductionRelease();
+  return {
+    version: stamp?.versions[adapterType] || RECOMMENDED_ADAPTER_VERSIONS[adapterType],
+    sha: normalizeBundleSha(stamp?.adapterDigests?.[adapterType]),
+  };
+}
+
+function isHostUpdateAvailable(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
+  if (!release.version || !hb?.lastSeenAt) return false;
   const current = String(hb.version || '').trim();
-  if (!current) return true;
-  return compareSemver(current, recommended) < 0;
+  const digest = hostBundleSha(hb);
+  return !current || compareReleaseSemver(current, release.version) < 0
+    || Boolean(release.sha && digest && !bundleShaMatches(release.sha, digest));
 }
 
 function resolveBoundedAskCapability(adapterType, hb) {
@@ -238,6 +250,7 @@ function sanitizeScheduledTasks(raw) {
 function sanitizeUpdateStatus(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const telemetry = normalizeControlPlaneTelemetry(raw) || {};
+  const currentSha = normalizeBundleSha(raw.currentSha);
   const supervisor = {};
   for (const key of ['supervisorVersion', 'supervisorSha', 'supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade']) {
     if (Object.hasOwn(telemetry, key)) supervisor[key] = telemetry[key];
@@ -246,6 +259,7 @@ function sanitizeUpdateStatus(raw) {
     managed: Boolean(raw.managed),
     mode: String(raw.mode || '').trim().slice(0, 20),
     currentVersion: String(raw.currentVersion || '').trim().slice(0, 40),
+    ...(currentSha ? { currentSha } : {}),
     latestVersion: String(raw.latestVersion || '').trim().slice(0, 40),
     lastCheckedAt: sanitizeIsoTimestamp(raw.lastCheckedAt),
     lastResult: String(raw.lastResult || '').trim().slice(0, 30),
@@ -314,7 +328,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
   const version = (hb && hb.version) || '';
-  const recommendedVersion = RECOMMENDED_ADAPTER_VERSIONS[adapterType] || '';
+  const recommended = recommendedAdapterRelease(adapterType);
   const anySessionBusy = filteredTree.some((ws) => Array.isArray(ws.sessions) && ws.sessions.some((s) => Boolean(s && s.busy)));
   const capacity = normalizeHostCapacity(hb || {}, { legacyBusy: anySessionBusy });
   const mcpServers = (hb && Array.isArray(hb.mcpServers)) ? hb.mcpServers : [];
@@ -352,8 +366,9 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
       ? { githubAuth: sanitizeGithubAuth(hb.githubAuth) } : {}),
     version,
-    recommendedVersion,
-    updateAvailable: isHostUpdateAvailable(adapterType, hb),
+    recommendedVersion: recommended.version,
+    ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
+    updateAvailable: isHostUpdateAvailable(adapterType, hb, recommended),
     updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
     createdAt: (node && node.createdAt) || null,
     tokenRotatedAt: (node && node.tokenRotatedAt) || null,

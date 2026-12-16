@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ import {
   collectRuntimeModules,
   readReleaseIncludeFiles,
   verifyAdapterVersions,
-  verifyAdapterVersionBumps,
+  verifyAdapterVersionFloor,
   verifyCacheBusting,
   verifyHumanApprovalPolicy,
   verifyPublicRootCommit,
@@ -25,6 +26,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const WORKER = 'adapters/copilot-worker/src/index.mjs';
 const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
 const BUILDER = 'adapters/copilot-worker/scripts/build-release.mjs';
+const INCLUDE_SOURCE = 'adapters/copilot-worker/src/releaseBundle.mjs';
+const DSH_SHELL = 'adapters/dsh-plugin/src/index.mjs';
+const DSH_RUNTIME = 'adapters/dsh-plugin/src/runtime.mjs';
+const DSH_PACKAGE = 'adapters/dsh-plugin/package.json';
 const BRIDGE = 'adapters/shared/bridge.mjs';
 const HOSTS = 'api/src/functions/hosts.js';
 
@@ -98,7 +103,9 @@ function write(root, file, source) {
 
 function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWorker = worker, recommendedDsh = bridge } = {}) {
   write(root, 'adapters/copilot-worker/package.json', '{"version":"1.2.3"}');
-  write(root, 'adapters/dsh-plugin/package.json', '{"version":"4.5.6"}');
+  write(root, DSH_PACKAGE, '{"version":"4.5.6","dsh":{"minShellVersion":"4.0.0"}}');
+  write(root, DSH_SHELL, "export const SHELL_VERSION = '4.5.6';");
+  write(root, DSH_RUNTIME, "export const RUNTIME_VERSION = '4.5.6';");
   write(root, WORKER, `function readWorkerPackageVersion() {\n  return '${worker}';\n}\n`);
   write(root, BRIDGE, `class Bridge { constructor({ version = '${bridge}' } = {}) {} }\n`);
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
@@ -150,7 +157,7 @@ test('release dependency gate lists every missing INCLUDE_FILES entry, including
   write(root, 'adapters/copilot-worker/src/supervisor-only.mjs', '');
   write(root, BRIDGE, "export * from './deep.mjs';");
   write(root, 'adapters/shared/deep.mjs', '');
-  write(root, BUILDER, `const INCLUDE_FILES = ['${WORKER}', '${SUPERVISOR}', '${BRIDGE}'];`);
+  write(root, INCLUDE_SOURCE, `const INCLUDE_FILES = ['${WORKER}', '${SUPERVISOR}', '${BRIDGE}'];`);
   assert.throws(() => verifyReleaseIncludes(root), (error) => {
     assert.match(error.message, /runtime files missing from INCLUDE_FILES/);
     assert.ok(error.message.includes('adapters/shared/deep.mjs'));
@@ -161,7 +168,7 @@ test('release dependency gate lists every missing INCLUDE_FILES entry, including
 
 test('release include parser rejects computed lists instead of silently omitting dependencies', (t) => {
   const root = fixture(t);
-  write(root, BUILDER, `const INCLUDE_FILES = ['${WORKER}', ...otherFiles];`);
+  write(root, INCLUDE_SOURCE, `const INCLUDE_FILES = ['${WORKER}', ...otherFiles];`);
   assert.throws(() => readReleaseIncludeFiles(root), /literal relative file paths/);
 });
 
@@ -185,6 +192,16 @@ test('adapter version gate fails closed when a runtime fallback is no longer rea
   assert.throws(() => verifyAdapterVersions(root), /index\.mjs fallback: cannot read version literal/);
 });
 
+test('adapter version gate rejects out-of-sync shell/runtime versions and malformed semver', (t) => {
+  const root = fixture(t);
+  writeVersions(root);
+  write(root, DSH_RUNTIME, "export const RUNTIME_VERSION = '4.5.7';");
+  assert.throws(() => verifyAdapterVersions(root), /runtime\.mjs.*must match/);
+  writeVersions(root, { worker: '1.2.03' });
+  write(root, 'adapters/copilot-worker/package.json', '{"version":"1.2.03"}');
+  assert.throws(() => verifyAdapterVersions(root), /copilot-cli version mismatch/);
+});
+
 for (const fail of [false, true]) {
   test(`temporary release directory is removed after ${fail ? 'failed' : 'successful'} packaging`, async (t) => {
     const root = fixture(t);
@@ -197,7 +214,7 @@ for (const fail of [false, true]) {
         fs.writeFileSync(path.join(outDir, 'bundle.bin'), 'bundle');
         ${fail ? "throw new Error('fixture packaging failure');" : `
           fs.writeFileSync(path.join(outDir, 'manifest.json'), '{}');
-          return { sizeBytes: 6 };
+          return { sizeBytes: 6, sha256: '${createHash('sha256').update('bundle').digest('hex')}' };
         `}
       }
     `);
@@ -536,33 +553,34 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.ok(output.some((line) => line.includes('server-frame routing')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
-  assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version bumps verified against ')));
+  assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version floor verified against ')));
 });
 
-function adapterBumpFixture(t, { workerVersion = '1.2.3', dshVersion = '4.5.6' } = {}) {
+function adapterVersionFixture(t, { workerVersion = '1.2.3', dshVersion = '4.5.6' } = {}) {
   const root = fixture(t);
   const git = (...args) => runGit(root, ...args);
   git('init', '--quiet');
   git('symbolic-ref', 'HEAD', 'refs/heads/main');
   write(root, 'adapters/copilot-worker/package.json', JSON.stringify({ name: 'copilot-worker', version: workerVersion }, null, 2));
-  write(root, 'adapters/dsh-plugin/package.json', JSON.stringify({ name: 'dsh-plugin', version: dshVersion }, null, 2));
-  write(root, 'adapters/dsh-plugin/cordis.patch.yml', 'plugins:\n  - name: dsh-web-agent-hub\n');
+  const writeDshPackage = (version, minShellVersion) => write(root, DSH_PACKAGE, JSON.stringify({ version, dsh: { minShellVersion } }));
+  writeDshPackage(dshVersion, '4.0.0');
   write(root, WORKER, `import '../../shared/bridge.mjs';\nimport './runner.mjs';\nfunction readWorkerPackageVersion() {\n  return '${workerVersion}';\n}\n`);
   write(root, 'adapters/copilot-worker/src/runner.mjs', 'export const runner = 1;\n');
   write(root, SUPERVISOR, 'export const supervisor = 1;\n');
-  write(root, 'adapters/dsh-plugin/src/index.mjs', "import '../../shared/bridge.mjs';\nexport const index = 1;\n");
-  write(root, 'adapters/dsh-plugin/src/runtime.mjs', "import '../../shared/bridge.mjs';\nexport const runtime = 1;\n");
+  write(root, DSH_SHELL, `export const SHELL_VERSION = '${dshVersion}';`);
+  write(root, DSH_RUNTIME, `export const RUNTIME_VERSION = '${dshVersion}';`);
   write(root, BRIDGE, `export class Bridge {\n  constructor({ version = '${dshVersion}' } = {}) {\n    this.version = version;\n  }\n}\n`);
-  write(root, 'adapters/shared/helper.mjs', 'export const helper = 1;\n');
-  write(root, BUILDER, `const INCLUDE_FILES = [\n  'adapters/copilot-worker/package.json',\n  '${WORKER}',\n  'adapters/copilot-worker/src/runner.mjs',\n  '${SUPERVISOR}',\n  '${BRIDGE}',\n  'adapters/shared/helper.mjs',\n];\n`);
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${dshVersion}', 'copilot-cli': '${workerVersion}' });\n`);
   git('add', '.');
   git('commit', '--quiet', '-m', 'baseline');
   const baseRef = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/main', baseRef);
-  const setVersions = ({ worker = workerVersion, dsh = dshVersion } = {}) => {
+  const setVersions = ({ worker = workerVersion, dsh = dshVersion, minShellVersion = '4.0.0' } = {}) => {
     write(root, 'adapters/copilot-worker/package.json', JSON.stringify({ name: 'copilot-worker', version: worker }, null, 2));
-    write(root, 'adapters/dsh-plugin/package.json', JSON.stringify({ name: 'dsh-plugin', version: dsh }, null, 2));
+    writeDshPackage(dsh, minShellVersion);
+    for (const file of [DSH_SHELL, DSH_RUNTIME]) {
+      write(root, file, fs.readFileSync(path.join(root, file), 'utf8').replace(/VERSION = '[^']+'/, `VERSION = '${dsh}'`));
+    }
     const currentWorker = fs.readFileSync(path.join(root, WORKER), 'utf8')
       .replace(/return '[^']+';/, `return '${worker}';`);
     write(root, WORKER, currentWorker);
@@ -574,94 +592,53 @@ function adapterBumpFixture(t, { workerVersion = '1.2.3', dshVersion = '4.5.6' }
   return { root, git, baseRef, setVersions };
 }
 
-test('adapter version bump gate blocks PR #35 style missed bumps and single-side bumps on shared changes', (t) => {
-  const { root, baseRef, setVersions } = adapterBumpFixture(t);
-  write(root, BRIDGE, `export class Bridge {\n  constructor({ version = '4.5.6' } = {}) {\n    this.version = version;\n    this.telemetry = true;\n  }\n}\n`);
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef }), (error) => {
-    assert.match(error.message, /copilot-cli/);
-    assert.match(error.message, /dsh/);
-    assert.match(error.message, /adapters\/shared\/bridge\.mjs/);
-    return true;
-  });
-
-  setVersions({ worker: '1.2.4', dsh: '4.5.6' });
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef }), (error) => {
-    assert.match(error.message, /dsh/);
-    assert.doesNotMatch(error.message, /copilot-cli version bump required/);
-    return true;
-  });
-
-  setVersions({ worker: '1.2.3', dsh: '4.5.7' });
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef }), /copilot-cli/);
-
-  setVersions({ worker: '1.2.4', dsh: '4.5.7' });
-  const result = verifyAdapterVersionBumps({ repoRoot: root, baseRef });
-  assert.deepEqual(result.requiredAdapters.sort(), ['copilot-cli', 'dsh']);
-  assert.equal(result.currentVersions['copilot-cli'], '1.2.4');
-  assert.equal(result.currentVersions.dsh, '4.5.7');
+test('adapter runtime edits do not require bumping either adapter version', (t) => {
+  const { root, baseRef, setVersions } = adapterVersionFixture(t);
+  for (const file of ['adapters/copilot-worker/src/runner.mjs', 'adapters/dsh-plugin/src/runtime.mjs', BRIDGE]) {
+    fs.appendFileSync(path.join(root, file), '\nexport const newRuntimeBehavior = true;\n');
+    const result = verifyAdapterVersionFloor({ repoRoot: root, baseRef });
+    assert.deepEqual(result.currentVersions, result.baseVersions);
+  }
+  setVersions({ worker: '1.2.4' });
+  assert.deepEqual(verifyAdapterVersionFloor({ repoRoot: root, baseRef }).currentVersions, { 'copilot-cli': '1.2.4', dsh: '4.5.6' });
 });
 
-test('adapter version bump gate enforces single-adapter changes without false positives on the other side', (t) => {
-  const copilotCase = adapterBumpFixture(t);
-  write(copilotCase.root, 'adapters/copilot-worker/src/runner.mjs', 'export const runner = 2;\n');
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: copilotCase.root, baseRef: copilotCase.baseRef }), /copilot-cli/);
-  copilotCase.setVersions({ worker: '1.2.4', dsh: '4.5.6' });
-  const copilotRes = verifyAdapterVersionBumps({ repoRoot: copilotCase.root, baseRef: copilotCase.baseRef });
-  assert.deepEqual(copilotRes.requiredAdapters, ['copilot-cli']);
-
-  const dshCase = adapterBumpFixture(t);
-  write(dshCase.root, 'adapters/dsh-plugin/src/runtime.mjs', "import '../../shared/bridge.mjs';\nexport const runtime = 2;\n");
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: dshCase.root, baseRef: dshCase.baseRef }), /dsh/);
-  dshCase.setVersions({ worker: '1.2.3', dsh: '4.5.7' });
-  const dshRes = verifyAdapterVersionBumps({ repoRoot: dshCase.root, baseRef: dshCase.baseRef });
-  assert.deepEqual(dshRes.requiredAdapters, ['dsh']);
-});
-
-test('adapter version bump gate rejects version downgrades even without source changes', (t) => {
-  const { root, baseRef, setVersions } = adapterBumpFixture(t);
+test('adapter version floor rejects version downgrades even without source changes', (t) => {
+  const { root, baseRef, setVersions } = adapterVersionFixture(t);
   setVersions({ worker: '1.2.2', dsh: '4.5.6' });
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef }), /downgrade|must not decrease|1\.2\.3.*1\.2\.2/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef }), /downgrade|must not decrease|1\.2\.3.*1\.2\.2/i);
   setVersions({ worker: '1.2.3', dsh: '4.5.5' });
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef }), /downgrade|must not decrease|4\.5\.6.*4\.5\.5/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef }), /downgrade|must not decrease|4\.5\.6.*4\.5\.5/i);
 });
 
-test('adapter version bump gate does not trigger on docs, tests, or version-metadata-only edits', (t) => {
-  const { root, baseRef, setVersions } = adapterBumpFixture(t);
-  write(root, 'docs/release-notes.md', '# Notes\n');
-  write(root, 'adapters/dsh-plugin/test/sample.test.mjs', 'export const ok = true;\n');
-  write(root, 'adapters/copilot-worker/test/sample.test.mjs', 'export const ok = true;\n');
-  let result = verifyAdapterVersionBumps({ repoRoot: root, baseRef });
-  assert.deepEqual(result.requiredAdapters, []);
-
-  setVersions({ worker: '1.2.4', dsh: '4.5.7' });
-  result = verifyAdapterVersionBumps({ repoRoot: root, baseRef });
-  assert.deepEqual(result.requiredAdapters, []);
+test('DSH minShellVersion must be supported by the package and change only with a shell release', (t) => {
+  const { root, baseRef, setVersions } = adapterVersionFixture(t);
+  setVersions({ minShellVersion: '5.0.0' });
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef }), /minShellVersion <= version/);
+  setVersions({ minShellVersion: '4.0.1' });
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef }), /require a new shell package version/);
+  setVersions({ minShellVersion: '4.0.1', dsh: '4.5.7' });
+  assert.equal(verifyAdapterVersionFloor({ repoRoot: root, baseRef }).currentVersions.dsh, '4.5.7');
 });
 
-test('adapter version bump gate fails closed when the Git baseline is unavailable or invalid', (t) => {
+test('adapter version floor fails closed when the Git baseline is unavailable or invalid', (t) => {
   const noGit = fixture(t);
   writeVersions(noGit);
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: noGit }), /baseline|Git metadata/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: noGit }), /baseline|Git metadata/i);
 
   const emptyRepo = fixture(t);
   runGit(emptyRepo, 'init', '--quiet');
   writeVersions(emptyRepo);
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: emptyRepo }), /baseline|HEAD/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: emptyRepo }), /baseline|HEAD/i);
 
-  const { root, baseRef } = adapterBumpFixture(t);
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef: 'not-a-commit' }), /baseline/i);
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: root, baseRef, git: path.join(root, 'missing-git') }), /Git executable/i);
+  const { root, baseRef } = adapterVersionFixture(t);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef: 'not-a-commit' }), /baseline/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef, git: path.join(root, 'missing-git') }), /Git executable/i);
 
   const single = fixture(t);
   runGit(single, 'init', '--quiet');
-  write(single, 'adapters/copilot-worker/package.json', '{"version":"1.2.3"}');
-  write(single, 'adapters/dsh-plugin/package.json', '{"version":"4.5.6"}');
-  write(single, WORKER, "function readWorkerPackageVersion() {\n  return '1.2.3';\n}\n");
-  write(single, SUPERVISOR, 'export const s = 1;\n');
-  write(single, BRIDGE, "export class Bridge { constructor({ version = '4.5.6' } = {}) {} }\n");
-  write(single, BUILDER, `const INCLUDE_FILES = ['adapters/copilot-worker/package.json', '${WORKER}', '${SUPERVISOR}', '${BRIDGE}'];\n`);
-  write(single, HOSTS, "const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '4.5.6', 'copilot-cli': '1.2.3' });\n");
+  writeVersions(single);
   runGit(single, 'add', '.');
   runGit(single, 'commit', '--quiet', '-m', 'only commit');
-  assert.throws(() => verifyAdapterVersionBumps({ repoRoot: single, baseRef: '' }), /baseline/i);
+  assert.throws(() => verifyAdapterVersionFloor({ repoRoot: single, baseRef: '' }), /baseline/i);
 });

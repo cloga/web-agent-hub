@@ -35,9 +35,10 @@ Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent be
 
 Cloud `web/**` and `api/**` changes auto-deploy via `.github/workflows/deploy-swa.yml` when merged to `main`, but local host adapters (`adapters/dsh-plugin/**` and `adapters/copilot-worker/**`) run on user machines and require explicit rollout hygiene:
 
-1. **Bump adapter versions when host-side rollout is needed**:
-   - Update `version` in the affected adapter (`adapters/dsh-plugin/package.json` + `adapters/shared/bridge.mjs`, and/or `adapters/copilot-worker/package.json` + `adapters/copilot-worker/src/index.mjs`) and `RECOMMENDED_ADAPTER_VERSIONS` in `api/src/functions/hosts.js` so the Web admin panel flags outdated hosts with an update badge and instructions.
-   - Mechanically enforced by `verifyAdapterVersionBumps` in `scripts/verify-repo-guardrails.mjs`: changes to shared runtime modules (`adapters/shared/*.mjs`) must bump **both** `dsh` and `copilot-cli`; single-adapter packaging changes must bump that adapter; downgrades and unchanged versions on changed packaging inputs fail closed, while docs/tests/version-metadata-only edits do not trigger false positives.
+1. **Use digest-driven adapter rollout**:
+   - Ordinary adapter PRs must not bump semver. The deterministic `bundle.bin` SHA-256 drives By-Turn Drain and the Web update badge for both adapters, including same-version updates. Reuse live DSH assets only if version, `minShellVersion`, and bundle SHA-256 match; verify the reused bytes before staging.
+   - Reserve manual semver bumps for explicit releases and DSH thin-shell `minShellVersion` changes. Keep package, runtime/shell, and API fallback versions in sync. `verify-repo-guardrails.mjs` still rejects inconsistent versions, downgrades, and missing release inputs.
+   - Confirm rollout from a deployed manifest covering the merge and matching bundle digests from online hosts. Legacy hosts without digest evidence can confirm only after a semver advance. Older same-version baselines without digest-aware updaters may need a one-time manual refresh.
 2. **Build & contract-check DSH plugin changes**:
    - Whenever `adapters/shared/**` or `adapters/dsh-plugin/src/**` changes, run `npm run build:dsh` and `node adapters/dsh-plugin/scripts/verify-dsh-contract.mjs` before merging.
 

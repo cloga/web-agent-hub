@@ -60,4 +60,4 @@ async function observePostDeployCanary({ store, order, targetHosts, release = ge
   observedReleaseByStore.set(store, release.sha);
 }
 
-module.exports = { observePostDeployCanary, readPostDeployCanary };
+module.exports = { observePostDeployCanary, readPostDeployCanary, getProductionRelease };

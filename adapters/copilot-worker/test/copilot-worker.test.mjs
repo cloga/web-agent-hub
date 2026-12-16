@@ -1337,8 +1337,10 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
     const supervisor = new CopilotWorkerSupervisor({
       updateMode: 'http',
       hubUrl: 'https://hub.example.test',
+      repoRoot: tmpRoot,
       runtimeDir,
       autoUpdate: false,
+      env: {},
       fetchImpl: fakeFetch,
       spawnImpl: (_bin, args) => {
         spawnedEntries.push(args[0]);
@@ -1352,7 +1354,7 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
 
     // 1. Corrupt bundle is rejected by sha256 check
     bundleMode = 'corrupt';
-    const badRes = await supervisor.checkForUpdate({ force: true });
+    const badRes = await supervisor.checkForUpdate();
     assert.equal(badRes.status, 'error');
     assert.equal(badRes.reason, 'sha256-mismatch');
     assert.equal(lastBundleHeaders && lastBundleHeaders['Accept-Encoding'], 'identity');
@@ -1360,14 +1362,14 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
 
     // 1b. Tampered uncompressed JSON is also rejected
     bundleMode = 'corrupt-json';
-    const badJsonRes = await supervisor.checkForUpdate({ force: true });
+    const badJsonRes = await supervisor.checkForUpdate();
     assert.equal(badJsonRes.status, 'error');
     assert.equal(badJsonRes.reason, 'sha256-mismatch');
     assert.equal(spawnedEntries.length, 1);
 
     // 2. Transparently decompressed bundle verifies via uncompressedSha256 and updates cleanly
     bundleMode = 'decompressed';
-    const decompRes = await supervisor.checkForUpdate({ force: true });
+    const decompRes = await supervisor.checkForUpdate();
     assert.equal(decompRes.status, 'updated', decompRes.reason);
     assert.equal(decompRes.mode, 'http');
     assert.equal(spawnedEntries.length, 2);
@@ -1425,8 +1427,10 @@ test('buildCopilotWorkerRelease: deterministic bundle.bin keeps sha256 stable ac
     const supervisor = new CopilotWorkerSupervisor({
       updateMode: 'http',
       hubUrl: 'https://hub.example.test',
+      repoRoot: tmpRoot,
       runtimeDir,
       autoUpdate: false,
+      env: {},
       fetchImpl: async (url) => {
         if (String(url).includes('manifest.json')) {
           return { ok: true, status: 200, json: async () => activeManifest };
@@ -1442,15 +1446,13 @@ test('buildCopilotWorkerRelease: deterministic bundle.bin keeps sha256 stable ac
     });
 
     supervisor.start();
-    const first = await supervisor.checkForUpdate({ force: true });
+    const first = await supervisor.checkForUpdate();
     assert.equal(first.status, 'updated');
     assert.equal(bundleFetches, 1);
 
     activeManifest = manifest2;
     const second = await supervisor.checkForUpdate();
     assert.equal(second.status, 'up-to-date');
-    const secondForced = await supervisor.checkForUpdate({ force: true });
-    assert.equal(secondForced.status, 'up-to-date');
     assert.equal(bundleFetches, 1, 'redeployed manifest with unchanged bundle sha256 must not re-fetch or drain');
     await supervisor.stop();
 

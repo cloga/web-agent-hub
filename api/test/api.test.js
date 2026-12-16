@@ -244,6 +244,40 @@ test('store: validates attachment magic bytes and rejects SVG/spoofed PNG', () =
   assert.ok(cd.includes(encodeURIComponent('附件1-1：上海证券交易所报告表.xlsx')));
 });
 
+test('current bundle digest survives heartbeat persistence and drives the same-version update badge', async (t) => {
+  const fs = require('node:fs');
+  const read = fs.readFileSync;
+  const digest = 'a'.repeat(64);
+  t.mock.method(fs, 'readFileSync', (file, ...args) => typeof file === 'string' && file.endsWith('production-release.json')
+    ? JSON.stringify({ sha: 'b'.repeat(40), versions: RECOMMENDED_ADAPTER_VERSIONS, adapterDigests: { dsh: digest } })
+    : read(file, ...args));
+  const priorEnv = { ...process.env };
+  Object.assign(process.env, makeEnv(), { HUB_PUBLIC_URL: 'https://ai.cloga.cc' });
+  t.after(() => { process.env = priorEnv; });
+  resetStoreForTest(new MemoryStore());
+  const login = await handleLogin(makeReq({ body: { passcode: 'mom-pass' } }));
+  const cookie = login.headers['Set-Cookie'].split(';')[0];
+  for (const [status, expected] of [
+    [{ currentSha: 'c'.repeat(12), mode: 'http' }, true],
+    [{ currentSha: `${digest.slice(0, 12)}${'b'.repeat(52)}` }, true],
+    [{ currentSha: digest }, false],
+    [{ currentSha: digest.slice(0, 12) }, false],
+    [{ mode: 'git', currentSha: 'c'.repeat(12) }, false],
+    [{}, false],
+  ]) {
+    const hb = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
+      body: { adapterType: 'dsh', version: RECOMMENDED_ADAPTER_VERSIONS.dsh, updateStatus: status },
+    }));
+    assert.equal(hb.status, 200);
+    const res = await handleListHosts(makeReq({ headers: { cookie } }));
+    const host = res.jsonBody.hosts[0];
+    assert.equal(host.updateStatus.currentSha, status.currentSha);
+    assert.equal(host.recommendedSha, digest.slice(0, 12));
+    assert.equal(host.updateAvailable, expected);
+  }
+});
+
 test('end-to-end API flow: login, host heartbeat, session isolation, turn, and attachment', async () => {
   const env = makeEnv();
   const prevEnv = { ...process.env };

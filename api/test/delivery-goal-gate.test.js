@@ -361,7 +361,10 @@ test('host reconciliation samples time after reading the directory and rejects t
   const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
   const { roomId, workOrderId } = order;
   await store.createWorkOrder(roomId, order);
-  const reader = coordinatorReader({ hostTargets: async () => ({ dsh: '0.2.100' }) });
+  const reader = coordinatorReader({
+    hostTargets: async () => ({ dsh: { version: '0.2.100', previousVersion: '0.2.99' } }),
+    liveDeployment: async () => productionManifest(MERGE_SHA),
+  });
   const tick = async (seconds, firstHeartbeat) => {
     await runPostMergeDeployCoordinator({
       store, orders: [await store.getWorkOrder(roomId, workOrderId)], reader,
@@ -374,13 +377,14 @@ test('host reconciliation samples time after reading the directory and rejects t
     });
     return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus.hostUpdated;
   };
-  const observation = await tick(30, 31);
+  await tick(10, 9);
+  const observation = await tick(130, 131);
   assert.equal(observation.status, 'partial');
   assert.deepEqual(observation.hosts.map(({ status }) => status), ['offline_or_stale', 'confirmed']);
 });
 
 for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure', createAzureStore]]) {
-  test(`${name}: the covering deployment pins the superseding adapter version, not arbitrary newer versions`, async () => {
+  test(`${name}: a superseding deployment requires its digest or a real legacy semver advance`, async () => {
     const store = createStore();
     const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
     const { roomId, workOrderId } = order;
@@ -390,7 +394,10 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     const laterOrder = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO, roomId, workOrderId: 'wo-later', prNumber: 132, mergeCommitSha: deployedSha });
     await store.createWorkOrder(roomId, laterOrder);
     const reader = coordinatorReader({
-      hostTargets: async (ref) => ({ dsh: ref.mergeCommitSha === deployedSha ? targetVersion : '0.2.100' }),
+      hostTargets: async (ref) => ({ dsh: {
+        version: ref.mergeCommitSha === deployedSha ? targetVersion : '0.2.100',
+        previousVersion: '0.2.100',
+      } }),
       liveDeployment: async () => productionManifest(deployedSha),
       rolloutTarget: async (adapter, deployment) => {
         assert.equal(adapter, 'dsh');
@@ -398,11 +405,11 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
         return { commitSha: deployedSha, version: targetVersion, sha256: DSH_MANIFEST_SHA256 };
       },
     });
-    const tick = async (seconds, version) => {
+    const tick = async (seconds, version, currentSha) => {
       await runPostMergeDeployCoordinator({
         store, orders: await Promise.all([workOrderId, laterOrder.workOrderId].map((id) => store.getWorkOrder(roomId, id))),
         reader, nowMs: Date.parse(isoAt(seconds)),
-        hosts: [{ hostId: 'dsh-host', adapterType: 'dsh', version, lastSeenAt: isoAt(seconds - 1) }], nodes: [],
+        hosts: [{ hostId: 'dsh-host', adapterType: 'dsh', version, updateStatus: { currentSha }, lastSeenAt: isoAt(seconds - 1) }], nodes: [],
       });
       return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus;
     };
@@ -412,8 +419,8 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     assert.equal(stale.deploymentBatch.batchId, (await store.getWorkOrder(roomId, laterOrder.workOrderId)).releaseStatus.deploymentBatch.batchId);
     assert.equal(stale.hostUpdated.status, 'unconfirmed');
     assert.equal(stale.hostUpdated.targets.dsh, targetVersion);
-    assert.equal((await tick(190, '0.2.103')).hostUpdated.status, 'unconfirmed');
-    assert.equal((await tick(250, targetVersion)).hostUpdated.status, 'confirmed');
+    assert.equal((await tick(190, '0.2.103', COPILOT_MANIFEST_SHA256)).hostUpdated.status, 'unconfirmed');
+    assert.equal((await tick(250, '0.2.103')).hostUpdated.status, 'confirmed');
   });
 
   test(`${name}: simultaneous sweeps persist one batch for consecutive merges and confirm exact/ancestor coverage`, async () => {
@@ -483,7 +490,7 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     assert.equal((await store.getPostMergeDeployBatch()).value.status, 'published');
   });
 
-  test(`${name}: unknown, failed and in-flight deploy evidence cannot settle; both adapter versions must converge`, async () => {
+  test(`${name}: unknown, failed and in-flight deploys cannot settle; same-version hosts must converge by digest`, async () => {
     const store = createStore();
     const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });
     const { roomId, workOrderId } = order;
@@ -491,10 +498,17 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     let live = null;
     let run = { status: 'unavailable' };
     const targets = { dsh: '0.2.100', 'copilot-cli': '0.2.104' };
-    const reader = coordinatorReader({ liveDeployment: async () => live, deployRun: async () => run, hostTargets: async () => targets });
-    const tick = async (seconds, versions) => {
+    let artifactSha = OLD_MERGE_SHA;
+    const reader = coordinatorReader({
+      liveDeployment: async () => live, deployRun: async () => run,
+      hostTargets: async () => Object.fromEntries(Object.entries(targets).map(([adapter, version]) => [adapter, { version, previousVersion: version }])),
+      rolloutTarget: async (adapter, deployed) => ({
+        ...await coordinatorReader().rolloutTarget(adapter, deployed), commitSha: artifactSha,
+      }),
+    });
+    const tick = async (seconds, versions, digests = {}) => {
       const hosts = Object.entries(versions).map(([adapterType, version]) => ({
-        hostId: `${adapterType}-host`, adapterType, version, lastSeenAt: isoAt(seconds - 1),
+        hostId: `${adapterType}-host`, adapterType, version, updateStatus: { currentSha: digests[adapterType] }, lastSeenAt: isoAt(seconds - 1),
       }));
       await runPostMergeDeployCoordinator({
         store, orders: [await read()], reader, nowMs: Date.parse(isoAt(seconds)), hosts,
@@ -505,14 +519,13 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     await store.createWorkOrder(roomId, order);
     let release = await tick(10, { dsh: targets.dsh, 'copilot-cli': '0.2.103' });
     assert.equal(release.deployed.status, 'inconclusive');
-    assert.equal(release.hostUpdated.status, 'partial');
-    assert.deepEqual((await read()).releaseStatus.hostUpdated.hosts.map(({ status }) => status), ['confirmed', 'version_mismatch']);
+    assert.equal(release.hostUpdated.status, 'unconfirmed');
     live = productionManifest('1'.repeat(40));
     run = { status: 'in_progress' };
     release = await tick(130, { dsh: targets.dsh });
     assert.equal(release.deployed.status, 'unconfirmed');
     assert.equal(release.deployed.note, 'production_deployment_in_progress');
-    assert.equal(release.hostUpdated.status, 'partial');
+    assert.equal(release.hostUpdated.status, 'unconfirmed');
     run = { status: 'no_failed_upload', failures: [{ sha: '1'.repeat(40), failedAt: Date.parse(isoAt(180)) }] };
     release = await tick(190, { dsh: '0.2.101', 'copilot-cli': '0.2.103' });
     assert.equal(release.deployed.status, 'unconfirmed');
@@ -523,11 +536,18 @@ for (const [name, createStore] of [['memory', () => new MemoryStore()], ['Azure'
     release = await tick(250, targets);
     assert.equal(release.deployed.status, 'failed');
     assert.equal(release.stage, 'merged');
-    assert.equal(release.hostUpdated.status, 'confirmed');
+    assert.equal(release.hostUpdated.status, 'unconfirmed');
     live = productionManifest(MERGE_SHA);
-    release = await tick(310, targets);
+    const digests = { dsh: DSH_MANIFEST_SHA256.slice(0, 12), 'copilot-cli': COPILOT_MANIFEST_SHA256 };
+    artifactSha = '1'.repeat(40);
+    release = await tick(310, targets, digests);
     assert.equal(release.deployed.status, 'confirmed');
     assert.equal(release.stage, 'deployed');
+    assert.equal(release.hostUpdated.status, 'unconfirmed', 'a matching digest cannot prove a manifest that predates the merge');
+    artifactSha = MERGE_SHA;
+    assert.equal((await tick(370, targets, { dsh: digests.dsh })).hostUpdated.status, 'partial', 'legacy same-version heartbeat is not evidence');
+    assert.equal((await tick(430, { ...targets, 'copilot-cli': '0.2.103' }, digests)).hostUpdated.status, 'partial', 'digest cannot override a lower version');
+    assert.equal((await tick(490, { ...targets, 'copilot-cli': '0.2.105' }, digests)).hostUpdated.status, 'confirmed');
   });
 }
 
@@ -562,7 +582,10 @@ test('deployment reader verifies the public source, complete adapter diff, and m
   });
   const merge = await reader.merge(ref);
   assert.equal(merge.status, 'verified');
-  assert.deepEqual(await reader.hostTargets(ref, merge), { 'copilot-cli': '', dsh: '0.2.100' });
+  assert.deepEqual(await reader.hostTargets(ref, merge), {
+    'copilot-cli': { version: '0.2.103', previousVersion: '0.2.103' },
+    dsh: { version: '0.2.100', previousVersion: '0.2.99' },
+  });
   assert.equal((await reader.liveDeployment()).sha, liveSha);
   assert.equal(await reader.compare(MERGE_SHA, liveSha), 'ahead');
   assert.deepEqual(await reader.deployRun(), { status: 'unavailable' });
@@ -756,7 +779,7 @@ test('Goal Gate accepts a reused DSH artifact from the verified batch with recei
   const artifactSha = '3'.repeat(40);
   const targetVersion = '0.2.100';
   const reader = coordinatorReader({
-    hostTargets: async () => ({ dsh: '0.2.99' }),
+    hostTargets: async () => ({ dsh: { version: '0.2.99', previousVersion: '0.2.98' } }),
     liveDeployment: async () => productionManifest(deployedSha),
     rolloutTarget: async () => ({ commitSha: artifactSha, version: targetVersion, sha256: DSH_MANIFEST_SHA256, minShellVersion: '0.2.24' }),
   });

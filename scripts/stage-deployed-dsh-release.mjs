@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDshPluginBundle } from '../adapters/dsh-plugin/scripts/build-release.mjs';
 
 const directory = '/releases/dsh-plugin/';
 const versionPattern = /^\d+\.\d+\.\d+$/;
+const digestPattern = /^[a-f0-9]{64}$/;
 
 function newerVersion(candidate, existing) {
   const current = existing.split('.').map(Number);
@@ -15,9 +18,12 @@ function newerVersion(candidate, existing) {
 }
 
 export async function stageDeployedDshRelease({
-  origin, version, outDir, fetchImpl = fetch, maxAttempts = 3, retryDelayMs = 1500,
+  origin, version, minShellVersion, sha256, commit, outDir, fetchImpl = fetch, maxAttempts = 3, retryDelayMs = 1500,
 }) {
-  if (!versionPattern.test(version)) throw new Error('Invalid DSH package version.');
+  if (!versionPattern.test(version) || !versionPattern.test(minShellVersion) || !digestPattern.test(sha256)) {
+    throw new Error('Invalid local DSH bundle identity.');
+  }
+  if (commit !== undefined && !/^[a-f0-9]{40}$/.test(commit)) throw new Error('Invalid local DSH commit.');
   const site = new URL(origin);
   if (site.protocol !== 'https:' || ![site.origin, `${site.origin}/`].includes(origin)) {
     throw new Error('DSH release staging requires the deployment HTTPS origin.');
@@ -56,11 +62,13 @@ export async function stageDeployedDshRelease({
   };
   const manifestBytes = await download('manifest.json');
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
-  if (manifest?.format !== 'web-agent-hub-dsh-plugin-manifest-v1' || !versionPattern.test(manifest.version)) {
+  if (manifest?.format !== 'web-agent-hub-dsh-plugin-manifest-v1' || !versionPattern.test(manifest.version)
+    || !versionPattern.test(manifest.minShellVersion) || !digestPattern.test(manifest.sha256)) {
     throw new Error('Invalid deployed DSH manifest.');
   }
   if (newerVersion(version, manifest.version)) return false;
   if (manifest.version !== version) throw new Error('Refusing to publish an older DSH package version.');
+  if (manifest.minShellVersion !== minShellVersion || manifest.sha256 !== sha256) return false;
 
   const tgz = `dsh-web-agent-hub-${version}.tgz`;
   const latest = 'dsh-web-agent-hub-latest.tgz';
@@ -84,7 +92,8 @@ export async function stageDeployedDshRelease({
   ]);
   await mkdir(outDir, { recursive: true });
   await Promise.all([
-    writeFile(join(outDir, 'manifest.json'), manifestBytes),
+    // The bundle and shell are reused byte for byte; this checkout proves the same bundle content.
+    writeFile(join(outDir, 'manifest.json'), commit ? `${JSON.stringify({ ...manifest, commit }, null, 2)}\n` : manifestBytes),
     writeFile(join(outDir, bundle), bundleBytes),
     writeFile(join(outDir, tgz), shellBytes),
     writeFile(join(outDir, latest), latestBytes),
@@ -93,9 +102,11 @@ export async function stageDeployedDshRelease({
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { version } = JSON.parse(await readFile(new URL('../adapters/dsh-plugin/package.json', import.meta.url), 'utf8'));
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const { version, minShellVersion, sha256 } = buildDshPluginBundle({ repoRoot });
+  const commit = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
   const reused = await stageDeployedDshRelease({
-    origin: process.env.HUB_DEPLOY_URL, version,
+    origin: process.env.HUB_DEPLOY_URL, version, minShellVersion, sha256, commit,
     outDir: fileURLToPath(new URL(`../web${directory}`, import.meta.url)),
   });
   await writeFile(process.env.GITHUB_OUTPUT, `reused=${reused}\n`, { flag: 'a' });

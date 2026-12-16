@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDshPluginBundle } from './build-release.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sharedDir = path.resolve(root, '..', 'shared');
@@ -30,5 +31,8 @@ for (const file of fs.readdirSync(srcDir)) {
   );
   fs.writeFileSync(path.join(libDir, destName), content, 'utf8');
 }
+
+const { sha256, uncompressedSha256 } = buildDshPluginBundle({ repoRoot: path.resolve(root, '..', '..') });
+fs.writeFileSync(path.join(libDir, 'baseline-bundle.json'), `${JSON.stringify({ sha256, uncompressedSha256 })}\n`);
 
 console.log('[dsh-web-agent-hub] built lib/ cleanly.');

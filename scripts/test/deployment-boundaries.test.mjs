@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,8 @@ import { runInNewContext } from 'node:vm';
 import { configureDeployment } from '../configure-swa-deployment.mjs';
 import { scanSourceText } from '../source-sanitization.mjs';
 import { stageDeployedDshRelease } from '../stage-deployed-dsh-release.mjs';
+import { buildDshPluginRelease } from '../../adapters/dsh-plugin/scripts/build-release.mjs';
+import { buildCopilotWorkerRelease } from '../../adapters/copilot-worker/scripts/build-release.mjs';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
 const { normalizeToolkits } = createRequire(import.meta.url)('../../api/src/lib/groupChat.js');
@@ -211,7 +213,7 @@ test('deployment CLI stamps default and explicit staged HTML without rewriting c
   assert.equal(await readFile(config, 'utf8'), baseline, 'validate all assets before writing either output');
 });
 
-test('managed production preflight stamps the exact checkout and both adapter package versions into the API upload', async (t) => {
+test('managed production preflight stamps the exact checkout, adapter versions and deterministic published digests', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'wah-release-stamp-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const put = async (file, contents) => {
@@ -225,10 +227,13 @@ test('managed production preflight stamps the exact checkout and both adapter pa
   await put('scripts/configure-swa-deployment.mjs', read('scripts/configure-swa-deployment.mjs'));
   await put('web/staticwebapp.config.json', read('web/staticwebapp.config.json'));
   await put('web/index.html', '<title>Fixture</title>');
+  await cp(new URL('../../adapters/', import.meta.url), join(dir, 'adapters'), {
+    recursive: true, filter: (file) => !/[\\/](?:node_modules|lib|test)$/.test(file),
+  });
   await put('adapters/dsh-plugin/package.json', '{"version":"0.2.100"}');
   await put('adapters/copilot-worker/package.json', '{"version":"0.2.104"}');
   await mkdir(join(dir, 'api'));
-  const result = spawnSync(process.execPath, [join(dir, 'scripts', 'configure-swa-deployment.mjs')], {
+  const run = () => spawnSync(process.execPath, [join(dir, 'scripts', 'configure-swa-deployment.mjs')], {
     cwd: dir, encoding: 'utf8',
     env: {
       ...process.env, GITHUB_OUTPUT: '', HUB_DEPLOY_URL: 'https://ai.cloga.cc',
@@ -236,10 +241,25 @@ test('managed production preflight stamps the exact checkout and both adapter pa
       HUB_DEPLOY_FRAME_ANCESTORS_JSON: '["https://embed.example.test"]',
     },
   });
+  const result = run();
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(await readFile(join(dir, 'api', 'production-release.json'), 'utf8')), {
-    sha: git('rev-parse', 'HEAD'), versions: { dsh: '0.2.100', 'copilot-cli': '0.2.104' },
-  });
+  const stamp = JSON.parse(await readFile(join(dir, 'api', 'production-release.json'), 'utf8'));
+  assert.equal(stamp.sha, git('rev-parse', 'HEAD'));
+  assert.deepEqual(stamp.versions, { dsh: '0.2.100', 'copilot-cli': '0.2.104' });
+  for (const [adapter, build] of Object.entries({ dsh: buildDshPluginRelease, 'copilot-cli': buildCopilotWorkerRelease })) {
+    const outDir = join(dir, 'releases', adapter);
+    assert.equal(build({ repoRoot: dir, outDir }).sha256, stamp.adapterDigests[adapter]);
+    assert.equal(createHash('sha256').update(await readFile(join(outDir, 'bundle.bin'))).digest('hex'), stamp.adapterDigests[adapter]);
+  }
+  const source = 'adapters/shared/bridge.mjs';
+  await put(source, read(source).replace(/\r?\n/g, '\r\n'));
+  assert.equal(run().status, 0);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'api', 'production-release.json'), 'utf8')).adapterDigests, stamp.adapterDigests);
+  await put(source, `${read(source)}\nexport const releaseDigestFixture = true;\n`);
+  assert.equal(run().status, 0);
+  const changed = JSON.parse(await readFile(join(dir, 'api', 'production-release.json'), 'utf8'));
+  assert.deepEqual(changed.versions, stamp.versions);
+  for (const adapter of ['dsh', 'copilot-cli']) assert.notEqual(changed.adapterDigests[adapter], stamp.adapterDigests[adapter]);
 });
 
 test('bootstrap refuses a used, ambiguous or mismatched Azure target before touching upload credentials', () => {
@@ -306,7 +326,7 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
   const bundle = Buffer.from('known bundle');
   const shell = Buffer.from('known shell');
   const manifest = JSON.stringify({
-    format: 'web-agent-hub-dsh-plugin-manifest-v1', version,
+    format: 'web-agent-hub-dsh-plugin-manifest-v1', version, minShellVersion: '1.0.0',
     bundlePath: `${prefix}bundle.bin`, sizeBytes: bundle.length, sha256: sha(bundle),
     shellTarballPath: `${prefix}${tarball}`, shellTarballSizeBytes: shell.length, shellTarballSha256: sha(shell),
     shellLatestTarballPath: `${prefix}dsh-web-agent-hub-latest.tgz`,
@@ -319,9 +339,11 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
     const content = files.get(url.slice(`${origin}${prefix}`.length));
     return content ? new Response(content) : new Response(null, { status: 404 });
   };
-  const options = { origin, version, outDir, fetchImpl };
+  const options = { origin, version, minShellVersion: '1.0.0', sha256: sha(bundle), outDir, fetchImpl };
   assert.equal(await stageDeployedDshRelease({ ...options, version: '1.2.4' }), false);
   await assert.rejects(stageDeployedDshRelease({ ...options, version: '1.2.2' }), /older DSH/);
+  assert.equal(await stageDeployedDshRelease({ ...options, sha256: sha('changed runtime source') }), false);
+  assert.equal(await stageDeployedDshRelease({ ...options, minShellVersion: '1.1.0' }), false);
   files.delete(tarball);
   await assert.rejects(stageDeployedDshRelease(options), /HTTP 404/);
   files.set(tarball, Buffer.from('wrong shell'));
@@ -334,6 +356,9 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
   for (const file of [tarball, latest]) {
     assert.deepEqual(await readFile(join(outDir, file)), shell);
   }
+  const commit = 'e'.repeat(40);
+  assert.equal(await stageDeployedDshRelease({ ...options, commit }), true);
+  assert.deepEqual(JSON.parse(await readFile(join(outDir, 'manifest.json'), 'utf8')), { ...JSON.parse(manifest), commit });
 
   // Transient network timeouts and 5xx responses retry up to maxAttempts; deterministic 404 does not.
   let transientCalls = 0;

@@ -156,9 +156,9 @@ function createPostMergeDeployReader({ env = process.env, fetchImpl = globalThis
       if (mergeCommit?.sha !== ref.mergeCommitSha || !parent) return null;
       return Object.fromEntries(await Promise.all(adapters.map(async (adapter) => {
         const [target, previous] = await Promise.all([readVersion(adapter, ref.mergeCommitSha), readVersion(adapter, parent)]);
-        return [adapter, target && previous && target !== previous ? target : ''];
+        return [adapter, target ? { version: target, previousVersion: previous } : null];
       })));
-    }, (targets) => targets && Object.values(targets).every(Boolean));
+    }, (targets) => targets && Object.values(targets).every((target) => target?.previousVersion));
   }
 
   async function liveManifest(path, format) {

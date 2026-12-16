@@ -5,6 +5,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { mergedReleaseFields } = require('./liveE2e');
 const { compareSemver } = require('./deliveryGoalGate');
+const { hostBundleSha, bundleShaMatches } = require('./adapterReleaseDigest');
 const { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE: SOURCE, createPostMergeDeployReader, sha } = require('./postMergeDeployEvidence');
 
 const BATCH_QUIET_MS = 120_000;
@@ -189,7 +190,7 @@ async function adapterRollout(reader, order, ref, targets, deployed) {
     const target = previous[adapter] || await reader.rolloutTarget(adapter, deployed);
     if (!target) return [adapter, null];
     if (Object.hasOwn(targets || {}, adapter)) {
-      const minimum = targets[adapter];
+      const minimum = targets[adapter]?.version;
       const comparison = compareSemver(target.version, minimum);
       if (comparison === null || comparison < 0 || !covers(await reader.compare(ref.mergeCommitSha, target.commitSha))) return [adapter, null];
     }
@@ -198,15 +199,20 @@ async function adapterRollout(reader, order, ref, targets, deployed) {
   return { source: SOURCE, deployedCommitSha: deployed.sha, targets: Object.fromEntries(evidence.filter(([, target]) => target)) };
 }
 
-function hostStatus(order, targets, hosts, nodes, nowMs, mergedAt) {
-  if (!targets) return { status: 'unconfirmed', note: 'adapter_scope_unavailable' };
-  if (!Object.keys(targets).length) return { status: 'not_applicable', note: 'no_adapter_changes' };
+function hostStatus(order, mergedTargets, rollout, hosts, nodes, nowMs, mergedAt) {
+  if (!mergedTargets) return { status: 'unconfirmed', note: 'adapter_scope_unavailable' };
+  const adapters = [...new Set([...Object.keys(mergedTargets), ...declaredAdapters(order)])];
+  if (!adapters.length) return { status: 'not_applicable', note: 'no_adapter_changes' };
   const heartbeats = new Map(hosts.map((host) => [host.hostId, host]));
   const directory = new Map(nodes.map((node) => [node.agentId, node]));
   const targetHostIds = order.goalGate?.dod?.hostRollout?.targetHostIds || {};
   const observations = [];
+  const targets = {};
   let unknownScope = false;
-  for (const [adapter, targetVersion] of Object.entries(targets)) {
+  for (const adapter of adapters) {
+    const target = rollout?.targets[adapter];
+    const targetVersion = targets[adapter] = target?.version || mergedTargets[adapter]?.version || '';
+    const advanced = compareSemver(target?.version, mergedTargets[adapter]?.previousVersion) > 0;
     const explicit = targetHostIds[adapter];
     const eligible = (id) => directory.get(id)?.enabled !== false;
     const fresh = (host) => {
@@ -219,13 +225,17 @@ function hostStatus(order, targets, hosts, nodes, nowMs, mergedAt) {
       ...(order.releaseStatus.hostUpdated?.hosts || [])
         .filter((host) => host.adapter === adapter && eligible(host.hostId)).map((host) => host.hostId),
     ]);
-    if (!ids.size || !targetVersion) unknownScope = true;
+    if (!ids.size || !target) unknownScope = true;
     for (const hostId of [...ids].sort()) {
       const host = heartbeats.get(hostId);
       const online = eligible(hostId) && host?.adapterType === adapter && fresh(host) && Date.parse(host.lastSeenAt) >= mergedAt;
       const actual = online ? host.version || '' : '';
-      observations.push({ hostId, adapter, targetVersion, version: actual, status: !targetVersion ? 'target_version_unavailable'
-        : !online ? 'offline_or_stale' : actual === targetVersion ? 'confirmed' : actual ? 'version_mismatch' : 'version_unavailable' });
+      const comparison = compareSemver(actual, targetVersion);
+      const digest = hostBundleSha(host);
+      observations.push({ hostId, adapter, targetVersion, version: actual, status: !online ? 'offline_or_stale'
+        : !target ? 'target_bundle_unavailable' : comparison === null ? 'version_unavailable' : comparison < 0 ? 'version_mismatch'
+          : digest ? (bundleShaMatches(target.sha256, digest) ? 'confirmed' : 'bundle_mismatch')
+            : advanced ? 'confirmed' : 'bundle_unavailable' });
     }
   }
   const exact = observations.filter((item) => item.status === 'confirmed').length;
@@ -260,12 +270,9 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
     rollout = await adapterRollout(reader, order, ref, mergedTargets, effective);
     if (!hostFinal(release.hostUpdated, effective)) {
       const adapters = [...new Set([...Object.keys(mergedTargets || {}), ...declaredAdapters(order)])];
-      const targets = mergedTargets && Object.fromEntries(adapters.map((adapter) => [adapter,
-        effective?.status === 'confirmed' ? rollout?.targets[adapter]?.version || '' : mergedTargets[adapter] || '',
-      ]));
-      const directory = targets && Object.keys(targets).length ? await getDirectory() : { hosts: [], nodes: [], sampledAt: nowMs };
+      const directory = mergedTargets && adapters.length ? await getDirectory() : { hosts: [], nodes: [], sampledAt: nowMs };
       hostUpdated = {
-        ...hostStatus(order, targets, directory.hosts, directory.nodes, directory.sampledAt, refTime(ref)),
+        ...hostStatus(order, mergedTargets, rollout, directory.hosts, directory.nodes, directory.sampledAt, refTime(ref)),
         source: SOURCE, ...(effective?.status === 'confirmed' ? { deploymentSha: effective.sha } : {}),
         sampledAt: directory.sampledAt,
       };

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
 
 export const DEFAULT_RUNTIME_DIR = path.join(os.homedir(), '.dsh', 'web-agent-hub-runtime');
 export const DSH_PLUGIN_MANIFEST_FORMAT = 'web-agent-hub-dsh-plugin-manifest-v1';
@@ -45,6 +46,19 @@ export function resolveManifestUrl({ hubUrl = '', manifestUrl = '', env = proces
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function readBaselineBundle(logger) {
+  try {
+    const fingerprint = JSON.parse(fs.readFileSync(new URL('./baseline-bundle.json', import.meta.url), 'utf8'));
+    if (!/^[a-f0-9]{64}$/.test(fingerprint?.sha256) || !/^[a-f0-9]{64}$/.test(fingerprint.uncompressedSha256)) {
+      throw new Error('Invalid baseline bundle fingerprint');
+    }
+    return fingerprint;
+  } catch (error) {
+    if (error.code !== 'ENOENT') logger.warn?.('[dsh-hot-updater] Cannot read baseline bundle fingerprint:', error.message);
+    return null;
+  }
 }
 
 function isSafeRelativeBundlePath(relPath) {
@@ -212,6 +226,7 @@ export class DshHotUpdater {
     fetchImpl = globalThis.fetch,
     importModule = (specifier) => import(specifier),
     logger = console,
+    baselineBundle = readBaselineBundle(logger || console),
     env = process.env,
   }) {
     this.ctx = ctx;
@@ -233,6 +248,7 @@ export class DshHotUpdater {
     this.fetchImpl = fetchImpl;
     this.importModule = importModule;
     this.logger = logger || console;
+    this.baselineBundle = baselineBundle;
     this.env = env;
 
     this.dshToHubSession = new Map();
@@ -405,7 +421,7 @@ export class DshHotUpdater {
     this.activeEntryRel = '';
     this.activeStartedAt = Date.now();
     this.updateStatus.currentVersion = this.activeVersion;
-    this.updateStatus.currentSha = '';
+    this.updateStatus.currentSha = this.baselineBundle?.sha256?.slice(0, 12) || '';
     return runtime;
   }
 
@@ -584,13 +600,16 @@ export class DshHotUpdater {
         return { updated: false, reason: 'previously-failed', version: remoteVersion };
       }
 
-      if (remoteSha && remoteSha === this.activeSha256) {
+      const baselineMatches = this.activeSource === 'baseline' && this.activeVersion === remoteVersion
+        && /^[a-f0-9]{64}$/.test(remoteSha) && matchesBaselineBundle(this.baselineBundle, { ...manifest, sha256: remoteSha });
+      if ((remoteSha && remoteSha === this.activeSha256) || baselineMatches) {
+        if (baselineMatches) this.updateStatus.currentSha = remoteSha.slice(0, 12);
         this.updateStatus.lastResult = 'up-to-date';
         this.updateStatus.lastError = '';
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
       }
 
-      if (!this.activeSha256 && this.activeSource === 'baseline' && remoteVersion && compareSemver(remoteVersion, this.shellVersion) <= 0 && !force) {
+      if (this.activeSource === 'baseline' && remoteVersion && compareSemver(remoteVersion, this.shellVersion) < 0 && !force) {
         this.updateStatus.lastResult = 'up-to-date';
         this.updateStatus.lastError = '';
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
