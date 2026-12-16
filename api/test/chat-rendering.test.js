@@ -1394,3 +1394,95 @@ test('real browser: live progress feed surfaces intermediate notes and current t
     await site.close();
   }
 });
+
+test('orderChatMessages emits promptContext only when visible messages separate a live turn from its prompt', () => {
+  const start = source.indexOf('  function unplacedLiveTurnSource(');
+  const end = source.indexOf('  function renderLiveTurnContent(', start);
+  const orderStart = source.indexOf('  function coveredAssistantProgress(');
+  const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
+  const readTime = source.indexOf('  function getMessageTimestampMs(');
+  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
+    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`, {
+    isTurnTerminalMessage: () => false,
+    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
+  });
+  const prompt = { messageId: 'u-1', role: 'user', turnId: 't_q_111', content: '做一下吧', createdAt: '2026-12-16T04:46:06.000Z' };
+  const interleaved = { messageId: 'a-native', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: '2026-12-16T04:48:11.000Z' };
+  const direct = order([prompt], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
+  assert.equal(direct.at(-1)._liveTurnAnchor.promptContext, '');
+  const separated = order([prompt, interleaved], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
+  assert.equal(separated.at(-1)._liveTurnAnchor.promptContext, '做一下吧');
+  const dupOnly = order([prompt, interleaved], [{ turnId: 't_q_111', text: interleaved.content }], false, {}).entries;
+  assert.equal(dupOnly.at(-1)._liveTurnAnchor.promptContext, '', 'covered duplicate progress does not separate prompt');
+});
+
+test('real browser: running-tool silence badge and interleaved prompt context render cleanly at 1280px and 360px', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, handleHubEvent } = window.uxFixture;
+          const now = Date.now();
+          state.messages.push(
+            { messageId: 'u-interleaved', turnId: 't-silent', role: 'user', content: '做一下今日标准组合 PR2', createdAt: new Date(now - 180000).toISOString() },
+            { messageId: 'a-native-gap', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: new Date(now - 150000).toISOString() },
+          );
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-silent',
+            ts: new Date(now - 95000).toISOString(),
+            payload: {
+              label: '子代理 critic-pr2：正在调用 powershell：Run pytest（第 12 步）',
+              traceRevision: 1,
+              totalCount: 1,
+              traceStartedAt: now - 120000,
+              step: { ordinal: 1, revision: 1, label: 'task', at: now - 120000, status: 'running' },
+            },
+          });
+        });
+        const live = page.locator('[data-live-single-stream]');
+        const promptRef = live.locator('[data-live-prompt-context]');
+        await promptRef.waitFor({ timeout: 3000 });
+        assert.equal(await promptRef.textContent(), '正在回应：做一下今日标准组合 PR2');
+        const freshness = live.locator('[data-live-freshness]');
+        await freshness.waitFor({ state: 'visible', timeout: 3000 });
+        assert.match(await freshness.textContent(), /^静默 1m \d+s$/);
+        assert.equal(await live.locator('.turn-elapsed.is-live').isVisible(), true, 'total live timer stays visible alongside silence badge');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
+
+        // Fresh subagent progress hides the silence badge while keeping the updated step hint.
+        await page.evaluate(() => {
+          window.uxFixture.handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-silent',
+            ts: new Date().toISOString(),
+            payload: {
+              label: '子代理 critic-pr2：正在调用 grep：lynch_category（第 13 步）',
+              traceRevision: 1,
+              totalCount: 1,
+            },
+          });
+        });
+        await live.locator('.live-progress-current').filter({ hasText: '（第 13 步）' }).waitFor({ timeout: 3000 });
+        assert.equal(await freshness.isVisible(), false, 'fresh progress hides silence badge');
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});

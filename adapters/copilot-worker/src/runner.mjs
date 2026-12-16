@@ -695,17 +695,20 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
     const safeLabel = sanitizeRelayText(label, 60) || 'subagent';
     const subId = String(data.agentId || agentId || '').trim();
+    let finalSteps = 0;
     if (subId) {
       const subs = state.activeSubagents ??= new Map();
       if (etype === 'subagent.started') {
         if (!subs.has(subId) && subs.size >= MAX_ACTIVE_SUBAGENTS) subs.delete(subs.keys().next().value);
-        subs.set(subId, safeLabel);
+        subs.set(subId, { label: safeLabel, steps: 0 });
       } else {
+        const entry = subs.get(subId);
+        finalSteps = entry && typeof entry === 'object' ? Number(entry.steps) || 0 : 0;
         subs.delete(subId);
       }
     }
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
-    onTool(`${stage}：${safeLabel}`);
+    onTool(finalSteps > 0 ? `${stage}：${safeLabel}（共 ${finalSteps} 步）` : `${stage}：${safeLabel}`);
     if (typeof onDeliveryLifecycle === 'function') {
       if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
         onDeliveryLifecycle(data.deliveryLifecycle);
@@ -733,24 +736,41 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   }
 
   // Isolate subagent text from main assistant bubble (Example-portal lesson),
-  // while surfacing throttled progress hints without emitting root ToolTrace steps.
+  // while surfacing throttled progress hints with accurate step counts without emitting root ToolTrace steps.
   if (agentId) {
-    const subLabel = state.activeSubagents?.get(agentId) || 'subagent';
+    const subs = state.activeSubagents ??= new Map();
+    const rawEntry = subs.get(agentId);
+    const entry = rawEntry && typeof rawEntry === 'object'
+      ? rawEntry
+      : { label: typeof rawEntry === 'string' && rawEntry ? rawEntry : 'subagent', steps: 0 };
+    if (!rawEntry) {
+      if (subs.size >= MAX_ACTIVE_SUBAGENTS) subs.delete(subs.keys().next().value);
+      subs.set(agentId, entry);
+    } else if (typeof rawEntry === 'string') {
+      subs.set(agentId, entry);
+    }
+    const subLabel = entry.label;
     const now = Date.now();
     if (etype === 'tool.execution_start') {
       const rawName = String(data.toolName || data.name || '');
-      if (!isTurnLifecycleToolName(rawName)
-        && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
-        state.lastSubagentHintAt = now;
-        const toolName = sanitizeRelayText(rawName, 60) || 'tool';
-        const detail = extractToolDetail(rawName || 'tool', data.arguments);
-        onTool(detail ? `子代理 ${subLabel}：正在调用 ${toolName}：${detail}` : `子代理 ${subLabel}：正在调用 ${toolName}…`);
+      if (!isTurnLifecycleToolName(rawName)) {
+        entry.steps += 1;
+        if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
+          state.lastSubagentHintAt = now;
+          const toolName = sanitizeRelayText(rawName, 60) || 'tool';
+          const detail = extractToolDetail(rawName || 'tool', data.arguments);
+          const stepSuffix = `（第 ${entry.steps} 步）`;
+          onTool(detail
+            ? `子代理 ${subLabel}：正在调用 ${toolName}：${detail}${stepSuffix}`
+            : `子代理 ${subLabel}：正在调用 ${toolName}…${stepSuffix}`);
+        }
       }
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
         state.lastSubagentHintAt = now;
-        onTool(`子代理 ${subLabel}：${intent}`);
+        const stepSuffix = entry.steps > 0 ? `（第 ${entry.steps} 步）` : '';
+        onTool(`子代理 ${subLabel}：${intent}${stepSuffix}`);
       }
     }
     return;
