@@ -620,18 +620,22 @@ export class WebAgentHubBridge {
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
       ].filter(Boolean))];
       const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
+      const timedOutProfiles = new Set(Object.entries(readiness?.probes?.githubApi?.profiles || {})
+        .filter(([id, probe]) => probe.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
+        .map(([id]) => id));
       for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
         if (profileId === 'default') continue;
         const previous = profileMetadata.get(profileId);
         if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
           profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
-        } else if (!login && previous?.status === 'authenticated') {
+        } else if (!login && previous?.status === 'authenticated' && !timedOutProfiles.has(profileId)) {
           profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required' });
         }
       }
       const payload = {
         azureAuth: this.azureAuth.getCached(),
         githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
+          ...(timedOutProfiles.size ? { probeTimedOut: true } : {}),
           profiles: [...profileMetadata.values()] },
         displayName: this.displayName,
         adapterType: this.adapterType,
@@ -2159,11 +2163,12 @@ export class WebAgentHubBridge {
         if (this.stopped) return;
         const profile = snapshot.profiles.find((item) => item.profileId === profileId);
         if (!profile) return;
-        const status = profile.status;
+        const probeTimedOut = profile.probeTimedOut === true;
+        const status = probeTimedOut ? 'error' : profile.status;
         const key = `${sessionId}\0${profileId}`;
         const previous = this._githubStatusNotifications.get(key);
-        if (previous?.status === status && Date.now() - previous.at < 120000) return;
-        const marker = { status, at: Date.now() };
+        if (previous?.status === status && previous.probeTimedOut === probeTimedOut && Date.now() - previous.at < 120000) return;
+        const marker = { status, probeTimedOut, at: Date.now() };
         this._githubStatusNotifications.set(key, marker);
         if (this._githubStatusNotifications.size > 256) this._githubStatusNotifications.delete(this._githubStatusNotifications.keys().next().value);
         try {
@@ -2171,6 +2176,7 @@ export class WebAgentHubBridge {
             method: 'POST', headers: this._authHeaders(), signal: AbortSignal.timeout(8000),
             body: JSON.stringify({ sessionId, turnId, hostId: this.hostId, profileId, repo, status,
               ...(profile.login ? { login: profile.login } : {}),
+              ...(probeTimedOut ? { probeTimedOut } : {}),
               message: status === 'auth_required' ? 'GitHub profile authentication is required. Read-only conversation can continue.'
                 : status === 'error' ? 'GitHub profile could not be checked.' : 'GitHub profile authenticated.' }),
           });

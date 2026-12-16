@@ -1255,6 +1255,60 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     }
   });
 
+  test('inconclusive GitHub probes never ask for login and ignored cards stay dismissed until recovery and sign-out', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        const card = page.locator('#messages .github-auth-card');
+        const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+        const ignore = card.getByRole('button', { name: '忽略', exact: true });
+        let evidenceAt = Date.parse('2026-12-10T10:00:00Z');
+        const report = async (status, probeTimedOut) => {
+          evidenceAt += 121000;
+          await page.evaluate((event) => window.uxFixture.handleHubEvent(event), {
+            ...required, ts: new Date(evidenceAt).toISOString(),
+            payload: { ...required.payload, status, probeTimedOut, login: LOGIN },
+          });
+        };
+        await report('error');
+        await card.getByText('GitHub 状态检查失败', { exact: true }).waitFor();
+        assert.equal(await card.getByText('需要登录 GitHub', { exact: true }).count(), 0);
+        assert.equal(await login.count(), 0);
+        await report('auth_required', true);
+        await card.getByText('GitHub 状态探测超时', { exact: true }).waitFor();
+        assert.equal(await login.count(), 0);
+        assert.equal(await card.getByText(/本地凭据未丢失/).count(), 1);
+        const refresh = card.getByRole('button', { name: '刷新宿主状态', exact: true });
+        const config = page.waitForResponse((response) => response.url().endsWith('/api/github-auth/config'));
+        await refresh.click();
+        await config;
+        assert.equal(await card.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          return document.documentElement.scrollWidth <= innerWidth && [...element.querySelectorAll('button')].every((button) => {
+            const rect = button.getBoundingClientRect();
+            return rect.left >= bounds.left && rect.right <= bounds.right && rect.height >= 32;
+          });
+        }), true, `${width}px`);
+        await ignore.click();
+        for (const [status, timedOut] of [['auth_required', true], ['error'], ['auth_required']]) {
+          await report(status, timedOut);
+          assert.equal(await card.count(), 0);
+        }
+        await report('authenticated');
+        await report('error');
+        assert.equal(await card.count(), 0, 'an error after recovery is not a new login requirement');
+        await report('auth_required');
+        await login.waitFor();
+        await ignore.click();
+        await report('auth_required');
+        assert.equal(await card.count(), 0, 'a repeated login requirement does not reopen a dismissed card');
+        await report('authenticated');
+        await report('auth_required');
+        await login.waitFor();
+      } finally { await f.close(); }
+    }
+  });
+
   test('authenticated status and session restore never pop up noisy signed-in cards while newer auth_required re-opens', async () => {
     const f = await fixture(390), { page } = f;
     try {
