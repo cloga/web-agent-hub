@@ -766,7 +766,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
                 toolCallId: 'dsh-call',
                 source: { kind: 'tool', callId: 'dsh-call' },
                 isError: true,
-                content: [{ type: 'text', text: 'private' }],
+                content: [{ type: 'text', text: 'HTTP 404: private' }],
               },
             },
           });
@@ -821,7 +821,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.deepEqual(deltas, ['你好', '世界']);
   assert.deepEqual(tools, [
     { label: '正在调用 read_file…', lifecycle: { id: 'dsh-call', phase: 'start', name: 'read_file', at: 100 } },
-    { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false } },
+    { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false, errorKind: 'not_found' } },
   ]);
 
   // Verify cancel passes AgentCancelCause { kind: 'user' }

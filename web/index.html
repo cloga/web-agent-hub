@@ -9,6 +9,7 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/pr-metrics.css" />
+    <link rel="stylesheet" href="/tool-telemetry.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -316,6 +317,9 @@
           <div class="sidebar-footer-row">
             <div id="member-badge" class="member-badge"></div>
             <div class="sidebar-footer-actions">
+              <button id="tool-telemetry-open" type="button" class="footer-icon-btn" title="工具遥测" aria-label="工具遥测" aria-haspopup="dialog">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 19h16M7 15v-4m5 4V5m5 10V8"/></svg>
+              </button>
               <button id="sidebar-language-btn" type="button" class="footer-icon-btn sidebar-language-btn" aria-label="切换到英语" title="切换到英语">EN</button>
               <button id="devices-btn" type="button" class="footer-icon-btn" title="设置" aria-label="设置">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1393,6 +1397,7 @@
     <script src="/decision-inbox.js" defer></script>
     <script src="/ledger-issue.js" defer></script>
     <script src="/pr-metrics.js" defer></script>
+    <script src="/tool-telemetry.js" defer></script>
     <script src="/super-master-source-failure.js" defer></script>
     <script src="/i18n.js" defer></script>
     <script src="/app.js" defer></script>

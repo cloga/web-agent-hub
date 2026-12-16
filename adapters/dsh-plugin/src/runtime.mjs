@@ -5,6 +5,7 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
@@ -1110,10 +1111,12 @@ export function createCordisRunner(ctx) {
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
             const failed = message?.isError === true || Boolean(event.data?.error);
-            const callId = [message?.toolCallId, message?.source?.callId, message?.callId]
+            const callId = [message?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
               .find((v) => typeof v === 'string' && v.trim());
             onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
               id: callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
+              ...(failed ? { errorKind: classifyToolFailure(event.data.error, event.data.result, message,
+                ...(Array.isArray(message?.content) ? message.content.slice(0, 3) : [])) } : {}),
             });
             if (typeof onDeliveryLifecycle === 'function' && event.data?.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
               onDeliveryLifecycle(event.data.deliveryLifecycle);

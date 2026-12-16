@@ -99,8 +99,9 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       const askTool = hubTools.find((t) => t.name === 'ask_agents');
       const dispatchTool = hubTools.find((t) => t.name === 'dispatch_task');
       assert.ok(dispatchTool.parameters.properties.reasoningEffort, 'dispatch_task schema should expose reasoningEffort');
-      onTool('Calling ask_agents', { id: 'ask-1', phase: 'start', name: 'ask_agents' });
+      onTool('Calling ask_agents', { id: 'ask-1', phase: 'start', name: 'ask_agents', at: 1000 });
       await askTool.execute({ targets: ['h2'], question: '分析日志' });
+      onTool('Ask done', { id: 'ask-1', phase: 'finish', success: false, errorKind: 'not_found', at: 1050, result: 'SECRET_OUTPUT' });
       onTool('Calling dispatch_task', { id: 'dispatch-1', phase: 'start', name: 'dispatch_task' });
       await dispatchTool.execute({
         targetHostId: 'h2',
@@ -159,7 +160,12 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.equal(msgTel.ttftMs, 420);
   assert.equal(msgTel.durationMs, 1500);
   assert.equal(msgTel.toolCalls, 2);
-  assert.equal(msgTel.toolFailures, 0);
+  assert.equal(msgTel.toolFailures, 1);
+  assert.equal(msgTel.actionableToolFailures, 0);
+  assert.deepEqual(msgTel.failureKinds, { not_found: 1 });
+  assert.deepEqual(msgTel.toolBreakdown, [
+    { tool: 'ask_agents', calls: 1, failures: { not_found: 1 }, latency: { buckets: [1], totalMs: 50, maxMs: 50 } },
+  ]);
   assert.equal(msgTel.requestedEffort, 'high');
   assert.equal(msgTel.effectiveEffort, 'high');
   assert.equal(msgTel.effortFallback, false);

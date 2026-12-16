@@ -1,5 +1,7 @@
 'use strict';
 
+const { sanitizeToolExecutionTelemetry } = require('./toolTelemetry');
+
 const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['adaptive', 'auto', 'low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_SUPER_MASTER_REASONING_EFFORT = 'high';
 const CONCRETE_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -295,6 +297,7 @@ function sanitizeTurnTelemetry(raw) {
   if (toolCalls !== null) out.toolCalls = toolCalls;
   const toolFailures = boundedInt(raw.toolFailures, 10000);
   if (toolFailures !== null) out.toolFailures = toolFailures;
+  Object.assign(out, sanitizeToolExecutionTelemetry(raw, toolFailures ?? 0));
 
   const reqEffort = normalizeSuperMasterEffort(raw.requestedEffort);
   if (reqEffort) out.requestedEffort = reqEffort;
@@ -376,6 +379,9 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     if (Buffer.byteLength(JSON.stringify(meta)) < 400) break;
     delete meta[key];
   }
+  for (const key of ['toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
+    if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
+  }
   return Object.keys(meta).length > 0 ? meta : null;
 }
 
@@ -448,7 +454,7 @@ function summarizeReasoningTelemetry(messages = []) {
     // Counterfactual under-provisioned check (no content persisted)
     const isLowOrMed = eff === 'low' || eff === 'medium' || meta.classifiedTier === 'medium';
     if (isLowOrMed) {
-      let under = (Number(meta.toolFailures) || 0) >= 2;
+      let under = (Number(meta.actionableToolFailures ?? meta.toolFailures) || 0) >= 2;
       if (!under) {
         // Check immediate next user message within 10 minutes for correction keywords
         const msgTs = Date.parse(msg.createdAt || '');
@@ -473,7 +479,7 @@ function summarizeReasoningTelemetry(messages = []) {
           const next = list[j];
           if (next && next.role === 'assistant') {
             if (next.reasoningMeta && next.reasoningMeta.delegatedMaxEffort === meta.delegatedMaxEffort
-              && (Number(next.reasoningMeta.toolFailures) || 0) >= 1) {
+              && (Number(next.reasoningMeta.actionableToolFailures ?? next.reasoningMeta.toolFailures) || 0) >= 1) {
               under = true;
             }
             break;

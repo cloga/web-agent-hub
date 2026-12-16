@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ToolTrace } from '../../shared/tool-trace.mjs';
+import { classifyToolFailure, summarizeToolExecutions } from '../../shared/tool-telemetry.mjs';
 
 test('only real identities enter the trace; parallel settlements update their own rows', () => {
   const trace = new ToolTrace();
@@ -49,4 +50,46 @@ test('timing is omitted without ordered timestamps and intent activity is not co
   assert.equal(trace.snapshot().totalCount, 2);
   assert.deepEqual(trace.snapshot().tools.map(({ status }) => status), ['finished', 'failed']);
   assert.ok(trace.snapshot().tools.every((row) => row.durationMs === undefined));
+});
+test('tool taxonomy uses structured status before prose and never returns error payloads', () => {
+  const fixtures = [
+    [{ statusCode: 404, message: 'Forbidden: PRIVATE' }, 'not_found'],
+    [{ response: { status: 403 } }, 'auth_or_permission'],
+    ['HTTP 504 gateway timeout', 'timeout'],
+    [{ code: '429' }, 'rate_limit'],
+    [{ message: 'schema mismatch' }, 'schema_or_validation'],
+    [{ code: 'ENOTFOUND' }, 'network_or_upstream'],
+    [{ args: { error: 'HTTP 404' }, message: 'opaque error 404 bytes' }, 'tool_error'],
+    [new Error('ENOENT: private path'), 'not_found'],
+  ];
+  for (const [source, kind] of fixtures) assert.equal(classifyToolFailure(source), kind);
+});
+
+test('tool telemetry keeps exact classified failures despite a bounded per-tool breakdown', () => {
+  const trace = new ToolTrace();
+  trace.record({ id: 'miss', name: 'grep', phase: 'start', at: 9, args: 'PRIVATE' });
+  const done = { id: 'miss', phase: 'finish', success: false, at: 300, errorKind: 'not_found', error: 'PRIVATE' };
+  assert.equal(trace.record(done).errorKind, 'not_found');
+  assert.equal(trace.record(done), undefined);
+  trace.record({ id: 'intent-ok', name: 'report_intent', phase: 'start', at: 0 });
+  trace.record({ id: 'intent-ok', phase: 'finish', success: true, at: 10 });
+  trace.record({ id: 'intent-fail', phase: 'finish', success: false, errorKind: 'timeout', at: 10 });
+  trace.record({ id: 'intent-fail', name: 'report_intent', phase: 'start', at: 0 });
+  assert.deepEqual(trace.telemetry(), {
+    toolFailures: 2, actionableToolFailures: 1, failureKinds: { not_found: 1, timeout: 1 },
+    toolBreakdownTruncated: false,
+    toolBreakdown: [
+      { tool: 'grep', calls: 1, failures: { not_found: 1 }, latency: { buckets: [0, 0, 0, 1], totalMs: 291, maxMs: 291 } },
+      { tool: 'report_intent', calls: 1, failures: { timeout: 1 }, latency: { buckets: [1], totalMs: 10, maxMs: 10 } },
+    ],
+  });
+  const overBudget = summarizeToolExecutions(Array.from({ length: 32 }, (_, i) => ({
+    name: i === 0 ? 'ghp_PRIVATE' : `test_${'a'.repeat(55)}${i}`, status: 'failed',
+    errorKind: 'PRIVATE', start: 5, end: 86400005,
+  })));
+  assert.ok(overBudget.toolBreakdown.length < 16);
+  assert.ok(Buffer.byteLength(JSON.stringify(overBudget.toolBreakdown)) <= 2048);
+  assert.equal(overBudget.failureKinds.tool_error, 32);
+  assert.equal(overBudget.toolBreakdownTruncated, true);
+  assert.doesNotMatch(JSON.stringify(overBudget), /PRIVATE/);
 });

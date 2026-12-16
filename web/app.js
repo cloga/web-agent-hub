@@ -94,6 +94,7 @@
     if (!Number.isSafeInteger(step?.ordinal) || step.ordinal < 1
       || !Number.isSafeInteger(step.revision) || step.revision < 1) return display;
     return { ...display, ordinal: step.ordinal, revision: step.revision, status: step.status,
+      ...(globalThis.HubToolTelemetry?.safeKind(step.errorKind) ? { errorKind: step.errorKind } : {}),
       ...(Number.isSafeInteger(step.durationMs) && step.durationMs >= 0 ? { durationMs: step.durationMs } : {}) };
   }
 
@@ -228,6 +229,7 @@
       text.textContent = [executionStepLabel(stream.tools[index]), outcome,
         Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
         .filter(Boolean).join(' · ');
+      globalThis.HubToolTelemetry?.decorateStep(text, stream.tools[index]);
       step.appendChild(number);
       if (hasTime) {
         const time = document.createElement('span');
@@ -1312,6 +1314,7 @@
   }
 
   function showLogin(mode = 'standard') {
+    globalThis.HubToolTelemetry?.reset();
     azureAuthPanel?.destroy();
     githubAuth?.destroy();
     githubAuth = null;
@@ -12415,6 +12418,7 @@
         }
 
         if (!isUser) {
+          globalThis.HubToolTelemetry?.decorateMessage(actions, m.reasoningMeta);
           const activeForMeta = getActiveSession();
           const showReasoningBadge = Boolean(
             activeForMeta

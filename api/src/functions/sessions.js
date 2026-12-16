@@ -75,6 +75,7 @@ const {
   resolveDerivedRoleReasoningEffort,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
+const { sanitizeToolEvents } = require('../lib/toolTelemetry');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const {
   VERIFIER_ROLE,
@@ -1445,7 +1446,8 @@ async function handleAppendMessage(request, {
     content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
     artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
-    toolEvents: Array.isArray(body.toolEvents) ? body.toolEvents : [],
+    toolEvents: sanitizeToolEvents(body.toolEvents),
+    senderHostId: hostAuth.hostId,
     ...(body.role === 'assistant' && (hasVisibleAssistantPayload || (!isRoom && !session.isSuperMaster && body.toolCallCount > 0))
       && Number.isSafeInteger(body.toolCallCount)
       && body.toolCallCount >= 0 && body.toolCallCount <= 4096 ? { toolCallCount: body.toolCallCount } : {}),
@@ -1462,6 +1464,10 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
+  if (entry.role === 'assistant' && body.turnTelemetry
+    && ((!isRoom && !isWorkOrderExecution) || Array.isArray(body.turnTelemetry.toolBreakdown))) {
+    entry.reasoningMeta = buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs });
+  }
   let message;
   let sourceMessage = null;
   if (leasedSuperMaster) {
@@ -1703,15 +1709,8 @@ async function handleAppendMessage(request, {
       error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
     } };
   } else {
-    const directReasoningMeta = (!isRoom && entry.role === 'assistant' && body.turnTelemetry)
-      ? buildMessageReasoningMeta({
-        turnTelemetry: body.turnTelemetry,
-        fallbackDurationMs: durationMs,
-      })
-      : null;
-    const directEntry = directReasoningMeta ? { ...entry, reasoningMeta: directReasoningMeta } : entry;
-    message = persistedMessage || await store.appendMessage(sessionId, directEntry, {
-      insertOnly: directEntry.status === 'interrupted' && Boolean(directEntry.messageId),
+    message = persistedMessage || await store.appendMessage(sessionId, entry, {
+      insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId),
     });
   }
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {

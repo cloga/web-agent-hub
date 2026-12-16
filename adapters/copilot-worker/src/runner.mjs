@@ -20,6 +20,7 @@ import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
+import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -918,7 +919,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.taskCompleteSummary = '';
     }
     const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
-    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success };
+    const resultContent = data.result?.content;
+    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
+      ...(failed ? { errorKind: classifyToolFailure(data, data.result,
+        ...(Array.isArray(resultContent) ? resultContent.slice(0, 3) : [resultContent])) } : {}) };
     if (!failed && toolName === 'report_intent') {
       const pending = active?.values().next().value;
       onTool(pending?.label || '正在思考并规划下一步…', lifecycle);
@@ -1474,13 +1478,14 @@ export function createCopilotRunner({
             || (typeof u.rawOutput === 'string' ? u.rawOutput.length > 0 : u.rawOutput != null);
           if (progressed) activity.touch();
           if (title) {
-            const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
-            const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
-              ? candidate : acpToolNames.get(id);
+            const name = u.kind === 'think' ? 'report_intent'
+              : safeToolIdentifier(u.name) || acpToolNames.get(id) || safeToolIdentifier(u.kind === 'other' ? '' : u.kind);
             if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
-            const lifecycle = terminal || status === 'in_progress'
-              ? { id, phase: terminal ? 'finish' : 'start', name,
-                ...(terminal ? { success: status === 'completed' } : {}) } : undefined;
+            const lifecycle = terminal || (kind === 'tool_call' && name) || status === 'in_progress'
+              ? { id, phase: terminal ? 'finish' : 'start', name, at: Date.now(),
+                ...(status === 'completed' ? { success: true } : {}),
+                ...(status === 'failed' ? { success: false, errorKind: classifyToolFailure(u.error, u.rawOutput) } : {}),
+              } : undefined;
             if (status === 'completed') onTool(`${title} 完成，正在分析结果…`, lifecycle);
             else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`, lifecycle);
             else onTool(`正在调用 ${title}…`, lifecycle);
