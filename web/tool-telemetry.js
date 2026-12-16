@@ -30,17 +30,8 @@
     if (kind) node.appendChild(badge(kinds[kind], kind === 'not_found'));
   }
 
-  function decorateMessage(node, meta) {
-    const notFound = count(meta?.failureKinds?.not_found);
-    const actionable = count(meta?.actionableToolFailures);
-    if (notFound) node.appendChild(badge(`${notFound} 次未找到`, true));
-    if (actionable) {
-      const chip = badge(`${actionable} 次需处理`, false);
-      chip.title = Object.keys(kinds).filter((kind) => kind !== 'not_found' && count(meta.failureKinds?.[kind]))
-        .map((kind) => `${kinds[kind]} ${meta.failureKinds[kind]}`).join(' · ');
-      node.appendChild(chip);
-    }
-  }
+  // Keep the existing caller compatible; message footers do not display tool failures.
+  function decorateMessage() {}
 
   const opener = document.getElementById('tool-telemetry-open');
   let reset = () => {};
@@ -135,9 +126,9 @@
       status.textContent = `${count(data.sampledTurns)} 轮 · ${count(totals.calls)} 次调用 · 失败率 ${percent(totals.failureRate)}`;
       const overview = make('div', '', 'tool-telemetry-controls');
       overview.append(badge(`未找到 ${count(totals.notFoundFailures)}`, true),
-        badge(`需处理 ${count(totals.actionableFailures)}`, false));
+        badge(`非 404 失败 ${count(totals.actionableFailures)}`, false));
       results.append(overview,
-        leaderboard('需处理失败', data.topFailing, (row) =>
+        leaderboard('非 404 失败', data.topFailing, (row) =>
           `${count(row.actionableFailures)} / ${count(row.calls)} · ${percent(row.actionableFailureRate)} · 未找到 ${count(row.notFoundFailures)}`),
         leaderboard('工具延迟（P95 估算）', data.topSlow, (row) =>
           `P95 ${duration(row.p95Ms)} · 平均 ${duration(row.avgMs)} · 最长 ${duration(row.maxMs)}`));
