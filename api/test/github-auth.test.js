@@ -1216,17 +1216,18 @@ test('OAuth lifecycle fields survive host heartbeat and owner API without creden
   const { store } = setup(t);
   const lastRefreshedAt = '2026-12-17T00:00:00.000Z';
   const tokenExpiresAt = '2026-12-17T08:00:00.000Z';
+  const legacy = profile('legacy');
   await handleHostHeartbeat(hostRequest({ githubAuth: { cliAvailable: true, profiles: [
     { ...profile(), refreshable: true, lastRefreshedAt, tokenExpiresAt,
       access_token: 'SECRET', refresh_token: 'SECRET', refreshToken: 'SECRET', clientId: 'PRIVATE' },
-    { ...profile('legacy'), refreshable: 'SECRET', tokenExpiresAt: 'SECRET', lastRefreshedAt: {} },
+    { ...legacy, refreshable: 'SECRET', tokenExpiresAt: 'SECRET', lastRefreshedAt: {} },
   ] } }));
   const [host] = await store.listHosts();
   const view = mergeAgentWithHeartbeat(null, host, Date.now(), { role: 'owner' }).githubAuth;
   assert.equal(view.profiles[0].refreshable, true);
   assert.equal(view.profiles[0].lastRefreshedAt, lastRefreshedAt);
   assert.equal(view.profiles[0].tokenExpiresAt, tokenExpiresAt);
-  assert.deepEqual(view.profiles[1], github.sanitizeGithubAuth({ profiles: [profile('legacy')] }).profiles[0]);
+  assert.deepEqual(view.profiles[1], github.sanitizeGithubAuth({ profiles: [legacy] }).profiles[0]);
   assert.doesNotMatch(JSON.stringify(view), /SECRET|PRIVATE|access_token|refresh_token|refreshToken|clientId/);
 });
 
