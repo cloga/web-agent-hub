@@ -720,7 +720,8 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
           assert.equal(msg.result.outcome.optionId, 'opt-allow');
           for (const update of [
             { sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'pending', kind: 'read' },
-            { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed' },
+            { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'failed',
+              rawOutput: { statusCode: 404, message: 'PRIVATE_ACP_OUTPUT' } },
             { sessionUpdate: 'tool_call', toolCallId: 'think-1', status: 'pending', kind: 'other' },
             { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'in_progress', kind: 'think' },
             { sessionUpdate: 'tool_call_update', toolCallId: 'think-1', status: 'completed' },
@@ -766,10 +767,14 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
   assert.ok(!res.text.includes('OLD_REPLAYED_HISTORY'));
   assert.deepEqual(deltas, ['ACP 回复成功']);
   assert.deepEqual(lifecycle.map(({ id, phase, name }) => [id, phase, name]), [
+    ['read-1', 'start', 'read'],
     ['read-1', 'finish', 'read'],
     ['think-1', 'start', 'report_intent'],
     ['think-1', 'finish', 'report_intent'],
   ]);
+  assert.equal(lifecycle[1].errorKind, 'not_found');
+  assert.ok(lifecycle[1].at >= lifecycle[0].at);
+  assert.doesNotMatch(JSON.stringify(lifecycle), /PRIVATE_ACP_OUTPUT/);
   assert.deepEqual(
     buildAcpPermissionResponse([{ optionId: 'r1', kind: 'reject_once' }], 'rejected'),
     { outcome: { outcome: 'selected', optionId: 'r1' } },
@@ -1537,12 +1542,12 @@ test('Copilot tool lifecycle uses the call identity, not the SDK journal event i
   processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'start-event', timestamp: at,
     data: { toolCallId: 'read-1', toolName: 'read', arguments: { text: 'private' } } }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_complete', id: 'end-event', timestamp: at,
-    data: { toolCallId: 'read-1', success: false, error: { message: 'private' } } }, state, callbacks);
+    data: { toolCallId: 'read-1', success: false, result: { content: [{ text: 'HTTP 403: private' }] } } }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'old-event', toolName: 'read' }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_start', data: { id: 'ambiguous', toolName: 'read' } }, state, callbacks);
   assert.deepEqual(lifecycles, [
     { id: 'read-1', phase: 'start', name: 'read', at },
-    { id: 'read-1', phase: 'finish', name: 'read', at, success: false },
+    { id: 'read-1', phase: 'finish', name: 'read', at, success: false, errorKind: 'auth_or_permission' },
     { id: '', phase: 'start', name: 'read', at: undefined },
     { id: '', phase: 'start', name: 'read', at: undefined },
   ]);

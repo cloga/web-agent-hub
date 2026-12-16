@@ -132,6 +132,7 @@ const browserTests = new Set([
   authBrowserTest,
   'post-deploy-ux-probe.test.mjs',
   'pr-metrics-browser.test.mjs',
+  'tool-telemetry-browser.test.mjs',
   'sandbox-rpg-browser.test.mjs',
   'sidebar-navigation-browser.test.mjs',
   'super-master-memory-ui.test.mjs',

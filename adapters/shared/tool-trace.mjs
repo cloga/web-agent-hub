@@ -1,5 +1,7 @@
+import { MAX_TOOL_EXECUTIONS, safeToolErrorKind, safeToolIdentifier, summarizeToolExecutions } from './tool-telemetry.mjs';
+
 const TRACE_LIMIT = 80;
-export const TOOL_TRACE_ID_LIMIT = 4096;
+export const TOOL_TRACE_ID_LIMIT = MAX_TOOL_EXECUTIONS;
 
 function eventTime(value) {
   const at = typeof value === 'string' && value ? Date.parse(value) : value;
@@ -16,27 +18,18 @@ export class ToolTrace {
   record(event) {
     if (event?.phase !== 'start' && event?.phase !== 'finish') return;
     const { id, phase, success } = event;
-    const name = typeof event.name === 'string' && /^[\w.:-]{1,80}$/.test(event.name) ? event.name : '';
+    const name = safeToolIdentifier(event.name);
     let row = this.#calls.get(id);
     if (!row && (typeof id !== 'string' || !id.trim() || id.length > 256 || this.#calls.size >= TOOL_TRACE_ID_LIMIT)) {
-      if (name !== 'report_intent' && !this.#incomplete) {
+      if ((name !== 'report_intent' || success === false) && !this.#incomplete) {
         this.#incomplete = true;
         this.#revision++;
       }
       return;
     }
     if (!row) {
-      row = { name: '', start: null, end: null, status: '', ordinal: 0, revision: 0 };
+      row = { name: '', start: null, end: null, status: '', errorKind: '', ordinal: 0, revision: 0 };
       this.#calls.set(id, row);
-    }
-    if (!row.ordinal && (row.name === 'report_intent' || name === 'report_intent')) {
-      if (row.status) {
-        this.#pending--;
-        this.#revision++;
-        row.status = '';
-      }
-      row.name = 'report_intent';
-      return;
     }
     const at = eventTime(event.at);
     const status = phase === 'finish'
@@ -48,9 +41,18 @@ export class ToolTrace {
       start: phase === 'start' ? row.start ?? at : row.start,
       end: phase === 'finish' ? row.end ?? at : row.end,
       status: row.status && row.status !== 'finished' ? row.status : status || row.status,
+      errorKind: row.errorKind || (status === 'failed' ? safeToolErrorKind(event.errorKind) : ''),
     };
+    if (!row.ordinal && next.name === 'report_intent' && next.status !== 'failed') {
+      if (row.status && !row.name) {
+        this.#pending--;
+        this.#revision++;
+      }
+      this.#calls.set(id, next);
+      return;
+    }
     if (row.ordinal && next.name === row.name && next.start === row.start
-      && next.end === row.end && next.status === row.status) return;
+      && next.end === row.end && next.status === row.status && next.errorKind === row.errorKind) return;
     if (!row.ordinal && phase === 'finish' && !next.name) {
       if (!row.status) {
         this.#pending++;
@@ -66,13 +68,14 @@ export class ToolTrace {
     if (next.ordinal > this.#count - TRACE_LIMIT) return this.#step(next);
   }
 
-  #step({ name, start, end, status, ordinal, revision }) {
+  #step({ name, start, end, status, errorKind, ordinal, revision }) {
     return {
       label: name || '工具',
       ordinal,
       revision,
       at: start ?? end,
       status: status || 'running',
+      ...(status === 'failed' ? { errorKind: errorKind || 'tool_error' } : {}),
       ...(start !== null && end !== null && end >= start ? { durationMs: end - start } : {}),
     };
   }
@@ -80,6 +83,10 @@ export class ToolTrace {
   summary() {
     return { traceRevision: this.#revision, totalCount: this.#count,
       traceIncomplete: this.#incomplete || this.#pending > 0 };
+  }
+
+  telemetry() {
+    return summarizeToolExecutions(Array.from(this.#calls.values()).filter(({ ordinal }) => ordinal));
   }
 
   snapshot() {

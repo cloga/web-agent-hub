@@ -18,6 +18,7 @@ const { compareMessages } = messageIndex;
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
+const { toolTelemetryProjection } = require('./toolTelemetry');
 const {
   MESSAGE_TABLE_CHUNK_CHARS, MESSAGE_TABLE_MAX_CHUNKS,
   packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable,
@@ -1113,6 +1114,8 @@ async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
 }
 
 class MemoryStore {
+  #messageToolTelemetry = new WeakMap();
+
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
   }
@@ -2089,6 +2092,8 @@ class MemoryStore {
       list.push(entry);
     }
     this.messages.set(sessionId, list);
+    const toolTelemetry = toolTelemetryProjection(entry, !message.workOrderWait && message.senderHostId);
+    if (toolTelemetry) this.#messageToolTelemetry.set(entry, toolTelemetry);
     if (existingIdx >= 0 || (list.length > 1 && compareMessages(list.at(-2), entry) > 0)) list.sort(compareMessages);
     await this.mutateSession(sessionId, (latest) => ({ patch: {
       ...(!entry.hidden ? { lastMessagePreview: entry.content.slice(0, 100) } : {}),
@@ -2124,6 +2129,17 @@ class MemoryStore {
   async listMessages(sessionId, limit = 100) {
     const list = this.messages.get(sessionId) || [];
     return list.slice(-limit);
+  }
+
+  async listToolTelemetrySessions(since, limit) {
+    return sweepMemoryPage(Array.from(this.sessions.values()).filter((session) => session.updatedAt >= since),
+      'sessionId', '', limit);
+  }
+
+  async listToolTelemetryMessages(sessionId, limit) {
+    return (this.messages.get(sessionId) || []).slice(-limit).reverse().map((entry) => ({
+      createdAt: entry.createdAt, ...this.#messageToolTelemetry.get(entry),
+    }));
   }
 
   async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
@@ -4522,7 +4538,8 @@ class AzureStorageStore {
           packed.fields.payloadBlobKey = blobKey;
           discard = () => client.deleteIfExists({ abortSignal: roomSweepSignal() });
         }
-        return { message: entry, fields: packed.fields, discard };
+        const toolTelemetry = toolTelemetryProjection(entry, !message.workOrderWait && message.senderHostId);
+        return { message: entry, fields: { ...packed.fields, ...toolTelemetry }, discard };
       },
     );
     if (written.existing) return this._decodeMessage(written.existing);
@@ -4596,6 +4613,20 @@ class AzureStorageStore {
 
   async listMessages(sessionId, limit = 100) {
     return (await this.listMessagePage(sessionId, { limit })).messages;
+  }
+
+  async listToolTelemetrySessions(since, limit, abortSignal) {
+    const filter = `PartitionKey eq 'session' and RowKey lt '${githubOperations.statusRowPrefix}' and updatedAt ge '${escapeOdata(since)}'`;
+    const sessions = [];
+    for await (const entity of sweepTableRows(this.sessionsTable, filter, '', limit, abortSignal)) {
+      sessions.push(JSON.parse(unpackMessagePayloadFromTable(entity).json));
+      if (sessions.length === limit) break;
+    }
+    return sessions;
+  }
+
+  async listToolTelemetryMessages(sessionId, limit, abortSignal) {
+    return messageIndex.readToolTelemetry(this.messagesTable, sanitizeId(sessionId), limit, abortSignal);
   }
 
   async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
@@ -5208,10 +5239,10 @@ class AzureStorageStore {
     return record;
   }
 
-  async getAgentNode(agentId, { readOnly = false } = {}) {
+  async getAgentNode(agentId, { readOnly = false, abortSignal } = {}) {
     if (!readOnly) await this._ensureInit();
     try {
-      const entity = await this.authTable.getEntity('agent', sanitizeId(agentId));
+      const entity = await this.authTable.getEntity('agent', sanitizeId(agentId), { abortSignal });
       return JSON.parse(entity.payloadJson);
     } catch (error) {
       if (readOnly && error.statusCode !== 404) throw error;

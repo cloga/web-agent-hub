@@ -6015,6 +6015,8 @@ export class WebAgentHubBridge {
         ? null
         : Math.max(0, Math.round(firstDeltaAt - (activeState.startedAt || startedAt)));
       const toolTrace = activeState.trace.summary();
+      const { toolFailures: tracedFailures, ...executionTelemetry } = activeState.trace.telemetry();
+      const toolFailures = Math.max(tracedFailures, Math.round(Number.isFinite(rawTel?.toolFailures) ? rawTel.toolFailures : 0));
       const directToolOnly = !payload.isRoom && !isSuperMasterTurn && !interactiveWrap?.requested
         && !interactiveWrap?.handoffStatus && !String(runnerText || '').trim() && !outputAttachments.length && toolTrace.totalCount > 0;
       const completionText = directToolOnly ? '' : finalText;
@@ -6027,7 +6029,12 @@ export class WebAgentHubBridge {
         ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
         ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
         ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
-        toolFailures: rawTel && Number.isFinite(rawTel.toolFailures) ? Math.max(0, Math.round(rawTel.toolFailures)) : 0,
+        toolFailures,
+        ...(executionTelemetry.toolBreakdown.length ? {
+          ...executionTelemetry,
+          actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
+          toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
+        } : {}),
         requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
         effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
         effortFallback: Boolean(rawTel && rawTel.effortFallback),

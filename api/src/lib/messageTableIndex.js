@@ -184,4 +184,11 @@ async function getIndexState(table, partitionKey) {
   return getRow(table, partitionKey, STATE);
 }
 
-module.exports = { annotateRecovery, appendIndexedMessage, compareMessages, ensureIndex, getIndexState, readMessage, readPage };
+function readToolTelemetry(table, partitionKey, limit, abortSignal) {
+  return readRange(table, partitionKey, { ge: BACKWARD, lt: `${BACKWARD}g` }, limit, {
+    select: ['createdAt', 'toolTelemetryHost', 'toolTelemetryJson', 'toolTelemetryPartial'],
+    abortSignal,
+  });
+}
+
+module.exports = { annotateRecovery, appendIndexedMessage, compareMessages, ensureIndex, getIndexState, readMessage, readPage, readToolTelemetry };
