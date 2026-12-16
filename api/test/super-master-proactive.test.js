@@ -122,6 +122,9 @@ test('patrol reports actionable auth, Git, resource and stale-update warnings wi
       ...['github_unauthorized', 'github_profile_not_authenticated', 'github_etimedout'].map((reason, i) => ({
         workspaceId: `ws-${i}`, git: { repo: `org/project-${i}`, pushHealth: 'warning', pushHealthReason: `${reason}; PRIVATE` },
       })),
+      { workspaceId: 'ws-local-1', path: 'PRIVATE', git: { branch: 'main' } },
+      { workspaceId: 'ws-local-2', path: 'PRIVATE', git: { commit: 'abc1234' } },
+      { workspaceId: 'ws-not-git' },
       { workspaceId: 'ws-hidden', git: { repo: 'org/PRIVATE', pushHealth: 'blocked' } },
     ],
   });
@@ -136,8 +139,8 @@ test('patrol reports actionable auth, Git, resource and stale-update warnings wi
   assert.equal(unauthorized.severity, 'warning');
   assert.equal(unauthorized.autoFixable, false);
   assert.equal(findings.find((finding) => finding.defect === 'github_profile_not_authenticated').projectRepo, 'org/project-1');
-  assert.deepEqual(findings.filter((finding) => finding.defect === 'git_unavailable').map((finding) => finding.projectRepo).sort(),
-    ['org/project-0', 'org/project-1', 'org/project-2']);
+  assert.deepEqual(findings.filter((finding) => finding.defect === 'git_unavailable')
+    .map((finding) => finding.projectRepo || '').sort(), ['', 'org/project-0', 'org/project-1', 'org/project-2']);
   assert.deepEqual(findings.find((finding) => finding.defect === 'resource_pressure').hostHealth,
     { resourcePressure: 'critical', memoryPct: 90, diskFreePct: 4, diskFreeGb: 8 });
   assert.equal(findings.find((finding) => finding.defect === 'orphan_worktrees').hostHealth.orphanWorktreesCount, 5);

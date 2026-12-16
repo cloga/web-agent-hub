@@ -556,7 +556,8 @@ recommended release and clears it on convergence (including the bundle digest
 when reported). The directory and Daily Proactive show `updateLagHours` and
 flag `updateStale` after more than 24 hours. Daily Proactive also reports sustained update
 lag, resource pressure, five or more detected orphan worktrees, failed Git
-discovery on tracked Git workspaces, and push warnings from GitHub auth.
+discovery on visible Git workspaces (including local-only repositories), and
+push warnings from GitHub auth.
 These warnings do not authorize login, cleanup, upgrades, or restarts.
 
 DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
