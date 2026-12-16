@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { sanitizeToolExecutionTelemetry } = require('./toolTelemetry');
 
 const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['adaptive', 'auto', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -398,6 +399,25 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   return Object.keys(meta).length > 0 ? meta : null;
 }
 
+function attachReplyReasoningMeta(entry, {
+  hostAuth, sessionId, turnTelemetry, fallbackDurationMs, allowResponseEvidence, leasedSuperMaster,
+}) {
+  const isAssistant = entry.role === 'assistant';
+  const replyNodeAlias = isAssistant && allowResponseEvidence
+    ? (hostAuth.agentNode?.displayName?.trim().slice(0, 80)
+      || `Node ${createHash('sha256').update(JSON.stringify([sessionId, hostAuth.hostId])).digest('hex').slice(0, 8)}`)
+    : '';
+  const input = {
+    turnTelemetry: replyNodeAlias || !turnTelemetry ? turnTelemetry : { ...turnTelemetry, responseEvidence: undefined },
+    fallbackDurationMs,
+    replyNodeAlias,
+  };
+  if (!leasedSuperMaster && isAssistant && (replyNodeAlias || Array.isArray(turnTelemetry?.toolBreakdown))) {
+    entry.reasoningMeta = buildMessageReasoningMeta(input);
+  }
+  return input;
+}
+
 function percentile(values, p) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -572,6 +592,7 @@ module.exports = {
   resolveDerivedRoleReasoningEffort,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
+  attachReplyReasoningMeta,
   summarizeReasoningTelemetry,
   compactReasoningTelemetryForDreaming,
 };

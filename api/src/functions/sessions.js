@@ -63,6 +63,7 @@ const {
   SUPER_MASTER_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
   buildMessageReasoningMeta,
+  attachReplyReasoningMeta,
 } = require('../lib/superMasterReasoning');
 const { sanitizeToolEvents } = require('../lib/toolTelemetry');
 const { VERIFIER_ROLE, reconcileVerificationRun } = require('../lib/superMasterVerifier');
@@ -1160,20 +1161,10 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
-  const replyNodeAlias = entry.role === 'assistant' && !isRoom && !isWorkOrderExecution && !orphanRecovery
-    ? (hostAuth.agentNode?.displayName?.trim().slice(0, 80)
-      || `Node ${crypto.createHash('sha256').update(JSON.stringify([sessionId, hostAuth.hostId])).digest('hex').slice(0, 8)}`)
-    : '';
-  // Only authenticated chat completions can attach response evidence to a reply.
-  const completionTelemetry = replyNodeAlias || !body.turnTelemetry ? body.turnTelemetry
-    : { ...body.turnTelemetry, responseEvidence: undefined };
-  if (!leasedSuperMaster && entry.role === 'assistant' && (replyNodeAlias || Array.isArray(body.turnTelemetry?.toolBreakdown))) {
-    entry.reasoningMeta = buildMessageReasoningMeta({
-      turnTelemetry: completionTelemetry,
-      fallbackDurationMs: durationMs,
-      replyNodeAlias,
-    });
-  }
+  const replyReasoning = attachReplyReasoningMeta(entry, {
+    hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs,
+    allowResponseEvidence: !isRoom && !isWorkOrderExecution && !orphanRecovery, leasedSuperMaster,
+  });
   let message;
   let sourceMessage = null;
   if (leasedSuperMaster) {
@@ -1253,12 +1244,7 @@ async function handleAppendMessage(request, {
       }
       const reasoningMeta = entry.role === 'assistant'
         || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
-        ? buildMessageReasoningMeta({
-          routing: activeTurn?.reasoning || null,
-          turnTelemetry: completionTelemetry,
-          fallbackDurationMs: durationMs,
-          replyNodeAlias,
-        })
+        ? buildMessageReasoningMeta({ ...replyReasoning, routing: activeTurn?.reasoning || null })
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
