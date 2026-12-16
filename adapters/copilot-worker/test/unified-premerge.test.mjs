@@ -105,11 +105,32 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
     };
   };
 
-  const res = await executeHostPrMerge(basePayload(), { runGh });
+  const res = await executeHostPrMerge(basePayload({ allowTier1BranchSync: true }), { runGh });
   assert.equal(res.ok, true);
   assert.equal(res.merged, true);
   assert.equal(res.mergeCommitSha, MERGE_SHA);
   assert.equal(calls.length, 3);
+});
+
+test('BEHIND updates only the bound head and returns a receipt instead of merging', async () => {
+  const calls = [];
+  const payload = basePayload({ allowTier1BranchSync: true });
+  const pr = {
+    state: 'OPEN', isDraft: false, headRefOid: SHA_A, baseRefName: 'main', baseRefOid: SHA_B, mergeStateStatus: 'BEHIND',
+  };
+  const runGh = async (args) => {
+    calls.push(args);
+    if (args[0] === 'api') return { code: 0, stdout: 'HTTP/2 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}' };
+    return { code: 0, stdout: JSON.stringify({ ...pr, headRefOid: calls.length > 3 ? MERGE_SHA : SHA_A }) };
+  };
+  const result = await executeHostPrMerge(payload, { runGh, waitForBranchUpdate: async () => {} });
+  assert.equal(result.code, 'BRANCH_UPDATED_CLEAN');
+  assert.equal(result.merged, false);
+  assert.equal(result.headSha, MERGE_SHA);
+  assert.equal(result.previousHeadSha, SHA_A);
+  assert.deepEqual(calls.map(([cmd, op]) => [cmd, op]), [['pr', 'view'], ['api', '--method'], ['pr', 'view'], ['pr', 'view']]);
+  assert.ok(calls[1].includes(`expected_head_sha=${SHA_A}`));
+  assert.ok(calls[1].includes(`repos/${payload.repo}/pulls/${payload.prNumber}/update-branch`));
 });
 
 test('copilot-worker bridge: advertises unified pre-merge in heartbeat and handles work_order.merge_pr idempotently', async () => {

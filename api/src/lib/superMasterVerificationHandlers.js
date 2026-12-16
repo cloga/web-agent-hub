@@ -1128,7 +1128,7 @@ function createSuperMasterVerificationHandlers({
         && (precheck?.reviewBaseDelegated || (precheck?.reviewBase !== undefined && precheck.reviewBase !== false));
     };
     const liveBase = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
-      ? await checkLiveReviewBase(existing) : null;
+      ? await checkLiveReviewBase(existing, { allowTier1Reuse: true }) : null;
     const verification = await store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
       const verifyEventId = String(body.eventId || '').trim().slice(0, 120);
       const replayScope = actor.verifierSession?.verificationRunId || latest.verificationRunId || currentDeliveryKeyOf(latest);
@@ -1525,8 +1525,9 @@ function createSuperMasterVerificationHandlers({
       const finalPivot = rootPivot;
       const finalVerdict = effectiveVerdict;
       const finalBreaker = escalatedByCircuitBreaker;
-      const mergedPrecheck = finalVerdict === 'verified' && githubMergeReceipt
-        ? { ...latest.verificationPrecheck, githubMergeReceipt } : null;
+      const mergedPrecheck = finalVerdict === 'verified' && (githubMergeReceipt || liveBase?.reusedReviewBase)
+        ? { ...latest.verificationPrecheck, ...(githubMergeReceipt ? { githubMergeReceipt } : {}),
+          ...(liveBase?.reusedReviewBase ? { reviewBase: liveBase.reusedReviewBase } : {}) } : null;
       return {
         patch: {
           verificationStatus: finalVerdict,

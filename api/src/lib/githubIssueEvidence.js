@@ -9,6 +9,9 @@ const MAX_SNAPSHOT_PRS = 30;
 const MAX_SNAPSHOT_CHECKED_PRS = 15;
 const COMPARE_TIMEOUT_MS = 3000;
 const MAX_INCREMENTAL_COMMITS = 25;
+const MAX_PR_FILES = 100;
+const COMPARE_FILE_CAP = 300;
+const TREE_ENTRY_LIMIT = 10000;
 const API = 'https://api.github.com/repos';
 const WEB = 'https://github.com';
 const PREMERGE_REQUIRED_CHECKS = Object.freeze([
@@ -22,6 +25,28 @@ const date = (value) => typeof value === 'string' && Number.isFinite(Date.parse(
 const matchesUrl = (value, expected) => typeof value === 'string' && value.toLowerCase() === expected;
 const hasCompleteMergeReceipt = (pr) => commitSha(pr.merge_commit_sha) && !/^0+$/.test(pr.merge_commit_sha)
   && date(pr.merged_at);
+
+function validGitPath(path) {
+  return typeof path === 'string' && !/[\\\0]/.test(path)
+    && path.split('/').every((part) => part && part !== '.' && part !== '..');
+}
+
+function diffPaths(files) {
+  if (!Array.isArray(files)) return null;
+  const paths = new Set();
+  const filenames = new Set();
+  for (const file of files) {
+    if (!validGitPath(file?.filename) || filenames.has(file.filename)
+      || (Object.hasOwn(file, 'previous_filename') || ['renamed', 'copied'].includes(file.status))
+        && !validGitPath(file.previous_filename)) return null;
+    filenames.add(file.filename);
+    paths.add(file.filename);
+    if (file.previous_filename) paths.add(file.previous_filename);
+  }
+  return [...paths];
+}
+
+const foldedPath = (path) => path.normalize('NFC').toLowerCase();
 
 function unknownPullRequest(number) {
   return {
@@ -154,6 +179,90 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     const { value } = await readCompare(baseSha, headSha, 1);
     const sha = value?.merge_base_commit?.sha;
     return commitSha(sha) ? sha.toLowerCase() : null;
+  }
+
+  async function checkBaseDriftZeroOverlap({ oldBaseSha, newBaseSha, prNumber, baseRef, headSha, reviewedHeadSha = headSha }) {
+    const unavailable = { status: 'unavailable' };
+    if (![oldBaseSha, newBaseSha, headSha, reviewedHeadSha].every(commitSha)
+      || !Number.isSafeInteger(prNumber) || prNumber < 1 || !baseRef) return unavailable;
+    const token = repoReadToken();
+    const bound = (pr) => pr?.state === 'open' && pr.draft === false && pr.head?.sha === headSha
+      && pr.base?.sha === newBaseSha && pr.base.ref === baseRef;
+    const { value: pr } = await getPullRequest(prNumber, token);
+    if (!bound(pr) || !Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > MAX_PR_FILES) {
+      return unavailable;
+    }
+    const [baseDiff, reviewedDiff, prDiff] = await Promise.all([
+      readCompare(oldBaseSha, newBaseSha, MAX_INCREMENTAL_COMMITS),
+      readCompare(oldBaseSha, reviewedHeadSha, MAX_INCREMENTAL_COMMITS),
+      read(`/pulls/${prNumber}/files?per_page=${MAX_PR_FILES}`, token),
+    ]);
+    function comparePaths(page) {
+      const { value } = page;
+      return !page.hasNext && value?.truncated !== true && Array.isArray(value?.commits)
+        && value.total_commits === value.commits.length && value.commits.length <= MAX_INCREMENTAL_COMMITS
+        && Array.isArray(value.files) && value.files.length < COMPARE_FILE_CAP ? diffPaths(value.files) : null;
+    }
+    const baseFiles = comparePaths(baseDiff);
+    const reviewedFiles = comparePaths(reviewedDiff);
+    const prFiles = diffPaths(prDiff.value);
+    if (!baseFiles || !reviewedFiles?.length || !prFiles || prDiff.hasNext || prDiff.value.length !== pr.changed_files
+      || !['ahead', 'identical'].includes(baseDiff.value.status) || baseDiff.value.behind_by !== 0
+      || baseDiff.value.merge_base_commit?.sha !== oldBaseSha
+      || (oldBaseSha !== newBaseSha && (baseDiff.value.status !== 'ahead' || baseDiff.value.commits.at(-1)?.sha !== newBaseSha))) {
+      return unavailable;
+    }
+    const { value: current } = await getPullRequest(prNumber, token);
+    if (!bound(current) || current.changed_files !== pr.changed_files) return unavailable;
+    // Include the immutable reviewed diff: the live diff alone can shrink when
+    // the base takes a PR change. Include directory/file collisions as overlap.
+    const candidatePaths = [...new Set([...reviewedFiles, ...prFiles].map(foldedPath))];
+    const overlappingFiles = baseFiles.filter((file) => {
+      const path = foldedPath(file);
+      return candidatePaths.some((other) => path === other || path.startsWith(`${other}/`) || other.startsWith(`${path}/`));
+    });
+    return overlappingFiles.length ? { status: 'overlap', overlappingFiles }
+      : { status: 'zero_overlap', baseFiles, prFiles };
+  }
+
+  async function readCommitObject(sha) {
+    if (!commitSha(sha)) return null;
+    const { value } = await read(`/git/commits/${sha}`, repoReadToken());
+    if (value?.sha !== sha || !commitSha(value.tree?.sha) || !Array.isArray(value.parents)
+      || !value.parents.every((parent) => commitSha(parent?.sha))) return null;
+    return { treeSha: value.tree.sha, parents: value.parents.map((parent) => parent.sha) };
+  }
+
+  async function readLeafTree(treeSha) {
+    const { value } = await read(`/git/trees/${treeSha}?recursive=1`, repoReadToken());
+    if (value?.sha !== treeSha || value.truncated !== false || !Array.isArray(value.tree)
+      || value.tree.length > TREE_ENTRY_LIMIT) return null;
+    const entries = new Map();
+    for (const entry of value.tree) {
+      if (!validGitPath(entry?.path) || !commitSha(entry.sha) || entries.has(entry.path)) return null;
+      if (entry.type === 'tree' && entry.mode === '040000') continue;
+      if (!(entry.type === 'blob' && ['100644', '100755', '120000'].includes(entry.mode))
+        && !(entry.type === 'commit' && entry.mode === '160000')) return null;
+      entries.set(entry.path, `${entry.mode}:${entry.sha}`);
+    }
+    return entries;
+  }
+
+  async function verifyBranchUpdate({ reviewedHeadSha, syncedHeadSha, newBaseSha, baseFiles }) {
+    const [synced, previous, base] = await Promise.all([syncedHeadSha, reviewedHeadSha, newBaseSha].map(readCommitObject));
+    if (!synced || !previous || !base) return { status: 'unavailable' };
+    if (synced.parents.length !== 2 || synced.parents[0] !== reviewedHeadSha || synced.parents[1] !== newBaseSha) {
+      return { status: 'unexpected_parents' };
+    }
+    const [actual, expected, baseTree] = await Promise.all([synced, previous, base].map(({ treeSha }) => readLeafTree(treeSha)));
+    if (!actual || !expected || !baseTree) return { status: 'unavailable' };
+    // Parent IDs alone do not rule out extra edits in a merge commit.
+    for (const path of baseFiles) {
+      if (baseTree.has(path)) expected.set(path, baseTree.get(path));
+      else expected.delete(path);
+    }
+    return actual.size === expected.size && [...expected].every(([path, value]) => actual.get(path) === value)
+      ? { status: 'confirmed' } : { status: 'unexpected_tree' };
   }
 
   async function checkCommitAncestry(priorSha, headSha) {
@@ -296,7 +405,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     return blocked('Invalid GitHub operation receipt.');
   }
 
-  async function verifyPremerge({ prNumber, headSha, live_e2e }) {
+  async function verifyPremerge({ prNumber, headSha, live_e2e, awaitingBranchUpdateCi = false }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason, page) => ({
       ...binding, status: 'blocked', reason,
@@ -329,6 +438,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
         && pull.head?.sha === headSha))
       .sort((a, b) => b.id - a.id)[0];
     if (!Number.isSafeInteger(run?.id) || run.id < 1 || !Number.isSafeInteger(run.check_suite_id) || run.check_suite_id < 1) {
+      if (awaitingBranchUpdateCi && !workflows.workflow_runs.length) return { ...binding, status: 'pending' };
       return blocked('No GitHub CI workflow run is bound to this PR and exact head SHA.');
     }
     if (PENDING_CHECK_STATES.includes(run.status)) {
@@ -440,7 +550,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
   }
 
   return { getIssue, getPullRequest, readPullRequestState, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
-    listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation };
+    listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation, checkBaseDriftZeroOverlap, verifyBranchUpdate };
 }
 
 module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

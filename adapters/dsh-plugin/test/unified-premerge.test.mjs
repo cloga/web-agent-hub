@@ -80,6 +80,36 @@ test('dsh-plugin bridge parity: advertises unified pre-merge, rejects a retarget
   assert.equal(published.some((e) => e.type === 'work_order.merge_pr_result' && e.payload.code === 'STALE_BASE'), true);
 });
 
+test('DSH re-posts a cached branch-update receipt without making a second GitHub write', async () => {
+  const receipts = [];
+  let executions = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'dsh-host-1', hostToken: 'tok_dsh', adapterType: 'dsh',
+    runner: {},
+    fetchImpl: async (url, init) => {
+      assert.match(url, /\/merge-result$/);
+      receipts.push(JSON.parse(init.body));
+      return new Response(null, { status: receipts.length === 1 ? 503 : 200 });
+    },
+    executeHostPrMergeImpl: async ({ requestId, expectedHeadSha, expectedBaseSha, prNumber }) => {
+      executions++;
+      return { ok: true, merged: false, branchUpdated: true, code: 'BRANCH_UPDATED_CLEAN', requestId,
+        expectedHeadSha, previousHeadSha: expectedHeadSha, headSha: MERGE_SHA, baseSha: expectedBaseSha, prNumber };
+    },
+  });
+  const command = { type: 'work_order.merge_pr', sessionId: 'sm_dsh', payload: {
+    roomId: 'sm_dsh', workOrderId: 'wo_dsh_sync', requestId: 'merge_dsh_sync', repo: 'cloga/web-agent-hub',
+    prNumber: 145, expectedHeadSha: SHA_A, expectedBaseRef: 'main', expectedBaseSha: SHA_B,
+    riskTier: 'L2', allowTier1BranchSync: true,
+  } };
+  await bridge.handleEnvelope(command, { fromHub: true });
+  await bridge.handleEnvelope(command, { fromHub: true });
+  assert.equal(executions, 1);
+  assert.equal(receipts.length, 2);
+  assert.deepEqual(receipts[0], receipts[1]);
+  assert.equal(receipts[1].headSha, MERGE_SHA);
+});
+
 test('dsh-plugin shared premerge: fails closed when GitHub does not confirm MERGED state after gh pr merge', async () => {
   let step = 0;
   const res = await executeHostPrMerge({

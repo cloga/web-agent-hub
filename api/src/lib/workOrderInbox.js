@@ -32,7 +32,7 @@ function isWorkOrderActive(order) {
 function hasPendingMergeReceipt(order) {
   const merge = order.mergeState;
   return order.verificationStrategy === 'hub_unified_premerge'
-    && (merge?.status === 'merging' || merge?.status === 'inconclusive'
+    && (['merging', 'inconclusive', 'waiting_sync_ci', 'sync_ready'].includes(merge?.status)
       || (merge?.status === 'dispatch_failed' && !merge.code)
       || (merge?.status === 'failed' && merge.code === 'MERGE_UNCONFIRMED'))
     && order.status === 'completed' && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt

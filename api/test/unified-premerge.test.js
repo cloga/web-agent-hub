@@ -32,6 +32,8 @@ try {
 const SHA_A = '1111111111111111111111111111111111111111';
 const SHA_B = '2222222222222222222222222222222222222222';
 const MERGE_SHA = '3333333333333333333333333333333333333333';
+const ADVANCED_BASE = '4444444444444444444444444444444444444444';
+const SYNCED_HEAD = '5555555555555555555555555555555555555555';
 const PREMERGE_REPO = 'cloga/web-agent-hub';
 const REVIEW_BASE = { repo: PREMERGE_REPO, prNumber: 145, ref: 'main', sha: SHA_B, mergeBaseSha: SHA_B };
 
@@ -41,6 +43,24 @@ function openReviewedPull() {
     state: 'open', draft: false, head: { sha: SHA_A },
     base: { ref: REVIEW_BASE.ref, sha: REVIEW_BASE.sha, repo: { full_name: PREMERGE_REPO } },
   };
+}
+
+function driftGitHub(url, { pull, oldBaseSha = SHA_B, baseFiles = [{ filename: 'docs/base.md', status: 'added' }], compareLink } = {}) {
+  const path = new URL(url).pathname;
+  const prFiles = [{ filename: 'api/pr.js', status: 'modified' }];
+  if (path.endsWith('/pulls/145')) return Response.json({ ...pull, changed_files: prFiles.length });
+  if (path.endsWith('/files')) return Response.json(prFiles);
+  if (path.endsWith(`${oldBaseSha}...${pull.base.sha}`) || path.endsWith(`${SHA_B}...${pull.base.sha}`)) {
+    const comparedBase = path.split('/').at(-1).split('...')[0];
+    return Response.json({
+      status: 'ahead', behind_by: 0, total_commits: 1, commits: [{ sha: pull.base.sha }],
+      merge_base_commit: { sha: comparedBase }, files: baseFiles,
+    }, compareLink ? { headers: { Link: compareLink } } : {});
+  }
+  if (path.includes('/compare/')) {
+    return Response.json({ total_commits: 1, commits: [{ sha: SHA_A }], merge_base_commit: { sha: SHA_B }, files: prFiles });
+  }
+  assert.fail(`Unexpected GitHub read: ${path}`);
 }
 
 function configurePremergeRepo(t) {
@@ -576,6 +596,48 @@ test('a same-branch advance queues a full review without setting the target scop
   assert.notEqual(result.workOrder.verificationScopeRequiresApproval, true);
 });
 
+test('disjoint base drift dispatches against the new base without rewriting the Critic verdict', async (t) => {
+  const store = new storeModule.MemoryStore();
+  const review = {
+    verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
+    verificationRunId: 'sm_verify_wo_unified_1_r1',
+  };
+  const workOrder = makeUnifiedOrder({
+    verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
+    verificationHistory: [review], mergeState: { status: 'merge_eligible' },
+  });
+  await store.createWorkOrder(workOrder.roomId, workOrder);
+  const pull = openReviewedPull();
+  pull.base.sha = MERGE_SHA;
+  t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, { pull }));
+  const result = await verifier.dispatchHostPrMerge({
+    store, workOrder, hosts: [makeCapableHost('host-a')],
+    sendToUser: async () => ({ sent: true }),
+  });
+  assert.equal(result.dispatched, true);
+  assert.equal(result.payload.expectedBaseSha, MERGE_SHA);
+  assert.equal(result.workOrder.verificationPrecheck.reviewBase.originalReviewedBaseSha, SHA_B);
+  assert.equal(result.workOrder.verificationPrecheck.reviewBase.tier1BaseDriftReused, true);
+  assert.deepEqual(result.workOrder.verificationHistory, [review]);
+});
+
+test('GitHub base drift proof fails closed on rename overlap and incomplete comparisons', async (t) => {
+  const pull = openReviewedPull();
+  pull.base.sha = ADVANCED_BASE;
+  const reader = createGitHubIssueReader(PREMERGE_REPO);
+  const check = () => reader.checkBaseDriftZeroOverlap({
+    prNumber: pull.number, baseRef: 'main', oldBaseSha: SHA_B, newBaseSha: ADVANCED_BASE, headSha: SHA_A,
+  });
+  for (const [label, args, expected] of [
+    ['case-folded rename origin', { baseFiles: [{ filename: 'docs/moved.js', previous_filename: 'API/pr.js', status: 'renamed' }] }, 'overlap'],
+    ['pagination', { compareLink: '<https://api.github.com/next>; rel="next"' }, 'unavailable'],
+    ['GitHub compare file cap', { baseFiles: Array.from({ length: 300 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'added' })) }, 'unavailable'],
+  ]) await t.test(label, async (t) => {
+    t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, { pull, ...args }));
+    assert.equal((await check()).status, expected);
+  });
+});
+
 test('merge lease expiry permits safe redispatch, preserving idempotency and L3 SHA binding', async (t) => {
   configureMergeOwner(t);
   const store = new storeModule.MemoryStore();
@@ -714,7 +776,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   assert.equal(l3ExactSha.payload.approvedHeadSha, SHA_A);
 });
 
-async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2', transport = 202 } = {}) {
+async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2', transport = 202, advancedBase = false } = {}) {
   configureMergeOwner(t);
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
   const store = new storeModule.MemoryStore();
@@ -722,6 +784,7 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   const at = new Date(start).toISOString();
   const order = makeUnifiedOrder({
     riskTier, verificationStatus: 'verified',
+    ...(advancedBase ? { mergeState: { status: 'merge_eligible' } } : {}),
     ...(riskTier === 'L3' ? {
       humanApprovedAt: at, approvedHeadSha: SHA_A, verificationStatus: 'escalated',
       escalationMeta: { blockerCategory: 'l3_human_approval' }, escalationTier: 'needs_human_decision',
@@ -737,12 +800,15 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   });
   const { roomId, workOrderId } = order;
   const host = { ...makeCapableHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
+  if (advancedBase) host.controlPlane.unifiedPremergeContractVersion = 3;
   await store.createSession({ sessionId: roomId, hostId: host.hostId, memberId: 'owner', isSuperMaster: true });
   await store.upsertHost(host);
   await store.createWorkOrder(roomId, order);
   const commands = [];
   let wire;
-  t.mock.method(globalThis, 'fetch', () => Response.json(openReviewedPull()));
+  const open = openReviewedPull();
+  if (advancedBase) open.base.sha = ADVANCED_BASE;
+  t.mock.method(globalThis, 'fetch', (url) => advancedBase ? driftGitHub(url, { pull: open }) : Response.json(open));
   const sent = await verifier.dispatchHostPrMerge({
     store, workOrder: order, hosts: [host], nowMs: start,
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
@@ -762,7 +828,7 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   };
   const reads = [];
   const fixture = {
-    store, start, due, roomId, workOrderId, pull, commands, reads, wire,
+    store, start, due, roomId, workOrderId, pull, commands, reads, wire, open,
     observe: () => Response.json(pull),
     read: () => store.getWorkOrder(roomId, workOrderId),
     sweep: (now = due) => sessions.reconcileAllExpiredRoomBatches(store, now),
@@ -778,10 +844,143 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
       return new Response(null, { status: 202 });
     }
     reads.push([url, options.method, options.redirect]);
-    return fixture.observe(options);
+    return fixture.observe(options, url);
   });
   return fixture;
 }
+
+test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsafe receipts never merge', async (t) => {
+  for (const scenario of ['clean', 'unexpected parents', 'unexpected tree', 'conflict', 'retarget', 'CI timeout', 'L3']) {
+    await t.test(scenario, async (t) => {
+      const f = await dispatchedMerge(t, { advancedBase: true, riskTier: scenario === 'L3' ? 'L3' : 'L2' });
+      const { executeHostPrMerge } = await import('../../adapters/shared/premerge.mjs');
+      const first = f.commands[0].payload;
+      assert.equal(first.allowTier1BranchSync, scenario === 'L3' ? undefined : true);
+      const calls = [];
+      let head = SHA_A;
+      const gh = async (args) => {
+        calls.push(args);
+        if (args[0] === 'api') {
+          if (scenario === 'conflict') return { code: 1, stderr: 'gh: Merge conflict (HTTP 422)' };
+          head = SYNCED_HEAD;
+          return { code: 0, stdout: 'HTTP/2 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}' };
+        }
+        if (args[1] === 'merge') return { code: 0 };
+        const merged = calls.some((args) => args[1] === 'merge');
+        return { code: 0, stdout: JSON.stringify({
+          state: merged ? 'MERGED' : 'OPEN', isDraft: false, headRefOid: head,
+          baseRefName: 'main', baseRefOid: ADVANCED_BASE, mergeCommit: merged ? { oid: MERGE_SHA } : null,
+          mergeStateStatus: head === SHA_A ? 'BEHIND' : 'CLEAN',
+          statusCheckRollup: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
+        }) };
+      };
+      const receipt = await executeHostPrMerge(first, { runGh: gh });
+      await f.callback(receipt);
+      if (scenario === 'L3' || scenario === 'conflict') {
+        assert.equal(receipt.code, scenario === 'L3' ? 'POLICY_BLOCKED' : 'BRANCH_UPDATE_CONFLICT');
+        assert.equal((await f.read()).verificationStatus, 'pending_verification');
+        assert.deepEqual(calls.map((args) => args[0]), scenario === 'L3' ? ['pr'] : ['pr', 'api']);
+        return;
+      }
+      assert.equal(receipt.code, 'BRANCH_UPDATED_CLEAN');
+      assert.equal((await f.read()).headSha, SHA_A);
+      assert.equal((await f.read()).mergeState.status, 'waiting_sync_ci');
+      let ciGreen = false;
+      const pull = { ...f.open, head: { sha: SYNCED_HEAD },
+        base: { ...f.open.base, ref: scenario === 'retarget' ? 'release' : 'main' } };
+      f.observe = (_options, url) => {
+        const path = new URL(url).pathname;
+        if (path.includes('/actions/workflows/')) {
+          const run = { id: 1, check_suite_id: 2, path: '.github/workflows/ci.yml', event: 'pull_request',
+            head_sha: SYNCED_HEAD, status: ciGreen ? 'completed' : 'queued', conclusion: ciGreen ? 'success' : null,
+            pull_requests: [{ number: pull.number, head: { sha: SYNCED_HEAD } }] };
+          return Response.json({ total_count: 1, workflow_runs: [run] });
+        }
+        if (path.includes('/check-suites/2/')) {
+          const check_runs = githubVerification(SYNCED_HEAD).checkRuns.map(({ name, status, conclusion }) => ({
+            name, head_sha: SYNCED_HEAD, status, conclusion, app: { id: 15368 },
+          }));
+          return Response.json({ total_count: check_runs.length, check_runs });
+        }
+        const sha = path.split('/').at(-1);
+        if (path.includes('/git/commits/')) {
+          const treeSha = { [SHA_A]: 'a', [ADVANCED_BASE]: 'b', [SYNCED_HEAD]: 'c' }[sha].repeat(40);
+          const parents = sha !== SYNCED_HEAD ? [] : scenario === 'unexpected parents'
+            ? [ADVANCED_BASE, SHA_A] : [SHA_A, ADVANCED_BASE];
+          return Response.json({ sha, tree: { sha: treeSha }, parents: parents.map((sha) => ({ sha })) });
+        }
+        if (path.includes('/git/trees/')) {
+          const file = (path, sha, mode = '100644') => ({ path, sha: sha.repeat(40), type: 'blob', mode });
+          const pr = file('api/pr.js', 'd', scenario === 'unexpected tree' && sha.startsWith('c') ? '100755' : '100644');
+          const base = file('docs/base.md', 'e');
+          return Response.json({ sha, truncated: false, tree: sha.startsWith('a') ? [pr] : sha.startsWith('b') ? [base] : [pr, base] });
+        }
+        return driftGitHub(url, { pull });
+      };
+      await f.sweep(f.start);
+      assert.equal(f.commands.filter((command) => command.type === 'work_order.merge_pr').length, 1);
+      if (scenario !== 'retarget') {
+        assert.equal((await f.read()).mergeState.status, 'waiting_sync_ci');
+        ciGreen = true;
+        await f.sweep(f.start + (scenario === 'CI timeout' ? 30 * 60_000 : 60_000));
+      }
+      if (scenario !== 'clean') {
+        const saved = await f.read();
+        assert.notEqual(saved.verificationStatus, 'verified');
+        assert.equal(saved.mergeState, null);
+        if (scenario === 'retarget') assert.equal(saved.verificationBaseRetry.scopeChanged, true);
+        assert.equal(f.commands.some((command) => command.type === 'work_order.merge_pr'
+          && command.payload.expectedHeadSha === SYNCED_HEAD), false);
+        return;
+      }
+      const second = f.commands[1].payload;
+      assert.equal(second.expectedHeadSha, SYNCED_HEAD);
+      assert.equal(second.expectedBaseSha, ADVANCED_BASE);
+      assert.equal(second.allowTier1BranchSync, undefined);
+      assert.notEqual(second.requestId, first.requestId);
+      const rebound = await f.read();
+      assert.equal(rebound.verificationHistory.at(-1).reviewedSha, SHA_A);
+      assert.equal(rebound.verificationPrecheck.githubVerification.headSha, SYNCED_HEAD);
+      assert.equal(rebound.verificationAttempts, 0);
+      const merged = await executeHostPrMerge(second, { runGh: gh });
+      assert.equal(merged.merged, true);
+      const result = await verifier.recordHostPrMergeResult({
+        store: f.store, roomId: f.roomId, workOrderId: f.workOrderId, hostId: 'host-a',
+        body: { ...merged, verifiedAt: new Date(f.start + 60_001).toISOString() },
+        nowIso: new Date(f.start + 60_001).toISOString(),
+      });
+      assert.equal(result.workOrder.mergeState.status, 'merged');
+      assert.deepEqual(calls.filter((args) => args[0] === 'api' || args[1] === 'merge').map((args) => args[0]), ['api', 'pr']);
+      assert.ok(calls.find((args) => args[1] === 'merge').includes('--squash'));
+      assert.equal(calls.flat().includes('--admin'), false);
+    });
+  }
+});
+
+test('host STALE_BASE rechecks overlap and stops after two newer-base redispatches', async (t) => {
+  const f = await dispatchedMerge(t, { advancedBase: true });
+  let base = ADVANCED_BASE;
+  for (const [index, nextBase] of [SYNCED_HEAD, MERGE_SHA, null].entries()) {
+    const now = f.start + index * 1000;
+    const command = f.commands.filter(({ type }) => type === 'work_order.merge_pr').at(-1).payload;
+    const result = await verifier.recordHostPrMergeResult({
+      store: f.store, roomId: f.roomId, workOrderId: f.workOrderId, hostId: 'host-a', nowIso: new Date(now).toISOString(),
+      body: { requestId: command.requestId, expectedHeadSha: SHA_A, ok: false, merged: false, code: 'STALE_BASE' },
+    });
+    assert.equal(result.ok, true);
+    if (!nextBase) break;
+    f.observe = (_options, url) => driftGitHub(url, { pull: { ...f.open, base: { ...f.open.base, sha: nextBase } }, oldBaseSha: base });
+    await f.sweep(now);
+    const reissued = f.commands.filter(({ type }) => type === 'work_order.merge_pr').at(-1).payload;
+    assert.equal(reissued.expectedBaseSha, nextBase);
+    assert.notEqual(reissued.requestId, command.requestId);
+    base = nextBase;
+  }
+  const saved = await f.read();
+  assert.equal(saved.mergeState, null);
+  assert.equal(saved.verificationBaseRetry.forceFull, true);
+  assert.equal(f.commands.filter(({ type }) => type === 'work_order.merge_pr').length, 3);
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: the minute sweep recovers a lost merge receipt once, not a deployment`, async (t) => {
