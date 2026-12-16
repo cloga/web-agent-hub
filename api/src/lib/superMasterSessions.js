@@ -5,7 +5,7 @@ const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
 const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
 const { sendToGroup } = require('./webPubSub');
-const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, isHostOnline } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
 const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
@@ -278,7 +278,7 @@ function eligibleSuperMasterHosts(member, hostMap, nodeMap) {
   return [...hostMap.values()].filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
     .map((h) => ({
       ...nodeMap.get(h.hostId), ...h,
-      online: Boolean(h.lastSeenAt && Date.now() - Date.parse(h.lastSeenAt) < 90000),
+      online: isHostOnline(h),
     }));
 }
 
@@ -286,6 +286,7 @@ function formatFailoverReason(reason) {
   const code = String(reason || '').trim();
   if (!code) return '';
   if (code === 'offline') return '离线/心跳超时';
+  if (code === 'copilot_auth_required') return 'Copilot 未登录';
   if (code === 'sdk_unavailable') return 'SDK 尚未就绪';
   if (code === 'readonly_unavailable') return '只读模式能力不可用';
   if (code === 'dispatch_unreachable') return '派发失败且心跳异常';
@@ -305,12 +306,15 @@ async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap,
   const target = selectSuperMasterHost(hosts, [session.hostId]);
   const reasonLabel = formatFailoverReason(reason);
   const reasonSuffix = reasonLabel ? `（${reasonLabel}）` : '';
+  const signedOut = reason === 'copilot_auth_required';
+  if (!target && signedOut && !failedTurn) return { session };
+  const unavailable = signedOut ? '暂不可用' : '暂不可达';
   if (!target) return { session, notice: await postSuperMasterNotice(store, session,
-    `当前宿主暂不可达${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
+    `当前宿主${unavailable}${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
   const updated = await switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner });
   if (!updated) return { session };
   return { session: updated, notice: await postSuperMasterNotice(store, updated,
-    `主宿主暂不可达${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
+    `主宿主${unavailable}${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
 }
 
 function archivedSuperMasterResponse(session) {

@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
+const { isCopilotAuthRequired } = require('./hostCapacity');
 const {
   authenticateHostRequestAsync,
   canMemberAccessAgentNode,
@@ -37,6 +38,7 @@ const { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION } = require('./superMasterT
 const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const {
   withSuperMasterLease,
+  failoverSuperMasterHost,
   compactSuperMaster,
   prepareSuperMasterHandover,
   recordSuperMasterDelivery,
@@ -768,20 +770,17 @@ function createSuperMasterVerificationHandlers({
       recentWorkOrderEfforts: [markedWo.reasoningEffort || markedWo.configSnapshot?.reasoningEffort].filter(Boolean),
     });
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
-    const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
-    const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
-
-    const envelope = buildEnvelope(
+    const buildVerificationEnvelope = (target, model) => buildEnvelope(
       EVENT_TYPES.TURN_START,
       {
         prompt: triggerPrompt,
         attachments: [],
-        ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}),
+        ...(model ? { model } : {}),
         executionMode: smRestrictedEdit ? 'readonly' : 'autopilot',
         deliveryMode: 'queue',
         autoApprove: !smRestrictedEdit,
-        dshSessionId: smSession.dshSessionId || undefined,
-        workspacePath: smSession.workspacePath || undefined,
+        dshSessionId: target.dshSessionId || undefined,
+        workspacePath: target.workspacePath || undefined,
         member: ownerMember ? {
           memberId: ownerMember.memberId,
           displayName: ownerMember.displayName,
@@ -799,7 +798,7 @@ function createSuperMasterVerificationHandlers({
       {
         sessionId: smSessionId,
         turnId,
-        hostId: smSession.hostId,
+        hostId: target.hostId,
         sessionGroup: sessionGroup(smSessionId),
       },
     );
@@ -810,10 +809,20 @@ function createSuperMasterVerificationHandlers({
       }
       const currentOrder = await store.getWorkOrder(roomId, markedWo.workOrderId);
       if (!currentDelivery(currentOrder)) return { status: 202, alreadyNotified: true };
+      const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+      if (isCopilotAuthRequired(hostMap.get(latest.hostId))) {
+        const moved = await failoverSuperMasterHost(store, latest, member, hostMap, nodeMap, { reason: 'copilot_auth_required' });
+        if (moved.session.hostId === latest.hostId) {
+          throw new Error('当前宿主 Copilot 未登录，暂无健康在线的备用宿主；验收通知等待重试。');
+        }
+        latest = moved.session;
+      }
       const history = (await store.listMessagePage(smSessionId, { limit: 80 })).messages;
-      const compacted = await compactSuperMaster(store, latest, member, smNodeMap, smHostMap, { automatic: true, messages: history });
+      const compacted = await compactSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true, messages: history });
       latest = compacted.session;
-      const context = await prepareSuperMasterHandover(store, latest, member, smNodeMap, history);
+      const { effectiveModel } = resolveSuperMasterEffectiveModel(latest.preferredModel || '', hostMap.get(latest.hostId) || null);
+      const envelope = buildVerificationEnvelope(latest, effectiveModel);
+      const context = await prepareSuperMasterHandover(store, latest, member, nodeMap, history);
       Object.assign(envelope.payload, superMasterRunnerPayload(latest));
       envelope.payload.prompt = [context, triggerPrompt].filter(Boolean).join('\n\n');
       await dispatchTurnStartReliably(store, latest.hostId, envelope, {
@@ -831,7 +840,7 @@ function createSuperMasterVerificationHandlers({
       await sendToGroup({
         group: sessionGroup(smSessionId),
         message: buildEnvelope('session.message', { message: triggerMsg },
-          { sessionId: smSessionId, hostId: smSession.hostId }),
+          { sessionId: smSessionId, hostId: latest.hostId }),
       });
       return { status: 202 };
     }, { waitMs: 5000 });

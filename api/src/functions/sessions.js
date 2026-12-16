@@ -61,7 +61,7 @@ const {
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
   superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster, isInteractiveSuperMasterSession,
-  selectSuperMasterHost, isBackgroundWake,
+  selectSuperMasterHost, superMasterHostAvailabilityReason, isBackgroundWake,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
 const {
@@ -3126,52 +3126,56 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       && previousQueuedMessage?.role === 'user' && previousQueuedMessage.turnId === options.turnId) {
       options = { ...options, preparedUserMessage: previousQueuedMessage };
     }
-    if (options.superMasterLeaseToken
+    const preparedUnderLease = options.superMasterLeaseToken
       && session.superMasterLease?.token === options.superMasterLeaseToken
       && session.superMasterLease.expiresAt > Date.now()
-      && session.queueDispatch?.leaseOwner === options.preparationOwner) {
-      return submitDirectTurn({
-        store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-        executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
-      });
-    }
+      && session.queueDispatch?.leaseOwner === options.preparationOwner;
+    const submit = async (target) => {
+      if (target.memberId !== member.memberId
+        || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
+        return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+      }
+      let notice = null;
+      const host = hostMap.get(target.hostId);
+      // Queue preparation holds the ingress lease but reads a newer heartbeat snapshot.
+      let failoverReason = preparedUnderLease
+        ? (isCopilotAuthRequired(host) ? 'copilot_auth_required' : '')
+        : superMasterHostAvailabilityReason(host);
+      if (!preparedUnderLease && !failoverReason) {
+        const capability = host ? resolveReadonlyCapability(host) : {};
+        if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
+        else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
+          || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
+      }
+      if (failoverReason) {
+        const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
+          reason: failoverReason, preparationOwner: options.preparationOwner,
+        });
+        if (failoverReason === 'copilot_auth_required' && failover.session.hostId === target.hostId) {
+          return { status: 409, jsonBody: {
+            code: 'SUPER_MASTER_COPILOT_AUTH_REQUIRED',
+            error: '当前宿主 Copilot 未登录，无法自动接力。请登录 Copilot 或手动切换宿主后重试。',
+          } };
+        }
+        target = failover.session;
+        notice = failover.notice;
+      }
+      const result = !preparedUnderLease && options.queueIngress
+        ? await require('./sessionQueue').submitSessionTurn(store, target.sessionId, member, body, {
+          superMasterLeaseToken: target.superMasterLease.token,
+        })
+        : await submitDirectTurn({
+          store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
+          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+        });
+      if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
+      return result;
+    };
+    if (preparedUnderLease) return submit(session);
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
       if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
       if (latest.archivedAt) return rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
       if (latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
-      const submit = async (target) => {
-        if (target.memberId !== member.memberId
-          || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
-          return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
-        }
-        let notice = null;
-        const host = hostMap.get(target.hostId);
-        const capability = host ? resolveReadonlyCapability(host) : {};
-        let failoverReason = '';
-        if (!isHostOnline(host)) failoverReason = 'offline';
-        else if (['unhealthy', 'failed', 'offline', 'unreachable', 'error'].includes(host?.health)) failoverReason = `health:${host.health}`;
-        else if (['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(host?.status)) failoverReason = `status:${host.status}`;
-        else if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
-        else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
-          || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
-        if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
-            reason: failoverReason, preparationOwner: options.preparationOwner,
-          });
-          target = failover.session;
-          notice = failover.notice;
-        }
-        const result = options.queueIngress
-          ? await require('./sessionQueue').submitSessionTurn(store, target.sessionId, member, body, {
-            superMasterLeaseToken: target.superMasterLease.token,
-          })
-          : await submitDirectTurn({
-          store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
-        });
-        if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
-        return result;
-      };
       if (options.queueIngress && isPrimaryPhase(latest) && deliveryMode === 'normal' && !body.replyToMessageId) {
         const phase = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
         if (phase.status >= 400) return phase;
@@ -3434,11 +3438,11 @@ async function submitDirectTurn({
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
   if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
-    const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
-    if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
-      || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
-      const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
-        reason: 'dispatch_unreachable',
+    const { hostMap: liveHosts, nodeMap: liveNodes } = await loadNodeAndHostMaps(store);
+    const reason = superMasterHostAvailabilityReason(liveHosts.get(session.hostId));
+    if (reason) {
+      const moved = await failoverSuperMasterHost(store, session, member, liveHosts, liveNodes, {
+        reason: reason === 'copilot_auth_required' ? reason : 'dispatch_unreachable',
         failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
       });
       if (moved.notice) systemMessages.push(moved.notice);
