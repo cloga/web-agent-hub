@@ -14,7 +14,7 @@ const {
   mergeComputeSelection,
   supportsComputeSelection,
   computeConflictMeta,
-  resolveDirectChatReasoning,
+  resolveTurnCompute,
 } = require('../lib/chatPreferences');
 const {
   isPlainObject,
@@ -63,7 +63,6 @@ const {
 } = require('../lib/superMasterSessions');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const {
-  SUPER_MASTER_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
   applyComputeReasoningFloor,
   buildMessageReasoningMeta,
@@ -2799,50 +2798,14 @@ async function submitDirectTurn({
   const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
-  const compute = mergeComputeSelection(body, session.chatPreferences, session.preferredModel);
-  if (!compute.ok) return { status: compute.status, jsonBody: { code: compute.code, error: compute.error, axis: compute.axis } };
-  const requestedComputeSelection = compute.selection;
+  const compute = resolveTurnCompute({ body, session, host: hostMap.get(session.hostId),
+    nodeAdapterType: nodeMap.get(session.hostId)?.adapterType, isDirectChatTurn, deliveryMode });
+  if (!compute.ok) {
+    const { ok, status, ...jsonBody } = compute;
+    return { status, jsonBody };
+  }
+  const { selection: requestedComputeSelection, superMasterTurnReasoningOverride, directChatReasoningEffort } = compute;
   let computeSelection = requestedComputeSelection;
-  if (computeSelection && (!supportsComputeSelection(hostMap.get(session.hostId))
-    || (!isDirectChatTurn && !isSuperMasterTurn) || deliveryMode === 'steer')) {
-    return { status: 409, jsonBody: { code: 'COPILOT_COMPUTE_CONFLICT',
-      axis: 'account', reason: 'unsupported_runtime', error: 'This turn requires a host with scoped Copilot compute routing.' } };
-  }
-  let directChatReasoningEffort = '';
-  const superMasterTurnReasoningOverride = isSuperMasterTurn
-    ? (computeSelection?.reasoningEffort ?? String(body.reasoningEffort ?? '').trim().toLowerCase())
-    : '';
-  if (!computeSelection && superMasterTurnReasoningOverride
-    && !SUPER_MASTER_REASONING_EFFORTS.includes(superMasterTurnReasoningOverride)) {
-    return {
-      status: 400,
-      jsonBody: {
-        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-        code: 'INVALID_REASONING_EFFORT',
-      },
-    };
-  }
-  if (isDirectChatTurn && !computeSelection) {
-    const directHostAdapter = hostMap.get(session.hostId)?.adapterType
-      || nodeMap.get(session.hostId)?.adapterType
-      || session.agentType
-      || '';
-    const directResolved = resolveDirectChatReasoning({
-      session,
-      hostAdapterType: directHostAdapter,
-      bodyReasoningEffort: body.reasoningEffort,
-    });
-    if (!directResolved.ok) {
-      return {
-        status: directResolved.status,
-        jsonBody: {
-          error: directResolved.error,
-          code: directResolved.code,
-        },
-      };
-    }
-    directChatReasoningEffort = directResolved.reasoningEffort;
-  }
 
   let superMasterSystemPrompt = '';
   let superMasterCapabilityPacks = [];

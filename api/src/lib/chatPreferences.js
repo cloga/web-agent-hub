@@ -1,7 +1,7 @@
 'use strict';
 
 const { isPlainObject } = require('./pageContext');
-const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { CONCRETE_REASONING_EFFORTS, SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
 const DIRECT_CHAT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
@@ -130,6 +130,38 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
   return { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' };
 }
 
+function resolveTurnCompute({ body, session, host, nodeAdapterType, isDirectChatTurn, deliveryMode }) {
+  const compute = mergeComputeSelection(body, session.chatPreferences, session.preferredModel);
+  if (!compute.ok) return compute;
+  const { selection } = compute;
+  if (selection && (!supportsComputeSelection(host)
+    || (!isDirectChatTurn && !session.isSuperMaster) || deliveryMode === 'steer')) {
+    return { ok: false, status: 409, code: 'COPILOT_COMPUTE_CONFLICT',
+      axis: 'account', reason: 'unsupported_runtime', error: 'This turn requires a host with scoped Copilot compute routing.' };
+  }
+  const superMasterTurnReasoningOverride = session.isSuperMaster
+    ? (selection?.reasoningEffort ?? String(body.reasoningEffort ?? '').trim().toLowerCase())
+    : '';
+  if (!selection && superMasterTurnReasoningOverride
+    && !SUPER_MASTER_REASONING_EFFORTS.includes(superMasterTurnReasoningOverride)) {
+    return {
+      ok: false, status: 400, code: 'INVALID_REASONING_EFFORT',
+      error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+    };
+  }
+  let directChatReasoningEffort = '';
+  if (isDirectChatTurn && !selection) {
+    const direct = resolveDirectChatReasoning({
+      session,
+      hostAdapterType: host?.adapterType || nodeAdapterType || session.agentType,
+      bodyReasoningEffort: body.reasoningEffort,
+    });
+    if (!direct.ok) return direct;
+    directChatReasoningEffort = direct.reasoningEffort;
+  }
+  return { ok: true, selection, superMasterTurnReasoningOverride, directChatReasoningEffort };
+}
+
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
   COMPUTE_AXES,
@@ -139,4 +171,5 @@ module.exports = {
   supportsComputeSelection,
   computeConflictMeta,
   resolveDirectChatReasoning,
+  resolveTurnCompute,
 };
