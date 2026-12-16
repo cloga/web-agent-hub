@@ -20,8 +20,7 @@ const FAILURES = new Set(['login_failed', 'refresh_failed', 'probe_error']);
 const RECOVERIES = new Set(['login_succeeded', 'refresh_succeeded', 'refresh_skipped_reused', 'logout']);
 const ID = /^[a-zA-Z0-9._-]{1,64}$/;
 const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
-const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
-const isIso = (value) => typeof value === 'string' && ISO.test(value)
+const isIso = (value) => typeof value === 'string' && value.length === 24
   && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const within = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 export const looksLikeGitHubSecret = (value) => /(?:gh[pousr]_|github_pat_)/i.test(value)

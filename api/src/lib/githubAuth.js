@@ -24,8 +24,7 @@ const REASONS = new Set([
 ]);
 const PREFIXES = new Set(['gho', 'ghu', 'ghp', 'ghs', 'ghr', 'github_pat', 'other']);
 const FINGERPRINT = /^[a-f0-9]{8}$/;
-const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
-const diagnosticTime = (value) => typeof value === 'string' && ISO.test(value) && timestamp(value) === value ? value : null;
+const diagnosticTime = (value) => typeof value === 'string' && value.length === 24 && timestamp(value) === value ? value : null;
 const within = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 const safeIdentity = (value, format) => typeof value === 'string' && format.test(value)
   && !/(?:gh[pousr]_|github_pat_)/i.test(value)
