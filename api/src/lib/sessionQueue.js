@@ -872,7 +872,7 @@ function createQueueService({
         });
         if (completedDuringSubmit) return response;
         if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
-          throw new QueueError(409, response.jsonBody.error);
+          throw new QueueError(409, response.jsonBody.error, response.jsonBody.code);
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
@@ -886,7 +886,7 @@ function createQueueService({
           }
           return response;
         }
-        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error);
+        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error, response.jsonBody.code);
         if (!envelopes.length) throw new QueueError(409, 'No host dispatch was prepared; targets may be unavailable. Queued message retained for retry.');
         prepared = await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
           createdAt: new Date().toISOString(), memberId: claim.reservation.memberId, envelopes, response,
@@ -1011,6 +1011,9 @@ function createQueueService({
         || failed?.queueActiveTurns?.[turnId] || failed?.superMasterCompletedTurns?.[turnId]?.sourceMessageId === message.messageId)) {
         if (!inputConflict) console.error('[session.queue] Saved input retained after preparation failed.', sessionId, turnId, error.message);
         return acceptedInput(turnId, message);
+      }
+      if (!immediate && changed && error instanceof QueueError && error.code === 'SUPER_MASTER_COPILOT_AUTH_REQUIRED') {
+        return null;
       }
       throw error;
     }

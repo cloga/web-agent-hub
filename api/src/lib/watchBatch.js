@@ -4,7 +4,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { canMemberAccessSession, findMemberById, toPublicMember } = require('./auth');
 const { isInteractiveSuperMasterSession, shouldDeferBackgroundWake, superMasterRunnerPayload } = require('./superMaster');
-const { withSuperMasterLease } = require('./superMasterSessions');
+const { withSuperMasterLease, prepareSuperMasterBackgroundRunner, runnerNeedsCopilotLogin } = require('./superMasterSessions');
 const { normalizeRepo } = require('./githubAuth');
 const { canAccessWorkOrderTargets, sameOrder } = require('./workOrderContinuation');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
@@ -229,7 +229,7 @@ async function settleWatchBatchWake(store, source, sessionId, turnId, receipt, n
 
 async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
   const member = findMemberById(batch.ownerMemberId);
-  const session = await store.getSession(batch.ownerSuperMasterSessionId);
+  let session = await store.getSession(batch.ownerSuperMasterSessionId);
   if (!member || !session || session.memberId !== member.memberId
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) {
     return reviseBatch(store, batch, { status: 'blocked', wakeStatus: 'scope_denied', updatedAt: nowIso(nowMs) });
@@ -238,6 +238,10 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     return reviseBatch(store, batch, { status: 'blocked', wakeStatus: 'owner_session_inactive', updatedAt: nowIso(nowMs) });
   }
   const authorize = (order) => canWatchOrder(store, session, member, order, nodeMap);
+  const prepareRunner = (items) => prepareSuperMasterBackgroundRunner(store, session, async (runner) =>
+    canMemberAccessSession(member, runner, nodeMap.get(runner.hostId), nodeMap)
+    && (await Promise.all(items.map((item) => resolveWatchItem(store, item,
+      (order) => canWatchOrder(store, runner, member, order, nodeMap))))).every(Boolean));
   const at = nowIso(nowMs);
   let wake = batch.wake;
   if (wake) {
@@ -254,6 +258,8 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
       await retireStaleWakeTurns(store, wake.runnerSessionId, [wake.turnId]);
       return reviseBatch(store, batch, { wake: null, wakeStatus: 'idle', updatedAt: at });
     }
+    session = await prepareRunner(wakeItems(batch));
+    if (!session) return;
   } else {
     const start = batch.nextItem || 0;
       const evaluated = await Promise.all(batch.items.slice(start, start + ITEMS_PER_PASS).map(async (item) => {
@@ -269,7 +275,10 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     const keys = newBlockers.map((item) => item.blockerKey);
     const patch = { items, remaining, nextItem: next === items.length ? 0 : next };
     const hasEvent = isFullCompletion || keys.length > 0;
-    if (hasEvent && !shouldDeferBackgroundWake(session)) {
+    const runner = hasEvent && !shouldDeferBackgroundWake(session)
+      ? await prepareRunner(isFullCompletion ? items : newBlockers) : null;
+    if (runner) {
+      session = runner;
       const runKey = keyFor(batch.batchId, batch.revision, batch.wakeAttempts);
       wake = { turnId: `t_followup_watch_${runKey}`, messageId: `m_watch_${runKey}`, runnerSessionId: session.sessionId,
         retryAt: nowMs + COOLDOWN, keys, isFullCompletion };
@@ -307,7 +316,9 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
       const { batches } = await store.getWatchBatchSet(batch.ownerSuperMasterSessionId);
       return batches.some((entry) => entry.batchId === batch.batchId && entry.status === 'active'
         && entry.wake?.turnId === wake.turnId)
-        && current?.hostId === runner.hostId && !shouldDeferBackgroundWake(current, { ignoreTurnId: wake.turnId });
+        && current?.hostId === runner.hostId && !shouldDeferBackgroundWake(current, { ignoreTurnId: wake.turnId })
+        && canMemberAccessSession(member, current, nodeMap.get(current.hostId), nodeMap)
+        && !await runnerNeedsCopilotLogin(store, current.hostId);
     };
     if (!await canDispatch()) return;
     const trigger = await store.getMessage(runner.sessionId, wake.messageId) || await store.appendMessage(runner.sessionId, {

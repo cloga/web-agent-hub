@@ -409,8 +409,12 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const {
     superMasterRunnerPayload, runnerEpoch, shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
   } = require('./superMaster');
-  const parent = await resolveLeadTriageParent(store, latest);
+  let parent = await resolveLeadTriageParent(store, latest);
   if (!parent || shouldDeferBackgroundWake(parent) || !await authorizeRunner(parent, latest)) return latest;
+  const { withSuperMasterLease, recordSuperMasterDelivery, runnerNeedsCopilotLogin,
+    prepareSuperMasterBackgroundRunner } = require('./superMasterSessions');
+  parent = await prepareSuperMasterBackgroundRunner(store, parent, (runner) => authorizeRunner(runner, latest));
+  if (!parent) return latest;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
@@ -444,9 +448,8 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       return false;
     }
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
-      && await authorizeRunner(resolved, current);
+      && !await runnerNeedsCopilotLogin(store, resolved.hostId) && await authorizeRunner(resolved, current);
   };
-  const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
   const { queueRoutingBinding } = require('./sessionQueue');
   const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
@@ -620,10 +623,13 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
   if (Date.now() - Date.parse(order.lastTriagedAt) >= TRIAGE_DEADLINE_MS) {
     return close('自治分诊逾时，未收到可核验的排查结果。');
   }
-  const session = await resolveLeadTriageParent(store, order);
+  let session = await resolveLeadTriageParent(store, order);
   if (!session) return close('工单未绑定拥有分诊授权的有效 Super Master。');
   const accessDenied = '当前 Super Master 无权访问分诊节点或绑定工单。';
   if (!await authorizeRunner(session, order)) return close(accessDenied);
+  const { runnerNeedsCopilotLogin, prepareSuperMasterBackgroundRunner } = require('./superMasterSessions');
+  session = await prepareSuperMasterBackgroundRunner(store, session, (runner) => authorizeRunner(runner, order));
+  if (!session) return order;
   const attempt = triageWakeOrdinal(order) || 1;
   const sessionId = `sm_triage_${createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32)}`;
   const turnId = `t_${sessionId}`;
@@ -706,9 +712,11 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
       if (!ownsLease(latest) || !leaseStillValid()) return false;
       const resolvedParent = await resolveLeadTriageParent(store, latest);
       if (!resolvedParent || resolvedParent.sessionId !== session.sessionId || resolvedParent.hostId !== session.hostId) {
+        if (resolvedParent?.sessionId === session.sessionId) return false;
         await closeOwned('工单未绑定拥有分诊授权的有效 Super Master。');
         return false;
       }
+      if (await runnerNeedsCopilotLogin(store, child.hostId)) return false;
       if (await authorizeRunner(resolvedParent, latest) && await authorizeRunner(child, latest)) {
         const confirmed = await store.getWorkOrder(order.roomId, order.workOrderId);
         return ownsLease(confirmed) && leaseStillValid();

@@ -5,6 +5,7 @@ const {
   GAME_PERSONAS, pickRandomLineup, extractAgentModels, formatSeatLabel, pickSeatVoice,
 } = require('./gameEngine');
 const { sanitizeId } = require('./protocol');
+const { isHostExecutionHealthy } = require('./hostCapacity');
 
 const ROLES = Object.freeze(['wolf', 'wolf', 'wolf', 'villager', 'villager', 'villager', 'seer', 'witch', 'hunter']);
 const ACTIONS = Object.freeze({
@@ -49,7 +50,8 @@ function createWerewolfGame(options = {}) {
   if (humanSeatId && !/^seat_[1-9]$/.test(humanSeatId)) throw new Error('Invalid humanSeatId');
   const aiCount = humanSeatId ? 8 : 9;
   const configs = pickRandomLineup({ availableAgents, aiCount });
-  const agentMap = new Map(availableAgents.filter((a) => a.online).map((a) => [sanitizeId(a.hostId), a]));
+  const agentMap = new Map(availableAgents.filter((a) => a.online && isHostExecutionHealthy(a, { requireSdk: true }))
+    .map((a) => [sanitizeId(a.hostId), a]));
   const roles = [...ROLES];
   for (let i = roles.length - 1; i > 0; i -= 1) {
     const j = crypto.randomInt(i + 1);

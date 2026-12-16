@@ -56,6 +56,17 @@ function exile(g, id) {
   }));
 }
 
+test('a custom Werewolf seat falls back from a signed-out Copilot host to a healthy host', () => {
+  const g = game({
+    lineupMode: 'custom', customSeats: [{ hostId: 'copilot' }],
+    availableAgents: [
+      { hostId: 'copilot', online: true, adapterType: 'copilot-cli', controlPlane: { copilotAuthStatus: 'auth_required' } },
+      { hostId: 'dsh', online: true, adapterType: 'dsh', availableModels: ['dsh-model'] },
+    ],
+  });
+  assert.equal(g.seats[0].hostId, 'dsh');
+});
+
 test('moderator narrates every transition once with durable public IDs, including PK and hunter outcomes', () => {
   const g = game();
   const moderators = () => g.channels.public.filter((e) => e.kind === 'moderator');

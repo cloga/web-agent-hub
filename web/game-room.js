@@ -508,7 +508,10 @@
       if (!embedMode) currentFavorites().openIntent = null;
       if (els.chatTitle && titleText) els.chatTitle.textContent = titleText;
       if (els.hostStatusDot) els.hostStatusDot.className = 'status-dot online';
-      if (els.hostStatusText) els.hostStatusText.textContent = subtitleText;
+      if (els.hostStatusText) {
+        els.hostStatusText.removeAttribute('title');
+        els.hostStatusText.textContent = subtitleText;
+      }
       if (els.hostUpdateBanner) els.hostUpdateBanner.classList.add('hidden');
       if (els.roomSubviewTabs) els.roomSubviewTabs.classList.add('hidden');
       if (els.roomWorkordersView) els.roomWorkordersView.classList.add('hidden');

@@ -8,7 +8,7 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { compareHostCapacity, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { compareHostCapacity, isCopilotAuthRequired, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { reportedTurnState } = require('../lib/turnLiveness');
 const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -61,7 +61,7 @@ const {
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
   superMasterRunnerPayload, advanceHostWatermark, runnerEpoch, isOrdinarySuperMaster, isInteractiveSuperMasterSession,
-  selectSuperMasterHost, isBackgroundWake,
+  selectSuperMasterHost, superMasterHostAvailabilityReason, isBackgroundWake,
   resolveReadonlyCapability,
 } = require('../lib/superMaster');
 const {
@@ -773,10 +773,13 @@ async function handleCreateSession(request) {
   let hostId = sanitizeId(body.hostId || '');
   if (!hostId && isSuperMaster) {
     const candidateIds = Array.from(new Set([...nodeMap.keys(), ...hostMap.keys()]))
-      .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-      .filter((id) => isHostExecutionHealthy(hostMap.get(id) || {}, { requireSdk: true }));
+      .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
     const onlineCandidate = selectSuperMasterHost(eligibleSuperMasterHosts(member, hostMap, nodeMap))?.hostId;
-    hostId = onlineCandidate || candidateIds[0] || sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
+    const fallbackCandidate = candidateIds.find((id) => isHostExecutionHealthy(hostMap.get(id), { requireSdk: true }));
+    if (!onlineCandidate && !fallbackCandidate && candidateIds.some((id) => isCopilotAuthRequired(hostMap.get(id)))) {
+      return { status: 409, jsonBody: { error: '没有可自动分配的 Agent：Copilot 未登录，请在宿主机终端执行 copilot login。' } };
+    }
+    hostId = onlineCandidate || fallbackCandidate || sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
   }
   if (!hostId) {
     hostId = sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
@@ -1964,8 +1967,10 @@ async function handleAppendMessage(request, {
               skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason: perm.reason });
               continue;
             }
-            if (!isHostOnline(hostMap.get(backingHostId))) {
-              skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason: '节点当前离线' });
+            const worker = hostMap.get(backingHostId);
+            if (!isHostOnline(worker) || !isHostExecutionHealthy(worker)) {
+              const reason = isCopilotAuthRequired(worker) ? 'Copilot 未登录' : isHostOnline(worker) ? '节点执行状态异常' : '节点当前离线';
+              skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason });
               continue;
             }
             eligibleWorkers.push(wInfo);
@@ -2088,7 +2093,7 @@ async function handleAppendMessage(request, {
             || { participantId: decision.nextHostId, hostId: resolveParticipantHostId(decision.nextHostId, latest.participantConfigs) };
           const nextBackingHostId = nextHostInfo.hostId || decision.nextHostId;
           const perm = canMemberDispatchHost(c.member || null, nextBackingHostId, nextHostInfo, nodeMap);
-          if (perm.allowed) {
+          if (perm.allowed && !isCopilotAuthRequired(hostMap.get(nextBackingHostId))) {
             const nextTurnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
             const nextPid = nextHostInfo.participantId || decision.nextHostId;
             remainingTurns[nextTurnId] = nextPid;
@@ -2243,7 +2248,9 @@ async function handleAppendMessage(request, {
             sessionGroup: sessionGroup(sessionId),
           },
         );
-        const dispatch = await dispatchTurnStartReliably(store, wBackingHostId, env);
+        const dispatch = await dispatchTurnStartReliably(store, wBackingHostId, env, {
+          authorizeDispatch: async () => !isCopilotAuthRequired(await store.getHost(wBackingHostId)),
+        });
         workerDispatches.push({
           participantId: wPid,
           hostId: wBackingHostId,
@@ -2335,7 +2342,9 @@ async function handleAppendMessage(request, {
           sessionGroup: sessionGroup(sessionId),
         },
       );
-      const dispatch = await dispatchTurnStartReliably(store, nextBackingHostId, handoffEnvelope);
+      const dispatch = await dispatchTurnStartReliably(store, nextBackingHostId, handoffEnvelope, {
+        authorizeDispatch: async () => !isCopilotAuthRequired(await store.getHost(nextBackingHostId)),
+      });
       handoff = {
         fromParticipantId: senderParticipantId,
         fromHostId: hostAuth.hostId,
@@ -2740,10 +2749,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       ? (allParticipantInfos.find((p) => p.participantId === effectiveLead)
         || { participantId: effectiveLead, hostId: resolveParticipantHostId(effectiveLead, roomCfgs) })
       : null;
+    const leadHost = leadInfoObj && hostMap.get(leadInfoObj.hostId);
+    const leadAuthRequired = isCopilotAuthRequired(leadHost || undefined);
     const isLeadOnlineAndReady = Boolean(
       effectiveLead
       && leadInfoObj
-      && isHostOnline(hostMap.get(leadInfoObj.hostId))
+      && isHostOnline(leadHost)
+      && !leadAuthRequired
       && canMemberDispatchHost(
         member,
         leadInfoObj.hostId,
@@ -2756,7 +2768,8 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         if (pid === effectiveLead) return false;
         const info = allParticipantInfos.find((p) => p.participantId === pid)
           || { participantId: pid, hostId: resolveParticipantHostId(pid, roomCfgs) };
-        return isHostOnline(hostMap.get(info.hostId))
+        const host = hostMap.get(info.hostId);
+        return isHostOnline(host) && !isCopilotAuthRequired(host)
           && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed;
       });
       if (onlineCandidates.length > 0) {
@@ -2814,7 +2827,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       const newLeadInfo = allParticipantInfos.find((p) => p.participantId === effectiveLead) || { participantId: effectiveLead };
       await store.appendMessage(sessionId, {
         role: 'system',
-        content: `🔄 原群主「${oldLeadInfo.displayName || leadSwitchedFrom}」当前离线，已自动随机切换群主为「${newLeadInfo.displayName || effectiveLead}」。`,
+        content: `🔄 原群主「${oldLeadInfo.displayName || leadSwitchedFrom}」当前${leadAuthRequired ? ' Copilot 未登录' : '离线'}，已自动随机切换群主为「${newLeadInfo.displayName || effectiveLead}」。`,
         senderType: 'system',
         senderName: '系统提示',
         replyToTurnId: rootTurnId,
@@ -2847,8 +2860,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: perm.reason });
         continue;
       }
-      if (!isHostOnline(hostMap.get(backingHostId))) {
+      const host = hostMap.get(backingHostId);
+      if (!isHostOnline(host)) {
         skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: '节点当前离线' });
+        continue;
+      }
+      if ((reason === 'lead_default' || reason === 'mention_all') && isCopilotAuthRequired(host)) {
+        skippedHosts.push({ participantId: tid, hostId: backingHostId, displayName: info.displayName || tid, reason: 'Copilot 未登录' });
         continue;
       }
       eligibleTargets.push(info);
@@ -3114,52 +3132,56 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
       && previousQueuedMessage?.role === 'user' && previousQueuedMessage.turnId === options.turnId) {
       options = { ...options, preparedUserMessage: previousQueuedMessage };
     }
-    if (options.superMasterLeaseToken
+    const preparedUnderLease = options.superMasterLeaseToken
       && session.superMasterLease?.token === options.superMasterLeaseToken
       && session.superMasterLease.expiresAt > Date.now()
-      && session.queueDispatch?.leaseOwner === options.preparationOwner) {
-      return submitDirectTurn({
-        store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-        executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
-      });
-    }
+      && session.queueDispatch?.leaseOwner === options.preparationOwner;
+    const submit = async (target) => {
+      if (target.memberId !== member.memberId
+        || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
+        return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+      }
+      let notice = null;
+      const host = hostMap.get(target.hostId);
+      // Queue preparation holds the ingress lease but reads a newer heartbeat snapshot.
+      let failoverReason = preparedUnderLease
+        ? (isCopilotAuthRequired(host) ? 'copilot_auth_required' : '')
+        : superMasterHostAvailabilityReason(host);
+      if (!preparedUnderLease && !failoverReason) {
+        const capability = host ? resolveReadonlyCapability(host) : {};
+        if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
+        else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
+          || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
+      }
+      if (failoverReason) {
+        const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
+          reason: failoverReason, preparationOwner: options.preparationOwner,
+        });
+        if (failoverReason === 'copilot_auth_required' && failover.session.hostId === target.hostId) {
+          return { status: 409, jsonBody: {
+            code: 'SUPER_MASTER_COPILOT_AUTH_REQUIRED',
+            error: '当前宿主 Copilot 未登录，无法自动接力。请登录 Copilot 或手动切换宿主后重试。',
+          } };
+        }
+        target = failover.session;
+        notice = failover.notice;
+      }
+      const result = !preparedUnderLease && options.queueIngress
+        ? await require('./sessionQueue').submitSessionTurn(store, target.sessionId, member, body, {
+          superMasterLeaseToken: target.superMasterLease.token,
+        })
+        : await submitDirectTurn({
+          store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
+          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+        });
+      if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
+      return result;
+    };
+    if (preparedUnderLease) return submit(session);
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
       if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
       if (latest.archivedAt) return rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
       if (latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
-      const submit = async (target) => {
-        if (target.memberId !== member.memberId
-          || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
-          return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
-        }
-        let notice = null;
-        const host = hostMap.get(target.hostId);
-        const capability = host ? resolveReadonlyCapability(host) : {};
-        let failoverReason = '';
-        if (!isHostOnline(host)) failoverReason = 'offline';
-        else if (['unhealthy', 'failed', 'offline', 'unreachable', 'error'].includes(host?.health)) failoverReason = `health:${host.health}`;
-        else if (['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(host?.status)) failoverReason = `status:${host.status}`;
-        else if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
-        else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
-          || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
-        if (failoverReason) {
-          const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
-            reason: failoverReason, preparationOwner: options.preparationOwner,
-          });
-          target = failover.session;
-          notice = failover.notice;
-        }
-        const result = options.queueIngress
-          ? await require('./sessionQueue').submitSessionTurn(store, target.sessionId, member, body, {
-            superMasterLeaseToken: target.superMasterLease.token,
-          })
-          : await submitDirectTurn({
-          store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-          executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
-        });
-        if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
-        return result;
-      };
       if (options.queueIngress && isPrimaryPhase(latest) && deliveryMode === 'normal' && !body.replyToMessageId) {
         const phase = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
         if (phase.status >= 400) return phase;
@@ -3422,11 +3444,11 @@ async function submitDirectTurn({
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
   if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
-    const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
-    if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
-      || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
-      const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
-        reason: 'dispatch_unreachable',
+    const { hostMap: liveHosts, nodeMap: liveNodes } = await loadNodeAndHostMaps(store);
+    const reason = superMasterHostAvailabilityReason(liveHosts.get(session.hostId));
+    if (reason) {
+      const moved = await failoverSuperMasterHost(store, session, member, liveHosts, liveNodes, {
+        reason: reason === 'copilot_auth_required' ? reason : 'dispatch_unreachable',
         failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
       });
       if (moved.notice) systemMessages.push(moved.notice);
@@ -4317,7 +4339,9 @@ async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowM
   const index = (order.appends || []).findIndex((append) => append?.status === 'running'
     && append.dispatchStatus === 'pending' && !append.orphanRecoveryAttempts
     && findBoundAppend(order, hostId, sessionId, append.turnId) === append);
-  if (index < 0 || !canRecoverRunningAppend(order) || !isHostOnline(await store.getHost(hostId), nowMs)) return order;
+  if (index < 0 || !canRecoverRunningAppend(order)) return order;
+  const host = await store.getHost(hostId);
+  if (!isHostOnline(host, nowMs) || isCopilotAuthRequired(host)) return order;
   const append = order.appends[index];
   if (await findStoredAppendReceipt(store, order, append)) return order;
   if (await hasAppendDispatch(store, hostId, sessionId, append)) return markAppendDispatchQueued(store, order, append);
@@ -4359,7 +4383,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
     });
   };
 
-  if (!isHostOnline(host, nowMs)) return order;
+  if (!isHostOnline(host, nowMs) || isCopilotAuthRequired(host)) return order;
   if (append.orphanRecoveryAttempts && append.dispatchStatus === 'pending') {
     const [session, heartbeat, pending] = await Promise.all([
       store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, append.turnId),
@@ -4369,7 +4393,8 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       return markAppendDispatchQueued(store, order, append);
     }
     // An unacknowledged registration may still be delivering. Let the heartbeat retire it before retrying.
-    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
+    if (active || !isHostOnline(heartbeat, nowMs) || isCopilotAuthRequired(heartbeat)
+      || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
     return dispatch(order, append, order.appends.indexOf(append));
   }
   if (!appendOrphanReason(append, host, nowMs)) return order;
@@ -4379,7 +4404,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       || current?.appendId !== append.appendId || current?.status !== 'running') return { abort: true };
     const [session, heartbeat] = await Promise.all([store.getSession(sessionId), store.getHost(hostId)]);
     const reason = appendOrphanReason(current, heartbeat, nowMs);
-    if (!reason || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
+    if (!reason || isCopilotAuthRequired(heartbeat) || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
       || session.archivedAt || session.hostId !== hostId || session.queueActiveTurns?.[current.turnId]
       || session.superMasterActiveTurns?.[current.turnId]
       || session.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === current.turnId)
@@ -5698,6 +5723,11 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     const agentNode = nodeMap.get(hid) || null;
     const online = isHostOnline(hostRecord, nowMs);
     const perm = canMemberDispatchHost(member, hid, pInfo, nodeMap);
+    if (automaticActor && perm.allowed && isCopilotAuthRequired(hostRecord)) {
+      return { status: 409, jsonBody: {
+        error: '目标节点 Copilot 未登录，无法自动派单。', code: 'COPILOT_AUTH_REQUIRED', hostId: hid,
+      } };
+    }
     const wsCheck = resolveWorkOrderNodeWorkspace({
       hostId: hid,
       hostInfo: pInfo,
@@ -6396,6 +6426,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       overrideWorkspaceId: snapshot.workspaceId,
     });
     if (!snapshot || !execution || !info || !isHostOnline(hostMap.get(node.hostId), Date.now())
+      || !isHostExecutionHealthy(hostMap.get(node.hostId))
       || !canMemberAccessAgentNode(member, node.hostId, nodeMap.get(node.hostId))
       || !canMemberDispatchHost(member, node.hostId, info, nodeMap).allowed
       || !canMemberAccessSession(member, execution, nodeMap.get(node.hostId), nodeMap)
@@ -6435,7 +6466,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     };
     let accessFailure;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
-      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      const { nodeMap: currentNodes, hostMap: currentHosts } = await loadNodeAndHostMaps(store);
+      if (isCopilotAuthRequired(currentHosts.get(node.hostId))) return false;
       const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
         { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order, { targetRoomId: order.roomId });
       if (!access.ok) {
@@ -7257,6 +7289,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
   const hostRecord = hostMap.get(targetHostId) || null;
   const online = isHostOnline(hostRecord, Date.now());
+  if (reworkActor?.hostRestartResume && isCopilotAuthRequired(hostRecord)) {
+    return { status: 409, jsonBody: { error: '目标节点 Copilot 未登录，无法自动续跑。', code: 'COPILOT_AUTH_REQUIRED' } };
+  }
   const allowHostRestartResume = Boolean(reworkActor?.hostRestartResume) && online && Boolean(node.execSessionId);
   if (!online || (node.status === WORK_ORDER_NODE_STATUSES.OFFLINE && !allowHostRestartResume)) {
     return {
@@ -7509,6 +7544,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   const readLatest = async () => ({ workOrder: await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId), accessDenied });
   const authorizeDispatch = async () => {
     if (await findStoredAppendReceipt(store, workOrder, append)) return false;
+    if (isCopilotAuthRequired(await store.getHost(targetHostId))) return false;
     const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
     const current = findBoundAppend(latest, targetHostId, sessionId, append.turnId);
     if (current?.appendId !== append.appendId || !isActiveAppend(current) || isStoppedWorkOrder(latest)) {

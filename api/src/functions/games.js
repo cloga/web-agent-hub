@@ -194,6 +194,7 @@ async function loadAccessibleAgentsForMember(store, member) {
       displayName: merged.displayName,
       adapterType: merged.adapterType,
       online: Boolean(merged.online),
+      health: hbMap.get(id)?.health,
       busy: merged.busy,
       activeTurnsCount: merged.activeTurnsCount,
       capabilities: merged.capabilities,
@@ -375,7 +376,7 @@ async function handleCreateGame(request) {
       undercoverCount = normalizeUndercoverCount(seatCount, prev.undercoverCount);
       lineupMode = 'custom';
       const onlineAgents = (Array.isArray(agents) ? agents : [])
-        .filter((a) => a && a.online && a.hostId && a.hostId !== 'rule-bot');
+        .filter((a) => a && a.online && a.hostId && a.hostId !== 'rule-bot' && isHostExecutionHealthy(a));
       const onlineHostIds = new Set(onlineAgents.map((a) => sanitizeId(a.hostId)));
       customSeats = (prev.seats || [])
         .filter((s) => s && s.kind === 'ai')
@@ -714,7 +715,8 @@ async function handleWerewolfStep(store, gameId, member, body, { sendToGroupImpl
       planned.game.pendingTurn = game.pendingTurn;
       const actor = planned.game.seats.find((s) => s.seatId === planned.seatId);
       // Resolve offline assignments before grouping so failover does not flood one host.
-      if (turns.length > 1 && !agents.some((agent) => agent.online && sanitizeId(agent.hostId) === sanitizeId(actor.hostId))) {
+      if (turns.length > 1 && !agents.some((agent) => agent.online && isHostExecutionHealthy(agent)
+        && sanitizeId(agent.hostId) === sanitizeId(actor.hostId))) {
         const host = onlineGameAgents(agents)[0];
         if (host) assignHostToSeat(planned.game, actor, host);
       }

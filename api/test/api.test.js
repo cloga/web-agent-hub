@@ -1349,6 +1349,20 @@ test('peer-messages v1: default one-way without per-session switch, ACL 403, wri
     }));
     assert.equal(notFoundRes.status, 404);
     assert.equal(notFoundRes.jsonBody.status, 'not_found');
+
+    await store.upsertHost({ hostId: 'copilot-pc', controlPlane: { copilotAuthStatus: 'auth_required' } });
+    const newTarget = await handleCreateSession(makeReq({
+      headers: { cookie: ownerCookie }, body: { hostId: 'copilot-pc', title: 'Signed-out target' },
+    }));
+    const targetId = newTarget.jsonBody.session.sessionId;
+    const signedOutRes = await handleSendPeerMessage(makeReq({
+      headers: { 'x-hub-host-id': 'dsh-pc', 'x-hub-host-token': 'tok-dsh' },
+      params: { sessionId: targetId },
+      body: { fromSessionId: sidB, text: 'Start a fresh peer wake' },
+    }));
+    assert.equal(signedOutRes.jsonBody.reason, 'target_copilot_auth_required');
+    assert.equal(signedOutRes.jsonBody.delivered, false);
+    assert.equal((await store.listMessages(targetId)).length, 0);
   } finally {
     process.env = prevEnv;
     resetStoreForTest(null);

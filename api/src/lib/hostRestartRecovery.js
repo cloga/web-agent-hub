@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
-const { compareHostCapacity, HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
 const { buildHandoverInjectionBlock } = require('./workOrderHandover');
@@ -166,10 +166,7 @@ function pickBestAlternateHost(candidates = [], originalHostIds = new Set()) {
     && host.hostId
     && !originalHostIds.has(host.hostId)
     && host.online === true
-    && !['failed', 'unhealthy'].includes(host.health)
-    && host.sdkAvailable !== false
-    && host.controlPlane?.sdkAvailable !== false
-    && host.capabilities?.sdkAvailable !== false
+    && isHostExecutionHealthy(host, { requireSdk: true })
     && host.pushHealth !== 'blocked'
     && host.matchedWorkspacePushHealth !== 'blocked'
   ));

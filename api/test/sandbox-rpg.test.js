@@ -27,6 +27,13 @@ test('three independent editable templates create 2–6 real AI seats through th
   assert.throws(() => create({ customSeats: [{ name: 'a', hostId: 'forbidden' }, { name: 'b' }] }), /host/i);
 });
 
+test('sandbox seats avoid a connected signed-out Copilot host and retain DSH placement', () => {
+  const availableAgents = [{ ...agents[0], controlPlane: { copilotAuthStatus: 'auth_required' } }, agents[1]];
+  assert.deepEqual([...new Set(create({ availableAgents }).seats.map(({ hostId }) => hostId))], ['dsh']);
+  assert.throws(() => create({ availableAgents, customSeats: [{ name: 'A', hostId: 'copilot' }, { name: 'B' }] }),
+    /host is unavailable/);
+});
+
 test('prompts contain only the actor secret and whispers, with untrusted structured dialogue', () => {
   const game = create();
   for (const seat of game.seats) {

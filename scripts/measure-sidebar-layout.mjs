@@ -515,6 +515,58 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         renderHosts();
         renderSessions();
       })()`);
+      await evaluate(`(() => {
+        const { state, renderHosts } = layoutFixture;
+        const host = state.hosts.find((entry) => entry.adapterType === 'copilot-cli');
+        const previousSessionId = state.activeSessionId;
+        const previousHostId = state.selectedHostId;
+        const chatDot = document.querySelector('#host-status-dot');
+        const chatText = document.querySelector('#host-status-text');
+        const room = state.sessions.find((entry) => entry.sessionId === 'room');
+        const previousParticipants = room.participants;
+        const expect = (condition, message) => { if (!condition) throw new Error(message); };
+        const row = () => [...document.querySelectorAll('.agent-header')]
+          .find((entry) => entry.querySelector('.agent-name')?.textContent === host.displayName);
+        try {
+          state.activeSessionId = host.hostId + '-web';
+          renderHosts();
+          const green = getComputedStyle(chatDot).backgroundColor;
+          host.controlPlane = { copilotAuthStatus: 'auth_required' };
+          renderHosts();
+          const amber = getComputedStyle(chatDot).backgroundColor;
+          const agent = row();
+          const machine = agent.closest('.machine-group');
+          expect(chatDot.classList.contains('auth-required') && amber !== green
+            && chatText.textContent.startsWith('Copilot 未登录') && chatText.title.includes('copilot login'),
+            'Signed-out chat needs a visible amber status and login guidance');
+          expect(getComputedStyle(agent.querySelector('.agent-status-badge')).backgroundColor === amber
+            && agent.textContent.includes('Copilot 未登录') && agent.title.includes('copilot login')
+            && agent.querySelector('.tree-action-btn:enabled'), 'Signed-out Agent stays accessible without a green dot');
+          expect(getComputedStyle(machine.querySelector('.machine-status-dot')).backgroundColor === amber
+            && machine.querySelector('.machine-group-count').textContent.includes('需登录'),
+            'A signed-out machine cannot look fully healthy');
+          expect(document.documentElement.scrollWidth <= innerWidth, 'Sign-in warning must not overflow the viewport');
+
+          state.activeSessionId = 'room';
+          room.participants = [host.hostId, 'host-0'];
+          renderHosts();
+          expect(chatDot.classList.contains('auth-required') && chatText.textContent.startsWith('1 个需登录'),
+            'A mixed group must flag the signed-out member in the chat header');
+
+          state.activeSessionId = host.hostId + '-web';
+          host.online = false;
+          renderHosts();
+          expect(chatDot.classList.contains('offline') && getComputedStyle(chatDot).backgroundColor !== amber,
+            'An offline host with stale auth telemetry is still offline');
+        } finally {
+          host.online = true;
+          delete host.controlPlane;
+          room.participants = previousParticipants;
+          state.activeSessionId = previousSessionId;
+          state.selectedHostId = previousHostId;
+          renderHosts();
+        }
+      })()`);
       if (verifyQueuePage) await verifyQueuePage(evaluate, viewport);
       if (verifyAzurePage) await verifyAzurePage(evaluate, viewport, async (name) => {
         if (!artifactDir) return;

@@ -1,16 +1,16 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
+const { canMemberAccessAgentNode, canMemberAccessSession, findMemberById } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
 const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
 const { sendToGroup } = require('./webPubSub');
-const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, isCopilotAuthRequired, isHostOnline } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
 const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, hasSuperMasterPhaseQueueWork, isNativeContextBootstrap,
-  shouldDeferNativeBackgroundCheckpoint,
+  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
   nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
@@ -155,7 +155,7 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   };
 }
 
-async function switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner } = {}) {
+async function switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner, background = false } = {}) {
   const messages = (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
   // A failover sends this input as the current prompt, not as unanswered checkpoint history.
   const failedTurnId = failedTurn?.envelope.turnId;
@@ -172,6 +172,9 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
   const pending = unfinishedSuperMasterMessages(history);
   const oldHostId = session.hostId;
   const { session: updated, result: retired } = await store.mutateSession(session.sessionId, (latest) => {
+    if (background && (!ownsRunnerLease(session, latest) || latest.archivedAt || shouldDeferBackgroundWake(latest))) {
+      return { abort: true };
+    }
     // Polling ACKs bypass the runner lease. Check again at the host-switch CAS, before retiring any delivery.
     if (failedTurnId && !canFailOverTurn(session, latest, failedTurnId)) return { abort: true };
     if (preparationOwner && (!ownsRunnerLease(session, latest) || latest.queueDispatch?.leaseOwner !== preparationOwner)) {
@@ -278,7 +281,7 @@ function eligibleSuperMasterHosts(member, hostMap, nodeMap) {
   return [...hostMap.values()].filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
     .map((h) => ({
       ...nodeMap.get(h.hostId), ...h,
-      online: Boolean(h.lastSeenAt && Date.now() - Date.parse(h.lastSeenAt) < 90000),
+      online: isHostOnline(h),
     }));
 }
 
@@ -286,6 +289,7 @@ function formatFailoverReason(reason) {
   const code = String(reason || '').trim();
   if (!code) return '';
   if (code === 'offline') return '离线/心跳超时';
+  if (code === 'copilot_auth_required') return 'Copilot 未登录';
   if (code === 'sdk_unavailable') return 'SDK 尚未就绪';
   if (code === 'readonly_unavailable') return '只读模式能力不可用';
   if (code === 'dispatch_unreachable') return '派发失败且心跳异常';
@@ -294,23 +298,59 @@ function formatFailoverReason(reason) {
 }
 
 async function failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
-  reason = '', failedTurn, preparationOwner,
+  reason = '', failedTurn, preparationOwner, background = false, authorizeTarget,
 } = {}) {
+  if (background && (session.archivedAt || shouldDeferBackgroundWake(session)
+    || (await store.listPendingTurns(session.hostId, {
+      sessionId: session.sessionId, limit: 1, metadataOnly: true,
+    })).length)) return { session };
   if (failedTurn) {
     const latest = await store.getSession(session.sessionId);
     if (!canFailOverTurn(session, latest, failedTurn.envelope.turnId)) return { session };
     session = latest;
   }
   const hosts = eligibleSuperMasterHosts(member, hostMap, nodeMap);
-  const target = selectSuperMasterHost(hosts, [session.hostId]);
+  const excluded = [session.hostId];
+  let target = selectSuperMasterHost(hosts, excluded);
+  while (target && authorizeTarget && !await authorizeTarget(target)) {
+    excluded.push(target.hostId);
+    target = selectSuperMasterHost(hosts, excluded);
+  }
   const reasonLabel = formatFailoverReason(reason);
   const reasonSuffix = reasonLabel ? `（${reasonLabel}）` : '';
+  const signedOut = reason === 'copilot_auth_required';
+  if (!target && signedOut && !failedTurn) return { session };
+  const unavailable = signedOut ? '暂不可用' : '暂不可达';
   if (!target) return { session, notice: await postSuperMasterNotice(store, session,
-    `当前宿主暂不可达${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
-  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner });
+    `当前宿主${unavailable}${reasonSuffix}，暂无健康在线的备用 copilot-cli 节点；指令已保存，等待宿主恢复或手动切换后接力。`) };
+  const updated = await switchSuperMasterHost(store, session, target, member, nodeMap, { failedTurn, preparationOwner, background });
   if (!updated) return { session };
   return { session: updated, notice: await postSuperMasterNotice(store, updated,
-    `主宿主暂不可达${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
+    `主宿主${unavailable}${reasonSuffix}，已自动切换至 ${target.displayName || target.hostId}，携带上下文接力。`) };
+}
+
+async function runnerNeedsCopilotLogin(store, hostId) {
+  return isCopilotAuthRequired(await store.getHost(hostId));
+}
+
+async function prepareSuperMasterBackgroundRunner(store, session, authorizeRunner) {
+  if (!await runnerNeedsCopilotLogin(store, session.hostId)) return session;
+  const result = await withSuperMasterLease(store, session.sessionId, async (current) => {
+    if (current.archivedAt || shouldDeferBackgroundWake(current) || !await authorizeRunner(current)) return {};
+    const [hosts, nodes] = await Promise.all([store.listHosts(), store.listAgentNodes()]);
+    const hostMap = new Map(hosts.map((host) => [host.hostId, host]));
+    if (!isCopilotAuthRequired(hostMap.get(current.hostId))) return { runner: current };
+    const member = findMemberById(current.memberId);
+    const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+    if (!member) return {};
+    const { session: moved } = await failoverSuperMasterHost(store, current, member, hostMap, nodeMap, {
+      reason: 'copilot_auth_required', background: true,
+      authorizeTarget: (target) => nodeMap.get(target.hostId)?.enabled !== false
+        && authorizeRunner({ ...current, hostId: target.hostId, workspaceId: '', workspacePath: '', dshSessionId: '' }),
+    });
+    return moved.hostId !== current.hostId ? { runner: moved } : {};
+  });
+  return result.runner || null;
 }
 
 function archivedSuperMasterResponse(session) {
@@ -825,6 +865,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
+  runnerNeedsCopilotLogin, prepareSuperMasterBackgroundRunner,
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
   checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
   runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,

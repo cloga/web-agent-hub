@@ -1,7 +1,7 @@
 'use strict';
 
 const { sanitizeId } = require('./protocol');
-const { createHostLoadComparator, isHostExecutionHealthy } = require('./hostCapacity');
+const { createHostLoadComparator, isCopilotAuthRequired, isHostOnline } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
 const { askElapsed } = require('./superMasterSourceAttempt');
 const { sanitizeHostProbes } = require('./store');
@@ -149,16 +149,24 @@ function contextPressure(session, messages, { nativeContext = false } = {}) {
   return count >= maxMessages || bytes >= maxBytes;
 }
 
+function superMasterHostAvailabilityReason(host, online = isHostOnline(host)) {
+  if (isCopilotAuthRequired(host)) return 'copilot_auth_required';
+  if (!online) return 'offline';
+  const unavailable = ['unhealthy', 'failed', 'offline', 'unreachable', 'error'];
+  if (unavailable.includes(host.health)) return `health:${host.health}`;
+  if (unavailable.includes(host.status)) return `status:${host.status}`;
+  return '';
+}
+
 function selectSuperMasterHost(hosts, excludedIds = []) {
   const excluded = new Set(excludedIds);
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true));
-  return hosts.filter((host) => !excluded.has(host.hostId) && host.online === true
-    && host.adapterType === 'copilot-cli'
-    && isHostExecutionHealthy(host, { requireSdk: true })
-    && !['unhealthy', 'failed', 'offline', 'unreachable', 'error'].includes(host.health)
-    && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(host.status)
-    && resolveReadonlyCapability(host).readonlyCapable !== false
-    && resolveReadonlyCapability(host).sdkAvailable !== false)
+  return hosts.filter((host) => {
+    if (excluded.has(host.hostId) || host.adapterType !== 'copilot-cli'
+      || superMasterHostAvailabilityReason(host, host.online === true)) return false;
+    const { readonlyCapable, sdkAvailable } = resolveReadonlyCapability(host);
+    return readonlyCapable !== false && sdkAvailable !== false;
+  })
     .sort((a, b) => byLoad(a, b) || a.hostId.localeCompare(b.hostId))[0] || null;
 }
 
@@ -762,6 +770,9 @@ function normalizeControlPlaneTelemetry(raw) {
   }
   if (typeof raw.supervisorSha === 'string' && /^[a-f0-9]{12}$/.test(raw.supervisorSha)) telemetry.supervisorSha = raw.supervisorSha;
   if (typeof raw.sdkStatus === 'string' && raw.sdkStatus.trim()) telemetry.sdkStatus = raw.sdkStatus.trim().slice(0, 40);
+  if (['authenticated', 'auth_required', 'unknown'].includes(raw.copilotAuthStatus)) {
+    telemetry.copilotAuthStatus = raw.copilotAuthStatus;
+  }
   for (const key of ['sdkAvailable', 'readonlyCapable', 'scopedTools']) {
     if (typeof raw[key] === 'boolean') telemetry[key] = raw[key];
   }
@@ -916,6 +927,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     directory.agents = directory.agents.map((agent) => {
       const controlPlane = pick(agent.controlPlane, [
         'autoUpdateEnabled', 'autoUpdateCapable', 'canDispatchSelfHeal', 'toolchains', 'probes', 'ghPrOwners', 'canCreatePr',
+        'copilotAuthStatus',
       ]);
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',
@@ -1596,6 +1608,7 @@ module.exports = {
   unfinishedSuperMasterMessages,
   buildSuperMasterHandoverContext,
   buildSuperMasterRolloverSummary,
+  superMasterHostAvailabilityReason,
   selectSuperMasterHost,
   LOSSLESS_INTERNAL_REFACTOR_POLICY,
   readInternalDesignReview,

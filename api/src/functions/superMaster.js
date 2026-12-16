@@ -20,7 +20,7 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { createHostLoadComparator, projectHostTelemetry } = require('../lib/hostCapacity');
+const { createHostLoadComparator, isHostExecutionHealthy, projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
@@ -1314,23 +1314,22 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   for (const [id, heartbeat] of hbMap) {
     const node = nodeMap.get(id);
     if (node?.enabled === false || !canMemberAccessAgentNode(member, id, node)
-      || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
-      || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
+      || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status) || !isHostExecutionHealthy(heartbeat)) continue;
     const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
-    if (!host.online || host.draining) continue;
+    if (!host.online || host.draining || !isHostExecutionHealthy(host)) continue;
     const workspaces = host.workspaceTree.filter((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
       && (!repo || ws.git.repo.toLowerCase() === repo)).map((ws) => ({
       ...(repo ? { workspaceId: ws.workspaceId } : {}),
       git: { repo: ws.git.repo, pushHealth: ws.git.pushHealth, canGitPush: ws.git.canGitPush, canCreatePr: ws.git.canCreatePr },
     }));
     if (repo && !workspaces.length) continue;
-    const { toolchains, probes, canCreatePr } = host.controlPlane || {};
+    const { toolchains, probes, canCreatePr, copilotAuthStatus } = host.controlPlane || {};
     agents.push({
       hostId: id, adapterType: host.adapterType, online: true, busy: host.busy,
       controlPlane: { toolchains, probes: probes && {
         spawnPipe: probes.spawnPipe && { ok: probes.spawnPipe.ok },
         githubApi: probes.githubApi && { ok: probes.githubApi.ok },
-      }, canCreatePr: canCreatePr === true },
+      }, canCreatePr: canCreatePr === true, ...(copilotAuthStatus ? { copilotAuthStatus } : {}) },
       workspaces,
     });
   }

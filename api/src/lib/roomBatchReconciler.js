@@ -33,7 +33,7 @@ const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
 const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
 const { evaluateAuthoritativeTrigger, isOrderStoppedOrSuperseded, shouldDeferFollowup } = require('./workOrderFollowup');
-const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { compareHostCapacity, isCopilotAuthRequired, isHostExecutionHealthy } = require('./hostCapacity');
 const { reportedTurnState } = require('./turnLiveness');
 const { loadMembers } = require('./auth');
 const {
@@ -216,7 +216,12 @@ function createRoomBatchReconciler({
     const perm = pinnedHostId && pinnedHostId !== primaryLeadInfo.hostId
       ? { allowed: false, reason: '汇总群主的宿主机绑定已变更' }
       : canMemberDispatchHost(initiator, primaryLeadInfo.hostId, primaryLeadInfo, nodeMap);
-    const online = isHostOnline(hostMap.get(primaryLeadInfo.hostId));
+    const leadHost = hostMap.get(primaryLeadInfo.hostId);
+    const online = isHostOnline(leadHost);
+    const signedOut = isCopilotAuthRequired(leadHost);
+    const healthy = isHostExecutionHealthy(leadHost);
+    // An existing reservation cannot be moved to another host partition.
+    if (perm.allowed && pinnedHostId && signedOut) return { dispatched: false, reason: 'copilot_auth_required' };
     const batchTasksList = (batchSnapshot && batchSnapshot.tasks && typeof batchSnapshot.tasks === 'object')
       ? Object.values(batchSnapshot.tasks)
       : [];
@@ -231,12 +236,12 @@ function createRoomBatchReconciler({
     let effectiveLeadHostId = primaryLeadInfo.participantId || leadHostId;
     let fallbackReason = '';
 
-    if (!perm.allowed || (!pinnedHostId && (!online || primaryLeadFailed))) {
+    if (!perm.allowed || (!pinnedHostId && (!online || !healthy || primaryLeadFailed))) {
       fallbackReason = !perm.allowed
         ? perm.reason
-        : (!online
+        : (signedOut ? '主群主 Copilot 未登录' : !online
           ? '主群主当前离线'
-          : (primaryLeadTask.status === 'timed_out'
+          : !healthy ? '主群主执行状态异常' : (primaryLeadTask.status === 'timed_out'
             ? '主群主首轮盲答超时'
             : `主群主首轮盲答失败（${primaryLeadTask.error || '执行出错'}）`));
       const fallbackLead = !pinnedHostId && selectFallbackLeadHost({
@@ -386,7 +391,7 @@ function createRoomBatchReconciler({
         EVENT_TYPES.ROOM_HANDOFF,
         {
           fromHostId: 'system',
-          fromDisplayName: isFallbackLead ? `代理汇总（${primaryLeadFailed && online ? '原群主首轮失败' : '原群主离线'}）` : '批次汇总',
+          fromDisplayName: isFallbackLead ? `代理汇总（${fallbackReason}）` : '批次汇总',
           toParticipantId: effectiveLeadHostId,
           toHostId: effectiveLeadInfo.hostId || effectiveLeadHostId,
           toDisplayName: effectiveLeadInfo.displayName || effectiveLeadHostId,
@@ -459,7 +464,8 @@ function createRoomBatchReconciler({
         reportAcknowledged: true,
         authorizeDispatch: async () => {
           checkDeadline();
-          return currentIntent(await store.getSession(sessionId));
+          return currentIntent(await store.getSession(sessionId))
+            && !isCopilotAuthRequired(await store.getHost(summaryBackingHostId));
         },
         beforeSend: markDispatched,
       });
@@ -470,7 +476,9 @@ function createRoomBatchReconciler({
       }
       return { dispatched: Boolean(dispatch?.sent), summaryTurnId, effectiveLeadHostId, isFallbackLead };
     }
-    const dispatch = await dispatchTurnStartReliably(store, summaryBackingHostId, summaryEnvelope);
+    const dispatch = await dispatchTurnStartReliably(store, summaryBackingHostId, summaryEnvelope, {
+      authorizeDispatch: async () => !isCopilotAuthRequired(await store.getHost(summaryBackingHostId)),
+    });
     if (dispatch && !dispatch.sent && dispatch.reason !== 'pubsub_not_configured') {
       await store.appendMessage(sessionId, {
         turnId: summaryTurnId,

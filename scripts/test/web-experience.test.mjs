@@ -28,9 +28,9 @@ test('sidebar mounts Favorites after Super Master without changing the order of 
     ['favoritesSection', 'empty', 'section', 'offlineSection']);
 });
 
-test('host status shows only connectivity and the active turn count', () => {
+test('host status distinguishes Copilot sign-out from offline and ordinary activity', () => {
   const context = vm.createContext({});
-  vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),
+  vm.runInContext(app.slice(app.indexOf('  function hostNeedsCopilotLogin('),
     app.indexOf('  function pickHighestSessionStatus(')), context);
   for (const [online, activeTurnsCount, label] of [
     [false, 16, '离线'], [true, 0, '在线'], [true, 1, '运行 1'],
@@ -39,6 +39,12 @@ test('host status shows only connectivity and the active turn count', () => {
     assert.equal(context.hostActivityLabel({ online, activeTurnsCount, maxRecommendedConcurrency: 4 }), label);
   }
   assert.equal(context.hostActivityLabel({ online: true, busy: true, activeTurnsCount: null }), '在线');
+  const signedOut = { online: true, adapterType: 'copilot-cli', activeTurnsCount: 1,
+    controlPlane: { copilotAuthStatus: 'auth_required' } };
+  assert.equal(context.hostActivityLabel(signedOut), 'Copilot 未登录');
+  assert.equal(context.hostStatusClass(signedOut), 'auth-required');
+  assert.equal(context.hostStatusClass({ ...signedOut, online: false }), 'offline');
+  assert.equal(context.hostStatusClass({ ...signedOut, adapterType: 'dsh' }), 'online');
 });
 
 const helpers = app.slice(app.indexOf('  const EXECUTION_TRACE_LIMIT'), app.indexOf('  const embedParams'));

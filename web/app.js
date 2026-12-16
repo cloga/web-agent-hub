@@ -1671,11 +1671,15 @@
       const title = document.createElement('div');
       title.className = 'passkey-item-title';
       const dot = document.createElement('span');
-      dot.className = `status-dot ${ag.online ? 'online' : 'offline'}`;
+      dot.className = `status-dot ${hostStatusClass(ag)}`;
       dot.style.display = 'inline-block';
       dot.style.marginRight = '6px';
       title.appendChild(dot);
       title.appendChild(document.createTextNode(`${ag.displayName} (${ag.agentId})`));
+      if (hostNeedsCopilotLogin(ag)) {
+        title.appendChild(document.createTextNode(` · ${nav('copilotSignedOut')}`));
+        title.title = nav('copilotLoginHint');
+      }
       if (ag.updateAvailable) {
         const badge = document.createElement('span');
         badge.className = 'update-badge';
@@ -2383,6 +2387,7 @@
       hostDisplayName,
       adapterType: (liveHost && liveHost.adapterType) || (found && found.adapterType) || 'dsh',
       online: liveHost ? Boolean(liveHost.online) : Boolean(found && found.online),
+      authRequired: hostNeedsCopilotLogin(liveHost),
       sameHostShared: found && typeof found.sameHostShared === 'boolean' ? found.sameHostShared : sameHostCount > 1,
       sameHostCount,
     };
@@ -2833,7 +2838,7 @@
     state.editingRoomMemberHostId = pid;
 
     if (els.roomMemberStatusDot) {
-      els.roomMemberStatusDot.className = `status-dot ${host.online ? 'online' : 'offline'}`;
+      els.roomMemberStatusDot.className = `status-dot ${hostStatusClass(host)}`;
     }
     const displayName = (cfg.displayName && String(cfg.displayName).trim()) || host.displayName || pid;
     if (els.roomMemberModalTitle) {
@@ -2845,11 +2850,12 @@
       els.roomMemberLeadBadge.classList.toggle('hidden', leadId !== pid);
     }
     if (els.roomMemberMeta) {
-      els.roomMemberMeta.title = hostTooltip(host);
+      els.roomMemberMeta.title = hostNeedsCopilotLogin(host) ? nav('copilotLoginHint') : hostTooltip(host);
       els.roomMemberMeta.textContent = [
         `宿主机：${host.displayName || host.hostId}`,
         String(host.adapterType || 'dsh').toUpperCase(),
         host.machine || '',
+        hostNeedsCopilotLogin(host) ? nav('copilotSignedOut') : '',
       ].filter(Boolean).join(' · ');
     }
     if (els.roomMemberDisplayNameInput) {
@@ -3137,7 +3143,7 @@
   function buildRoomParticipantCard(pid, host, { checked = false, isExtra = false } = {}) {
     const card = document.createElement('div');
     card.className = `room-agent-card${checked ? ' is-selected' : ''}${isExtra ? ' is-extra-participant' : ''}`;
-    card.title = hostTooltip(host);
+    card.title = hostNeedsCopilotLogin(host) ? `${hostTooltip(host)} · ${nav('copilotLoginHint')}` : hostTooltip(host);
     card.dataset.hostId = host.hostId;
     card.dataset.participantId = pid;
 
@@ -3151,7 +3157,7 @@
     cb.value = pid;
     cb.checked = checked;
     const dot = document.createElement('span');
-    dot.className = `status-dot ${host.online ? 'online' : 'offline'}`;
+    dot.className = `status-dot ${hostStatusClass(host)}`;
     const nameWrap = document.createElement('span');
     nameWrap.className = 'room-agent-name-wrap';
     const cfg = (state.roomDraftConfigs && state.roomDraftConfigs[pid]) || {};
@@ -3170,6 +3176,7 @@
       isExtra ? `宿主机：${host.displayName || host.hostId}` : '',
       String(host.adapterType || 'dsh').toUpperCase(),
       host.machine || '',
+      hostNeedsCopilotLogin(host) ? nav('copilotSignedOut') : '',
     ].filter(Boolean).join(' · ');
     nameWrap.appendChild(name);
     nameWrap.appendChild(leadBadge);
@@ -3383,10 +3390,11 @@
       return {
         token: meta.displayName || pid,
         label: `@${meta.displayName || pid}`,
-        sub: meta.sameHostShared
+        sub: meta.authRequired ? nav('copilotSignedOut') : meta.sameHostShared
           ? `同机 · ${String(meta.adapterType || 'dsh').toUpperCase()}`
           : String(meta.adapterType || 'dsh').toUpperCase(),
         online: meta.online,
+        authRequired: meta.authRequired,
         isLead,
       };
     });
@@ -3408,7 +3416,7 @@
       btn.type = 'button';
       btn.className = `mention-item${opt.isLead ? ' is-lead' : ''}${i === 0 ? ' is-default' : ''}`;
       const dot = document.createElement('span');
-      dot.className = `status-dot ${opt.online ? 'online' : 'offline'}`;
+      dot.className = `status-dot ${opt.authRequired ? 'auth-required' : opt.online ? 'online' : 'offline'}`;
       const lbl = document.createElement('span');
       lbl.textContent = opt.label;
       btn.appendChild(dot);
@@ -3559,16 +3567,22 @@
       return;
     }
     const activeSession = getActiveSession();
+    els.hostStatusText.removeAttribute('title');
     if (isRoomSession(activeSession)) {
       const participants = Array.isArray(activeSession.participants) ? activeSession.participants : [];
-      const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
+      const participantHosts = participants.map((pid) => resolveRoomParticipantMeta(activeSession, pid));
+      const onlineCount = participantHosts.filter((participant) => participant.online).length;
+      const authRequiredCount = new Set(participantHosts.filter((participant) => participant.authRequired)
+        .map((participant) => participant.hostId)).size;
       els.chatTitle.textContent = activeSession.title || 'Group Chat';
       const leadId = activeSession.leadHostId || '';
       const leadInfo = leadId ? getHostInfo(leadId) : null;
       const leadOffline = Boolean(leadId && !(leadInfo && leadInfo.online));
-      els.hostStatusDot.className = `status-dot ${(onlineCount > 0 && !leadOffline) ? 'online' : 'offline'}`;
+      els.hostStatusDot.className = `status-dot ${authRequiredCount ? 'auth-required' : (onlineCount > 0 && !leadOffline) ? 'online' : 'offline'}`;
       const leadText = leadId ? ` · 群主: ${(leadInfo && leadInfo.displayName) || leadId}${leadOffline ? ' (离线)' : ''}` : '';
-      els.hostStatusText.textContent = `Group Chat · ${onlineCount}/${participants.length} 在线${leadText}`;
+      const signInText = authRequiredCount ? `${nav('copilotSignInCount', authRequiredCount)} · ` : 'Group Chat · ';
+      els.hostStatusText.textContent = `${signInText}${onlineCount}/${participants.length} 在线${leadText}`;
+      if (authRequiredCount) els.hostStatusText.title = nav('copilotLoginHint');
       renderRoomContextBanner(activeSession);
       renderRoomBatchBanner(activeSession);
       if (els.roomRenameBtn) {
@@ -3625,17 +3639,15 @@
 
     const current = hosts.find((h) => h.hostId === state.selectedHostId);
     const machineTag = current && current.machine ? ` · ${current.machine}` : '';
-    if (current && current.online) {
-      els.hostStatusDot.className = 'status-dot online';
-      els.hostStatusText.textContent = `${current.displayName}${machineTag} ${hostActivityLabel(current)}`;
-    } else if (current) {
-      els.hostStatusDot.className = 'status-dot offline';
-      els.hostStatusText.textContent = `${current.displayName}${machineTag} 离线`;
+    els.hostStatusDot.className = `status-dot ${hostStatusClass(current)}`;
+    if (current) {
+      const identity = `${current.displayName}${machineTag}`;
+      const label = hostNeedsCopilotLogin(current) ? nav('copilotSignedOut') : hostActivityLabel(current);
+      els.hostStatusText.textContent = hostNeedsCopilotLogin(current) ? `${label} · ${identity}` : `${identity} ${label}`;
+      if (hostNeedsCopilotLogin(current)) els.hostStatusText.title = nav('copilotLoginHint');
     } else if (activeSession && activeSession.hostId) {
-      els.hostStatusDot.className = 'status-dot offline';
       els.hostStatusText.textContent = `${activeSession.hostId} 离线`;
     } else {
-      els.hostStatusDot.className = 'status-dot offline';
       els.hostStatusText.textContent = '等待家里电脑上线…';
     }
     renderHostUpdateBanner(current);
@@ -6060,6 +6072,7 @@
       const container = showMachineHeaders ? document.createElement('div') : machinesList;
       if (showMachineHeaders) {
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
+        const authRequiredCount = mGroup.hosts.filter(hostNeedsCopilotLogin).length;
         const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
         container.className = `machine-group${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
@@ -6076,7 +6089,8 @@
         mToggle.className = 'machine-toggle';
         const statusSummary = nav('hostOnline', onlineInGroup, mGroup.hosts.length);
         const updSummary = updatableHosts.length > 0 ? nav('updates', updatableHosts.length) : '';
-        mToggle.title = [nav(isMachineCollapsed ? 'expand' : 'collapse', mGroup.label), statusSummary, updSummary].filter(Boolean).join(' · ');
+        const authSummary = authRequiredCount ? nav('copilotLoginHint') : '';
+        mToggle.title = [nav(isMachineCollapsed ? 'expand' : 'collapse', mGroup.label), statusSummary, authSummary, updSummary].filter(Boolean).join(' · ');
         mToggle.setAttribute('aria-expanded', String(!isMachineCollapsed));
 
         const mChev = createActionSvg('chevron-right');
@@ -6087,7 +6101,7 @@
         mIcon.className = 'machine-icon-wrap';
         mIcon.appendChild(createMachineIconSvg());
         const mStatus = document.createElement('span');
-        mStatus.className = `machine-status-dot ${onlineInGroup > 0 ? 'online' : 'offline'}`;
+        mStatus.className = `machine-status-dot ${authRequiredCount ? 'auth-required' : onlineInGroup > 0 ? 'online' : 'offline'}`;
         mStatus.setAttribute('aria-hidden', 'true');
         mIcon.appendChild(mStatus);
 
@@ -6096,8 +6110,8 @@
         mName.textContent = mGroup.label;
 
         const mCount = document.createElement('span');
-        mCount.className = 'machine-group-count';
-        mCount.textContent = `${onlineInGroup}/${mGroup.hosts.length}`;
+        mCount.className = `machine-group-count${authRequiredCount ? ' auth-required' : ''}`;
+        mCount.textContent = authRequiredCount ? nav('copilotSignInCount', authRequiredCount) : `${onlineInGroup}/${mGroup.hosts.length}`;
 
         mToggle.appendChild(mChev);
         mToggle.appendChild(mIcon);
@@ -6272,9 +6286,10 @@
       avatar.className = 'agent-avatar';
       avatar.appendChild(createAgentHostIconSvg(host.adapterType));
       const badge = document.createElement('span');
-      badge.className = `agent-status-badge ${host.online ? 'online' : 'offline'}`;
+      const authRequired = hostNeedsCopilotLogin(host);
+      badge.className = `agent-status-badge ${hostStatusClass(host)}`;
       const identity = hostTooltip(host);
-      badge.title = `${identity} · ${hostActivityLabel(host, nav)}`;
+      badge.title = `${identity} · ${authRequired ? nav('copilotLoginHint') : hostActivityLabel(host, nav)}`;
       avatar.appendChild(badge);
 
       const meta = document.createElement('span');
@@ -6284,16 +6299,16 @@
       nameSpan.className = 'agent-name';
       nameSpan.textContent = fullHostName;
       meta.appendChild(nameSpan);
-      if (host.online && Number(host.activeTurnsCount) > 0) {
+      if (authRequired || (host.online && Number(host.activeTurnsCount) > 0)) {
         const activity = document.createElement('span');
-        activity.className = 'agent-type-pill';
+        activity.className = `agent-type-pill${authRequired ? ' auth-required' : ''}`;
         activity.textContent = hostActivityLabel(host, nav);
         meta.appendChild(activity);
       }
 
       const adapterLabel = String(host.adapterType || 'dsh').toUpperCase();
       const machine = host.machine && !sameHostLabel(host.machine, host.hostId) ? ` · ${host.machine}` : '';
-      header.title = toggleBtn.title = `${identity} (${adapterLabel}${machine})`;
+      header.title = toggleBtn.title = `${identity} (${adapterLabel}${machine})${authRequired ? ` · ${nav('copilotLoginHint')}` : ''}`;
       nameSpan.title = toggleBtn.title;
 
       const chev = createActionSvg('chevron-right');
@@ -14782,8 +14797,17 @@
     return false;
   }
 
+  function hostNeedsCopilotLogin(host) {
+    return Boolean(host?.online && host.adapterType === 'copilot-cli' && host.controlPlane?.copilotAuthStatus === 'auth_required');
+  }
+
+  function hostStatusClass(host) {
+    return hostNeedsCopilotLogin(host) ? 'auth-required' : host?.online ? 'online' : 'offline';
+  }
+
   function hostActivityLabel(host, translate) {
     if (!host.online) return translate ? translate('offline') : '离线';
+    if (hostNeedsCopilotLogin(host)) return translate ? translate('copilotSignedOut') : 'Copilot 未登录';
     const active = Math.max(0, Math.floor(Number(host.activeTurnsCount) || 0));
     if (!active) return translate ? translate('online') : '在线';
     return translate ? translate('runningCount', active) : `运行 ${active}`;

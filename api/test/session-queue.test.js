@@ -44,6 +44,24 @@ async function fixture() {
   };
 }
 
+test('recovering a reserved Super Master input retains the conflict code and the reservation', async () => {
+  const { store, member } = await fixture();
+  await store.updateSession('s', { isSuperMaster: true, queueDispatch: {
+    itemId: 't_recovered', turnId: 't_recovered', outboxId: 'ob_recovered', inputOutboxId: 'input_recovered',
+    leaseOwner: 'expired', leaseExpiresAt: new Date(0).toISOString(), memberId: member.memberId,
+  } });
+  await store.putQueueOutbox('s', 'input_recovered', { body: { prompt: 'Keep my request' } });
+  const service = createQueueService({
+    store, resolveMember: () => member, publish: async () => {},
+    submit: async () => ({ status: 409, jsonBody: {
+      code: 'SUPER_MASTER_COPILOT_AUTH_REQUIRED', error: 'Copilot sign-in required',
+    } }),
+  });
+  await assert.rejects(service.drain('s'), { status: 409, code: 'SUPER_MASTER_COPILOT_AUTH_REQUIRED' });
+  assert.equal((await store.getSession('s')).queueDispatch.inputOutboxId, 'input_recovered');
+  assert.equal((await store.getQueueOutbox('s', 'input_recovered')).body.prompt, 'Keep my request');
+});
+
 test('concurrent windows append without losing items, publish revisions, and deduplicate retries', async () => {
   const f = await fixture();
   await Promise.all(['a', 'b', 'c', 'd'].map((id) => f.add(id)));

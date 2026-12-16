@@ -92,7 +92,7 @@ function configuredTurnTimeoutMs() {
   return value;
 }
 
-const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|unauthorized/i;
+const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized|(?:^|[:\n(]\s*)(?:(?:(?:this |the |copilot )?session is )?not (?:signed|logged) in|user is not logged in)[.!?]?\)?\s*$/i;
 const GITHUB_AUTH_ERROR_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
 const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
@@ -294,7 +294,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
 }
 
 export function isCopilotAuthError(message) {
-  const text = String(message || '');
+  const text = stripVTControlCharacters(String(message || '')).trim();
   if (GITHUB_AUTH_ERROR_RE.test(text)) return false;
   return COPILOT_AUTH_ERROR_RE.test(text);
 }
@@ -305,7 +305,7 @@ export function isCopilotRuntimeBin(copilotBin = '') {
 
 export function formatCopilotError(rawMessage, copilotBin = 'copilot') {
   const cleaned = sanitizeRelayText(rawMessage, 400);
-  if (isCopilotAuthError(cleaned)) {
+  if (isCopilotAuthError(rawMessage)) {
     const bin = String(copilotBin || 'copilot').trim() || 'copilot';
     const loginCmd = bin === 'copilot' || isCopilotRuntimeBin(bin)
       ? 'copilot login --device-code'
@@ -368,10 +368,11 @@ export function checkCopilotCliAuth({
   configDir = '',
   homeDir = os.homedir(),
 } = {}) {
-  if (env && (env.COPILOT_GITHUB_TOKEN || env.GH_TOKEN || env.GITHUB_TOKEN)) {
-    return { ok: true, source: 'env' };
+  const token = env?.COPILOT_GITHUB_TOKEN || env?.GH_TOKEN || env?.GITHUB_TOKEN;
+  if (token) {
+    return { ok: true, source: 'env', fingerprint: createHash('sha256').update(token).digest('hex') };
   }
-  const baseDir = configDir ? String(configDir) : path.join(homeDir, '.copilot');
+  const baseDir = configDir || env?.COPILOT_HOME || path.join(homeDir, '.copilot');
   const configPath = path.join(baseDir, 'config.json');
   try {
     const raw = fs.readFileSync(configPath, 'utf8');
@@ -379,11 +380,14 @@ export function checkCopilotCliAuth({
     const users = Array.isArray(parsed && parsed.loggedInUsers)
       ? parsed.loggedInUsers
       : (Array.isArray(parsed && parsed.logged_in_users) ? parsed.logged_in_users : []);
-    if (users.length > 0 || (parsed && (parsed.lastLoggedInUser || parsed.last_logged_in_user))) {
-      return { ok: true, source: 'config', configPath, usersCount: Math.max(users.length, 1) };
+    const lastUser = parsed?.lastLoggedInUser || parsed?.last_logged_in_user;
+    if (users.length > 0 || lastUser) {
+      // Compare credential evidence locally, not unrelated config changes or file timestamps.
+      const fingerprint = createHash('sha256').update(JSON.stringify([users, lastUser])).digest('hex');
+      return { ok: true, source: 'config', configPath, usersCount: Math.max(users.length, 1), fingerprint };
     }
-  } catch {
-    // Missing or unreadable config.json means no persisted Copilot CLI login
+  } catch (error) {
+    if (error.code !== 'ENOENT') return { ok: false, source: 'unknown', configPath };
   }
   return { ok: false, source: 'none', configPath };
 }
@@ -1192,6 +1196,7 @@ export function createCopilotRunner({
   autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
   spawnImpl = spawn,
   sdkLoader = null,
+  onAuthStatus = null,
   logger = console,
 } = {}) {
   const autopilotMaxContinuesExplicit = autopilotMaxContinues !== undefined
@@ -1410,7 +1415,7 @@ export function createCopilotRunner({
         const entry = pending.get(msg.id);
         pending.delete(msg.id);
         if (msg.error) {
-          entry.reject(new Error(formatCopilotError(msg.error.message || JSON.stringify(msg.error), copilotBin)));
+          entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
         } else {
           entry.resolve(msg.result);
         }
@@ -1557,7 +1562,7 @@ export function createCopilotRunner({
         || (exitSignal
           ? `copilot --acp 被信号中断 (${exitSignal})`
           : `copilot --acp 异常退出 (code ${code ?? 'unknown'})`);
-      childCloseError = new Error(formatCopilotError(reason, copilotBin));
+      childCloseError = new Error(reason);
       if (pending.size === 0) return;
       rejectPending(childCloseError);
     });
@@ -1800,7 +1805,7 @@ export function createCopilotRunner({
       child.on('close', (code) => {
         finalizeCopilotText(state, { onDelta, onReset });
         if (code !== 0 || state.errors.length > 0) {
-          const errMsg = state.errors[0] || formatCopilotError(stderrText.trim() || `copilot exited ${code}`, copilotBin);
+          const errMsg = state.errors[0] || stderrText.trim() || `copilot exited ${code}`;
           finish(new Error(errMsg));
           return;
         }
@@ -2146,7 +2151,8 @@ export function createCopilotRunner({
           } catch (startErr) {
             const elapsedMs = Math.max(0, Date.now() - startAttemptAt);
             const rawDetail = (startErr && (startErr.stderr || startErr.message)) || String(startErr || '');
-            const sanitizedSummary = sanitizeRelayText(rawDetail, 240);
+            const authFailure = isCopilotAuthError(startErr?.message) || isCopilotAuthError(rawDetail);
+            const sanitizedSummary = authFailure ? 'copilot_auth_required' : sanitizeRelayText(rawDetail, 240);
             logger.warn('[copilot-worker] SDK client.start() failed', {
               attempt: attempt + 1,
               maxAttempts: maxStartAttempts,
@@ -2154,7 +2160,6 @@ export function createCopilotRunner({
               error: sanitizedSummary,
             });
             const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
-            const authFailure = isCopilotAuthError(startErr && startErr.message ? startErr.message : rawDetail);
             const canRetry = !abortedNow && !authFailure && attempt + 1 < maxStartAttempts;
             if (canRetry) {
               if (isAsk && !lease) {
@@ -3110,11 +3115,12 @@ export function createCopilotRunner({
       }
     } catch (error) {
       const disconnectedMsg = error?.message || '';
-      reconnect = isAsk
+      const authFailure = isCopilotAuthError(disconnectedMsg) || isCopilotAuthError(error?.stderr);
+      reconnect = !authFailure && (isAsk
         ? Boolean(retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
           && SDK_DISCONNECT_RE.test(disconnectedMsg))
         : Boolean(retryDisconnected && turnLease?.clientReused && !enteredSendAndWait && !ctx.signal?.aborted
-          && (SDK_DISCONNECT_RE.test(disconnectedMsg) || /Copilot SDK client ping timed out/i.test(disconnectedMsg)));
+          && (SDK_DISCONNECT_RE.test(disconnectedMsg) || /Copilot SDK client ping timed out/i.test(disconnectedMsg))));
       if (!reconnect) {
         if (error && typeof error === 'object') {
           if (!error.telemetry) {
@@ -3122,11 +3128,7 @@ export function createCopilotRunner({
           }
           const snap = error.telemetry;
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
-          const authFailure = isCopilotAuthError(error.message || '');
-          if (authFailure) {
-            healthy = false;
-            error.authRequired = { kind: 'copilot' };
-          }
+          if (authFailure) healthy = false;
           const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
           const isPreStartZeroSideEffect = !enteredSendAndWait
             && (!snap || Number(snap.toolCalls || 0) === 0)
@@ -3300,9 +3302,22 @@ export function createCopilotRunner({
           : {}),
       };
       const attachModel = (res) => {
+        if (!effectiveCtx.signal?.aborted) onAuthStatus?.('authenticated');
         if (!res || typeof res !== 'object') return { modelConfirmed: false };
         const confirmed = Boolean(res.effectiveModel);
         return { ...res, modelConfirmed: confirmed };
+      };
+      const authFailure = (error) => {
+        const message = error?.message || String(error || '');
+        const detail = isCopilotAuthError(message) ? message : error?.stderr;
+        if (!isCopilotAuthError(detail)) return null;
+        const failure = error instanceof Error ? error : new Error(message);
+        failure.message = formatCopilotError(String(detail), copilotBin);
+        failure.authFailure = true;
+        failure.authRequired = { kind: 'copilot' };
+        failure.zeroSideEffect = false;
+        onAuthStatus?.('auth_required');
+        return failure;
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
       const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
@@ -3343,6 +3358,12 @@ export function createCopilotRunner({
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
+          const signedOut = authFailure(err);
+          if (signedOut) {
+            void askPool.invalidateIdle().catch(() => {});
+            void turnPool.invalidateIdle().catch(() => {});
+            throw signedOut;
+          }
           const msg = err && err.message ? err.message : String(err || '');
           const transientPreStart = err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
             && (SDK_DISCONNECT_RE.test(msg) || msg.startsWith('Copilot SDK 恢复会话超时'));
@@ -3354,13 +3375,6 @@ export function createCopilotRunner({
           }
           if (nativeEligible && restricted && err?.isSdkUnavailable && err.zeroSideEffect === true) {
             throw nativeFailure(formatCopilotError(msg, copilotBin));
-          }
-          if (isCopilotAuthError(msg)) {
-            void askPool.invalidateIdle().catch(() => {});
-            void turnPool.invalidateIdle().catch(() => {});
-            err.authRequired = { kind: 'copilot' };
-            err.message = formatCopilotError(msg, copilotBin);
-            throw err;
           }
           if (!err || !err.isSdkUnavailable) {
             const failure = err instanceof Error ? err : new Error(msg);
@@ -3386,31 +3400,19 @@ export function createCopilotRunner({
           logger.warn('[copilot-worker] SDK package unavailable, falling back to ACP:', msg);
         }
       }
-      if (engine === 'cli') {
-        try {
-          return attachModel(await runViaCli(effectiveCtx));
-        } catch (cliErr) {
-          if (cliErr && isCopilotAuthError(cliErr.message || '')) {
-            cliErr.authRequired = { kind: 'copilot' };
-          }
-          throw cliErr;
-        }
-      }
-      if (isCopilotRuntimeBin(copilotBin)) {
-        throw new Error(
-          formatCopilotError(
-            "copilot-runtime: unsupported mode '--acp'; this executable only provides the SDK JSON-RPC server",
-            copilotBin,
-          ),
-        );
-      }
       try {
-        return attachModel(await runViaAcp(effectiveCtx));
-      } catch (acpErr) {
-        if (acpErr && isCopilotAuthError(acpErr.message || '')) {
-          acpErr.authRequired = { kind: 'copilot' };
+        if (engine === 'cli') return attachModel(await runViaCli(effectiveCtx));
+        if (isCopilotRuntimeBin(copilotBin)) {
+          throw new Error("copilot-runtime: unsupported mode '--acp'; this executable only provides the SDK JSON-RPC server");
         }
-        throw acpErr;
+        return attachModel(await runViaAcp(effectiveCtx));
+      } catch (err) {
+        if (effectiveCtx.signal?.aborted) throw err;
+        const signedOut = authFailure(err);
+        if (signedOut) throw signedOut;
+        const error = err instanceof Error ? err : new Error(String(err || ''));
+        error.message = formatCopilotError(error.message, copilotBin);
+        throw error;
       }
     },
   };
