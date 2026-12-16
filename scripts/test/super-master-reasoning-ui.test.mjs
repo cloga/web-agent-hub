@@ -241,7 +241,7 @@ async function assertMenuTypography(menu, width, count) {
         && panel.scrollWidth <= panel.clientWidth + 1,
       options: [...panel.querySelectorAll('.composer-menu-option')].filter((el) => el.getClientRects().length).map((el) => {
         const label = el.querySelector('strong') ?? el.querySelector('span') ?? el;
-        const subtitle = el.querySelector('small');
+        const subtitle = el.querySelector('small:not(.hidden)');
         const box = el.getBoundingClientRect();
         const range = document.createRange();
         const lines = [label, ...(subtitle ? [subtitle] : [])].flatMap((node) => {
@@ -268,7 +268,7 @@ async function assertMenuTypography(menu, width, count) {
   return options.map(({ label, fontFamily, fontSize, lineHeight, fontWeight }) => ({ label, fontFamily, fontSize, lineHeight, fontWeight }));
 }
 
-test('compact composer: shared keyboard and touch layout with legacy Super Master reasoning behavior', async (t) => {
+test('compact composer: keyboard and touch layout, scoped preferences and legacy one-turn behavior', async (t) => {
   const site = await serveLocalSite();
   let browser;
   try {
@@ -287,7 +287,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
           });
         });
 
-        let savedPolicy = {
+        const savedPolicy = {
           reasoningEffort: 'xhigh',
           localEditPolicy: 'orchestrate_only',
           delegationMode: 'strict',
@@ -297,6 +297,8 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
           capabilityPacks: [],
         };
         const policyPuts = [];
+        const preferencePatches = [];
+        const savedPreferences = {};
         const turnPosts = [];
         const hostCommands = [];
 
@@ -316,7 +318,6 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
             if (req.method() === 'PUT') {
               const body = req.postDataJSON();
               policyPuts.push(body);
-              savedPolicy = { ...savedPolicy, ...body };
             }
             await route.fulfill({ json: { ok: true, policy: savedPolicy, activeGuardCount: 0 } });
             return;
@@ -326,6 +327,16 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
             return;
           }
           await route.fulfill({ json: { ok: true, workOrders: [], items: [], policy: savedPolicy, tasks: [] } });
+        });
+        await page.route(/\/api\/sessions\/sm-1$/, (route) => {
+          assert.equal(route.request().method(), 'PATCH');
+          const { chatPreferences } = route.request().postDataJSON();
+          preferencePatches.push(chatPreferences);
+          for (const [field, { expectedRevision, value }] of Object.entries(chatPreferences)) {
+            assert.equal(expectedRevision, savedPreferences[field]?.revision ?? 0);
+            savedPreferences[field] = { revision: expectedRevision + 1, value };
+          }
+          return route.fulfill({ json: { session: { sessionId: 'sm-1', chatPreferences: savedPreferences } } });
         });
         await page.route('**/api/sessions/sm-1/queue**', (route) => route.fulfill({
           json: { queued: [], active: [] },
@@ -376,6 +387,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         const prompt = page.locator('#prompt-input');
         const model = page.locator('#model-select');
         assert.equal(await page.locator('#sm-behavior-reasoning-select').count(), 0);
+        assert.equal(await page.locator('#sm-settings-model-select').count(), 0, 'only the composer edits the chat model');
 
         assert.equal(await model.isDisabled(), true);
         assert.match(await model.getAttribute('aria-label'), /模型列表不可用/);
@@ -434,7 +446,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
             adapterType: 'copilot-cli',
             online: true,
             workspaceTree: [],
-            models: ['ExampleProvider/A-very-long-model-name-for-testing-truncation'],
+            models: ['ExampleProvider/legacy-model', 'ExampleProvider/A-very-long-model-name-for-testing-truncation'],
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
@@ -443,6 +455,7 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
             title: 'Super Master',
             kind: 'direct',
             isSuperMaster: true,
+            preferredModel: 'ExampleProvider/legacy-model',
             agentType: 'copilot-cli',
             updatedAt: '2026-12-14T00:00:00Z',
           });
@@ -463,11 +476,14 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
 
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
-        await page.getByRole('button', { name: /推理深度：极高/ }).waitFor();
+        await page.getByRole('button', { name: /Super Master 策略：极高/ }).waitFor();
         assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
         const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
-        await model.selectOption(modelId);
-        assert.equal(await model.getAttribute('aria-label'), `当前 Agent 模型：${modelId}`);
+        assert.match(await model.getAttribute('aria-label'), /ExampleProvider\/legacy-model/);
+        await model.selectOption({ label: '偏好 · A-very-long-model-name-for-testing-truncation' });
+        await page.getByRole('combobox', { name: /A-very-long-model-name-for-testing-truncation.*已保存/ }).waitFor();
+        assert.deepEqual(preferencePatches.at(-1), { model: { expectedRevision: 0, value: { mode: 'pinned', id: modelId } } });
+        assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_model:host-1')), null);
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
@@ -476,20 +492,21 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
         assert.equal(await badge.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
 
-        // 7. Persistent switch to adaptive calls PUT /api/super-master/policy and menu stays inside viewport
+        // The composer persists intent without changing shared policy.
         await reasoning.focus();
         await page.keyboard.press('Space');
         await reasoningMenu.waitFor();
         const adaptive = reasoningMenu.getByRole('menuitemradio', { name: /^动态/ });
         assert.equal(await adaptive.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
         assert.equal(await page.locator(':focus').getAttribute('id'), 'sm-reasoning-once-toggle');
-        const reasoningStyles = await assertMenuTypography(reasoningMenu, width, 7);
+        const reasoningStyles = await assertMenuTypography(reasoningMenu, width, 8);
         t.diagnostic(`${width}px reasoning override: ${JSON.stringify(reasoningStyles[0])}`);
 
         await page.keyboard.press('ArrowDown');
         await page.keyboard.press('Enter');
-        await page.getByRole('button', { name: /推理深度：动态/ }).waitFor();
-        assert.equal(policyPuts.at(-1)?.reasoningEffort, 'adaptive');
+        await page.getByRole('button', { name: /推理深度：动态.*已保存.*极高/ }).waitFor();
+        assert.deepEqual(preferencePatches.at(-1), { reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } } });
+        assert.deepEqual(policyPuts, []);
         assert.equal(await reasoning.locator('svg path').getAttribute('d'), slider);
 
         // The layout change must not change the existing request or reset timing.
@@ -501,9 +518,9 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
 
         await prompt.fill('Synthetic quick check');
         await page.locator('#send-btn').click();
-        await page.getByRole('button', { name: /推理深度：动态 · Super Master 策略/ }).waitFor();
+        await page.getByRole('button', { name: /推理深度：动态.*已保存.*极高/ }).waitFor();
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
-        assert.equal(turnPosts.at(-1)?.model, modelId);
+        assert.equal(turnPosts.at(-1)?.model, undefined, 'an unverified pin never reaches the runtime');
         assert.equal(turnPosts.at(-1)?.executionMode, 'hitl');
 
         await more.click();
@@ -574,6 +591,18 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         }
         await assertComposerBounds(page, width);
         await reasoning.click();
+        await page.locator('#sm-reasoning-once-toggle').click();
+        await page.locator('.composer-reasoning-option[data-effort="medium"]').click();
+        await page.locator('#send-btn').click();
+        await page.getByText('旧版仅本轮推理不支持排队，请关闭覆写后加入队列。', { exact: true }).waitFor();
+        await page.locator('#steer-btn').click();
+        await page.getByText('旧版仅本轮推理不支持插队，请先关闭覆写。', { exact: true }).waitFor();
+        assert.equal(await prompt.inputValue(), 'Synthetic draft while streaming');
+        assert.equal(turnPosts.length, 1);
+        await reasoning.click();
+        await page.locator('#sm-reasoning-once-toggle').click();
+        await page.keyboard.press('Escape');
+        await reasoning.click();
         const menuBox = await reasoningMenu.boundingBox();
         assert.ok(menuBox.y >= 0 && menuBox.y + menuBox.height <= 420, `short viewport menu: ${JSON.stringify(menuBox)}`);
         await page.locator('#sm-reasoning-status').click();
@@ -595,6 +624,131 @@ test('compact composer: shared keyboard and touch layout with legacy Super Maste
         await context.close();
       }
     }
+  } finally {
+    if (browser) await browser.close();
+    await site.close();
+  }
+});
+
+test('composer preferences reload per session and automatic model uses the existing submission and queue contract', async () => {
+  const site = await serveLocalSite();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    const memberId = 'probe';
+    const sessions = ['a', 'b'].map((sessionId) => ({
+      sessionId, memberId, hostId: 'host-0', workspaceId: 'repo', kind: 'direct', title: `Fixture ${sessionId}`,
+    }));
+    const requests = [];
+    let releaseRename;
+    const renameReleased = new Promise((resolve) => { releaseRename = resolve; });
+    const inheritedModel = 'Provider/legacy';
+    const pendingModel = 'Provider/unverified';
+    await page.route('**/api/**', async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/sessions') return route.fulfill({ json: { sessions } });
+      if (request.method() === 'PATCH') {
+        const session = sessions.find((item) => path === `/api/sessions/${item.sessionId}`);
+        const { title, chatPreferences } = request.postDataJSON();
+        if (typeof title === 'string') {
+          session.title = title;
+          const snapshot = structuredClone(session);
+          await renameReleased;
+          return route.fulfill({ json: { session: snapshot } });
+        }
+        requests.push({ path, chatPreferences });
+        for (const [field, { expectedRevision, value }] of Object.entries(chatPreferences)) {
+          if (expectedRevision !== (session.chatPreferences?.[field]?.revision ?? 0)) {
+            return route.fulfill({ status: 409, json: { code: 'CHAT_PREFERENCES_CONFLICT', error: 'Concurrent edit' } });
+          }
+          session.chatPreferences = { ...session.chatPreferences, [field]: { revision: expectedRevision + 1, value } };
+        }
+        return route.fulfill({ json: { session } });
+      }
+      if (request.method() === 'POST' && path.endsWith('/turns')) {
+        const body = request.postDataJSON();
+        requests.push({ path, body });
+        return route.fulfill({ status: 202, json: { turnId: 'fixture-turn', message: { role: 'user', content: body.prompt } } });
+      }
+      if (request.method() === 'POST' && path.endsWith('/queue')) requests.push({ path, body: request.postDataJSON() });
+      return route.fulfill({ json: { sessionId: 'a', queueVersion: 1, queuedTurns: [], messages: [] } });
+    });
+    const open = async (id) => {
+      await page.evaluate(renderLocalState, 'idle');
+      await page.evaluate(async ({ id, inheritedModel, pendingModel }) => {
+        const { state, loadSessions } = window.uxFixture;
+        state.hosts[0].models = [inheritedModel, pendingModel];
+        localStorage.setItem('web_agent_hub_model:host-0', inheritedModel);
+        await loadSessions(id);
+      }, { id, inheritedModel, pendingModel });
+    };
+    const model = page.locator('#model-select');
+    const reasoning = page.locator('#sm-reasoning-btn');
+
+    await page.goto(site.url);
+    await open('a');
+    await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
+    await model.selectOption({ label: '不指定模型' });
+    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    await reasoning.click();
+    const savedReasoning = page.waitForResponse((response) =>
+      response.request().method() === 'PATCH' && response.request().postDataJSON()?.chatPreferences?.reasoning);
+    await page.locator('#sm-reasoning-options [data-effort="auto"]').click();
+    assert.ok((await savedReasoning).ok());
+    assert.deepEqual(requests.slice(0, 2), [
+      { path: '/api/sessions/a', chatPreferences: { model: { expectedRevision: 0, value: { mode: 'automatic' } } } },
+      { path: '/api/sessions/a', chatPreferences: { reasoning: { expectedRevision: 0, value: { mode: 'model-default' } } } },
+    ]);
+
+    await page.evaluate(() => window.uxFixture.selectSession('b'));
+    await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
+    await reasoning.click();
+    await page.locator('#sm-reasoning-menu [data-effort="inherit"][aria-checked="true"]').waitFor();
+    await page.reload();
+    await open('a');
+    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    await reasoning.click();
+    await page.locator('#sm-reasoning-menu [data-effort="auto"][aria-checked="true"]').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_model:host-0')), inheritedModel);
+
+    const prompt = page.locator('#prompt-input');
+    await prompt.fill('Synthetic normal turn');
+    await page.locator('#send-btn').click();
+    await page.locator('#stop-btn').waitFor();
+    await prompt.fill('Synthetic queued turn');
+    await page.locator('#send-btn[aria-label="排队"]').waitFor();
+    const queued = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/api/sessions/a/queue'));
+    await page.locator('#send-btn').click();
+    const queuedBody = (await queued).postDataJSON();
+    assert.equal(requests.find(({ path }) => path.endsWith('/turns')).body.model, undefined);
+    assert.equal(queuedBody.model, null);
+    assert.equal(queuedBody.reasoningEffort, undefined);
+    await page.waitForFunction(() => document.getElementById('prompt-input').value === '');
+
+    await page.evaluate(() => window.uxFixture.openSessionRenameModal('a'));
+    await page.locator('#session-rename-input').fill('Renamed while saving a preference');
+    const rename = page.waitForRequest((req) => req.method() === 'PATCH' && req.postDataJSON()?.title);
+    await page.locator('#session-rename-save').click();
+    await rename;
+    await page.locator('#session-rename-close').click();
+    await model.selectOption({ label: '偏好 · legacy' });
+    await page.getByRole('combobox', { name: /Provider\/legacy.*已保存/ }).waitFor();
+    const renamed = page.waitForResponse((response) => response.request().postDataJSON()?.title === 'Renamed while saving a preference');
+    releaseRename();
+    await renamed;
+    await page.waitForFunction(() => document.getElementById('chat-title').textContent === 'Renamed while saving a preference');
+    assert.deepEqual(await page.evaluate(() => window.uxFixture.state.sessions.find((session) => session.sessionId === 'a').chatPreferences.model),
+      { revision: 2, value: { mode: 'pinned', id: inheritedModel } });
+
+    sessions[0].chatPreferences.model = { revision: 3, value: { mode: 'pinned', id: pendingModel } };
+    await model.selectOption({ label: '不指定模型' });
+    await page.getByRole('combobox', { name: /Provider\/unverified.*已保存/ }).waitFor();
+    assert.deepEqual(sessions[0].chatPreferences.model, { revision: 3, value: { mode: 'pinned', id: pendingModel } });
+    assert.equal(sessions[1].chatPreferences, undefined);
   } finally {
     if (browser) await browser.close();
     await site.close();
@@ -995,11 +1149,11 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         // Assistant message reasoning badge renders in direct chat when effectiveEffort != 'auto'
         await page.locator('.msg-reasoning-meta').filter({ hasText: /高/ }).waitFor({ timeout: 6000 });
 
-        // 3) Menu has 6 visible items (once toggle + xhigh/high/medium/low/auto, NO adaptive)
+        // The direct menu adds the shared reset action but still excludes adaptive.
         await reasoning.click();
         await reasoningMenu.waitFor({ state: 'visible' });
         assert.equal(await reasoningMenu.locator('[data-effort="adaptive"]').isVisible(), false);
-        await assertMenuTypography(reasoningMenu, width, 6);
+        await assertMenuTypography(reasoningMenu, width, 7);
 
         // 4) Persistent selection calls PATCH /api/sessions/copilot-chat with chatPreferences.reasoning
         const firstPatch = page.waitForResponse((res) => res.request().method() === 'PATCH' && res.url().endsWith('/api/sessions/copilot-chat'));

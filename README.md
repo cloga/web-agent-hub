@@ -158,9 +158,9 @@ These controls apply equally to DSH and Copilot sessions without adapter updates
 The chat toolbar keeps one-tap file attachment and moves folder upload, MCP
 Settings, and execution mode into **More**. Its badge identifies the selected
 execution mode. The reasoning icon names the current choice on focus and in
-its menu. Single chat still follows its runtime settings; Super Master keeps
-its existing reasoning policy and one-turn override until target-capability
-and queue integration are available. Menu buttons support Enter/Space, arrow
+its menu. Edit conversation model and reasoning preferences in the composer;
+Super Master settings still manage the host, orchestration, and authorization.
+Menu buttons support Enter/Space, arrow
 navigation, and Escape to return focus without interrupting an active turn.
 
 ### Live turn progress
@@ -227,10 +227,21 @@ applying any field in the patch. A `null` value clears the override, not its
 revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
 `adaptive`, `model-default`, or `pinned` with an `effort`.
 
-This is a storage contract, not a capability catalog or a dispatch override.
-It leaves the current composer, legacy preferences, queued/running turns and
-background policy unchanged. Activating these preferences and adding one-turn
-overrides depend on target validation and queue integration (see #91).
+The composer saves these fields without writing global reasoning policy or
+per-host model defaults. A missing or cleared field inherits the existing
+choice, including the legacy Super Master model and reasoning policy. Selecting
+**No model override** omits the model argument on new sends and queue items
+where there is no legacy Super Master model to supersede. It does not reset
+the runtime's current model. Ordinary chat's model-default reasoning does not
+add an effort argument.
+
+The host-reported model list is not account authorization. Pinned model intent
+and saved Super Master reasoning intent are not applied by this UI (#58, #44).
+Ordinary chat keeps the existing DSH and Copilot support for saved reasoning
+and one-turn overrides, including queued sends. The legacy Super Master
+one-turn reasoning override is only for immediate sends. Failover may carry
+that request to another host without revalidating the effort; queue and steer
+reject it before clearing the draft.
 
 ## Agent Games
 
