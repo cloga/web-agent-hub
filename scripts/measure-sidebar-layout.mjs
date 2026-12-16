@@ -102,6 +102,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
+  const copilotQuotaJs = fs.readFileSync(new URL('../web/copilot-quota.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const browserPath = [
@@ -216,6 +217,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (mcpSettingsJs) await evaluate(mcpSettingsJs);
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
+    await evaluate(copilotQuotaJs);
     await evaluate(timelineJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
