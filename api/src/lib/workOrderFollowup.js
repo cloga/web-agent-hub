@@ -371,6 +371,9 @@ async function registerWorkOrderFollowup(store, roomId, workOrderId, options = {
       };
     }
     const prev = latest.followupHook;
+    if (options.expectedWake && !matchesFollowupWake(prev, options.expectedWake)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up wake changed.' } };
+    }
     if (prev && !TERMINAL_FOLLOWUP_STATUSES.has(prev.status)) {
       if (prev.dedupeKey === spec.dedupeKey) {
         return {
@@ -487,13 +490,16 @@ async function retireReplacedWake(store, order, { cancelled = false } = {}) {
   }
 }
 
-async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'cancelled' } = {}) {
+async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'cancelled', expectedWake } = {}) {
   const nowIso = new Date().toISOString();
   let cancelled;
   const { workOrder, result } = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     const prev = latest.followupHook;
     if (!prev) {
       return { abort: true, result: { ok: false, status: 404, code: 'FOLLOWUP_NOT_FOUND', error: 'No follow-up hook registered.' } };
+    }
+    if (expectedWake && !matchesFollowupWake(prev, expectedWake)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up wake changed.' } };
     }
     if (prev.status === FOLLOWUP_STATUSES.CANCELLED) {
       return { abort: true, result: { ok: true, alreadyCancelled: true, followup: prev } };
@@ -633,6 +639,7 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
 
 async function reserveFollowupSuccessor(store, roomId, workOrderId, {
   followupId = '',
+  expectedWake,
   successor,
   prMergedEvidence = null,
   nowMs = Date.now(),
@@ -645,6 +652,9 @@ async function reserveFollowupSuccessor(store, roomId, workOrderId, {
     const cur = latest.followupHook;
     if (!cur || (followupId && cur.followupId !== followupId)) {
       return { abort: true, result: { ok: false, status: 404, code: 'FOLLOWUP_NOT_FOUND', error: 'Matching follow-up hook not found.' } };
+    }
+    if (expectedWake && !matchesFollowupWake(cur, expectedWake)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up wake changed.' } };
     }
     if (cur.successorWorkOrder?.roomId && cur.successorWorkOrder?.workOrderId) {
       return { abort: true, result: { ok: false, existingSuccessor: cur.successorWorkOrder, status: 409, code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
@@ -818,7 +828,7 @@ async function resolveFollowupOwnerSession(store, order, { includeRollingOver = 
   if (!ownerMemberId) return null;
   const seen = new Set();
   for (let hops = 0; hops <= 32; hops += 1) {
-    if (!session?.isSuperMaster || session.memberId !== ownerMemberId || seen.has(session.sessionId)
+    if (!session?.isSuperMaster || session.hidden || session.memberId !== ownerMemberId || seen.has(session.sessionId)
       || [LEAD_TRIAGE_ROLE, VERIFIER_ROLE].includes(session.sessionRole)) return null;
     if (!session.archivedAt) {
       if (!session.hostId) return null;
@@ -1634,6 +1644,7 @@ module.exports = {
   isOrderStoppedOrSuperseded,
   shouldDeferToLeadTriage,
   shouldDeferFollowup,
+  matchesFollowupWake,
   claimFollowupWake,
   isCurrentFollowupClaim,
   evaluateAuthoritativeTrigger,

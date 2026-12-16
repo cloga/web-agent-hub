@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { AzureStorageStore, MemoryStore } = require('../src/lib/store');
 const { classifyWatchItem, resolveWatchItem, createWatchBatch, reconcileWatchBatch, settleWatchBatchWake } = require('../src/lib/watchBatch');
+const { superMasterRunnerPayload } = require('../src/lib/superMaster');
 const { resolveAutoWakeModelRouting } = require('../src/lib/workOrderFollowupBatch');
 
 test('PR barrier requires same-repo confirmed merge evidence, not completion or green CI', () => {
@@ -142,6 +143,8 @@ test('progress is silent, L3 handbacks are scoped and deduped, and completion re
   assert.equal(sent.length, 1);
   const [wake] = sent;
   assert.equal(wake.payload.executionMode, 'no_tools');
+  assert.notEqual(wake.payload.participantId, superMasterRunnerPayload(owner).participantId);
+  assert.notEqual(wake.payload.participantId, alert.payload.participantId);
   assert.equal(wake.payload.quietPolicy.hidden, false);
   assert.equal(wake.payload.quietPolicy.redDotAllowed, false);
   assert.equal((await get()).status, 'active');

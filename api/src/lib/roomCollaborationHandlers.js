@@ -10,6 +10,7 @@ const {
 const {
   EVENT_TYPES,
   ROLES,
+  ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
   hostGroup,
   sanitizeId,
@@ -72,6 +73,9 @@ async function authorizeRoomReadAccess(request, store, session) {
   const member = authenticateMemberRequest(request);
   if (!member) {
     return { authorized: false, status: 401, error: 'Unauthorized', code: 'UNAUTHORIZED' };
+  }
+  if (session.sessionRole === ROUTED_FOLLOWUP_ROLE) {
+    return { authorized: false, status: 404, error: 'Session not found', code: 'NOT_FOUND' };
   }
   const canAccess = canMemberAccessSession(member, session);
   if (!canAccess) {

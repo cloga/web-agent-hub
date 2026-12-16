@@ -587,6 +587,37 @@ test('runner (SDK): persists hubSessionId -> copilotSessionId mapping across wor
   }
 });
 
+test('runner (SDK): no-tools WatchBatch reporting cannot resume or replace an interactive mapping', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-watch-batch-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sessionMapPath = path.join(root, 'map.json');
+  const context = { sessionId: 'interactive', prompt: 'Interactive', workspaceDir: root,
+    member: { memberId: 'owner', role: 'owner' } };
+  const resumes = [];
+  let created = 0;
+  const session = (sessionId) => ({
+    sessionId, on() { return () => {}; }, async sendAndWait() { return { data: { content: 'Done' } }; },
+  });
+  const makeRunner = () => createCopilotRunner({
+    engine: 'sdk', sessionMapPath, sdkLoader: async () => ({ CopilotClient: class {
+      async start() {}
+      async stop() {}
+      async createSession() { return session(`sdk_${++created}`); }
+      async resumeSession(id) { resumes.push(id); return session(id); }
+    } }),
+  });
+  await makeRunner().runTurn(context);
+  const mapping = fs.readFileSync(sessionMapPath, 'utf8');
+  await makeRunner().runTurn({ ...context, prompt: 'Report', executionMode: 'no_tools', watchBatchReport: true });
+  await makeRunner().runTurn({ ...context, prompt: 'Report again', executionMode: 'no_tools',
+    watchBatchReport: true, externalSessionId: 'sdk_1', nativeContextEligible: true, nativeContextSessionId: 'sdk_1' });
+  assert.deepEqual(resumes, []);
+  assert.equal(created, 3);
+  assert.equal(fs.readFileSync(sessionMapPath, 'utf8'), mapping);
+  await makeRunner().runTurn({ ...context, prompt: 'Continue interactive' });
+  assert.deepEqual(resumes, ['sdk_1']);
+});
+
 test('runner (SDK): falls back to createSession when resumeSession fails with Session not found instead of dropping to ACP', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-resume-fallback-'));
   const mapPath = path.join(tmpDir, 'map.json');
@@ -3228,10 +3259,13 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
               const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
               if (!opts.tools?.some((tool) => tool.name === 'triage_reassign')) {
                 const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
+                const watchTool = (opts.tools || []).find((t) => t.name === 'manage_watch_batch');
                 assert.ok(dirTool && dirTool.skipPermission === true);
                 assert.ok(askTool && askTool.skipPermission === true);
+                assert.ok(watchTool && watchTool.skipPermission === true);
                 await dirTool.handler({});
                 await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
+                await watchTool.handler({ action: 'list' });
               }
               return { data: { content: 'Copilot Super Master 汇总完成。' } };
             },
@@ -3273,6 +3307,8 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       payload: {
         prompt: '现在 Agent Hub 的整体开发进度？',
         isSuperMaster: true,
+        executionMode: 'readonly',
+        localEditPolicy: 'orchestrate_only',
         sourceMessageId: 'msg_cp_sm_human_1',
         superMasterSystemPrompt: '你是 Super Master。',
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
@@ -3280,10 +3316,8 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
     });
 
     assert.ok(capturedSessionOpts && Array.isArray(capturedSessionOpts.tools));
-    assert.deepEqual(capturedSessionOpts.systemMessage, {
-      mode: 'append',
-      content: '你是 Super Master。',
-    });
+    assert.equal(capturedSessionOpts.systemMessage.mode, 'append');
+    assert.match(capturedSessionOpts.systemMessage.content, /^你是 Super Master。/);
     assert.equal(capturedSendPrompt, '现在 Agent Hub 的整体开发进度？');
     assert.equal(
       stripSystemInjections('[Super Master 总助手行为约束]\n1. 约束A\n\n[人类当前提问]\n你能干什么？'),
@@ -3306,6 +3340,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_cp_super_master_1/watch-batches?sourceMessageId=msg_cp_sm_human_1')));
     await bridge.handleEnvelope({
       v: '1.0', type: 'turn.start', sessionId: 'sm_triage_copilot', turnId: 't_sm_triage_copilot',
       payload: {

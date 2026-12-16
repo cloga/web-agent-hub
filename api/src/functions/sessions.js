@@ -40,6 +40,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const {
   EVENT_TYPES,
   EXECUTION_MODES,
+  ROUTED_FOLLOWUP_ROLE,
   ROLES,
   buildEnvelope,
   hostGroup,
@@ -94,6 +95,7 @@ const {
   reserveFollowupSuccessor,
   releaseFollowupSuccessorReservation,
   isFollowupWakeMessage,
+  resolveFollowupOwnerSession,
   reconcileFollowupTurnCompleted,
   summarizeFollowupHook,
 } = require('../lib/workOrderFollowup');
@@ -558,7 +560,7 @@ async function handleListSessions(request, context) {
   const nowMs = Date.now();
   const includeVerifiers = new URL(request.url || 'http://localhost/').searchParams.get('includeVerifierSessions') === '1';
   const accessible = allSessions.filter((s) =>
-    s.sessionRole !== LEAD_TRIAGE_ROLE && (includeVerifiers || s.sessionRole !== VERIFIER_ROLE)
+    s.sessionRole !== LEAD_TRIAGE_ROLE && s.sessionRole !== ROUTED_FOLLOWUP_ROLE && (includeVerifiers || s.sessionRole !== VERIFIER_ROLE)
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap),
   );
   const sessions = [];
@@ -1019,7 +1021,7 @@ async function handleUpdateSession(request) {
 
   const store = getStore();
   const session = await store.getSession(sessionId);
-  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
 
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
@@ -1187,6 +1189,7 @@ async function handleListMessages(request) {
   let hostMap = null;
   let nodeMap = null;
   if (member) {
+    if (session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
     ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
     if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
       return { status: 403, jsonBody: { error: '无权访问该会话。' } };
@@ -1509,12 +1512,14 @@ async function handleAppendMessage(request, {
       const watchWake = isWatchBatchWake(source);
       const quietPolicy = source?.superMasterVerificationMeta?.quietPolicy;
       const watchMember = watchWake && loadMembers().find((member) => member.memberId === latest.memberId);
+      const watchNodes = watchMember && entry.role === 'assistant' && entry.content?.trim() && !quietPolicy?.hidden
+        ? nodeMap || (await loadNodeAndHostMaps(store)).nodeMap : null;
       const hiddenReceipt = (isFollowupWakeMessage(source) && (quietPolicy?.hidden === true
         || Boolean(source.superMasterVerificationMeta.routedOwnerSessionId)))
-        || (watchWake && (entry.role !== 'assistant' || !entry.content?.trim()
+        || (watchWake && (quietPolicy?.hidden === true || !watchNodes
           || ['failed', 'timed_out', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)
-          || !watchMember || !await isCurrentWatchBatchWake(store, source, sessionId, body.turnId, {
-            authorize: (order) => canWatchOrder(store, latest, watchMember, order, nodeMap),
+          || !await isCurrentWatchBatchWake(store, source, sessionId, body.turnId, {
+            authorize: (order) => canWatchOrder(store, latest, watchMember, order, watchNodes),
           })));
       const hiddenTriageHandback = isLeadTriageHandbackMessage(source);
       const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
@@ -2606,7 +2611,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
 
   const store = getStore();
   const session = await store.getSession(sessionId);
-  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
@@ -3429,7 +3434,7 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
 
   const store = getStore();
   const session = await store.getSession(sessionId);
-  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
 
   const { nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
@@ -3711,7 +3716,7 @@ async function handleDeleteSession(request) {
 
   const store = getStore();
   const session = await store.getSession(sessionId);
-  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
   const { nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -3734,7 +3739,7 @@ async function handleCreateShare(request) {
 
   const store = getStore();
   const session = await store.getSession(sessionId);
-  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
   const { nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -3954,8 +3959,11 @@ async function authenticateWorkOrderActor(request, store, session, {
   nodeMap = null,
   verifierAction = '',
 } = {}) {
+  const routedDeny = { ok: false, status: 403, code: 'FOLLOWUP_WAKE_SCOPE_DENIED',
+    error: 'Follow-up wake delegation is limited to its bound work order and cannot grant explicit approval.' };
   const member = authenticateMemberRequest(request);
   if (member) {
+    if (session.sessionRole === ROUTED_FOLLOWUP_ROLE) return routedDeny;
     if (!canMemberAccessSession(member, session, nodeMap ? (nodeMap.get(session.hostId) || null) : null, nodeMap)) {
       return { ok: false, status: 403, code: 'FORBIDDEN', error: 'Forbidden' };
     }
@@ -4021,6 +4029,9 @@ async function authenticateWorkOrderActor(request, store, session, {
       error: '执行门禁拦截：仅本群群主（Master）或授权的 Super Master 可代调工单操作。',
     };
   }
+  const routedFollowup = superMasterSession?.sessionRole === ROUTED_FOLLOWUP_ROLE;
+  if (session.sessionRole === ROUTED_FOLLOWUP_ROLE
+    && (!routedFollowup || verifierAction !== 'dispatch' || session.sessionId !== superMasterSession.sessionId)) return routedDeny;
   if (superMasterSession?.sessionRole === LEAD_TRIAGE_ROLE) {
     const triage = superMasterSession;
     const targetId = sanitizeId(request.params && request.params.workOrderId);
@@ -4050,8 +4061,12 @@ async function authenticateWorkOrderActor(request, store, session, {
   const members = loadMembers();
   let sourceMessage = null;
   let effectiveMember = null;
+  let routedOwner = null;
+  let routedFollowupRef = null;
+  let expectedRoutedWake = null;
 
   if (delegatedBySuperMaster) {
+    if (routedFollowup && !superMasterSourceMsgId) return routedDeny;
     if (requireSourceMessage || superMasterSourceMsgId) {
       if (!superMasterSourceMsgId) {
         return {
@@ -4115,20 +4130,12 @@ async function authenticateWorkOrderActor(request, store, session, {
       const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
       if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
     }
-    const routedFollowup = superMasterSession.sessionRole === require('../lib/workOrderFollowupBatch').ROUTED_FOLLOWUP_ROLE;
-    if (routedFollowup && (!isFollowupWakeMessage(sourceMessage) || superMasterSession.archivedAt
-      || sourceMessage.superMasterVerificationMeta.routedOwnerSessionId !== superMasterSession.parentSuperMasterSessionId
-      || !Object.values(superMasterSession.superMasterActiveTurns || {}).some((turn) => turn.sourceMessageId === sourceMessage.messageId))) {
-      return { ok: false, status: 403, code: 'FOLLOWUP_WAKE_SCOPE_DENIED' };
-    }
+    if (routedFollowup && (!isFollowupWakeMessage(sourceMessage) || !sourceMessage.hidden || !superMasterSession.hidden
+      || superMasterSession.archivedAt || !superMasterSession.parentSuperMasterSessionId
+      || sourceMessage.superMasterVerificationMeta.routedOwnerSessionId !== superMasterSession.parentSuperMasterSessionId)) return routedDeny;
     if (isFollowupWakeMessage(sourceMessage)) {
       const meta = sourceMessage.superMasterVerificationMeta;
-      const deny = {
-        ok: false,
-        status: 403,
-        code: 'FOLLOWUP_WAKE_SCOPE_DENIED',
-        error: 'Follow-up wake delegation is limited to its bound work order and cannot grant explicit approval.',
-      };
+      const deny = routedDeny;
       if (body.explicitApproval || !['read', 'followup', 'dispatch', 'verify'].includes(verifierAction)) return deny;
       const allowedItems = Array.isArray(meta.batchItems) && meta.batchItems.length > 0
         ? meta.batchItems
@@ -4137,12 +4144,14 @@ async function authenticateWorkOrderActor(request, store, session, {
       if (verifierAction === 'dispatch') {
         const fo = body.followupOf;
         if (!fo || typeof fo !== 'object' || Array.isArray(fo)) return deny;
+        const inferRoom = routedFollowup && !fo.roomId;
         const foRoom = sanitizeId(fo.roomId || session.sessionId);
         const foWo = sanitizeId(fo.workOrderId);
         const foId = sanitizeId(fo.followupId || '');
-        matchedRef = allowedItems.find((item) => item.roomId === foRoom && item.workOrderId === foWo
-          && (!foId || item.followupId === foId));
-        if (!matchedRef) return deny;
+        const matches = allowedItems.filter((item) => (inferRoom || item.roomId === foRoom)
+          && item.workOrderId === foWo && (!foId || item.followupId === foId));
+        if (matches.length !== 1) return deny;
+        [matchedRef] = matches;
       } else if (verifierAction !== 'read' || routedFollowup) {
         const reqWo = sanitizeId(request.params?.workOrderId);
         matchedRef = allowedItems.find((item) => item.roomId === session.sessionId && item.workOrderId === reqWo);
@@ -4154,6 +4163,23 @@ async function authenticateWorkOrderActor(request, store, session, {
         || !boundHook || boundHook.followupId !== matchedRef.followupId) return deny;
       if (!await canAccessWorkOrderTargets(store, effectiveMember, bound, nodeMap)) return deny;
       if (verifierAction !== 'read' && TERMINAL_FOLLOWUP_STATUSES.has(boundHook.status)) return deny;
+      if (routedFollowup) {
+        const active = superMasterSession.superMasterActiveTurns?.[boundHook.wakeTurnId];
+        if (!active || active.sourceMessageId !== sourceMessage.messageId || active.hostId !== hostAuth.hostId
+          || active.runnerEpoch !== runnerEpoch(superMasterSession) || boundHook.wakeMessageId !== sourceMessage.messageId
+          || boundHook.wakeSessionId !== superMasterSession.sessionId || boundHook.wakeHostId !== hostAuth.hostId
+          || (matchedRef.wakeEventKey && matchedRef.wakeEventKey !== boundHook.wakeEventKey)) return deny;
+        routedOwner = await resolveFollowupOwnerSession(store, bound);
+        const boundRoom = await store.getSession(matchedRef.roomId);
+        if (!routedOwner || routedOwner.sessionId !== superMasterSession.parentSuperMasterSessionId
+          || !isInteractiveSuperMasterSession(routedOwner)
+          || !canMemberAccessSession(effectiveMember, superMasterSession, nodeMap.get(superMasterSession.hostId), nodeMap)
+          || !canMemberAccessSession(effectiveMember, routedOwner, nodeMap.get(routedOwner.hostId), nodeMap)
+          || !boundRoom || boundRoom.hidden || !canMemberAccessSession(effectiveMember, boundRoom, nodeMap.get(boundRoom.hostId), nodeMap)) return deny;
+        if (verifierAction === 'dispatch' && ![superMasterSession.sessionId, routedOwner.sessionId, matchedRef.roomId].includes(session.sessionId)) return deny;
+        routedFollowupRef = matchedRef;
+        expectedRoutedWake = boundHook;
+      }
     }
   } else if (requireSourceMessage) {
     const sourceMessageId = String((body && body.sourceMessageId) || '').trim().slice(0, 80);
@@ -4223,7 +4249,8 @@ async function authenticateWorkOrderActor(request, store, session, {
     dispatchSource: 'lead_auto',
     requestedByHostId: hostAuth.hostId,
     delegatedBySuperMaster,
-    superMasterSessionId: superMasterSession ? superMasterSession.sessionId : '',
+    superMasterSessionId: routedOwner?.sessionId || superMasterSession?.sessionId || '',
+    ...(routedOwner ? { routedOwner, routedFollowupRef, expectedRoutedWake } : {}),
     verifierSession: superMasterSession && superMasterSession.sessionRole === VERIFIER_ROLE ? superMasterSession : null,
     sourceMessage,
   };
@@ -4801,10 +4828,10 @@ async function releaseFeatureExecutor(store, roomId, { key, leaseId }, workOrder
 }
 
 async function createWorkOrder(request, { automaticActor = null, recoveryLease, store = getStore() } = {}) {
-  const sessionId = sanitizeId(request.params && request.params.sessionId);
+  let sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
-  const session = await store.getSession(sessionId);
+  let session = await store.getSession(sessionId);
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
   if (!isWorkOrderOwnerSession(session)) {
     return { status: 400, jsonBody: { error: '仅群聊讨论室或 Super Master 会话支持发起派单。' } };
@@ -4827,8 +4854,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
   }
+  if (actor.routedOwner && session.sessionRole === ROUTED_FOLLOWUP_ROLE) {
+    session = actor.routedOwner;
+    sessionId = session.sessionId;
+  }
   const member = actor.member;
-  if (automaticActor && !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  if (automaticActor && (session.sessionRole === ROUTED_FOLLOWUP_ROLE
+    || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap))) {
     return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Automatic dispatch owner access is required.' } };
   }
 
@@ -5350,7 +5382,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let existingFollowupSuccessorResponse = null;
   let derivedIdempotencyKey = body.idempotencyKey;
   if (body.followupOf && typeof body.followupOf === 'object' && !Array.isArray(body.followupOf)) {
-    const fRoomId = sanitizeId(body.followupOf.roomId || sessionId);
+    const fRoomId = actor.routedFollowupRef?.roomId || sanitizeId(body.followupOf.roomId || sessionId);
     const fWoId = sanitizeId(body.followupOf.workOrderId);
     const fId = sanitizeId(body.followupOf.followupId || '');
     if (!fRoomId || !fWoId) {
@@ -5866,6 +5898,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     if (followupSourceRef && !followupReserved) {
       const resv = await reserveFollowupSuccessor(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
         followupId: followupSourceRef.followupId,
+        expectedWake: actor.expectedRoutedWake,
         successor: { roomId: sessionId, workOrderId },
         prMergedEvidence: followupSourceRef.prMergedEvidence,
       });
@@ -7795,7 +7828,7 @@ async function handleUpdateWorkOrderDependencies(request) {
   let body = {};
   try { body = await request.json(); } catch { return { status: 400, jsonBody: { error: 'Invalid JSON body.' } }; }
   const { nodeMap } = await loadNodeAndHostMaps(store);
-  const actor = await authenticateWorkOrderActor(request, store, session, { body, nodeMap, verifierAction: 'dispatch' });
+  const actor = await authenticateWorkOrderActor(request, store, session, { body, nodeMap, verifierAction: 'dependencies' });
   if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
 
   if (actor.delegatedBySuperMaster) {
@@ -8194,6 +8227,7 @@ async function handleUpsertWorkOrderFollowup(request) {
       }
     }
     const disposed = await disposeWorkOrderFollowup(store, sessionId, workOrderId, {
+      expectedWake: actor.expectedRoutedWake,
       disposition: body.disposition,
       successorWorkOrder: body.successorWorkOrder || null,
       note: body.note || '',
@@ -8216,6 +8250,7 @@ async function handleUpsertWorkOrderFollowup(request) {
       nextGoal: body.nextGoal,
       dedupeKey: body.dedupeKey,
       replace: body.replace === true,
+      expectedWake: actor.expectedRoutedWake,
       ownerMemberId: actor.member.memberId,
       ownerSuperMasterSessionId: actor.superMasterSessionId || existing.dispatchedBySuperMasterSessionId || (session.isSuperMaster ? session.sessionId : ''),
       source: {
@@ -8276,6 +8311,7 @@ async function handleCancelWorkOrderFollowup(request) {
     return { status: 403, jsonBody: { error: '无权取消该工单的重点跟进。', code: 'FORBIDDEN' } };
   }
   const cancelled = await cancelWorkOrderFollowup(store, sessionId, workOrderId, {
+    expectedWake: actor.expectedRoutedWake,
     reason: body.reason || 'cancelled_by_actor',
   });
   if (!cancelled.ok) return { status: cancelled.status || 400, jsonBody: { error: cancelled.error, code: cancelled.code, followup: cancelled.followup || null } };

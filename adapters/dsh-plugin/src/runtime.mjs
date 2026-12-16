@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.114';
+export const RUNTIME_VERSION = '0.2.115';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -843,7 +843,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -853,9 +853,10 @@ export function createCordisRunner(ctx) {
       } else askLifecycle = null;
       signal?.throwIfAborted();
       const normalizedReasoningEffort = normalizeReasoningEffort(reasoningEffort);
+      const isolatedReport = watchBatchReport && executionMode === 'no_tools';
       const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
-      const hubDshSessionId = toDshSessionId(epochKey);
-      const normalizedExternalId = !isSuperMasterAsk && externalSessionId ? String(externalSessionId).trim() : '';
+      const hubDshSessionId = toDshSessionId(isolatedReport ? `${epochKey}#watch:${turnId}` : epochKey);
+      const normalizedExternalId = !isSuperMasterAsk && !isolatedReport && externalSessionId ? String(externalSessionId).trim() : '';
       const dshSessionId = normalizedExternalId || hubDshSessionId;
       // WebAgentHubBridge passes synthesized hub-<32hex> IDs via externalSessionId for Hub-owned turns;
       // only non-Hub Desktop IDs are imported external sessions whose native permissions stay untouched.

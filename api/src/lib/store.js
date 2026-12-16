@@ -2,7 +2,7 @@
 
 const { isDeployed, allowDevDefaults } = require('./deploymentEnvironment');
 const crypto = require('node:crypto');
-const { sanitizeId } = require('./protocol');
+const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
@@ -1067,7 +1067,7 @@ const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-o
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 const WATCH_BATCH_PARTITION = 'watch-batch';
 const MAX_WATCH_BATCH_RECORDS = 8;
-const INTERNAL_SUPER_MASTER_ROLES = ['super_master_verifier', 'super_master_lead_triage', 'super_master_routed_followup'];
+const INTERNAL_SUPER_MASTER_ROLES = ['super_master_verifier', 'super_master_lead_triage', ROUTED_FOLLOWUP_ROLE];
 
 function watchBatchProperties(batches) {
   if (batches.length > MAX_WATCH_BATCH_RECORDS) throw new RangeError('Too many WatchBatch records.');

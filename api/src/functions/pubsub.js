@@ -8,7 +8,7 @@ const {
   canMemberAccessAgentNode,
   canMemberAccessSession,
 } = require('../lib/auth');
-const { hostGroup, memberGroup, sessionGroup, sanitizeId, buildEnvelope } = require('../lib/protocol');
+const { hostGroup, memberGroup, sessionGroup, sanitizeId, buildEnvelope, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { createClientAccessUrl, sendToGroup } = require('../lib/webPubSub');
 const { getRoomHostIds, resolveParticipantHostId } = require('../lib/groupChat');
@@ -64,7 +64,9 @@ async function resolveCommandTarget(store, member, body) {
   const [session, nodes, hosts] = await Promise.all([
     store.getSession(body.sessionId), store.listAgentNodes(), store.listHosts(),
   ]);
-  if (!session) return { error: response(404, { error: 'session_not_found' }) };
+  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) {
+    return { error: response(404, { error: 'session_not_found' }) };
+  }
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
   const node = nodeMap.get(body.hostId), heartbeat = hosts.find((host) => host.hostId === body.hostId);
   const assigned = session.kind === 'room' ? getRoomHostIds(session).includes(body.hostId) : session.hostId === body.hostId;
@@ -190,18 +192,11 @@ async function handleNegotiate(request) {
 
   // Scope session group access to requested session or all accessible shared family sessions
   const requestedSessionId = sanitizeId(body.sessionId);
-  if (requestedSessionId) {
-    const sess = await store.getSession(requestedSessionId);
-    if (sess && canMemberAccessSession(member, sess, nodeMap.get(sess.hostId) || null, nodeMap)) {
-      const sg = sessionGroup(sess.sessionId);
-      roles.push(`webpubsub.joinLeaveGroup.${sg}`);
-    }
-  } else {
-    const sessions = await store.listSessionsForMember(member.memberId, true);
-    for (const sess of sessions.filter((s) => canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)).slice(0, 25)) {
-      const sg = sessionGroup(sess.sessionId);
-      roles.push(`webpubsub.joinLeaveGroup.${sg}`);
-    }
+  const sessions = requestedSessionId ? [await store.getSession(requestedSessionId)]
+    : await store.listSessionsForMember(member.memberId, true);
+  for (const sess of sessions.filter((s) => s && s.sessionRole !== ROUTED_FOLLOWUP_ROLE
+    && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)).slice(0, 25)) {
+    roles.push(`webpubsub.joinLeaveGroup.${sessionGroup(sess.sessionId)}`);
   }
 
   // Browser commands must pass authenticated HTTP routes: group grants cannot restrict event types.

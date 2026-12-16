@@ -16,8 +16,9 @@
 2. Resolve only bounded, bidirectional replacement links with live member, room, and target ACLs. The WatchBatch turn has no tools and cannot confer cross-order write authority.
 3. Keep `verified`, `pr_merged`, and terminal accounting distinct; deduplicate blocker receipts and use a stable turn/receipt ID and bounded retry for interrupted delivery.
 4. Quiet reconciliation never streams or raises unread. A final receipt remains in the transcript even when quiet mode suppresses the red dot. High-risk coalesced follow-ups reroute only to an authorized online host with live entitlement; the owner's interactive host and model stay unchanged.
+5. Validate live ACLs again before exposing a WatchBatch receipt. Each report uses a separate no-tools runner identity. Routed follow-ups authenticate with the active hidden runner but save successors and follow-up ownership under the bound durable session, never the runner.
 
-Executable regression gates: `node --test api/test/watch-batch.test.js api/test/work-order-followup-pr2.test.js`, `npm run verify:fast`.
+Executable regression gates: `node --test api/test/watch-batch.test.js api/test/work-order-followup*.test.js`, `npm run verify:fast`.
 
 ## Rejected or deferred
 

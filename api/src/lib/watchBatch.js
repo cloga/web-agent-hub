@@ -24,6 +24,7 @@ const HANDBACK_GRACE = 120_000;
 const keyFor = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const nowIso = (nowMs) => new Date(nowMs).toISOString();
 const watchReceiptId = (turnId) => `m_receipt_${turnId}`;
+const watchBatchParticipantId = (turnId) => `sm_watch_${keyFor(turnId)}`;
 const repoOf = (order) => normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || order.projectRepo).slice(0, 200);
 const wakeItems = (batch) => batch.wake.isFullCompletion ? batch.items
   : batch.items.filter((item) => batch.wake.keys.includes(item.blockerKey));
@@ -56,6 +57,7 @@ function reviseBatch(store, expected, patch) {
 }
 
 async function canWatchOrder(store, session, member, order, nodeMap) {
+  if (!session || !isInteractiveSuperMasterSession(session) || !member || !nodeMap) return false;
   const room = order && await store.getSession(order.roomId);
   return Boolean(room && (room.kind === 'room' || room.isSuperMaster) && !room.hidden && !isInternalWorkOrder(order)
     && nodeMap.get(session.hostId)?.enabled !== false
@@ -316,6 +318,7 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...superMasterRunnerPayload(runner, { background: true }), nativeContextEligible: false,
       nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined, isSuperMaster: true,
+      participantId: watchBatchParticipantId(wake.turnId),
       sourceMessageId: trigger.messageId, executionMode: 'no_tools', autoApprove: false,
       localEditPolicy: 'orchestrate_only', queueManaged: true, deliveryMode: 'queue', reportFailureToHub: true,
       quietPolicy, watchBatchReport: true, member: toPublicMember(member), prompt,
@@ -357,5 +360,6 @@ async function sweepWatchBatches(store, { afterId = '', nowMs, loadNodeAndHostMa
 
 module.exports = {
   WatchBatchError, canWatchOrder, createWatchBatch, closeWatchBatch, classifyWatchItem, resolveWatchItem,
-  reconcileWatchBatch, sweepWatchBatches, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake, watchReceiptId,
+  reconcileWatchBatch, sweepWatchBatches, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake,
+  watchBatchParticipantId, watchReceiptId,
 };

@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
 const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
@@ -37,7 +37,6 @@ const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
 const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
-const ROUTED_FOLLOWUP_ROLE = 'super_master_routed_followup';
 
 function isRealL3Followup(order) {
   return order.escalationTier === 'needs_human_decision' || order.pendingHumanApproval === true
@@ -496,7 +495,7 @@ async function dispatchBatchBucket({
       ...(modelRouting.confirmedModel ? { model: modelRouting.confirmedModel } : {}),
       autoWakeModelRouting: modelRouting,
       quietPolicy,
-      ...(reroutedHost ? { scopedFollowupRunner: true } : {}),
+      ...(reroutedHost ? { scopedFollowupRunner: true, routedOwnerSessionId: parent.sessionId } : {}),
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
       sourceMessageId: trigger.messageId,

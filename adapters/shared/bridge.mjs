@@ -154,7 +154,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.114',
+    version = '0.2.115',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
@@ -3212,8 +3212,9 @@ export class WebAgentHubBridge {
     };
   }
 
-  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
+  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
     const smSid = String(sessionId || '').trim();
+    const defaultRoomId = ownerSessionId || smSid;
     const srcMsgId = String(sourceMessageId || '').trim();
     const notify = (label) => {
       if (typeof onTool === 'function') onTool(label);
@@ -3412,7 +3413,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(args.roomId
             ? `正在向群 ${args.roomId} 发起派单（${args.targetHostId || ''}）…`
             : args.targetHostId ? `正在直派任务给节点 ${args.targetHostId}…` : '正在从合格候选节点中按负载直派任务…');
@@ -3491,8 +3492,8 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
-          const isDirect = args.roomId === undefined || (smSid !== '' && String(args.roomId ?? '').trim() === smSid);
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
+          const isDirect = targetSid === defaultRoomId;
           notify(isDirect ? '正在查询直派工单状态…' : '正在查询工单状态…');
           const workOrderId = String(args.workOrderId || '').trim();
           return this.getWorkOrderStatus({
@@ -3610,7 +3611,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(`正在记录工单 ${args.workOrderId || ''} 验收结论（${args.verdict || ''}）…`);
           return this.verifyWorkOrder({
             sessionId: targetSid,
@@ -3741,7 +3742,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(`正在处理工单 ${args.workOrderId || ''} 重点跟进（${args.action || 'get'}）…`);
           return this.manageWorkOrderFollowup({
             sessionId: targetSid,
@@ -5181,6 +5182,7 @@ export class WebAgentHubBridge {
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
       : baseExecMode !== 'no_tools' && isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+    const watchBatchReport = isSuperMasterTurn && payload.watchBatchReport === true && executionMode === 'no_tools';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
@@ -5291,7 +5293,7 @@ export class WebAgentHubBridge {
       { intervalMs: this.deltaIntervalMs },
     );
 
-    let dshSessionId = payload.dshSessionId ? String(payload.dshSessionId) : '';
+    let dshSessionId = !watchBatchReport && payload.dshSessionId ? String(payload.dshSessionId) : '';
     const cancelTurn = activeState.cancel;
     const startedAt = activeState.startedAt;
     activeState.workspaceDir = workspaceDir;
@@ -5407,6 +5409,7 @@ export class WebAgentHubBridge {
       }
       let recordedTriageDecision = null;
       const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
+      const scopedFollowupRunner = isSuperMasterTurn && payload.scopedFollowupRunner === true;
       const effortRank = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
       let delegatedMaxEffort = '';
       let firstDeltaAt = null;
@@ -5426,11 +5429,13 @@ export class WebAgentHubBridge {
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
+            ...(scopedFollowupRunner ? { ownerSessionId: payload.routedOwnerSessionId } : {}),
             submitDispatch: interactiveWrap?.submitDispatch,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,
-          }).filter(({ name }) => !isLeadTriageTurn || ['get_global_directory', 'get_task_status', 'append_task'].includes(name)),
+          }).filter(({ name }) => isLeadTriageTurn ? ['get_global_directory', 'get_task_status', 'append_task'].includes(name)
+            : !scopedFollowupRunner || ['dispatch_task', 'get_task_status', 'manage_task_followup', 'verify_task'].includes(name)),
           ...(isLeadTriageTurn
             ? this.buildLeadTriageToolSpecs({
               onDecision: (decision) => { recordedTriageDecision = decision; },
@@ -5514,6 +5519,7 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
+        ...(watchBatchReport ? { watchBatchReport: true } : {}),
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
         ...(isReadonlySuperMasterContext(payload) ? { readonlySuperMaster: true } : {}),
         ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
