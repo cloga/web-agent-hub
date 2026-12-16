@@ -119,6 +119,19 @@ function isBackgroundSuperMaster(payload) {
 }
 
 const HIDDEN_INTERNAL_STREAM_ROLES = new Set(['super_master_verifier', 'super_master_lead_triage']);
+const TURN_GITHUB_AUTH_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
+const TURN_COPILOT_AUTH_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证/i;
+
+function resolveTurnAuthRequired(err, message) {
+  if (err && typeof err === 'object' && err.authRequired && typeof err.authRequired === 'object') {
+    const kind = String(err.authRequired.kind || '').trim();
+    if (kind === 'copilot' || kind === 'github') return { kind };
+  }
+  const text = String(message || '');
+  if (TURN_GITHUB_AUTH_RE.test(text)) return { kind: 'github' };
+  if (TURN_COPILOT_AUTH_RE.test(text)) return { kind: 'copilot' };
+  return null;
+}
 
 function isHiddenInternalStreamTurn(payload, sessionId = '') {
   const role = String(payload?.sessionRole || '').trim();
@@ -219,6 +232,7 @@ export class WebAgentHubBridge {
     fastCloseThresholdMs = 10000,
     azureAuthController = null,
     azureAuthOptions = {},
+    copilotAuthController = null,
     githubAuthController = null,
     githubAuthOptions = {},
     githubBindings = {},
@@ -373,6 +387,7 @@ export class WebAgentHubBridge {
       ...(azureAuthOptions.homeDir ? { homeDir: azureAuthOptions.homeDir } : {}),
       ...(azureAuthOptions.fsImpl ? { fsImpl: azureAuthOptions.fsImpl } : {}),
     };
+    this.copilotAuth = copilotAuthController || null;
     this.githubPromptOptions = githubAuthOptions;
     this.githubBindings = githubBindings;
     this.inspectGitWorkspace = inspectGitWorkspaceImpl;
@@ -410,6 +425,23 @@ export class WebAgentHubBridge {
         throw Object.assign(new Error('GitHub status delivery failed.'), { httpStatus });
       },
     });
+  }
+
+  async _emitCopilotAuthStatus({ operationId, ...status }) {
+    const url = `${this.hubUrl}/api/copilot-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`;
+    let httpStatus;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await Promise.resolve().then(() => this.fetchImpl(url, {
+        method: 'POST', headers: this._authHeaders(), body: JSON.stringify(status), signal: AbortSignal.timeout(8000),
+      })).catch(() => null);
+      if (res?.ok) return;
+      httpStatus = res?.status;
+      if (res && res.status !== 408 && res.status !== 429 && !(res.status >= 500 && res.status <= 599)) {
+        break;
+      }
+      if (attempt < 2) await sleep(250 * 2 ** attempt);
+    }
+    throw Object.assign(new Error('Copilot auth status delivery failed.'), { httpStatus });
   }
 
   _authHeaders() {
@@ -550,8 +582,11 @@ export class WebAgentHubBridge {
         const { runtimeMode, autoUpdateEnabled, skillBudget } = controlPlaneResult;
         if (['http-release', 'local-checkout'].includes(runtimeMode) && typeof autoUpdateEnabled === 'boolean') {
           controlPlane = { runtimeMode, autoUpdateEnabled };
-          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade']) {
+          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin']) {
             if (typeof controlPlaneResult[key] === 'boolean') controlPlane[key] = controlPlaneResult[key];
+          }
+          if (this.copilotAuth && controlPlane.copilotAuthDeviceLogin === undefined && this.copilotAuth.isSupported?.() === true) {
+            controlPlane.copilotAuthDeviceLogin = true;
           }
           if (typeof controlPlaneResult.supervisorVersion === 'string' && /^\d+\.\d+\.\d+$/.test(controlPlaneResult.supervisorVersion)) {
             controlPlane.supervisorVersion = controlPlaneResult.supervisorVersion.slice(0, 40);
@@ -1660,6 +1695,7 @@ export class WebAgentHubBridge {
     this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
+    this.copilotAuth?.dispose?.();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -2289,6 +2325,41 @@ export class WebAgentHubBridge {
     return count;
   }
 
+  async _publishGitHubTurnAuthStatus({ sessionId, turnId, profileId, repo = '', force = false }) {
+    if (this.stopped || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || !profileId) return;
+    try {
+      const snapshot = await this.githubAuth.probe({ profileIds: [profileId], ...(force ? { force: true } : {}) });
+      if (this.stopped) return;
+      const profile = snapshot.profiles.find((item) => item.profileId === profileId);
+      if (!profile) return;
+      const probeTimedOut = profile.probeTimedOut === true;
+      const status = probeTimedOut ? 'error' : profile.status;
+      const key = `${sessionId}\0${profileId}`;
+      const previous = this._githubStatusNotifications.get(key);
+      if (!force && previous?.status === status && previous.probeTimedOut === probeTimedOut && Date.now() - previous.at < 120000) return;
+      const marker = { status, probeTimedOut, at: Date.now() };
+      this._githubStatusNotifications.set(key, marker);
+      if (this._githubStatusNotifications.size > 256) this._githubStatusNotifications.delete(this._githubStatusNotifications.keys().next().value);
+      try {
+        const res = await this.fetchImpl(`${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/status`, {
+          method: 'POST', headers: this._authHeaders(), signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({ sessionId, turnId, hostId: this.hostId, profileId, repo, status,
+            ...(profile.login ? { login: profile.login } : {}),
+            ...(probeTimedOut ? { probeTimedOut } : {}),
+            message: status === 'auth_required' ? 'GitHub profile authentication is required. Read-only conversation can continue.'
+              : status === 'error' ? 'GitHub profile could not be checked.' : 'GitHub profile authenticated.' }),
+        });
+        if (res?.status === 404) return;
+        if (!res?.ok) throw new Error('GitHub conversation status delivery failed.');
+      } catch {
+        if (this._githubStatusNotifications.get(key) === marker) this._githubStatusNotifications.delete(key);
+        this.logger.warn('[web-agent-hub] GitHub conversation status delivery failed.');
+      }
+    } catch {
+      this.logger.warn('[web-agent-hub] GitHub profile probe failed.');
+    }
+  }
+
   async _githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext) {
     if (preflightContext === null) return null;
     let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
@@ -2308,36 +2379,9 @@ export class WebAgentHubBridge {
     const expectedLogin = cached?.login || '';
     if (typeof sessionId === 'string' && sessionId && sessionId.length <= 256) {
       // Network probes and card delivery must never delay ordinary/read-only conversation.
-      void this.githubAuth.probe({ profileIds: [profileId] }).then(async (snapshot) => {
-        if (this.stopped) return;
-        const profile = snapshot.profiles.find((item) => item.profileId === profileId);
-        if (!profile) return;
-        const probeTimedOut = profile.probeTimedOut === true;
-        const status = probeTimedOut ? 'error' : profile.status;
-        const key = `${sessionId}\0${profileId}`;
-        const previous = this._githubStatusNotifications.get(key);
-        if (previous?.status === status && previous.probeTimedOut === probeTimedOut && Date.now() - previous.at < 120000) return;
-        const marker = { status, probeTimedOut, at: Date.now() };
-        this._githubStatusNotifications.set(key, marker);
-        if (this._githubStatusNotifications.size > 256) this._githubStatusNotifications.delete(this._githubStatusNotifications.keys().next().value);
-        try {
-          const res = await this.fetchImpl(`${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/status`, {
-            method: 'POST', headers: this._authHeaders(), signal: AbortSignal.timeout(8000),
-            body: JSON.stringify({ sessionId, turnId, hostId: this.hostId, profileId, repo, status,
-              ...(profile.login ? { login: profile.login } : {}),
-              ...(probeTimedOut ? { probeTimedOut } : {}),
-              message: status === 'auth_required' ? 'GitHub profile authentication is required. Read-only conversation can continue.'
-                : status === 'error' ? 'GitHub profile could not be checked.' : 'GitHub profile authenticated.' }),
-          });
-          if (res?.status === 404) return;
-          if (!res?.ok) throw new Error('GitHub conversation status delivery failed.');
-        } catch {
-          if (this._githubStatusNotifications.get(key) === marker) this._githubStatusNotifications.delete(key);
-          this.logger.warn('[web-agent-hub] GitHub conversation status delivery failed.');
-        }
-      }).catch(() => this.logger.warn('[web-agent-hub] GitHub profile probe failed.'));
+      void this._publishGitHubTurnAuthStatus({ sessionId, turnId, profileId, repo });
     }
-    return { profileId, configDir, ...(expectedLogin ? { login: expectedLogin } : {}) };
+    return { profileId, configDir, ...(repo ? { repo } : {}), ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
   async _handlePubSubMessage(frame) {
@@ -2420,6 +2464,26 @@ export class WebAgentHubBridge {
         }
       }
       return;
+    }
+
+    if (env.type === 'copilot.auth_start' || env.type === 'copilot.auth_cancel') {
+      if (!fromHub || !serverFrame) return;
+      const request = env.payload;
+      if (!request || request.hostId !== this.hostId || (env.hostId && env.hostId !== this.hostId)) {
+        throw new Error('Copilot auth command host mismatch.');
+      }
+      if (env.type === 'copilot.auth_cancel') return this.copilotAuth?.cancel?.(request);
+      if (!this.copilotAuth || !this.copilotAuth.isSupported?.()) {
+        if (typeof request.operationId === 'string' && request.operationId.trim()) {
+          await this._emitCopilotAuthStatus({
+            operationId: request.operationId.trim(),
+            status: 'failed',
+            error: this.adapterType === 'dsh' ? 'unsupported_adapter' : 'cli_unavailable',
+          }).catch(() => {});
+        }
+        return;
+      }
+      return this.copilotAuth.startDeviceCodeLogin(request);
     }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
@@ -5285,7 +5349,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
-    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null,
     deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
@@ -5298,6 +5362,9 @@ export class WebAgentHubBridge {
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
     const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
+    const safeAuthRequired = authRequired && (authRequired.kind === 'copilot' || authRequired.kind === 'github')
+      ? { kind: authRequired.kind }
+      : null;
     await this._persistMessageWithRetry(sessionId, {
       ...mainWorkOrderReceiptFields(deliveryBinding, turnId),
       turnId,
@@ -5310,6 +5377,7 @@ export class WebAgentHubBridge {
       deliveryBinding,
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
+      ...(safeAuthRequired ? { authRequired: safeAuthRequired } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -5728,6 +5796,7 @@ export class WebAgentHubBridge {
           : (prReadyTool ? [prReadyTool] : []));
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
+      activeState.githubRepo = githubContext?.repo || '';
       const githubConfigDir = githubContext?.profileId !== 'default' ? githubContext?.configDir : '';
       const azureConfigDir = payload.azureContext
         ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
@@ -6044,12 +6113,23 @@ export class WebAgentHubBridge {
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
+      const authRequired = resolveTurnAuthRequired(err, msg);
+      if (authRequired && activeState.githubProfileId && activeState.githubProfileId !== 'default') {
+        void this._publishGitHubTurnAuthStatus({
+          sessionId,
+          turnId,
+          profileId: activeState.githubProfileId,
+          repo: activeState.githubRepo || '',
+          force: true,
+        });
+      }
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         timedOut,
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
@@ -6064,6 +6144,7 @@ export class WebAgentHubBridge {
           steeredTurnIds,
           failurePhase,
           zeroSideEffect,
+          authRequired,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
           deliveryBinding,

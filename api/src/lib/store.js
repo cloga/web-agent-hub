@@ -7,6 +7,7 @@ const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
+const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { HOST_ONLINE_TTL_MS, normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
@@ -225,6 +226,8 @@ function messageExecutionMeta(message) {
     ? message.executionMode.trim().slice(0, 24) : '';
   const steeredTurnIds = Array.isArray(message.steeredTurnIds)
     ? [...new Set(message.steeredTurnIds.slice(0, 10).map(sanitizeId).filter(Boolean))] : [];
+  const authRequired = message.authRequired && (message.authRequired.kind === 'copilot' || message.authRequired.kind === 'github')
+    ? { kind: message.authRequired.kind } : null;
   return {
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
@@ -232,6 +235,7 @@ function messageExecutionMeta(message) {
     ...(typeof message.timedOut === 'boolean' ? { timedOut: message.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
+    ...(authRequired ? { authRequired } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(interruption ? { interruption } : {}),
     ...(executionMode ? { executionMode } : {}),
@@ -1242,6 +1246,7 @@ class MemoryStore {
     this.azureOperations = new Map();
     this.githubConfigs = new Map();
     this.githubOperations = new Map();
+    this.copilotAuthOperations = new Map();
     this.githubStatus = new Map();
     this.pendingTurns = new Map();
     this.queueOutboxes = new Map();
@@ -1891,6 +1896,11 @@ class MemoryStore {
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
   updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
 
+  createCopilotAuthOperation(record) { return copilotAuthOperations.createCopilotAuthOperation(this, record); }
+  getCopilotAuthOperation(id) { return copilotAuthOperations.getCopilotAuthOperation(this, id); }
+  getActiveCopilotAuthOperation(hostId) { return copilotAuthOperations.getActiveCopilotAuthOperation(this, hostId); }
+  updateCopilotAuthOperation(id, mutate) { return copilotAuthOperations.updateCopilotAuthOperation(this, id, mutate); }
+
   createAzureOperation(record) { return azureOperations.createAzureOperation(this, record); }
   getAzureOperation(id) { return azureOperations.getAzureOperation(this, id); }
   updateAzureOperation(id, mutate) { return azureOperations.updateAzureOperation(this, id, mutate); }
@@ -2036,6 +2046,7 @@ class MemoryStore {
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
       ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
       ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
+      ...(message.senderHostId ? { senderHostId: sanitizeId(message.senderHostId) } : {}),
       ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
       ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
@@ -4176,6 +4187,11 @@ class AzureStorageStore {
   finishGithubStatus(...args) { return githubOperations.finishGithubStatus(this, ...args); }
   updateGithubProfile(...args) { return githubOperations.updateGithubProfile(this, ...args); }
 
+  createCopilotAuthOperation(record) { return copilotAuthOperations.createCopilotAuthOperation(this, record); }
+  getCopilotAuthOperation(id) { return copilotAuthOperations.getCopilotAuthOperation(this, id); }
+  getActiveCopilotAuthOperation(hostId) { return copilotAuthOperations.getActiveCopilotAuthOperation(this, hostId); }
+  updateCopilotAuthOperation(id, mutate) { return copilotAuthOperations.updateCopilotAuthOperation(this, id, mutate); }
+
   async getGithubConfig(memberId) {
     await this._ensureInit();
     const mid = sanitizeId(memberId);
@@ -4453,6 +4469,7 @@ class AzureStorageStore {
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
       ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
       ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
+      ...(message.senderHostId ? { senderHostId: sanitizeId(message.senderHostId) } : {}),
       ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
       ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),

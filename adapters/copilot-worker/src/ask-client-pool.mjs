@@ -36,7 +36,7 @@ export function createAskClientPool({ destroy, idleMs = 300_000, max = 3 }) {
             client: entry.client,
             reused: Boolean(matching),
             async release(healthy) {
-              if (!healthy || stopped) return retire(entry);
+              if (!healthy || stopped || entry.invalidateOnRelease) return retire(entry);
               entry.busy = false;
               entry.timer = setTimeout(() => { void retire(entry); }, idleMs);
               entry.timer.unref();
@@ -58,6 +58,15 @@ export function createAskClientPool({ destroy, idleMs = 300_000, max = 3 }) {
           }
         }
       }
+    },
+    async invalidateIdle() {
+      const idle = [];
+      for (const entry of entries) {
+        if (entry.closing) continue;
+        if (entry.busy) entry.invalidateOnRelease = true;
+        else idle.push(entry);
+      }
+      await Promise.all(idle.map(retire));
     },
     async stop() {
       stopped = true;

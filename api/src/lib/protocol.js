@@ -56,6 +56,8 @@ const EVENT_TYPES = Object.freeze({
   GITHUB_AUTH_CANCEL: 'github.auth_cancel',
   GITHUB_AUTH_ACTION: 'github.auth_action',
   GITHUB_AUTH_STATUS: 'github.auth_status',
+  COPILOT_AUTH_START: 'copilot.auth_start',
+  COPILOT_AUTH_CANCEL: 'copilot.auth_cancel',
 });
 
 const ROLES = Object.freeze({

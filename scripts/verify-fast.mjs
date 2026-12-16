@@ -67,6 +67,7 @@ const webAndGuardrailPaths = new Set([
 ]);
 const browserAuthPaths = new Set([
   'web/github-auth.js',
+  'web/copilot-auth.js',
   'web/mcp-settings.js',
   'scripts/test/github-auth-ui.test.mjs',
 ]);

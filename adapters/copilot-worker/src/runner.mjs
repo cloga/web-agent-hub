@@ -91,7 +91,8 @@ function configuredTurnTimeoutMs() {
   return value;
 }
 
-const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized/i;
+const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|unauthorized/i;
+const GITHUB_AUTH_ERROR_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
 const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
@@ -292,7 +293,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
 }
 
 export function isCopilotAuthError(message) {
-  return COPILOT_AUTH_ERROR_RE.test(String(message || ''));
+  const text = String(message || '');
+  if (GITHUB_AUTH_ERROR_RE.test(text)) return false;
+  return COPILOT_AUTH_ERROR_RE.test(text);
 }
 
 export function isCopilotRuntimeBin(copilotBin = '') {
@@ -303,8 +306,10 @@ export function formatCopilotError(rawMessage, copilotBin = 'copilot') {
   const cleaned = sanitizeRelayText(rawMessage, 400);
   if (isCopilotAuthError(cleaned)) {
     const bin = String(copilotBin || 'copilot').trim() || 'copilot';
-    const loginCmd = bin === 'copilot' ? 'copilot login' : `& "${bin}" login`;
-    return `Copilot CLI 尚未登录认证（${cleaned}）。请在宿主机终端执行一次：${loginCmd}，完成 GitHub OAuth 授权后直接重试对话即可。`;
+    const loginCmd = bin === 'copilot' || isCopilotRuntimeBin(bin)
+      ? 'copilot login --device-code'
+      : `& "${bin}" login`;
+    return `Copilot CLI 尚未登录认证（${cleaned}）。请直接在对话中点击「登录 Copilot」，或在宿主机终端执行一次：${loginCmd}，完成 GitHub OAuth 授权后直接重试对话即可。`;
   }
   if (COPILOT_UNSUPPORTED_ACP_RE.test(cleaned)) {
     const bin = String(copilotBin || 'copilot-runtime').trim() || 'copilot-runtime';
@@ -383,6 +388,7 @@ export function checkCopilotCliAuth({
 }
 
 const SECRET_ENV_VAR_LIST = [
+  'COPILOT_GITHUB_TOKEN',
   'COPILOT_HUB_HOST_TOKEN',
   'DSH_HUB_HOST_TOKEN',
   'WEB_AGENT_HUB_HOST_TOKEN',
@@ -1074,6 +1080,80 @@ export function resolveLatestCopilotBin({
     }
   }
   return 'copilot';
+}
+
+export function resolveCopilotLoginBin({
+  explicitBin = '',
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  readdirSync = fs.readdirSync,
+  existsSync = fs.existsSync,
+  statSync = fs.statSync,
+  accessSync = fs.accessSync,
+} = {}) {
+  const win = platform === 'win32';
+  const paths = win ? path.win32 : path;
+  const usable = (file) => {
+    try {
+      if (!statSync(file).isFile()) return false;
+      accessSync(file, win ? fs.constants.F_OK : fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const direct = String(explicitBin || '').trim();
+  if (direct && !isCopilotRuntimeBin(direct) && (paths.isAbsolute(direct) ? usable(direct) : true)) {
+    if (paths.isAbsolute(direct)) return direct;
+  }
+  const fromEnv = env && env.COPILOT_CLI_BIN ? String(env.COPILOT_CLI_BIN).trim() : '';
+  if (fromEnv && !isCopilotRuntimeBin(fromEnv) && paths.isAbsolute(fromEnv) && usable(fromEnv)) {
+    return fromEnv;
+  }
+
+  if (win) {
+    const localAppData = (env && env.LOCALAPPDATA)
+      || (env && env.USERPROFILE ? path.join(env.USERPROFILE, 'AppData', 'Local') : '')
+      || (env === process.env && homeDir ? path.join(homeDir, 'AppData', 'Local') : '');
+    if (localAppData) {
+      const cliRoot = path.join(localAppData, 'copilot-sdk', 'cli');
+      let entries = [];
+      try {
+        entries = readdirSync(cliRoot);
+      } catch {
+        entries = [];
+      }
+      const candidates = [];
+      for (const entry of entries) {
+        const name = typeof entry === 'string' ? entry : (entry && entry.name ? String(entry.name) : '');
+        const parsed = parseCopilotVersion(name);
+        if (!parsed) continue;
+        const exePath = path.join(cliRoot, name, 'copilot.exe');
+        try {
+          if (existsSync(exePath)) candidates.push({ ...parsed, exePath });
+        } catch {}
+      }
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => compareCopilotVersion(b, a));
+        return candidates[0].exePath;
+      }
+    }
+  }
+
+  const pathKey = Object.keys(env || {}).find((key) => key.toLowerCase() === 'path');
+  const dirs = String((pathKey && env[pathKey]) || '')
+    .split(win ? ';' : ':')
+    .filter(Boolean)
+    .map((dir) => dir.replace(/^"|"$/g, ''));
+  const names = win ? ['copilot.exe', 'copilot.cmd', 'copilot'] : ['copilot'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = paths.resolve(dir, name);
+      if (!isCopilotRuntimeBin(candidate) && usable(candidate)) return candidate;
+    }
+  }
+  return '';
 }
 
 export function createCopilotRunner({
@@ -3036,6 +3116,10 @@ export function createCopilotRunner({
           const snap = error.telemetry;
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
           const authFailure = isCopilotAuthError(error.message || '');
+          if (authFailure) {
+            healthy = false;
+            error.authRequired = { kind: 'copilot' };
+          }
           const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
           const isPreStartZeroSideEffect = !enteredSendAndWait
             && (!snap || Number(snap.toolCalls || 0) === 0)
@@ -3167,6 +3251,12 @@ export function createCopilotRunner({
     disposeMcpSessions() {
       return mcpController.disposeAll();
     },
+    async invalidateAuthCache() {
+      await Promise.all([
+        askPool.invalidateIdle().catch(() => {}),
+        turnPool.invalidateIdle().catch(() => {}),
+      ]);
+    },
     drainIdle() {
       return Promise.all([turnPool.drainIdle(), mcpController.disposeAll()]);
     },
@@ -3259,6 +3349,9 @@ export function createCopilotRunner({
             throw nativeFailure(formatCopilotError(msg, copilotBin));
           }
           if (isCopilotAuthError(msg)) {
+            void askPool.invalidateIdle().catch(() => {});
+            void turnPool.invalidateIdle().catch(() => {});
+            err.authRequired = { kind: 'copilot' };
             err.message = formatCopilotError(msg, copilotBin);
             throw err;
           }
@@ -3287,7 +3380,14 @@ export function createCopilotRunner({
         }
       }
       if (engine === 'cli') {
-        return attachModel(await runViaCli(effectiveCtx));
+        try {
+          return attachModel(await runViaCli(effectiveCtx));
+        } catch (cliErr) {
+          if (cliErr && isCopilotAuthError(cliErr.message || '')) {
+            cliErr.authRequired = { kind: 'copilot' };
+          }
+          throw cliErr;
+        }
       }
       if (isCopilotRuntimeBin(copilotBin)) {
         throw new Error(
@@ -3297,7 +3397,14 @@ export function createCopilotRunner({
           ),
         );
       }
-      return attachModel(await runViaAcp(effectiveCtx));
+      try {
+        return attachModel(await runViaAcp(effectiveCtx));
+      } catch (acpErr) {
+        if (acpErr && isCopilotAuthError(acpErr.message || '')) {
+          acpErr.authRequired = { kind: 'copilot' };
+        }
+        throw acpErr;
+      }
     },
   };
 }
