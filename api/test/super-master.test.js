@@ -4256,7 +4256,7 @@ async function chatPreferenceFixture(t) {
 }
 
 test('chat preferences round-trip per session without changing legacy DSH or Copilot turn envelopes', async (t) => {
-  const { store, req, update, sent } = await chatPreferenceFixture(t);
+  const { store, create, req, update, sent } = await chatPreferenceFixture(t);
   const policy = await store.saveSuperMasterPolicy('owner', { reasoningEffort: 'xhigh', localEditPolicy: 'orchestrate_only' });
   const pinned = { mode: 'pinned', id: 'OtherProvider/SameModel' };
   const adaptive = { mode: 'adaptive' };
@@ -4278,11 +4278,19 @@ test('chat preferences round-trip per session without changing legacy DSH or Cop
   assert.equal((await handleSubmitTurn(req('sm', { prompt: 'Check the legacy Super Master path' }))).status, 202);
   const turns = sent.filter((event) => event.type === 'turn.start');
   assert.equal(turns.length, 2);
+  assert.equal(turns[0].payload.foregroundInteractive, true);
+  assert.equal(turns[0].payload.turnProfile, undefined);
+  assert.equal(turns[1].payload.turnProfile, 'super_master_interactive');
   assert.deepEqual(turns.map((event) => [event.hostId, event.payload.model, event.payload.reasoningEffort]), [
     ['desktop', undefined, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
   ]);
   assert.equal(turns[1].payload.executionMode, 'readonly');
   assert.ok(turns.every((event) => !Object.hasOwn(event.payload, 'chatPreferences')));
+  await create('native-direct', { hostId: 'worker', dshSessionId: 'native-sid-1' });
+  assert.equal((await handleSubmitTurn(req('native-direct', { prompt: 'Check native direct interactive flag' }))).status, 202);
+  const nativeTurn = sent.filter((event) => event.type === 'turn.start').at(-1);
+  assert.equal(nativeTurn.payload.foregroundInteractive, true);
+  assert.equal(nativeTurn.payload.turnProfile, undefined);
 });
 
 test('chat preferences merge disjoint concurrent edits and reject stale edits atomically', async (t) => {

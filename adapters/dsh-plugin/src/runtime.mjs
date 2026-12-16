@@ -1348,6 +1348,7 @@ export function startRuntime(ctx, opts = {}) {
     staleToolIdleMs: 20 * 60_000,
     version: effectiveVersion,
     maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
+    maxInteractiveOverflowSlots: env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS,
     maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,
     workspacesMap,
     workspacesBaseRoot,

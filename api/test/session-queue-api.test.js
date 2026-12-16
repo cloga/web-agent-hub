@@ -80,7 +80,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal((await send({ prompt: 'Ordinary', turnProfile: 'super_master_interactive', superMasterNativeAutopilot: true })).status, 202);
     assert.equal(starts().at(-1).payload.turnProfile, undefined);
     assert.equal(starts().at(-1).payload.superMasterNativeAutopilot, undefined);
-    assert.match(destinations.get(starts().at(-1)), /\/groups\/host%3Ahome-pc\/:send$/);
+    assert.equal(starts().at(-1).payload.foregroundInteractive, true);
+    assert.match(destinations.get(starts().at(-1)), /\/users\/host%3Ahome-pc\/:send$/);
     assert.equal((await finish(starts().at(-1))).status, 201);
 
     await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });

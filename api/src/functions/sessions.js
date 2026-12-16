@@ -274,7 +274,9 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   }
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
-    : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });
+    : (envelope.payload?.restartReplayEligible || envelope.payload?.foregroundInteractive)
+      ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })
+      : sendToGroup({ group: hostGroup(safeHostId), message: envelope, authorizeTransport });
   if (authorizeTransport) return delivery;
   return delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
 }
@@ -3342,6 +3344,9 @@ async function submitDirectTurn({
       dshSessionId: session.dshSessionId || undefined,
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
+      ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
+        && !session.hidden && !session.sessionRole && isInteractiveHumanSession(session)
+        ? { foregroundInteractive: true } : {}),
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
