@@ -1524,9 +1524,10 @@ function buildCollabRunSummary(run) {
     const attempt = run.sourceAttempts?.find((a) => a.hostId === r.hostId);
     if (!run.askWaitMode && !attempt) return {};
     const terminal = attempt?.terminal;
+    const startedMs = (attempt || r.stages)?.startedMs;
     return {
       executionState: terminal ? 'confirmed_stopped'
-        : attempt?.startedMs !== undefined && r.status === 'pending' && Date.now() < Date.parse(run.deadlineAt)
+        : startedMs !== undefined && r.status === 'pending' && Date.now() < Date.parse(run.deadlineAt)
           ? 'still_running' : 'unknown',
       ...(terminal ? { terminalOutcome: terminal.outcome } : {}),
       ...(run.askWaitMode ? { stages: {

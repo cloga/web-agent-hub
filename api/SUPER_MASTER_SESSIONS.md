@@ -64,7 +64,18 @@ Use `read_session_reference` with `roomId` set to the current Super Master phase
 and `refSessionId` to its `previousSessionId`. Follow `nextBeforeCursor` using
 `before` for older messages; use `messageId` with successive `nextOffset` values
 as `offset` to retrieve full text. Only same-member archived ancestors are
-readable; host requests also have to match the current turn and assigned host.
+readable as previous Super Master phases. For a same-member chat link
+`/?session=...&msg=...`, use its `session` as `refSessionId` and `msg` as
+`messageId`, keeping `roomId` set to the current Super Master phase. This
+read-only lookup still enforces the reference session ACL. Host requests must
+match the current turn and assigned host; Group tools keep their separate ACL.
+
+For `ask_agents`, a bounded source without a workspace claim reports receipt
+when the adapter accepts the request and start when the native runner confirms
+the turn. Only a confirmed start on a pending source counts as a foreground
+handoff. Use the same receipt to retrieve an answer stored later; the foreground
+wait does not cancel the source or extend its execution deadline. Older
+adapters can still return answers but do not supply these workspace-free ACKs.
 
 ## History windows
 

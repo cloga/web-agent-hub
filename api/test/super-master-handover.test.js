@@ -256,6 +256,51 @@ test('previous-phase tool pages original UTF-8 text and rejects sibling, foreign
   assert.equal((await get(query)).status, 403);
 });
 
+test('Super Master reads same-owner direct message links without falling back to Group ACLs', async (t) => {
+  const { store, headers, submit } = await fixture(t);
+  for (const [sessionId, memberId, kind] of [
+    ['direct', 'owner', 'direct'], ['foreign', 'other', 'direct'], ['group', 'owner', 'room'],
+  ]) {
+    await store.createSession({ sessionId, memberId, kind, hostId: 'b', participants: ['a', 'b'] });
+    await store.appendMessage(sessionId, msg('linked', 'assistant', `Reply from ${sessionId}`));
+  }
+  await store.appendMessage('direct', { ...msg('hidden', 'assistant', 'Internal'), hidden: true });
+  const { jsonBody: { message } } = await submit('Read this: /?session=direct&msg=linked');
+  const host = { authorization: 'Bearer host-token', 'x-hub-host-id': 'a' };
+  const scope = { superMasterSessionId: 'sm', sourceMessageId: message.messageId };
+  const get = (query, actor = host, sessionId = 'sm') => handleReadPeerReferences({
+    params: { sessionId }, query: { ...scope, ...query }, headers: actor,
+  });
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    _hubApiRequest: async (method, path) => {
+      assert.equal(method, 'GET');
+      const url = new URL(path, 'https://hub.example.test');
+      const { status, jsonBody } = await handleReadPeerReferences({
+        params: { sessionId: url.pathname.split('/').at(-2) }, query: url.searchParams, headers: host,
+      });
+      return { ok: status < 400, httpStatus: status, data: jsonBody };
+    },
+  });
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 'sm', sourceMessageId: message.messageId })
+    .find((spec) => spec.name === 'read_session_reference');
+  const page = await tool.execute({ refSessionId: 'direct', messageId: 'linked' });
+  assert.equal(page.httpStatus, 200);
+  assert.equal(page.mode, 'message_page');
+  assert.equal(page.content, 'Reply from direct');
+  const list = await get({ refSessionId: 'direct' }, headers);
+  assert.equal(list.status, 200);
+  assert.equal(list.headers['Cache-Control'], 'no-store');
+  assert.equal(list.jsonBody.mode, 'messages_index');
+  assert.deepEqual(list.jsonBody.messages.map((item) => item.messageId), ['linked']);
+  for (const actor of [host, headers]) {
+    assert.equal((await get({ refSessionId: 'foreign', messageId: 'linked' }, actor)).status, 403);
+    assert.equal((await get({ refSessionId: 'direct', messageId: 'linked' }, actor, 'group')).status, 403);
+  }
+  assert.equal((await get({ refSessionId: 'direct', sourceMessageId: 'forged' })).status, 403);
+  assert.equal((await get({ refSessionId: 'direct', messageId: 'hidden' })).status, 404);
+});
+
 test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
   const { store, submit, switchHost, reply } = await fixture(t);
   await switchHost('b');

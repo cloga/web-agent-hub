@@ -2292,6 +2292,7 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   };
   const fast = await claim(dispatched.find((e) => e.hostId === 'fast'));
   const slow = await claim(dispatched.find((e) => e.hostId === 'slow'));
+  assert.equal((await reply(runId, 'slow', { kind: 'ask.started' })).status, 409);
   assert.equal((await reply(runId, 'fast', {
     kind: 'answer.receipt', observation: { result: 'request_timeout' },
   })).status, 409, 'a bound source cannot report without the original witness');
@@ -2355,6 +2356,104 @@ test('bounded ask returns the fast source at 25 seconds and keeps the original a
   t.mock.timers.tick(1000);
   assert.equal((await reply(runId, 'slow', { attempt: slow, answer: 'Replay' })).status, 409);
   assert.equal((await nextTool.execute({ receiptRunId: runId })).run.results[1].stages.firstReplyMs, 65000);
+});
+
+test('fast workspace-free asks persist host ACKs and confirm handoff before late answers', async (t) => {
+  const { store, cookie, session, reply } = await createAskFixture(t, ['sm', 'copilot', 'dsh']);
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const sources = new Map();
+  const deliveries = [];
+  let lostAck = false;
+  for (const [hostId, adapterType] of [['copilot', 'copilot-cli'], ['dsh', 'dsh']]) {
+    const begin = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    await store.upsertHost({ hostId, adapterType, version: '0.9.0', startedAt: new Date().toISOString() });
+    const bridge = new WebAgentHubBridge({ hostId, adapterType, logger: { warn() {}, info() {} },
+      runner: { askAttemptEvidence: true, runTurn: async ({ askLifecycle, executionMode }) => {
+        assert.equal(executionMode, 'readonly');
+        askLifecycle?.submitted();
+        await begin.promise;
+        askLifecycle?.started();
+        await finish.promise;
+        askLifecycle?.terminal('completed');
+        return { text: `${hostId} evidence` };
+      } },
+    });
+    bridge._githubContextForTurn = async () => null;
+    bridge._hubApiRequest = async (_method, path, body) => {
+      const { status, jsonBody } = await reply(path.split('/').at(-2), hostId, body);
+      if (hostId === 'copilot' && body.kind === 'ask.received' && !lostAck) {
+        assert.equal(status, 200);
+        lostAck = true;
+        return { ok: false, httpStatus: 0 };
+      }
+      assert.equal(status, 200, jsonBody.code);
+      return { ok: true, httpStatus: status, data: jsonBody };
+    };
+    sources.set(hostId, { begin, finish, bridge });
+  }
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const event = JSON.parse(options.body);
+    if (event.type === 'super_master.ask_bounded') {
+      assert.equal(event.payload.attempt, undefined);
+      deliveries.push(sources.get(event.hostId).bridge.handleEnvelope(event, { fromHub: true }));
+    }
+    return { ok: true, status: 202 };
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    _hubApiRequest: async (method, path, body) => {
+      const url = new URL(path, 'https://hub.example.test');
+      const req = makeReq({ url: url.href, body, headers: { cookie },
+        params: { runId: url.pathname.split('/').at(-1) } });
+      const { status, jsonBody } = await (method === 'POST' ? handleSuperMasterAsk(req, console, true) : handleSuperMasterRunGet(req));
+      return { ok: status < 400, httpStatus: status, code: jsonBody.code, data: jsonBody };
+    },
+  });
+  const sourceMessageId = (await store.listMessages(session.sessionId, 10))[0].messageId;
+  const scope = { superMasterSessionId: session.sessionId, sourceMessageId,
+    targets: [...sources.keys()], question: 'Status without a workspace' };
+  const tick = async (ms) => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  const started = Date.now();
+  const pending = bridge.askAgents(scope);
+  await new Promise(setImmediate);
+  assert.equal(deliveries.length, 2);
+  for (let i = 0; i < 12; i++) await tick(2000);
+  await tick(100);
+  sources.get('copilot').begin.resolve();
+  await new Promise(setImmediate);
+  await tick(150);
+  await tick(750);
+  const foreground = await pending;
+  assert.equal(Date.now() - started, 25000);
+  assert.equal(foreground.ok, true);
+  assert.equal(foreground.waitOutcome, 'handoff_confirmed');
+  assert.equal(foreground.pending, true);
+  assert.equal(lostAck, true);
+  const [copilot, dsh] = foreground.run.results;
+  assert.equal(copilot.executionState, 'still_running');
+  assert.equal(copilot.stages.receivedMs, 0);
+  assert.equal(copilot.stages.startedMs, 24100);
+  assert.equal(dsh.executionState, 'unknown', 'receipt alone does not establish execution');
+  assert.equal(dsh.stages.receivedMs, 0);
+  assert.equal(dsh.stages.startedMs, undefined);
+  assert.equal((await reply(foreground.runId, 'sm', { kind: 'ask.started' })).status, 403);
+  assert.equal((await reply(foreground.runId, 'copilot', { kind: 'ask.started' })).status, 200);
+  await tick(3000);
+  sources.get('dsh').begin.resolve();
+  await new Promise(setImmediate);
+  for (const source of sources.values()) source.finish.resolve();
+  await Promise.all(deliveries);
+  const final = await bridge.askAgents({ ...scope, receiptRunId: foreground.runId });
+  assert.equal(final.pending, false);
+  assert.equal(final.run.status, 'completed');
+  assert.deepEqual(final.run.results.map((r) => [r.answer, r.stages.receivedMs, r.stages.startedMs]), [
+    ['copilot evidence', 0, 24100], ['dsh evidence', 0, 28000],
+  ]);
+  const telemetry = await handleSuperMasterAskTelemetry(makeReq({ headers: { cookie },
+    url: `https://hub.example.test/api/super-master/ask-telemetry?runId=${foreground.runId}` }));
+  assert.equal(telemetry.jsonBody.timing.receivedMs.observed, 2);
+  assert.equal(telemetry.jsonBody.timing.startedMs.observed, 2);
 });
 
 test('bounded ask storage atomically fences overlapping Azure reservations and releases only resolved sources', async () => {
