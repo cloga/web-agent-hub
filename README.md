@@ -450,6 +450,14 @@ Primary and appended code turns carry the work-order ID and unified strategy
 when negotiated. For `hub_unified_premerge` code delivery, Copilot SDK and DSH
 expose `submit_pr_ready` for the current turn. Supply `prNumber`, `headSha`,
 `riskTier` and `passedChecks` (names observed successful on that head).
+Set `requiresHumanApproval: false` for ordinary autopilot L1/L2 changes with no
+protected paths or rules and no human policy guard. A `true` claim must include
+an `approvalReason` of at most 500 characters that names the protected path,
+policy guard, or concrete human-only action and affected resource or decision.
+Use the same fields in the JSON fallback. The Hub independently checks the PR
+diff and base approval policy, ignores ungrounded L1/L2 claims, and records the
+trigger for any required human approval. Unverifiable files or policy cannot
+clear that gate.
 The bridge derives the URL from the bound repository and stages structured
 `deliveryEvidence` for the successful terminal receipt. A plain-text summary
 is sufficient. Staging is not delivery, approval or permission to merge.

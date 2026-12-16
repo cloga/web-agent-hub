@@ -3,6 +3,7 @@
 const { normalizeRepo } = require('./githubAuth');
 const { parseLiveE2e } = require('./liveE2e');
 const { deliveryAppends } = require('./workOrders');
+const { normalizeApprovalReason } = require('./premergeApproval');
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
@@ -241,13 +242,16 @@ function normalizeEvidence(value, boundRepo, contract) {
 
   const runs = Array.isArray(value.checkRuns) ? value.checkRuns : Array.isArray(value.checks) ? value.checks : [];
   const riskTier = text(value.riskTier).toUpperCase();
+  const approvalReason = normalizeApprovalReason(value.approvalReason);
   const declaration = parseLiveE2e(value);
   if (declaration === null) return null;
   return {
     state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha,
     ...(declaration ? { live_e2e: declaration } : {}),
     ...(['L1', 'L2', 'L3'].includes(riskTier) ? { riskTier } : {}),
-    ...(value.requiresHumanApproval === true || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
+    ...(riskTier === 'L3' ? { requiresHumanApproval: true }
+      : typeof value.requiresHumanApproval === 'boolean' ? { requiresHumanApproval: value.requiresHumanApproval } : {}),
+    ...(approvalReason ? { approvalReason } : {}),
     ...outcomes,
     requiredChecks: Array.isArray(value.requiredChecks) ? value.requiredChecks.map(text).filter(Boolean) : [],
     checkRuns: runs.filter(isObject).map((check) => ({
@@ -299,16 +303,19 @@ function combineEvidence(candidates, binding) {
   let testsPassed;
   let riskTier;
   let liveE2e;
+  let approvalReason;
   for (const candidate of candidates) {
     if (liveE2e && candidate.live_e2e && liveE2e.track !== candidate.live_e2e.track) return null;
     liveE2e ??= candidate.live_e2e;
     const passed = candidate.tests?.passed;
     if ((ciStatus !== undefined && candidate.ciStatus !== undefined && candidate.ciStatus !== ciStatus)
       || (testsPassed !== undefined && passed !== undefined && passed !== testsPassed)
-      || (riskTier !== undefined && candidate.riskTier !== undefined && candidate.riskTier !== riskTier)) return null;
+      || (riskTier !== undefined && candidate.riskTier !== undefined && candidate.riskTier !== riskTier)
+      || (approvalReason && candidate.approvalReason && approvalReason !== candidate.approvalReason)) return null;
     ciStatus ??= candidate.ciStatus;
     testsPassed ??= passed;
     riskTier ??= candidate.riskTier;
+    approvalReason ??= candidate.approvalReason;
     for (const check of candidate.checkRuns) {
       const name = check.name.toLowerCase();
       if (check.headSha !== first.headSha || !required.has(name)) continue;
@@ -323,6 +330,7 @@ function combineEvidence(candidates, binding) {
     ...(ciStatus !== undefined ? { ciStatus } : {}),
     ...(testsPassed !== undefined ? { tests: { passed: testsPassed } } : {}),
     ...(riskTier !== undefined ? { riskTier } : {}),
+    ...(approvalReason ? { approvalReason } : {}),
     ...(candidates.some((candidate) => candidate.requiresHumanApproval) ? { requiresHumanApproval: true } : {}),
   };
 }

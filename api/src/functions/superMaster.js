@@ -486,6 +486,7 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     humanApprovedAt: wo.humanApprovedAt || '', approvalNote: wo.approvalNote || '',
     approvedHeadSha: wo.approvedHeadSha || '', headSha: wo.headSha || '',
     pendingHumanApproval: wo.pendingHumanApproval === true,
+    ...(wo.approvalTrigger ? { approvalTrigger: wo.approvalTrigger } : {}),
     humanDecisionVersion: wo.humanDecisionVersion || 0,
     escalationMeta: wo.escalationMeta || null,
     verificationEvidence: wo.verificationEvidence || '',

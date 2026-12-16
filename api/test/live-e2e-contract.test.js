@@ -129,6 +129,7 @@ test('only a bound confirmed merge writes merged; callback live claims do not ad
     mergeState: { ...binding, hostId: 'host', requestId, prUrl: delivery.prUrl, riskTier: 'L1',
       status: 'merging', dispatchedAt: at, reviewerVerified: true, reviewedHeadSha: headSha },
     verificationPrecheck: check(deliveryEvidence, { ...binding, status: 'passed', runId: 8,
+      approvalPolicy: { status: 'verified', matchedPaths: [] },
       checkRuns: PREMERGE_REQUIRED_CHECKS.map(name => ({ name, headSha, status: 'completed', conclusion: 'success' })) }) });
   const args = { store, roomId: 'r', workOrderId: 'w', hostId: 'host', body: { ok: true, merged: true, expectedHeadSha: headSha,
     requestId, mergeCommitSha: baseSha, liveVerified: true, stage: 'live_verified', deployedCommit: baseSha, checkedAt: '2026-12-15T00:00:00Z' } };

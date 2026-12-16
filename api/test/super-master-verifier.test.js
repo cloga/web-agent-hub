@@ -9,6 +9,7 @@ const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -269,6 +270,7 @@ test('isolated verification dispatches merge as a server frame and the bridge re
     const verificationPrecheck = verifier.runStage1DeterministicPrecheck({ ...latest, ...patch }, {
       githubVerification: {
         repo: deliveryEvidence.repo, prNumber: deliveryEvidence.prNumber, headSha: SHA, status: 'passed', runId: 1,
+        approvalPolicy: { status: 'verified', matchedPaths: [] },
         checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha: SHA, status: 'completed', conclusion: 'success' })),
       },
     });
@@ -5161,6 +5163,96 @@ test('a slow GitHub failure cannot reset a newer active base retry', async (t) =
   assert.equal(f.dispatched.length, 1);
 });
 
+test('unified premerge records the exact approval trigger or clears an ungrounded flag', async (t) => {
+  const policyPath = 'config/human-approval-paths.json';
+  const policy = structuredClone(require('../../config/human-approval-paths.json'));
+  policy.groups.owner_protected.prefixes.push('ops/deploy/');
+  const reason = 'Provision an additional paid Azure database for production.';
+  const ordinary = [{ filename: 'api/src/lib/ordinary.js', status: 'modified' }];
+  for (const [label, files, claimed, approvalReason, source, paths] of [
+    ['ordinary L2', ordinary, true, '/spec approval required', null, []],
+    ['protected rename origin', [{ filename: 'docs/old-policy.md', previous_filename: policyPath, status: 'renamed' }],
+      false, '', 'protected_path', [policyPath]],
+    ['owner-protected prefix', [{ filename: 'ops/deploy/task.yml', status: 'added' }],
+      false, '', 'protected_path', ['ops/deploy/task.yml']],
+    ['workflow keyword', [{ filename: '.github/workflows/test.yml', status: 'modified', additions: 1, deletions: 1,
+      patch: '@@ -1 +1 @@\n-permissions: read-all\n+permissions: write-all' }],
+    false, '', 'protected_path', ['.github/workflows/test.yml']],
+    ['workflow rename with unchanged contents', [{ filename: '.github/workflows/test.yml', previous_filename: 'fixtures/test.yml',
+      status: 'renamed', additions: 0, sha: NEXT_SHA }], false, '', 'protected_path', ['.github/workflows/test.yml']],
+    ['truncated workflow patch', [{ filename: '.github/workflows/test.yml', status: 'modified', additions: 2, deletions: 0,
+      patch: '@@ -1,0 +1 @@\n+name: Test' }], false, '', 'verification_unavailable', []],
+    ['unavailable files', null, false, '', 'verification_unavailable', []],
+    ['unavailable policy', ordinary, false, '', 'verification_unavailable', []],
+    ['concrete worker reason', ordinary, true, reason, 'worker_explicit_reason', []],
+  ]) await t.test(label, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    const { repo, prNumber, ref, sha, mergeBaseSha } = PR_BASE;
+    const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
+    const transport = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      const { origin, pathname, searchParams } = new URL(url);
+      if (origin !== 'https://api.github.com') return transport(url, options);
+      const route = pathname.slice(`/repos/${repo}`.length);
+      if (route === `/pulls/${prNumber}`) return Response.json({
+        number: prNumber, html_url: prUrl, state: 'open', draft: false, head: { sha: SHA },
+        base: { ref, sha, repo: { full_name: repo } }, changed_files: files?.length ?? 1,
+      });
+      if (route === `/contents/${policyPath}`) {
+        assert.ok([sha, mergeBaseSha].includes(searchParams.get('ref')), 'Policy must come from the trusted base');
+        if (label === 'unavailable policy') return new Response(null, { status: 404 });
+        return Response.json({ path: policyPath, type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(policy)).toString('base64') });
+      }
+      if (route === `/git/ref/heads/${ref}`) return Response.json({ ref: `refs/heads/${ref}`, object: { type: 'commit', sha } });
+      if (route === `/git/blobs/${NEXT_SHA}`) return Response.json({
+        sha: NEXT_SHA, encoding: 'base64', content: Buffer.from('permissions: read-all\n').toString('base64'),
+      });
+      if (route === `/compare/${sha}...${SHA}`) {
+        return Response.json({ merge_base_commit: { sha: mergeBaseSha }, ...(files ? { files } : {}) });
+      }
+      if (route === '/actions/workflows/ci.yml/runs') return Response.json({ total_count: 1, workflow_runs: [{
+        id: 1, check_suite_id: 1, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: SHA,
+        status: 'completed', conclusion: 'success', pull_requests: [{ number: prNumber, head: { sha: SHA } }],
+      }] });
+      if (route === '/check-suites/1/check-runs') return Response.json({
+        total_count: PREMERGE_REQUIRED_CHECKS.length,
+        check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+          name, head_sha: SHA, app: { id: 15368 }, status: 'completed', conclusion: 'success',
+        })),
+      });
+      assert.fail(`Unexpected GitHub request: ${pathname}`);
+    });
+    const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+      verificationStrategy: 'hub_unified_premerge',
+      deliveryEvidence: extractWorkOrderDeliveryEvidence({
+        turnId: 'delivery', role: 'assistant', status: 'completed',
+        deliveryEvidence: { state: 'pr_ready', repo, prNumber, prUrl, headSha: SHA, riskTier: 'L2',
+          requiresHumanApproval: claimed, approvalReason },
+      }, order, { sessionId: f.execution.sessionId, turnId: 'delivery' }),
+    } }));
+    const started = await f.start({ workOrder });
+    const result = await f.verify(started, { evidence: `VERDICT: PASS at ${SHA}` });
+    assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+    const saved = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.equal(saved.pendingHumanApproval, Boolean(source));
+    assert.equal(verifier.planHostPrMerge(saved).eligible, !source);
+    if (!source) {
+      assert.equal(saved.ungroundedL2ApprovalCleared, true);
+      assert.equal(saved.mergeState.status, 'merge_eligible');
+      assert.equal(saved.approvalTrigger ?? null, null);
+      return;
+    }
+    assert.deepEqual(saved.approvalTrigger, {
+      source, riskTier: source === 'protected_path' ? 'L3' : 'L2', matchedPaths: paths,
+      reason: source === 'worker_explicit_reason' ? reason : saved.approvalTrigger?.reason,
+    });
+    assert.ok(saved.approvalTrigger.reason);
+    assert.match(require('../src/lib/workOrderInbox').buildDecisionBrief(saved).whyNeedYou,
+      new RegExp((paths[0] || saved.approvalTrigger.reason).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  });
+});
+
 test('unified target scope gates full Round-2 reviews and pre-merge retries', async (t) => {
   for (const [label, retry, prNumber, ref, requiresApproval] of [
     ['same-branch rework', false, PR_BASE.prNumber, PR_BASE.ref, false],
@@ -5184,8 +5276,15 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
       const { pathname, searchParams } = new URL(url);
       if (pathname === `/repos/${repo}/pulls/${base.prNumber}`) return Response.json({
         number: base.prNumber, html_url: ready(base.prNumber, headSha).prUrl, state: 'open', draft: false,
-        head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } },
+        head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } }, changed_files: 1,
       });
+      if (pathname === `/repos/${repo}/pulls/${base.prNumber}/files`) {
+        return Response.json([{ filename: 'api/feature.js', status: 'modified' }]);
+      }
+      if (pathname === `/repos/${repo}/contents/config/human-approval-paths.json`) {
+        const content = Buffer.from(JSON.stringify(require('../../config/human-approval-paths.json'))).toString('base64');
+        return Response.json({ path: 'config/human-approval-paths.json', type: 'file', encoding: 'base64', content });
+      }
       if (pathname === `/repos/${repo}/git/ref/heads/${base.ref}`) {
         return Response.json({ ref: `refs/heads/${base.ref}`, object: { type: 'commit', sha: base.sha } });
       }
@@ -5203,8 +5302,9 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
           name, head_sha: headSha, app: { id: 15368 }, status: 'completed', conclusion: 'success',
         })),
       });
+      if (searchParams.get('per_page') === '25') return new Response(null, { status: 503 });
       assert.equal(pathname, `/repos/${repo}/compare/${base.sha}...${headSha}`, 'No incremental ancestry check after base drift');
-      return Response.json({ merge_base_commit: { sha: base.mergeBaseSha } });
+      return Response.json({ merge_base_commit: { sha: base.mergeBaseSha }, files: [{ filename: 'api/feature.js', status: 'modified' }] });
     });
 
     await patch({ verificationStrategy: 'hub_unified_premerge', deliveryEvidence: ready(base.prNumber, headSha) });
@@ -5255,6 +5355,7 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
     assert.deepEqual(saved.mergeState.findingCounts, { P0: 0, P1: 0, P2: 1 });
     assert.equal(saved.mergeState.status, requiresApproval ? 'awaiting_l3_approval' : 'merge_eligible');
     assert.equal(Boolean(saved.verificationScopeRequiresApproval), requiresApproval);
+    assert.equal(saved.approvalTrigger?.source, requiresApproval ? 'policy_guard' : undefined);
     assert.equal(verifier.planHostPrMerge(saved).eligible, !requiresApproval);
   });
 });

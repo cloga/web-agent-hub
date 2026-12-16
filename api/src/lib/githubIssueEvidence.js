@@ -2,6 +2,7 @@
 
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { isExemptFileChange } = require('./liveE2e');
+const { POLICY_PATH, parseApprovalPolicy, matchApprovalPolicy } = require('./premergeApproval');
 
 const MAX_EVIDENCE_PRS = 4;
 const ISSUE_PATROL_LABELS = Object.freeze(['p0', 'delivery-tracked']);
@@ -269,6 +270,8 @@ function createGitHubIssueReader(rawRepo, {
       getPullRequest(prNumber, token), readBaseBranchSha(baseRef, token),
     ]);
     if (!bound(current) || current.changed_files !== pr.changed_files || liveBaseSha !== newBaseSha) return unavailable;
+    // The policy can change the protection of unrelated PR paths.
+    if (baseFiles.includes(POLICY_PATH)) return { status: 'overlap', overlappingFiles: [POLICY_PATH] };
     // Include the immutable reviewed diff: the live diff alone can shrink when
     // the base takes a PR change. Include directory/file collisions as overlap.
     const candidatePaths = [...new Set([...reviewedFiles, ...prFiles].map(foldedPath))];
@@ -464,7 +467,39 @@ function createGitHubIssueReader(rawRepo, {
     return blocked('Invalid GitHub operation receipt.');
   }
 
-  async function verifyPremerge({ prNumber, headSha, live_e2e, awaitingBranchUpdateCi = false }) {
+  async function readFileAt(path, sha, token) {
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    const { value } = await read(`/contents/${encoded}?ref=${sha}`, token);
+    return value?.type === 'file' && value.path === path && value.encoding === 'base64' && typeof value.content === 'string'
+      ? Buffer.from(value.content, 'base64').toString('utf8') : null;
+  }
+
+  async function readApprovalPolicy({ base, pr, headSha, accessToken }) {
+    const unavailable = (reason) => ({ status: 'unavailable', reason });
+    if (!base) return unavailable('The GitHub PR base for approval policy verification is unavailable.');
+    // Compare immutable commits, not a mutable /pulls/:number/files snapshot.
+    // GitHub returns the file list only on the first page, capped at 300.
+    const { value: diff } = await readCompare(base.sha, headSha, 1);
+    const { files, merge_base_commit: mergeBase } = diff || {};
+    if (!commitSha(mergeBase?.sha) || !diffPaths(files) || diff.truncated === true
+      || files.length !== pr.changed_files || files.length >= COMPARE_FILE_CAP
+      || !files.every(({ status }) => ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(status))) {
+      return unavailable('GitHub PR changed-file data is unavailable or incomplete.');
+    }
+    const policies = await Promise.all([...new Set([base.sha, mergeBase.sha.toLowerCase()])].map(async (sha) => {
+      const text = await readFileAt(POLICY_PATH, sha, accessToken);
+      return text === null ? null : parseApprovalPolicy(text);
+    }));
+    if (policies.some((policy) => !policy)) return unavailable(`Could not verify ${POLICY_PATH} at the GitHub base commits.`);
+    return matchApprovalPolicy(files, policies, async (sha) => {
+      if (!commitSha(sha)) return null;
+      const { value } = await read(`/git/blobs/${sha}`, accessToken);
+      return value?.sha === sha && value.encoding === 'base64' && typeof value.content === 'string'
+        ? Buffer.from(value.content, 'base64').toString('utf8') : null;
+    });
+  }
+
+  async function verifyPremerge({ prNumber, headSha, live_e2e, awaitingBranchUpdateCi = false, verifyApprovalPolicy = false }) {
     const binding = { repo, prNumber, headSha };
     const blocked = (reason, page) => ({
       ...binding, status: 'blocked', reason,
@@ -521,14 +556,12 @@ function createGitHubIssueReader(rawRepo, {
       }
       requiredRuns.push({ name, headSha, status: matches[0].status, conclusion: matches[0].conclusion });
     }
-    // Only opt-in exemptions incur an additional read. Never use a worker path
-    // list or a truncated page as a substitute for the complete GitHub diff.
     const exempt = live_e2e?.track === 'exempt';
     if (exempt) {
-      if (!commitSha(pr.base.sha) || !Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > 100) {
+      if (!commitSha(pr.base.sha) || !Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > MAX_PR_FILES) {
         return blocked('live_e2e exempt requires a complete nonempty diff (up to 100 files); select a live track otherwise.');
       }
-      const page = await read(`/pulls/${prNumber}/files?per_page=100`, accessToken);
+      const page = await read(`/pulls/${prNumber}/files?per_page=${MAX_PR_FILES}`, accessToken);
       if (page.hasNext || !Array.isArray(page.value) || page.value.length !== pr.changed_files
         || !page.value.every(isExemptFileChange) || new Set(page.value.map(file => file.filename)).size !== pr.changed_files) {
         return blocked('live_e2e exempt requires independently verified docs/test-only paths, including rename origins.', page);
@@ -549,7 +582,8 @@ function createGitHubIssueReader(rawRepo, {
       if (!base.sha) return blocked('The current PR base branch tip could not be verified.', { unavailable: true });
     }
     return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns, ...(base ? { base } : {}),
-      ...(exempt ? { docsTestsOnly: true } : {}) };
+      ...(exempt ? { docsTestsOnly: true } : {}),
+      ...(verifyApprovalPolicy ? { approvalPolicy: await readApprovalPolicy({ base, pr: current, headSha, accessToken }) } : {}) };
   }
 
   async function checks(sha) {

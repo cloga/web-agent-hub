@@ -153,6 +153,7 @@ function makePassingGithubVerification(prNumber, headSha, runId = 9001) {
     headSha,
     runId,
     docsTestsOnly: false,
+    approvalPolicy: { status: 'verified', matchedPaths: [] },
     checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({
       name,
       headSha,
