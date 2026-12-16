@@ -1340,6 +1340,7 @@ test('supervisor (HTTP CDN mode): builds bundle, verifies sha256, updates isolat
       repoRoot: tmpRoot,
       runtimeDir,
       autoUpdate: false,
+      env: {},
       fetchImpl: fakeFetch,
       spawnImpl: (_bin, args) => {
         spawnedEntries.push(args[0]);
@@ -1429,6 +1430,7 @@ test('buildCopilotWorkerRelease: deterministic bundle.bin keeps sha256 stable ac
       repoRoot: tmpRoot,
       runtimeDir,
       autoUpdate: false,
+      env: {},
       fetchImpl: async (url) => {
         if (String(url).includes('manifest.json')) {
           return { ok: true, status: 200, json: async () => activeManifest };
