@@ -332,7 +332,7 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
       const n = number - 10;
       return json({
         number, html_url: `https://github.com/${repo}/pull/${number}`, base: { repo: { full_name: repo } },
-        head: { sha: sha(n) }, merged: true, merge_commit_sha: sha(n + 2), merged_at: '2026-12-14T01:30:00Z',
+        head: { sha: sha(n) }, state: 'closed', merged: true, merge_commit_sha: sha(n + 2), merged_at: '2026-12-14T01:30:00Z',
       });
     }
     if (path.endsWith('/check-runs')) return json({ total_count: 1, check_runs: [{ status: 'completed', conclusion: 'success' }] });
