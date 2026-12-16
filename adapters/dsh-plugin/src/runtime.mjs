@@ -5,6 +5,7 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
@@ -473,6 +474,7 @@ export function createCordisRunner(ctx) {
   const appliedPermissions = new Map();
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
+  const releaseCopilotSchemaHook = installCopilotToolSchemaSanitizer(ctx);
 
   const unsubDisposed = ctx.on('agent/disposed', ({ agent } = {}) => {
     const id = resolveAgentSessionId(agent);
@@ -776,6 +778,7 @@ export function createCordisRunner(ctx) {
       asksLifetime.abort(new Error('DSH ask runner stopped.'));
       const askTurns = [...activeAsks];
       if (typeof unsubDisposed === 'function') unsubDisposed();
+      releaseCopilotSchemaHook?.();
       const pending = Array.from(handles.values());
       handles.clear();
       activeByDshSession.clear();

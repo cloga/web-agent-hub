@@ -36,7 +36,7 @@ export function createPrReadyTool(binding) {
     headSha: { type: 'string', pattern: '^[0-9a-fA-F]{40}$' },
     riskTier: { type: 'string', enum: [...RISK_TIERS] },
     passedChecks: {
-      type: 'array', minItems: 1, maxItems: 64, uniqueItems: true,
+      type: 'array', minItems: 1, maxItems: 64,
       items: { type: 'string', minLength: 1, maxLength: 128 },
       description: 'Names of checks observed completed/success on this exact head, including all required checks.',
     },

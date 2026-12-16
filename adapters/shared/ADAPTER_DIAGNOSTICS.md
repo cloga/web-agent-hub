@@ -37,6 +37,18 @@ description total, including duplicate names. It never truncates descriptions
 or blocks sessions. Common scalar, quoted, literal, and folded frontmatter
 fields are supported; this is not a general-purpose YAML parser.
 
+## DSH Copilot tool schemas (2026-12-16)
+
+Copilot Responses rejected `uniqueItems` in a strict tool declaration. The Hub's
+`submit_pr_ready` now relies on its existing distinct-check-name validation.
+DSH also forwards built-in tools, MCP `inputSchema`, and declarations replayed
+from session history. The DSH `0.3.0-rc.2` adapter dispatch hook (`forAdapter`)
+sanitizes copies of those declarations after history projection for
+`github-copilot` only. It leaves registered schemas, execution validation,
+other providers, and the Copilot CLI path unchanged. If a DSH upgrade removes
+the hook, the runner logs that schema compatibility is unavailable.
+`copilot-tool-schema.test.mjs` covers nested schemas and overlapping runtimes.
+
 ## Host toolchain readiness
 
 Both adapters report `controlPlane.toolchains` through the shared bridge.
