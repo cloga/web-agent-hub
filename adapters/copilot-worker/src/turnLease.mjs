@@ -30,12 +30,11 @@ export function trackTurnActivity(onActivity) {
   const tool = (id, phase) => {
     const key = id || '';
     if (phase === 'start') {
-      if (activeToolCalls.has(key)) return false;
+      if (activeToolCalls.has(key)) return;
       activeToolCalls.add(key);
     }
     if (phase === 'finish') activeToolCalls.delete(key);
     touch();
-    return true;
   };
   return {
     touch, tool,

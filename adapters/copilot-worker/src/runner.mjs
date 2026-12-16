@@ -1321,12 +1321,13 @@ export function createCopilotRunner({
           const status = String(u.status || '').toLowerCase();
           const terminal = ['completed', 'failed', 'cancelled'].includes(status);
           const id = getToolCallId({ toolCallId: u.toolCallId });
-          const lifecycleChanged = (terminal || kind === 'tool_call' || status === 'in_progress')
-            && activity.tool(id, terminal ? 'finish' : 'start');
+          if (terminal || kind === 'tool_call' || status === 'in_progress') {
+            activity.tool(id, terminal ? 'finish' : 'start');
+          }
           const progressed = (Array.isArray(u.content) && u.content.length > 0)
             || (typeof u.rawOutput === 'string' ? u.rawOutput.length > 0 : u.rawOutput != null);
           if (progressed) activity.touch();
-          if (title && (lifecycleChanged || progressed)) {
+          if (title) {
             const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
             const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
               ? candidate : acpToolNames.get(id);
