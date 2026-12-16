@@ -16,7 +16,11 @@ metadata (#31).
 
 ## Design
 
-### 1. Two-Phase Due-First Sweep with Reserved Capacity (`api/src/lib/dueWorkOrderSweep.js`)
+### 1. Two-Phase Due-First Sweep with Reserved Capacity
+
+`api/src/lib/dueWorkOrderSweep.js` remains the entry point. Under `api/src/lib/dueWorkOrderSweep/`,
+`classify.js` handles classification and SLA rules, `evidenceProbe.js` handles evidence and receipt
+settlement, and `reconcile.js` handles reconciliation and sweep persistence.
 
 Each room sweep now runs in two ordered phases while preserving single-pass storage efficiency:
 
@@ -80,7 +84,7 @@ Each room sweep now runs in two ordered phases while preserving single-pass stor
 ## Verification
 
 ```bash
-node --test api/test/due-work-order-sweep.test.js
+node --test api/test/due-work-order-sweep*.test.js
 npm run verify:fast
 node scripts/agent-risk-tier.mjs --base origin/main --json
 ```
