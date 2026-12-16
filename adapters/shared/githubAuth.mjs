@@ -13,6 +13,7 @@ export const GITHUB_AUTH_TIMEOUT_MS = 8000;
 
 const AUTH_CACHE_TTL_MS = 120000;
 const AUTH_PROBE_RETRY_MS = 30000;
+const PROFILE_WATCH_DEBOUNCE_MS = 300;
 const PROFILE_ID = /^[a-zA-Z0-9._-]{1,48}$/;
 const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -238,16 +239,87 @@ function profileFilesSignature(ids, options = {}) {
   const disk = options.fsImpl || fs;
   const parts = [];
   for (const profileId of [...ids].sort()) {
-    if (profileId === 'default') continue;
     try {
       const { configDir } = resolveGitHubProfile(profileId, options);
       const stat = disk.statSync(path.join(configDir, 'hosts.yml'));
-      parts.push(`${profileId}:${Number(stat.mtimeMs) || 0}:${Number(stat.ctimeMs) || 0}:${Number(stat.size) || 0}`);
+      parts.push(`${profileId}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`);
     } catch (error) {
       parts.push(`${profileId}:${error?.code === 'ENOENT' ? 'missing' : 'err'}`);
     }
   }
   return parts.join('|');
+}
+
+function watchGitHubProfileFiles(options, onChange) {
+  const { fsImpl: disk = fs, logger = console } = options;
+  const watchers = new Map();
+  let warned = false;
+  const warn = (error) => {
+    if (warned || ['ENOENT', 'ENOTDIR'].includes(error?.code)) return;
+    warned = true;
+    logger.warn('[web-agent-hub] GitHub credential watcher unavailable; snapshots will still check files on demand.');
+  };
+  const close = (dir) => {
+    watchers.get(dir)?.watcher.close();
+    watchers.delete(dir);
+  };
+  const hostsFile = (_event, name) => name.toLowerCase() === 'hosts.yml';
+  const childEntry = (child) => (event, name) => event === 'rename'
+    && (process.platform === 'win32' ? name.toLowerCase() === child.toLowerCase() : name === child);
+  return {
+    sync() {
+      if (typeof disk.watch !== 'function') { warn(); return; }
+      const desired = new Map();
+      const add = (dir, filter, noLinks = false) => {
+        try {
+          const stat = noLinks ? disk.lstatSync(dir) : disk.statSync(dir);
+          if (!stat.isDirectory()) return false;
+          if (!desired.has(dir)) desired.set(dir, { identity: `${stat.dev}:${stat.ino}`, filters: [] });
+          desired.get(dir).filters.push(filter);
+          return true;
+        } catch (error) {
+          warn(error);
+          return false;
+        }
+      };
+      try {
+        const home = disk.realpathSync(options.homeDir || os.homedir());
+        const hub = path.join(home, '.web-agent-hub');
+        const root = path.join(hub, 'gh-profiles');
+        add(home, childEntry(path.basename(hub)));
+        if (add(hub, childEntry(path.basename(root)), true)
+          && add(root, (event, name) => event === 'rename' && validateGitHubProfileId(name), true)) {
+          for (const id of listGitHubProfileIds(options)) add(path.join(root, id), hostsFile, true);
+        }
+      } catch (error) { warn(error); }
+      try {
+        const native = path.resolve(resolveGitHubProfile('default', options).configDir);
+        add(native, hostsFile);
+        // Watch the nearest existing parent as well, so creation and replacement can reattach the watcher.
+        for (let child = native, parent = path.dirname(child); parent !== child; child = parent, parent = path.dirname(child)) {
+          if (add(parent, childEntry(path.basename(child)))) break;
+        }
+      } catch (error) { warn(error); }
+      for (const [dir, entry] of watchers) {
+        const next = desired.get(dir);
+        if (next?.identity === entry.identity) entry.filters = next.filters;
+        else close(dir);
+      }
+      for (const [dir, entry] of desired) {
+        if (watchers.has(dir)) continue;
+        try {
+          const selfRenamed = childEntry(path.basename(dir));
+          const watcher = disk.watch(dir, { persistent: false }, (event, name) => {
+            if (!name || selfRenamed(event, name) || entry.filters.some((matches) => matches(event, name))) onChange();
+          });
+          entry.watcher = watcher;
+          watchers.set(dir, entry);
+          watcher.on('error', (error) => { warn(error); if (watchers.get(dir)?.watcher === watcher) close(dir); });
+        } catch (error) { warn(error); }
+      }
+    },
+    close() { for (const dir of watchers.keys()) close(dir); },
+  };
 }
 
 function authSnapshotTtl(snapshot, ttl = AUTH_CACHE_TTL_MS) {
@@ -312,8 +384,9 @@ export async function probeGitHubAuth(options = {}) {
     if (cliUpgradeRequired && (!options.execute || options.launch) && !options.shouldCancel?.()) {
       cliVersion = await probeGitHubCliVersion(options);
     }
+    if (options.shouldCancel?.()) throw new Error('GitHub probe cancelled.');
     cache.at = Date.now();
-    cache.fileSignature = profileFilesSignature(ids, { ...options, homeDir, fsImpl });
+    cache.fileSignature = fileSignature;
     cache.value = {
       cliAvailable,
       ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
@@ -428,7 +501,7 @@ export function createGitHubAuthController(options = {}) {
   const cache = {}, active = new Map(), seen = new Set(), cancellations = new Map(), processes = new Set(), unsafeDirs = new Set();
   const localClientId = (options.env || process.env).HUB_GITHUB_OAUTH_CLIENT_ID;
   const deviceLoginConfigured = isGitHubDeviceLoginConfigured(localClientId);
-  let disposed = false, scheduled = false, observedSnapshot;
+  let disposed = false, scheduled, observedSnapshot, watchTimer, watchDirty = false;
   const launch = (args, settings) => {
     const proc = (options.launch || launchGitHubProcess)(args, settings);
     processes.add(proc);
@@ -436,25 +509,59 @@ export function createGitHubAuthController(options = {}) {
     return proc;
   };
   const probe = async (settings = {}) => {
-    const snapshot = await probeGitHubAuth({ ...options, ...settings, cache: settings.cache || cache,
-      shouldCancel: () => disposed || settings.operation?.cancelled,
-      launch, onProcess: (proc) => settings.operation?.processes.add(proc) });
-    if (!settings.operation && !disposed && snapshot !== observedSnapshot) {
-      const previous = observedSnapshot;
-      observedSnapshot = snapshot;
-      const oldProfiles = new Map(previous?.profiles.map((profile) => [profile.profileId, profile]));
-      if (previous && (previous.cliAvailable !== snapshot.cliAvailable
-        || Boolean(previous.cliUpgradeRequired) !== Boolean(snapshot.cliUpgradeRequired)
-        || Boolean(previous.probeTimedOut) !== Boolean(snapshot.probeTimedOut)
-        || snapshot.profiles.some(({ profileId, status, login }) => {
-          const old = oldProfiles.get(profileId);
-          return old ? old.status !== status || old.login !== login : status === 'authenticated';
-        })
-        || previous.profiles.some(({ profileId, status }) => status === 'authenticated'
-          && !snapshot.profiles.some((profile) => profile.profileId === profileId)))) options.onProfileChanged?.();
+    const previousSignature = cache.fileSignature;
+    try {
+      const snapshot = await probeGitHubAuth({ ...options, ...settings, cache: settings.cache || cache,
+        shouldCancel: () => disposed || settings.operation?.cancelled,
+        launch, onProcess: (proc) => settings.operation?.processes.add(proc) });
+      if (!settings.operation && !disposed && snapshot !== observedSnapshot) {
+        const previous = observedSnapshot;
+        observedSnapshot = snapshot;
+        const oldProfiles = new Map(previous?.profiles.map((profile) => [profile.profileId, profile]));
+        // A replaced token can change API/push readiness even if gh reports the same account.
+        if ((settings.watchUpdate && previousSignature !== cache.fileSignature)
+          || (previous && (previous.cliAvailable !== snapshot.cliAvailable
+            || Boolean(previous.cliUpgradeRequired) !== Boolean(snapshot.cliUpgradeRequired)
+            || Boolean(previous.probeTimedOut) !== Boolean(snapshot.probeTimedOut)
+            || snapshot.profiles.some(({ profileId, status, login, probeTimedOut }) => {
+              const old = oldProfiles.get(profileId);
+              return old ? old.status !== status || old.login !== login || old.probeTimedOut !== probeTimedOut : status === 'authenticated';
+            })
+            || previous.profiles.some(({ profileId, status }) => status === 'authenticated'
+              && !snapshot.profiles.some((profile) => profile.profileId === profileId))))) options.onProfileChanged?.();
+      }
+      return snapshot;
+    } finally {
+      flushWatchProbe();
     }
-    return snapshot;
   };
+  const refreshSnapshot = (settings) => probe(settings).catch(() => {
+    if (disposed) return;
+    const previous = cache.value;
+    cache.value = previous
+      ? { ...previous, probeTimedOut: true, checkedAt: new Date().toISOString() }
+      : { cliAvailable: false, probeTimedOut: true, checkedAt: new Date().toISOString(), profiles: [] };
+    cache.at = Date.now();
+    observedSnapshot = cache.value;
+    if (previous && !previous.probeTimedOut) options.onProfileChanged?.();
+    (options.logger || console).warn('[web-agent-hub] GitHub authentication snapshot failed.');
+  });
+  function flushWatchProbe() {
+    if (disposed || !watchDirty || watchTimer || active.size || cache.pending) return;
+    watchDirty = false;
+    void refreshSnapshot({ force: true, watchUpdate: true });
+  }
+  const profileWatch = watchGitHubProfileFiles(options, () => {
+    if (disposed) return;
+    watchDirty = true;
+    clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => {
+      watchTimer = undefined;
+      profileWatch.sync();
+      flushWatchProbe();
+    }, PROFILE_WATCH_DEBOUNCE_MS).unref();
+  });
+  profileWatch.sync();
   const report = async (operation, status, extra = {}) => {
     try { await options.emit?.({ operationId: operation.operationId, status, ...extra }); }
     catch (error) {
@@ -466,6 +573,8 @@ export function createGitHubAuthController(options = {}) {
     if (disposed || !OPERATION_ID.test(request?.operationId || '') || !validateGitHubProfileId(request?.profileId)
       || (request.hostname !== undefined && request.hostname !== 'github.com')) throw new Error('Invalid GitHub operation.');
     if (request.profileId === 'default' && action !== 'refresh') throw new Error('Default GitHub profile is read-only.');
+    const expectedLogin = action === 'login' ? safeLogin(request.expectedLogin).toLowerCase() : '';
+    if (action === 'login' && request.expectedLogin !== undefined && !expectedLogin) throw new Error('Invalid expected GitHub login.');
     if (active.size || seen.has(request.operationId)) throw new Error('GitHub operation busy or replayed.');
     const profile = resolveGitHubProfile(request.profileId, options);
     if (action !== 'refresh') assertWritableProfile(profile, options);
@@ -481,7 +590,20 @@ export function createGitHubAuthController(options = {}) {
       await report(operation, 'pending');
       if (cache.pending) await cache.pending;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
-      if (action === 'login') {
+      let snapshot;
+      if (action === 'login' && request.force !== true) {
+        const profileIds = [request.profileId];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const fresh = {};
+          const checked = await probe({ profileIds, explicitOnly: true, force: true, operation, cache: fresh });
+          if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
+          if (fresh.fileSignature !== profileFilesSignature(profileIds, options)) continue;
+          const [current] = checked.profiles;
+          if (current.status === 'authenticated' && (!expectedLogin || current.login.toLowerCase() === expectedLogin)) snapshot = checked;
+          break;
+        }
+      }
+      if (action === 'login' && !snapshot) {
         const clientId = request.clientId === undefined ? localClientId : request.clientId;
         if (!isGitHubDeviceLoginConfigured(clientId)) {
           throw Object.assign(new Error('GitHub device login is not configured.'), { code: 'device_login_unconfigured' });
@@ -523,7 +645,9 @@ export function createGitHubAuthController(options = {}) {
         });
         if (operation.cancelled || disposed) { await delivery; await report(operation, 'cancelled'); return; }
         if (timeout.aborted) throw Object.assign(new Error('GitHub login expired.'), { code: 'timeout' });
-        if (!safeLogin(credentials.login)) throw new Error('Invalid GitHub login.');
+        if (!safeLogin(credentials.login) || (expectedLogin && credentials.login.toLowerCase() !== expectedLogin)) {
+          throw new Error('Unexpected GitHub login.');
+        }
         writeGitHubCredential(operation, credentials, options);
       } else if (action === 'logout') {
         // gh logout can delete a shared OS-keyring credential. Remove only this profile's file.
@@ -535,7 +659,7 @@ export function createGitHubAuthController(options = {}) {
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
       const probeIds = action === 'refresh' && cache.value?.cliUpgradeRequired && request.profileId !== 'default'
         ? ['default', request.profileId] : [request.profileId];
-      const snapshot = await probe({ profileIds: probeIds, explicitOnly: true, force: true, operation, cache: {} });
+      snapshot ??= await probe({ profileIds: probeIds, explicitOnly: true, force: true, operation, cache: {} });
       const summary = snapshot.profiles.find((item) => item.profileId === request.profileId);
       await delivery;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
@@ -582,6 +706,7 @@ export function createGitHubAuthController(options = {}) {
       await report(operation, status);
     } finally {
       if (!unsafeDirs.has(operation.configDir)) active.delete(operation.operationId);
+      flushWatchProbe();
     }
   };
   return {
@@ -619,29 +744,22 @@ export function createGitHubAuthController(options = {}) {
           filesChanged = profileFilesSignature(trackedIds, options) !== cache.fileSignature;
         } catch {}
       }
-      if (!disposed && !active.size && !scheduled && !cache.pending
+      if (!disposed && !active.size && !scheduled && !cache.pending && !watchDirty
         && (filesChanged || !cache.at || Date.now() - cache.at >= authSnapshotTtl(cache.value, options.ttlMs))) {
-        scheduled = true;
-        setImmediate(() => {
-          scheduled = false;
-          if (disposed || active.size) return;
-          probe(filesChanged ? { force: true } : {}).catch(() => {
-            if (disposed) return;
-            const previous = cache.value;
-            cache.value = previous
-              ? { ...previous, probeTimedOut: true, checkedAt: new Date().toISOString() }
-              : { cliAvailable: false, probeTimedOut: true, checkedAt: new Date().toISOString(), profiles: [] };
-            cache.at = Date.now();
-            observedSnapshot = cache.value;
-            if (previous && !previous.probeTimedOut) options.onProfileChanged?.();
-            (options.logger || console).warn('[web-agent-hub] GitHub authentication snapshot failed.');
-          });
-        }).unref?.();
+        scheduled = setImmediate(() => {
+          scheduled = undefined;
+          if (disposed || active.size || cache.pending || watchDirty) return;
+          profileWatch.sync();
+          void refreshSnapshot(filesChanged ? { force: true, watchUpdate: true } : {});
+        }).unref();
       }
       return { ...(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] }), deviceLoginConfigured, supportsRemoteClientId: true };
     },
     dispose() {
       disposed = true;
+      clearImmediate(scheduled);
+      clearTimeout(watchTimer);
+      profileWatch.close();
       for (const operation of active.values()) {
         operation.cancelled = true;
         operation.abort.abort();

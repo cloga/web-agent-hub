@@ -172,6 +172,8 @@ async function startOperation(request, login) {
   if (!online(host.hb)) return response(409, { error: 'host_offline' });
   const body = await bodyOf(request);
   if (!body || !isValidProfileId(body.profileId)) return response(400, { error: 'invalid_profile' });
+  if (login && body.force !== undefined && typeof body.force !== 'boolean') return response(400, { error: 'invalid_force' });
+  if (login && body.expectedLogin !== undefined && !safeLogin(body.expectedLogin)) return response(400, { error: 'invalid_login' });
   const action = login ? 'login' : body.action;
   if (!login && !['refresh', 'logout'].includes(action)) return response(400, { error: 'invalid_action' });
   const repo = body.repo === undefined ? '' : normalizeRepo(body.repo);
@@ -194,6 +196,8 @@ async function startOperation(request, login) {
     ...(body.sessionId ? { sessionId: body.sessionId } : {}), ...(repo ? { repo } : {}),
     ...(!login ? { action } : {}),
     ...(clientId ? { clientId } : {}),
+    ...(login && body.force ? { force: true } : {}),
+    ...(login && body.expectedLogin ? { expectedLogin: body.expectedLogin } : {}),
   };
   const record = {
     operationId, hostId, memberId: caller.member.memberId, profileId: body.profileId, action, expiresAt,

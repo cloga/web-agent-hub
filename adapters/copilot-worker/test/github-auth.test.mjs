@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { setImmediate as nextTick } from 'node:timers/promises';
+import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises';
 import {
   validateGitHubProfileId, resolveGitHubProfile, githubChildEnvironment, probeGitHubAuth,
   parseGitHubDeviceCode, resolveGitHubProfileForRepo, annotateGitHubPrompt, createGitHubAuthController,
@@ -47,6 +47,12 @@ function fixture(t) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-github-test-'));
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   return homeDir;
+}
+
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 5000;
+  while (!predicate() && Date.now() < deadline) await delay(25);
+  assert.ok(predicate(), message);
 }
 
 test('GitHub profiles isolate directories and block traversal, Windows aliases and linked credentials', (t) => {
@@ -604,6 +610,23 @@ test('profile login, refresh, switch and logout replace cached API evidence and 
   workers[4].emit('exit', 0);
   await nextTick();
   assertUnavailable('github_auth_required');
+
+  // A sibling updates the same file without any heartbeat or management call on this host.
+  login = 'example-owner';
+  const hostsFile = path.join(resolveGitHubProfile(profileId, { homeDir }).configDir, 'hosts.yml');
+  fs.writeFileSync(hostsFile, 'sibling fixture');
+  await waitFor(() => workers.length === 6 && latestGit()?.pushHealthReason === 'github_probe_pending',
+    'file update should trigger readiness and heartbeat immediately');
+  assert.equal(payloads.at(-1).githubAuth.profiles.find((item) => item.profileId === profileId).status, 'authenticated');
+  workers[5].emit('message', readiness(login, { ok: false, reason: 'github_unauthorized' }));
+  workers[5].emit('exit', 0);
+  await waitFor(() => latestGit()?.pushHealthReason === 'github_unauthorized', 'probe result should reach Hub');
+  fs.writeFileSync(hostsFile, 'replacement credential for the same login');
+  await waitFor(() => workers.length === 7, 'a credential change for the same login must invalidate API evidence');
+  workers[6].emit('message', readiness(login, { ok: true }));
+  workers[6].emit('exit', 0);
+  await waitFor(() => latestGit()?.canGitPush, 'toolchain completion should trigger a second heartbeat');
+  assertHealthy();
 });
 
 test('bridge retains healthy readiness during normal revalidation and publishes failures and recovery', async (t) => {
@@ -1250,7 +1273,7 @@ test('background probe failure preserves cached profiles with probeTimedOut and 
 
   // Initial /device/code TimeoutError reports timeout instead of login_failed
   mode = 'device_timeout';
-  await controller.startDeviceCodeLogin({ operationId: 'op-device-timeout', profileId: 'example-owner' });
+  await controller.startDeviceCodeLogin({ operationId: 'op-device-timeout', profileId: 'example-owner', force: true });
   assert.equal(reports.at(-1).status, 'timeout');
 
   // Disposing while a background probe is in flight does not mutate cache, warn, or fire onProfileChanged
@@ -1371,6 +1394,135 @@ test('issue-387: probeGitHubAuth classifies Go timeout errors inside state=error
   assert.equal(timedOut.profiles[0].status, 'error');
   assert.equal(timedOut.profiles[0].probeTimedOut, true);
   assert.equal(timedOut.probeTimedOut, true);
+});
+
+test('a sibling watches new profile directories, atomic credential writes and removal without polling', async (t) => {
+  const homeDir = fixture(t), native = path.join(homeDir, 'native', 'gh');
+  const changes = [];
+  const options = {
+    homeDir, env: { ...appEnv, GH_CONFIG_DIR: native },
+    execute: async (_args, dir) => {
+      try { return summary(JSON.parse(fs.readFileSync(path.join(dir, 'hosts.yml'), 'utf8'))['github.com'].user); }
+      catch (error) { if (error.code === 'ENOENT') return summary(''); throw error; }
+    },
+  };
+  const sibling = createGitHubAuthController({
+    ...options, onProfileChanged: () => changes.push(sibling.getCached().profiles),
+  });
+  const writer = createGitHubAuthController({ ...options, deviceWait: async () => {}, deviceFetch: fixtureDeviceFetch() });
+  t.after(() => { sibling.dispose(); writer.dispose(); });
+  await sibling.probe();
+  await writer.startDeviceCodeLogin({ operationId, profileId: 'new-team' });
+  await waitFor(() => changes.at(-1)?.some((p) => p.profileId === 'new-team' && p.login === 'example-owner'),
+    'sibling should discover a profile created after its watchers started');
+
+  const { configDir } = resolveGitHubProfile('new-team', options);
+  fs.writeFileSync(path.join(configDir, 'replacement.tmp'), JSON.stringify({ 'github.com': { user: 'other-owner' } }));
+  fs.renameSync(path.join(configDir, 'replacement.tmp'), path.join(configDir, 'hosts.yml'));
+  await waitFor(() => changes.at(-1)?.some((p) => p.profileId === 'new-team' && p.login === 'other-owner'),
+    'sibling should watch atomic replacement inside the newly discovered directory');
+
+  await writer.action({ operationId: 'logout', profileId: 'new-team', action: 'logout' });
+  await waitFor(() => changes.at(-1)?.some((p) => p.profileId === 'new-team' && p.status === 'auth_required'),
+    'sibling should detect deletion');
+
+  fs.mkdirSync(native, { recursive: true });
+  fs.writeFileSync(path.join(native, 'hosts.yml'), JSON.stringify({ 'github.com': { user: 'native-owner' } }));
+  await waitFor(() => changes.at(-1)?.some((p) => p.profileId === 'default' && p.login === 'native-owner'),
+    'sibling should watch the native CLI config even when initially missing');
+});
+
+test('native hosts.yml invalidates a warm cache when directory watching is unavailable', async (t) => {
+  const homeDir = fixture(t), hostsFile = path.join(homeDir, 'hosts.yml');
+  const warnings = [], changes = [];
+  const controller = createGitHubAuthController({
+    homeDir, env: { GH_CONFIG_DIR: homeDir },
+    fsImpl: { ...fs, watch() { throw Object.assign(new Error('unsupported'), { code: 'ENOSYS' }); } },
+    logger: { warn: (warning) => warnings.push(warning) },
+    execute: async () => summary(fs.existsSync(hostsFile) ? 'native-owner' : ''),
+    onProfileChanged: () => changes.push(controller.getCached().profiles[0]),
+  });
+  t.after(() => controller.dispose());
+  assert.equal((await controller.probe()).profiles[0].status, 'auth_required');
+  fs.writeFileSync(hostsFile, 'native fixture');
+  assert.equal(controller.getCached().profiles[0].status, 'auth_required');
+  await waitFor(() => changes.at(-1)?.login === 'native-owner', 'file signature should invalidate the unexpired native cache');
+  assert.equal(warnings.length, 1);
+});
+
+test('active GitHub operations defer watched probes and disposal closes watchers and cancels debounce', async (t) => {
+  const homeDir = fixture(t), watchers = new Map(), changes = [];
+  const { promise: pending, resolve: release } = Promise.withResolvers();
+  const { configDir } = resolveGitHubProfile('watch-team', { homeDir, create: true });
+  const hostsFile = path.join(configDir, 'hosts.yml');
+  let probes = 0;
+  const controller = createGitHubAuthController({
+    homeDir, env: { GH_CONFIG_DIR: homeDir },
+    fsImpl: { ...fs, watch(dir, options, changed) {
+      const watcher = new EventEmitter();
+      assert.equal(options.persistent, false);
+      watcher.close = () => watchers.delete(dir);
+      watchers.set(dir, { changed, watcher });
+      return watcher;
+    } },
+    execute: async (_args, dir) => { probes++; return summary(dir === configDir && fs.existsSync(hostsFile) ? 'example-owner' : ''); },
+    onProfileChanged: () => changes.push(controller.getCached().profiles),
+    emit: ({ status }) => status === 'pending' ? pending : undefined,
+  });
+  t.after(() => controller.dispose());
+  await controller.probe();
+  const refreshing = controller.action({ operationId, profileId: 'default', action: 'refresh' });
+  fs.writeFileSync(hostsFile, 'fixture');
+  watchers.get(configDir).changed('rename', 'hosts.yml');
+  await delay(400);
+  assert.equal(probes, 1, 'watch must not spawn gh during an active operation');
+  release();
+  await refreshing;
+  await waitFor(() => changes.at(-1)?.some((p) => p.profileId === 'watch-team' && p.status === 'authenticated'),
+    'watch should replay the deferred probe after the operation');
+  const before = probes;
+  watchers.get(configDir).changed('change', 'hosts.yml');
+  controller.dispose();
+  assert.equal(watchers.size, 0);
+  await delay(400);
+  assert.equal(probes, before, 'dispose must cancel a queued watcher probe');
+});
+
+test('login freshly reuses a matching sibling credential, but not a different account or explicit reauthorization', async (t) => {
+  const homeDir = fixture(t), reports = [];
+  const profileId = 'team', { configDir } = resolveGitHubProfile(profileId, { homeDir, create: true });
+  const hostsFile = path.join(configDir, 'hosts.yml');
+  let codes = 0, changes = 0;
+  const controller = createGitHubAuthController({
+    homeDir, env: appEnv, emit: (state) => reports.push(state), onProfileChanged: () => { changes++; },
+    deviceWait: async () => {},
+    deviceFetch: (url, init) => {
+      if (url.endsWith('/device/code')) codes++;
+      return fixtureDeviceFetch()(url, init);
+    },
+    execute: async (_args, dir) => {
+      if (dir !== configDir) return summary('');
+      const file = fs.readFileSync(hostsFile, 'utf8');
+      return summary(file === 'sibling' ? 'sibling-owner' : 'example-owner');
+    },
+  });
+  t.after(() => controller.dispose());
+  assert.equal((await controller.probe()).profiles.find((p) => p.profileId === profileId).status, 'auth_required');
+  fs.writeFileSync(hostsFile, 'sibling');
+  await controller.startDeviceCodeLogin({ operationId, profileId, expectedLogin: 'Sibling-Owner' });
+  assert.deepEqual(reports.map((report) => report.status), ['pending', 'succeeded']);
+  assert.equal(reports.at(-1).profile.login, 'sibling-owner');
+  assert.equal(controller.getCached().profiles.find((p) => p.profileId === profileId).login, 'sibling-owner');
+  assert.equal(codes, 0);
+  assert.equal(changes, 1);
+  assert.equal(fs.readFileSync(hostsFile, 'utf8'), 'sibling');
+
+  await controller.startDeviceCodeLogin({ operationId: 'different-account', profileId, expectedLogin: 'example-owner' });
+  assert.equal(codes, 1, 'valid credentials for a different login must not satisfy the request');
+  assert.equal(reports.at(-1).profile.login, 'example-owner');
+  await controller.startDeviceCodeLogin({ operationId: 'forced', profileId, force: true });
+  assert.equal(codes, 2, 'explicit reauthorization must still start Device Flow');
+  assert.equal(reports.at(-1).status, 'succeeded');
 });
 
 test('issue-387: heartbeat preserves authenticated profile across non-timeout network errors and does not wipe ghActiveProfiles on status=error', async (t) => {

@@ -181,7 +181,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.115',
+    version = '0.2.116',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -397,6 +397,7 @@ export class WebAgentHubBridge {
       logger: this.logger,
       ...githubAuthOptions,
       onProfileChanged: () => {
+        if (this.stopped) return;
         this._readToolchainReadiness(this.githubAuth.getCached(), true);
         this._queueGitHubHeartbeat();
       },
@@ -520,7 +521,8 @@ export class WebAgentHubBridge {
   _queueGitHubHeartbeat() {
     if (this.stopped) return;
     if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
-    else setImmediate(() => {
+    else if (!this._githubHeartbeatImmediate) this._githubHeartbeatImmediate = setImmediate(() => {
+      this._githubHeartbeatImmediate = null;
       if (this.stopped) return;
       if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
       else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
@@ -1695,6 +1697,8 @@ export class WebAgentHubBridge {
     this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
+    clearImmediate(this._githubHeartbeatImmediate);
+    this._githubHeartbeatImmediate = null;
     this.copilotAuth?.dispose?.();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);

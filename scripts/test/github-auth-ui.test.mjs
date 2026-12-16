@@ -386,6 +386,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await dev.getByRole('button', { name: '登录', exact: true }).click();
       assert.match(await dialog.getByText(`Dev PC · ${PROFILE_ID}`, { exact: true }).getAttribute('title'), /host-0/);
       await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
+      assert.deepEqual(f.calls.find((call) => call.path.endsWith('/login')).body, { profileId: PROFILE_ID });
       const link = dialog.getByRole('link', { name: '前往 GitHub 授权 ↗' });
       assert.equal(await link.getAttribute('href'), 'https://github.com/login/device');
       await page.evaluate(() => {
@@ -427,6 +428,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.equal(await panel.getByText(`其他节点也登录了同名档位：${PROFILE_ID}`).count(), 2);
       assert.equal(await panel.locator('.mcp-auth-card, .github-device-code').count(), 0);
       assert.equal(await page.getByRole('button', { name: '忽略', exact: true }).count(), 0);
+      f.setState('code_ready', 'host-0');
+      await dev.getByRole('button', { name: '重新登录', exact: true }).click();
+      await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
+      assert.deepEqual(f.calls.filter((call) => call.path.endsWith('/login')).at(-1).body, { profileId: PROFILE_ID, force: true });
+      f.setState('succeeded', 'host-0');
+      await advancePoll(page);
+      await dialog.getByText('操作成功', { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: '关闭' }).click();
       await dev.getByRole('button', { name: '刷新', exact: true }).click();
       await dialog.getByText('操作成功', { exact: true }).waitFor();
       await dialog.getByRole('button', { name: '关闭' }).click();
