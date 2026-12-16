@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const Module = require('node:module');
 const test = require('node:test');
 const {
   buildPhaseSnapshot, buildSuperMasterHandoverContext, deliveryPatch,
@@ -16,6 +17,25 @@ const previous = { isSuperMaster: true, sessionId: 'old', memberId: 'owner', hos
 const current = { isSuperMaster: true, sessionId: 'new', memberId: 'owner', hostId: 'h', previousSessionId: 'old' };
 const sections = { '当前主线': '推进主要目标', '已拍板方案': '保留原方案', '已否决方向': '不阻塞首轮', '待办与阻塞': '复核结果' };
 
+test('Azure registers the host Brief callback on startup and rejects unauthenticated claims', async () => {
+  const routes = new Map();
+  const originalLoad = Module._load;
+  Module._load = function load(request, ...args) {
+    if (request === '@azure/functions') return { app: { http(name, route) { routes.set(name, route); } } };
+    return originalLoad.call(this, request, ...args);
+  };
+  try {
+    require('../src/functions/superMaster');
+  } finally {
+    Module._load = originalLoad;
+  }
+  const route = routes.get('superMasterHandoverBriefEvent');
+  assert.ok(route, 'the Brief callback must be callable without first invoking another route');
+  assert.deepEqual(route.methods, ['POST']);
+  assert.equal(route.route, 'super-master/session/{sessionId}/handover-brief');
+  assert.equal((await route.handler({ headers: {}, params: { sessionId: 'new' } })).status, 401);
+});
+
 test('snapshot prioritizes active orders and keeps the last eight rounds within UTF-8 budgets', () => {
   const orders = Array.from({ length: 40 }, (_, i) => ({
     workOrderId: `q${i}`, roomId: 'r', title: `queued-${i}`, status: i % 2 ? 'queued' : 'queued_blocked',
@@ -27,7 +47,7 @@ test('snapshot prioritizes active orders and keeps the last eight rounds within 
     messageId: `m${i}`, turnId: `t${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
     content: `结论${i}。${'已确认下一步。'.repeat(70)}`,
   }));
-  messages.push({ messageId: 'open', role: 'user', turnId: 'open', content: '未答复指令。'.repeat(120) });
+  messages.push({ messageId: 'open', role: 'user', turnId: 'open', content: '未答复指令。'.repeat(450) });
   const { summary, recentOffset } = buildPhaseSnapshot({ session: previous, messages, activeWorkOrders: orders });
   const core = summary.slice(0, recentOffset);
   for (const order of orders.slice(-5)) assert.ok(core.includes(`title-${order.status}`));
@@ -43,6 +63,22 @@ test('snapshot prioritizes active orders and keeps the last eight rounds within 
   const packed = packSessionPayloadForTable(session);
   assert.ok(Object.values(packed).every((value) => typeof value !== 'string' || Buffer.byteLength(value, 'utf16le') < 65536));
   assert.deepEqual(JSON.parse(unpackMessagePayloadFromTable(packed).json), session);
+});
+
+test('XML escaping preserves all eight recent rounds within the first-turn fallback budget', () => {
+  const messages = Array.from({ length: 16 }, (_, i) => ({
+    messageId: `m${i}`, turnId: `t${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
+    content: `Conclusion ${i}. ${'<'.repeat(360)}`,
+  }));
+  const snapshot = buildPhaseSnapshot({ session: previous, messages });
+  const session = { ...current, handoverSummary: snapshot.summary, handoverRecentOffset: snapshot.recentOffset,
+    handoverBrief: { status: 'pending', sourceSessionId: 'old' } };
+  const prompt = buildSuperMasterHandoverContext({ session, targetHostId: 'h', maxChars: 24 * 1024,
+    messages: [], phase: selectPhaseHandover(session, 't1') });
+  const recent = prompt.split('\n').filter((line) => /^(user|assistant) m\d+:/.test(line));
+  assert.equal(recent.length, 16);
+  assert.ok(recent.every((line, i) => line.includes(`Conclusion ${i}.`) && Buffer.byteLength(line) <= 400));
+  assert.ok(Buffer.byteLength(prompt) <= 24 * 1024);
 });
 
 test('ready before the first turn replaces the recent transcript; ready after it goes out once', () => {

@@ -71,7 +71,7 @@ function formatUnfinishedHandover(session, messages, budget, successorId) {
   const lines = [];
   let remaining = budget - Buffer.byteLength(header) - 64;
   for (const message of [...pending].reverse()) {
-    const full = formatHandoverMessage(message, HANDOVER_BYTES);
+    const full = escapeXmlText(formatHandoverMessage(message, HANDOVER_BYTES));
     const line = Buffer.byteLength(full) <= remaining ? full : `user ${message.messageId}: (read full instruction)`;
     if (Buffer.byteLength(line) > remaining) break;
     lines.push(line);
@@ -102,7 +102,7 @@ function formatTieredWorkOrders(orders, budget) {
     ? `Queue (query live details via get_task_status): ${QUEUED_TIERS.map((tier) => `${tier}: ${groups.get(tier)?.length || 0}`).join('; ')}`
     : '';
   const priorities = [...ACTIVE_TIERS, ...[...groups.keys()].filter((tier) => !ACTIVE_TIERS.includes(tier) && !QUEUED_TIERS.includes(tier))];
-  const format = (order, tier) => `${order.roomId}/${order.workOrderId} [${tier}] ${boundHandoverText(String(order.title || '').replace(/\s+/g, ' '), 120)}`;
+  const format = (order, tier) => `${order.roomId}/${order.workOrderId} [${tier}] ${boundHandoverText(escapeXmlText(order.title).replace(/\s+/g, ' '), 120)}`;
   const active = priorities.flatMap((tier) => (groups.get(tier) || []).map((order) => format(order, tier)));
   const lines = [];
   let remaining = budget - (queueSummary ? Buffer.byteLength(queueSummary) + 1 : 0);
@@ -127,10 +127,10 @@ function formatTieredWorkOrders(orders, budget) {
   return lines.join('\n') || '(none)';
 }
 
-function recentConversation(messages, budget, transform = (text) => text) {
+function recentConversation(messages, budget) {
   const lines = [];
   for (const message of superMasterConversation(messages).slice(-RECENT_MESSAGES).reverse()) {
-    const flat = transform(formatHandoverMessage(message, HANDOVER_BYTES).replace(/\s+/g, ' ').trim());
+    const flat = escapeXmlText(formatHandoverMessage(message, HANDOVER_BYTES).replace(/\s+/g, ' ').trim());
     const size = Math.min(RECENT_LINE_BYTES, budget - 1);
     if (size < 100) break;
     const prefix = boundHandoverText(flat, size - 3);
@@ -147,16 +147,21 @@ function recentConversation(messages, budget, transform = (text) => text) {
 }
 
 function buildPhaseSnapshot({ session, messages, activeWorkOrders = [] }) {
-  const core = [
+  const heading = [
     '[Super Master Phase Summary]',
     `Previous session: ${session.sessionId}`,
     'Active / pending acceptance work orders (query live details via get_task_status):',
     formatTieredWorkOrders(activeWorkOrders, 8500),
     '未完成/待接力指令 (unfinished instructions):',
-    formatUnfinishedHandover(session, messages, 6200, true),
   ].join('\n');
-  const recent = recentConversation(messages, SNAPSHOT_BYTES - Buffer.byteLength(core) - 80);
-  return { summary: `${core}\nRecent conversation (up to 8 rounds):\n${recent}`, recentOffset: core.length };
+  const recentHeading = '\nRecent conversation (up to 8 rounds):\n';
+  const recentBudget = RECENT_MESSAGES * (RECENT_LINE_BYTES + 1);
+  const unfinishedBudget = SNAPSHOT_BYTES - Buffer.byteLength(heading + recentHeading) - recentBudget - 1;
+  const core = `${heading}\n${formatUnfinishedHandover(session, messages, unfinishedBudget, true)}`;
+  return {
+    summary: `${core}${recentHeading}${recentConversation(messages, recentBudget)}`,
+    recentOffset: core.length,
+  };
 }
 
 const buildSuperMasterRolloverSummary = (args) => buildPhaseSnapshot(args).summary;
@@ -256,7 +261,7 @@ function buildSuperMasterHandoverContext({ session, targetHostId, messages, acti
   };
   append('unanswered_instructions', `未完成/待接力指令 (unfinished instructions; do not silently discard):\n${formatUnfinishedHandover(session, messages, 2600)}`);
   if (session.compactCheckpoint) append('compact_checkpoint', JSON.stringify(session.compactCheckpoint));
-  const recent = recentConversation(messages, Math.min(6400, Math.floor(remaining * 0.65)), escapeXmlText);
+  const recent = recentConversation(messages, Math.min(6400, Math.floor(remaining * 0.65)));
   append('active_work_orders', `Active / pending acceptance work orders (query live details via get_task_status):\n${formatTieredWorkOrders(activeWorkOrders, Math.max(0, remaining - Buffer.byteLength(recent) - 260))}`);
   if (legacySummary) append('previous_phase_summary', boundHandoverText(legacySummary, 1000));
   append('recent_conversation', recent, true);

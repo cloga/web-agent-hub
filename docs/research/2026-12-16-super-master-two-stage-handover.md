@@ -12,7 +12,7 @@ host tool isolation changes, or session metadata moves off Azure Table Storage.
 
 ## Executable guardrails
 
-- `super-master-two-stage-handover.test.js`: preserve recent conclusions in up to 16 bounded messages, prioritize live/exception orders over queued examples, test UTF-8/XML budgets, reject malformed Briefs and fence duplicate/late host events.
+- `super-master-two-stage-handover.test.js`: register the authenticated callback at cold start, cap each of up to 16 recent messages after XML escaping, prioritize live/exception orders over queued examples, reject malformed Briefs and fence duplicate/late host events.
 - `super-master-handover.test.js`: commit the delivery marker with the durable user-turn outbox; cover ready-first, fallback-then-late, and exact previous-phase message pagination and ACLs.
 - `adapter-foundations.test.mjs`: only run after a successful host claim and disable all tools, skills and MCP in an isolated low-effort turn. Reset never waits on the model. Recovery reuses the existing heartbeat; one claimed run is allowed per successor. Older adapters ignore the new command and fall back to the snapshot. Semantic dispatch stays on the already assigned Copilot SDK host; DSH shares the lookup and baseline behavior.
 

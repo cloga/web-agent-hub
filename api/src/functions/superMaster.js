@@ -2127,26 +2127,6 @@ async function handleSuperMasterRunReply(request) {
     return { status: 401, jsonBody: { error: 'Invalid host token.' } };
   }
 
-  app.http('superMasterHandoverBriefEvent', {
-    methods: ['POST'], authLevel: 'anonymous', route: 'super-master/session/{sessionId}/handover-brief',
-    handler: async (request) => {
-      const store = getStore();
-      const auth = await authenticateHostRequestAsync(request, store);
-      if (!auth) return { status: 401, jsonBody: { error: 'Invalid host token.' } };
-      const sessionId = sanitizeId(request.params?.sessionId);
-      let body;
-      try { body = await request.json(); } catch {
-        return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
-      }
-      if (!sessionId || !body || typeof body !== 'object' || Array.isArray(body)) {
-        return { status: 400, jsonBody: { error: 'Invalid Brief event.' } };
-      }
-      const accepted = await require('../lib/superMasterHandover').recordBriefEvent(store, sessionId, auth.hostId, body);
-      return accepted ? { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ok: true, ...accepted } }
-        : { status: 409, jsonBody: { error: 'Brief generation lease is not active for this host.' } };
-    },
-  });
-
   let body = {};
   try {
     body = await request.json();
@@ -2700,6 +2680,28 @@ app.http('superMasterRunReply', {
   authLevel: 'anonymous',
   route: 'super-master/runs/{runId}/reply',
   handler: handleSuperMasterRunReply,
+});
+
+app.http('superMasterHandoverBriefEvent', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'super-master/session/{sessionId}/handover-brief',
+  handler: async (request) => {
+    const store = getStore();
+    const auth = await authenticateHostRequestAsync(request, store);
+    if (!auth) return { status: 401, jsonBody: { error: 'Invalid host token.' } };
+    const sessionId = sanitizeId(request.params?.sessionId);
+    let body;
+    try { body = await request.json(); } catch {
+      return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+    }
+    if (!sessionId || !body || typeof body !== 'object' || Array.isArray(body)) {
+      return { status: 400, jsonBody: { error: 'Invalid Brief event.' } };
+    }
+    const accepted = await require('../lib/superMasterHandover').recordBriefEvent(store, sessionId, auth.hostId, body);
+    return accepted ? { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ok: true, ...accepted } }
+      : { status: 409, jsonBody: { error: 'Brief generation lease is not active for this host.' } };
+  },
 });
 
 async function handleSuperMasterReasoningTelemetry(request) {
