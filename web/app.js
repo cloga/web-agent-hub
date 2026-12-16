@@ -2052,6 +2052,8 @@
   function renderSidebarChrome() {
     const languageButton = document.getElementById('sidebar-language-btn');
     languageButton.textContent = window.SidebarI18n.getLanguage() === 'en' ? '中文' : 'EN';
+    const dashboardLabel = document.getElementById('agent-dashboard-btn-label');
+    if (dashboardLabel) dashboardLabel.textContent = nav('agentDashboard');
     for (const [id, key] of [
       ['sidebar-language-btn', 'switchLanguage'], ['sidebar-close-btn', 'closeSidebar'],
       ['menu-btn', 'toggleSidebar'], ['logout-btn', 'logout'],

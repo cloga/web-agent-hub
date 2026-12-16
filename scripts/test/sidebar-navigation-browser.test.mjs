@@ -43,6 +43,9 @@ async function checkCopy(page, language) {
   assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
   assert.deepEqual(await page.locator('.favorite-open .tree-session-time').allTextContents(), expected.times);
   assert.equal(await page.locator('.game-entity-count').first().textContent(), expected.count);
+  assert.ok(await page.locator('#sidebar').getByRole('button', {
+    name: language === 'en' ? 'Agent Dashboard' : 'Agent 看板', exact: true,
+  }).isVisible());
   for (const selector of ['.game-entity-row .room-create-btn', '.favorite-more', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
     const label = await page.locator(selector).first().getAttribute('aria-label');
     assert.ok(label && /\p{Script=Han}/u.test(label) === (language === 'zh-CN'), `${language}: ${selector} aria-label: ${label}`);
