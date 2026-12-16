@@ -1,16 +1,17 @@
 # Live streaming timeline UX benchmark — 2026-12-16
 
+**Verified:** 2026-12-17 · **Recheck when:** the relay or persisted history can preserve all text/tool boundaries · **Related assets:** `web/live-stream-timeline.js`, `api/test/chat-rendering.test.js`, `scripts/verify-live-turn-timers.mjs`.
+
 | Reference | What we adopted |
 | --- | --- |
-| [Anthropic Claude Messages API](https://platform.claude.com/docs/en/claude_api_primer) | Streaming content arrives in indexed blocks with start, delta, and stop events. Preserve the order of narration and tools instead of regrouping them by type. |
-| Vercel AI SDK [`UIMessage.parts`](https://ai-sdk.dev/docs/reference/ai-sdk-core/ui-message) and [AI Elements `ChainOfThought`](https://elements.ai-sdk.dev/components/chain-of-thought) | Separate typed message parts from their presentation. Borrow the compact disclosure and active-step affordance, not React/Radix or any display of private reasoning. |
-| [VS Code Copilot Chat tool calls](https://code.visualstudio.com/docs/agents/run/tools) | Group tool activity in the conversation with expandable detail; keep the answer separate and easy to find. |
+| Vercel AI SDK [`UIMessage.parts`](https://ai-sdk.dev/docs/reference/ai-sdk-core/ui-message) | Render typed, ordered message parts instead of reclassifying previous text when tools arrive. |
+| [VS Code Copilot Chat tool calls](https://code.visualstudio.com/docs/agents/run/tools) | Group contiguous tool activity in the conversation with expandable detail. |
 
-We rejected a full content-block protocol migration, a rich per-tool component library, and a separate activity pane. They add compatibility, payload, or mobile layout cost without making the turn easier to follow. The existing text epoch remains the boundary; a reset can carry the just-ended narration without adding another event. Older workers fall back to observed text and tool hints; narration missed before reconnect cannot be reconstructed from tool-only history.
+**Decision:** project `text(epoch) → tool_group → text(epoch)` from the existing `textEpoch`, `archivedText`, `text`, and tool ordinals. Keep each text node in the reply and patch tool disclosures in place. We rejected the top-card archive (it visibly retracts prose), a protocol or storage migration, and a component framework. A reconnect snapshot can recover only its current text and the immediately preceding archived epoch; other unseen prose is not inferred. On a cold reload, tool-only history renders before final content. Native history messages with their own identities remain available for quote/copy.
 
 **Executable guardrails**
 
-1. **Order:** at 360, 390, and 1280 px the same process card precedes the live bubble and completed reply. Check DOM order and rendered bounds.
-2. **Retention:** two tool rounds retain narration and tools in order; old echoes and replayed epochs do not add copies. The expanded list keeps the latest 100 observed rows and signals missing or evicted rows.
-3. **Safety:** progress notes may render inline code, emphasis, and safe web links; raw HTML and unsafe link targets never become executable DOM.
-4. **Handoff:** `turn.done` keeps the card in place when there are tool steps, a positive tool count, or archived narration. Final answer text alone never creates a completed card, including after reload. The default preview transitions away; explicitly open disclosures, active selections, and reduced-motion preferences are respected.
+1. **Order and identity:** assert two narration-to-tool transitions, unchanged text nodes, increasing vertical bounds and no overflow at 360, 390, and 1280 px in business, tech, and playful.
+2. **Retention:** exercise reconnect gaps, steered ordinal offsets, late step updates, and legacy hint echoes. Bound tool rows and signal missing rows without evicting observed narration.
+3. **Safety:** use the existing safe Markdown renderer and telemetry decoration; raw HTML and unsafe links stay inert.
+4. **Handoff:** the live row and final text survive `turn.done` and delayed history. Closed groups become single-line summaries with inert panels; explicitly opened groups, selections, and reduced-motion preferences survive. A plain reply has no tool group. A runtime budget alert appears once per turn after the timeline parts, not inside a tool group.

@@ -50,7 +50,9 @@
 
   function mergeStreamTextWithProgress(stream, payload = {}, snapshot = false) {
     const merged = mergeStreamText(stream, payload, snapshot);
-    return { ...merged, ...window.LiveStreamTimeline.archive(stream, payload, merged.textEpoch || 0, traceCount(stream)) };
+    const snapshotCount = !snapshot ? 0 : Number.isSafeInteger(payload?.traceRevision) ? traceCount(payload)
+      : Array.isArray(payload?.tools) ? payload.tools.length : 0;
+    return { ...merged, ...window.LiveStreamTimeline.recordText(stream, merged, payload, traceCount(stream), snapshotCount) };
   }
 
   function executionStepAt(value) {
@@ -180,64 +182,37 @@
     }
   }
 
-  function executionTraceTitle(stream) {
+  function executionTraceTitle(stream, count) {
     if (!Number.isSafeInteger(stream.traceRevision)) return '执行轨迹（调用总数未知）';
-    const count = traceCount(stream);
     return stream.traceIncomplete ? `执行轨迹（已确认 ${count} 次，实际总数未知）` : `执行轨迹（累计 ${count} 次）`;
   }
 
-  function renderProcessTool(node, { ordinal, step }, hasTime) {
+  function describeProcessTool(step, hasTime) {
     const { status, durationMs } = step || {};
     const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束', unknown: '结果未知' }[status];
     const text = [executionStepLabel(step), outcome,
       Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
       .filter(Boolean).join(' · ');
-    const time = hasTime ? formatExecutionStepTime(step?.at) : '';
-    const signature = JSON.stringify([ordinal, time, text, step?.errorKind]);
-    if (node._stepSignature === signature) return;
-    node._stepSignature = signature;
-    node.value = ordinal;
-    node.classList.toggle('is-running', status === 'running');
-    let number = node.querySelector('.trace-step-num');
-    let label = node.querySelector('.trace-step-text');
-    let stamp = node.querySelector('.trace-step-time');
-    if (!number) {
-      number = document.createElement('span');
-      number.className = 'trace-step-num';
-      number.setAttribute('aria-hidden', 'true');
-      number.textContent = `${ordinal}.`;
-      label = document.createElement('span');
-      label.className = 'trace-step-text';
-      node.append(number, label);
-    }
-    if (time && !stamp) {
-      stamp = document.createElement('span');
-      stamp.className = 'trace-step-time';
-      label.before(stamp);
-    } else if (!time && stamp) {
-      stamp.remove();
-      stamp = null;
-    }
-    if (stamp && stamp.textContent !== time) stamp.textContent = time;
-    label.textContent = text;
-    globalThis.HubToolTelemetry?.decorateStep(label, step);
+    return { text, time: hasTime ? formatExecutionStepTime(step?.at) : '' };
   }
 
-  function updateProcessCard(card, stream, completed = false, hint = '') {
-    window.LiveStreamTimeline.updateCard(card, stream, {
-      completed, hint, title: executionTraceTitle(stream),
-      count: Math.max(traceCount(stream), stream.tools?.length || 0),
-      appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
-      renderTool: renderProcessTool,
-    });
-  }
-
-  function mountProcessCard(row, turnId) {
+  function mountTurnTimeline(row, turnId) {
     row.dataset.processKey = JSON.stringify([state.activeSessionId, turnId]);
-    const card = window.LiveStreamTimeline.createCard();
-    row.appendChild(card);
-    restoreMessageDetails(card, `process:${row.dataset.processKey}`);
-    return card;
+    const timeline = document.createElement('div');
+    timeline.className = 'turn-timeline';
+    row.appendChild(timeline);
+    return timeline;
+  }
+
+  function updateTurnTimeline(row, timeline, stream, { completed = false, hint = '', finalBubble, finalText } = {}) {
+    window.LiveStreamTimeline.update(timeline, stream, {
+      completed, hint, finalBubble, finalText,
+      renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
+      mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
+      groupTitle: (count) => executionTraceTitle(stream, count),
+      appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
+      describeTool: describeProcessTool,
+    });
   }
 
   function combineExecutionTraces(parts, turnId) {
@@ -245,6 +220,7 @@
     let totalCount = 0;
     const tools = [];
     const timelineNotes = [];
+    const textParts = [];
     for (const part of parts) {
       const count = Math.max(traceCount(part), part.tools.length);
       part.tools.forEach((step, index) => {
@@ -253,13 +229,21 @@
       for (const note of part.timelineNotes || []) {
         timelineNotes.push({ ...note, after: totalCount + note.after, id: timelineNotes.length + 1 });
       }
+      if (part.text || part.textParts?.length) {
+        for (const text of window.LiveStreamTimeline.textRecords(part, count)) {
+          textParts.push({ ...text, after: totalCount + text.after });
+        }
+      }
       totalCount += count;
     }
+    const last = parts.at(-1);
     const counted = (part) => Number.isSafeInteger(part.traceRevision);
-    return { turnId, tools, totalCount, timelineNotes, processTurnId: parts.at(-1).turnId,
+    return { turnId, tools, totalCount, timelineNotes, textParts, processTurnId: last.turnId,
+      textEpoch: last.textEpoch, finalTextKey: last.finalTextKey || (textParts.length ? window.LiveStreamTimeline.textKey(last) : undefined),
       ...globalThis.LiveStreamTimeline?.mergeAlerts?.(parts),
       traceRevision: parts.some(counted) ? 0 : undefined,
-      traceIncomplete: parts.some((part) => part.traceIncomplete || (!counted(part) && part.tools.length)),
+      traceIncomplete: parts.some((part) => (part.traceIncomplete && hasExecutionEvidence(part))
+        || (!counted(part) && part.tools.length)),
     };
   }
 
@@ -348,7 +332,8 @@
       }
       return Boolean(String(message.content || '').trim() || hasAtt);
     };
-    const traces = new Map(completedTraces.filter(hasExecutionEvidence).map((trace) => [trace.turnId, trace]));
+    const traces = new Map(completedTraces.filter((trace) =>
+      hasExecutionEvidence(trace) || trace.textParts?.length || trace.textAfter != null).map((trace) => [trace.turnId, trace]));
     const visibleAssistantTurns = new Set();
     const silentAssistantTurns = new Set();
     const traceOrder = new Map();
@@ -8993,7 +8978,7 @@
       .map((row) => [row.dataset.processKey, row]));
     const candidates = Array.from(output.children);
     const keys = new Set(candidates.map((row) => row.dataset.renderKey));
-    const handoffs = new Set(candidates.filter((row) => row._completedProcessTrace)
+    const handoffs = new Set(candidates.filter((row) => row._completedTimeline)
       .map((row) => processRows.get(row.dataset.processKey)));
     for (const [key, row] of existing) {
       if (!keys.has(key) && !handoffs.has(row)) row.remove();
@@ -9001,7 +8986,7 @@
     const reused = new Map();
     let cursor = container.firstElementChild;
     for (const candidate of candidates) {
-      const completed = candidate._completedProcessTrace;
+      const completed = candidate._completedTimeline;
       const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
       const same = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate);
       const collab = old?._collabRuns && candidate._collabRuns;
@@ -9019,19 +9004,22 @@
         row._liveTurn = live;
         renderLiveTurnContent(row, live.stream);
       }
-      if (reuseProcess) {
-        const card = row.querySelector('.live-process-card');
-        for (const child of [...row.children]) if (child !== card) child.remove();
-        card.querySelector('[data-live-stream-status]')?.remove();
-        card.querySelector('[data-live-prompt-context]')?.remove();
-        delete row.dataset.liveSingleStream;
-        delete row.dataset.liveRoomStreamTurnId;
-        row.dataset.completedTraceTurnId = completed.turnId;
-        row.dataset.renderKey = candidate.dataset.renderKey;
-        row._renderSignature = candidate._renderSignature;
-        row._completedProcessTrace = completed;
-        delete row._liveTurn;
-        updateProcessCard(card, completed, true);
+      if (completed) {
+        const timeline = row.querySelector('.turn-timeline');
+        if (reuseProcess && (!row._completedTimeline || row._renderSignature !== candidate._renderSignature)) {
+          for (const child of [...row.children]) if (child !== timeline) child.remove();
+          let anchor = timeline;
+          for (const child of [...candidate.children]) {
+            if (child.classList.contains('turn-timeline')) anchor = null;
+            else row.insertBefore(child, anchor);
+          }
+          for (const attribute of row.getAttributeNames()) row.removeAttribute(attribute);
+          for (const attribute of candidate.attributes) row.setAttribute(attribute.name, attribute.value);
+          row._renderSignature = candidate._renderSignature;
+          delete row._liveTurn;
+        }
+        row._completedTimeline = completed;
+        updateTurnTimeline(row, timeline, completed.trace, completed);
       }
       reused.set(candidate, row);
       if (old === cursor && row !== old) {
@@ -9098,6 +9086,10 @@
     const label = status.querySelector('[role="status"]');
     const text = sourceLabel ? `${phase} · ${sourceLabel}` : phase;
     if (label.textContent !== text) label.textContent = text;
+    const queueReason = status.querySelector('[data-live-queue-reason]');
+    const reason = stream.queued ? stream.queuedReason || '' : '';
+    if (queueReason.textContent !== reason) queueReason.textContent = reason;
+    queueReason.hidden = !reason;
     const since = stream.lastProgressAt || (stream.awaiting ? stream.startedAt : 0);
     const waiting = !stream.queued && (host?.online === false || stream.awaiting || stream.unsynced || phase === '等待模型继续输出…');
     const elapsed = waiting && since > 0 && now - since >= 1000 ? `至少 ${formatTurnDuration(now - since)}` : '';
@@ -9138,8 +9130,8 @@
       ensureSelectionDeferredRenderListener();
       return;
     }
-    const processCard = row.querySelector('.live-process-card') || mountProcessCard(row, stream.turnId);
-    let status = processCard.querySelector('[data-live-stream-status]');
+    const timeline = row.querySelector('.turn-timeline') || mountTurnTimeline(row, stream.turnId);
+    let status = row.querySelector('[data-live-stream-status]');
     if (!status) {
       status = document.createElement('span');
       status.className = 'activity-status';
@@ -9150,6 +9142,8 @@
       const label = document.createElement('span');
       label.className = 'activity-text';
       label.setAttribute('role', 'status');
+      const queueReason = document.createElement('span');
+      queueReason.dataset.liveQueueReason = '1';
       const duration = document.createElement('span');
       duration.className = 'turn-wait-duration';
       duration.dataset.liveWaitDuration = '1';
@@ -9159,8 +9153,8 @@
       freshness.dataset.liveFreshness = '1';
       freshness.title = '当前运行中的工具距上次收到进展事件的时长';
       freshness.hidden = true;
-      status.append(pulse, label, duration, freshness);
-      processCard.querySelector('summary').appendChild(status);
+      status.append(pulse, label, queueReason, duration, freshness);
+      timeline.before(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status._liveStatus = { stream, sourceLabel: row._liveTurn.sourceLabel };
@@ -9174,7 +9168,7 @@
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
     const promptContext = row._liveTurn.promptContext || '';
-    let promptRef = processCard.querySelector('[data-live-prompt-context]');
+    let promptRef = row.querySelector('[data-live-prompt-context]');
     if (!promptContext) {
       promptRef?.remove();
       promptRef = null;
@@ -9183,7 +9177,7 @@
         promptRef = document.createElement('div');
         promptRef.className = 'live-turn-prompt-ref';
         promptRef.dataset.livePromptContext = '1';
-        processCard.querySelector('details').after(promptRef);
+        status.after(promptRef);
       }
       const refText = `正在回应：${promptContext}`;
       if (promptRef.textContent !== refText) {
@@ -9193,34 +9187,18 @@
     }
 
     const hint = stream.tool || '';
-    const queuedReason = stream.queued && typeof stream.queuedReason === 'string' ? stream.queuedReason.trim() : '';
     const fragments = row._liveTurn.traceFragments;
     const displayedTrace = fragments?.length
       ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
-    updateProcessCard(processCard, displayedTrace, false, queuedReason || (!waiting ? hint : ''));
+    updateTurnTimeline(row, timeline, displayedTrace, { hint: !waiting ? hint : '' });
 
-    let bubble = row.querySelector('[data-live-stream-bubble]');
     let actions = row.querySelector('[data-live-stream-actions]');
-    if (!stream.text) {
-      bubble?.remove();
-      actions?.remove();
-      return;
-    }
-    if (!bubble) {
-      bubble = document.createElement('div');
-      bubble.className = 'msg-bubble md-body';
-      bubble.dataset.liveStreamBubble = '1';
-      processCard.after(bubble);
-    }
-    if (bubble._streamText !== stream.text) {
-      renderMarkdownToElement(bubble, stream.text, [], { isStreaming: true });
-      bubble._streamText = stream.text;
-    }
-    if (!actions) {
+    if (!actions && timeline.querySelector('[data-text-epoch]')) {
       actions = document.createElement('div');
       actions.className = 'msg-actions';
       actions.dataset.liveStreamActions = '1';
-      actions.appendChild(createMessageCopyButton(() => bubble._streamText, '复制当前已输出内容'));
+      actions.appendChild(createMessageCopyButton(() =>
+        [...timeline.querySelectorAll('[data-text-epoch]')].map((node) => node._streamText).join('\n\n'), '复制当前已输出内容'));
       row.appendChild(actions);
     }
   }
@@ -11902,6 +11880,11 @@
     const orderedMessages = groupSuperMasterMessages(
       attachCompletedExecutionTraces(entries, completedTraces, { directHistory, history: state.messages }), state.activeSessionId, state.messages,
     );
+    const replyTimelines = new Map();
+    for (const { _completedExecutionTrace: trace, _traceAnchorMessage: anchor } of orderedMessages) {
+      if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
+        && (trace.processTurnId || trace.turnId) === (anchor.turnId || anchor.messageId)) replyTimelines.set(anchor, trace);
+    }
     const canInlineReset = Boolean(activeSession?.isSuperMaster && !activeSession.archivedAt);
     const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
@@ -11969,6 +11952,7 @@
       renderingMessageIndex = msgIdx;
       if (m && m._completedExecutionTrace) {
         const anchorMsg = m._traceAnchorMessage;
+        if (replyTimelines.get(anchorMsg) === m._completedExecutionTrace) continue;
         const anchorRendered = !anchorMsg
           || renderedAnchors.has(anchorMsg)
           || Boolean(anchorMsg.superMasterRun && renderedAnchorRuns.has(anchorMsg.superMasterRun));
@@ -11977,9 +11961,8 @@
         row.className = 'msg-row assistant';
         const trace = m._completedExecutionTrace;
         row.dataset.completedTraceTurnId = trace.turnId;
-        row._completedProcessTrace = trace;
-        const card = mountProcessCard(row, trace.processTurnId || trace.turnId);
-        updateProcessCard(card, trace, true);
+        row._completedTimeline = { trace, completed: true };
+        mountTurnTimeline(row, trace.processTurnId || trace.turnId);
         appendRow(row);
         const anchorRow = renderedAnchorRows.get(anchorMsg) || renderedAnchorRows.get(anchorMsg?.superMasterRun);
         if (anchorMsg?.role === 'assistant' && anchorRow) anchorRow.before(row);
@@ -12297,7 +12280,14 @@
         });
         bubble.prepend(quoteBtn);
       }
-      row.appendChild(bubble);
+      const timelineTrace = replyTimelines.get(m);
+      if (timelineTrace) {
+        if (hasExecutionEvidence(timelineTrace)) row.dataset.completedTraceTurnId = timelineTrace.turnId;
+        row._completedTimeline = { trace: timelineTrace, completed: true, finalText: m.content || '', finalBubble: bubble };
+        mountTurnTimeline(row, timelineTrace.processTurnId || timelineTrace.turnId);
+      } else {
+        row.appendChild(bubble);
+      }
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
       const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
@@ -12444,7 +12434,7 @@
             e.stopPropagation();
             openMsgMoreMenu({
               anchorBtn: moreBtn,
-              msgRow: row,
+              msgRow: moreBtn.closest('.msg-row'),
               previewText,
               primaryItems,
               secondaryItems,
@@ -14582,6 +14572,7 @@
       next.tools = Array.isArray(next.tools) ? next.tools.map(normalizeExecutionStep) : [];
       next.totalCount = traceCount({ ...next, tools: next.tools || [] });
       const sameTurn = prev.turnId === next.turnId;
+      if (next.text?.trim() && next.textAfter == null) next.textAfter = sameTurn ? traceCount(prev) : next.totalCount;
       if (!sameTurn && next.startedAt === prev.startedAt) {
         next.startedAt = 0;
       }
@@ -14894,7 +14885,7 @@
     const previous = state.completedExecutionTraces.get(key);
     const source = { tools: [], ...previous, ...stream };
     const trace = terminal ? { ...source, ...restoreExecutionTrace(source, terminal) } : source;
-    if (!hasExecutionEvidence(trace)) return;
+    if (!hasExecutionEvidence(trace) && !trace.textParts?.length && trace.textAfter == null) return;
     state.completedExecutionTraces.set(key, {
       sessionId, turnId,
       tools: trace.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
@@ -14902,8 +14893,10 @@
       traceRevision: trace.traceRevision,
       traceIncomplete: trace.traceIncomplete || !(terminal || (previous && !previous.traceIncomplete)),
       steeredTurnIds: (source.steeredTurnIds || []).slice(),
-      replyToTurnId: source.replyToTurnId,
+      replyToTurnId: source.replyToTurnId || (trace.textParts?.length ? turnId : undefined),
       timelineNotes: trace.timelineNotes,
+      runawayAlert: trace.runawayAlert,
+      text: trace.text, textEpoch: trace.textEpoch, textAfter: trace.textAfter, textParts: trace.textParts,
     });
     if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
       state.completedExecutionTraces.delete(state.completedExecutionTraces.keys().next().value);
