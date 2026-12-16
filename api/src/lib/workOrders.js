@@ -395,10 +395,7 @@ async function findOriginalNodeResultTime(store, node, appendTurns) {
     try {
       page = await store.listMessagePage(sessionId, { limit: 100, before });
     } catch (error) {
-      // The legacy Azure count initializer can dereference a null mutation result after deletion.
-      const countInitializationRace = !Number.isInteger(session.messageCount) && error instanceof TypeError
-        && error.message === "Cannot read properties of null (reading 'messageCount')";
-      if ((error.statusCode === 404 || error.message === 'Cannot read messages for a missing session.' || countInitializationRace)
+      if ((error.statusCode === 404 || error.message === 'Cannot read messages for a missing session.')
         && (await store.getSession(sessionId)) === null) return '';
       throw error;
     }

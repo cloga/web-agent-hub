@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
+const { gzipSync, gunzipSync } = require('node:zlib');
+const { indexedTable } = require('./helpers/indexed-table');
 
 const origLoad = Module._load;
 Module._load = function patchedLoad(request, parent, isMain) {
@@ -31,6 +33,7 @@ const {
 } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const cookieFor = (memberId) => buildSessionCookie(signSessionToken(memberId)).split(';')[0];
+const { AzureLedgerPageCache } = require('../src/lib/ledgerSnapshotCache');
 const { projectWorkOrderInbox } = require('../src/lib/workOrderInbox');
 const { loadProactiveScope } = require('../src/lib/superMasterProactive');
 const {
@@ -49,75 +52,61 @@ function makeReq({ method = 'GET', url = 'http://localhost/api/super-master/work
   };
 }
 
-function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}) {
-  const store = Object.create(AzureStorageStore.prototype);
+function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0, ledgerViewTable } = {}) {
   const metrics = {
     tableScans: 0,
+    pointReads: 0,
+    orderQueries: [],
     blobUploads: 0,
     blobDownloads: 0,
+    viewBytes: 0,
   };
   const makeTable = () => {
-    const rows = new Map();
-    const keyOf = (pk, rk) => `${pk}\0${rk}`;
-    return {
-      rows,
-      async createTable() {},
-      async getEntity(pk, rk) {
-        const entry = rows.get(keyOf(pk, rk));
-        if (!entry) {
-          const err = new Error('Not found');
-          err.statusCode = 404;
-          throw err;
-        }
-        return { ...entry };
-      },
-      async createEntity(entity) {
-        const k = keyOf(entity.partitionKey, entity.rowKey);
-        if (rows.has(k)) {
-          const err = new Error('Conflict');
-          err.statusCode = 409;
-          throw err;
-        }
-        rows.set(k, { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async upsertEntity(entity) {
-        rows.set(keyOf(entity.partitionKey, entity.rowKey), { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async updateEntity(entity) {
-        rows.set(keyOf(entity.partitionKey, entity.rowKey), { ...entity, etag: `etag_${Date.now()}_${Math.random()}` });
-      },
-      async deleteEntity(pk, rk) {
-        rows.delete(keyOf(pk, rk));
-      },
-      async *listEntities({ queryOptions } = {}) {
-        metrics.tableScans += 1;
-        if (tableScanDelayMs > 0) await new Promise((r) => setTimeout(r, tableScanDelayMs));
-        const filter = queryOptions?.filter || '';
-        const pkMatch = filter.match(/PartitionKey eq '([^']+)'/);
-        const wantedPk = pkMatch ? pkMatch[1].replace(/''/g, "'") : null;
-        for (const entry of rows.values()) {
-          if (!wantedPk || entry.partitionKey === wantedPk) yield { ...entry };
-        }
-      },
+    const { table } = indexedTable({ emptyPage: true });
+    const get = table.getEntity;
+    table.getEntity = (...args) => { metrics.pointReads++; return get(...args); };
+    const list = table.listEntities;
+    table.listEntities = (options) => {
+      metrics.tableScans++;
+      const filter = options?.queryOptions?.filter || '';
+      if (filter.startsWith("PartitionKey eq 'wo_")) metrics.orderQueries.push(filter);
+      if (!tableScanDelayMs) return list(options);
+      const iterate = async function* (iterator) {
+        await new Promise((r) => setTimeout(r, tableScanDelayMs));
+        yield* iterator;
+      };
+      return Object.assign(iterate(list(options)), {
+        byPage: (pageOptions) => iterate(list(options).byPage(pageOptions)),
+      });
     };
+    return table;
   };
+  let version = 0;
   const blobs = new Map();
-  store.hostsTable = makeTable();
-  store.sessionsTable = makeTable();
-  store.messagesTable = makeTable();
-  store.authTable = makeTable();
-  store.blobContainer = {
+  const backing = {
+    hostsTable: makeTable(), sessionsTable: makeTable(), messagesTable: makeTable(), authTable: makeTable(),
+  };
+  backing.blobContainer = {
     async createIfNotExists() {},
     getBlockBlobClient(blobKey) {
       return {
         async uploadData(buf) {
-          metrics.blobUploads += 1;
-          blobs.set(blobKey, Buffer.from(buf));
+          if (blobKey.startsWith('work-orders/')) metrics.blobUploads++;
+          const etag = String(++version);
+          blobs.set(blobKey, { data: Buffer.from(buf), etag });
+          return { etag };
         },
-        async downloadToBuffer() {
-          metrics.blobDownloads += 1;
-          if (blobReadDelayMs > 0) await new Promise((r) => setTimeout(r, blobReadDelayMs));
-          return blobs.get(blobKey) || Buffer.from('{}');
+        async downloadToBuffer(offset = 0, count, { conditions } = {}) {
+          if (blobKey.startsWith('work-orders/')) {
+            metrics.blobDownloads++;
+            if (blobReadDelayMs > 0) await new Promise((r) => setTimeout(r, blobReadDelayMs));
+          }
+          const blob = blobs.get(blobKey);
+          if (!blob) throw Object.assign(new Error('Blob missing'), { statusCode: 404 });
+          if (conditions?.ifMatch && conditions.ifMatch !== blob.etag) throw Object.assign(new Error('Blob changed'), { statusCode: 412 });
+          const result = blob.data.subarray(offset, count === undefined ? undefined : offset + count);
+          if (blobKey.startsWith('ledger-views/')) metrics.viewBytes += result.length;
+          return result;
         },
         async deleteIfExists() {
           blobs.delete(blobKey);
@@ -125,12 +114,96 @@ function createMockAzureStore({ tableScanDelayMs = 0, blobReadDelayMs = 0 } = {}
       };
     },
   };
-  store.storageCredential = null;
-  store.blobPublicBaseUrl = '';
-  store._initialized = true;
-  store._ledgerRevision = 0;
-  return { store, metrics };
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), backing, {
+    _initialized: true,
+    _ledgerRevision: 0,
+    ...(ledgerViewTable && { _azureLedgerPages: new AzureLedgerPageCache(ledgerViewTable, backing.blobContainer) }),
+  });
+  return { store: open(), open, metrics, blobs };
 }
+
+test('Azure SDK round-trips a recent failure expiry and cleans up rejected ledger views', async (t) => {
+  const { TableClient } = require('@azure/data-tables');
+  const { createHttpHeaders } = require('@azure/core-rest-pipeline');
+  const failedAt = Date.parse('2026-01-05T00:00:00.123Z');
+  const expiresAt = failedAt + 86_400_001;
+  t.mock.timers.enable({ apis: ['Date'], now: failedAt + 1 });
+  t.after(() => resetStoreForTest());
+
+  let manifest, rejectStatus;
+  let etag = 0;
+  const ledgerViewTable = new TableClient('https://table.example.invalid', 'sessions', {
+    retryOptions: { maxRetries: 0 },
+    httpClient: {
+      async sendRequest(request) {
+        const reply = (status, body) => ({
+          request, status, headers: createHttpHeaders({ 'content-type': 'application/json' }),
+          bodyAsText: JSON.stringify(body),
+        });
+        if (request.method === 'GET') return manifest ? reply(200, manifest) : reply(404);
+        assert.ok(['POST', 'PUT'].includes(request.method));
+        const row = JSON.parse(request.body);
+        for (const [key, value] of Object.entries(row)) {
+          if (typeof value === 'number' && Number.isInteger(value) && !row[`${key}@odata.type`]
+            && (value < -2147483648 || value > 2147483647)) {
+            return reply(400, { 'odata.error': { code: 'InvalidInput', message: { value: `${key} exceeds Edm.Int32` } } });
+          }
+        }
+        if (request.method === 'PUT') assert.equal(request.headers.get('if-match'), manifest['odata.etag']);
+        if (rejectStatus === 400 || rejectStatus === 412) return reply(rejectStatus);
+        manifest = { ...row, 'odata.etag': `W/"${++etag}"` };
+        return reply(rejectStatus || 204);
+      },
+    },
+  });
+  const { store, open, blobs } = createMockAzureStore({ ledgerViewTable });
+  const memory = new MemoryStore();
+  const memberId = 'member_a_157';
+  const roomId = 'wire42';
+  const time = new Date(failedAt).toISOString();
+  for (const backing of [store, memory]) {
+    await backing.saveAgentNode({ agentId: 'visible', allowedMembers: [memberId] });
+    await backing.createSession({ sessionId: roomId, memberId, hostId: 'visible', kind: 'room', participants: ['visible'] });
+    await backing.createWorkOrder(roomId, {
+      workOrderId: 'wire_failure', title: 'Recent failure', targetHostId: 'visible',
+      status: 'failed', completedAt: time,
+    });
+  }
+  const ledger = async (backing) => {
+    resetStoreForTest(backing);
+    return handleSuperMasterWorkOrders(makeReq({ headers: { cookie: cookieFor(memberId) } }), {
+      error: (...args) => t.diagnostic(args.join(' ')),
+    });
+  };
+  const before = await ledger(memory);
+  assert.equal(before.status, 200);
+  assert.deepEqual(await ledger(open()), before);
+  assert.equal(manifest['expiresAt@odata.type'], 'Edm.Int64');
+  assert.equal(manifest.expiresAt, String(expiresAt));
+  assert.equal(before.jsonBody.workOrders.length, 1);
+  const firstBlob = manifest.blobKey;
+
+  t.mock.timers.setTime(expiresAt - 1);
+  assert.deepEqual(await ledger(open()), await ledger(memory));
+  assert.equal(manifest.blobKey, firstBlob, 'valid through the last millisecond before expiry');
+  delete manifest['expiresAt@odata.type'];
+  assert.deepEqual(await ledger(open()), await ledger(memory), 'also accepts a legacy decimal-string expiry');
+
+  t.mock.timers.setTime(expiresAt);
+  for (const status of [400, 412, 503]) {
+    rejectStatus = status;
+    const response = await ledger(open());
+    if (status === 412) assert.deepEqual(response, await ledger(memory));
+    else assert.equal(response.status, 503);
+    const views = [...blobs.keys()].filter((key) => key.startsWith('ledger-views/'));
+    assert.deepEqual(views, [manifest.blobKey], `only the published view survives HTTP ${status}`);
+    if (status !== 503) assert.equal(manifest.blobKey, firstBlob);
+  }
+  assert.notEqual(manifest.blobKey, firstBlob);
+  assert.equal(manifest.expiresAt, undefined, 'replacement omits the expiry once the failure goes stale');
+  assert.deepEqual(await ledger(open()), await ledger(memory));
+  assert.equal((await ledger(open())).jsonBody.workOrders[0].autoArchivedReason, 'stale');
+});
 
 test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoids per-page rescans, avoids Blob downloads, preserves ACL & drift safety, and completes well under 20s', async () => {
   const { store, metrics } = createMockAzureStore({ tableScanDelayMs: 8, blobReadDelayMs: 25 });
@@ -236,6 +309,7 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
 
     // Reset counters before full 7-page refresh
     metrics.tableScans = 0;
+    metrics.orderQueries.length = 0;
     metrics.blobDownloads = 0;
 
     const startedAt = performance.now();
@@ -274,10 +348,9 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
     assert.equal(httpRequests, 7);
     assert.equal(collected.size, 660);
     assert.equal(total, 660);
-    const refreshTableScans = metrics.tableScans;
+    const refreshTableScans = metrics.orderQueries.length;
     const refreshBlobDownloads = metrics.blobDownloads;
-    // 1 scan for agentNodes + 1 scan for sessions + 2 scans for smA/roomA partitions = 4 table scans total (NOT 7 * 4 = 28!)
-    assert.ok(refreshTableScans <= 6, `expected <=6 table scans for 7-page refresh, got ${refreshTableScans}`);
+    assert.equal(refreshTableScans, 2, 'only the two visible legacy rooms need materialization');
     // Only the 16 legacy Blob records without listSummaryJson are downloaded (in parallel, once across all 7 pages — NOT 132*7=924!)
     assert.equal(refreshBlobDownloads, 16, `expected only 16 legacy Blob downloads across 7 pages (0 for 116 indexed Blobs), got ${refreshBlobDownloads}`);
     assert.ok(elapsedMs < 5000, `expected 7-page refresh well below 20s budget, got ${elapsedMs.toFixed(1)}ms`);
@@ -336,6 +409,135 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
   } finally {
     resetStoreForTest();
   }
+});
+
+test('Azure ledger retries first head conflicts and adopts the concurrent winner', async (t) => {
+  for (const statusCode of [409, 412]) {
+    await t.test(String(statusCode), async (t) => {
+      const { store } = createMockAzureStore();
+      const create = store.sessionsTable.createEntity.bind(store.sessionsTable);
+      let attempts = 0;
+      t.mock.method(store.sessionsTable, 'createEntity', async (row) => {
+        assert.equal(row.rowKey, '!ledger1');
+        if (++attempts === (statusCode === 412 ? 2 : 1)) await create({ ...row, generation: 'winner' });
+        throw Object.assign(new Error('head creation raced'), { statusCode });
+      });
+      const source = await store.getWorkOrderLedgerSources(['first']);
+      assert.deepEqual(source.revision, [['winner', 0]]);
+      assert.deepEqual(await source.load(), [[]]);
+    });
+  }
+});
+
+test('Azure ledger rebuilds corrupt checkpoints from canonical rows on a cold instance', async (t) => {
+  const { store, open, metrics, blobs } = createMockAzureStore();
+  const order = { roomId: 'repair', workOrderId: 'first', title: 'Canonical order', status: 'failed' };
+  await store.sessionsTable.createEntity({ partitionKey: 'wo_repair', rowKey: 'first', payloadJson: JSON.stringify(order) });
+  const load = async (backing) => (await backing.getWorkOrderLedgerSources(['repair'])).load();
+  const expected = await load(store);
+  assert.equal(expected[0][0].title, order.title);
+  const [[key, original]] = blobs;
+  const checkpoint = JSON.parse(gunzipSync(original.data));
+  for (const [label, data] of [
+    ['broken gzip', Buffer.from('not gzip')],
+    ['broken JSON', gzipSync('{')],
+    ['broken records', gzipSync(JSON.stringify({ ...checkpoint, records: [[]] }))],
+  ]) {
+    await t.test(label, async () => {
+      blobs.set(key, { ...original, data });
+      metrics.orderQueries.length = 0;
+      assert.deepEqual(await load(open()), expected);
+      assert.equal(metrics.orderQueries.length, 1);
+      assert.match(metrics.orderQueries[0], /RowKey ge '-'/);
+      assert.deepEqual(await load(open()), expected);
+      assert.equal(metrics.orderQueries.length, 1, 'a repaired checkpoint must not scan again');
+    });
+  }
+});
+
+test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {
+  const { store, open, metrics } = createMockAzureStore();
+  const memory = new MemoryStore();
+  t.after(() => resetStoreForTest());
+  const memberId = 'member_a_157';
+  const roomId = 'scale42';
+  for (const backing of [store, memory]) {
+    await backing.saveAgentNode({ agentId: 'visible', allowedMembers: [memberId] });
+    await backing.saveAgentNode({ agentId: 'private', allowedMembers: ['member_b_157'] });
+    await backing.createSession({ sessionId: roomId, memberId, hostId: 'visible', kind: 'room', participants: ['visible'] });
+  }
+  const synthetic = new Map();
+  const tied = '2026-01-01T00:00:00.000Z';
+  for (let i = 0; i < 10_000; i++) {
+    const workOrderId = `scale_${String(i).padStart(5, '0')}`;
+    const order = {
+      workOrderId, roomId, title: `Order ${i}`, createdAt: tied, updatedAt: tied,
+      targetHostId: i % 10 === 0 ? 'private' : 'visible',
+      status: i % 3 === 0 ? 'running' : 'completed',
+      ...(i % 7 === 0 ? { pendingHumanApproval: true, verificationStatus: 'escalated' } : {}),
+    };
+    synthetic.set(workOrderId, order);
+    await store.sessionsTable.createEntity({ partitionKey: `wo_${roomId}`, rowKey: workOrderId, payloadJson: JSON.stringify(order) });
+  }
+  memory.workOrders.set(roomId, synthetic);
+  const ledger = async (backing, offset = 0, snapshotKey = '', limit = 100) => {
+    resetStoreForTest(backing);
+    const query = new URLSearchParams({ offset, limit, snapshotKey });
+    const response = await handleSuperMasterWorkOrders(makeReq({
+      headers: { cookie: cookieFor(memberId) }, url: `http://localhost/api/super-master/work-orders?${query}`,
+    }), { error: (...args) => t.diagnostic(args.join(' ')) });
+    assert.equal(response.status, 200);
+    const { generatedAt, ...body } = response.jsonBody;
+    return body;
+  };
+  const expected = await ledger(memory);
+  const initialized = await ledger(store);
+  assert.deepEqual(initialized, expected);
+  assert.equal(initialized.total, 9000);
+  assert.ok(initialized.counts.needsDecision && initialized.counts.inFlight && initialized.counts.completedDigest);
+  assert.equal(metrics.orderQueries.length, 1, 'legacy rows are materialized once in a key range');
+
+  metrics.orderQueries.length = 0;
+  const timings = [];
+  for (let i = 0; i < 20; i++) {
+    metrics.tableScans = metrics.viewBytes = metrics.pointReads = 0;
+    const start = performance.now();
+    const first = await ledger(open());
+    timings.push(performance.now() - start);
+    assert.deepEqual(first, expected);
+    assert.equal(metrics.tableScans, 2, 'only current session and node ACL listings');
+    assert.equal(metrics.pointReads, 2, 'one room revision and one view manifest');
+    assert.ok(metrics.viewBytes < 16 * 1024, 'only one compressed page crosses the storage boundary');
+  }
+  assert.equal(metrics.orderQueries.length, 0, 'a persisted ledger page must never read order rows');
+
+  const ids = [];
+  for (let offset = 0; offset < expected.total; offset += 97) {
+    const page = await ledger(open(), offset, expected.snapshotKey, 97);
+    assert.equal(page.snapshotKey, expected.snapshotKey);
+    ids.push(...page.workOrders.map(({ workOrderId }) => workOrderId));
+  }
+  assert.deepEqual(ids, [...synthetic.values()].filter((row) => row.targetHostId === 'visible').map(({ workOrderId }) => workOrderId));
+  assert.equal(metrics.orderQueries.length, 0);
+
+  // An old generation cannot be served after an atomic order mutation or an ACL change.
+  await store.mutateWorkOrder(roomId, 'scale_00001', () => ({ patch: { targetHostId: 'private' } }));
+  const changed = await ledger(open(), 0, expected.snapshotKey);
+  assert.equal(changed.total, expected.total - 1);
+  assert.notEqual(changed.snapshotKey, expected.snapshotKey);
+  assert.equal(metrics.orderQueries.length, 1);
+  assert.match(metrics.orderQueries[0], /RowKey gt '!ledger1_0000000000000000'/);
+  await store.saveAgentNode({ agentId: 'private', allowedMembers: [memberId] });
+  assert.equal((await ledger(open())).total, 10_000);
+  await store.mutateWorkOrder(roomId, 'scale_00002', () => ({ patch: { recoveredFromSession: true } }));
+  await store.sessionsTable.deleteEntity(`wo_${roomId}`, '!ledger1_0000000000000002');
+  metrics.orderQueries.length = 0;
+  assert.equal((await ledger(open())).total, 9999, 'a missing delta must not yield a stale ledger');
+  assert.equal(metrics.orderQueries.length, 2, 'fingerprint mismatch repairs the checkpoint from canonical rows');
+  assert.equal((await ledger(open())).total, 9999);
+  assert.equal(metrics.orderQueries.length, 2, 'repaired view does not regress to a partition read');
+  timings.sort((a, b) => a - b);
+  t.diagnostic(`10k ledger cold first-page P95=${timings[18].toFixed(1)} ms, 1 HTTP request, 0 work-order queries, <16 KiB view read`);
 });
 
 test('projectWorkOrderInbox O(N) successor indexing handles 700 orders with failed/similar titles well under 1s', () => {

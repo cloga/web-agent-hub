@@ -349,6 +349,7 @@
       if (message.role === 'system') {
         return Boolean(
           message.compactMeta
+          || message.resetMeta
           || message.superMasterRun
           || message._collabRuns
           || message.superMasterVerificationMeta
@@ -743,6 +744,12 @@
     smResetCarryLabelText: document.getElementById('sm-reset-carry-label-text'),
     smResetConfirmBtn: document.getElementById('sm-reset-confirm-btn'),
     smResetCancelBtn: document.getElementById('sm-reset-cancel-btn'),
+    smInlineResetDialog: document.getElementById('sm-inline-reset-dialog'),
+    smInlineResetCarry: document.getElementById('sm-inline-reset-carry'),
+    smInlineResetCarryLabel: document.getElementById('sm-inline-reset-carry-label'),
+    smInlineResetConfirm: document.getElementById('sm-inline-reset-confirm'),
+    smInlineResetCancel: document.getElementById('sm-inline-reset-cancel'),
+    smInlineResetError: document.getElementById('sm-inline-reset-error'),
     smHistorySelect: document.getElementById('sm-history-select'),
     mentionPopover: document.getElementById('mention-popover'),
     roomModal: document.getElementById('room-modal'),
@@ -915,6 +922,13 @@
     roomTabWorkordersCount: document.getElementById('room-tab-workorders-count'),
     roomTabWorkordersDot: document.getElementById('room-tab-workorders-dot'),
     messagesStage: document.getElementById('messages-stage'),
+    smArchivedPhase: document.getElementById('sm-archived-phase'),
+    smPhasePrevious: document.getElementById('sm-phase-previous'),
+    smPhaseNext: document.getElementById('sm-phase-next'),
+    smPhaseCurrent: document.getElementById('sm-phase-current'),
+    smPhaseSearch: document.getElementById('sm-archived-phase-search'),
+    smPhaseSearchClear: document.getElementById('sm-phase-search-clear'),
+    smPhaseMatchCount: document.getElementById('sm-phase-match-count'),
     composer: document.querySelector('.composer'),
     roomWorkordersView: document.getElementById('room-workorders-view'),
     gameRoomView: document.getElementById('game-room-view'),
@@ -2125,6 +2139,17 @@
 
   function getActiveSession() {
     return state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
+  }
+  function isArchivedSuperMaster(session) {
+    return Boolean(session?.isSuperMaster && session.archivedAt);
+  }
+  function sessionUpdatedTime(session) {
+    return Date.parse(session?.updatedAt || session?.createdAt || '') || 0;
+  }
+  function getCurrentSuperMasterSession() {
+    return state.sessions
+      .filter((s) => s?.isSuperMaster && !s.archivedAt && s.kind !== 'room')
+      .sort((a, b) => sessionUpdatedTime(b) - sessionUpdatedTime(a))[0] || null;
   }
   function isRoomSession(sess) { return Boolean(sess && sess.kind === 'room'); }
   function getHostInfo(hostId) { return state.hosts.find((h) => h.hostId === hostId) || null; }
@@ -5169,6 +5194,7 @@
   }
 
   function renderSessions() {
+    renderArchivedSuperMasterPhaseBar(getActiveSession());
     if (state.activeSidebarDrag) {
       state.pendingSessionRender = true;
       return;
@@ -5220,18 +5246,9 @@
         : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId));
     const locatedSessionId = !embedMode && favoriteView.snapshot?.items.some((item) => item.sessionId === favoriteView.locatedSessionId)
       ? favoriteView.locatedSessionId : '';
-    const roomEpochMs = (r) => {
-      const raw = (r && (r.updatedAt || r.createdAt)) || '';
-      const ms = raw ? Date.parse(raw) : NaN;
-      return Number.isFinite(ms) ? ms : 0;
-    };
 
     // Pinned single Super Master entry at the very top of the sidebar
-    const superMasterSessions = state.sessions
-      .filter((s) => s && s.isSuperMaster && !s.archivedAt && s.kind !== 'room')
-      .slice()
-      .sort((a, b) => roomEpochMs(b) - roomEpochMs(a));
-    const primarySmSession = superMasterSessions[0] || null;
+    const primarySmSession = getCurrentSuperMasterSession();
     const smHighestStatus = primarySmSession
       ? resolveUnifiedSessionStatus({
         sessionId: primarySmSession.sessionId,
@@ -5459,7 +5476,7 @@
     const roomSessions = state.sessions
       .filter((s) => s.kind === 'room')
       .slice()
-      .sort((a, b) => roomEpochMs(b) - roomEpochMs(a));
+      .sort((a, b) => sessionUpdatedTime(b) - sessionUpdatedTime(a));
     const getRoomBusyCount = (room) => {
       if (!room || !room.sessionId) return 0;
       const liveCount = countLiveRoomStreams(room.sessionId);
@@ -10337,6 +10354,32 @@
   if (els.smResetConfirmBtn) {
     els.smResetConfirmBtn.addEventListener('click', () => { resetSuperMasterSession(); });
   }
+  els.smInlineResetCancel.addEventListener('click', () => els.smInlineResetDialog.close());
+  els.smInlineResetDialog.addEventListener('cancel', (event) => {
+    if (els.smInlineResetConfirm.disabled) event.preventDefault();
+  });
+  els.smInlineResetConfirm.addEventListener('click', async () => {
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || active.archivedAt || active.sessionId !== els.smInlineResetDialog.dataset.sessionId) {
+      els.smInlineResetError.textContent = '当前会话已切换或归档，请关闭后重试。';
+      els.smInlineResetError.classList.remove('hidden');
+      return;
+    }
+    els.smInlineResetConfirm.disabled = true;
+    els.smInlineResetCancel.disabled = true;
+    els.smInlineResetCarry.disabled = true;
+    try {
+      const done = await resetSuperMasterSession({
+        carryQueue: els.smInlineResetCarry.checked,
+        errorTarget: els.smInlineResetError,
+      });
+      if (done) els.smInlineResetDialog.close();
+    } finally {
+      els.smInlineResetConfirm.disabled = false;
+      els.smInlineResetCancel.disabled = false;
+      els.smInlineResetCarry.disabled = false;
+    }
+  });
   if (els.smHistorySelect) {
     els.smHistorySelect.addEventListener('change', () => {
       if (!els.smHistorySelect.value) return;
@@ -10382,24 +10425,38 @@
     renderSessions();
   }
 
+  function superMasterResetCarryLabel(sessionId) {
+    const queuedCount = state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
+    return queuedCount > 0
+      ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
+      : '自动将待发送队列带入新会话继续发送';
+  }
+
+  function openInlineSuperMasterResetConfirm() {
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || active.archivedAt || els.smResetConfirmBtn?.disabled || els.smInlineResetDialog.open) return;
+    els.smInlineResetDialog.dataset.sessionId = active.sessionId;
+    els.smInlineResetCarry.checked = true;
+    els.smInlineResetCarryLabel.textContent = superMasterResetCarryLabel(active.sessionId);
+    els.smInlineResetError.classList.add('hidden');
+    els.smInlineResetDialog.showModal();
+  }
+
   function openSuperMasterResetConfirm() {
-    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
-    if (!active || !active.isSuperMaster || active.archivedAt || !els.smResetConfirm) return;
-    const queuedCount = state.queuedTurns.filter((item) => item && item.sessionId === active.sessionId).length;
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || active.archivedAt || !els.smResetConfirm) return;
     if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
     if (els.smResetCarryLabelText) {
-      els.smResetCarryLabelText.textContent = queuedCount > 0
-        ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
-        : '自动将待发送队列带入新会话继续发送';
+      els.smResetCarryLabelText.textContent = superMasterResetCarryLabel(active.sessionId);
     }
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     els.smResetConfirm.classList.remove('hidden');
   }
 
-  async function resetSuperMasterSession({ carryQueue } = {}) {
+  async function resetSuperMasterSession({ carryQueue, errorTarget = els.smPolicyError } = {}) {
     if (els.smResetConfirmBtn?.disabled) return;
-    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
-    if (!active || !active.isSuperMaster || active.archivedAt) return;
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || active.archivedAt) return;
     const shouldCarry = typeof carryQueue === 'boolean'
       ? carryQueue
       : (els.smResetCarryCheckbox ? els.smResetCarryCheckbox.checked : true);
@@ -10408,7 +10465,7 @@
     if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = true;
     if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = true;
     if (els.smRolloverBtn) els.smRolloverBtn.disabled = true;
-    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    if (errorTarget) errorTarget.classList.add('hidden');
     try {
       const data = await api('/api/super-master/session/reset', {
         method: 'POST',
@@ -10433,10 +10490,11 @@
       }
       renderStreamingControls();
       showTurnRailPreview('Super Master', data.notice || '已重置并交接至新会话。', 5000);
+      return true;
     } catch (error) {
-      if (els.smPolicyError) {
-        els.smPolicyError.textContent = error.message || '重置并交接失败，请重试。';
-        els.smPolicyError.classList.remove('hidden');
+      if (errorTarget) {
+        errorTarget.textContent = error.message || '重置并交接失败，请重试。';
+        errorTarget.classList.remove('hidden');
       }
     } finally {
       if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = false;
@@ -11436,6 +11494,67 @@
     return body;
   }
 
+  function openSuperMasterPhase(sessionId) {
+    selectSession(sessionId).catch((error) => {
+      showTurnRailPreview('无法打开阶段', formatSyncNetworkError(error, '无法加载会话，请重试。'), 5000, { tone: 'error' });
+    });
+  }
+
+  const smPhaseNavButtons = [els.smPhasePrevious, els.smPhaseNext, els.smPhaseCurrent];
+  for (const button of smPhaseNavButtons) {
+    button.addEventListener('click', () => openSuperMasterPhase(button.dataset.sessionId));
+  }
+  els.smPhaseSearch.addEventListener('input', () => renderMessages());
+  els.smPhaseSearchClear.addEventListener('click', () => {
+    els.smPhaseSearch.value = '';
+    els.smPhaseSearch.focus();
+    renderMessages();
+  });
+
+  function renderArchivedSuperMasterPhaseBar(session) {
+    const archived = isArchivedSuperMaster(session) && !state.gameRoom?.active;
+    els.smArchivedPhase.classList.toggle('hidden', !archived);
+    const sessionId = archived ? session.sessionId : '';
+    if (els.smArchivedPhase.dataset.sessionId !== sessionId) {
+      els.smArchivedPhase.dataset.sessionId = sessionId;
+      els.smPhaseSearch.value = '';
+      els.smPhaseMatchCount.textContent = '';
+    }
+    if (!archived) return '';
+    const currentId = getCurrentSuperMasterSession()?.sessionId;
+    const nextId = session.nextSessionId !== currentId ? session.nextSessionId : '';
+    [session.previousSessionId, nextId, currentId].forEach((targetId, index) => {
+      const button = smPhaseNavButtons[index];
+      button.dataset.sessionId = targetId || '';
+      button.classList.toggle('hidden', !targetId || targetId === sessionId);
+    });
+    const query = els.smPhaseSearch.value.trim().toLowerCase();
+    els.smPhaseSearchClear.classList.toggle('hidden', !els.smPhaseSearch.value);
+    if (!query) els.smPhaseMatchCount.textContent = '';
+    return query;
+  }
+
+  function buildContextDivider(content, { reset = false, action, label, onClick } = {}) {
+    const divider = document.createElement('div');
+    divider.className = reset ? 'context-compact-divider context-reset-divider' : 'context-compact-divider';
+    divider.setAttribute('role', 'status');
+    if (!action) {
+      divider.textContent = content;
+      return divider;
+    }
+    const text = document.createElement('span');
+    text.className = 'context-compact-text';
+    text.textContent = content;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'context-compact-action-btn';
+    button.dataset.action = action;
+    button.textContent = label;
+    button.addEventListener('click', onClick);
+    divider.append(text, button);
+    return divider;
+  }
+
   function renderMessages({ forceScroll = false } = {}) {
     if (!forceScroll && hasActiveSelectionInMessages()) {
       state.deferredRenderMessages = true;
@@ -11445,6 +11564,9 @@
     state.deferredRenderMessages = false;
     boundMessageWindow();
     closeMsgMoreMenu();
+    const activeSession = getActiveSession();
+    const phaseQuery = renderArchivedSuperMasterPhaseBar(activeSession);
+    let phaseMatches = 0;
     const prevScrollTop = els.messages.scrollTop;
     const shouldStick = forceScroll || state.autoScrollPinned;
     captureMessageDetails();
@@ -11456,6 +11578,7 @@
     const appendRow = (row) => {
       const m = renderingMessage;
       if (m && !m._completedExecutionTrace && !m._liveTurnAnchor) {
+        if (phaseQuery) phaseMatches++;
         renderedAnchors.add(m);
         if (Array.isArray(m._collabRuns)) {
           for (const run of m._collabRuns) {
@@ -11495,6 +11618,7 @@
       appendRow(earlier);
     }
     if (state.loadingSession && state.messages.length === 0 && !state.streamingTurnId) {
+      els.smPhaseMatchCount.textContent = '';
       renderTurnRail([]);
       const wrap = document.createElement('div');
       wrap.className = 'session-loading-state';
@@ -11512,7 +11636,7 @@
       ensureLiveTurnTimerTicker();
       return;
     }
-    const activeRoomForOrder = getActiveSession();
+    const activeRoomForOrder = activeSession;
     const inRoomRender = isRoomSession(activeRoomForOrder);
     const directHistory = !inRoomRender && !activeRoomForOrder?.isSuperMaster;
     const activeSingleStream = !inRoomRender && state.streamingTurnId
@@ -11530,7 +11654,10 @@
       empty.className = 'empty-state';
       const h3 = document.createElement('h3');
       const p = document.createElement('p');
-      if (state.theme === 'tech') {
+      if (isArchivedSuperMaster(activeSession)) {
+        h3.textContent = '此阶段暂无消息';
+        if (phaseQuery) els.smPhaseMatchCount.textContent = '0 条匹配';
+      } else if (state.theme === 'tech') {
         h3.textContent = '今天想推进什么任务？';
         p.textContent = '直接输入指令、粘贴截图，或在左侧选择工作区继续开发与排查。';
       } else if (state.theme === 'business') {
@@ -11600,6 +11727,9 @@
     const orderedMessages = groupSuperMasterMessages(
       attachCompletedExecutionTraces(entries, completedTraces, { directHistory, history: state.messages }), state.activeSessionId, state.messages,
     );
+    const canInlineReset = Boolean(activeSession?.isSuperMaster && !activeSession.archivedAt);
+    const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
+      m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
 
     // Copy the same owned replies the timeline places under each prompt.
     const msgToTurnBundle = new WeakMap();
@@ -11676,6 +11806,7 @@
         continue;
       }
       if (m?._liveTurnAnchor) {
+        if (phaseQuery) continue;
         const { stream } = m._liveTurnAnchor;
         const row = buildLiveStreamRow(m._liveTurnAnchor);
         appendRow(row);
@@ -11684,12 +11815,21 @@
       }
       if (m.hidden === true) continue;
       const isUser = m.role === 'user';
+      if (phaseQuery) {
+        const content = isUser ? stripSystemInjections(m.content || '') : String(m.content || '');
+        if (!content.toLowerCase().includes(phaseQuery)) continue;
+      }
+      if (m.role === 'system' && m.resetMeta) {
+        const previousId = typeof m.resetMeta.previousSessionId === 'string' ? m.resetMeta.previousSessionId.trim() : '';
+        appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId ? {
+          reset: true, action: 'open-previous-sm-phase', label: '回看上一阶段', onClick: () => openSuperMasterPhase(previousId),
+        } : { reset: true }));
+        continue;
+      }
       if (m.role === 'system' && m.compactMeta) {
-        const divider = document.createElement('div');
-        divider.className = 'context-compact-divider';
-        divider.setAttribute('role', 'status');
-        divider.textContent = m.content;
-        appendRow(divider);
+        appendRow(buildContextDivider(m.content, msgIdx === latestCompactIndex ? {
+          action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm,
+        } : undefined));
         continue;
       }
       if (m._collabRuns) {
@@ -12173,6 +12313,10 @@
     }
 
     renderingMessage = null;
+    if (phaseQuery) {
+      const countText = `${phaseMatches} 条匹配`;
+      if (els.smPhaseMatchCount.textContent !== countText) els.smPhaseMatchCount.textContent = countText;
+    }
     if (!liveStreams.length && state.syncingSessionState) {
       const syncRow = document.createElement('div');
       syncRow.className = 'msg-row assistant';
@@ -12294,13 +12438,14 @@
       if (els.composer) els.composer.classList.add('hidden');
       return;
     }
-    const meta = getActiveDesktopWatchMeta();
+    const archived = isArchivedSuperMaster(getActiveSession());
+    const meta = archived ? null : getActiveDesktopWatchMeta();
     if (!meta) {
       els.readonlyWatchBanner.classList.add('hidden');
       els.readonlyWatchBanner.classList.remove('expanded');
-      if (els.composerWrap) els.composerWrap.classList.remove('hidden');
-      els.sendBtn.disabled = false;
-      els.promptInput.disabled = false;
+      if (els.composerWrap) els.composerWrap.classList.toggle('hidden', archived);
+      els.sendBtn.disabled = archived;
+      els.promptInput.disabled = archived;
       return;
     }
     const activeSession = getActiveSession();

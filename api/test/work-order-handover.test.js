@@ -49,6 +49,8 @@ const {
   pushMilestoneWipCheckpoint,
 } = require('../src/lib/workOrderHandover');
 
+const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
+
 function createMockTableClient() {
   const rows = new Map();
   let version = 0;
@@ -56,6 +58,10 @@ function createMockTableClient() {
   const keyOf = (pk, rk) => `${pk}\u0000${rk}`;
 
   const table = {
+    async submitTransaction(actions) {
+      applyTableActions(rows, actions, keyOf,
+        (entry) => rows.set(keyOf(entry.partitionKey, entry.rowKey), { ...structuredClone(entry), etag: String(++version) }));
+    },
     async getEntity(pk, rk) {
       const row = rows.get(keyOf(pk, rk));
       if (!row) throw makeError(404);
@@ -142,7 +148,7 @@ function createAzureStore() {
   store.authTable = createMockTableClient();
   store.hostsTable = createMockTableClient();
   store.sessionsTable = createMockTableClient();
-  store.messagesTable = createMockTableClient();
+  store.messagesTable = indexedTable().table;
   store.blobContainer = createMockBlobContainer();
   return store;
 }

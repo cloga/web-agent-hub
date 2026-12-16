@@ -4154,6 +4154,11 @@ body.is-resizing-sidebar {
 .message-page-control:hover { color: var(--text); }
 
 .context-compact-divider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 8px;
   flex-shrink: 0;
   margin: 4px auto;
   max-width: 100%;
@@ -4163,6 +4168,80 @@ body.is-resizing-sidebar {
   font-size: 12px;
   text-align: center;
   overflow-wrap: anywhere;
+}
+
+.context-compact-text {
+  min-width: 0;
+}
+
+.context-compact-action-btn {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.context-compact-action-btn:hover,
+.context-compact-action-btn:focus-visible {
+  background: var(--surface-muted);
+}
+
+.sm-archived-phase,
+.sm-phase-nav,
+.sm-phase-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+
+.sm-archived-phase {
+  flex-shrink: 0;
+  gap: 4px 12px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.sm-phase-nav,
+.sm-phase-search {
+  gap: 4px;
+  max-width: 100%;
+}
+
+.sm-phase-nav button:not(.sm-phase-current),
+#sm-phase-search-clear {
+  color: var(--text-muted);
+}
+
+.sm-phase-search {
+  flex: 1 1 230px;
+}
+
+.sm-phase-search input {
+  flex: 0 1 200px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+.sm-phase-search input::-webkit-search-cancel-button {
+  appearance: none;
 }
 
 .empty-state h3 {
@@ -10279,6 +10358,38 @@ body.msg-sheet-open {
   min-height: 32px;
   padding: 6px 12px;
   font-size: 12.5px;
+}
+
+.sm-inline-reset-dialog {
+  box-sizing: border-box;
+  width: min(420px, calc(100% - 32px));
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-bubble);
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.sm-inline-reset-dialog::backdrop {
+  background: rgb(0 0 0 / 38%);
+}
+
+.sm-inline-reset-dialog h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.sm-inline-reset-dialog .sm-reset-carry-label {
+  margin: 8px 0;
+}
+
+.sm-inline-reset-dialog .sm-reset-confirm-actions {
+  justify-content: flex-end;
+}
+
+.sm-inline-reset-dialog button {
+  min-height: 34px;
 }
 
 .sm-reset-confirm {

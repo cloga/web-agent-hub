@@ -529,7 +529,7 @@ Legacy `?view=ledger` / `compact=1` remain budgeted index aliases, not the Web l
 
 The independent Member/Owner-authenticated Web ledger is
 `GET /api/super-master/work-orders?limit=50&offset=0&status=all`.
-It returns `{ generatedAt, workOrders, total, limit, offset, hasMore, snapshotKey }`, with no AI
+It returns `{ generatedAt, counts, workOrders, total, limit, offset, hasMore, snapshotKey }`, with no AI
 byte budget or history eviction. `limit` is 1..100 (default 50); `offset` is a
 nonnegative integer. Filtering occurs before pagination: `active` selects
 nonterminal execution excluding pending verification, `pending_verification`
@@ -539,6 +539,18 @@ Results sort by descending `updatedAt`, then ascending `workOrderId` for ties.
 Summaries retain delivery/error evidence, execution/target metadata,
 verification state and timestamps, but never full prompts.
 Storage failures return explicit HTTP 503 rather than partial-success pages.
+
+On Azure, each order update atomically advances its room's ledger revision and
+changes its indexed RowKey. A page checks current ACLs and room revisions before
+using a materialized view. The Table manifest allows an offset to seek directly
+to at most two compressed 100-order blocks in the existing Blob container. A
+changed view is rebuilt from the room checkpoint and primary-key deltas, preserving
+exact counts and cross-order decisions. A missing or corrupt checkpoint or an
+incomplete delta index requires one canonical range traversal before publishing
+a replacement; no partial view is served. If a recent failure becomes stale
+without a write, the view expires at that transition. Its epoch milliseconds use Azure Table's
+[explicit `Edm.Int64` encoding](https://learn.microsoft.com/en-us/rest/api/storageservices/payload-format-for-table-service-operations#property-types-in-a-json-feed)
+to retain the exact cutoff without exceeding an untyped `Edm.Int32`.
 
 The Web ledger and task badge load up to 100 orders per page and replace the
 visible ledger only after every page succeeds. `snapshotKey` identifies the
@@ -554,6 +566,15 @@ Policy and node configuration remain independently loaded on demand, so a failed
 AI directory or policy fetch cannot freeze the task ledger.
 The Web ledger shows refresh failures, reconciles realtime updates by timestamp,
 and catches up on foreground return (five-second debounce) and realtime reconnect.
+
+Message history still uses exclusive `before`/`after` message IDs. Azure stores
+forward and reverse covering RowKey indexes and a point-lookup cursor in the
+existing message table. An indexed page reads at most `limit + 1` ordering rows,
+without per-message Table lookups for the body. Oversize bodies still use the
+existing Blob container. Legacy timestamp and `once_` rows are backfilled in
+transactional, resumable batches on first use; pre-sequence history remains
+before sequenced messages. Where sequence and timestamp tie, both stores break
+the tie by ordinal message ID.
 
 The Decision Inbox adds `bucket=needs_decision|in_flight|completed_digest` and
 ACL-visible, pre-filter `counts`. Internal verifier threads and every record marked

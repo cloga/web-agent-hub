@@ -72,7 +72,7 @@ const {
   workOrderInboxState, validateHumanDecision, humanDecisionStateError,
   isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
   isFailedHistory, hasConfirmedMerge, inboxRepo,
-  failureReferenceTime, normalizeReleaseStatus,
+  failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
 const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
 
@@ -358,8 +358,9 @@ function canAccessWorkOrder(member, order, nodeMap) {
   return workOrderTargetIds(order).every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
 }
 
-async function loadInboxRecords(store, member, nodeMap, { projection = 'full', unavailableIds } = {}) {
-  const { workOrdersByOwner } = await loadAccessibleWorkOrders(store, member, nodeMap, null, { projection });
+async function loadInboxRecords(store, member, nodeMap, { projection = 'full', unavailableIds, sources } = {}) {
+  const workOrdersByOwner = sources
+    || (await loadAccessibleWorkOrders(store, member, nodeMap, null, { projection })).workOrdersByOwner;
   const records = [];
   const seen = new Set();
   for (const { ownerSession, list } of workOrdersByOwner) {
@@ -478,7 +479,69 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
 
 function sortWorkOrderSummaries(orders) {
   return orders.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
-    || String(a.workOrderId).localeCompare(String(b.workOrderId)));
+    || String(a.workOrderId).localeCompare(String(b.workOrderId))
+    || String(a.roomId).localeCompare(String(b.roomId)));
+}
+
+async function readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt }) {
+  const nowMs = Date.parse(generatedAt);
+  const [nodes, sessions] = await Promise.all([
+    store.listAgentNodes(), store.listSessionsForMember(member.memberId, member.role === 'owner'),
+  ]);
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  const owners = sessions.filter((session) => (session.kind === 'room' || session.isSuperMaster)
+    && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)
+    && canMemberAccessSessionRecord(member, session, nodeMap))
+    .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+  const scope = [
+    [...(member.allowedHosts || [])].sort(),
+    [...nodeMap].map(([id, node]) => [id, canMemberAccessAgentNode(member, id, node)]).sort(),
+    owners.map(({ sessionId, isSuperMaster, title, projectRepo }) => [sessionId, isSuperMaster, title, projectRepo]),
+  ];
+  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket])).digest('hex');
+  const slice = (snapshot) => ({ ...snapshot, orders: snapshot.orders.slice(offset, offset + limit) });
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const source = await store.getWorkOrderLedgerSources(owners.map(({ sessionId }) => sessionId));
+    const revision = crypto.createHash('sha256').update(JSON.stringify([scope, source.revision])).digest('hex');
+    const cacheOptions = { memberId: member.memberId, role: member.role, status, bucket, revision, nowMs };
+    const cached = ledgerSnapshotCache.get(store, { ...cacheOptions, snapshotKey: offset > 0 ? requestedSnapshotKey : '' })
+      || (offset > 0 && ledgerSnapshotCache.get(store, cacheOptions));
+    if (cached) return slice(cached);
+
+    const stored = await source.pages?.read(viewKey, revision, { offset, limit, nowMs });
+    if (stored) return { ...stored, generatedAt };
+
+    const lists = await source.load();
+    if (!lists) continue;
+    const sources = owners.map((ownerSession, i) => ({ ownerSession, list: lists[i] }));
+    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap, { projection: 'summary', sources }), nowMs);
+    const orders = [];
+    let expiresAt = null;
+    for (const { ownerSession, order, projection } of records) {
+      const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(order.verificationStatus);
+      const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(order.status || 'queued').toLowerCase()) && !pending;
+      if (status === 'pending_verification' && !pending) continue;
+      if (status === 'terminal' && !terminal) continue;
+      if (status === 'active' && (terminal || pending)) continue;
+      if (bucket !== 'all' && projection.bucket !== bucket) continue;
+      orders.push(summarizeWorkOrder(ownerSession, order, projection));
+      if (!projection.autoArchivedReason) {
+        const staleAfter = workOrderStaleAfter(order);
+        if (staleAfter >= nowMs) expiresAt = Math.min(expiresAt ?? Infinity, staleAfter + 1);
+      }
+    }
+    sortWorkOrderSummaries(orders);
+    const snapshotKey = crypto.createHash('sha256')
+      .update(JSON.stringify(orders.map(({ roomId, workOrderId }) => [roomId, workOrderId])))
+      .digest('hex');
+    const counts = countProjectedWorkOrderBuckets(records.map(({ projection }) => projection));
+    const snapshot = { generatedAt, counts, orders, total: orders.length, snapshotKey, expiresAt };
+    await source.pages?.save(viewKey, revision, snapshot);
+    ledgerSnapshotCache.set(store, { ...cacheOptions, ...snapshot });
+    return slice(snapshot);
+  }
+  throw new Error('Ledger sources changed while reading work orders.');
 }
 
 async function handleSuperMasterWorkOrders(request, context) {
@@ -500,54 +563,8 @@ async function handleSuperMasterWorkOrders(request, context) {
   const generatedAt = new Date().toISOString();
   try {
     const store = getStore();
-    const nowMs = Date.parse(generatedAt);
-    const revision = typeof store.getLedgerRevision === 'function' ? store.getLedgerRevision() : null;
-    let snapshot = offset > 0 ? ledgerSnapshotCache.get(store, {
-      memberId: member.memberId,
-      role: member.role,
-      status,
-      bucket,
-      snapshotKey: requestedSnapshotKey,
-      revision,
-      nowMs,
-    }) : null;
-    if (!snapshot) {
-      const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-      const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap, { projection: 'summary' }), nowMs);
-      const orders = [];
-      const accessibleOrders = [];
-      for (const { ownerSession, order: wo, projection } of records) {
-          accessibleOrders.push(projection);
-          const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(wo.verificationStatus);
-          const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(wo.status || 'queued').toLowerCase()) && !pending;
-          if (status === 'pending_verification' && !pending) continue;
-          if (status === 'terminal' && !terminal) continue;
-          if (status === 'active' && (terminal || pending)) continue;
-          if (bucket !== 'all' && projection.bucket !== bucket) continue;
-          orders.push(summarizeWorkOrder(ownerSession, wo, projection));
-      }
-      sortWorkOrderSummaries(orders);
-      const total = orders.length;
-      const snapshotKey = crypto.createHash('sha256')
-        .update(JSON.stringify(orders.map(({ roomId, workOrderId }) => [roomId, workOrderId])))
-        .digest('hex');
-      const counts = countProjectedWorkOrderBuckets(accessibleOrders);
-      snapshot = { generatedAt, counts, orders, total, snapshotKey };
-      ledgerSnapshotCache.set(store, {
-        memberId: member.memberId,
-        role: member.role,
-        status,
-        bucket,
-        snapshotKey,
-        generatedAt,
-        counts,
-        orders,
-        total,
-        revision,
-        nowMs,
-      });
-    }
-    const workOrders = snapshot.orders.slice(offset, offset + limit);
+    const snapshot = await readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt });
+    const workOrders = snapshot.orders;
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },

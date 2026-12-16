@@ -4,6 +4,205 @@ import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
+test('Super Master timeline handoff and archived phases work on desktop and mobile', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const [width, height] of [[1440, 900], [390, 844]]) {
+    const context = await browser.newContext({ viewport: { width, height }, hasTouch: width === 390, serviceWorkers: 'block' });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(12000);
+      const runtimeErrors = [];
+      page.on('pageerror', (error) => runtimeErrors.push(error.message));
+      const time = '2026-12-15T00:00:00Z';
+      const phase = (sessionId, links) => ({
+        sessionId, title: sessionId, isSuperMaster: true, hostId: 'host-0', updatedAt: time, ...links,
+      });
+      const first = phase('first', { archivedAt: time, nextSessionId: 'previous' });
+      const previous = phase('previous', { archivedAt: time, previousSessionId: 'first', nextSessionId: 'current' });
+      const current = phase('current', { previousSessionId: 'previous' });
+      const archived = { ...current, archivedAt: time, nextSessionId: 'handoff' };
+      const handoff = phase('handoff', { previousSessionId: 'current' });
+      const message = (seq, role, content, extra) => ({ messageId: `m${seq}`, seq, role, content, ...extra });
+      const messages = [
+        message(2, 'system', '较早的压缩记录', { compactMeta: { runnerEpoch: 2 } }),
+        message(3, 'user', 'Review ORCHID today'),
+        message(4, 'assistant', 'Other history'),
+        message(5, 'system', `最新的压缩记录 ${'LongUnbrokenContext'.repeat(5)}`, { compactMeta: { runnerEpoch: 3 } }),
+        message(6, 'system', 'Hidden orchid', { hidden: true, compactMeta: { runnerEpoch: 4 } }),
+      ];
+      let sessions = [first, previous, current];
+      const resetBodies = [];
+      const olderPages = [];
+      let releaseFailure;
+      const failReset = new Promise((resolve) => { releaseFailure = resolve; });
+      await page.route('**/api/**', (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'poll' } });
+        if (url.pathname === '/api/sessions') return route.fulfill({ json: { sessions } });
+        const history = url.pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/);
+        if (history) {
+          const sessionId = history[1];
+          const session = sessions.find((item) => item.sessionId === sessionId);
+          const before = url.searchParams.get('before');
+          if (before) olderPages.push(before);
+          return route.fulfill({ json: {
+            session,
+            messages: sessionId === 'current'
+              ? before ? [message(1, 'assistant', 'Earlier orchid')] : messages
+              : sessionId === 'handoff' ? [
+                message(1, 'system', '已重置并交接', { resetMeta: { previousSessionId: 'current' } }),
+                message(2, 'system', '', { resetMeta: {} }),
+              ] : sessionId === 'previous' ? [message(1, 'user', 'An archived message')] : [],
+            hasMore: sessionId === 'current' && !before,
+            nextBeforeCursor: sessionId === 'current' && !before ? 'm2' : null,
+          } });
+        }
+        return route.fulfill({ json: { queuedTurns: [], tasks: [], items: [], workOrders: [] } });
+      });
+      await page.route('**/api/super-master/session/reset', async (route) => {
+        resetBodies.push(route.request().postDataJSON());
+        if (resetBodies.length === 1) {
+          await failReset;
+          return route.fulfill({ status: 409, json: { error: '重置暂未完成' } });
+        }
+        sessions = [first, previous, archived, handoff];
+        return route.fulfill({ json: { session: handoff, previousSession: archived } });
+      });
+      await page.goto(site.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.evaluate(renderLocalState, 'idle');
+      await page.evaluate(({ sessions, messages }) => {
+        const app = window.uxFixture;
+        Object.assign(app.state, { sessions, messages, activeSessionId: 'current', queuedTurns: [
+          { id: 'q1', sessionId: 'current' }, { id: 'q2', sessionId: 'current' }, { id: 'q3', sessionId: 'previous' },
+        ] });
+        app.renderSessions();
+        app.renderMessages();
+      }, { sessions, messages });
+
+      const inline = page.locator('[data-action="inline-sm-reset"]');
+      const dividers = page.locator('.context-compact-divider');
+      assert.equal(await inline.count(), 1, `${width}px: only one inline reset action`);
+      assert.equal(await dividers.first().textContent(), '较早的压缩记录');
+      assert.equal(await dividers.last().locator('[data-action="inline-sm-reset"]').count(), 1);
+      assert.equal(await inline.getAttribute('type'), 'button');
+      const dialog = page.getByRole('dialog', { name: '重置并交接', exact: true });
+      const cancel = dialog.getByRole('button', { name: '取消' });
+      const confirm = dialog.getByRole('button', { name: '确认重置并交接' });
+      const carry = dialog.getByRole('checkbox', { name: /当前 2 条/ });
+      const assertBounds = async (selectors, label) => {
+        const overflow = await page.evaluate((selectors) => {
+          const nodes = [document.documentElement, ...selectors.flatMap((selector) => [...document.querySelectorAll(selector)])];
+          return nodes.filter((node) => node.getClientRects().length && (node.scrollWidth > node.clientWidth
+            || node.getBoundingClientRect().left < 0 || node.getBoundingClientRect().right > innerWidth))
+            .map((node) => node.id || node.className || node.localName);
+        }, selectors);
+        assert.deepEqual(overflow, [], `${width}px ${label}`);
+      };
+      const capture = async (name) => {
+        if (process.env.SM_PHASE_ARTIFACT_DIR) {
+          await page.screenshot({ path: path.join(process.env.SM_PHASE_ARTIFACT_DIR, `${width}-${name}.png`) });
+        }
+      };
+      if (width === 390) await inline.tap();
+      else await inline.click();
+      await dialog.waitFor();
+      assert.deepEqual(resetBodies, []);
+      assert.equal(await carry.isChecked(), true);
+      assert.ok(await cancel.evaluate((button) => button === document.activeElement));
+      for (const theme of ['tech', 'business', 'playful']) {
+        await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+        await assertBounds(['.context-compact-divider', '#sm-inline-reset-dialog'], theme);
+        await capture(`confirm-${theme}`);
+      }
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await inline.evaluate((button) => button === document.activeElement));
+      await inline.click();
+      await carry.uncheck();
+      const failure = page.waitForRequest('**/api/super-master/session/reset');
+      await confirm.click();
+      await failure;
+      assert.deepEqual(resetBodies, [{ sessionId: 'current', carryQueue: false }]);
+      assert.ok(await confirm.isDisabled() && await cancel.isDisabled());
+      await page.keyboard.press('Escape');
+      assert.ok(await dialog.isVisible());
+      releaseFailure();
+      await dialog.getByRole('alert').filter({ hasText: '重置暂未完成' }).waitFor();
+      await cancel.click();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.locator('#prompt-input').fill('Preserved draft');
+      await inline.click();
+      assert.ok(await carry.isChecked());
+      await confirm.click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.deepEqual(resetBodies, [{ sessionId: 'current', carryQueue: false }, { sessionId: 'current', carryQueue: true }]);
+      assert.equal(await page.locator('#prompt-input').inputValue(), 'Preserved draft');
+
+      const resetBanners = page.locator('.context-reset-divider[role="status"]');
+      const revisit = page.getByRole('button', { name: '回看上一阶段', exact: true });
+      await revisit.waitFor();
+      assert.equal(await resetBanners.count(), 2);
+      assert.equal(await revisit.count(), 1);
+      await revisit.click();
+      await page.waitForURL('**/?session=current');
+      const bar = page.getByRole('region', { name: '已归档历史阶段 · 只读' });
+      const latest = bar.getByRole('button', { name: '返回当前会话' });
+      const back = bar.getByRole('button', { name: '上一阶段', exact: true });
+      const forward = bar.getByRole('button', { name: '下一阶段', exact: true });
+      const search = bar.getByRole('searchbox', { name: '搜索当前阶段消息' });
+      const count = bar.getByRole('status');
+      await bar.waitFor();
+      assert.equal(await inline.count(), 0);
+      assert.equal(await forward.count(), 0, 'current session is not offered as a duplicate next link');
+      await page.locator('#composer-wrap').waitFor({ state: 'hidden' });
+      await page.getByText('Other history', { exact: true }).waitFor();
+      await page.evaluate(() => { window.phaseHistoryBeforeSearch = window.uxFixture.state.messages; });
+      await search.fill('  orchid  ');
+      await count.filter({ hasText: '1 条匹配' }).waitFor();
+      assert.equal(await page.getByText('Other history', { exact: true }).count(), 0);
+      assert.ok(await page.evaluate(() => window.phaseHistoryBeforeSearch === window.uxFixture.state.messages));
+      await page.getByRole('button', { name: '加载更早消息' }).click();
+      await count.filter({ hasText: '2 条匹配' }).waitFor();
+      assert.deepEqual(olderPages, ['m2']);
+      await search.fill('no match');
+      await count.filter({ hasText: '0 条匹配' }).waitFor();
+      await bar.getByRole('button', { name: '清除搜索' }).click();
+      await page.getByText('Other history', { exact: true }).waitFor();
+      await search.fill('orchid');
+      await back.click();
+      await page.waitForURL('**/?session=previous');
+      assert.equal(await search.inputValue(), '');
+      await search.fill('archived');
+      await count.filter({ hasText: '1 条匹配' }).waitFor();
+      for (const theme of ['tech', 'business', 'playful']) {
+        await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+        await assertBounds(['#sm-archived-phase', '#sm-archived-phase-search', '.context-compact-divider'], theme);
+        await capture(`archived-${theme}`);
+      }
+      await forward.click();
+      await page.waitForURL('**/?session=current');
+      assert.equal(await search.inputValue(), '');
+      await latest.click();
+      await page.waitForURL('**/?session=handoff');
+      await bar.waitFor({ state: 'hidden' });
+      await revisit.waitFor();
+      if (width === 1440) {
+        await revisit.click();
+        await bar.waitFor();
+        await page.locator('.game-room-nav-section .game-entity-main').first().click();
+        await bar.waitFor({ state: 'hidden' });
+      }
+      assert.deepEqual(runtimeErrors, []);
+      console.log(`[sm-phases] ${width}×${height}: confirm/cancel, handoff, archive navigation, search/pagination and 3-theme containment`);
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 async function assertComposerBounds(page, width, { oneRow = false } = {}) {
   const layout = await page.locator('.composer-toolbar').evaluate((bar) => {
     const toolbar = bar.getBoundingClientRect();

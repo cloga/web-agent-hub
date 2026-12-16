@@ -162,15 +162,12 @@ test('API: non-room timeout receipt round-trips progress, external session and d
 });
 
 test('Azure message serialization round-trips failure duration and excludes invalid durations', async () => {
-  const entities = [];
+  const { indexedTable } = require('./helpers/indexed-table');
   const store = Object.create(AzureStorageStore.prototype);
   store._ensureInit = async () => {};
   store.getSession = async () => ({ messageCount: 0 });
   store.mutateSession = async () => ({ result: 1 });
-  store.messagesTable = {
-    async upsertEntity(entity) { entities.push(entity); },
-    async *listEntities() { yield* entities; },
-  };
+  store.messagesTable = indexedTable().table;
   await store.appendMessage('timeout', {
     messageId: 'failure', seq: 1, role: 'system', status: 'failed',
     content: 'checkpoint', externalSessionId: 'dsh-recover', durationMs: 42, timedOut: true,

@@ -12,6 +12,11 @@ const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
+const messageIndex = require('./messageTableIndex');
+const { compareMessages } = messageIndex;
+const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
+const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
+const { getRow } = require('./tablePagination');
 const {
   MESSAGE_TABLE_CHUNK_CHARS, MESSAGE_TABLE_MAX_CHUNKS,
   packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable,
@@ -148,12 +153,6 @@ const TABLES = Object.freeze({
 const BLOB_CONTAINER = process.env.HUB_BLOB_CONTAINER || 'web-agent-hub';
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB inline Function upload
 const MAX_DIRECT_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MB direct Blob SAS upload
-
-function compareMessages(a, b) {
-  const sa = Number(a.seq) || 0, sb = Number(b.seq) || 0;
-  return sa > 0 && sb > 0 && sa !== sb ? sa - sb
-    : String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.messageId).localeCompare(String(b.messageId));
-}
 
 function messagePage(messages, totalCount, hasMore) {
   return {
@@ -488,10 +487,6 @@ function nextAskRuntimeFence(host, existing, now) {
   if (!sameRuntime && !expired && incoming <= highWater) return null;
   // Keep the high-water mark after a skewed takeover or a legacy rollback.
   return incoming > highWater ? incoming : highWater;
-}
-
-function messageRowKey(createdAt, messageId) {
-  return `${createdAt.replace(/[^0-9]/g, '').slice(0, 17)}_${messageId}`.slice(0, 120);
 }
 
 function materializeAskReplies(run, committedAt) {
@@ -1643,10 +1638,19 @@ class MemoryStore {
     if (sweepAfterId !== undefined) {
       return structuredClone(sweepMemoryPage([...roomMap.values()], 'workOrderId', sweepAfterId, limit));
     }
+
     return Array.from(roomMap.values())
       .map((r) => JSON.parse(JSON.stringify(r)))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getWorkOrderLedgerSources(roomIds) {
+    const revision = this.getLedgerRevision();
+    return {
+      revision,
+      load: () => Promise.all(roomIds.map((id) => this.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))),
+    };
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
@@ -1939,15 +1943,14 @@ class MemoryStore {
 
   async appendMessage(sessionId, message, { insertOnly = false } = {}) {
     const list = this.messages.get(sessionId) || [];
-    const messageId = message.messageId || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const existingIdx = list.findIndex((m) => m.messageId === messageId);
     if (insertOnly && existingIdx >= 0) return { ...list[existingIdx] };
     const existingSeq = existingIdx >= 0 && Number.isInteger(list[existingIdx].seq) && list[existingIdx].seq > 0
       ? list[existingIdx].seq
       : 0;
-    const explicitSeq = !insertOnly && Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
-      ? Math.floor(Number(message.seq))
-      : 0;
+    const explicitSeq = !insertOnly && Number.isSafeInteger(Number(message.seq)) && Number(message.seq) > 0
+      ? Number(message.seq) : 0;
     const maxListSeq = list.reduce((mx, m) => Math.max(mx, Number.isInteger(m && m.seq) ? m.seq : 0), 0);
     const existingSession = this.sessions.get(sessionId);
     const sessionSeq = Number.isInteger(existingSession && existingSession.messageSeq) ? existingSession.messageSeq : 0;
@@ -2042,13 +2045,7 @@ class MemoryStore {
 
   async listMessages(sessionId, limit = 100) {
     const list = this.messages.get(sessionId) || [];
-    const sorted = [...list].sort((a, b) => {
-      const sa = Number.isInteger(a && a.seq) ? a.seq : 0;
-      const sb = Number.isInteger(b && b.seq) ? b.seq : 0;
-      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
-      return String((a && a.createdAt) || '').localeCompare(String((b && b.createdAt) || ''));
-    });
-    return sorted.slice(-limit);
+    return list.slice(-limit);
   }
 
   async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
@@ -3614,7 +3611,7 @@ class AzureStorageStore {
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
   }
 
-  async _commitExecutor(roomId, lease, orderAction) {
+  async _commitExecutor(roomId, lease, orderAction, previous) {
     const address = dispatchAddress(roomId, lease.key, lease.leaseId);
     try {
       const row = await this.sessionsTable.getEntity(address.partitionKey, address.rowKey);
@@ -3623,10 +3620,8 @@ class AzureStorageStore {
       if (!row.etag || row.etag === '*') throw new Error('An executor claim requires a storage ETag.');
       // Takeover and publication compete on this exact ETag. A loser cannot leave an order or append behind.
       const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary });
-      await this.sessionsTable.submitTransaction([
-        ['update', { ...address, payloadJson }, 'Replace', { etag: row.etag }],
-        orderAction,
-      ]);
+      await writeOrder(this.sessionsTable, orderAction, previous,
+        ['update', { ...address, payloadJson }, 'Replace', { etag: row.etag }]);
       return true;
     } catch (error) {
       if (error.statusCode === 404) return false;
@@ -3660,7 +3655,7 @@ class AzureStorageStore {
     try {
       if (executor) {
         if (!await this._commitExecutor(rid, executor, ['create', entity])) return discard();
-      } else await this.sessionsTable.createEntity(entity);
+      } else await writeOrder(this.sessionsTable, ['create', entity]);
     } catch (error) {
       if (error.statusCode !== 409 && !(executor && error.statusCode === 412)) throw error;
       if (executor || ifAbsent) return discard();
@@ -3671,7 +3666,7 @@ class AzureStorageStore {
         if (!prior.etag || prior.etag === '*') throw new Error('Work order replacement requires a storage ETag.');
         if (prior.checkpointSessionId) await invalidateWakeCheckpoint(this, prior);
         writing = true;
-        await this.sessionsTable.updateEntity(entity, 'Replace', { etag: prior.etag });
+        await writeOrder(this.sessionsTable, ['update', entity, 'Replace', { etag: prior.etag }], prior);
       } catch (conflict) {
         if (!writing || [404, 412].includes(conflict.statusCode)) await discard();
         throw conflict;
@@ -3725,6 +3720,24 @@ class AzureStorageStore {
     return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  async getWorkOrderLedgerSources(roomIds) {
+    await this._ensureInit();
+    this._workOrderLedgerIndex ||= new WorkOrderLedgerIndex(this.sessionsTable, this.blobContainer,
+      (rows) => mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY,
+        (row) => this._readWorkOrderPayload(row, { projection: 'summary' })));
+    const index = this._workOrderLedgerIndex;
+    this._azureLedgerPages ||= new AzureLedgerPageCache(this.sessionsTable, this.blobContainer);
+    const heads = await mapWithConcurrency(roomIds, 8, (id) => index.head(id));
+    return {
+      revision: heads.map(({ generation, revision }) => [generation, revision]),
+      pages: this._azureLedgerPages,
+      load: async () => {
+        const entries = await mapWithConcurrency(roomIds, 8, (id, i) => index.load(id, heads[i]));
+        return entries.every(Boolean) ? entries.map(({ records }) => Array.from(records.values(), ([, order]) => order)) : null;
+      },
+    };
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
@@ -4265,11 +4278,11 @@ class AzureStorageStore {
           ...payloadFields,
         };
         if (executor) {
-          if (!await this._commitExecutor(rid, executor, ['update', next, 'Replace', { etag: entity.etag }])) {
+          if (!await this._commitExecutor(rid, executor, ['update', next, 'Replace', { etag: entity.etag }], entity)) {
             if (payloadFields.payloadBlobKey) await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
             return { workOrder: existing, result: { staleExecutor: true } };
           }
-        } else await this.sessionsTable.updateEntity(next, 'Replace', { etag: entity.etag });
+        } else await writeOrder(this.sessionsTable, ['update', next, 'Replace', { etag: entity.etag }], entity);
         this._bumpLedgerRevision();
         return { workOrder: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
@@ -4287,35 +4300,19 @@ class AzureStorageStore {
 
   async appendMessage(sessionId, message, { insertOnly = false } = {}) {
     await this._ensureInit();
-    if (insertOnly && message.messageId) {
-      const saved = await this.getInsertedMessage(sessionId, message.messageId);
-      if (saved) return saved;
-    }
-    await this._ensureMessagePageSession(sessionId);
+    const session = await this.getSession(sessionId);
+    if (!session) throw new Error('Cannot append messages to a missing session.');
+    const partitionKey = sanitizeId(sessionId);
+    await this._ensureMessageIndex(partitionKey);
     const createdAt = message.createdAt || new Date().toISOString();
     const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const explicitSeq = !insertOnly && Number.isInteger(Number(message.seq)) && Number(message.seq) > 0
-      ? Math.floor(Number(message.seq))
-      : 0;
-    let seq = explicitSeq;
+    const explicitSeq = !insertOnly && Number.isSafeInteger(Number(message.seq)) && Number(message.seq) > 0
+      ? Number(message.seq) : 0;
     const contentText = String(message.content || '');
     const preview = contentText.slice(0, 100);
     const hidden = message.role === 'system' && message.hidden === true;
-    if (!seq) {
-      const { result: allocatedSeq } = await this.mutateSession(sessionId, (latest) => {
-        const nextSeq = (Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0) + 1;
-        return {
-          patch: {
-            messageSeq: nextSeq,
-            ...(!hidden ? { lastMessagePreview: preview } : {}),
-          },
-          result: nextSeq,
-        };
-      });
-      seq = Number.isInteger(allocatedSeq) && allocatedSeq > 0 ? allocatedSeq : 1;
-    }
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
-    const entry = {
+    const buildEntry = (seq) => ({
       messageId,
       seq,
       sessionId,
@@ -4363,77 +4360,39 @@ class AzureStorageStore {
         ? { reasoningMeta: message.reasoningMeta }
         : {}),
       createdAt,
-    };
-    const rowKey = insertOnly ? `once_${messageId}` : messageRowKey(createdAt, messageId);
-    const serialized = JSON.stringify(entry);
-    const packed = packMessagePayloadForTable(serialized);
-    const entity = {
-      partitionKey: sanitizeId(sessionId),
-      rowKey,
-      messageId,
-      seq,
-      createdAt,
-      ...packed.fields,
-    };
-    if (packed.mode === 'blob') {
-      const blobKey = `messages/${sanitizeId(sessionId)}/${messageId}${insertOnly ? `_${seq}` : ''}.json`;
-      const buf = Buffer.from(serialized, 'utf8');
-      const client = this.blobContainer.getBlockBlobClient(blobKey);
-      await client.uploadData(buf, {
-        abortSignal: roomSweepSignal(),
-        blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
-      });
-      entity.payloadBlobKey = blobKey;
-    }
-    let replaced = false;
-    if (!insertOnly && message.messageId && typeof this.messagesTable.getEntity === 'function') {
-      try { await this.messagesTable.getEntity(entity.partitionKey, rowKey); replaced = true; } catch (error) {
-        if (error.statusCode !== 404) throw error;
-      }
-    }
-    if (insertOnly) {
-      try {
-        await this.messagesTable.createEntity(entity);
-      } catch (error) {
-        if (error.statusCode !== 409) throw error;
-        const winner = await this.messagesTable.getEntity(entity.partitionKey, rowKey);
-        if (winner.seq !== seq) {
-          if (entity.payloadBlobKey && entity.payloadBlobKey !== winner.payloadBlobKey) {
-            await this.blobContainer.getBlockBlobClient(entity.payloadBlobKey).deleteIfExists({ abortSignal: roomSweepSignal() });
-          }
-          return this._decodeMessage(winner);
+    });
+    const written = await messageIndex.appendIndexedMessage(
+      this.messagesTable, partitionKey, messageId, explicitSeq, insertOnly, session.messageSeq || 0, async (seq) => {
+        const entry = buildEntry(seq);
+        const serialized = JSON.stringify(entry);
+        const packed = packMessagePayloadForTable(serialized);
+        let discard;
+        if (packed.mode === 'blob') {
+          const blobKey = `messages/${partitionKey}/${messageId}_${crypto.randomBytes(12).toString('hex')}.json`;
+          const client = this.blobContainer.getBlockBlobClient(blobKey);
+          await client.uploadData(Buffer.from(serialized, 'utf8'), {
+            abortSignal: roomSweepSignal(),
+            blobHTTPHeaders: { blobContentType: 'application/json; charset=utf-8' },
+          });
+          packed.fields.payloadBlobKey = blobKey;
+          discard = () => client.deleteIfExists({ abortSignal: roomSweepSignal() });
         }
-      }
-    } else await this.messagesTable.upsertEntity(entity, 'Replace');
-    if (!replaced) await this.mutateSession(sessionId, (latest) => ({ patch: {
-      ...(Number.isInteger(latest.messageCount) ? { messageCount: latest.messageCount + 1 } : {}),
-      ...contextPressurePatch(latest, entry),
+        return { message: entry, fields: packed.fields, discard };
+      },
+    );
+    if (written.existing) return this._decodeMessage(written.existing);
+    const entry = written.message;
+    await this.mutateSession(sessionId, (latest) => ({ patch: {
+      messageSeq: Math.max(latest.messageSeq || 0, entry.seq),
+      messageCount: Math.max(latest.messageCount || 0, written.count),
+      ...(!hidden && (entry.seq >= (latest.messageSeq || 0) || explicitSeq) ? { lastMessagePreview: preview } : {}),
+      ...(written.inserted ? contextPressurePatch(latest, entry) : {}),
     } }));
-    if (explicitSeq) {
-      await this.mutateSession(sessionId, (latest) => ({
-        patch: {
-          messageSeq: Math.max(Number.isInteger(latest.messageSeq) ? latest.messageSeq : 0, seq),
-          ...(!entry.hidden ? { lastMessagePreview: preview } : {}),
-        },
-      }));
-    }
     return entry;
   }
 
-  async _getMessageRow(partitionKey, rowKey) {
-    try {
-      return await this.messagesTable.getEntity(partitionKey, rowKey);
-    } catch (error) {
-      if (error.statusCode === 404) return null;
-      throw error;
-    }
-  }
-
-  async _getMessageRowAt(sessionId, messageId, createdAt) {
-    const inserted = await this._getMessageRow(sessionId, `once_${messageId}`);
-    if (inserted?.messageId === messageId && inserted.createdAt === createdAt) return inserted;
-    const timed = await this._getMessageRow(sessionId, messageRowKey(createdAt, messageId));
-    return timed?.messageId === messageId && timed.createdAt === createdAt ? timed : null;
+  async _ensureMessageIndex(partitionKey) {
+    return messageIndex.ensureIndex(this.messagesTable, partitionKey, (row) => this._decodeMessage(row));
   }
 
   async updateMessageRecoveryMeta(sessionId, receipt, rawMeta) {
@@ -4443,21 +4402,10 @@ class AzureStorageStore {
     if (!recoveryMeta) throw new Error('Invalid message recovery metadata.');
     if (!safeSid || !safeMid || !receipt.createdAt) throw new Error('Recovery receipt identity is missing.');
     await this._ensureInit();
-    const row = await this._getMessageRowAt(safeSid, safeMid, receipt.createdAt);
-    if (!row || (receipt.seq != null && row.seq !== receipt.seq)) throw new Error('Recovery receipt not found.');
-    if (!row.etag) throw new Error('Recovery receipt ETag is missing.');
-    const recoveryMetaJson = JSON.stringify(recoveryMeta);
-    if (row.recoveryMetaJson === recoveryMetaJson) return;
-    // Annotate the existing entity without rewriting its immutable payload or transcript counters.
-    try {
-      await this.messagesTable.updateEntity({
-        partitionKey: safeSid, rowKey: row.rowKey, recoveryMetaJson,
-      }, 'Merge', { etag: row.etag, abortSignal: roomSweepSignal() });
-    } catch (error) {
-      if (error.statusCode !== 412) throw error;
-      const current = await this._getMessageRow(safeSid, row.rowKey);
-      if (!current || current.seq !== row.seq || current.createdAt !== row.createdAt || current.recoveryMetaJson !== recoveryMetaJson) throw error;
-    }
+    if (!await this.getSession(safeSid)) throw new Error('Recovery receipt not found.');
+    await this._ensureMessageIndex(safeSid);
+    await messageIndex.annotateRecovery(this.messagesTable, safeSid, { ...receipt, messageId: safeMid },
+      JSON.stringify(recoveryMeta), { abortSignal: roomSweepSignal() });
   }
 
   async getMessage(sessionId, messageId, { createdAt } = {}) {
@@ -4465,15 +4413,20 @@ class AzureStorageStore {
     const safeMid = sanitizeId(messageId);
     if (!safeSid || !safeMid) return null;
     await this._ensureInit();
-    if (createdAt) {
-      const entity = await this._getMessageRowAt(safeSid, safeMid, createdAt);
-      return entity ? this._decodeMessage(entity) : null;
+    let entity = await messageIndex.readMessage(this.messagesTable, safeSid, safeMid);
+    if (!entity && !(await messageIndex.getIndexState(this.messagesTable, safeSid))?.ready) {
+      if (createdAt) {
+        const inserted = await getRow(this.messagesTable, safeSid, `once_${safeMid}`);
+        const key = `${String(createdAt).replace(/\D/g, '').slice(0, 17)}_${safeMid}`.slice(0, 120);
+        entity = inserted?.messageId === safeMid && inserted.createdAt === createdAt
+          ? inserted : await getRow(this.messagesTable, safeSid, key);
+      } else if (await this.getSession(safeSid)) {
+        await this._ensureMessageIndex(safeSid);
+        entity = await messageIndex.readMessage(this.messagesTable, safeSid, safeMid);
+      }
     }
-    const filter = `PartitionKey eq '${escapeOdata(safeSid)}' and messageId eq '${escapeOdata(safeMid)}'`;
-    for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
-      return this._decodeMessage(entity);
-    }
-    return null;
+    return entity && (!createdAt || (entity.messageId === safeMid && entity.createdAt === createdAt))
+      ? this._decodeMessage(entity) : null;
   }
 
   async getInsertedMessage(sessionId, messageId) {
@@ -4481,8 +4434,9 @@ class AzureStorageStore {
     const safeMid = sanitizeId(messageId);
     if (!safeSid || !safeMid) return null;
     await this._ensureInit();
-    const entity = await this._getMessageRow(safeSid, `once_${safeMid}`);
-    return entity ? this._decodeMessage(entity) : null;
+    const row = await messageIndex.readMessage(this.messagesTable, safeSid, safeMid)
+      || await getRow(this.messagesTable, safeSid, `once_${safeMid}`);
+    return row ? this._decodeMessage(row) : null;
   }
 
   async _decodeMessage(entity) {
@@ -4496,98 +4450,22 @@ class AzureStorageStore {
   }
 
   async listMessages(sessionId, limit = 100) {
-    await this._ensureInit();
-    const filter = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
-    const entities = [];
-    for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
-      entities.push(entity);
-    }
-    entities.sort((a, b) => {
-      const sa = Number.isInteger(Number(a && a.seq)) ? Number(a.seq) : 0;
-      const sb = Number.isInteger(Number(b && b.seq)) ? Number(b.seq) : 0;
-      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
-      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
-    });
-    const recent = entities.slice(-limit);
-    const out = [];
-    for (const entity of recent) {
-      try {
-        out.push(await this._decodeMessage(entity));
-      } catch {
-        // skip corrupted entity
-      }
-    }
-    out.sort((a, b) => {
-      const sa = Number.isInteger(a && a.seq) ? a.seq : 0;
-      const sb = Number.isInteger(b && b.seq) ? b.seq : 0;
-      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
-      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
-    });
-    return out;
-  }
-
-  async _ensureMessagePageSession(sessionId) {
-    const partition = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
-    const select = ['partitionKey', 'rowKey', 'messageId', 'seq', 'createdAt'];
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const session = await this.getSession(sessionId);
-      if (!session) throw new Error('Cannot read messages for a missing session.');
-      if (Number.isInteger(session.messageCount)) return session;
-      const legacyMetadata = [];
-      for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter: partition, select } })) legacyMetadata.push(entity);
-      const { session: counted } = await this.mutateSession(sessionId, (latest) => latest.messageSeq === session.messageSeq
-        && !Number.isInteger(latest.messageCount)
-        ? { patch: { messageCount: legacyMetadata.length, messagePageLegacy: legacyMetadata.some((m) => !m.seq) } } : { abort: true });
-      if (Number.isInteger(counted.messageCount)) return counted;
-    }
-    throw new Error('Concurrent message count initialization exceeded retries.');
+    return (await this.listMessagePage(sessionId, { limit })).messages;
   }
 
   async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
     await this._ensureInit();
-    const partition = `PartitionKey eq '${escapeOdata(sanitizeId(sessionId))}'`;
-    const select = ['partitionKey', 'rowKey', 'messageId', 'seq', 'createdAt'];
-    const session = await this._ensureMessagePageSession(sessionId);
-    let cursor = null;
-    const cursorId = before || after;
-    if (cursorId) {
-      for await (const entity of this.messagesTable.listEntities({
-        queryOptions: { filter: `${partition} and messageId eq '${escapeOdata(sanitizeId(cursorId))}'`, select },
-      })) { cursor = entity; break; }
-      if (!cursor) return null;
+    const partitionKey = sanitizeId(sessionId);
+    let state = await messageIndex.getIndexState(this.messagesTable, partitionKey);
+    if (!state?.ready) {
+      if (!await this.getSession(partitionKey)) return before || after ? null : messagePage([], 0, false);
+      state = await this._ensureMessageIndex(partitionKey);
     }
-    let metadata = [];
-    if (session.messagePageLegacy) {
-      // Pre-sequence rows retain their historical timestamp order.
-      for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter: partition, select } })) metadata.push(entity);
-      metadata.sort(compareMessages);
-      if (cursor) {
-        const index = metadata.findIndex((m) => m.messageId === cursorId);
-        metadata = after ? metadata.slice(index + 1) : metadata.slice(0, index);
-      }
-    } else {
-      const ceiling = Number(session.messageSeq || 0) + 1;
-      const edge = cursor ? Number(cursor.seq) + (after ? 0 : 1) : ceiling;
-      let span = limit + 1;
-      do {
-        const start = after ? edge : Math.max(0, edge - span);
-        const end = after ? Math.min(ceiling, edge + span) : edge;
-        metadata = [];
-        const filter = `${partition} and seq ge ${start} and seq lt ${end}`;
-        for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter, select } })) {
-          if (!cursor || (after ? compareMessages(entity, cursor) > 0 : compareMessages(entity, cursor) < 0)) metadata.push(entity);
-        }
-        if (metadata.length > limit || (after ? end === ceiling : start === 0)) break;
-        span *= 2;
-      } while (true);
-      metadata.sort(compareMessages);
-    }
-    const hasMore = metadata.length > limit;
-    const messages = await Promise.all((after ? metadata.slice(0, limit) : metadata.slice(-limit)).map(async (row) => {
-      const entity = await this.messagesTable.getEntity(sanitizeId(sessionId), row.rowKey);
-      return this._decodeMessage(entity);
-    }));
-    return messagePage(messages, session.messageCount, hasMore);
+    const page = await messageIndex.readPage(this.messagesTable, partitionKey, state, { limit, before, after });
+    if (!page) return null;
+    const messages = await mapWithConcurrency(page.rows, WORK_ORDER_BLOB_READ_CONCURRENCY,
+      (row) => this._decodeMessage(row));
+    return messagePage(messages, page.count, page.hasMore);
   }
 
   async saveRoomArtifact(sessionId, {

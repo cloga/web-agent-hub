@@ -33,6 +33,8 @@ const RECOMMENDED = Object.freeze({ dsh: '0.2.99', 'copilot-cli': '0.2.103' });
 const BASE_TIME = Date.now() + 5_000;
 const isoAt = (offsetSec) => new Date(BASE_TIME + offsetSec * 1000).toISOString();
 
+const { indexedTable } = require('./helpers/indexed-table');
+
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
   let version = 0;
@@ -123,8 +125,8 @@ function createAzureStore({ hostsSupportsCas = true } = {}) {
   store._ensureInit = async () => {};
   store.authTable = createMockTableClient().table;
   store.hostsTable = createMockTableClient({ supportsCas: hostsSupportsCas }).table;
-  store.sessionsTable = createMockTableClient({ supportsCas: true }).table;
-  store.messagesTable = createMockTableClient({ supportsCas: true }).table;
+  store.sessionsTable = indexedTable().table;
+  store.messagesTable = indexedTable().table;
   store.blobContainer = createMockBlobContainer();
   return store;
 }

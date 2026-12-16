@@ -11,45 +11,27 @@ Module._load = function (name) {
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { handleListMessages } = require('../src/functions/sessions');
+const { indexedTable } = require('./helpers/indexed-table');
 
-async function stores() {
+async function stores(count = 251) {
   const memory = new MemoryStore();
   await memory.createSession({ sessionId: 'page', memberId: 'owner', hostId: 'a' });
   const azureSession = new MemoryStore();
   await azureSession.createSession({ sessionId: 'page', memberId: 'owner', hostId: 'a' });
-  const rows = new Map(), queries = [], reads = [];
+  const { table, rows, metrics } = indexedTable({ emptyPage: true, serverPageSize: 41 });
   const azure = Object.assign(Object.create(AzureStorageStore.prototype), {
     _ensureInit: async () => {},
     getSession: azureSession.getSession.bind(azureSession),
     mutateSession: azureSession.mutateSession.bind(azureSession),
-    messagesTable: {
-      async upsertEntity(row) { rows.set(row.rowKey, structuredClone(row)); },
-      async getEntity(pk, key) {
-        reads.push(key);
-        if (!rows.has(key)) throw Object.assign(new Error('Missing'), { statusCode: 404 });
-        return structuredClone(rows.get(key));
-      },
-      async *listEntities({ queryOptions }) {
-        queries.push(queryOptions);
-        const { filter, select } = queryOptions;
-        const ge = filter.match(/seq ge (\d+)/), lt = filter.match(/seq lt (\d+)/);
-        const id = filter.match(/messageId eq '([^']+)'/);
-        for (const row of rows.values()) {
-          if (ge && !(row.seq >= Number(ge[1]))) continue;
-          if (lt && !(row.seq < Number(lt[1]))) continue;
-          if (id && row.messageId !== id[1]) continue;
-          yield select ? Object.fromEntries(select.map((key) => [key, row[key]])) : structuredClone(row);
-        }
-      },
-    },
+    messagesTable: table,
   });
-  for (let i = 1; i <= 251; i++) {
+  for (let i = 1; i <= count; i++) {
     const message = { messageId: `m${i}`, content: `Message ${i}`, createdAt: new Date(1700000000000 + i).toISOString(),
       seq: i * 2, role: i % 2 ? 'user' : 'assistant' };
     await memory.appendMessage('page', message);
     await azure.appendMessage('page', message);
   }
-  return { memory, azure, rows, queries, reads, azureSession };
+  return { memory, azure, rows, metrics, azureSession };
 }
 
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {
@@ -72,22 +54,29 @@ test('memory and Azure pages traverse tail windows exactly once with gaps, exclu
     assert.deepEqual((await store.listMessagePage('page', { before: 'm1' })).messages, []);
     assert.equal(await store.listMessagePage('page', { before: 'missing' }), null);
   }
-  assert.ok(fixture.queries.every((query) => query.select && !query.select.includes('payloadJson')));
-  assert.ok(fixture.queries.some((query) => /seq ge/.test(query.filter)));
+  assert.ok(fixture.metrics.queries.some((query) => /RowKey gt '!m1r/.test(query.filter)));
 });
 
-test('Azure hydrates only returned payloads and counts legacy sessions once using projected metadata', async () => {
-  const { azure, queries, reads, azureSession } = await stores();
-  await azureSession.updateSession('page', { messageCount: undefined });
-  queries.length = 0; reads.length = 0;
-  const tail = await azure.listMessagePage('page', { limit: 60 });
-  assert.equal(tail.totalCount, 251);
-  assert.equal(reads.length, 60);
-  assert.equal(queries.filter((q) => !q.filter.includes('seq ')).length, 1);
-  queries.length = 0; reads.length = 0;
-  await azure.listMessagePage('page', { limit: 60 });
-  assert.equal(reads.length, 60);
-  assert.ok(queries.every((q) => q.filter.includes('seq ')), 'do not repeat full metadata scans');
+test('10,000 indexed messages use one covering key range for tail, history and reconnect', async (t) => {
+  const { azure, metrics, memory } = await stores(10_000);
+  const durations = [];
+  for (const options of [{ limit: 60 }, { limit: 60, before: 'm5000' }, { limit: 60, after: 'm5000' }]) {
+    const start = performance.now();
+    metrics.reads.length = 0;
+    metrics.queries.length = 0;
+    metrics.rows = metrics.bytes = metrics.pages = 0;
+    const page = await azure.listMessagePage('page', options);
+    durations.push(performance.now() - start);
+    assert.deepEqual(page, await memory.listMessagePage('page', options));
+    assert.equal(page.totalCount, 10_000);
+    assert.equal(metrics.queries.length, 1);
+    assert.equal(metrics.pages, 3, 'empty continuation plus two covering pages, with only the remaining rows requested');
+    assert.equal(metrics.reads.length, options.before || options.after ? 2 : 1, 'state and optional cursor only');
+    assert.ok(metrics.rows <= 63);
+    assert.ok(metrics.bytes < 64 * 1024);
+    assert.match(metrics.queries[0].filter, /RowKey ge '!m1[fr]' and RowKey lt '!m1[fr]g'/);
+  }
+  t.diagnostic(`10k messages: ${Math.max(...durations).toFixed(1)} ms max, <=63 Table rows, <64 KiB, 0 body point reads`);
 });
 
 test('message API validates pagination, preserves legacy shape and enforces the same ACL for history pages', async (t) => {
@@ -138,24 +127,45 @@ test('forward pages catch up across more than one reconnect window without dupli
   }
 });
 
-test('empty sessions, tied sequence cursors and pre-sequence history retain every message', async () => {
-  const { memory, azure, rows, azureSession } = await stores();
+test('empty sessions and tied sequence/timestamp cursors retain every message', async () => {
+  const { memory, azure } = await stores();
   for (const store of [memory, azure]) {
     await store.appendMessage('page', { messageId: 'tie', seq: 500, role: 'user', content: 'Tied seq',
-      createdAt: new Date(1700000000500).toISOString() });
+      createdAt: new Date(1700000000250).toISOString() });
     const backward = await store.listMessagePage('page', { before: 'tie', limit: 1 });
     assert.equal(backward.messages[0].messageId, 'm250');
     assert.equal((await store.listMessagePage('page', { after: 'm250', limit: 1 })).messages[0].messageId, 'tie');
   }
-  for (const row of rows.values()) delete row.seq;
-  await azureSession.updateSession('page', { messageCount: undefined });
   const page = await azure.listMessagePage('page', { limit: 60 });
   assert.equal(page.totalCount, 252);
-  assert.equal(page.messages.at(-1).messageId, 'tie');
+  assert.equal(page.messages.at(-1).messageId, 'm251');
   const empty = new MemoryStore();
   await empty.createSession({ sessionId: 'empty', memberId: 'owner', hostId: 'a' });
   assert.deepEqual((await empty.listMessagePage('empty')).messages, []);
   assert.equal((await empty.listMessagePage('empty')).hasMore, false);
+});
+
+test('Azure message indexes carry sequences above Edm.Int32 without changing numeric cursors', async (t) => {
+  const { memory, azure } = await stores(0);
+  const table = azure.messagesTable;
+  const publish = table.submitTransaction.bind(table);
+  const seq = 2 ** 31;
+  t.mock.method(table, 'submitTransaction', async (actions) => {
+    for (const [, row] of actions) {
+      assert.ok(!Object.values(row).some((value) => Number.isInteger(value) && value >= seq),
+        'Azure Table rejects untyped integers outside Edm.Int32');
+    }
+    return publish(actions);
+  });
+  const createdAt = '2026-01-01T00:00:00.000Z';
+  for (const store of [memory, azure]) {
+    assert.equal((await store.appendMessage('page', { messageId: 'high', seq, createdAt })).seq, seq);
+    assert.equal((await store.appendMessage('page', { messageId: 'next', createdAt })).seq, seq + 1);
+    assert.equal((await store.appendMessage('page', { messageId: 'high', createdAt })).seq, seq);
+  }
+  for (const options of [{ limit: 1 }, { before: 'next' }, { after: 'high' }]) {
+    assert.deepEqual(await azure.listMessagePage('page', options), await memory.listMessagePage('page', options));
+  }
 });
 
 test('Azure permanent-session metadata round-trips across Table string chunks and rejects oversized state', async () => {
@@ -185,18 +195,33 @@ test('Azure permanent-session metadata round-trips across Table string chunks an
   assert.deepEqual((await azure.getSession('large')).compactCheckpoint, { version: 1 });
 });
 
-test('legacy backfill racing a visible append never permanently double-counts its row', async () => {
-  const { azure, azureSession } = await stores();
-  await azureSession.updateSession('page', { messageCount: undefined });
-  const upsert = azure.messagesTable.upsertEntity.bind(azure.messagesTable);
-  let observed = false;
-  azure.messagesTable.upsertEntity = async (row) => {
-    await upsert(row);
-    const duringAppend = await azure.listMessagePage('page', { limit: 1 });
-    assert.equal(duringAppend.messages[0].messageId, 'racing');
-    observed = true;
-  };
-  await azure.appendMessage('page', { messageId: 'racing', role: 'user', content: 'Concurrent append' });
-  assert.equal(observed, true);
-  assert.equal((await azure.listMessagePage('page')).totalCount, 252);
+test('legacy backfill resumes after an interrupted batch and counts concurrent appends once', async (t) => {
+  const { azure, metrics } = await stores(0);
+  const recoveryMeta = { reason: 'pre_start_auto_retry', interruptedTurnId: 'legacy-turn' };
+  for (let i = 1; i <= 37; i++) {
+    const message = { messageId: `legacy${i}`, createdAt: new Date(1700000000000 + i).toISOString(), content: `Legacy ${i}` };
+    const rowKey = i === 37 ? 'once_legacy37' : message.createdAt.replace(/\D/g, '') + `_${message.messageId}`;
+    await azure.messagesTable.createEntity({ ...message, partitionKey: 'page', rowKey, payloadJson: JSON.stringify(message),
+      ...(i === 37 ? { recoveryMetaJson: JSON.stringify(recoveryMeta) } : {}) });
+  }
+  const publish = azure.messagesTable.submitTransaction.bind(azure.messagesTable);
+  let commits = 0;
+  const failure = t.mock.method(azure.messagesTable, 'submitTransaction', async (actions) => {
+    if (++commits === 2) throw Object.assign(new Error('interrupted'), { statusCode: 503 });
+    await publish(actions);
+  });
+  await assert.rejects(azure.listMessagePage('page'), /interrupted/);
+  failure.mock.restore();
+  metrics.queries.length = 0;
+  const { messages } = await azure.listMessagePage('page');
+  assert.notEqual(metrics.queries[0].filter.match(/RowKey gt '([^']*)'/)[1], '');
+  assert.deepEqual(messages.map((m) => m.messageId), Array.from({ length: 37 }, (_, i) => `legacy${i + 1}`));
+  assert.deepEqual(messages.at(-1).recoveryMeta, recoveryMeta);
+  assert.deepEqual((await azure.listMessagePage('page', { after: 'legacy36' })).messages, [messages.at(-1)]);
+  const appends = await Promise.all(['winner', 'retry'].map((content) =>
+    azure.appendMessage('page', { messageId: 'same', content }, { insertOnly: true })));
+  assert.deepEqual(appends[0], appends[1]);
+  const page = await azure.listMessagePage('page', { after: 'legacy37' });
+  assert.equal(page.totalCount, 38);
+  assert.deepEqual(page.messages, [appends[0]]);
 });

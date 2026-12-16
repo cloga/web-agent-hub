@@ -585,17 +585,17 @@ test('compact workOrder tolerates deletion but propagates permission and storage
   assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
 });
 
-test('compact workOrder survives deletion during Azure legacy message-count initialization', async () => {
+test('compact workOrder survives deletion before Azure history indexing begins', async () => {
   const { order } = await compactHistoryFixture();
-  let session = { sessionId: 's_original', messageSeq: 0 };
+  let first = true;
   const store = Object.assign(Object.create(AzureStorageStore.prototype), {
     _ensureInit: async () => {},
-    getSession: async () => session,
-    messagesTable: { async *listEntities() {} },
-    mutateSession: async () => {
-      session = null;
-      return { session };
+    getSession: async () => {
+      if (!first) return null;
+      first = false;
+      return { sessionId: 's_original', messageSeq: 0 };
     },
+    messagesTable: { async getEntity() { throw Object.assign(new Error('Missing'), { statusCode: 404 }); } },
   });
   assert.equal((await compactStoredWorkOrderForStatus(store, order)).latestResultPreview, 'Delivery B');
 });
