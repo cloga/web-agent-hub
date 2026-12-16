@@ -461,6 +461,7 @@ function summarizeReasoningTelemetry(messages = []) {
         for (let j = i + 1; j < list.length; j += 1) {
           const next = list[j];
           if (!next) continue;
+          if (next.sessionId !== msg.sessionId) break;
           if (next.role === 'user') {
             const nextTs = Date.parse(next.createdAt || '');
             const withinWindow = !Number.isFinite(msgTs) || !Number.isFinite(nextTs)
@@ -477,6 +478,7 @@ function summarizeReasoningTelemetry(messages = []) {
         // Check immediate next assistant turn for repeated redispatch
         for (let j = i + 1; j < list.length; j += 1) {
           const next = list[j];
+          if (next && next.sessionId !== msg.sessionId) break;
           if (next && next.role === 'assistant') {
             if (next.reasoningMeta && next.reasoningMeta.delegatedMaxEffort === meta.delegatedMaxEffort
               && (Number(next.reasoningMeta.actionableToolFailures ?? next.reasoningMeta.toolFailures) || 0) >= 1) {

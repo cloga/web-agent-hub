@@ -4633,11 +4633,12 @@ class AzureStorageStore {
     return messageIndex.readToolTelemetry(this.messagesTable, sanitizeId(sessionId), limit, abortSignal);
   }
 
-  async listMessagePage(sessionId, { limit = 60, before = '', after = '' } = {}) {
-    await this._ensureInit();
+  async listMessagePage(sessionId, { limit = 60, before = '', after = '', readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const partitionKey = sanitizeId(sessionId);
     let state = await messageIndex.getIndexState(this.messagesTable, partitionKey);
     if (!state?.ready) {
+      if (readOnly) return { ...messagePage([], 0, false), unavailable: true };
       if (!await this.getSession(partitionKey)) return before || after ? null : messagePage([], 0, false);
       state = await this._ensureMessageIndex(partitionKey);
     }
