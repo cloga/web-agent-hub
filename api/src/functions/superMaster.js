@@ -12,7 +12,6 @@ const {
 } = require('../lib/auth');
 const {
   EVENT_TYPES,
-  ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
   hostGroup,
   sanitizeId,
@@ -81,6 +80,7 @@ const {
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
 const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
+const { canMemberAccessSessionRecord, workOrderTargetIds, canAccessWorkOrder } = require('../lib/workOrderVisibility');
 
 const ledgerSnapshotCache = new LedgerSnapshotCache();
 
@@ -182,26 +182,6 @@ function resolveAskTargetWorkspace(merged, { projectRepo = '', workspaceId = '' 
     };
   }
   return { ok: true, workspace: null };
-}
-
-function canMemberAccessSessionRecord(member, session, nodeMap) {
-  if (!member || !session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return false;
-  if (session.memberId !== member.memberId && member.role !== 'owner') {
-    return false;
-  }
-  if (session.kind === 'room') {
-    const participants = Array.isArray(session.participants) ? session.participants : [];
-    const cfgs = (session.participantConfigs && typeof session.participantConfigs === 'object')
-      ? session.participantConfigs
-      : {};
-    if (participants.length === 0) return true;
-    return participants.some((pid) => {
-      const cfg = cfgs[pid];
-      const hid = (cfg && cfg.hostId) ? sanitizeId(cfg.hostId) : sanitizeId(pid);
-      return canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null);
-    });
-  }
-  return canMemberAccessAgentNode(member, session.hostId, nodeMap.get(session.hostId) || null);
 }
 
 const TRIAGE_DIRECTORY_DENIED = {
@@ -364,18 +344,6 @@ async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { p
     })),
   );
   return { accessibleSessions, workOrdersByOwner };
-}
-
-function workOrderTargetIds(order) {
-  return [...new Set([
-    order.targetHostId, ...(order.targetHostIds || []),
-    ...(order.targets || []).map((target) => target.hostId),
-    ...Object.keys(order.nodes || {}), ...Object.values(order.nodes || {}).map((node) => node?.hostId),
-  ].filter(Boolean))];
-}
-
-function canAccessWorkOrder(member, order, nodeMap) {
-  return workOrderTargetIds(order).every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
 }
 
 async function loadInboxRecords(store, member, nodeMap, { projection = 'full', unavailableIds, sources } = {}) {

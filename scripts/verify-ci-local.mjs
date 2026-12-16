@@ -128,6 +128,7 @@ const webApiContracts = new Set(['decision-inbox.test.mjs', 'werewolf-moderator.
 const browserPrefix = 'real browser:';
 const timings = [];
 const browserTests = new Set([
+  'agent-dashboard-browser.test.mjs',
   'decision-inbox-cleanup-ui.test.mjs',
   authBrowserTest,
   'post-deploy-ux-probe.test.mjs',

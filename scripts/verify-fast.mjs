@@ -81,6 +81,7 @@ const browserSuitePaths = new Set([
   'web/tool-telemetry.js',
   'web/tool-telemetry.css',
   'scripts/test/decision-inbox-cleanup-ui.test.mjs',
+  'scripts/test/agent-dashboard-browser.test.mjs',
   'scripts/test/pr-metrics-browser.test.mjs',
   'scripts/test/tool-telemetry-browser.test.mjs',
   'scripts/test/super-master-memory-ui.test.mjs',

@@ -1148,6 +1148,7 @@ module.exports = {
   sanitizeAzureAuth,
   ONLINE_TTL_MS,
   RECOMMENDED_ADAPTER_VERSIONS,
+  isHostUpdateAvailable,
   resolveBoundedAskCapability,
   getOnboardingDocUrl,
   getHubRepoSlug,

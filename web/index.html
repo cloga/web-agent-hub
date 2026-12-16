@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/pr-metrics.css" />
     <link rel="stylesheet" href="/tool-telemetry.css" />
+    <link rel="stylesheet" href="/agent-dashboard.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -314,6 +315,10 @@
           </select>
         </div>
         <div class="sidebar-footer">
+          <button id="agent-dashboard-btn" type="button" class="btn-ghost-sm agent-dashboard-entry" aria-haspopup="dialog">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+            Agent 看板
+          </button>
           <div class="sidebar-footer-row">
             <div id="member-badge" class="member-badge"></div>
             <div class="sidebar-footer-actions">
@@ -1219,6 +1224,7 @@
             <h3 id="sm-ledger-modal-title"><span class="inbox-desktop-title">Decision Inbox · </span>任务看板</h3>
           </div>
           <div class="mcp-modal-header-actions">
+            <button id="sm-ledger-agent-dashboard-btn" type="button" class="btn-ghost-sm agent-dashboard-switch" aria-haspopup="dialog">Agent 看板</button>
             <button id="sm-ledger-refresh-btn" type="button" class="btn-ghost-sm" title="刷新任务台账">刷新</button>
             <button id="sm-ledger-close" type="button" class="icon-btn" aria-label="关闭">×</button>
           </div>
@@ -1383,6 +1389,36 @@
       </div>
     </div>
 
+    <div id="agent-dashboard-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="agent-dashboard-title">
+      <div class="modal-card agent-dashboard-sheet">
+        <header class="agent-dashboard-header">
+          <div class="agent-dashboard-heading">
+            <h3 id="agent-dashboard-title">Agent 看板</h3>
+            <button id="agent-dashboard-close" type="button" class="icon-btn" aria-label="关闭 Agent 看板">×</button>
+          </div>
+          <div class="agent-dashboard-actions">
+            <label class="agent-dashboard-auto"><input id="agent-dashboard-auto" type="checkbox" checked /> 自动刷新 15s</label>
+            <button id="agent-dashboard-refresh" type="button" class="btn-ghost-sm">刷新</button>
+            <button id="agent-dashboard-ledger" type="button" class="btn-ghost-sm" aria-haspopup="dialog">任务看板</button>
+          </div>
+        </header>
+        <div id="agent-dashboard-fleet" class="agent-dashboard-fleet" aria-label="节点概况"></div>
+        <div class="agent-dashboard-tabs" role="tablist" aria-label="节点状态">
+          <button id="agent-dashboard-tab-all" type="button" role="tab" data-filter="all" aria-selected="true" aria-controls="agent-dashboard-panel">全部</button>
+          <button id="agent-dashboard-tab-working" type="button" role="tab" data-filter="working" aria-selected="false" aria-controls="agent-dashboard-panel" tabindex="-1">忙碌中</button>
+          <button id="agent-dashboard-tab-idle" type="button" role="tab" data-filter="idle" aria-selected="false" aria-controls="agent-dashboard-panel" tabindex="-1">空闲</button>
+          <button id="agent-dashboard-tab-offline" type="button" role="tab" data-filter="offline" aria-selected="false" aria-controls="agent-dashboard-panel" tabindex="-1">离线</button>
+        </div>
+        <div id="agent-dashboard-panel" class="agent-dashboard-body" role="tabpanel" aria-labelledby="agent-dashboard-tab-all" tabindex="0">
+          <div class="agent-dashboard-notice hidden">
+            <span id="agent-dashboard-status" role="status"></span>
+            <button id="agent-dashboard-retry" type="button" class="btn-ghost-sm hidden">重试</button>
+          </div>
+          <div class="agent-dashboard-grid"></div>
+        </div>
+      </div>
+    </div>
+
     <script src="/qr.js" defer></script>
     <script src="/queue-manager.js" defer></script>
     <script src="/game-audio-controls.js" defer></script>
@@ -1399,6 +1435,7 @@
     <script src="/ledger-issue.js" defer></script>
     <script src="/pr-metrics.js" defer></script>
     <script src="/tool-telemetry.js" defer></script>
+    <script src="/agent-dashboard.js" defer></script>
     <script src="/super-master-source-failure.js" defer></script>
     <script src="/i18n.js" defer></script>
     <script src="/app.js" defer></script>

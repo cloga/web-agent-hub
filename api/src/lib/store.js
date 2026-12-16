@@ -736,6 +736,9 @@ function buildWorkOrderListSummary(record) {
   })) : [];
   const appends = Array.isArray(record.appends) ? record.appends.map((append) => ({
     ...(append?.appendId ? { appendId: append.appendId } : {}),
+    ...(append?.targetHostId ? { targetHostId: append.targetHostId } : {}),
+    ...(append?.execSessionId ? { execSessionId: append.execSessionId } : {}),
+    ...(append?.rework === true ? { rework: true } : {}),
     ...(append?.status ? { status: append.status } : {}),
     ...(append?.timedOut === true ? { timedOut: true } : {}),
     ...(append?.createdAt ? { createdAt: append.createdAt } : {}),
@@ -812,6 +815,8 @@ function buildWorkOrderListSummary(record) {
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
+    ...(record.status === 'queued_blocked' && Array.isArray(record.dependencyState?.blockers)
+      ? { dependencyState: { blockers: record.dependencyState.blockers.map((blocker) => ({ kind: blocker?.kind })) } } : {}),
     ...(record.timedOut === true ? { timedOut: true } : {}),
     ...(record.executionMode ? { executionMode: record.executionMode } : {}),
     ...(record.taskType ? { taskType: record.taskType } : {}),
@@ -3754,7 +3759,8 @@ class AzureStorageStore {
       ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
-    return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
+    return (projection === 'summary' && (unpacked.mode === 'blob' || !allowBlobRead))
+      ? buildWorkOrderListSummary(parsed) : parsed;
   }
 
   async _commitExecutor(roomId, lease, orderAction, previous) {

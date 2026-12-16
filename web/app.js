@@ -10259,6 +10259,11 @@
     }
   }
 
+  const agentDashboard = !embedMode && window.AgentDashboard?.init({
+    api, closeLedger: closeSuperMasterLedgerModal,
+    openLedger: (workOrderId) => { toggleSidebar(false); return openSuperMasterLedgerModal(workOrderId); },
+    openSession: (sessionId) => { toggleSidebar(false); return selectSession(sessionId); },
+  });
   if (els.smLedgerBtn) els.smLedgerBtn.addEventListener('click', () => { openSuperMasterLedgerModal(); });
   if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => {
     if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
@@ -17205,6 +17210,7 @@
   });
 
   els.logoutBtn.addEventListener('click', async () => {
+    agentDashboard?.close(false);
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.member = null;

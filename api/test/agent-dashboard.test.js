@@ -1,0 +1,148 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const Module = require('node:module');
+const { AzureStorageStore } = require('../src/lib/store');
+const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { buildAgentDashboard: build } = require('../src/lib/agentDashboard');
+const buildAgentDashboard = (store, member, now) => build(store, member, now, () => false);
+
+const originalLoad = Module._load;
+let registration;
+Module._load = function (id, ...args) {
+  if (id === '@azure/functions') return { app: { http: (name, spec) => { if (name === 'agentDashboard') registration = spec; } } };
+  return originalLoad.call(this, id, ...args);
+};
+try {
+  require('../src/functions/agentDashboard');
+} finally {
+  Module._load = originalLoad;
+}
+
+const now = Date.parse('2026-12-16T02:37:00.000Z');
+const time = (minutes) => new Date(now - minutes * 60_000).toISOString();
+const member = { memberId: 'member-a', role: 'member', allowedHosts: [] };
+const node = (agentId, allowedMembers = [member.memberId]) => ({ agentId, allowedMembers, displayName: `Agent ${agentId}` });
+const room = (sessionId, hosts, memberId = member.memberId) => ({ sessionId, memberId, kind: 'room', participants: hosts });
+const order = (workOrderId, overrides = {}) => ({
+  workOrderId, roomId: 'room-a', title: `Task ${workOrderId}`, projectRepo: 'org/repo',
+  status: 'running', targetHostId: 'worker', createdAt: time(30), ...overrides,
+});
+
+test('route is member-authenticated, GET only and never caches the response', async (t) => {
+  t.mock.method(Date, 'now', () => now);
+  assert.equal(registration.route, 'agent-dashboard');
+  assert.deepEqual(registration.methods, ['GET']);
+  const anonymous = await registration.handler({ headers: new Headers() });
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.headers['Cache-Control'], 'no-store');
+  const old = { ...process.env };
+  t.after(() => {
+    for (const key of ['HUB_MEMBERS_JSON', 'HUB_SESSION_SECRET', 'HUB_ALLOW_MEMORY_STORE', 'NODE_ENV']) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  });
+  process.env.NODE_ENV = 'test';
+  process.env.HUB_ALLOW_MEMORY_STORE = '1';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ ...member, username: 'test-member' }]);
+  process.env.HUB_SESSION_SECRET = 'test-dashboard-session-secret';
+  const cookie = buildSessionCookie(signSessionToken(member.memberId)).split(';')[0];
+  const response = await registration.handler({ headers: new Headers({ cookie }) });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['Cache-Control'], 'no-store');
+  assert.equal(response.jsonBody.ok, true);
+});
+
+test('applies node, room, work-order and session ACL before projecting roles and counts', async () => {
+  const seen = [];
+  const store = {
+    listAgentNodes: async () => [node('worker'), node('reviewer'), node('offline'), node('foreign', ['someone-else'])],
+    listHosts: async () => [
+      { hostId: 'worker', adapterType: 'copilot-cli', lastSeenAt: time(0), activeTurnsCount: 3, queuedTurnsCount: 2,
+        machine: 'private-hostname', workspaceTree: [{ path: 'C:\\Users\\private-user', git: { pushHealth: 'warning' } }],
+        load: { cpuPct: 0, memPct: 42, sampledAt: time(0), machineGroupId: 'group_0123456789abcdef' } },
+      { hostId: 'reviewer', adapterType: 'dsh', lastSeenAt: time(0), load: { cpuPct: 98, memPct: 20, sampledAt: time(5) } },
+    ],
+    listSessionsForMember: async () => [
+      room('room-a', ['worker', 'reviewer']), room('mixed-room', ['worker', 'foreign']),
+      room('foreign-room', ['worker'], 'someone-else'),
+      { sessionId: 'foreign-exec', memberId: 'someone-else', hostId: 'worker' },
+      { sessionId: 'review-session', memberId: member.memberId, hostId: 'reviewer' },
+    ],
+    listWorkOrders: async (id, _, opts) => {
+      seen.push(id);
+      assert.equal(opts.projection, 'summary');
+      assert.equal(opts.allowBlobRead, false);
+      return [
+        order('dual', { prUrl: 'https://github.com/org/repo/pull/42', verificationStatus: 'verifying',
+          verifierHostId: 'reviewer', verifierSessionId: 'review-session', verificationStartedAt: time(1),
+          nodes: { worker: { status: 'completed', startedAt: time(9) } },
+          appends: [{ targetHostId: 'worker', status: 'running', rework: true, startedAt: time(2), execSessionId: 'foreign-exec' }] }),
+        order('foreign-target', { targetHostIds: ['worker', 'foreign'] }),
+        order('foreign-row', { roomId: 'foreign-room' }),
+        order('next', { status: 'queued_blocked', dependencyState: { blockers: [{ kind: 'conflict_paths', reason: 'C:\\Users\\private-user' }] } }),
+        order('recent', { status: 'completed', verificationStatus: 'verified', verifiedAt: time(6), verifierHostId: 'reviewer' }),
+        order('too-old', { status: 'completed', completedAt: time(1441) }),
+      ];
+    },
+  };
+  const snapshot = await buildAgentDashboard(store, member, now);
+  assert.deepEqual(seen, ['room-a']);
+  assert.deepEqual(snapshot.summary, { totalAgents: 3, onlineCount: 2, workingCount: 2, idleCount: 0,
+    offlineCount: 1, runningWorkOrdersCount: 1, verifyingCount: 1, queuedWorkOrdersCount: 1, needsDecisionCount: 0 });
+  const { agents } = snapshot;
+  assert.deepEqual(agents.map((agent) => agent.hostId), ['reviewer', 'worker', 'offline']);
+  const [reviewer, worker, offline] = agents;
+  assert.deepEqual(reviewer.activeWork.map((item) => [item.stageLabel, item.currentRunStartedAt, item.execSessionId]),
+    [['独立审校中', time(1), 'review-session']]);
+  assert.deepEqual(worker.activeWork.map((item) => [item.stageLabel, item.currentRunStartedAt, item.execSessionId, item.prNumber]),
+    [['自动返工中', time(2), undefined, 42]]);
+  assert.equal(worker.otherActiveTurnsCount, 2);
+  assert.equal(worker.pushHealthSummary, 'warning');
+  assert.deepEqual(worker.load, { cpuPct: 0, memPct: 42, fresh: true, sampledAt: time(0), machineGroupId: 'group_0123456789abcdef' });
+  assert.equal(reviewer.load.cpuPct, null);
+  assert.equal(reviewer.load.fresh, false);
+  assert.equal(offline.load.memPct, null);
+  assert.deepEqual(worker.queuedWork.map((item) => item.workOrderId), ['next']);
+  assert.equal(worker.queuedWork[0].waitReason, '等待路径冲突解除');
+  assert.deepEqual(reviewer.recentCompleted.map((item) => item.title), ['Task recent']);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-hostname|private-user|foreign|too-old/);
+});
+
+test('Azure dashboard reads inline summaries but never downloads Blob-only legacy rows', async () => {
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  store._downloadJsonBlob = () => assert.fail('must never download a Blob');
+  store.listHosts = async () => [];
+  store.listAgentNodes = async () => [node('worker')];
+  store.listSessionsForMember = async () => [room('room-a', ['worker'])];
+  store.sessionsTable = {
+    async *listEntities() {
+      yield { listSummaryJson: JSON.stringify(order('inline')) };
+      yield { payloadBlobKey: 'legacy-order.json' };
+    },
+  };
+  assert.deepEqual((await buildAgentDashboard(store, member, now)).agents[0].activeWork.map((item) => item.workOrderId), ['inline']);
+});
+
+test('enforces the actual UTF-8 envelope with stable, explicit overflows and no fake turns', async () => {
+  const nodes = Array.from({ length: 270 }, (_, i) => node(`worker-${String(i).padStart(3, '0')}`));
+  const orders = nodes.slice(0, 7).flatMap(({ agentId }) => Array.from({ length: 24 }, (_, i) =>
+    order(`${agentId}-${i}`, { title: '測'.repeat(220), status: i < 10 ? 'running' : 'queued', targetHostId: agentId })));
+  const snapshot = await buildAgentDashboard({
+    listAgentNodes: async () => nodes,
+    listHosts: async () => [{ hostId: 'worker-000', lastSeenAt: time(0), activeTurnsCount: 10 }],
+    listSessionsForMember: async () => [room('room-a', [nodes[0].agentId])],
+    listWorkOrders: async () => orders,
+  }, member, now);
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= 48 * 1024);
+  assert.equal(snapshot.summary.totalAgents, 270);
+  assert.equal(snapshot.agents.length + snapshot.agentsOverflowCount, 270);
+  assert.equal(snapshot.summary.runningWorkOrdersCount, 70);
+  assert.ok(snapshot.agents[0].activeWork.length > 0, 'large fleets must still reserve space for active work');
+  assert.equal(snapshot.agents[0].otherActiveTurnsCount, 0);
+  assert.equal(snapshot.agents[0].activeWork.length + snapshot.agents[0].activeOverflowCount, 10);
+  assert.equal(snapshot.agents[0].queuedWork.length + snapshot.agents[0].queuedOverflowCount, 14);
+});
