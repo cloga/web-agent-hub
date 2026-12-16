@@ -9,7 +9,7 @@ import {
   isToolAllowedUnderLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy,
   SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
 } from '../../shared/policy.mjs';
-import { DeltaBatcher } from '../../shared/deltaBatcher.mjs';
+import { boundArchivedText, DeltaBatcher } from '../../shared/deltaBatcher.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { ToolTrace } from '../../shared/tool-trace.mjs';
 import { annotateAzurePrompt } from '../../shared/azureAuth.mjs';
@@ -585,6 +585,12 @@ test('policy: enforces tiered default approval guardrails', () => {
   assert.equal(evaluateApprovalPolicy({ role: 'family', approvalPolicy: 'safe_auto_relay_rest', toolName: 'write_file' }).action, 'relay');
 });
 
+test('archive frames preserve complete inline code and omit an over-budget span', () => {
+  const text = 'Read `#334` then ``' + 'x'.repeat(4000) + '``.';
+  assert.equal(boundArchivedText(text), 'Read `#334` then…');
+  assert.equal(boundArchivedText('Read `#334`.'), 'Read `#334`.');
+});
+
 test('DeltaBatcher: coalesces rapid chunks', async () => {
   const flushed = [];
   const batcher = new DeltaBatcher((text) => flushed.push(text), { intervalMs: 30, maxChars: 100 });
@@ -645,7 +651,7 @@ test('WebAgentHubBridge: executes turn, streams deltas, handles approval, and pe
       const shellDecision = await onApproval({ toolName: 'powershell', summary: 'run cmd' });
       assert.equal(shellDecision, 'rejected');
       onDelta('This transition is still buffered.');
-      onReset();
+      onReset({ archivedText: 'This transition is still buffered.' });
       onDelta(`收到问题：${prompt}`);
       return { externalSessionId: 'dsh-ext-session-123' };
     },
@@ -686,7 +692,7 @@ test('WebAgentHubBridge: executes turn, streams deltas, handles approval, and pe
   assert.ok(types.includes('turn.delta'));
   assert.ok(types.includes('turn.done'));
   assert.deepEqual(sentFrames.filter((f) => f.data?.type === 'turn.delta').map((f) => f.data.payload), [
-    { delta: '', textEpoch: 1, textEnd: 0 },
+    { delta: '', textEpoch: 1, textEnd: 0, archivedText: 'This transition is still buffered.' },
     { delta: '收到问题：1+1等于几？', textEpoch: 1, textEnd: '收到问题：1+1等于几？'.length },
   ]);
   assert.equal(persistedMessages.length, 1);
@@ -751,6 +757,10 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
         followup(msg) {
           sentMessages.push(msg);
           ctx.emit('session/event', { id: 'other-session' }, { type: 'tool/call', data: { name: 'ignored_tool' } });
+          ctx.emit('agent/assistant-stream', {
+            agent,
+            frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Reading `#334`' } },
+          });
           ctx.emit('session/event', agent.session, {
             type: 'tool/call', time: 100, data: { name: 'read_file', callId: 'dsh-call', arguments: 'private' },
           });
@@ -798,6 +808,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   const runner = createCordisRunner(ctx);
   const deltas = [];
   const tools = [];
+  const transitions = [];
   const ac = new AbortController();
 
   await runner.runTurn({
@@ -808,7 +819,11 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
     workspaceDir: '/tmp/ws-owner',
     signal: ac.signal,
     onDelta: (d) => deltas.push(d),
-    onTool: (label, lifecycle) => tools.push({ label, lifecycle }),
+    onReset: ({ archivedText }) => transitions.push(archivedText),
+    onTool: (label, lifecycle) => {
+      if (lifecycle.phase === 'start') assert.deepEqual(transitions, ['Reading `#334`']);
+      tools.push({ label, lifecycle });
+    },
   });
 
   assert.equal(createdCalls.length, 1);
@@ -818,7 +833,7 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.equal(sentMessages[0].role, 'user');
   assert.deepEqual(sentMessages[0].source, { kind: 'user' });
   assert.deepEqual(sentMessages[0].content, [{ type: 'text', text: '帮我查一下' }]);
-  assert.deepEqual(deltas, ['你好', '世界']);
+  assert.deepEqual(deltas, ['Reading `#334`', '你好', '世界']);
   assert.deepEqual(tools, [
     { label: '正在调用 read_file…', lifecycle: { id: 'dsh-call', phase: 'start', name: 'read_file', at: 100 } },
     { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false, errorKind: 'not_found' } },

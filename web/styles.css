@@ -5009,11 +5009,6 @@ body.msg-sheet-open {
   white-space: nowrap;
 }
 
-[data-live-stream-status] > .activity-text[role="status"] {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
 .live-turn-prompt-ref {
   margin-top: 4px;
   max-width: 100%;
@@ -5026,39 +5021,6 @@ body.msg-sheet-open {
   white-space: nowrap;
 }
 
-.live-progress-feed {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  margin-top: 5px;
-  padding-left: 10px;
-  border-left: 2px solid var(--border);
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--text-muted);
-}
-
-.live-progress-note,
-.live-progress-current {
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.live-progress-note {
-  opacity: 0.78;
-}
-
-.live-progress-current {
-  color: var(--text);
-  opacity: 0.9;
-}
-
 .activity-trace {
   margin-top: 6px;
   width: 100%;
@@ -5066,11 +5028,6 @@ body.msg-sheet-open {
   box-sizing: border-box;
   font-size: 12px;
   color: var(--text-muted);
-}
-
-.activity-trace-hint {
-  margin: 4px 0;
-  overflow-wrap: anywhere;
 }
 
 .activity-trace summary {
@@ -5171,7 +5128,7 @@ body.msg-sheet-open {
   opacity: 0.72;
 }
 
-.msg-row[data-live-single-stream] .activity-trace-list > li:first-child {
+.msg-row[data-live-single-stream] .activity-trace-list > li:last-child {
   color: var(--text);
 }
 

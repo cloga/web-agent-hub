@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { DeltaBatcher } from './deltaBatcher.mjs';
+import { boundArchivedText, DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
@@ -2318,6 +2318,7 @@ export class WebAgentHubBridge {
         turnId: running.turnId,
         text: String(running.text || '').slice(-16000),
         ...(running.textEpoch !== undefined ? { textEpoch: running.textEpoch, textEnd: running.text.length } : {}),
+        ...(running.archivedText !== undefined ? { archivedText: running.archivedText } : {}),
         tool: String(running.tool || ''),
         ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
@@ -5911,17 +5912,19 @@ export class WebAgentHubBridge {
           activeState.textEpoch = textEpoch;
           batcher.push(chunk);
         },
-        onReset: () => {
+        onReset: ({ archivedText } = {}) => {
           touchActivity();
           batcher.clear();
           fullText = '';
           activeState.text = '';
           activeState.textEpoch = ++textEpoch;
+          activeState.archivedText = typeof archivedText === 'string' ? boundArchivedText(archivedText) : archivedText;
           if (!activeState.suppressStreamPublish) {
             this.publishToSession(sessionId, 'turn.delta', turnId, {
               delta: '',
               textEpoch,
               textEnd: 0,
+              ...(activeState.archivedText !== undefined ? { archivedText: activeState.archivedText } : {}),
               ...(participantId ? { participantId } : {}),
             });
           }

@@ -847,7 +847,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -1042,6 +1042,7 @@ export function createCordisRunner(ctx) {
           if (signal.aborted) onAbort();
         }) : null;
 
+        let textBoundary = 0;
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
           if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
           if (trackPrompt) {
@@ -1086,6 +1087,11 @@ export function createCordisRunner(ctx) {
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
           if (event.type === 'tool/call' && event.data && event.data.name) {
+            if (onReset && partialText.length > textBoundary) {
+              const archivedText = partialText.slice(textBoundary);
+              textBoundary = partialText.length;
+              onReset({ archivedText });
+            }
             onTool(`正在调用 ${event.data.name}…`, {
               id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
             });
@@ -1270,7 +1276,11 @@ export function createCordisRunner(ctx) {
               effectiveModel = `${curSel.provider}/${curSel.model}`;
             }
           } catch {}
-          return { externalSessionId: effectiveSessionId, ...(effectiveModel ? { effectiveModel } : {}) };
+          return {
+            externalSessionId: effectiveSessionId,
+            ...(textBoundary && !partialText.slice(textBoundary).trim() ? { text: partialText } : {}),
+            ...(effectiveModel ? { effectiveModel } : {}),
+          };
         } catch (error) {
           if (askIdle && signal.aborted) {
             await withAbortSignal(() => askIdle, AbortSignal.timeout(1200))

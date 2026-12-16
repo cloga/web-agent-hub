@@ -47,40 +47,9 @@
     return typeof step === 'string' ? step : typeof step?.label === 'string' ? step.label : '';
   }
 
-  const LIVE_PROGRESS_NOTE_LIMIT = 3;
-  const GENERIC_LIVE_PROGRESS_RE = /^(?:正在思考(?:并规划下一步)?…|正在处理…|正在深度思考…|正在连接 Copilot 引擎…|正在加载会话上下文…|正在创建 Copilot 会话…|宿主机已收到，正在准备执行…|工具执行(?:结束|完成)，正在分析结果…|.+ 完成，正在分析结果…)$/;
-
-  function normalizeLiveProgressSnippet(raw, maxLen = 200) {
-    const text = String(raw || '').replace(/\s+/g, ' ').trim();
-    if (!text) return '';
-    return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
-  }
-
-  function pushLiveProgressNote(prev, raw) {
-    const nextText = normalizeLiveProgressSnippet(raw, 200);
-    const list = Array.isArray(prev) ? prev.slice() : [];
-    if (!nextText) return list;
-    if (list.length > 0 && list[list.length - 1] === nextText) return list;
-    if (list.length > 0) {
-      const last = list[list.length - 1];
-      const prefixLen = Math.min(48, last.length, nextText.length);
-      if (prefixLen >= 12 && (last.startsWith(nextText.slice(0, prefixLen)) || nextText.startsWith(last.slice(0, prefixLen)))) {
-        if (nextText.length > last.length) list[list.length - 1] = nextText;
-        return list;
-      }
-    }
-    list.push(nextText);
-    return list.slice(-LIVE_PROGRESS_NOTE_LIMIT);
-  }
-
   function mergeStreamTextWithProgress(stream, payload = {}, snapshot = false) {
     const merged = mergeStreamText(stream, payload, snapshot);
-    const prevEpoch = stream.textEpoch || 0;
-    const nextEpoch = merged.textEpoch || 0;
-    if (nextEpoch > prevEpoch && String(stream.text || '').trim()) {
-      return { ...merged, liveProgress: pushLiveProgressNote(stream.liveProgress, stream.text) };
-    }
-    return merged;
+    return { ...merged, ...window.LiveStreamTimeline.archive(stream, payload, merged.textEpoch || 0, traceCount(stream)) };
   }
 
   function executionStepAt(value) {
@@ -111,11 +80,14 @@
       ? stream.totalCount : (Array.isArray(stream?.tools) ? stream.tools.length : 0);
   }
 
+  function hasExecutionEvidence(trace) {
+    return Boolean(trace?.tools?.length || traceCount(trace) > 0 || trace?.timelineNotes?.length);
+  }
+
   function appendExecutionStep(stream, label, payload = {}) {
     const cleanLabel = String(label || '').trim();
-    const notePatch = (!payload?.step && cleanLabel && !GENERIC_LIVE_PROGRESS_RE.test(cleanLabel))
-      ? { liveProgress: pushLiveProgressNote(stream.liveProgress, cleanLabel) }
-      : {};
+    const notePatch = payload?.step || payload?.queued
+      ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
     if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
       return { ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
     }
@@ -205,74 +177,77 @@
     return stream.traceIncomplete ? `执行轨迹（已确认 ${count} 次，实际总数未知）` : `执行轨迹（累计 ${count} 次）`;
   }
 
-  function renderExecutionTraceList(list, stream) {
-    const total = Math.max(traceCount(stream), stream.tools.length);
-    const signature = JSON.stringify([total, stream.tools]);
-    if (list._stepsSignature === signature) return;
-    const scrollTop = list.scrollTop;
-    list.textContent = '';
-    list.reversed = true;
-    list.start = total;
-    list.setAttribute('role', 'list');
-    const hasTime = stream.tools.some((step) => executionStepAt(step?.at) !== null);
-    for (let index = stream.tools.length - 1; index >= 0; index--) {
-      const step = document.createElement('li');
-      step.value = stream.tools[index]?.ordinal || total - (stream.tools.length - 1 - index);
-      const number = document.createElement('span');
+  function renderProcessTool(node, { ordinal, step }, hasTime) {
+    const { status, durationMs } = step || {};
+    const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束', unknown: '结果未知' }[status];
+    const text = [executionStepLabel(step), outcome,
+      Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
+      .filter(Boolean).join(' · ');
+    const time = hasTime ? formatExecutionStepTime(step?.at) : '';
+    const signature = JSON.stringify([ordinal, time, text, step?.errorKind]);
+    if (node._stepSignature === signature) return;
+    node._stepSignature = signature;
+    node.value = ordinal;
+    node.classList.toggle('is-running', status === 'running');
+    let number = node.querySelector('.trace-step-num');
+    let label = node.querySelector('.trace-step-text');
+    let stamp = node.querySelector('.trace-step-time');
+    if (!number) {
+      number = document.createElement('span');
       number.className = 'trace-step-num';
       number.setAttribute('aria-hidden', 'true');
-      number.textContent = `${step.value}.`;
-      const text = document.createElement('span');
-      text.className = 'trace-step-text';
-      const { status, durationMs } = stream.tools[index] || {};
-      const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束', unknown: '结果未知' }[status];
-      text.textContent = [executionStepLabel(stream.tools[index]), outcome,
-        Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
-        .filter(Boolean).join(' · ');
-      globalThis.HubToolTelemetry?.decorateStep(text, stream.tools[index]);
-      step.appendChild(number);
-      if (hasTime) {
-        const time = document.createElement('span');
-        time.className = 'trace-step-time';
-        time.textContent = formatExecutionStepTime(stream.tools[index]?.at);
-        step.appendChild(time);
-      }
-      step.appendChild(text);
-      list.appendChild(step);
+      number.textContent = `${ordinal}.`;
+      label = document.createElement('span');
+      label.className = 'trace-step-text';
+      node.append(number, label);
     }
-    if (scrollTop) list.scrollTo({ top: scrollTop, behavior: 'instant' });
-    list._stepsSignature = signature;
+    if (time && !stamp) {
+      stamp = document.createElement('span');
+      stamp.className = 'trace-step-time';
+      label.before(stamp);
+    } else if (!time && stamp) {
+      stamp.remove();
+      stamp = null;
+    }
+    if (stamp && stamp.textContent !== time) stamp.textContent = time;
+    label.textContent = text;
+    globalThis.HubToolTelemetry?.decorateStep(label, step);
   }
 
-  function createExecutionTrace(stream) {
-    const trace = document.createElement('details');
-    trace.className = 'activity-trace';
-    const summary = document.createElement('summary');
-    const label = document.createElement('span');
-    label.className = 'activity-trace-label';
-    label.textContent = executionTraceTitle(stream);
-    trace.title = label.textContent;
-    summary.appendChild(label);
-    const list = document.createElement('ol');
-    list.className = 'activity-trace-list';
-    renderExecutionTraceList(list, stream);
-    trace.append(summary, list);
-    return trace;
+  function updateProcessCard(card, stream, completed = false, hint = '') {
+    window.LiveStreamTimeline.updateCard(card, stream, {
+      completed, hint, title: executionTraceTitle(stream),
+      count: Math.max(traceCount(stream), stream.tools?.length || 0),
+      appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
+      renderTool: renderProcessTool,
+    });
+  }
+
+  function mountProcessCard(row, turnId) {
+    row.dataset.processKey = JSON.stringify([state.activeSessionId, turnId]);
+    const card = window.LiveStreamTimeline.createCard();
+    row.appendChild(card);
+    restoreMessageDetails(card, `process:${row.dataset.processKey}`);
+    return card;
   }
 
   function combineExecutionTraces(parts, turnId) {
     if (parts.length === 1 && parts[0].turnId === turnId) return parts[0];
     let totalCount = 0;
     const tools = [];
+    const timelineNotes = [];
     for (const part of parts) {
       const count = Math.max(traceCount(part), part.tools.length);
       part.tools.forEach((step, index) => {
         tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
       });
+      for (const note of part.timelineNotes || []) {
+        timelineNotes.push({ ...note, after: totalCount + note.after, id: timelineNotes.length + 1 });
+      }
       totalCount += count;
     }
     const counted = (part) => Number.isSafeInteger(part.traceRevision);
-    return { turnId, tools, totalCount,
+    return { turnId, tools, totalCount, timelineNotes, processTurnId: parts.at(-1).turnId,
       traceRevision: parts.some(counted) ? 0 : undefined,
       traceIncomplete: parts.some((part) => part.traceIncomplete || (!counted(part) && part.tools.length)),
     };
@@ -363,7 +338,7 @@
       }
       return Boolean(String(message.content || '').trim() || hasAtt);
     };
-    const traces = new Map(completedTraces.map((trace) => [trace.turnId, trace]));
+    const traces = new Map(completedTraces.filter(hasExecutionEvidence).map((trace) => [trace.turnId, trace]));
     const visibleAssistantTurns = new Set();
     const silentAssistantTurns = new Set();
     const traceOrder = new Map();
@@ -380,19 +355,23 @@
         silentAssistantTurns.add(key);
         if (!directHistory || msg.hidden) continue;
       }
+      const legacyTrace = msg.executionTrace;
+      const legacyTools = (Array.isArray(legacyTrace) ? legacyTrace : Array.isArray(legacyTrace?.tools) ? legacyTrace.tools : [])
+        .filter((step) => executionStepLabel(step)).slice(-EXECUTION_TRACE_LIMIT).map(normalizeExecutionStep);
       const persistedCount = Number.isSafeInteger(msg.toolCallCount) && msg.toolCallCount > 0 ? msg.toolCallCount : 0;
       const steps = (Array.isArray(msg.toolEvents) ? msg.toolEvents.slice(-EXECUTION_TRACE_LIMIT) : [])
         .filter((step) => Number.isSafeInteger(step?.ordinal) && step.ordinal > 0 && step.ordinal <= 4096
           && Number.isSafeInteger(step.revision) && step.revision > 0 && typeof step.label === 'string')
         .map((step) => step.status === 'running' ? { ...step, status: 'unknown' } : step);
-      if (!persistedCount && !steps.length) continue;
+      if (!persistedCount && !steps.length && !legacyTools.length) continue;
       const trace = traces.get(key);
-      const totalCount = Math.max(persistedCount, ...steps.map((s) => s.ordinal), trace ? traceCount(trace) : 0);
+      const totalCount = Math.max(persistedCount, legacyTools.length, ...steps.map((s) => s.ordinal), trace ? traceCount(trace) : 0);
       traces.set(key, {
         ...trace, turnId: key,
         ...(steps.length ? mergeIdentifiedTrace(trace || { tools: [] }, {
           totalCount, traceRevision: Math.max(...steps.map((s) => s.revision)),
-        }, steps) : { tools: trace?.tools || [], totalCount, traceRevision: trace?.traceRevision ?? 0 }),
+        }, steps) : { tools: trace?.tools?.length ? trace.tools : legacyTools, totalCount,
+          traceRevision: trace?.traceRevision ?? (persistedCount ? 0 : undefined) }),
         traceIncomplete: persistedCount === totalCount ? false : trace?.traceIncomplete ?? true,
       });
     }
@@ -424,7 +403,10 @@
         || (traceOrder.get(a.turnId) ?? -1) - (traceOrder.get(b.turnId) ?? -1));
       if (msg._liveTurnAnchor) return [{ _liveTurnAnchor: { ...msg._liveTurnAnchor, traceFragments: parts } }];
       const trace = combineExecutionTraces(parts, (parts.length > 1 || msg.role === 'user') && key ? key : parts[0].turnId);
-      return [msg, { _completedExecutionTrace: trace, _traceAnchorMessage: msg }];
+      // Native fragments can be the only evidence for a direct turn; keep its live card key.
+      const completed = msg.role === 'assistant' && msg.turnId && !msg._nativeHistory
+        ? { ...trace, processTurnId: msg.turnId } : trace;
+      return [msg, { _completedExecutionTrace: completed, _traceAnchorMessage: msg }];
     });
   }
 
@@ -8928,23 +8910,28 @@
 
   function reconcileMessageRows(container, output) {
     const focused = document.activeElement;
-    const focusedTurn = focused?.closest('[data-live-room-stream-turn-id], [data-live-single-stream]');
     const existing = new Map(Array.from(container.children, (row) => [row.dataset.renderKey, row]));
+    const processRows = new Map([...existing.values()].filter((row) => row.dataset.processKey)
+      .map((row) => [row.dataset.processKey, row]));
     const candidates = Array.from(output.children);
     const keys = new Set(candidates.map((row) => row.dataset.renderKey));
+    const handoffs = new Set(candidates.filter((row) => row._completedProcessTrace)
+      .map((row) => processRows.get(row.dataset.processKey)));
     for (const [key, row] of existing) {
-      if (!keys.has(key)) row.remove();
+      if (!keys.has(key) && !handoffs.has(row)) row.remove();
     }
     const reused = new Map();
     let cursor = container.firstElementChild;
     for (const candidate of candidates) {
-      const old = existing.get(candidate.dataset.renderKey);
+      const completed = candidate._completedProcessTrace;
+      const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
       const same = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate);
       const collab = old?._collabRuns && candidate._collabRuns;
       const live = candidate._liveTurn;
       const reuseLive = live && old?._liveTurn;
+      const reuseProcess = completed && old?.dataset.processKey === candidate.dataset.processKey;
       if (collab && !same) patchSuperMasterRunCard(old, candidate);
-      const row = same || collab || reuseLive ? old : candidate;
+      const row = same || collab || reuseLive || reuseProcess ? old : candidate;
       if (live) {
         if (reuseLive) {
           const sender = old.querySelector('.msg-sender-row');
@@ -8953,6 +8940,20 @@
         }
         row._liveTurn = live;
         renderLiveTurnContent(row, live.stream);
+      }
+      if (reuseProcess) {
+        const card = row.querySelector('.live-process-card');
+        for (const child of [...row.children]) if (child !== card) child.remove();
+        card.querySelector('[data-live-stream-status]')?.remove();
+        card.querySelector('[data-live-prompt-context]')?.remove();
+        delete row.dataset.liveSingleStream;
+        delete row.dataset.liveRoomStreamTurnId;
+        row.dataset.completedTraceTurnId = completed.turnId;
+        row.dataset.renderKey = candidate.dataset.renderKey;
+        row._renderSignature = candidate._renderSignature;
+        row._completedProcessTrace = completed;
+        delete row._liveTurn;
+        updateProcessCard(card, completed, true);
       }
       reused.set(candidate, row);
       if (old === cursor && row !== old) {
@@ -8966,7 +8967,7 @@
       cursor.remove();
       cursor = next;
     }
-    if (focusedTurn?.contains(focused) && focused.isConnected && document.activeElement === document.body) {
+    if (focused?.isConnected && container.contains(focused) && document.activeElement === document.body) {
       focused.focus({ preventScroll: true });
     }
     return reused;
@@ -9054,9 +9055,15 @@
   }
 
   function renderLiveTurnContent(row, stream) {
-    let status = row.querySelector('[data-live-stream-status]');
+    if (hasActiveSelectionInMessages(row)) {
+      state.deferredRenderMessages = true;
+      ensureSelectionDeferredRenderListener();
+      return;
+    }
+    const processCard = row.querySelector('.live-process-card') || mountProcessCard(row, stream.turnId);
+    let status = processCard.querySelector('[data-live-stream-status]');
     if (!status) {
-      status = document.createElement('div');
+      status = document.createElement('span');
       status.className = 'activity-status';
       status.dataset.liveStreamStatus = '1';
       const pulse = document.createElement('span');
@@ -9075,7 +9082,7 @@
       freshness.title = '当前运行中的工具距上次收到进展事件的时长';
       freshness.hidden = true;
       status.append(pulse, label, duration, freshness);
-      row.appendChild(status);
+      processCard.querySelector('summary').appendChild(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status._liveStatus = { stream, sourceLabel: row._liveTurn.sourceLabel };
@@ -9089,7 +9096,7 @@
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
     const promptContext = row._liveTurn.promptContext || '';
-    let promptRef = row.querySelector('[data-live-prompt-context]');
+    let promptRef = processCard.querySelector('[data-live-prompt-context]');
     if (!promptContext) {
       promptRef?.remove();
       promptRef = null;
@@ -9098,7 +9105,7 @@
         promptRef = document.createElement('div');
         promptRef.className = 'live-turn-prompt-ref';
         promptRef.dataset.livePromptContext = '1';
-        status.after(promptRef);
+        processCard.querySelector('details').after(promptRef);
       }
       const refText = `正在回应：${promptContext}`;
       if (promptRef.textContent !== refText) {
@@ -9109,79 +9116,12 @@
 
     const hint = stream.tool || '';
     const queuedReason = stream.queued && typeof stream.queuedReason === 'string' ? stream.queuedReason.trim() : '';
-    const notes = Array.isArray(stream.liveProgress) ? stream.liveProgress : [];
-    const currentHint = queuedReason
-      ? normalizeLiveProgressSnippet(queuedReason, 220)
-      : ((!waiting && !stream.queued && hint) ? normalizeLiveProgressSnippet(hint, 220) : '');
-    const priorNotes = (!waiting && !stream.queued)
-      ? notes.filter((note) => note && note !== currentHint).slice(-2)
-      : [];
-    let progressFeed = row.querySelector('[data-live-progress-feed]');
-    if (!currentHint && priorNotes.length === 0) {
-      progressFeed?.remove();
-      progressFeed = null;
-    } else {
-      if (!progressFeed) {
-        progressFeed = document.createElement('div');
-        progressFeed.className = 'live-progress-feed';
-        progressFeed.dataset.liveProgressFeed = '1';
-        (promptRef || status).after(progressFeed);
-      }
-      const feedSig = JSON.stringify([priorNotes, currentHint]);
-      if (progressFeed._sig !== feedSig) {
-        progressFeed.textContent = '';
-        for (const note of priorNotes) {
-          const line = document.createElement('div');
-          line.className = 'live-progress-note';
-          line.textContent = note;
-          progressFeed.appendChild(line);
-        }
-        if (currentHint) {
-          const cur = document.createElement('div');
-          cur.className = 'live-progress-current';
-          cur.textContent = currentHint;
-          progressFeed.appendChild(cur);
-        }
-        progressFeed._sig = feedSig;
-      }
-    }
-
     const fragments = row._liveTurn.traceFragments;
     const displayedTrace = fragments?.length
       ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
-    const tools = displayedTrace.tools || [];
-    let trace = row.querySelector('details.activity-trace');
-    if (trace && stream.queued && queuedReason && tools.length === 0 && !fragments?.length) {
-      trace.remove();
-      trace = null;
-    }
-    if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
-      trace = createExecutionTrace({ ...displayedTrace, tools });
-      (progressFeed || promptRef || status).after(trace);
-      restoreMessageDetails(row, `${state.activeSessionId}:trace:${stream.turnId || 'active'}`);
-    }
-    if (trace) {
-      const title = executionTraceTitle({ ...displayedTrace, tools });
-      if (trace.title !== title) {
-        trace.title = title;
-        trace.querySelector('.activity-trace-label').textContent = title;
-      }
-      let note = trace.querySelector('.activity-trace-hint');
-      if (hint && !note) {
-        note = document.createElement('div');
-        note.className = 'activity-trace-hint';
-        trace.querySelector('ol').before(note);
-      }
-      if (note && note.textContent !== hint) note.textContent = hint;
-      renderExecutionTraceList(trace.querySelector('ol'), { ...displayedTrace, tools });
-    }
+    updateProcessCard(processCard, displayedTrace, false, queuedReason || (!waiting ? hint : ''));
 
     let bubble = row.querySelector('[data-live-stream-bubble]');
-    if (bubble && bubble._streamText !== stream.text && hasActiveSelectionInMessages(bubble)) {
-      state.deferredRenderMessages = true;
-      ensureSelectionDeferredRenderListener();
-      return;
-    }
     let actions = row.querySelector('[data-live-stream-actions]');
     if (!stream.text) {
       bubble?.remove();
@@ -9192,7 +9132,7 @@
       bubble = document.createElement('div');
       bubble.className = 'msg-bubble md-body';
       bubble.dataset.liveStreamBubble = '1';
-      status.before(bubble);
+      processCard.after(bubble);
     }
     if (bubble._streamText !== stream.text) {
       renderMarkdownToElement(bubble, stream.text, [], { isStreaming: true });
@@ -11721,14 +11661,17 @@
     let renderingMessageIndex = 0;
     const renderedAnchors = new WeakSet();
     const renderedAnchorRuns = new WeakSet();
+    const renderedAnchorRows = new WeakMap();
     const appendRow = (row) => {
       const m = renderingMessage;
       if (m && !m._completedExecutionTrace && !m._liveTurnAnchor) {
         if (phaseQuery) phaseMatches++;
         renderedAnchors.add(m);
+        renderedAnchorRows.set(m, row);
         if (Array.isArray(m._collabRuns)) {
           for (const run of m._collabRuns) {
             if (run && typeof run === 'object') renderedAnchorRuns.add(run);
+            renderedAnchorRows.set(run, row);
           }
         }
       }
@@ -11961,9 +11904,14 @@
         if (!anchorRendered) continue;
         const row = document.createElement('div');
         row.className = 'msg-row assistant';
-        row.dataset.completedTraceTurnId = m._completedExecutionTrace.turnId;
-        row.appendChild(createExecutionTrace(m._completedExecutionTrace));
+        const trace = m._completedExecutionTrace;
+        row.dataset.completedTraceTurnId = trace.turnId;
+        row._completedProcessTrace = trace;
+        const card = mountProcessCard(row, trace.processTurnId || trace.turnId);
+        updateProcessCard(card, trace, true);
         appendRow(row);
+        const anchorRow = renderedAnchorRows.get(anchorMsg) || renderedAnchorRows.get(anchorMsg?.superMasterRun);
+        if (anchorMsg?.role === 'assistant' && anchorRow) anchorRow.before(row);
         continue;
       }
       if (m?._liveTurnAnchor) {
@@ -14883,9 +14831,9 @@
     if (!turnId) return;
     const key = JSON.stringify([sessionId, turnId]);
     const previous = state.completedExecutionTraces.get(key);
-    const source = { tools: [], ...(stream || previous) };
-    const trace = terminal ? restoreExecutionTrace(source, terminal) : source;
-    if (trace.tools.length <= (trace.traceRevision === undefined ? 1 : 0) && !trace.totalCount) return;
+    const source = { tools: [], ...previous, ...stream };
+    const trace = terminal ? { ...source, ...restoreExecutionTrace(source, terminal) } : source;
+    if (!hasExecutionEvidence(trace)) return;
     state.completedExecutionTraces.set(key, {
       sessionId, turnId,
       tools: trace.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
@@ -14894,6 +14842,7 @@
       traceIncomplete: trace.traceIncomplete || !(terminal || (previous && !previous.traceIncomplete)),
       steeredTurnIds: (source.steeredTurnIds || []).slice(),
       replyToTurnId: source.replyToTurnId,
+      timelineNotes: trace.timelineNotes,
     });
     if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
       state.completedExecutionTraces.delete(state.completedExecutionTraces.keys().next().value);

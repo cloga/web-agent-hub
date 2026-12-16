@@ -791,14 +791,11 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   }
 
   const archiveTransition = () => {
-    const text = state.fullText.trim();
+    const text = state.fullText;
     if (text) {
-      state.lastTransitionText = state.fullText;
-      onTool(sanitizeRelayText(text, 400));
-    }
-    if (state.fullText) {
+      if (text.trim()) state.lastTransitionText = text;
       state.fullText = '';
-      onReset?.();
+      onReset?.({ archivedText: sanitizeRelayText(text, Infinity).trim() });
     }
     state.needsParagraphBreak = false;
   };
@@ -806,6 +803,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const chunk = String(data.deltaContent || data.delta || data.text || '');
     const msgId = String(data.messageId || '');
     if (chunk) {
+      state.pendingTransitionEcho = '';
       if (msgId) state.streamedMsgIds.add(msgId);
       if (chunk.trim()) state.textAfterLastWorkTool = true;
       let out = chunk;
@@ -826,7 +824,9 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0 && hasCopilotWorkToolRequests(data.toolRequests)) {
       state.sawToolRound = true;
-      if (msgId && !state.fullText && state.streamedMsgIds.has(msgId)) return;
+      const echoed = normText && normText === state.pendingTransitionEcho;
+      state.pendingTransitionEcho = '';
+      if (!state.fullText && (echoed || (msgId && state.streamedMsgIds.has(msgId)))) return;
       if (normText) state.fullText = text;
       state.textAfterLastWorkTool = false;
       state.taskCompleteToolCalled = false;
@@ -849,6 +849,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
     if (intent) onTool(intent);
   } else if (etype === 'assistant.turn_start') {
+    state.pendingTransitionEcho = '';
     if (state.fullText.trim()) state.needsParagraphBreak = true;
     onTool('正在思考并规划下一步…');
   } else if (etype === 'assistant.reasoning_delta' || etype === 'assistant.reasoning') {
@@ -863,6 +864,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const isLifecycleTool = isTurnLifecycleToolName(lowerName);
     if (!isLifecycleTool) {
       state.sawToolRound = true;
+      if (state.fullText.trim()) state.pendingTransitionEcho = state.fullText.trim();
       archiveTransition();
     }
     const toolName = sanitizeRelayText(rawName, 80);
@@ -970,7 +972,7 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
   const summary = String(state.taskCompleteSummary || '').trim();
   if (state.taskCompleteToolCalled && summary) {
     if (!hasVisibleText) {
-      if (state.fullText) onReset?.();
+      if (state.fullText) onReset?.({ archivedText: null });
       const trailingVisible = state.textAfterLastWorkTool ? String(state.lastTransitionText || '').trim() : '';
       if (trailingVisible && !summary.includes(trailingVisible) && !trailingVisible.includes(summary)) {
         state.fullText = `${trailingVisible}\n\n${summary}`;
@@ -984,7 +986,7 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     const normSummary = summary.replace(/\r\n?/g, '\n');
     if (normSummary.includes(visibleTrimmed) && normSummary.length > visibleTrimmed.length
       && (visibleTrimmed.length >= 16 || normSummary.startsWith(visibleTrimmed))) {
-      onReset?.();
+      onReset?.({ archivedText: null });
       state.fullText = summary;
       onDelta(summary);
       return;
@@ -997,7 +999,7 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     return;
   }
   if (!hasVisibleText && state.lastTransitionText) {
-    if (state.fullText) onReset?.();
+    if (state.fullText) onReset?.({ archivedText: null });
     state.fullText = state.lastTransitionText;
     onDelta(state.fullText);
   } else if (summary && (!state.sawToolRound || !hasVisibleText)

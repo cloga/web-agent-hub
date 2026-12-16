@@ -32,6 +32,7 @@ const scope = {
 };
 runInNewContext(`${source.slice(start, end)}
 this.render = renderMarkdownToElement;
+this.renderProgress = (root, text) => appendInlineMarkdown(root, text, [], 0, { readOnly: true });
 this.renderUser = renderUserMessageContent;`, scope);
 
 function render(text, root = element('root')) {
@@ -59,6 +60,17 @@ function assertLinks(root, hrefs) {
     assert.equal(link.children.flatMap(findLinks).length, 0);
   }
 }
+
+test('progress inline Markdown keeps markup and unsafe destinations inert', () => {
+  const root = element('root');
+  scope.renderProgress(root, '**Read `#334`** [record](https://example.test/record) '
+    + '[unsafe](javascript:alert(1)) <img src=x onerror=alert(1)>');
+  assert.equal(find(root, 'strong').textContent, 'Read #334');
+  assert.equal(find(root, 'code').textContent, '#334');
+  assertLinks(root, ['https://example.test/record']);
+  assert.equal(find(root, 'img'), undefined);
+  assert.match(root.textContent, /<img src=x onerror=alert\(1\)>/);
+});
 
 test('renders the reported table and short delimiter alignment', () => {
   const report = render('| # | 任务 | 启动/续跑时间 | 已跑时长 | 当前阶段 |\n| :- | :--- | :--- | :--- | :--- |\n| 1 | ... | 10:37 | ~21 分钟 | 开发中 |');

@@ -12,12 +12,12 @@ export async function verifyExperienceUi(evaluate, viewport) {
     const previousMember = state.member;
     const previousFetch = window.fetch;
     const results = [];
-    const checkTraceWidth = (trace) => {
-      const row = trace.closest('.msg-row');
-      const list = trace.querySelector('.activity-trace-list');
+    const checkTraceWidth = (card) => {
+      const row = card.closest('.msg-row');
+      const list = card.querySelector('.activity-trace-list');
       const rowBounds = row.getBoundingClientRect();
-      for (const element of [trace, list]) {
-        const bounds = element.getBoundingClientRect();
+      for (const element of [card, list]) {
+        const bounds = (element === list ? element.parentElement : element).getBoundingClientRect();
         check(Math.abs(bounds.left - rowBounds.left) < 1
           && Math.abs(bounds.right - rowBounds.right) < 1, 'trace and scrollport fill the message column');
         check(element.scrollWidth <= element.clientWidth + 1, 'full-width trace has no horizontal overflow');
@@ -61,16 +61,17 @@ export async function verifyExperienceUi(evaluate, viewport) {
         'identified snapshot preserves observed timestamps');
       renderMessages();
       const trace = document.querySelector('details.activity-trace');
-      check(trace && trace.querySelectorAll('li').length === 80, 'all retained steps rendered');
+      const card = trace.closest('.live-process-card');
+      check(trace && card.querySelectorAll('li').length === 80, 'all retained steps rendered');
       check(trace.title.includes('95') && trace.querySelector('summary').textContent.includes('95'), 'server count in summary and title');
       trace.open = true;
       handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
         payload: progress(row(96, 'Final step')) });
       updateLiveSingleStreamRowInPlace();
       check(trace.title.includes('96') && trace.querySelector('summary').textContent.includes('96'), 'in-place cumulative count');
-      const list = trace.querySelector('ol');
-      check(list.firstElementChild.value === 96 && list.lastElementChild.value === 17, 'reverse absolute window numbering');
-      check(list.firstElementChild.querySelector('.trace-step-text').textContent === 'Final step', 'latest text first');
+      const list = card.querySelector('ol');
+      check(list.firstElementChild.value === 17 && list.lastElementChild.value === 96, 'chronological absolute window numbering');
+      check(list.lastElementChild.querySelector('.trace-step-text').textContent === 'Final step', 'latest text last');
       list.scrollTo({ top: list.scrollHeight, behavior: 'instant' });
       const scrolled = list.scrollTop;
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
@@ -78,8 +79,10 @@ export async function verifyExperienceUi(evaluate, viewport) {
         tools: Array.from({ length: 80 }, (_, i) => row(i + 920, 'long-path/'.repeat(20))),
       } });
       updateLiveSingleStreamRowInPlace();
-      check(list.firstElementChild.value === 999 && list.lastElementChild.value === 920, 'snapshot keeps absolute ordinals');
-      check(scrolled > 0 && list.scrollTop === scrolled, 'changed trace preserves the reader scroll position');
+      check(list.firstElementChild.value === 920 && list.lastElementChild.value === 999, 'snapshot keeps absolute ordinals');
+      const maxScroll = list.scrollHeight - list.clientHeight;
+      check(scrolled > 0 && maxScroll > 0 && list.scrollTop === Math.min(scrolled, maxScroll),
+        'changed trace preserves the reader scroll position within the new scroll range');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.setAttribute('data-theme', theme);
         const host = { ...state.hosts[0], updateAvailable: true, recommendedVersion: '0.2.53',
@@ -95,7 +98,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
         document.getElementById('host-update-modal-close').click();
         refreshBar.classList.remove('hidden');
         const traceStyle = getComputedStyle(list);
-        checkTraceWidth(trace);
+        checkTraceWidth(card);
         check(traceStyle.listStyleType === 'none' && traceStyle.paddingLeft === '0px'
           && traceStyle.marginLeft === '0px', 'no outside markers or marker indentation');
         const numberRights = [];
@@ -151,7 +154,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
         check(!banner.classList.contains('is-auto-update') && banner.textContent.includes('Update failed'), 'failed auto update is explicit');
       }
       renderMessages();
-      check(document.querySelector('.activity-trace-list li').value === 999, 'full rerender keeps newest first');
+      check(document.querySelector('.activity-trace-list li:last-child').value === 999, 'full rerender keeps newest last');
       window.fetch = async (url) => {
         check(url === '/api/sessions/' + state.activeSessionId + '/messages?limit=60', 'only mocked completion history request');
         const messages = state.messages.slice();
@@ -168,9 +171,9 @@ export async function verifyExperienceUi(evaluate, viewport) {
       completed.open = true;
       renderMessages();
       const completedList = document.querySelector('[data-completed-trace-turn-id] ol');
-      check(completedList.firstElementChild.value === 999 && completedList.lastElementChild.value === 920,
-        'completed rerender preserves descending absolute numbers');
-      check(completedList.closest('details').open, 'completed expansion survives rerender');
+      check(completedList.firstElementChild.value === 920 && completedList.lastElementChild.value === 999,
+        'completed rerender preserves chronological absolute numbers');
+      check(completedList.closest('.live-process-card').querySelector('details').open, 'completed expansion survives rerender');
       handleHubEvent({ type: 'turn.tool', sessionId: state.activeSessionId, turnId: traceTurn,
         payload: progress(row(999, 'Replayed tool')) });
       check(!state.sessionStreams.has(state.activeSessionId), 'late progress cannot reopen the completed turn');
@@ -178,17 +181,17 @@ export async function verifyExperienceUi(evaluate, viewport) {
       state.completedExecutionTraces.clear();
       upsertSessionStream(state.activeSessionId, () => ({ turnId: 'one-step', text: '', tools: ['First'], totalCount: 1 }));
       renderMessages();
-      check(!document.querySelector('.activity-trace'), 'one-step status has no redundant trace');
+      check(document.querySelectorAll('.live-process-card').length === 1, 'one-step status shares one process card');
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
         active: true, turnId: 'one-step', traceRevision: 2, totalCount: 2, tools: [row(1, 'First', null), row(2, 'Second')],
       } });
       updateLiveSingleStreamRowInPlace();
       const newList = document.querySelector('.activity-trace-list');
-      newList.closest('details').open = true;
-      checkTraceWidth(newList.closest('details'));
-      check(newList.firstElementChild.value === 2 && newList.lastElementChild.value === 1,
-        'in-place trace creation uses same descending explicit columns');
-      check(newList.lastElementChild.querySelector('.trace-step-time').textContent === '--:--:--',
+      newList.closest('.live-process-card').querySelector('details').open = true;
+      checkTraceWidth(newList.closest('.live-process-card'));
+      check(newList.firstElementChild.value === 1 && newList.lastElementChild.value === 2,
+        'in-place trace creation uses same chronological explicit columns');
+      check(newList.firstElementChild.querySelector('.trace-step-time').textContent === '--:--:--',
         'mixed history reserves a placeholder without inventing timestamps');
       for (const total of [12, 100, 999]) {
         upsertSessionStream(state.activeSessionId, (stream) => ({ ...stream,
@@ -199,7 +202,7 @@ export async function verifyExperienceUi(evaluate, viewport) {
           document.documentElement.setAttribute('data-theme', theme);
           const numbers = [...newList.querySelectorAll('.trace-step-num')];
           const right = numbers[0].getBoundingClientRect().right;
-          check(numbers[0].textContent === total + '.', 'boundary latest number');
+          check(numbers.at(-1).textContent === total + '.', 'boundary latest number');
           check(numbers.every((number) => number.scrollWidth <= number.clientWidth
             && Math.abs(number.getBoundingClientRect().right - right) < 0.1), 'one/two/three-digit numbers fully aligned');
           check(newList.scrollWidth <= newList.clientWidth + 1, 'boundary trace has no horizontal overflow');
@@ -214,15 +217,15 @@ export async function verifyExperienceUi(evaluate, viewport) {
       await loadMessages(state.activeSessionId, { isPoll: true });
       check(!state.streamingTurnId, 'polling recognizes completion before done event');
       let polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
-      check(polledList && polledList.firstElementChild.value === 12 && polledList.lastElementChild.value === 1,
-        'poll-first completion retains descending trace');
+      check(polledList && polledList.firstElementChild.value === 1 && polledList.lastElementChild.value === 12,
+        'poll-first completion retains chronological trace');
       handleHubEvent({ type: 'turn.done', sessionId: state.activeSessionId, turnId: pollTurn, payload: {} });
       await loadMessages(state.activeSessionId, { isPoll: true });
       polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
-      check(polledList && polledList.firstElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
+      check(polledList && polledList.lastElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
         'late done event does not remove completed trace');
-      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').nextElementSibling
-        === polledList.closest('.msg-row'), 'completed trace follows its owning final answer');
+      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').previousElementSibling
+        === polledList.closest('.msg-row'), 'completed trace precedes its owning final answer');
       state.messages = [];
       state.completedExecutionTraces.clear();
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {
@@ -262,5 +265,5 @@ export async function verifyExperienceUi(evaluate, viewport) {
     return results;
   })()`);
   assert.equal(results.length, 6, `${viewport}px: both adapters across all three themes`);
-  console.log(`[verify-experience-ui] ${viewport}px: full-width short/long traces, newest-first number/time/text columns, envelope/payload timestamps, persisted reload/reconnect, legacy/mixed history, absolute offsets and completion passed in all themes.`);
+  console.log(`[verify-experience-ui] ${viewport}px: full-width short/long chronological traces, number/time/text columns, envelope/payload timestamps, persisted reload/reconnect, legacy/mixed history, absolute offsets and completion passed in all themes.`);
 }
