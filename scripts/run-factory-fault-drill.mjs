@@ -139,7 +139,7 @@ function makeHost(hostId, adapterType, nowMs, { online = true } = {}) {
     workspaceTree: [{
       workspaceId: `ws_${hostId}`,
       path: `/isolated/${hostId}/factory-app`,
-      git: { repo: REPO, pushHealth: 'healthy' },
+      git: { repo: REPO, pushHealth: 'ok', canCreatePr: true, canGitPush: true },
     }],
     mcpServers: [],
   };
