@@ -75,14 +75,15 @@ async function evaluateContinuationAccess(store, member, sourceRef, rootRef, tar
     if (!sameOrder(order, ref)) return denied('not_found');
     if (sameOrder(ref, sourceRef)) source = order;
     const creatorId = Object.hasOwn(order, 'createdBy') ? order.createdBy?.memberId : room.memberId;
-    const creator = creatorId === member.memberId ? member : findMemberById(creatorId);
+    const creator = creatorId === member.memberId ? member : findMemberById(creatorId, options?.env);
     if (!creator || !access(creator, room) || !access(creator, target)
       || (targetRoom && !access(creator, targetRoom))) return denied('forbidden');
     if (!await canAccessWorkOrderTargets(store, member, order, nodeMap)
       || (creator !== member && !await canAccessWorkOrderTargets(store, creator, order, nodeMap))) return denied('forbidden');
     ref = order.continuationOf || (rootRef && !seen.has(`${rootRef.roomId}/${rootRef.workOrderId}`) ? rootRef : null);
   }
-  return continuationSourceState(source, replacement, options);
+  const state = continuationSourceState(source, replacement, options);
+  return state.ok ? { ...state, sourceOrder: source } : state;
 }
 
 async function canAccessContinuation(...args) {

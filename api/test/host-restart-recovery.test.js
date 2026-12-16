@@ -21,7 +21,6 @@ const {
 const {
   HOST_RESTART_CONTINUATION,
   isEligibleForHostRestartRecovery,
-  buildHostRestartResumePrompt,
   tryDeterministicHostRestartRecovery,
 } = require('../src/lib/hostRestartRecovery');
 
@@ -112,7 +111,7 @@ test('host_restart + original host online -> zero-LLM idempotent same-host resum
   assert.equal(capturedIdempotencyKey, 'host_restart_resume_wo_1_1');
   assert.match(capturedPrompt, /host_restart/);
   assert.match(capturedPrompt, /worktree/);
-  assert.match(capturedPrompt, /branch feat\/p2 has 1 commit/);
+  assert.doesNotMatch(capturedPrompt, /untrusted_handover_snapshot|branch feat\/p2/);
   assert.ok(results.some((r) => r.outcome === 'same_host_resume'));
 
   const updated = await store.getWorkOrder('sm_parent', 'wo_1');
@@ -463,10 +462,4 @@ test('stalled lead_triage_incomplete fallback redelivery uses bounded backoff, s
   assert.ok(current.handoffRecovery.exhaustedAt, 'Must mark exhaustedAt after MAX_HANDBACK_RETRIES');
   assert.equal(needsLeadTriageHandback(current), false);
   assert.equal(isLeadTriageHandbackRetryDue(current, t0 + 99_000_000), false);
-});
-
-test('buildHostRestartResumePrompt omits handover_snapshot block when absent', () => {
-  const prompt = buildHostRestartResumePrompt({ targetHostIds: ['host-a'], nodes: {} }, 'host-a');
-  assert.match(prompt, /host_restart/);
-  assert.doesNotMatch(prompt, /<handover_snapshot/);
 });

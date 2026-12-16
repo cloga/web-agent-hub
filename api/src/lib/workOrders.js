@@ -6,7 +6,8 @@ const { configuredPremergeRepos, normalizeRepo } = require('./githubAuth');
 const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
-const { buildHandoverInjectionBlock, hasHandoverInjectionBlock } = require('./workOrderHandover');
+const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
+const { sameOrder } = require('./workOrderContinuation');
 
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
@@ -498,7 +499,8 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continu
   const snap = (workOrder && workOrder.configSnapshot) || {};
   const execMode = snap.executionMode || 'hitl';
   const isSuperMasterDirect = workOrder?.ownerKind === 'super_master';
-  const isContinuation = Boolean(workOrder?.continuationOf || continuationSource);
+  const sourceRef = workOrder?.continuationOf;
+  const isContinuation = Boolean(sourceRef);
   const lines = [
     isSuperMasterDirect ? SUPER_MASTER_DISPATCH_HEADER : WORK_ORDER_DISPATCH_HEADER,
     '<work_order_context>',
@@ -548,30 +550,16 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continu
   }
 
   const promptText = String((workOrder && workOrder.prompt) || '').trim();
-  if (isContinuation && !hasHandoverInjectionBlock(promptText)) {
-    const sourceRef = workOrder?.continuationOf
-      || (continuationSource?.roomId && continuationSource?.workOrderId
-        ? { roomId: continuationSource.roomId, workOrderId: continuationSource.workOrderId }
-        : null);
-    const handoverSnapshot = continuationSource?.handoverSnapshot
-      ?? workOrder?.priorHandoverSnapshot
-      ?? workOrder?.handoverSnapshot
-      ?? null;
-    const verificationHistory = Array.isArray(continuationSource?.verificationHistory) && continuationSource.verificationHistory.length
-      ? continuationSource.verificationHistory
-      : (workOrder?.verificationHistory || []);
+  const instruction = `<task_instruction>\n${promptText}\n</task_instruction>`;
+  if (isContinuation) {
     const handoverBlock = buildHandoverInjectionBlock({
-      sourceOrder: continuationSource || workOrder,
-      handoverSnapshot,
-      verificationHistory,
+      sourceOrder: sameOrder(sourceRef, continuationSource) ? continuationSource : null,
       sourceRef,
-      targetHostId: nodeSnapshot?.hostId || '',
-      includeMissingNotice: true,
     });
-    if (handoverBlock) lines.push('', handoverBlock);
+    return [escapeHandoverTags(lines.join('\n')), handoverBlock, escapeHandoverTags(instruction)].join('\n\n');
   }
 
-  lines.push('', '<task_instruction>', promptText, '</task_instruction>');
+  lines.push('', instruction);
   return lines.join('\n');
 }
 
@@ -888,6 +876,9 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   lines.push('', '<execution_guidance>', executionGuidance(workOrder), '</execution_guidance>');
   if (append?.orphanRecoveryAttempts) {
     lines.push('上一回合未返回完成回执。继续前先只读检查原工作区、分支、提交、PR 与测试结果；已有成果直接报告，只补齐本次追加尚未完成的部分。');
+  }
+  if (append?.hostRestartResume === true) {
+    lines.push('', buildHandoverInjectionBlock({ sourceOrder: workOrder }));
   }
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
