@@ -212,11 +212,15 @@ test('login dispatches only the authoritative client ID and only to capable host
     ['unconfigured', {}, 409],
   ]) {
     await store.upsertHost({ hostId, githubAuth });
-    const result = await handlers.handleGithubLogin(request({ profileId: 'work', clientId: 'untrustedExample' }, 'owner', { hostId }));
+    const result = await handlers.handleGithubLogin(request({ profileId: 'work', clientId: 'untrustedExample',
+      ...(hostId === 'modern' ? { force: true, expectedLogin: 'example-owner' } : {}),
+    }, 'owner', { hostId }));
     assert.equal(result.status, status);
     assert.equal(result.jsonBody.clientId, undefined);
   }
   assert.deepEqual(messages.map(({ body }) => body.payload.clientId), ['0123456789abcdef0123', undefined]);
+  assert.deepEqual(messages.map(({ body }) => [body.payload.force, body.payload.expectedLogin]),
+    [[true, 'example-owner'], [undefined, undefined]]);
 });
 
 test('bindings normalize names, prefer exact repositories and prohibit paths/native isolation escapes', async (t) => {

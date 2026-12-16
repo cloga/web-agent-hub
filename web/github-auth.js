@@ -419,6 +419,7 @@
         const operation = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/${action === 'login' ? 'login' : 'action'}`, {
           method: 'POST', body: JSON.stringify({ profileId: entry.profileId,
             ...(action === 'login' ? {} : { action }),
+            ...(action === 'login' && entry.force ? { force: true } : {}),
             ...(entry.sessionId ? { sessionId: entry.sessionId } : {}), ...(entry.repo ? { repo: entry.repo } : {}) }),
           timeoutMs: 12000,
         });
@@ -746,7 +747,7 @@
       this.dialogBusyResume.hidden = !hasBusyOp;
       this.dialogRetry.hidden = !canRetry;
     }
-    openSettingsDialog(host, trigger, profileId, action = 'login') {
+    openSettingsDialog(host, trigger, profileId, action = 'login', force = false) {
       const previous = this.pendingSettingsOperation(host.hostId);
       if (!this.isOwner() || (!previous && !host.online) || (profileId && !validProfile(profileId))) return;
       this.dialogTrigger = trigger;
@@ -758,10 +759,10 @@
       this.dialog.showModal();
       this.renderDialog();
       if (this.dialogEntry) this.dialogClose.focus();
-      else if (profileId) this.startSettingsOperation(host, profileId, action);
+      else if (profileId) this.startSettingsOperation(host, profileId, action, force);
       else this.newProfile.focus();
     }
-    startSettingsOperation(host, profileId, action) {
+    startSettingsOperation(host, profileId, action, force = false) {
       const currentHost = this.hosts?.find(({ hostId }) => hostId === host?.hostId);
       if (!this.isOwner() || !this.dialog.open || !currentHost?.online || !validProfile(profileId)) return;
       if (action === 'login' && !this.canDeviceLogin(currentHost)) {
@@ -769,7 +770,7 @@
         return;
       }
       this.clearBusy(this.settingsEntries.get(host.hostId));
-      const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId };
+      const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId, force };
       this.dialogHost.textContent = `${host.displayName || host.hostId} · ${profileId}`;
       this.settingsEntries.set(host.hostId, entry);
       this.dialogClose.focus();
@@ -935,7 +936,7 @@
           for (const [label, action] of [[authenticated ? '重新登录' : '登录', 'login'], ['刷新', 'refresh'], ['退出登录', 'logout']]) {
             const control = button(label, (event) => {
               if (action !== 'logout' || window.confirm(`确认退出隔离 profile ${item.profileId}？`)) {
-                this.openSettingsDialog(host, event.currentTarget, item.profileId, action);
+                this.openSettingsDialog(host, event.currentTarget, item.profileId, action, action === 'login' && authenticated);
               }
             });
             control.disabled = !host.online || !validProfile(item.profileId) || (action === 'login' && !this.canDeviceLogin(host));

@@ -308,6 +308,15 @@ invokes it. No global Git configuration, parent environment or native account
 is changed. A named profile that is also selected by the host's default
 `GH_CONFIG_DIR` remains read-only.
 
+Both adapters watch named and native `hosts.yml` updates for the same OS user.
+After a short debounce they re-probe auth and refresh Hub heartbeat and Git/toolchain
+readiness. If directory watching is unavailable, the next snapshot read still
+checks for changes on disk. A normal login request reuses an already verified
+account (matching the expected login if specified) without requesting a device
+code. The explicit management action to reauthorize an already signed-in account
+still starts Device Flow. Requests already in flight before credentials are saved
+are not coordinated across processes.
+
 Contract checked 2026-12-13 against [gh 2.107.0 account activation](https://github.com/cli/cli/blob/v2.107.0/internal/config/config.go).
 Revisit when gh offers a supported per-profile keyring boundary; a file-storage
 flag alone is not that boundary.
