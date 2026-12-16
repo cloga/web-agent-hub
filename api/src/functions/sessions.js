@@ -2719,8 +2719,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
             const result = await submit(current);
             if (result.status < 300) {
               result.jsonBody.session ??= current;
-              result.jsonBody.previousSession = previousSession;
-              result.jsonBody.notice = notice;
+              Object.assign(result.jsonBody, { previousSession, notice });
             }
             return result;
           });
