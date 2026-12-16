@@ -752,7 +752,7 @@ test('host telemetry survives directory compaction without exposing private host
   assert.equal((await directory({})).status, 401);
   const restricted = await directory({ cookie: makeAuthCookie('kid') });
   assert.equal(restricted.status, 200);
-  assert.deepEqual(restricted.jsonBody.agents.map((agent) => agent.hostId).sort(), ['copilot-node', 'dsh-node']);
+  assert.deepEqual(restricted.jsonBody.agents.map((agent) => agent.hostId), ['dsh-node', 'copilot-node']);
   await store.createWorkOrder(session.sessionId, {
     workOrderId: 'telemetry_live', status: 'running', targetHostIds: ['dsh-node'], ownerKind: 'super_master',
   });
@@ -775,6 +775,7 @@ test('host telemetry survives directory compaction without exposing private host
   assert.equal(restrictedCompact.status, 200);
   assert.equal(restrictedCompact.jsonBody.agentCapabilitiesCompacted, true);
   assert.equal(restrictedCompact.jsonBody.agents.length, 16);
+  assert.equal(restrictedCompact.jsonBody.agents[0].hostId, 'node-0');
   assert.ok(!JSON.stringify(restrictedCompact.jsonBody).includes('private-node'));
   t.diagnostic(`19-node compact directory: ${toolBytes(compact.jsonBody)} UTF-8 bytes including tool envelope`);
   const host = await store.getHost('dsh-node');

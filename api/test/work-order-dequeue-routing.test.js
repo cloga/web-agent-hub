@@ -119,3 +119,20 @@ test('room scope applies even to the preferred host and unbound work cannot keep
   assert.equal(denied.preferredRejectionReason, 'acl_denied');
   assert.equal(denied.chosen, null);
 });
+
+test('load can spread eligible fallbacks without promoting a low-load host missing write capability', () => {
+  const groupA = 'mg_' + 'a'.repeat(32);
+  const groupB = 'mg_' + 'b'.repeat(32);
+  const measured = { cpuPct: 10, memoryPct: 10, sampledAtMs: nowMs };
+  const hostMap = new Map([
+    ['original', host({ machineGroupId: groupA, activeTurnsCount: 2,
+      workspaceTree: [workspace(repo, { ...ready, pushHealth: 'blocked' })] })],
+    ['a-idle', host({ machineGroupId: groupA, workspaceTree: [workspace(repo, ready)], loadSummary: measured })],
+    ['b-idle', host({ machineGroupId: groupB, workspaceTree: [workspace(repo, ready)], loadSummary: measured })],
+    ['first-no-pr', host({ workspaceTree: [workspace(repo, { ...ready, canCreatePr: false })],
+      loadSummary: { ...measured, cpuPct: 0 } })],
+  ]);
+  const result = selectDequeueHost({ ...inputs, hostMap, preferredHostId: 'original' });
+  assert.equal(result.chosen.hostId, 'b-idle');
+  assert.equal(result.preferredRejectionReason, 'push_health_blocked');
+});

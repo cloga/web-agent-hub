@@ -8,7 +8,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.113';
+export const RUNTIME_VERSION = '0.2.114';
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -1338,6 +1338,8 @@ export function startRuntime(ctx, opts = {}) {
     machine,
     adapterType: 'dsh',
     version: effectiveVersion,
+    maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
+    maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,

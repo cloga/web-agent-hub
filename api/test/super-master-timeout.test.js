@@ -111,6 +111,25 @@ test('concurrent sweeps consume one durable root budget and dispatch once', asyn
   assert.equal(f.calls.length, 1);
 });
 
+test('only an eligible, equally capable host retains unpublished checkpoint affinity, with a recorded reason', async () => {
+  for (const [snapshot, hostPatch, chosen, reason] of [
+    [{}, {}, 'old', 'unpublished_checkpoint'],
+    [{ verifiedRemoteSha: 'a'.repeat(40) }, {}, 'healthy', 'eligible_host_load'],
+    [{}, { matchedWorkspacePushHealth: 'blocked' }, 'healthy', 'eligible_host_load'],
+    [{}, { matchedWorkspaceCanCreatePr: false }, 'healthy', 'eligible_host_load'],
+  ]) {
+    const f = await fixture();
+    await f.store.mutateWorkOrder('sm', 'original', () => ({ patch: {
+      handoverSnapshot: { branch: 'feat/isolated', touchedFiles: ['api/src/route.js'], updatedByHostId: 'old', ...snapshot },
+    } }));
+    f.hosts[0] = { ...f.hosts[0], ...hostPatch };
+    assert.equal((await f.run()).handled, true);
+    assert.equal(f.calls[0].targetHostId, chosen);
+    assert.equal((await f.store.getWorkOrder('sm', 'original')).timeoutContinuation.routingReason, reason);
+    assert.equal(f.calls[0].prompt.includes('断点未确认推送'), chosen === 'old');
+  }
+});
+
 test('descendant timeout cannot reset the root continuation or bounded pivot budget', async () => {
   const f = await fixture();
   await f.run();

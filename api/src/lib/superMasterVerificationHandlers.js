@@ -444,6 +444,7 @@ function createSuperMasterVerificationHandlers({
         agentNode: node, member, projectRepo });
       return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
         ? [{
+          ...host,
           ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
           matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
           matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,

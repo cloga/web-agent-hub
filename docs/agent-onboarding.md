@@ -506,6 +506,23 @@ and `freshness` of `"fresh"` when at least one metric is valid, otherwise
 load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
 origin; it neither grants host access nor reports other members of the group.
 
+Super Master uses this data only after capability checks. It ranks online
+directory cards by physical-machine pressure, counting active and queued work
+across visible sibling nodes but taking the maximum fresh CPU and memory sample
+per machine. Missing load is treated as uncertain, not zero. For heavy parallel
+orders, choose different known machine groups or stagger the work. A timeout
+continuation may keep its original host for a host-recorded, unpushed
+checkpoint only when capability checks and readiness ranking still permit it.
+
+DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
+including preparation. Set `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (default `4`,
+range `1`–`64`) and `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`, range
+`1`–`128`) in the adapter process environment. The queue preserves each
+session/participant's ordering and supports Stop while waiting. On overflow,
+the adapter reports `HOST_CAPACITY_EXCEEDED` before running the turn; retry
+after capacity frees up. In-place Steer does not need another slot. This is not
+a machine-wide lock across distinct adapters or overlapping update generations.
+
 Freshness guardrail (2026-12-16): The directory checks freshness after reading
 the heartbeats and tolerates a writer clock up to 5 seconds ahead without
 reducing the sample's age at write.

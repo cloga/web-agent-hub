@@ -2,7 +2,7 @@
 
 const { canMemberAccessAgentNode, canMemberDispatchHost } = require('./auth');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
-const { compareHostCapacity, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
+const { createHostLoadComparator, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
 
 function hasVerifiedWriteReadiness(workspace) {
@@ -86,17 +86,23 @@ function selectDequeueHost({
   let chosen = preferred?.candidate || null;
   if (!chosen) {
     const candidates = [];
+    const loadHosts = new Map();
     for (const hostId of roomHostIds || hostMap.keys()) {
-      if (hostId === preferredHostId) continue;
-      evaluatedCount++;
-      const { candidate } = evaluate(hostId);
+      const heartbeat = hostMap.get(hostId);
+      const { candidate } = hostId === preferredHostId ? preferred : evaluate(hostId);
+      if (hostId !== preferredHostId) evaluatedCount++;
       if (candidate) candidates.push(candidate);
+      if (candidate || (isHostOnline(heartbeat, nowMs) && heartbeat.status !== 'offline' && heartbeat.online !== false
+        && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))) {
+        loadHosts.set(hostId, candidate ? { ...heartbeat, ...candidate.host } : heartbeat);
+      }
     }
+    const byLoad = createHostLoadComparator(loadHosts.values(), nowMs);
     const preferredAdapter = nodeMap.get(preferredHostId)?.adapterType || hostMap.get(preferredHostId)?.adapterType;
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
     candidates.sort((a, b) => Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace))
       || adapterRank(b) - adapterRank(a)
-      || compareHostCapacity(a.host, b.host)
+      || byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId))
       || a.hostId.localeCompare(b.hostId));
     chosen = candidates[0] || null;
   }
