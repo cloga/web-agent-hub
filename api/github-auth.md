@@ -62,6 +62,10 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   reversal is delivered even within the dedup window. Authenticated `login` is validated;
   `ts` increases strictly per host/profile/repo even if the clock rolls back.
   Background authentication clears guidance without rewriting an interactive success confirmation.
+  Chat reconciles idle guidance against the matching host/profile's own `checkedAt`: recent
+  authenticated evidence clears it, and newer `auth_required` evidence replaces an inconclusive
+  error. Chat refresh probes the profile through `action: refresh` without a session binding and
+  reloads inventory; offline or busy hosts fall back to inventory without interrupting login.
   Chat dismissal is scoped to the current session, host and profile; newer probe events do not
   reopen a dismissed card unless confirmed authentication is followed by a real login requirement.
   A Super Master assistant without a workspace or project repository does not inherit the host's first workspace.
