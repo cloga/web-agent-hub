@@ -1,0 +1,180 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function (name, ...args) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return load.call(this, name, ...args);
+};
+
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { EVENT_TYPES } = require('../src/lib/protocol');
+const { normalizeControlPlaneTelemetry } = require('../src/lib/superMaster');
+const handlers = require('../src/functions/copilotAuth');
+const { handleAppendMessage } = require('../src/functions/sessions');
+
+function setup(t) {
+  process.env.HUB_SESSION_SECRET = 'copilot-auth-test-secret-123456789';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+    { memberId: 'owner2', role: 'owner', allowedHosts: ['*'] },
+    { memberId: 'family', role: 'family', allowedHosts: ['*'] },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ pc: 'host-token', dsh: 'dsh-token' });
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, options) => {
+    sent.push({ url: String(url), body: JSON.parse(options.body) });
+    return { ok: true, status: 202 };
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  return { store, sent };
+}
+
+function memberReq(body = {}, memberId = 'owner', params = {}) {
+  return {
+    params,
+    headers: new Map(memberId ? [['cookie', `hub_session=${signSessionToken(memberId, process.env)}`]] : []),
+    json: async () => body,
+  };
+}
+
+function hostReq(body = {}, hostId = 'pc', params = {}) {
+  return {
+    params: { hostId, ...params },
+    headers: new Map([
+      ['x-hub-host-id', hostId],
+      ['authorization', `Bearer ${hostId === 'pc' ? 'host-token' : 'dsh-token'}`],
+    ]),
+    json: async () => body,
+  };
+}
+
+test('copilotAuth login enforces owner role, adapter capability, single active op and full device-code lifecycle', async (t) => {
+  const { store, sent } = setup(t);
+  await store.upsertHost({
+    hostId: 'pc',
+    adapterType: 'copilot-cli',
+    controlPlane: normalizeControlPlaneTelemetry({
+      runtimeMode: 'http-release',
+      autoUpdateEnabled: true,
+      copilotAuthDeviceLogin: true,
+    }),
+  });
+  await store.upsertHost({ hostId: 'dsh', adapterType: 'dsh' });
+  await store.createSession({ sessionId: 'sess-1', hostId: 'pc', memberId: 'owner' });
+
+  // Unauthenticated and non-owner rejected.
+  assert.equal((await handlers.handleCopilotLogin(memberReq({}, '', { hostId: 'pc' }))).status, 401);
+  assert.equal((await handlers.handleCopilotLogin(memberReq({}, 'family', { hostId: 'pc' }))).status, 403);
+
+  // DSH adapter rejected with unsupported_adapter.
+  const dshRes = await handlers.handleCopilotLogin(memberReq({}, 'owner', { hostId: 'dsh' }));
+  assert.equal(dshRes.status, 409);
+  assert.equal(dshRes.jsonBody.error, 'unsupported_adapter');
+
+  // Older copilot-cli without copilotAuthDeviceLogin rejected with adapter_upgrade_required.
+  await store.upsertHost({ hostId: 'old-pc', adapterType: 'copilot-cli', controlPlane: {} });
+  const oldRes = await handlers.handleCopilotLogin(memberReq({}, 'owner', { hostId: 'old-pc' }));
+  assert.equal(oldRes.status, 409);
+  assert.equal(oldRes.jsonBody.error, 'adapter_upgrade_required');
+
+  // Start device-code login on capable copilot-cli host.
+  const started = await handlers.handleCopilotLogin(memberReq({ sessionId: 'sess-1' }, 'owner', { hostId: 'pc' }));
+  assert.equal(started.status, 202);
+  const { operationId } = started.jsonBody;
+  assert.ok(operationId);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.type, EVENT_TYPES.COPILOT_AUTH_START);
+  assert.equal(sent[0].body.payload.operationId, operationId);
+
+  // Concurrent login returns 409 host_busy with activeOperation.
+  const busy = await handlers.handleCopilotLogin(memberReq({ sessionId: 'sess-1' }, 'owner', { hostId: 'pc' }));
+  assert.equal(busy.status, 409);
+  assert.equal(busy.jsonBody.error, 'host_busy');
+  assert.equal(busy.jsonBody.activeOperation.operationId, operationId);
+
+  // Another owner cannot inspect or cancel the operation.
+  assert.equal((await handlers.handleGetCopilotOperation(memberReq({}, 'owner2', { opId: operationId }))).status, 404);
+
+  // Reject unsafe verification URI or malformed userCode from host.
+  const badUri = await handlers.handleUpdateCopilotOperation(hostReq({
+    status: 'code_ready',
+    verificationUri: 'http://github.com/login/device',
+    userCode: 'ABCD-1234',
+  }, 'pc', { opId: operationId }));
+  assert.equal(badUri.status, 400);
+
+  const badCode = await handlers.handleUpdateCopilotOperation(hostReq({
+    status: 'code_ready',
+    verificationUri: 'https://github.com/login/device',
+    userCode: 'INVALID',
+  }, 'pc', { opId: operationId }));
+  assert.equal(badCode.status, 400);
+
+  // Valid code_ready update.
+  const ready = await handlers.handleUpdateCopilotOperation(hostReq({
+    status: 'code_ready',
+    verificationUri: 'https://github.com/login/device',
+    userCode: 'ABCD-1234',
+  }, 'pc', { opId: operationId }));
+  assert.equal(ready.status, 200);
+  const polled = await handlers.handleGetCopilotOperation(memberReq({}, 'owner', { opId: operationId }));
+  assert.equal(polled.status, 200);
+  assert.equal(polled.jsonBody.status, 'code_ready');
+  assert.equal(polled.jsonBody.userCode, 'ABCD-1234');
+  assert.equal(polled.jsonBody.verificationUri, 'https://github.com/login/device');
+
+  // Transition to succeeded locks terminal state.
+  const done = await handlers.handleUpdateCopilotOperation(hostReq({ status: 'succeeded' }, 'pc', { opId: operationId }));
+  assert.equal(done.status, 200);
+  const afterTerminal = await handlers.handleUpdateCopilotOperation(hostReq({ status: 'failed', error: 'login_failed' }, 'pc', { opId: operationId }));
+  assert.equal(afterTerminal.status, 409);
+
+  // Cancel flow on a fresh operation dispatches COPILOT_AUTH_CANCEL.
+  const started2 = await handlers.handleCopilotLogin(memberReq({ sessionId: 'sess-1' }, 'owner', { hostId: 'pc' }));
+  assert.equal(started2.status, 202);
+  const op2 = started2.jsonBody.operationId;
+  const cancelled = await handlers.handleCancelCopilotOperation(memberReq({}, 'owner', { hostId: 'pc', opId: op2 }));
+  assert.equal(cancelled.status, 202);
+  assert.equal(sent.at(-1).body.type, EVENT_TYPES.COPILOT_AUTH_CANCEL);
+  assert.equal(sent.at(-1).body.payload.operationId, op2);
+});
+
+test('handleAppendMessage persists allowlisted authRequired metadata on failed system messages', async (t) => {
+  const { store } = setup(t);
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli' });
+  await store.createSession({ sessionId: 'sess-auth', hostId: 'pc', memberId: 'owner' });
+
+  const res = await handleAppendMessage(hostReq({
+    turnId: 't_auth_1',
+    role: 'system',
+    status: 'failed',
+    content: '⚠️ This session is not signed in.',
+    authRequired: { kind: 'copilot', ignoredSecret: 'drop-me' },
+  }, 'pc', { sessionId: 'sess-auth' }), { store });
+  assert.equal(res.status, 201);
+  assert.deepEqual(res.jsonBody.message.authRequired, { kind: 'copilot' });
+
+  const stored = await store.listMessages('sess-auth');
+  assert.deepEqual(stored[0].authRequired, { kind: 'copilot' });
+
+  const invalid = await handleAppendMessage(hostReq({
+    turnId: 't_auth_2',
+    role: 'system',
+    status: 'failed',
+    content: '⚠️ other failure',
+    authRequired: { kind: 'invalid' },
+  }, 'pc', { sessionId: 'sess-auth' }), { store });
+  assert.equal(invalid.status, 201);
+  assert.equal(invalid.jsonBody.message.authRequired, undefined);
+});

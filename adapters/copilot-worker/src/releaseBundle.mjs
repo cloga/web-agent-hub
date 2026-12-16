@@ -6,6 +6,7 @@ const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
 const INCLUDE_FILES = [
   'adapters/copilot-worker/package.json',
   'adapters/copilot-worker/src/index.mjs',
+  'adapters/copilot-worker/src/copilotDeviceAuth.mjs',
   'adapters/copilot-worker/src/mcp.mjs',
   'adapters/copilot-worker/src/models.mjs',
   'adapters/copilot-worker/src/runner.mjs',

@@ -1428,6 +1428,10 @@ async function handleAppendMessage(request, {
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
+  const authRequired = body.role === 'system' && body.status === 'failed'
+    && body.authRequired && (body.authRequired.kind === 'copilot' || body.authRequired.kind === 'github')
+    ? { kind: body.authRequired.kind }
+    : null;
   const hasVisibleAssistantPayload = Boolean(String(content || '').trim())
     || (Array.isArray(body.attachments) && body.attachments.length > 0);
   const nativeContextRejection = !persistedMessage && isInteractiveSuperMasterSession(session)
@@ -1448,6 +1452,7 @@ async function handleAppendMessage(request, {
     ...(durationMs !== null ? { durationMs } : {}),
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
+    ...(authRequired ? { authRequired } : {}),
     ...(body.status === 'interrupted' || orphanRecovery ? { interruption: body.interruption } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),

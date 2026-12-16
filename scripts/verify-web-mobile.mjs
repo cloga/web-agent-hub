@@ -30,6 +30,7 @@ const i18nJsPath = path.join(root, 'web', 'i18n.js');
 const qrJsPath = path.join(root, 'web', 'qr.js');
 const queueJsPath = path.join(root, 'web', 'queue-manager.js');
 const azureJsPath = path.join(root, 'web', 'azure-auth.js');
+const copilotAuthJsPath = path.join(root, 'web', 'copilot-auth.js');
 const embedJsPath = path.join(root, 'web', 'embed.js');
 
 const MAX_APP_JS_LINES = 19700;
@@ -43,6 +44,7 @@ const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
 const qrJs = fs.readFileSync(qrJsPath, 'utf8');
 const queueJs = fs.readFileSync(queueJsPath, 'utf8');
 const azureJs = fs.readFileSync(azureJsPath, 'utf8');
+const copilotAuthJs = fs.readFileSync(copilotAuthJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
@@ -118,6 +120,7 @@ for (const [name, src] of [
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
   ['web/azure-auth.js', azureJs],
+  ['web/copilot-auth.js', copilotAuthJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
   ['web/super-master-source-failure.js', sourceFailureJs],
@@ -128,8 +131,8 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + inboxJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
-  errors.push('web/azure-auth.js, decision-inbox.js, game-room.js, mcp-settings.js: inline styles and event attributes are forbidden.');
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+  errors.push('web/azure-auth.js, copilot-auth.js, decision-inbox.js, game-room.js, mcp-settings.js: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
   errors.push('web/index.html: inline scripts, event handlers and style attributes are forbidden by CSP.');

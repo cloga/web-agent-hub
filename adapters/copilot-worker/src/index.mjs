@@ -27,10 +27,12 @@ export function sendActiveSessionsSnapshot(snapshot) {
 }
 import { defaultManagedReposRoot } from '../../shared/gitRepo.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { createCopilotDeviceAuthController } from './copilotDeviceAuth.mjs';
 import { DEFAULT_COPILOT_MODELS } from './models.mjs';
 import {
   checkCopilotCliAuth,
   createCopilotRunner,
+  isCopilotRuntimeBin,
   resolveDisableBuiltinMcps,
   resolveLatestCopilotBin,
 } from './runner.mjs';
@@ -229,6 +231,21 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     ? String(env.COPILOT_WORKER_SESSION_LOCK_DIR || '')
     : (env.NODE_ENV === 'test' ? '' : path.join(os.homedir(), '.copilot', 'web-agent-hub-session-locks'));
 
+  const copilotAuthController = overrides.copilotAuthController !== undefined
+    ? overrides.copilotAuthController
+    : createCopilotDeviceAuthController({
+      copilotBin: resolvedCopilotBin,
+      env,
+      emit: (payload) => bridge._emitCopilotAuthStatus(payload),
+      onSucceeded: async () => {
+        await runner.invalidateAuthCache?.();
+        if (bridge && !bridge.stopped) {
+          void bridge.sendHeartbeat().catch(() => {});
+        }
+      },
+      logger,
+    });
+
   bridge = new WebAgentHubBridge({
     hubUrl,
     hostId,
@@ -256,6 +273,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       return {
         runtimeMode: env.COPILOT_WORKER_RUNTIME_MODE === 'http-release' ? 'http-release' : 'local-checkout',
         autoUpdateEnabled: Boolean(env.COPILOT_WORKER_SUPERVISOR_MODE) && env.COPILOT_WORKER_AUTO_UPDATE !== '0',
+        ...(copilotAuthController?.isSupported?.() === true ? { copilotAuthDeviceLogin: true } : {}),
         ...(skillBudget ? { skillBudget } : {}),
         ...supervisor,
       };
@@ -275,6 +293,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     },
     onSessionBound,
     runner,
+    copilotAuthController,
     ...overrides,
     githubAuthOptions: { env, ...overrides.githubAuthOptions },
     // The shared bridge allowlists telemetry; enrich only this adapter's heartbeat.
@@ -354,7 +373,7 @@ if (isMain && process.env.NODE_ENV !== 'test') {
   });
   if (!authStatus.ok) {
     const bin = resolveLatestCopilotBin({ env: resolvedEnv });
-    const loginCmd = bin === 'copilot' ? 'copilot login' : `& "${bin}" login`;
+    const loginCmd = bin === 'copilot' || isCopilotRuntimeBin(bin) ? 'copilot login --device-code' : `& "${bin}" login`;
     console.warn(
       `[copilot-worker] WARNING: Copilot CLI does not appear to be logged in (no logged_in_users in ${authStatus.configPath} and no COPILOT_GITHUB_TOKEN/GH_TOKEN). Run: ${loginCmd}`,
     );

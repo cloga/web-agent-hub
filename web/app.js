@@ -1315,6 +1315,8 @@
     azureAuthPanel?.destroy();
     githubAuth?.destroy();
     githubAuth = null;
+    copilotAuth?.destroy();
+    copilotAuth = null;
     hideBootView();
     stopQrLoginPolling();
     const resolvedMode = mode === true ? 'invite' : (mode === false ? 'standard' : mode);
@@ -1963,6 +1965,7 @@
 
   let azureAuthPanel = null;
   let githubAuth = null;
+  let copilotAuth = null;
   function getGithubAuth() {
     if (!githubAuth) githubAuth = new window.GitHubAuthController({
       root: document.getElementById('github-auth-panel'), api,
@@ -1972,6 +1975,33 @@
       hostTooltip,
     });
     return githubAuth;
+  }
+  function getCopilotAuth() {
+    if (!copilotAuth && typeof window.CopilotAuthController === 'function') {
+      copilotAuth = new window.CopilotAuthController({
+        api,
+        isOwner: () => state.member?.role === 'owner',
+        onChange: () => renderMessages(),
+        getHost: (id) => state.hosts.find((host) => host.hostId === id) || null,
+        refreshHosts: () => loadHosts(),
+        hostTooltip,
+        canResumeTurn: (sid, turnId) => {
+          if (!sid || !turnId || isReadonlyWatchSession(getActiveSession())) return false;
+          const recoveredTurns = state.queueRecoveredMap?.get(sid);
+          if (recoveredTurns?.has(turnId)
+            || state.queuedTurns.some((q) => q.sessionId === sid && q.recoverOfTurnId === turnId)) return false;
+          const paused = state.queuePausedMap?.get(sid) || null;
+          if (paused) return paused.interruptedTurnId === turnId && paused.canResume !== false;
+          const failed = state.messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === turnId);
+          const meta = failed && failed.recoveryMeta && typeof failed.recoveryMeta === 'object' ? failed.recoveryMeta : null;
+          return Boolean(meta && meta.canResume !== false && !meta.paused && meta.reason !== 'pre_start_auto_retry');
+        },
+        onResumeTurn: (sid, turnId) => {
+          recoverSessionQueue(sid, 'resume_interrupted', turnId);
+        },
+      });
+    }
+    return copilotAuth;
   }
   async function openAdminModal() {
     const isOwner = Boolean(state.member && state.member.role === 'owner');
@@ -11690,6 +11720,8 @@
             ? `mcp:${row.dataset.mcpServerId}`
           : row.dataset.githubAuthKey
             ? `github:${row.dataset.githubAuthKey}`
+          : row.dataset.copilotAuthKey
+            ? `copilot:${row.dataset.copilotAuthKey}`
           : m
             ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
@@ -11743,8 +11775,16 @@
     const activeTurnIds = new Set(liveStreams.flatMap((stream) => [stream.turnId, ...(stream.steeredTurnIds || [])]));
     const completedTraces = Array.from(state.completedExecutionTraces.values())
       .filter((trace) => trace.sessionId === state.activeSessionId && !activeTurnIds.has(trace.turnId));
+    if (state.activeSessionId) {
+      getCopilotAuth()?.syncFromMessages({
+        sessionId: state.activeSessionId,
+        messages: state.messages,
+        sessionHostId: activeSession?.hostId || state.selectedHostId || '',
+      });
+    }
     const hasMessages = state.messages.length > 0 || liveStreams.length > 0 || state.syncingSessionState
-      || githubAuth?.hasCards(state.activeSessionId);
+      || githubAuth?.hasCards(state.activeSessionId)
+      || copilotAuth?.hasCards(state.activeSessionId);
     if (!hasMessages) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
@@ -12432,6 +12472,7 @@
       const cards = document.createDocumentFragment();
       if (!inRoomRender) renderMcpInlineCardsTo(cards);
       githubAuth?.renderTo(cards, state.activeSessionId);
+      copilotAuth?.renderTo(cards, state.activeSessionId);
       for (const card of Array.from(cards.children)) {
         appendRow(card);
       }
@@ -15549,7 +15590,15 @@
         ...(errStream && errStream.replyToTurnId ? { replyToTurnId: errStream.replyToTurnId } : {}),
         ...(env.payload && env.payload.failurePhase ? { failurePhase: env.payload.failurePhase } : {}),
         ...(env.payload && typeof env.payload.zeroSideEffect === 'boolean' ? { zeroSideEffect: env.payload.zeroSideEffect } : {}),
+        ...(env.payload && env.payload.authRequired ? { authRequired: env.payload.authRequired } : {}),
         content: `⚠️ ${(env.payload && env.payload.message) || '执行出错，请稍后重试。'}`,
+      });
+      getCopilotAuth()?.observeTurnError({
+        sessionId: targetSid,
+        hostId: errHostId,
+        turnId: env.turnId || '',
+        message: (env.payload && env.payload.message) || '',
+        authRequired: env.payload?.authRequired || null,
       });
       renderMessages();
       renderStreamingControls();
@@ -15581,6 +15630,7 @@
     }
     renderHosts();
     renderReadonlyWatchBanner();
+    if (copilotAuth?.hasCards(state.activeSessionId)) renderMessages();
   }
 
   async function refreshSessionsStatus() {

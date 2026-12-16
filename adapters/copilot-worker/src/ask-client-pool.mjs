@@ -59,6 +59,10 @@ export function createAskClientPool({ destroy, idleMs = 300_000, max = 3 }) {
         }
       }
     },
+    async invalidateIdle() {
+      const idle = [...entries].filter((entry) => !entry.busy && !entry.closing);
+      await Promise.all(idle.map(retire));
+    },
     async stop() {
       stopped = true;
       notify();

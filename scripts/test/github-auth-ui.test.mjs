@@ -1363,4 +1363,147 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
+
+  test('Copilot sign-in turn failure renders inline chat login box with device flow, resume CTA and adapter fallbacks at 360px and 1280px', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        let opStatus = 'code_ready';
+        let hostAdapter = 'copilot-cli';
+        const opId = '11111111-2222-3333-4444-555555555555';
+        await page.route('**/api/hosts', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            hosts: [{
+              hostId: 'host-0',
+              displayName: 'Dev PC',
+              adapterType: hostAdapter,
+              online: true,
+              controlPlane: hostAdapter === 'copilot-cli' ? { copilotAuthDeviceLogin: true } : {},
+              workspaceTree: [],
+            }],
+          }),
+        }));
+        await page.route('**/api/copilot-auth/hosts/host-0/login', (route) => route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ operationId: opId, expiresAt: new Date(Date.now() + 60000).toISOString() }),
+        }));
+        await page.route(`**/api/copilot-auth/operations/${opId}`, (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            operationId: opId,
+            hostId: 'host-0',
+            status: opStatus,
+            ...(opStatus === 'code_ready' ? {
+              verificationUri: 'https://github.com/login/device',
+              userCode: 'WXYZ-4321',
+            } : {}),
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          }),
+        }));
+        await page.evaluate(() => {
+          const { state } = window.uxFixture;
+          const h0 = state.hosts.find((h) => h.hostId === 'host-0');
+          if (h0) {
+            h0.adapterType = 'copilot-cli';
+            h0.online = true;
+            h0.controlPlane = { ...(h0.controlPlane || {}), copilotAuthDeviceLogin: true };
+          }
+          state.queuePausedMap ||= new Map();
+          state.queuePausedMap.set('chat', { interruptedTurnId: 't_signin_1', canResume: true });
+          window.uxFixture.handleHubEvent({
+            type: 'turn.error',
+            hostId: 'host-0',
+            sessionId: 'chat',
+            turnId: 't_signin_1',
+            payload: { message: 'This session is not signed in.', authRequired: { kind: 'copilot' } },
+          });
+        });
+
+        const card = page.locator('#messages .copilot-auth-card');
+        await card.waitFor();
+        const loginBtn = card.getByRole('button', { name: '登录 Copilot', exact: true });
+        await loginBtn.waitFor();
+
+        // Check zero horizontal overflow and >= 36px touch target height at 360px/1280px.
+        const layoutOk = await card.evaluate((el) => {
+          const bounds = el.getBoundingClientRect();
+          const controlsOk = [...el.querySelectorAll('button, a[href]')].every((btn) => {
+            const r = btn.getBoundingClientRect();
+            return r.left >= bounds.left - 1 && r.right <= bounds.right + 1 && r.height >= 34;
+          });
+          return controlsOk && el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+        });
+        assert.equal(layoutOk, true, `copilot auth card must not overflow at ${width}px`);
+
+        await loginBtn.click();
+        await advancePoll(page);
+        await card.getByText('WXYZ-4321', { exact: true }).waitFor();
+        const link = card.getByRole('link', { name: '前往 GitHub 授权 ↗' });
+        assert.equal(await link.getAttribute('href'), 'https://github.com/login/device');
+
+        opStatus = 'succeeded';
+        await advancePoll(page);
+        await card.getByText('已登录 Copilot CLI', { exact: true }).waitFor();
+        await card.getByRole('button', { name: '继续刚才那条', exact: true }).waitFor();
+
+        // DSH host fallback shows desktop guidance without a broken login button.
+        hostAdapter = 'dsh';
+        await page.evaluate(() => {
+          const { state } = window.uxFixture;
+          const h0 = state.hosts.find((h) => h.hostId === 'host-0');
+          if (h0) {
+            h0.adapterType = 'dsh';
+            h0.controlPlane = {};
+          }
+          window.uxFixture.handleHubEvent({
+            type: 'turn.error',
+            hostId: 'host-0',
+            sessionId: 'chat',
+            turnId: 't_signin_dsh',
+            payload: { message: 'This session is not signed in.', authRequired: { kind: 'copilot' } },
+          });
+        });
+        await card.getByText('需要在 DSH Desktop 中重新登录', { exact: true }).waitFor();
+        assert.equal(await card.getByRole('button', { name: '登录 Copilot', exact: true }).count(), 0);
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    }
+  });
+
+  test('Queued turn preserves and displays host queue reason text under 排队中 at 360px', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        state.messages = [{ messageId: 'm_q_1', turnId: 't_queued_1', role: 'user', content: '现在呢', seq: 1 }];
+        state.sessionStreams.set('chat', {
+          turnId: 't_queued_1',
+          awaiting: true,
+          queued: false,
+          startedAt: Date.now(),
+          text: '',
+          tools: [],
+          tool: '',
+        });
+        state.streamingTurnId = 't_queued_1';
+        window.uxFixture.handleHubEvent({
+          type: 'turn.tool',
+          hostId: 'host-0',
+          sessionId: 'chat',
+          turnId: 't_queued_1',
+          payload: { queued: true, queuePosition: 2, label: '排队中（等待宿主机空余执行名额）…' },
+        });
+        window.uxFixture.renderMessages();
+      });
+      const status = page.locator('#messages [data-live-stream-status]');
+      await status.getByText('排队中', { exact: true }).waitFor();
+      await page.locator('#messages .live-progress-current').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
 });

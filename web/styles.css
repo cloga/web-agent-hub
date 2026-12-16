@@ -216,7 +216,9 @@ body:not(.embed-mode) .embed-only {
 .github-auth-card[data-status="connected"] .mcp-auth-card-title { color: var(--online); }
 .github-device-code { font-size: 28px; letter-spacing: 2px; overflow-wrap: anywhere; }
 .github-auth-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.github-auth-actions > * { min-width: 0; max-width: 100%; min-height: 36px; box-sizing: border-box; }
+.github-auth-actions > *,
+.github-auth-card .github-auth-actions .btn-primary,
+.github-auth-card .github-auth-actions .btn-secondary { min-width: 0; max-width: 100%; min-height: 36px; box-sizing: border-box; }
 @media (max-width: 768px) {
   .azure-form .text-input, .azure-actions .host-select { font-size: 16px; }
 }
