@@ -8,6 +8,7 @@ const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 const { WatchBatchError, canWatchOrder, createWatchBatch, closeWatchBatch } = require('../lib/watchBatch');
 
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+const summarizeBatch = ({ items, wake, notifiedL3Keys, ...summary }) => ({ ...summary, itemCount: items.length });
 
 async function handleWatchBatches(request, store = getStore()) {
   const memberAuth = authenticateMemberRequest(request);
@@ -41,21 +42,25 @@ async function handleWatchBatches(request, store = getStore()) {
     if (method === 'GET') {
       const { batches } = await store.getWatchBatchSet(sessionId);
       const owned = batches.filter((batch) => batch.ownerMemberId === member.memberId);
-      if (!batchId) return reply(200, { batches: owned.map(({ items, wake, notifiedL3Keys, ...summary }) => ({
-        ...summary, itemCount: items.length,
-      })) });
+      if (!batchId) return reply(200, { batches: owned.map(summarizeBatch) });
       const batch = owned.find((item) => item.batchId === batchId);
       if (!batch) return reply(404, { code: 'WATCH_BATCH_NOT_FOUND' });
       for (const item of batch.items) {
-        const order = await store.getWorkOrder(item.currentRoomId || item.roomId, item.currentWorkOrderId);
-        if (!await canWatchOrder(store, session, member, order, nodeMap)) return reply(403, { code: 'WATCH_BATCH_SCOPE_DENIED' });
+        const currentRoomId = item.currentRoomId || item.roomId;
+        const original = await store.getWorkOrder(item.roomId, item.originalWorkOrderId);
+        const current = item.roomId === currentRoomId && item.originalWorkOrderId === item.currentWorkOrderId
+          ? original : await store.getWorkOrder(currentRoomId, item.currentWorkOrderId);
+        if (!await canWatchOrder(store, session, member, original, nodeMap)
+          || (current !== original && !await canWatchOrder(store, session, member, current, nodeMap))) {
+          return reply(403, { code: 'WATCH_BATCH_SCOPE_DENIED' });
+        }
       }
       return reply(200, { batch });
     }
     if (method === 'POST' && !batchId) return reply(201, { batch: await createWatchBatch(store, session, member, body, nodeMap) });
     if (batchId && (method === 'DELETE' || (['POST', 'PATCH'].includes(method) && body.action === 'dispose'))) {
       const batch = await closeWatchBatch(store, sessionId, member.memberId, batchId, method === 'DELETE' ? 'cancel' : 'dispose');
-      return batch ? reply(200, { batch }) : reply(404, { code: 'WATCH_BATCH_NOT_FOUND' });
+      return batch ? reply(200, { batch: summarizeBatch(batch) }) : reply(404, { code: 'WATCH_BATCH_NOT_FOUND' });
     }
     return reply(400, { code: 'INVALID_WATCH_BATCH_ACTION' });
   } catch (error) {

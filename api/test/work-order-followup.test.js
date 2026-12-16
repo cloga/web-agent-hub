@@ -12,6 +12,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
 };
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { handleWatchBatches } = require('../src/functions/watchBatches');
 const {
   handleCreateWorkOrder,
   handleGetWorkOrderFollowup,
@@ -61,6 +62,49 @@ test('quiet follow-up assistant receipts are durable but do not replace the chat
   assert.equal(result.jsonBody.message.hidden, true);
   assert.equal((await store.getMessage(sm.sessionId, result.jsonBody.message.messageId)).hidden, true);
   assert.equal((await store.getSession(sm.sessionId)).lastMessagePreview, 'Keep this preview');
+});
+
+test('WatchBatch HTTP lifecycle enforces owner and live target access without blocking cancellation after revocation', async (t) => {
+  const { store, sm, order } = await seedFixture();
+  const members = [
+    { memberId: 'owner', role: 'member', allowedHosts: [sm.hostId, 'host_worker'] },
+    { memberId: 'other', role: 'owner' },
+  ];
+  for (const [key, value] of Object.entries({
+    HUB_SESSION_SECRET: 'test-watch-batch-secret-1234567890',
+    HUB_MEMBERS_JSON: JSON.stringify(members),
+  })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const request = (method, { batchId, body, memberId = 'owner' } = {}) => handleWatchBatches({
+    method, params: { sessionId: sm.sessionId, batchId }, query: new URLSearchParams(),
+    headers: new Headers({ cookie: buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] }),
+    json: async () => body,
+  }, store);
+  const create = () => request('POST', { body: { title: 'Release', targetState: 'verified',
+    items: [{ roomId: sm.sessionId, workOrderId: order.workOrderId }] } });
+  const first = await create();
+  assert.equal(first.status, 201);
+  const batchId = first.jsonBody.batch.batchId;
+  assert.equal((await request('GET', { batchId })).status, 200);
+  assert.equal((await request('GET')).jsonBody.batches[0].itemCount, 1);
+  assert.equal((await request('GET', { batchId, memberId: 'other' })).status, 403);
+  const second = await create();
+  const disposed = await request('PATCH', { batchId: second.jsonBody.batch.batchId, body: { action: 'dispose' } });
+  assert.equal(disposed.jsonBody.batch.wakeStatus, 'disposed');
+
+  members[0].allowedHosts = [sm.hostId];
+  process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+  assert.equal((await create()).status, 403);
+  assert.equal((await request('GET', { batchId })).status, 403);
+  const cancelled = await request('DELETE', { batchId });
+  assert.equal(cancelled.jsonBody.batch.status, 'cancelled');
+  assert.equal(Object.hasOwn(cancelled.jsonBody.batch, 'items'), false);
 });
 
 async function seedFixture() {

@@ -89,7 +89,7 @@ test('automatic routing considers an online live-entitled candidate even with no
   assert.equal(resolveAutoWakeModelRouting({ ...options, session: { modelLocked: true, preferredModel: 'locked' } }).rerouteHostId, 'target');
 });
 
-test('progress is silent and concurrent reconciliation enqueues one no-tool completion until its exact receipt', async (t) => {
+test('progress is silent, L3 handbacks are scoped and deduped, and completion requires its exact receipt', async (t) => {
   const store = new MemoryStore();
   const ownerEnv = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'], displayName: 'Owner' }]);
   const previous = process.env.HUB_MEMBERS_JSON;
@@ -120,6 +120,21 @@ test('progress is silent and concurrent reconciliation enqueues one no-tool comp
   assert.equal((await get()).remaining, 1);
   assert.equal(sent.length, 0);
   assert.equal((await store.listMessages(owner.sessionId)).length, 0);
+
+  await store.mutateWorkOrder(room.sessionId, 'b', () => ({ patch: { verificationStatus: 'escalated' } }));
+  await reconcileWatchBatch(store, await get(), opts);
+  assert.equal(sent.length, 1);
+  const [alert] = sent.splice(0);
+  assert.equal(alert.payload.quietPolicy.redDotAllowed, true);
+  const packet = JSON.parse(alert.payload.prompt.split('<untrusted_watch_batch>')[1].split('</untrusted_watch_batch>')[0]);
+  assert.equal(packet.isRealL3, true);
+  assert.equal(packet.isFullCompletion, false);
+  assert.deepEqual(packet.items.map((item) => item.workOrderId), ['b']);
+  const alertSource = await store.getMessage(owner.sessionId, alert.payload.sourceMessageId);
+  await settleWatchBatchWake(store, alertSource, owner.sessionId, alert.turnId, { role: 'assistant', content: 'B needs a decision.' });
+  await store.updateSession(owner.sessionId, { superMasterActiveTurns: {}, queueActiveTurns: {} });
+  await reconcileWatchBatch(store, await get(), opts);
+  assert.equal(sent.length, 0);
 
   await store.mutateWorkOrder(room.sessionId, 'b', () => ({ patch: { verificationStatus: 'verified' } }));
   const current = await get();
