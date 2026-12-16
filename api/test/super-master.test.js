@@ -1197,6 +1197,141 @@ test('directory excludes dispatch sessions before the 60-item limit and supports
   assert.equal(inclusive.jsonBody.referenceableSessions.length, 60);
 });
 
+test('directory rolls up queued_blocked backlog before changing discovery cards or live pointers', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['worker', 'desktop']);
+  const workspaceTree = [
+    { workspaceId: 'repo', path: '/fixtures/repo', title: 'Repository', git: { repo: 'alice/web-agent-hub', remoteHost: 'github.com' } },
+    { workspaceId: 'notes', path: '/fixtures/notes', title: 'Notes' },
+  ];
+  await store.saveAgentNode({ ...(await store.getAgentNode('desktop')), adapterType: 'dsh' });
+  for (const [hostId, adapterType] of [['worker', 'copilot-cli'], ['desktop', 'dsh']]) {
+    await store.upsertHost({ hostId, adapterType, workspaceTree, models: ['fixture-model'] });
+  }
+  const directory = () => handleSuperMasterDirectory(makeReq({
+    headers: { cookie }, url: `http://localhost/api/super-master/directory?superMasterSessionId=${session.sessionId}`,
+  }));
+  const live = [
+    { workOrderId: 'live-running', status: 'running' },
+    { workOrderId: 'live-retry', status: 'retrying' },
+    { workOrderId: 'live-pending', status: 'completed', verificationStatus: 'pending_verification' },
+    { workOrderId: 'live-verifying', status: 'verifying', verificationStatus: 'verifying' },
+    { workOrderId: 'live-human', status: 'needs_human_decision' },
+    { workOrderId: 'queue-with-verification', status: 'queued_blocked', verificationStatus: 'preparing' },
+    { workOrderId: 'queue-with-human-boundary', status: 'queued_blocked', escalationTier: 'needs_human_decision' },
+  ];
+  for (const order of live) {
+    await store.createWorkOrder(session.sessionId, { ...order, targetHostIds: ['worker'] });
+  }
+  const baseline = (await directory()).jsonBody;
+  assert.deepEqual(new Set(baseline.agents.map((agent) => agent.adapterType)), new Set(['copilot-cli', 'dsh']));
+  assert.ok(baseline.agents.every((agent) => agent.controlPlane && agent.workspaces.some((ws) => ws.workspaceId === 'notes')));
+  assert.equal(baseline.queuedBlockedSummary, undefined);
+
+  const oldRooms = Array.from({ length: 10 }, (_, i) => `sess_prior_super_master_phase_${i}`);
+  const oldIds = new Set();
+  const currentIds = [];
+  const addBacklog = async (roomId, destination, n, since, delegated = true) => {
+    for (let i = 0; i < n; i++) {
+      const workOrderId = `wo_${roomId}_${String(i).padStart(3, '0')}_fixture`;
+      await store.createWorkOrder(roomId, {
+        workOrderId, status: 'queued_blocked', title: '可恢复的等待依赖任务 '.repeat(7),
+        createdAt: new Date(since + i * 1000).toISOString(),
+        ...(delegated ? { dispatchedBySuperMasterSessionId: roomId } : {}),
+        targetHostIds: ['worker'],
+      });
+      destination(workOrderId);
+    }
+  };
+  for (const [i, roomId] of oldRooms.entries()) {
+    const archived = i < 6;
+    await store.createSession({
+      sessionId: roomId, hostId: 'worker', memberId: 'owner', isSuperMaster: i !== 9,
+      ...(i === 9 ? { kind: 'room' } : {}),
+    });
+    if (archived) await store.mutateSession(roomId, () => ({
+      patch: { archivedAt: '2026-12-13T00:00:00Z', nextSessionId: session.sessionId },
+    }));
+    await addBacklog(roomId, (id) => oldIds.add(id), 6,
+      Date.parse(archived ? '2026-12-12T00:00:00Z' : '2026-12-10T00:00:00Z'), i !== 9);
+  }
+  const priorOnly = await directory();
+  assert.equal(priorOnly.status, 200);
+  const retainedPrior = priorOnly.jsonBody.activeWorkOrders.filter(({ workOrderId }) => oldIds.has(workOrderId));
+  assert.ok(retainedPrior.length > 0);
+  assert.ok(retainedPrior.every(({ roomId }) => oldRooms.indexOf(roomId) >= 6), 'Archive tier outranks queue age');
+  await addBacklog(session.sessionId, (id) => currentIds.push(id), 52, Date.parse('2026-12-11T00:00:00Z'));
+  const response = await directory();
+  assert.equal(response.status, 200, `Directory requires ${response.jsonBody.requiredBytes} bytes`);
+  const body = response.jsonBody;
+  const bytes = toolBytes(body);
+  assert.ok(bytes < 16000, `Tool envelope is ${bytes} UTF-8 bytes`);
+  assert.deepEqual(body.agents, baseline.agents);
+  const kept = body.activeWorkOrders.map((order) => order.workOrderId);
+  for (const order of baseline.activeWorkOrders) assert.deepEqual(body.activeWorkOrders.find((w) => w.workOrderId === order.workOrderId), order);
+  assert.deepEqual(body.pendingVerifications, baseline.pendingVerifications);
+  assert.ok(kept.every((id) => !oldIds.has(id)), 'Prior sessions should be rolled up before newer-priority current work');
+  const keptCurrent = currentIds.filter((id) => kept.includes(id));
+  assert.ok(keptCurrent.length > 0 && keptCurrent.length < currentIds.length);
+  assert.deepEqual(keptCurrent, currentIds.slice(-keptCurrent.length), 'Retain the newest current-session queue entries');
+  const delegated = body.delegatedWorkOrders.map(({ workOrderId, index }) => workOrderId ?? kept[index]);
+  assert.deepEqual(delegated, kept, 'Every remaining delegated order still points to the exact active order');
+  const { total, omitted, byRoom, otherRoomOrders } = body.queuedBlockedSummary;
+  assert.equal(body.queuedWorkOrdersCompacted, true);
+  assert.equal(total, 114);
+  assert.equal(omitted, 112 - keptCurrent.length);
+  assert.equal(byRoom[session.sessionId], 54);
+  assert.ok(Object.keys(byRoom).length < oldRooms.length + 1);
+  assert.equal(Object.values(byRoom).reduce((sum, n) => sum + n, 0) + otherRoomOrders, total);
+  assert.equal((await store.getWorkOrder(oldRooms[0], [...oldIds][0])).status, 'queued_blocked');
+  t.diagnostic(`${bytes} tool bytes; ${omitted}/${total} queue pointers rolled up`);
+});
+
+test('directory reconciles only queued_blocked orders with durable closure evidence', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  const archivedRoom = 'previous_phase';
+  await store.createSession({
+    sessionId: archivedRoom, memberId: 'owner', hostId: 'worker', isSuperMaster: true,
+  });
+  await store.mutateSession(archivedRoom, () => ({
+    patch: { archivedAt: '2026-12-10T00:00:00Z', nextSessionId: session.sessionId },
+  }));
+  const ref = (workOrderId) => ({ roomId: session.sessionId, workOrderId });
+  const source = (workOrderId) => ({ roomId: archivedRoom, workOrderId });
+  const repo = 'alice/web-agent-hub';
+  const headSha = 'a'.repeat(40);
+  const excluded = [
+    { workOrderId: 'superseded', supersededBy: ref('replacement') },
+    { workOrderId: 'legacy-superseded', supersededByWorkOrderId: 'replacement' },
+    { workOrderId: 'linked-source', triageState: 'needs_lead_triage', continuationReservation: { replacement: ref('replacement') } },
+    { workOrderId: 'archived-order', archivedAt: '2026-12-10T00:00:00Z' },
+    { workOrderId: 'merged-pr', headSha, configSnapshot: { projectRepo: { repo } },
+      mergeState: { status: 'merged', repo, prNumber: 42, headSha } },
+  ];
+  const retained = [
+    { workOrderId: 'archived-but-runnable', prNumber: 42, configSnapshot: { projectRepo: { repo: 'bob/other' } } },
+    { workOrderId: 'only-a-reservation', continuationReservation: { replacement: ref('not-persisted') } },
+    { workOrderId: 'only-a-pr-number', prNumber: 42, configSnapshot: { projectRepo: { repo } } },
+    { workOrderId: 'old-pr-head', headSha: 'b'.repeat(40), configSnapshot: { projectRepo: { repo } },
+      mergeState: { status: 'merged', repo, prNumber: 42, headSha } },
+    { workOrderId: 'still-verifying', supersededBy: ref('replacement'), verificationStatus: 'verifying' },
+  ];
+  for (const order of [...excluded, ...retained]) {
+    await store.createWorkOrder(archivedRoom, { ...order, status: 'queued_blocked' });
+  }
+  await store.createWorkOrder(session.sessionId, {
+    workOrderId: 'replacement', status: 'running', continuationOf: source('linked-source'),
+  });
+  const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(response.status, 200);
+  const { activeWorkOrders, delegatedWorkOrders, queuedBlockedReconciled, queuedWorkOrdersCompacted } = response.jsonBody;
+  const expected = new Set(['replacement', ...retained.map(({ workOrderId }) => workOrderId)]);
+  assert.deepEqual(new Set(activeWorkOrders.map(({ workOrderId }) => workOrderId)), expected);
+  assert.deepEqual(new Set(delegatedWorkOrders.map(({ workOrderId }) => workOrderId)), expected);
+  assert.equal(queuedBlockedReconciled, excluded.length);
+  assert.equal(queuedWorkOrdersCompacted, undefined);
+  for (const { workOrderId } of excluded) assert.equal((await store.getWorkOrder(archivedRoom, workOrderId)).status, 'queued_blocked');
+});
+
 test('heartbeat throttles super-master cadence per host and isolates recoverHostQueues failures', async (t) => {
   await createAskFixture(t, ['worker']);
   let cadenceCalls = 0;
@@ -1288,6 +1423,10 @@ test('directory omits heavy work-order fields, preserves full task details, and 
 
 test('directory progressively compacts Chinese previews without losing any concurrent live or pending orders', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  const queueId = 'queued_for_chinese_directory';
+  await store.createWorkOrder(session.sessionId, {
+    workOrderId: queueId, status: 'queued_blocked', ownerKind: 'super_master', title: '等待同一仓库的依赖提交',
+  });
   const ids = [];
   for (let i = 0; i < 100; i++) {
     const id = `chinese_live_${i}`;
@@ -1304,12 +1443,19 @@ test('directory progressively compacts Chinese previews without losing any concu
       const bytes = Buffer.byteLength(JSON.stringify(response.jsonBody));
       assert.equal(response.status, 200, `${i + 1} orders need ${response.jsonBody.requiredBytes} bytes`);
       assert.ok(toolBytes(response.jsonBody) < 16000);
-      assert.deepEqual(new Set(response.jsonBody.activeWorkOrders.map((order) => order.workOrderId)), new Set(ids));
-      assert.equal(response.jsonBody.delegatedWorkOrders.length, i + 1);
+      const activeIds = response.jsonBody.activeWorkOrders.map((order) => order.workOrderId);
+      const queueKept = activeIds.includes(queueId);
+      assert.deepEqual(new Set(activeIds), new Set(queueKept ? [...ids, queueId] : ids));
+      assert.equal(response.jsonBody.delegatedWorkOrders.length, activeIds.length);
       assert.equal(response.jsonBody.pendingVerifications.length, (i + 1) / 2);
-      assert.deepEqual(new Set(response.jsonBody.delegatedWorkOrders.map(({ workOrderId, index }) => (
-        workOrderId ?? response.jsonBody.activeWorkOrders[index]?.workOrderId
-      ))), new Set(ids));
+      assert.deepEqual(response.jsonBody.delegatedWorkOrders.map(({ workOrderId, index }) => (
+        workOrderId ?? activeIds[index]
+      )), activeIds);
+      if (i + 1 === 100) {
+        assert.equal(response.jsonBody.queuedBlockedSummary.omitted, 1);
+        assert.equal(queueKept, false);
+        assert.ok(response.jsonBody.delegatedWorkOrders.every(({ index }) => Number.isInteger(index)));
+      }
       assert.ok(response.jsonBody.pendingVerifications.every(({ workOrderId }) => (
         response.jsonBody.activeWorkOrders.some((order) => order.workOrderId === workOrderId
           && order.verificationStatus === 'pending_verification')

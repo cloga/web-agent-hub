@@ -799,12 +799,57 @@ function resolveReadonlyCapability(host, failure = null, { explicitOnly = false 
   return { sdkAvailable, readonlyCapable };
 }
 
-function compactSuperMasterDirectory(directory, terminalStatuses) {
+function compactDirectoryQueue(directory, queuePriorities, overBudget) {
+  const active = directory.activeWorkOrders;
+  const delegated = directory.delegatedWorkOrders;
+  const candidates = active.filter((order) => queuePriorities.has(order.workOrderId));
+  if (!candidates.length) return;
+  candidates.sort((a, b) => {
+    const first = queuePriorities.get(a.workOrderId);
+    const second = queuePriorities.get(b.workOrderId);
+    return first.tier - second.tier || first.createdAt - second.createdAt || a.workOrderId.localeCompare(b.workOrderId);
+  });
+  const evictionIndex = new Map(candidates.map(({ workOrderId }, index) => [workOrderId, index]));
+  const counts = new Map();
+  let total = 0;
+  for (const { status, roomId } of active) {
+    if (status !== 'queued_blocked') continue;
+    total++;
+    counts.set(roomId, (counts.get(roomId) || 0) + 1);
+  }
+  const rooms = [...counts].filter(([roomId]) => Buffer.byteLength(roomId) <= 80)
+    .sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).slice(0, 8);
+  const summary = {
+    total, omitted: 0, byRoom: Object.fromEntries(rooms),
+    otherRoomOrders: total - rooms.reduce((sum, [, count]) => sum + count, 0),
+  };
+  directory.queuedWorkOrdersCompacted = true;
+  directory.queuedBlockedSummary = summary;
+  const rollUp = (count) => {
+    const keep = ({ workOrderId }) => (evictionIndex.get(workOrderId) ?? Infinity) >= count;
+    directory.activeWorkOrders = active.filter(keep);
+    directory.delegatedWorkOrders = delegated.filter(keep);
+    summary.omitted = count;
+  };
+  // Room counts stay fixed while searching, so every additional eviction reduces the wire size.
+  let low = 1;
+  let high = candidates.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    rollUp(mid);
+    if (overBudget()) low = mid + 1;
+    else high = mid;
+  }
+  rollUp(low);
+}
+
+function compactSuperMasterDirectory(directory, terminalStatuses, queuePriorities = new Map()) {
   const overBudget = () => !isWithinSuperMasterToolBudget(directory);
   const pick = (value, keys) => Object.fromEntries(keys.filter((key) => value[key] !== undefined)
     .map((key) => [key, value[key]]));
   const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase())
     && !['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
+  if (queuePriorities.size && overBudget()) compactDirectoryQueue(directory, queuePriorities, overBudget);
   if (overBudget()) {
     for (const agent of directory.agents) {
       if (agent.models.length) {
