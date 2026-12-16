@@ -182,12 +182,13 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
   });
 }
 
-test('only environment-scoped Copilot direct turns omit repeated config-path instructions', async (t) => {
+test('Azure and GitHub hints independently reflect their child environment scope', async (t) => {
   const subscriptionId = 'c28af34f-b915-4d81-9824-2cc32f595845';
   const tenantId = '1c2a498f-9f3f-4b14-bd9e-c4d8ec96d114';
-  for (const adapterType of ['copilot-cli', 'dsh']) {
+  for (const [adapterType, azureScoped] of [['copilot-cli', true], ['dsh', true], ['dsh', false]]) {
     const calls = [];
     const f = fixture(t, adapterType, async (ctx) => { calls.push(ctx); return { text: 'reply' }; });
+    if (adapterType === 'dsh') f.bridge.runner.azureEnvironmentScoped = azureScoped;
     const { configDir: githubConfigDir } = resolveGitHubProfile('work', { homeDir: f.root, create: true });
     const { configDir: azureConfigDir } = resolveAzureProfile('work', { homeDir: f.root, create: true });
     const payload = {
@@ -210,9 +211,14 @@ test('only environment-scoped Copilot direct turns omit repeated config-path ins
       assert.match(call.prompt, new RegExp(tenantId));
       assert.match(call.prompt, /Verify gh api user/);
       if (adapterType === 'copilot-cli' && ['one', 'two', 'isolated', 'hidden'].includes(call.turnId)) {
-        assert.doesNotMatch(call.prompt, /on EACH (gh|Azure CLI)/);
+        assert.doesNotMatch(call.prompt, /on EACH gh/);
       } else {
         assert.match(call.prompt, /on EACH gh/);
+      }
+      if (azureScoped) {
+        assert.match(call.prompt, /Inherit the scoped AZURE_CONFIG_DIR/);
+        assert.doesNotMatch(call.prompt, /on EACH Azure CLI/);
+      } else {
         assert.match(call.prompt, /on EACH Azure CLI/);
       }
       assert.equal(call.systemPrompt, call.turnId === 'sm' ? 'Stable system prompt' : undefined);
