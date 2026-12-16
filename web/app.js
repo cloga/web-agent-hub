@@ -9251,8 +9251,10 @@
         ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
       const formatPromptContext = (msg) => {
         if (!msg || msg.role !== 'user') return '';
-        const text = String(msg.content || '')
-          .replace(/\[(?:用户通过网页上传的附件|引用的消息)[\s\S]*?\]/g, ' ')
+        const cleaned = typeof stripSystemInjections === 'function'
+          ? stripSystemInjections(msg.content || '')
+          : String(msg.content || '');
+        const text = String(cleaned || '')
           .replace(/[#*`>_~[\]()]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
@@ -9263,7 +9265,7 @@
       const promptIdx = promptAnchor ? ordered.indexOf(promptAnchor) : -1;
       const anchorIdx = anchor ? ordered.indexOf(anchor) : -1;
       const separatedFromPrompt = promptIdx >= 0 && anchorIdx > promptIdx
-        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg));
+        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && msg.hidden !== true);
       const promptContext = separatedFromPrompt ? formatPromptContext(promptAnchor) : '';
       after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel, promptContext } });
     }

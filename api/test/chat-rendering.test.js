@@ -1414,6 +1414,9 @@ test('orderChatMessages emits promptContext only when visible messages separate 
   assert.equal(separated.at(-1)._liveTurnAnchor.promptContext, '做一下吧');
   const dupOnly = order([prompt, interleaved], [{ turnId: 't_q_111', text: interleaved.content }], false, {}).entries;
   assert.equal(dupOnly.at(-1)._liveTurnAnchor.promptContext, '', 'covered duplicate progress does not separate prompt');
+  const hiddenGap = { messageId: 's-hidden', role: 'system', hidden: true, content: 'internal marker', createdAt: '2026-12-16T04:47:00.000Z' };
+  const hiddenOnly = order([prompt, hiddenGap], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
+  assert.equal(hiddenOnly.at(-1)._liveTurnAnchor.promptContext, '', 'hidden messages do not visibly separate prompt');
 });
 
 test('real browser: running-tool silence badge and interleaved prompt context render cleanly at 1280px and 360px', async () => {
@@ -1441,7 +1444,7 @@ test('real browser: running-tool silence badge and interleaved prompt context re
             turnId: 't-silent',
             ts: new Date(now - 95000).toISOString(),
             payload: {
-              label: '子代理 critic-pr2：正在调用 powershell：Run pytest（第 12 步）',
+              label: '子代理 critic-pr2（第 12 步）：正在调用 powershell：Run pytest',
               traceRevision: 1,
               totalCount: 1,
               traceStartedAt: now - 120000,
@@ -1468,7 +1471,7 @@ test('real browser: running-tool silence badge and interleaved prompt context re
             turnId: 't-silent',
             ts: new Date().toISOString(),
             payload: {
-              label: '子代理 critic-pr2：正在调用 grep：lynch_category（第 13 步）',
+              label: '子代理 critic-pr2（第 13 步）：正在调用 grep：lynch_category',
               traceRevision: 1,
               totalCount: 1,
             },

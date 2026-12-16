@@ -738,39 +738,41 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   // Isolate subagent text from main assistant bubble (Example-portal lesson),
   // while surfacing throttled progress hints with accurate step counts without emitting root ToolTrace steps.
   if (agentId) {
-    const subs = state.activeSubagents ??= new Map();
-    const rawEntry = subs.get(agentId);
-    const entry = rawEntry && typeof rawEntry === 'object'
-      ? rawEntry
-      : { label: typeof rawEntry === 'string' && rawEntry ? rawEntry : 'subagent', steps: 0 };
-    if (!rawEntry) {
-      if (subs.size >= MAX_ACTIVE_SUBAGENTS) subs.delete(subs.keys().next().value);
-      subs.set(agentId, entry);
-    } else if (typeof rawEntry === 'string') {
-      subs.set(agentId, entry);
-    }
-    const subLabel = entry.label;
+    const subs = state.activeSubagents;
+    const rawEntry = subs?.get(agentId);
     const now = Date.now();
     if (etype === 'tool.execution_start') {
       const rawName = String(data.toolName || data.name || '');
       if (!isTurnLifecycleToolName(rawName)) {
+        const map = state.activeSubagents ??= new Map();
+        const entry = rawEntry && typeof rawEntry === 'object'
+          ? rawEntry
+          : { label: typeof rawEntry === 'string' && rawEntry ? rawEntry : 'subagent', steps: 0 };
+        if (!rawEntry) {
+          if (map.size >= MAX_ACTIVE_SUBAGENTS) map.delete(map.keys().next().value);
+          map.set(agentId, entry);
+        } else if (typeof rawEntry === 'string') {
+          map.set(agentId, entry);
+        }
         entry.steps += 1;
         if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
           state.lastSubagentHintAt = now;
           const toolName = sanitizeRelayText(rawName, 60) || 'tool';
           const detail = extractToolDetail(rawName || 'tool', data.arguments);
-          const stepSuffix = `（第 ${entry.steps} 步）`;
-          onTool(detail
-            ? `子代理 ${subLabel}：正在调用 ${toolName}：${detail}${stepSuffix}`
-            : `子代理 ${subLabel}：正在调用 ${toolName}…${stepSuffix}`);
+          const prefix = `子代理 ${entry.label}（第 ${entry.steps} 步）`;
+          onTool(detail ? `${prefix}：正在调用 ${toolName}：${detail}` : `${prefix}：正在调用 ${toolName}…`);
         }
       }
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
         state.lastSubagentHintAt = now;
-        const stepSuffix = entry.steps > 0 ? `（第 ${entry.steps} 步）` : '';
-        onTool(`子代理 ${subLabel}：${intent}${stepSuffix}`);
+        const subLabel = rawEntry && typeof rawEntry === 'object'
+          ? rawEntry.label
+          : (typeof rawEntry === 'string' && rawEntry ? rawEntry : 'subagent');
+        const steps = rawEntry && typeof rawEntry === 'object' ? Number(rawEntry.steps) || 0 : 0;
+        const prefix = steps > 0 ? `子代理 ${subLabel}（第 ${steps} 步）` : `子代理 ${subLabel}`;
+        onTool(`${prefix}：${intent}`);
       }
     }
     return;

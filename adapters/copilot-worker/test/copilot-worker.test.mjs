@@ -4506,13 +4506,12 @@ test('processCopilotJsonlEvent surfaces sanitized tool progress, shell output, a
   assert.ok(shellEntry, 'tool.shell_output must surface last printable line');
   assert.equal(shellEntry.lifecycle, undefined);
   assert.doesNotMatch(shellEntry.label, /ghp_1234567890/, 'shell output progress must redact secrets');
-  const subToolEntry = tools.find((e) => e.label.includes('子代理 explore：正在调用 grep'));
-  assert.ok(subToolEntry, 'subagent tool_start must surface throttled display-only hint');
-  assert.match(subToolEntry.label, /（第 1 步）$/);
+  const subToolEntry = tools.find((e) => e.label.includes('子代理 explore（第 1 步）：正在调用 grep'));
+  assert.ok(subToolEntry, 'subagent tool_start must surface throttled display-only hint with step count prefix');
   assert.equal(subToolEntry.lifecycle, undefined, 'subagent hints must not inflate root ToolTrace counts');
 });
 
-test('processCopilotJsonlEvent tracks per-subagent step counts across throttle windows and completion', () => {
+test('processCopilotJsonlEvent tracks per-subagent step counts across throttle windows, long details, and completion', () => {
   const tools = [];
   const state = { fullText: '', sawToolRound: false };
   const cb = {
@@ -4530,7 +4529,7 @@ test('processCopilotJsonlEvent tracks per-subagent step counts across throttle w
   processCopilotJsonlEvent({
     type: 'tool.execution_start',
     agentId: 'critic-1',
-    data: { toolCallId: 'c1', toolName: 'view', arguments: { path: 'a.py' } },
+    data: { toolCallId: 'c1', toolName: 'view', arguments: { path: `${'segment/'.repeat(20)}runner.mjs` } },
   }, state, cb);
   processCopilotJsonlEvent({
     type: 'tool.execution_start',
@@ -4568,10 +4567,23 @@ test('processCopilotJsonlEvent tracks per-subagent step counts across throttle w
     data: { agentId: 'critic-1', agentDisplayName: 'critic-pr2' },
   }, state, cb);
 
+  // Trailing non-counting events after completion must not repopulate state.activeSubagents.
+  processCopilotJsonlEvent({
+    type: 'assistant.message_delta',
+    agentId: 'critic-1',
+    data: { deltaContent: 'trailing text' },
+  }, state, cb);
+  processCopilotJsonlEvent({
+    type: 'tool.execution_complete',
+    agentId: 'critic-1',
+    data: { toolCallId: 'c5', success: true },
+  }, state, cb);
+  assert.equal(state.activeSubagents.has('critic-1'), false, 'trailing subagent events must not repopulate activeSubagents');
+
   assert.equal(tools[0].label, '子代理启动：critic-pr2');
-  assert.match(tools[1].label, /^子代理 critic-pr2：正在调用 view.*（第 1 步）$/);
-  assert.match(tools[2].label, /^子代理 critic-pr2：正在调用 powershell：Run pytest（第 4 步）$/);
-  assert.equal(tools[3].label, '子代理 critic-pr2：复核测试覆盖率（第 4 步）');
+  assert.match(tools[1].label.slice(0, 160), /^子代理 critic-pr2（第 1 步）：正在调用 view：/, 'step badge must survive 160-char wire truncation');
+  assert.equal(tools[2].label, '子代理 critic-pr2（第 4 步）：正在调用 powershell：Run pytest');
+  assert.equal(tools[3].label, '子代理 critic-pr2（第 4 步）：复核测试覆盖率');
   assert.equal(tools[4].label, '子代理完成：critic-pr2（共 4 步）');
   assert.ok(tools.every((entry) => entry.lifecycle === undefined), 'subagent hints must never emit root ToolTrace lifecycle');
 });

@@ -372,9 +372,10 @@ profile allowlist. A merged commit is not proof that a live host has upgraded.
 - **Copilot CLI / SDK (`adapters/copilot-worker/src/runner.mjs`)**: Streams nested
   subagent events (`subagent.started`/`completed`/`failed` and `agentId`-scoped
   `tool.execution_start` / `assistant.intent`). The runner counts non-lifecycle
-  subagent tool starts per `agentId` across throttle windows and appends
-  `（第 N 步）` / `（共 N 步）` to display-only `turn.tool` hints without inflating
-  root `ToolTrace` step counts.
+  subagent tool starts per `agentId` across throttle windows and includes
+  `（第 N 步）` immediately after the subagent label (and `（共 N 步）` on
+  completion/failure) so step counts survive the 160-character wire summary limit
+  without inflating root `ToolTrace` step counts.
 - **DSH Desktop**: Upstream DSH Cordis isolates subagents into separate
   `origin: 'subagent'` sessions and does not stream nested subagent tool events
   into the parent turn. Both adapters share the Web UI running-tool silence
