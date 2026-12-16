@@ -32,6 +32,7 @@ const EVENT_TYPES = Object.freeze({
   SUPER_MASTER_ASK: 'super_master.ask',
   SUPER_MASTER_BOUND_ASK: 'super_master.ask_bound',
   SUPER_MASTER_BOUNDED_ASK: 'super_master.ask_bounded',
+  SUPER_MASTER_HANDOVER_BRIEF: 'super_master.handover_brief',
   SUPER_MASTER_RUN: 'super_master.run',
   GAME_TURN: 'game.turn',
   PEER_MESSAGE: 'peer.message',

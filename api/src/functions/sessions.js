@@ -172,6 +172,7 @@ const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
+const { selectPhaseHandover } = require('../lib/superMasterHandover');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
@@ -3272,11 +3273,13 @@ async function submitDirectTurn({
   const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
   const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
+  const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
+  const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
   const handover = isSuperMasterTurn
-    ? await prepareSuperMasterHandover(store, session, member, nodeMap, history) : '';
+    ? await prepareSuperMasterHandover(store, session, member, nodeMap, history, { phase: handoverPhase }) : '';
   const superMasterSteerParentTurnId = options.superMasterSteerParentTurnId;
   const recordDelivery = (preparationOwner) => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode,
-    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner });
+    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner, handoverPhase });
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -3297,6 +3300,7 @@ async function submitDirectTurn({
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
+        ...(handoverPhase ? { handoverPhase } : {}),
         ...superMasterRunnerPayload(session),
         ...(isInteractiveSuperMasterSession(session)
           ? {

@@ -968,6 +968,7 @@ function normalizeReplyToMeta(raw) {
 }
 
 async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
+  const { boundHandoverText, HANDOVER_BYTES } = require('./superMasterHandover');
   const force = Boolean(options && options.force === true);
   const carryQueue = options?.carryQueue === true;
   const sanitizeCarriedTurns = typeof options?.sanitizeCarriedTurns === 'function' ? options.sanitizeCarriedTurns : null;
@@ -996,7 +997,8 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
     return {
       patch: {
         rolloverTargetId: targetId,
-        rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        rolloverSummary: boundHandoverText(handoverSummary, HANDOVER_BYTES),
+        rolloverRecentOffset: options.handoverRecentOffset ?? null,
         ...(force ? {
           rolloverForce: true,
           rolloverCarriedTurns: boundCarried,
@@ -1031,6 +1033,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
     session = await store.createSession({
       ...config, sessionId: targetId, isSuperMaster: true, sessionRole: 'super_master',
       previousSessionId: previous.sessionId, handoverSummary: previous.rolloverSummary || handoverSummary,
+      handoverRecentOffset: previous.rolloverRecentOffset,
       ...(effectiveCarried.length > 0 ? { queuedTurns: effectiveCarried } : {}),
       ifNotExists: true,
     });
@@ -1043,9 +1046,19 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
   }
   const archived = await store.updateSession(sessionId, {
     archivedAt: previous.archivedAt || new Date().toISOString(), nextSessionId: targetId,
-    rolloverSummary: '', rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
+    rolloverSummary: '', rolloverRecentOffset: null, rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
   });
   return { session, previousSession: archived, ...(retiredState ? { retiredState } : {}) };
+}
+
+function buildStoredHandover(previousSessionId, summary, recentOffset) {
+  const { boundHandoverText, HANDOVER_BYTES, pendingBrief } = require('./superMasterHandover');
+  const handoverSummary = boundHandoverText(summary, HANDOVER_BYTES);
+  return {
+    handoverSummary,
+    ...(sanitizeId(previousSessionId) && Number.isSafeInteger(recentOffset) && recentOffset > 0 && recentOffset < handoverSummary.length
+      ? { handoverRecentOffset: recentOffset, handoverBrief: pendingBrief(sanitizeId(previousSessionId)) } : {}),
+  };
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
@@ -1437,6 +1450,7 @@ class MemoryStore {
     preferredModel = '',
     previousSessionId = '',
     handoverSummary = '',
+    handoverRecentOffset = null,
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
@@ -1474,7 +1488,7 @@ class MemoryStore {
         activeRunner: { hostId, runnerEpoch: 1 },
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
-        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
         sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
         ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
@@ -3365,6 +3379,7 @@ class AzureStorageStore {
     preferredModel = '',
     previousSessionId = '',
     handoverSummary = '',
+    handoverRecentOffset = null,
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
@@ -3402,7 +3417,7 @@ class AzureStorageStore {
         activeRunner: { hostId, runnerEpoch: 1 },
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
-        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
         sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
         ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',

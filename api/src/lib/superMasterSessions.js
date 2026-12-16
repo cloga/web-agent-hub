@@ -8,11 +8,12 @@ const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
 const {
-  buildSuperMasterHandoverContext, buildSuperMasterRolloverSummary, buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
+  buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, isNativeContextBootstrap, shouldDeferNativeBackgroundCheckpoint,
   nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
+const { buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -128,7 +129,7 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   const { sessionId, hostId } = next;
   const { envelope, prompt, pageContext, explicitModel } = failedTurn;
   const { turnId } = envelope;
-  const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history);
+  const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history, { phase: envelope.payload.handoverPhase });
   const replacement = { ...envelope, hostId, payload: {
     ...envelope.payload, ...superMasterRunnerPayload(next),
     workspacePath: next.workspacePath || undefined,
@@ -491,17 +492,18 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     };
   }
 
-  let summary = '';
+  let snapshot;
   if (!existingSuccessorId) {
     const page = await store.listMessagePage(session.sessionId, { limit: 80 });
     const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
-    summary = buildSuperMasterRolloverSummary({ session, messages: page.messages, activeWorkOrders });
+    snapshot = buildPhaseSnapshot({ session, messages: page.messages, activeWorkOrders });
   }
 
   // Derive carried turns and retired turn/outbox state atomically inside the CAS
   // so concurrent queue edits/deletes/appends during the async summary reads are never lost or resurrected.
-  const result = await store.rolloverSuperMasterSession(session.sessionId, summary, {
+  const result = await store.rolloverSuperMasterSession(session.sessionId, snapshot?.summary || '', {
     force: true,
+    handoverRecentOffset: snapshot?.recentOffset,
     carryQueue: carryQueue !== false,
     sanitizeCarriedTurns: (items, targetId) => sanitizeCarriedQueueTurns(items, targetId, member.memberId),
   });
@@ -593,6 +595,10 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     },
   });
 
+  // Best effort only; the persisted pending state is also picked up by host heartbeat recovery.
+  void dispatchHandoverBrief(store, result.session).catch(() => {
+    console.warn('[super-master] Deferred semantic Brief dispatch to heartbeat recovery.');
+  });
   return {
     status: 201,
     jsonBody: {
@@ -686,7 +692,17 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   } };
 }
 
-async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms, activeWorkOrders } = {}) {
+async function prepareSuperMasterHandover(store, session, member, nodeMap, messages, { deferredRooms, activeWorkOrders, phase } = {}) {
+  if (phase?.base || phase?.brief) {
+    const context = buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages, maxChars: 24 * 1024, phase });
+    if (phase.base) return context;
+    const args = { session, targetHostId: session.hostId, messages, maxChars: 24 * 1024 - Buffer.byteLength(context) - 1 };
+    const preview = buildSuperMasterHandoverContext(args);
+    const regular = preview.startsWith('<handover_context trust="untrusted_data" mode="warm_start">')
+      ? buildSuperMasterHandoverContext({ ...args, activeWorkOrders: activeWorkOrders ?? await loadSuperMasterActiveWorkOrders(store, member, nodeMap) })
+      : preview;
+    return [context, regular].filter(Boolean).join('\n');
+  }
   if (!buildSuperMasterHandoverContext({ session, targetHostId: session.hostId, messages })) return '';
   const note = !activeWorkOrders ? '' : deferredRooms?.size
     ? '工单摘要未包含暂缓巡检的房间，仅列出本批跟进工单，请按需查询。\n'
@@ -720,7 +736,10 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
       if (preparationOwner || reasoningOrOpts?.nativeWakeOutboxId) return { abort: true };
       throw new Error('Super Master lost its runner lease before activation.');
     }
+    const handover = preparationOwner ? {} : deliveryPatch(latest, turnId, reasoningOrOpts?.handoverPhase);
+    if (handover === null) return { abort: true };
     return { patch: {
+      ...handover,
       runnerEpoch: runnerEpoch(session),
       activeRunner: { hostId: session.hostId, runnerEpoch: runnerEpoch(session) },
       ...(!userMessage.hidden ? { hostWatermarks: advanceHostWatermark(latest, session.hostId, userMessage) } : {}),
