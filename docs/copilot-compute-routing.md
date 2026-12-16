@@ -14,7 +14,7 @@ On an SDK worker, the operator can set `COPILOT_WORKER_COMPUTE_PROFILES_JSON` to
     "grants": [
       {
         "memberId": "member-1",
-        "workspace": "C:\\hub\\workspaces\\api",
+        "workspace": "/srv/hub/workspaces/api",
         "repo": "example/api",
         "allowAttachments": false,
         "allowSuperMaster": true
