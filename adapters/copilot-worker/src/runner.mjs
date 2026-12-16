@@ -1304,8 +1304,10 @@ export function createCopilotRunner({
     logger,
   });
 
-  const taskEnvironment = ({ azureConfigDir, githubConfigDir }) => {
-    let env = azureConfigDir ? azureChildEnvironment(azureConfigDir) : { ...process.env };
+  const taskEnvironment = ({ azureConfigDir, azureSubscriptionId, githubConfigDir }) => {
+    let env = azureConfigDir
+      ? azureChildEnvironment(azureConfigDir, process.env, { subscriptionId: azureSubscriptionId })
+      : { ...process.env };
     if (githubConfigDir) {
       const engineToken = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'].map((name) =>
         env[Object.keys(env).find((key) => key.toUpperCase() === name)]).find(Boolean);
@@ -1327,6 +1329,7 @@ export function createCopilotRunner({
     model,
     workspaceDir,
     azureConfigDir,
+    azureSubscriptionId,
     githubConfigDir,
     signal,
     onDelta,
@@ -1339,7 +1342,7 @@ export function createCopilotRunner({
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
-      ? taskEnvironment({ azureConfigDir, githubConfigDir })
+      ? taskEnvironment({ azureConfigDir, azureSubscriptionId, githubConfigDir })
       : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,
@@ -1659,6 +1662,7 @@ export function createCopilotRunner({
     localEditPolicy = '',
     workspaceDir,
     azureConfigDir,
+    azureSubscriptionId,
     githubConfigDir,
     signal,
     onDelta,
@@ -1698,7 +1702,7 @@ export function createCopilotRunner({
     }
 
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
-      ? taskEnvironment({ azureConfigDir, githubConfigDir })
+      ? taskEnvironment({ azureConfigDir, azureSubscriptionId, githubConfigDir })
       : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,

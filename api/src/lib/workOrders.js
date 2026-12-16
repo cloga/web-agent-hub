@@ -739,6 +739,7 @@ function dependencyKeys(dependencies = []) {
 function computeDispatchKey({
   roomId = '',
   projectRepo = '',
+  azureOverride = null,
   deliveryContract = null,
   dependsOn = [],
   querySourceTurn = '',
@@ -772,6 +773,7 @@ function computeDispatchKey({
     targetHostIds: normalizedTargets,
     executionMode: String(executionMode || ''),
     taskType: String(taskType || ''),
+    ...(azureOverride ? { azureOverride } : {}),
   };
   const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
   if (!projectRepo && !deliveryContract && !dependsOn.length) return { key: hash(payload), explicit: false };

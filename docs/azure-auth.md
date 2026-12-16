@@ -16,17 +16,29 @@ anything that requires command execution.
 Owners can replace repository bindings with `PUT /api/azure/bindings`:
 
 ```json
-{"bindings":{"owner/repo":{"profileId":"team","subscriptionId":"11111111-2222-3333-4444-555555555555","label":"Team"}}}
+{"bindings":{"owner/*":{"profileId":"team"},"owner/repo":{"profileId":"deploy","subscriptionId":"11111111-2222-3333-4444-555555555555"}}}
 ```
 
-Repository names are normalized to lowercase. Optional subscription and tenant IDs
+Repository names are normalized to lowercase. Exact `owner/repo` bindings take
+precedence over `owner/*`. Optional subscription and tenant IDs
 must be UUIDs. Named profiles match `^[a-z0-9][a-z0-9_-]{0,31}$` and resolve to
 `~/.web-agent-hub/azure-profiles/<profileId>`. `default` resolves to `~/.azure`,
 ignoring inherited `AZURE_CONFIG_DIR`. Symlink/junction profile paths are rejected.
 Owners manage profiles from Settings → Agent nodes → Azure CLI. Device Code login
 creates a named profile without touching native `~/.azure`; `default` is read-only
 for remote management. Login, subscription changes and logout of `default` are
-rejected by both the API and host. Existing Phase 1 task-routing behavior is unchanged.
+rejected by both the API and host.
+
+Use **会话档位** on the host's Azure settings card to choose a profile for an editable
+direct session. Owners can also pass `azureProfileId` and optional `azureSubscriptionId`
+to `POST /api/sessions`, `PATCH /api/sessions/{sessionId}`, or a new work-order
+dispatch (`POST /api/sessions/{sessionId}/work-orders` / `dispatch_task`).
+Use `azureProfileId: null` to restore repository routing. An explicit work-order
+selection overrides the source session selection; either selection replaces the
+entire repository binding, so a previous account's tenant or subscription does not
+carry over. Already dispatched turns are unchanged, and execution sessions retain
+the selection on work-order retry. These settings are independent of GitHub and
+Copilot profile selection.
 
 ## Remote operations
 
@@ -63,6 +75,11 @@ only to authenticated `POST /api/hosts/azure/auth-status`, checked against opera
 host, profile and initiating Owner. No raw CLI output or token material is persisted
 or returned. Polling, not a public status broadcast, is authoritative. OAuth/MFA must
 be completed by the human in Microsoft's page; conditional-access denial is not bypassed.
+After a successful login, subscription switch or logout, the Hub notifies online,
+Owner-accessible hosts in the same `machineGroupId`. Each sibling validates the
+notification, probes its own profile directory, and publishes a fresh heartbeat
+without another login. The settings view reconciles those heartbeats; a missed
+notification falls back to the regular cached probe.
 
 The shared bridge serves both adapters, reads a TTL-cached snapshot without blocking
 heartbeats, and probes only `az account list --output json` with a short timeout.
@@ -71,9 +88,14 @@ and 10 subscriptions per profile. No tokens or credential files are uploaded.
 
 Owner repository mappings attach `azureContext` to session/work-order dispatch.
 Hosts revalidate bound turn context against the authenticated durable turn before
-execution. Copilot ACP, CLI and SDK children receive an isolated `AZURE_CONFIG_DIR`;
-the parent environment and default subscription are not modified.
-DSH Cordis has no verified per-turn child-environment seam: it receives explicit
-per-command profile/subscription instructions instead. This fallback is guidance,
-not a security sandbox. Both adapters instruct the agent never to use `az account set`
-or print credential material.
+execution. Copilot ACP, CLI and SDK children and DSH Desktop's local `bash`/`pwsh`
+tool children receive `AZURE_CONFIG_DIR`, broker disabled, and the v2 login selector
+disabled. The environment also carries the selected `AZURE_SUBSCRIPTION_ID` for
+tools that read it; Azure CLI itself still needs `--subscription` where supported.
+Neither the parent environment nor the default subscription is modified. DSH
+isolates the environment at `ShellExecutor.resolve`, after associating a tool call
+with the admitted Hub prompt. Persistent terminals, delegated remote shells, and
+older DSH compositions without `ctx.shell.resolve` are not covered by that seam.
+Use local shell tools; older compositions receive explicit per-command scoping
+instructions. Neither approach is a security sandbox. Both adapters instruct the
+agent never to use `az account set` or print credential material.

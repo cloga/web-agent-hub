@@ -122,6 +122,48 @@ test('Phase 2 rejects offline hosts, invalid IDs and every native-profile mutati
   assert.equal((await handlers.handleAzureLogin(request({ profileId: 'team' }, 'owner', { hostId: 'pc' }))).status, 409);
 });
 
+test('Azure changes notify only fresh same-machine siblings, which authenticate the re-probe', async (t) => {
+  const store = setup(), deliveries = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    deliveries.push(JSON.parse(init.body));
+    return { ok: true, status: 202 };
+  });
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
+  t.after(() => delete process.env.WEB_PUBSUB_CONNECTION_STRING);
+  const group = `mg_${'a'.repeat(32)}`;
+  for (const [hostId, machineGroupId] of [['pc', group], ['other', group], ['disabled', group], ['offline', group], ['remote', `mg_${'b'.repeat(32)}`]]) {
+    await store.upsertHost({ hostId, machineGroupId });
+  }
+  await store.saveAgentNode({ agentId: 'disabled', enabled: false });
+  store.hosts.get('offline').lastSeenAt = '2020-01-01T00:00:00Z';
+  for (const action of ['login', 'set-subscription', 'logout', 'refresh']) {
+    const start = action === 'login' ? handlers.handleAzureLogin : handlers.handleAzureAction;
+    const profileId = action === 'refresh' ? 'default' : 'team';
+    const started = await start(request({ profileId, action, subscriptionId: UUID }, 'owner', { hostId: 'pc' }));
+    assert.equal(started.status, 202);
+    const { operationId } = started.jsonBody;
+    const claim = (hostId, type) => handlers.handleValidateAzureCommand({ ...hostRequest({}, hostId),
+      url: `https://hub/api/hosts/azure/command?operationId=${operationId}&profileId=${profileId}&type=${type}` });
+    const command = deliveries.at(-1);
+    assert.equal((await claim('other', 'azure.auth_refresh')).status, 404, 'not authorized before completion');
+    assert.equal((await claim('pc', command.type)).status, 200);
+    const status = hostRequest({ operationId, profileId, status: 'succeeded', profile: { ...summary().profiles[0], profileId } });
+    const before = deliveries.length;
+    assert.equal((await handlers.handleAzureAuthStatus(status)).status, 200);
+    assert.equal((await handlers.handleAzureAuthStatus(status)).status, 200);
+    if (action === 'refresh') {
+      assert.equal(deliveries.length, before, 'a probe does not cascade');
+      continue;
+    }
+    assert.equal(deliveries.length, before + 1, 'completion fanout is not repeated by a duplicate receipt');
+    assert.deepEqual(deliveries.at(-1).payload, { operationId, profileId });
+    assert.equal(deliveries.at(-1).hostId, 'other');
+    assert.equal(deliveries.at(-1).type, 'azure.auth_refresh');
+    assert.equal((await claim('pc', 'azure.auth_refresh')).status, 404);
+    assert.equal((await claim('other', 'azure.auth_refresh')).status, 200);
+  }
+});
+
 test('durable Azure operation slots and concurrent ETag claims agree across storage instances', async () => {
   setup();
   const rows = new Map();
@@ -219,6 +261,41 @@ test('Azure client selections cannot override bindings or impersonate another ow
     });
     assert.equal(forbidden.payload.azureContext, undefined);
   }
+});
+
+test('exact Azure bindings win over owner wildcards; an Owner can switch or clear a direct-session override', async () => {
+  const store = setup();
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli',
+    workspaceTree: [{ workspaceId: 'ws', path: 'C:\\repo', git: { repo: 'example-org/repo' }, sessions: [{ sessionId: 'native-watch' }] }] });
+  const config = await handlers.handlePutAzureBindings(request({ bindings: {
+    'Example-Org/*': { profileId: 'wild', accessToken: 'SECRET' },
+    'example-org/repo': { profileId: 'exact', tenantId: UUID, subscriptionId: UUID },
+  } }));
+  assert.equal(config.status, 200);
+  assert.doesNotMatch(JSON.stringify(config), /SECRET|accessToken/);
+  assert.deepEqual(azure.resolveAzureBindingForRepo(config.jsonBody, 'example-org/second'), { profileId: 'wild' });
+  assert.equal(azure.resolveAzureBindingForRepo(config.jsonBody, 'other-org/repo'), null);
+  assert.equal(azure.resolveAzureBindingForRepo(config.jsonBody, 'example-org/*'), null, 'wildcard is not a target repo');
+  for (const key of ['*/repo', 'example-org/re*', 'example-org/..']) {
+    assert.throws(() => azure.sanitizeAzureConfig({ bindings: { [key]: { profileId: 'wild' } } }), /Invalid Azure/);
+  }
+  const { jsonBody: { session } } = await handleCreateSession(request({ hostId: 'pc', workspaceId: 'ws', azureProfileId: 'personal' }));
+  const turn = async () => (await prepareAzureEnvelope(store, 'pc', {
+    type: 'turn.start', sessionId: session.sessionId, payload: { azureSubscriptionId: UUID },
+  })).payload;
+  assert.deepEqual(await turn(), { azureContext: { profileId: 'personal' } });
+  const patch = (body, member = 'owner', sessionId = session.sessionId) => handleUpdateSession(request(body, member, { sessionId }));
+  assert.equal((await patch({ azureProfileId: 'default' }, 'family')).status, 403);
+  assert.equal((await patch({ azureProfileId: '../native' })).status, 400);
+  assert.equal((await patch({ azureSubscriptionId: UUID })).status, 400);
+  assert.equal((await patch({ azureProfileId: 'team', azureSubscriptionId: UUID })).status, 200);
+  assert.deepEqual((await turn()).azureContext, { profileId: 'team', subscriptionId: UUID });
+  const watch = await store.createSession({ memberId: 'owner', hostId: 'pc', dshSessionId: 'native-watch' });
+  assert.equal((await patch({ azureProfileId: 'team' }, 'owner', watch.sessionId)).status, 403);
+  const listed = await handlers.handleListAzureSessions(request({}, 'owner', { hostId: 'pc' }));
+  assert.deepEqual(listed.jsonBody.sessions.map(({ sessionId, azureProfileId }) => [sessionId, azureProfileId]), [[session.sessionId, 'team']]);
+  assert.equal((await patch({ azureProfileId: null })).status, 200);
+  assert.deepEqual((await turn()).azureContext, { profileId: 'exact', tenantId: UUID, subscriptionId: UUID });
 });
 
 test('Azure strict profiles, credential-free allowlist and owner-only heartbeat visibility', async () => {
@@ -406,9 +483,10 @@ test('Azure table heartbeat persistence sanitizes inventory and preserves it whe
   assert.deepEqual(next.azureAuth, saved.azureAuth);
 });
 
-test('Azure work-order dispatch and retry freeze bound profiles on both adapter types', async () => {
+test('Azure work-order dispatch and retry freeze resolved profiles on both adapter types', async () => {
   for (const adapterType of ['dsh', 'copilot-cli']) {
-    const expected = 'bound';
+    const override = adapterType === 'copilot-cli' ? { azureProfileId: 'task', azureSubscriptionId: UUID } : {};
+    const expected = override.azureProfileId ? { profileId: 'task', subscriptionId: UUID } : { profileId: 'bound' };
     const store = setup();
     await store.saveAgentNode({ agentId: 'pc', adapterType, allowedMembers: ['*'] });
     await store.upsertHost({
@@ -421,18 +499,19 @@ test('Azure work-order dispatch and retry freeze bound profiles on both adapter 
     });
     const result = await handleCreateWorkOrder(request({
       title: 'Deployment', prompt: 'Check deployment', targetHostId: 'pc', executionMode: 'hitl',
+      ...override,
     }, 'owner', { sessionId: room.sessionId }));
     assert.equal(result.status, 201, JSON.stringify(result.jsonBody));
     const work = result.jsonBody.workOrder;
     const child = await store.getSession(work.nodes.pc.execSessionId);
-    assert.deepEqual(child.azureContext, { profileId: expected });
+    assert.deepEqual(child.azureContext, expected);
     assert.equal(work.configSnapshot.azureProfileId, undefined);
     let pending = await store.listPendingTurns('pc');
-    assert.equal(pending[0].envelope.payload.azureContext.profileId, expected);
+    assert.deepEqual(pending[0].envelope.payload.azureContext, expected);
     const event = await prepareAzureEnvelope(store, 'pc', {
       type: 'room.work_order', sessionId: room.sessionId, payload: { workOrder: work },
     });
-    assert.equal(event.payload.azureContext.profileId, expected);
+    assert.deepEqual(event.payload.azureContext, expected);
     await store.mutateWorkOrder(room.sessionId, work.workOrderId, (latest) => ({
       patch: { status: 'failed', nodes: { ...latest.nodes, pc: { ...latest.nodes.pc, status: 'failed', execSessionId: '' } } },
     }));
@@ -441,7 +520,7 @@ test('Azure work-order dispatch and retry freeze bound profiles on both adapter 
     const retry = await handleRetryWorkOrder(request({}, 'owner', { sessionId: room.sessionId, workOrderId: work.workOrderId }));
     assert.equal(retry.status, 202);
     pending = await store.listPendingTurns('pc');
-    assert.ok(pending.every((item) => item.envelope.payload.azureContext.profileId === expected));
+    for (const item of pending) assert.deepEqual(item.envelope.payload.azureContext, expected);
   }
 });
 

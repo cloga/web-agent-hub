@@ -6,6 +6,7 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
     const uuid = '11111111-2222-3333-4444-555555555555';
     const root = document.getElementById('azure-auth-panel');
     let owner = true, status = 'pending', phase, bindings = {}, calls = [], operation, overrides, read, cancel, ttl = 600000;
+    const editable = { sessionId: 'hub-session', title: 'Deployment session', azureProfileId: null, azureSubscriptionId: null };
     const hosts = ['dsh', 'copilot-cli'].map((adapterType) => ({
       hostId: adapterType, displayName: adapterType, online: true,
       azureAuth: { cliAvailable: true, checkedAt: '2026-12-12T00:00:00Z', profiles: [
@@ -20,6 +21,11 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       calls.push({ path, body: options.body && JSON.parse(options.body) });
       if (path === '/api/azure/config') return { hosts, bindings };
       if (path === '/api/azure/bindings') { bindings = JSON.parse(options.body).bindings; return { bindings }; }
+      if (path === '/api/azure/hosts/dsh/sessions') return { sessions: [{ ...editable }] };
+      if (path === '/api/sessions/hub-session' && options.method === 'PATCH') {
+        Object.assign(editable, JSON.parse(options.body));
+        return { session: { ...editable } };
+      }
       if (path.endsWith('/cancel')) return cancel ? cancel() : { operationId: uuid, cancelRequested: true };
       if (path.includes('/operations/')) {
         const reply = { ...operation, status, phase, verificationUri: 'https://microsoft.com/devicelogin', userCode: 'ABCD12345',
@@ -215,16 +221,46 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
     status = 'cancelled';
     await panel.poll();
     panel.dialog.close();
-    panel.repo.value = 'owner/repo';
+    panel.repo.value = 'Owner/*';
     panel.bindingProfile.value = 'team';
-    await panel.saveBindings({ 'owner/repo': { profileId: 'team', subscriptionId: uuid } });
+    panel.bindingSubscription.value = uuid;
+    panel.bindingForm.requestSubmit();
+    await Promise.resolve();
+    check(bindings['owner/*']?.profileId === 'team', 'wildcard pattern can be saved through the form');
     root.querySelector('.azure-binding button').click();
-    check(panel.bindingProfile.value === 'team' && panel.bindingSubscription.value === uuid, 'binding editable');
+    check(panel.repo.value === 'owner/*' && panel.bindingProfile.value === 'team'
+      && panel.bindingSubscription.value === uuid, 'wildcard binding editable');
     await panel.saveBindings({});
     check(!root.querySelector('.azure-binding'), 'binding deletion');
+    await panel.openSessionProfiles(hosts[0]);
+    check(panel.sessionDialog.open && panel.sessionSelect.value === editable.sessionId && !panel.sessionProfile.value,
+      'host picker lists editable sessions and defaults to repository routing');
+    check(panel.sessionDialog.scrollWidth <= panel.sessionDialog.clientWidth + 1, 'profile picker has no horizontal overflow');
+    const sessionForm = panel.sessionSave.form;
+    panel.sessionProfile.value = 'team';
+    panel.sessionProfile.dispatchEvent(new Event('change'));
+    panel.sessionSubscription.value = uuid;
+    sessionForm.requestSubmit();
+    await Promise.resolve();
+    check(editable.azureProfileId === 'team' && editable.azureSubscriptionId === uuid, 'selection changes only the chosen session');
+    panel.sessionProfile.value = '';
+    panel.sessionProfile.dispatchEvent(new Event('change'));
+    sessionForm.requestSubmit();
+    await Promise.resolve();
+    check(editable.azureProfileId === null && editable.azureSubscriptionId === null, 'clear restores repository routing');
+    panel.sessionDialog.close();
+    hosts[0].machineGroupId = hosts[1].machineGroupId = 'shared-machine';
+    await panel.load();
     status = 'succeeded';
     await panel.begin('dsh', 'new-team', 'login');
     check(panel.hostList.textContent.includes('new@example.com') && !panel.code.textContent, 'successful login refreshes profiles before heartbeat propagation');
+    hosts[1].azureAuth = { ...hosts[1].azureAuth, checkedAt: '2026-12-12T00:00:10Z',
+      profiles: [...hosts[1].azureAuth.profiles, { profileId: 'new-team', user: 'sibling@example.com', status: 'authenticated' }] };
+    const syncDeadline = Date.now() + 3000;
+    while (!panel.hostList.textContent.includes('sibling@example.com') && Date.now() < syncDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    check(panel.hostList.textContent.includes('sibling@example.com'), 'open settings reflect the sibling heartbeat without a second login');
     status = 'pending';
     window.azureUiFixture = { panel, setOwner: (value) => { owner = value; }, calls, layout, hidden,
       setState: (value, hint) => { status = value; phase = hint; } };
@@ -269,10 +305,11 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       throw new Error('Owner revocation must erase metadata, stop polling and prevent API calls');
     }
     panel.dialog.remove();
+    panel.sessionDialog.remove();
     panel.root.textContent = '';
     document.getElementById('admin-modal').classList.add('hidden');
     document.documentElement.dataset.theme = 'business';
     delete window.azureUiFixture;
   })()`);
-  console.log(`[verify-web-mobile] Azure ${viewport}px: 3 themes, both adapters, offline/default guards, visibility/focus, polling recovery, expiry, cancellation and binding CRUD verified.`);
+  console.log(`[verify-web-mobile] Azure ${viewport}px: 3 themes, both adapters, offline/default guards, polling, wildcards, session overrides and sibling convergence verified.`);
 }

@@ -52,6 +52,7 @@ const EVENT_TYPES = Object.freeze({
   AZURE_AUTH_START: 'azure.auth_start',
   AZURE_AUTH_CANCEL: 'azure.auth_cancel',
   AZURE_AUTH_ACTION: 'azure.auth_action',
+  AZURE_AUTH_REFRESH: 'azure.auth_refresh',
   GITHUB_AUTH_START: 'github.auth_start',
   GITHUB_AUTH_CANCEL: 'github.auth_cancel',
   GITHUB_AUTH_ACTION: 'github.auth_action',

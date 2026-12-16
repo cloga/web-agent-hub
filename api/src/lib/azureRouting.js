@@ -22,6 +22,8 @@ async function contextForSession(store, session, hostId, payload = {}, visited =
   }
   // Only execution sessions freeze resolved bindings; ordinary sessions resolve each new dispatch.
   if (session.workOrderId) return cleanContext(session.azureContext);
+  const override = cleanContext({ profileId: session.azureProfileId, subscriptionId: session.azureSubscriptionId });
+  if (override) return override;
   const parentId = session.workOrderRoomId || session.sourceSessionId;
   let parent = null;
   if (parentId && parentId !== session.sessionId) {
@@ -39,17 +41,14 @@ async function contextForSession(store, session, hostId, payload = {}, visited =
   const project = session.projectRepo || (parent && parent.projectRepo);
   const repo = normalizeRepo((workspace && workspace.git && workspace.git.repo) || '')
     || normalizeRepo(typeof project === 'string' ? project : project && project.repo);
-  if (!repo) return parent ? contextForSession(store, parent, parent.hostId, {}, visited) : null;
+  if (!repo) return parent ? contextForSession(store, { ...parent, azureProfileId: null }, parent.hostId, {}, visited) : null;
   const config = await store.getAzureConfig(member.memberId);
   return resolveAzureBindingForRepo(config, repo);
 }
 async function initializeSessionAzureContext(store, session) {
   const context = await contextForSession(store, session, session.hostId);
   if (context) session.azureContext = context;
-  else {
-    delete session.azureContext;
-    delete session.azureProfileId;
-  }
+  else delete session.azureContext;
   return session;
 }
 async function prepareAzureEnvelope(store, hostId, envelope) {
@@ -59,6 +58,7 @@ async function prepareAzureEnvelope(store, hostId, envelope) {
   const payload = { ...(envelope.payload || {}) };
   delete payload.azureContext;
   delete payload.azureProfileId;
+  delete payload.azureSubscriptionId;
   const sessionId = envelope.sessionId || payload.sessionId;
   const session = sessionId ? await store.getSession(sessionId) : null;
   // Re-check the actual actor as well as the persisted session owner, including dispatch/resume.
@@ -100,6 +100,7 @@ async function authorizeStoredAzureEnvelope(store, envelope) {
   const context = cleanContext(payload.azureContext);
   delete payload.azureContext;
   delete payload.azureProfileId;
+  delete payload.azureSubscriptionId;
   const session = envelope.sessionId ? await store.getSession(envelope.sessionId) : null;
   const owner = session && findMemberById(session.memberId);
   const actorId = payload.member && payload.member.memberId;

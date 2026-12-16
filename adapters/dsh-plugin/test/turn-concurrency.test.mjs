@@ -388,7 +388,7 @@ test('both adapters report objective heartbeat counters without an artificial li
   }
 });
 
-function interactiveRunner(adapterType, started, onCancel = () => assert.fail('Budget must not cancel the DSH agent')) {
+function interactiveRunner(adapterType, started, onCancel = () => assert.fail('Budget must not cancel the DSH agent'), shell) {
   if (adapterType === 'copilot-cli') {
     return createCopilotRunner({
       engine: 'sdk', copilotBin: 'copilot', sessionMapPath: '', skillDirectories: [],
@@ -468,6 +468,13 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
         hasTool: (name) => registry.has(name),
         tool: (name) => registry.get(name).execute,
         deny: (name, args) => [...guards].map((guard) => guard({ name, agent, arguments: args })).find(Boolean),
+        async resolveShell(name, request, caller = agent) {
+          const hooks = [...(listeners.get('tools/execute') || [])];
+          const next = () => hooks.length
+            ? hooks.shift()({ name, agent: caller }, next)
+            : Promise.resolve().then(() => shell.resolve(request));
+          return next();
+        },
         async boundary(name = 'view', args = {}, code) {
           const exec = { name, agent, callId: 'native-tool', arguments: args };
           const result = code ? { isError: true, error: { info: { code } } } : { isError: false };
@@ -503,6 +510,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
     cancel: onCancel,
   };
   return createCordisRunner({
+    shell,
     on(name, listener) {
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name).add(listener);
@@ -511,6 +519,48 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
     agents: { get: () => agent },
   });
 }
+
+test('DSH binds child env to the admitted local shell call, not the agent or shared shell service', async (t) => {
+  const shell = { resolve: (request) => request };
+  const original = shell.resolve;
+  const turns = [];
+  const runners = ['one', 'two'].map(() => interactiveRunner('dsh', (turn) => turns.push(turn), undefined, shell));
+  assert.ok(runners.every((runner) => runner.azureEnvironmentScoped));
+  t.after(() => Promise.all(runners.map((runner) => runner.dispose())));
+  const running = runners.map((runner, index) => runner.runTurn({
+    sessionId: `hub-${index}`, turnId: `turn-${index}`, executionMode: 'autopilot', prompt: 'Run Azure command',
+    azureConfigDir: `profile-${index}`, azureSubscriptionId: index ? '22222222-2222-3333-4444-555555555555' : undefined,
+    signal: new AbortController().signal, onDelta() {}, onTool() {},
+  }));
+  await until(() => turns.length === 2);
+  const request = Object.freeze({ env: Object.freeze({ GH_CONFIG_DIR: 'git', COPILOT_HOME: 'copilot' }),
+    command: 'az account show', sandboxPolicy: { mode: 'workspace-write' } });
+  assert.equal(await turns[0].resolveShell('pwsh', request), request, 'an unadmitted turn cannot scope a desktop call');
+  turns.forEach((turn) => turn.admit());
+  const [first, second, unrelated, persistent] = await Promise.all([
+    turns[0].resolveShell('pwsh', request), turns[1].resolveShell('bash', request),
+    turns[0].resolveShell('pwsh', request, {}), turns[0].resolveShell('pwsh_persistent', request),
+  ]);
+  assert.deepEqual([first.env.AZURE_CONFIG_DIR, second.env.AZURE_CONFIG_DIR].sort(), ['profile-0', 'profile-1']);
+  const configured = [first, second].find((item) => item.env.AZURE_CONFIG_DIR === 'profile-1');
+  assert.equal(configured.env.AZURE_SUBSCRIPTION_ID, '22222222-2222-3333-4444-555555555555');
+  for (const item of [first, second]) {
+    assert.equal(item.env.AZURE_CORE_ENABLE_BROKER_ON_WINDOWS, 'false');
+    assert.equal(item.env.AZURE_CORE_LOGIN_EXPERIENCE_V2, 'off');
+    assert.equal(item.env.GH_CONFIG_DIR, 'git');
+    assert.equal(item.env.COPILOT_HOME, 'copilot');
+    assert.equal(item.sandboxPolicy, request.sandboxPolicy);
+  }
+  assert.equal(unrelated, request);
+  assert.equal(persistent, request);
+  turns.forEach((turn) => turn.finish());
+  await Promise.all(running);
+  assert.equal(await turns[0].resolveShell('pwsh', request), request);
+  await runners[0].dispose();
+  assert.notEqual(shell.resolve, original, 'the second runtime still owns the hook');
+  await runners[1].dispose();
+  assert.equal(shell.resolve, original);
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: a structured PR candidate is scoped to this executor turn, including on resume`, async (t) => {

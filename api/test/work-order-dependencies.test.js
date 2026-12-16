@@ -908,7 +908,7 @@ test('only merge evidence for the current delivery head can settle a completed a
   assert.equal((await evaluate(after)).state, 'ready');
 });
 
-test('dequeue skips pushHealth=blocked preferred host and falls back via compareHostCapacity', async (t) => {
+test('dequeue falls back from a blocked host and preserves the explicit Azure target', async (t) => {
   const { store, smSession } = await createDependencyFixture(t);
   const sessionId = smSession.sessionId;
   const nowIso = new Date().toISOString();
@@ -925,6 +925,8 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
       projectRepo: 'example/project',
       title: 'Fallback Host Test',
       prompt: 'Must route to healthy fallback host',
+      azureProfileId: 'deploy',
+      azureSubscriptionId: '11111111-2222-3333-4444-555555555555',
       acceptanceCriteria: ['Route cleanly'],
       dependsOn: ['wo_pre'],
     },
@@ -951,7 +953,11 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
   const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, sessionId, queuedId, { nowMs: Date.now() });
   assert.equal(promoted.state, 'dispatched');
   assert.equal(promoted.hostId, 'worker-c');
-  assert.equal((await store.listPendingTurns('worker-c')).length, 1);
+  const pending = await store.listPendingTurns('worker-c');
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].envelope.payload.azureContext, {
+    profileId: 'deploy', subscriptionId: '11111111-2222-3333-4444-555555555555',
+  });
   assert.equal((await store.listPendingTurns('worker-a')).length, 0);
 });
 

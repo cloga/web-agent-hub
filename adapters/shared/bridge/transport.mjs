@@ -34,14 +34,14 @@ export const transportMethods = {
     });
   },
 
-  _queueGitHubHeartbeat() {
+  _queueAuthHeartbeat() {
     if (this.stopped) return;
-    if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
-    else if (!this._githubHeartbeatImmediate) this._githubHeartbeatImmediate = setImmediate(() => {
-      this._githubHeartbeatImmediate = null;
+    if (this._heartbeatInFlight) this._authHeartbeatPending = true;
+    else if (!this._authHeartbeatImmediate) this._authHeartbeatImmediate = setImmediate(() => {
+      this._authHeartbeatImmediate = null;
       if (this.stopped) return;
-      if (this._heartbeatInFlight) this._githubHeartbeatPending = true;
-      else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+      if (this._heartbeatInFlight) this._authHeartbeatPending = true;
+      else this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] Auth heartbeat refresh failed.'));
     }).unref?.();
   },
 
@@ -338,9 +338,9 @@ export const transportMethods = {
       this.logger.warn('[web-agent-hub] heartbeat failed:', this._lastHeartbeatError);
     } finally {
       this._heartbeatInFlight = false;
-      if (this._githubHeartbeatPending) {
-        this._githubHeartbeatPending = false;
-        if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+      if (this._authHeartbeatPending) {
+        this._authHeartbeatPending = false;
+        this._queueAuthHeartbeat();
       }
     }
   },

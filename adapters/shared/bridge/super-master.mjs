@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { annotateAzurePrompt, resolveAzureProfile } from '../azureAuth.mjs';
 import { annotateGitHubPrompt, resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { askProjectRepoInput, canonicalAskScope } from '../interactive-wrap.mjs';
 import { ensureWorkspaceDir, resolveMemberWorkspace, validateRequestedWorkspacePath } from '../policy.mjs';
@@ -56,6 +55,8 @@ export const superMasterMethods = {
     prompt = '',
     projectRepo = '',
     workspaceId = '',
+    azureProfileId,
+    azureSubscriptionId,
     acceptanceCriteria = [],
     executionMode = 'autopilot',
     taskType = 'implementation',
@@ -90,6 +91,8 @@ export const superMasterMethods = {
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
       ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
+      ...(azureProfileId !== undefined ? { azureProfileId } : {}),
+      ...(azureSubscriptionId !== undefined ? { azureSubscriptionId } : {}),
       ...(criteria.length > 0 ? { acceptanceCriteria: criteria } : {}),
       executionMode: String(executionMode || 'autopilot').trim(),
       taskType: String(taskType || 'implementation').trim(),
@@ -617,6 +620,8 @@ export const superMasterMethods = {
               description: '新建仓库实现/重构直派的合格候选节点，由 Hub 选择 1 个；须传 projectRepo，不与 roomId 或宿主覆盖项同用' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
+            azureProfileId: { type: 'string', description: '可选：仅在 Owner 明确指定时覆盖本工单的 Azure CLI 档位' },
+            azureSubscriptionId: { type: 'string', description: '可选：与显式 Azure 档位一起指定的订阅 UUID' },
             title: { type: 'string', description: '简洁工单标题' },
             prompt: { type: 'string', description: 'One end-to-end objective. Omit routine delivery boilerplate. Use append_task for changes to the same feature.' },
             executionMode: {
@@ -715,6 +720,8 @@ export const superMasterMethods = {
             candidateHostIds: args.candidateHostIds,
             projectRepo: args.projectRepo || '',
             workspaceId: args.workspaceId || '',
+            azureProfileId: args.azureProfileId,
+            azureSubscriptionId: args.azureSubscriptionId,
             title: args.title,
             prompt: args.prompt,
             acceptanceCriteria: Array.isArray(args.acceptanceCriteria) ? args.acceptanceCriteria : [],
@@ -1352,15 +1359,16 @@ export const superMasterMethods = {
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
+      const { prompt: azurePrompt, ...azureTurn } = this._azureTurnContext(prompt, payload.azureContext);
       const result = await this.runner.runTurn({
         sessionId: askSessionId,
         hubSessionId: askSessionId,
         turnId: askTurnId,
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, {
+        prompt: annotateGitHubPrompt(azurePrompt, githubContext, {
           ...this.githubPromptOptions, readOnly: true,
         }),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
-        ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
+        ...azureTurn,
         attachments: [],
         executionMode: 'readonly',
         autoApprove: false,

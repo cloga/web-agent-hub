@@ -158,13 +158,14 @@ export function launchAzureProcess(args, {
   return { completion, cancel };
 }
 
-export function azureChildEnvironment(configDir, env = process.env) {
+export function azureChildEnvironment(configDir, env = process.env, turnContext) {
   const overrides = {
     AZURE_CONFIG_DIR: configDir,
     AZURE_CORE_LOGIN_EXPERIENCE_V2: 'off',
     AZURE_CORE_ENABLE_BROKER_ON_WINDOWS: 'false',
     AZURE_CORE_ENABLE_BROKER_ON_MAC: 'false',
     AZURE_CORE_COLLECT_TELEMETRY: 'false',
+    ...(turnContext ? { AZURE_SUBSCRIPTION_ID: turnContext.subscriptionId || '' } : {}),
   };
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !Object.keys(overrides).includes(key.toUpperCase())));
   return { ...childEnv, ...overrides };

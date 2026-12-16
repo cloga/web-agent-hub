@@ -2,11 +2,13 @@
 
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
-const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, canMemberAccessSession, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup } = require('../lib/protocol');
 const { sendToGroup } = require('../lib/webPubSub');
 const { authorizeStoredAzureEnvelope } = require('../lib/azureRouting');
+const { isHostOnline, projectHostTelemetry } = require('../lib/hostCapacity');
+const { isInteractiveHumanSession } = require('../lib/sessionQueue');
 const { isObject, display, sanitizeAzureAuth, sanitizeAzureConfig,
   isValidProfileId, uuid, OPERATION_STATUSES, TERMINAL, safeOperationStatus } = require('../lib/azureAuth');
 
@@ -34,18 +36,42 @@ async function handleGetAzureConfig(request) {
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
   const hbMap = new Map(heartbeats.map((hb) => [hb.hostId, hb]));
   const hosts = [];
+  const now = Date.now();
   for (const hostId of new Set([...nodeMap.keys(), ...hbMap.keys()])) {
     const node = nodeMap.get(hostId);
     if (node && (node.enabled === false || node.disabled === true)) continue;
     if (!canMemberAccessAgentNode(caller.member, hostId, node)) continue;
     const hb = hbMap.get(hostId);
+    const { machineGroupId } = projectHostTelemetry(hb, now);
     hosts.push({
       hostId, displayName: display((node && node.displayName) || (hb && hb.displayName) || hostId, 80),
-      online: Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000),
+      online: isHostOnline(hb, now),
+      ...(machineGroupId ? { machineGroupId } : {}),
       azureAuth: sanitizeAzureAuth(hb && hb.azureAuth),
     });
   }
   return response(200, { bindings: (config && config.bindings) || {}, hosts });
+}
+async function handleListAzureSessions(request) {
+  const caller = owner(request);
+  if (caller.error) return caller.error;
+  const store = getStore(), hostId = request.params?.hostId;
+  const host = await hostForOwner(store, caller.member, hostId);
+  if (!host) return response(404, { error: 'host_unavailable' });
+  const watched = host.hb?.adapterType === 'copilot-cli'
+    ? new Set((host.hb.workspaceTree || []).flatMap((ws) => (ws.sessions || []).map((session) => session.sessionId)))
+    : new Set();
+  const sessions = (await store.listSessionsForMember(caller.member.memberId, true))
+    .filter((session) => session.memberId === caller.member.memberId && session.hostId === hostId
+      && session.kind !== 'room' && !session.archivedAt && !session.rolloverTargetId
+      && isInteractiveHumanSession(session) && canMemberAccessSession(caller.member, session, host.node)
+      && (!session.dshSessionId || !watched.has(session.dshSessionId)))
+    .map(({ sessionId, title, azureProfileId, azureSubscriptionId }) => ({
+      sessionId, title,
+      azureProfileId: isValidProfileId(azureProfileId) ? azureProfileId : null,
+      azureSubscriptionId: uuid(azureSubscriptionId) || null,
+    }));
+  return response(200, { sessions });
 }
 async function handlePutAzureBindings(request) {
   const caller = owner(request);
@@ -97,10 +123,26 @@ async function bodyOf(request) {
 }
 const expired = (record) => Date.parse(record.expiresAt) <= Date.now();
 const finished = (record) => expired(record) || TERMINAL.has(record.state.status);
-async function dispatch(record, type, payload) {
+const changesProfile = (record) => record.profileId !== 'default' && ['login', 'set-subscription', 'logout'].includes(record.action);
+
+async function siblingRefreshTargets(store, member, sourceHostId) {
+  const [hosts, nodes] = await Promise.all([store.listHosts(), store.listAgentNodes()]);
+  const now = Date.now();
+  const source = hosts.find((host) => host.hostId === sourceHostId);
+  const group = projectHostTelemetry(source, now).machineGroupId;
+  if (!group || !isHostOnline(source, now)) return [];
+  const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
+  return hosts.filter((host) => {
+    const node = nodeMap.get(host.hostId);
+    return host.hostId !== sourceHostId && isHostOnline(host, now) && host.machineGroupId === group
+      && node?.enabled !== false && node?.disabled !== true && canMemberAccessAgentNode(member, host.hostId, node);
+  }).map((host) => host.hostId);
+}
+async function dispatch(record, type, payload, signal) {
   const result = await sendToGroup({
     group: hostGroup(record.hostId),
     message: buildEnvelope(type, payload, { hostId: record.hostId }),
+    signal,
   });
   return result.sent === true;
 }
@@ -197,10 +239,24 @@ async function hostOperation(request, operationId, profileId) {
   }
   return { store, record, auth };
 }
+async function authorizeSiblingRefresh(request, operationId, profileId) {
+  const store = getStore(), auth = await authenticateHostRequestAsync(request, store);
+  if (!auth) return response(401, { error: 'Unauthorized' });
+  const record = uuid(operationId) ? await store.getAzureOperation(operationId) : null;
+  const member = record && findMemberById(record.memberId);
+  if (!record || record.profileId !== profileId || !changesProfile(record)
+    || record.state.status !== 'succeeded' || !(Date.parse(record.refreshUntil) > Date.now())
+    || member?.role !== 'owner' || !await hostForOwner(store, member, record.hostId)
+    || !(await siblingRefreshTargets(store, member, record.hostId)).includes(auth.hostId)) {
+    return response(404, { error: 'command_unavailable' });
+  }
+  return response(200, { command: { type: EVENT_TYPES.AZURE_AUTH_REFRESH, payload: { operationId, profileId } } });
+}
 async function handleValidateAzureCommand(request) {
   let query;
   try { query = new URL(request.url).searchParams; } catch { return response(400, { error: 'invalid_request' }); }
   const type = query.get('type');
+  if (type === EVENT_TYPES.AZURE_AUTH_REFRESH) return authorizeSiblingRefresh(request, query.get('operationId'), query.get('profileId'));
   const result = await hostOperation(request, query.get('operationId'), query.get('profileId'));
   if (result.error) return result.error;
   const { store, record } = result;
@@ -230,14 +286,31 @@ async function handleAzureAuthStatus(request) {
     if (finished(current) || !current.claimed) return null;
     if (current.state.status === 'code_ready' && body.status === 'pending') return current;
     current.state = safeOperationStatus(body, current);
+    if (current.state.status === 'succeeded' && changesProfile(current)) {
+      current.refreshUntil = new Date(Date.now() + 30000).toISOString();
+    }
     return current;
   });
+  if (next?.refreshUntil) {
+    try {
+      const { operationId, profileId } = next;
+      const targets = await siblingRefreshTargets(store, findMemberById(record.memberId), record.hostId);
+      const signal = AbortSignal.timeout(2500);
+      const deliveries = await Promise.allSettled(targets.map((hostId) =>
+        dispatch({ hostId }, EVENT_TYPES.AZURE_AUTH_REFRESH, { operationId, profileId }, signal)));
+      if (deliveries.some((item) => item.status !== 'fulfilled' || item.value !== true)) throw new Error('Refresh delivery failed.');
+    } catch {
+      console.warn('[azure.auth] Sibling refresh could not be dispatched to all hosts; hosts will reconcile on heartbeat.');
+      return response(200, { ok: true, warning: 'sibling_refresh_dispatch_failed' });
+    }
+  }
   return response(next || TERMINAL.has(record.state.status) ? 200 : 409, { ok: Boolean(next || TERMINAL.has(record.state.status)) });
 }
 
 for (const [name, methods, route, handler] of [
   ['azureConfig', ['GET'], 'azure/config', handleGetAzureConfig],
   ['azureBindings', ['PUT'], 'azure/bindings', handlePutAzureBindings],
+  ['azureSessions', ['GET'], 'azure/hosts/{hostId}/sessions', handleListAzureSessions],
   ['azureTaskContext', ['GET'], 'hosts/azure/task-context', handleAzureTaskContext],
   ['azureLogin', ['POST'], 'azure/hosts/{hostId}/login/start', handleAzureLogin],
   ['azureAction', ['POST'], 'azure/hosts/{hostId}/action', handleAzureAction],
@@ -247,6 +320,6 @@ for (const [name, methods, route, handler] of [
   ['azureStatus', ['POST'], 'hosts/azure/auth-status', handleAzureAuthStatus],
 ]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
 
-module.exports = { handleGetAzureConfig, handlePutAzureBindings, handleAzureTaskContext,
+module.exports = { handleGetAzureConfig, handlePutAzureBindings, handleListAzureSessions, handleAzureTaskContext,
   handleAzureLogin, handleAzureAction, handleGetAzureOperation, handleCancelAzureOperation,
   handleValidateAzureCommand, handleAzureAuthStatus };

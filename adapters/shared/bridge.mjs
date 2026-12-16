@@ -359,6 +359,7 @@ export class WebAgentHubBridge {
     this._sessionLockRefreshTimer = null;
     this._externalLockPollTimer = null;
     this._authorizedAzureEnvelopes = new WeakSet();
+    this._azureRefreshes = new Set();
     this.azureAuth = azureAuthController || createAzureAuthController({
       ...azureAuthOptions,
       emit: async (status) => {
@@ -367,11 +368,7 @@ export class WebAgentHubBridge {
           body: JSON.stringify({ ...status, hostId: this.hostId }), signal: AbortSignal.timeout(8000),
         });
         if (!res?.ok) throw new Error('Azure status delivery failed.');
-        if (status.status === 'succeeded') {
-          setImmediate(() => {
-            if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] Azure heartbeat refresh failed.'));
-          }).unref?.();
-        }
+        if (status.status === 'succeeded') this._queueAuthHeartbeat();
       },
     });
     this.azurePromptOptions = {
@@ -390,7 +387,7 @@ export class WebAgentHubBridge {
       onProfileChanged: () => {
         if (this.stopped) return;
         this._readToolchainReadiness(this.githubAuth.getCached(), true);
-        this._queueGitHubHeartbeat();
+        this._queueAuthHeartbeat();
       },
       emit: async ({ operationId, ...status }) => {
         const url = `${this.hubUrl}/api/github-auth/hosts/${encodeURIComponent(this.hostId)}/operations/${encodeURIComponent(operationId)}/update`;
@@ -1071,9 +1068,12 @@ export class WebAgentHubBridge {
       const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
       if (controller?.signal.aborted) return true;
       if (this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
-      const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
+      const { prompt: azurePrompt } = this._azureTurnContext(String(payload.prompt || '').trim(), payload.azureContext);
+      const prompt = annotateGitHubPrompt(azurePrompt, githubContext, this.githubPromptOptions);
       if (!prompt || typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
+        || (running.azureSubscriptionId || '') !== (payload.azureContext?.subscriptionId || '')
+        || (running.azureTenantId || '') !== (payload.azureContext?.tenantId || '')
         || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
       accepted = await this.runner.steer(queueKey, {
         prompt, turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
@@ -1247,8 +1247,8 @@ export class WebAgentHubBridge {
     this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
-    clearImmediate(this._githubHeartbeatImmediate);
-    this._githubHeartbeatImmediate = null;
+    clearImmediate(this._authHeartbeatImmediate);
+    this._authHeartbeatImmediate = null;
     this.copilotAuth?.dispose?.();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -1489,6 +1489,18 @@ export class WebAgentHubBridge {
     } catch { throw new Error('Azure task context authorization failed.'); }
   }
 
+  _azureTurnContext(prompt, context) {
+    if (!context) return { prompt };
+    const environmentScoped = this.adapterType === 'copilot-cli' || this.runner?.azureEnvironmentScoped === true;
+    return {
+      prompt: annotateAzurePrompt(prompt, context, {
+        ...this.azurePromptOptions, environmentScoped, nativeShellOnly: this.adapterType === 'dsh',
+      }),
+      azureConfigDir: resolveAzureProfile(context.profileId, this.azurePromptOptions).configDir,
+      azureSubscriptionId: context.subscriptionId,
+    };
+  }
+
   _steerSnapshot(running) {
     const ids = running.steeredTurnIds;
     return ids?.size ? { steerRevision: ids.size, steeredTurnIds: [...ids].slice(-10) } : {};
@@ -1689,6 +1701,21 @@ export class WebAgentHubBridge {
       if (env.type === 'github.auth_cancel') return this.githubAuth.cancel(request);
       if (env.type === 'github.auth_start') return this.githubAuth.startDeviceCodeLogin(request);
       return this.githubAuth.action(request);
+    }
+
+    if (env.type === 'azure.auth_refresh') {
+      if (!fromHub || env.hostId !== this.hostId || this.shuttingDown) return;
+      const { operationId } = await this._authorizeAzureCommand(env);
+      if (this._azureRefreshes.has(operationId)) return true;
+      this._azureRefreshes.add(operationId);
+      if (this._azureRefreshes.size > 256) this._azureRefreshes.delete(this._azureRefreshes.values().next().value);
+      try {
+        if (await this.azureAuth.refresh()) this._queueAuthHeartbeat();
+        return true;
+      } catch (error) {
+        this._azureRefreshes.delete(operationId);
+        throw error;
+      }
     }
 
     if (['azure.auth_start', 'azure.auth_action', 'azure.auth_cancel'].includes(env.type)) {
@@ -2244,8 +2271,7 @@ export class WebAgentHubBridge {
         sessionId: gameSessionId,
         hubSessionId: gameSessionId,
         turnId,
-        prompt: annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions),
-        ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
+        ...this._azureTurnContext(prompt, payload.azureContext),
         ...(systemPrompt ? { systemPrompt } : {}),
         model: payload.model ? String(payload.model).trim() : undefined,
         attachments: [],
@@ -2925,6 +2951,8 @@ export class WebAgentHubBridge {
       participantId,
       turnId: env.turnId,
       azureProfileId: env.payload?.azureContext?.profileId || '',
+      azureSubscriptionId: env.payload?.azureContext?.subscriptionId || '',
+      azureTenantId: env.payload?.azureContext?.tenantId || '',
       githubProfileId: '',
       workspaceDir: '',
       steeredTurnIds: new Set(),
@@ -3270,9 +3298,8 @@ export class WebAgentHubBridge {
       activeState.githubProfileId = githubContext?.profileId || '';
       activeState.githubRepo = githubContext?.repo || '';
       const githubConfigDir = githubContext?.profileId !== 'default' ? githubContext?.configDir : '';
-      const azureConfigDir = payload.azureContext
-        ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
+      const { prompt: azurePrompt, ...azureTurn } = this._azureTurnContext(turnPromptWithPacks, payload.azureContext);
       const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const waitPersistOptions = {
         maxAttempts: 2, baseDelayMs: 200, maxRetryDelayMs: 200, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
@@ -3319,13 +3346,11 @@ export class WebAgentHubBridge {
           activeTurnEntry.lastActivityAt = activeState.lastActivityAt = lastActivityAt;
           activeState.runnerToolCount = inFlightToolCount;
         },
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, {
-          ...this.azurePromptOptions, environmentScoped: copilotDirectChat && Boolean(azureConfigDir),
-        }), githubContext, {
+        prompt: annotateGitHubPrompt(azurePrompt, githubContext, {
           ...this.githubPromptOptions, environmentScoped: copilotDirectChat && Boolean(githubConfigDir),
         }),
         ...(githubConfigDir ? { githubConfigDir } : {}),
-        ...(azureConfigDir ? { azureConfigDir } : {}),
+        ...azureTurn,
         ...(superMasterSystemPrompt ? { systemPrompt: superMasterSystemPrompt } : {}),
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,

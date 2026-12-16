@@ -1332,6 +1332,7 @@ for (const engine of ['sdk', 'acp', 'cli']) {
       });
       await assert.rejects(runner.runTurn({
         sessionId: `github-${engine}`, prompt: 'read', githubConfigDir: homeDir, azureConfigDir: 'azure-profile',
+        azureSubscriptionId: '11111111-2222-3333-4444-555555555555',
         workspaceDir: homeDir, member: { role: 'owner' }, onDelta() {}, onTool() {},
       }), /expected child failure/);
       assert.equal(captured.env.GH_CONFIG_DIR, homeDir);
@@ -1339,6 +1340,10 @@ for (const engine of ['sdk', 'acp', 'cli']) {
       assert.equal(captured.env.GITHUB_TOKEN, undefined);
       assert.equal(captured.env.COPILOT_GITHUB_TOKEN, 'PARENT_TOKEN');
       assert.equal(captured.env.AZURE_CONFIG_DIR, 'azure-profile');
+      assert.equal(captured.env.AZURE_CORE_ENABLE_BROKER_ON_WINDOWS, 'false');
+      assert.equal(captured.env.AZURE_CORE_LOGIN_EXPERIENCE_V2, 'off');
+      assert.equal(captured.env.AZURE_SUBSCRIPTION_ID, '11111111-2222-3333-4444-555555555555');
+      assert.equal(captured.env.COPILOT_HOME, process.env.COPILOT_HOME);
       if (engine === 'sdk') {
         assert.equal(captured.connection.kind, 'stdio');
         assert.equal(stopped, true);

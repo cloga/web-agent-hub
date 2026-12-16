@@ -993,6 +993,8 @@ class AzureStorageStore {
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
+    azureProfileId = null,
+    azureSubscriptionId = null,
     chatPreferences = null,
     queuedTurns = [],
     ifNotExists = false,
@@ -1016,6 +1018,7 @@ class AzureStorageStore {
       .slice(-50);
     const session = {
       ...(azureContext ? { azureContext: require('./azureRouting').cleanContext(azureContext) } : {}),
+      ...(!isRoom && !workOrderId && azureProfileId ? require('./azureAuth').parseAzureOverride({ azureProfileId, azureSubscriptionId }) : {}),
       sessionId: id,
       memberId,
       hostId,
