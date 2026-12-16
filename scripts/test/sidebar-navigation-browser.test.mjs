@@ -136,14 +136,17 @@ async function checkCurrent(page, selector) {
   assert.equal(await selected.count(), 1, 'one current location, even when its favorite and source are both present');
   assert.equal(await selected.evaluate((el, selector) => el.matches(selector), selector), true, `expected selection at ${selector}`);
   const paint = await selected.evaluate(el => {
+    const wrapper = el.matches('.tree-session-item > .tree-session-row') ? el.parentElement : null;
+    const target = wrapper || el;
     const ref = document.createElement('span');
-    ref.style.backgroundColor = 'color-mix(in srgb, var(--accent) 12%, transparent)';
+    ref.style.backgroundColor = `color-mix(in srgb, var(--accent) 12%, ${wrapper ? 'var(--surface)' : 'transparent'})`;
     ref.style.boxShadow = 'inset 2.5px 0 0 var(--accent)';
-    el.append(ref);
-    const matches = ['backgroundColor', 'boxShadow'].every(key => getComputedStyle(el)[key] === getComputedStyle(ref)[key]);
+    target.append(ref);
+    const matches = ['backgroundColor', 'boxShadow'].every(key => getComputedStyle(target)[key] === getComputedStyle(ref)[key])
+      && (!wrapper || getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(el).boxShadow === 'none');
     ref.remove(); return matches;
   });
-  assert.ok(paint, 'current button paints the 12% accent fill and inset 2.5px indicator');
+  assert.ok(paint, 'current location paints one 12% accent fill and inset 2.5px indicator');
 }
 
 async function checkActions(page, touch) {
