@@ -112,6 +112,11 @@ function isHiddenInternalStreamTurn(payload, sessionId = '') {
   return payload?.isSuperMaster === true && /^(?:sm_verify_|sm_triage_)/.test(String(sessionId || ''));
 }
 
+function mutesFollowupEvents(payload) {
+  return payload?.watchBatchReport === true || payload?.scopedFollowupRunner === true
+    || payload?.quietPolicy?.hidden === true || payload?.quietPolicy?.redDotAllowed === false;
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -1289,7 +1294,7 @@ export class WebAgentHubBridge {
     const { sessionId, turnId, payload = {} } = env;
     const { participantId } = payload;
     const failure = { failurePhase: 'pre_start', zeroSideEffect: true };
-    this.publishToSession(sessionId, 'turn.error', turnId, {
+    if (!mutesFollowupEvents(payload)) this.publishToSession(sessionId, 'turn.error', turnId, {
       message, ...failure, ...metadata, ...(participantId ? { participantId } : {}),
     });
     if (payload.reportFailureToHub) {
@@ -1312,7 +1317,7 @@ export class WebAgentHubBridge {
     }
     const queuePosition = this._enqueueTurn(env);
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
+    if (!mutesFollowupEvents(env.payload)) this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
       queued: true, queuePosition,
       ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
     });
@@ -1401,7 +1406,7 @@ export class WebAgentHubBridge {
         const externalSessionId = typeof entry.getExternalSessionId === 'function' ? entry.getExternalSessionId() : '';
         const durationMs = Math.max(0, now - (entry.startedAt || now));
         try {
-          this.publishToSession(sid, 'turn.error', turnId, {
+          if (!entry.activityState?.muteFollowupEvents) this.publishToSession(sid, 'turn.error', turnId, {
             message: msg,
             timedOut: true,
             durationMs,
@@ -2384,7 +2389,7 @@ export class WebAgentHubBridge {
             const removedPid = removed && removed.payload && removed.payload.participantId
               ? String(removed.payload.participantId)
               : '';
-            this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
+            if (!mutesFollowupEvents(removed?.payload)) this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
               message: '已取消排队中的任务',
               ...(removedPid ? { participantId: removedPid } : {}),
             });
@@ -2566,6 +2571,7 @@ export class WebAgentHubBridge {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this._publishToolProgress(sid, env.turnId, '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…', {
@@ -2593,6 +2599,7 @@ export class WebAgentHubBridge {
         // Queue behind running turn in FIFO order
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId && env.turnId !== running.turnId) {
           this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${queuePosition} 条任务）…`, {
@@ -2609,6 +2616,7 @@ export class WebAgentHubBridge {
       if (sid && this._reapingSessionLocks.has(queueKey)) {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this.publishToSession(sid, 'turn.tool', env.turnId, {
@@ -5106,10 +5114,8 @@ export class WebAgentHubBridge {
       signal: abortController.signal,
       text: '',
       tool: '',
-      muteFollowupEvents: env.payload?.watchBatchReport === true || env.payload?.scopedFollowupRunner === true || env.payload?.quietPolicy?.hidden === true
-        || env.payload?.quietPolicy?.redDotAllowed === false,
-      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId)
-        || env.payload?.quietPolicy?.hidden === true || env.payload?.quietPolicy?.redDotAllowed === false,
+      muteFollowupEvents: mutesFollowupEvents(env.payload),
+      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId) || mutesFollowupEvents(env.payload),
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true
