@@ -9422,6 +9422,7 @@
   });
 
   const SM_EFFORT_TIER_TEXT = Object.freeze({
+    max: '最高',
     xhigh: '极高',
     high: '高',
     medium: '中',

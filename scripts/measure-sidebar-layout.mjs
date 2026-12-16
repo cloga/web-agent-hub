@@ -635,6 +635,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         source: 'primary-assistant-response', model: 'response-model-' + 'm'.repeat(60), effort: 'medium',
       } },
       { effectiveEffort: 'xhigh', effortReported: true },
+      { requestedEffort: 'max', configuredEffort: 'max' },
+      { configuredEffort: 'max' },
+      { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', effort: 'max' } },
     ];
     const showReplies = (mode, kind) => evaluate(`(async () => {
       const { state, renderMessages, loadMessages, stageCompletedReply, upsertSessionStream, setSuperMasterTestHooks } = layoutFixture;
@@ -658,7 +661,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         sessionId, messageId: 'reply-' + i, turnId: 'turn-' + i, role: 'assistant', seq: i + 1,
         content: 'Fixture reply ' + i,
         createdAt: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
-        ...(i < 4 ? { durationMs: 1200 } : {}),
+        ...(i !== 4 ? { durationMs: 1200 } : {}),
         ...(i === 3 ? { requestedModel: 'selected-model' } : {}),
         effectiveModel: 'legacy-model', modelConfirmed: true,
         reasoningMeta: i === 4 ? meta : { replyNodeAlias: 'Executing node ' + 'n'.repeat(64), ...meta },
@@ -713,15 +716,19 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         await reloadFixture();
         const label = `${viewport}px ${kind}`;
         const live = await showReplies('live', kind);
-        assert.equal(live.length, 5, label);
+        assert.equal(live.length, replyFixtures.length, label);
         assert.deepEqual(live.map((row) => row.fields[2]), [
           '推理：未确认', '推理：模型默认，未确认', '推理：请求高，未确认', '推理：响应报告中', '推理：未确认',
+          '推理：请求最高，未确认', '推理：配置最高，未确认', '推理：响应报告最高',
         ], label);
         assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/);
         assert.match(live[3].tooltip, /请求模型：selected-model.*响应报告模型：response-model/);
         assert.match(live[0].fields[0], /^节点：Executing node/);
         assert.match(live[0].fields[3], /^耗时：1/);
         assert.deepEqual(live[4].fields, ['节点：未记录', '模型：未确认', '推理：未确认', '耗时：未记录']);
+        assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/);
+        assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/);
+        assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/);
         assert.ok(live.every(({ open, overflow, overlap }) => open && !overflow && !overlap), label);
         assert.deepEqual(await showReplies('reconnect', kind), live, `${label} reconnect`);
         await reloadFixture();
@@ -729,7 +736,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       }
       await reloadFixture();
       assert.deepEqual(await showReplies('reload', 'room'), [], `${viewport}px room rendering stays unchanged`);
-      console.log(`[reply-provenance] ${viewport}px: five fixtures, single chat and Super Master live/reconnect/reload; room excluded`);
+      console.log(`[reply-provenance] ${viewport}px: ${replyFixtures.length} fixtures, single chat and Super Master live/reconnect/reload; room excluded`);
     }
     return results;
   } finally {

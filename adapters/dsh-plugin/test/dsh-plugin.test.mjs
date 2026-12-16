@@ -5175,12 +5175,12 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
 
   const runner = createCordisRunner(ctx);
 
-  // 1. Fresh create turn with model + xhigh
+  // 1. Fresh create turn with model + max
   const resCreate = await runner.runTurn({
     sessionId: 's_effort_1',
     turnId: 't_1',
     model: 'github-copilot/gpt-5.3-codex',
-    reasoningEffort: 'xhigh',
+    reasoningEffort: 'max',
     executionMode: 'autopilot',
     prompt: 'create turn',
     signal: new AbortController().signal,
@@ -5188,10 +5188,10 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
   assert.deepEqual(createdOpts[0].agentOptions, {
     provider: 'github-copilot',
     model: 'gpt-5.3-codex',
-    reasoningEffort: 'xhigh',
+    reasoningEffort: 'max',
   });
-  assert.equal(resCreate.telemetry.requestedEffort, 'xhigh');
-  assert.equal(resCreate.telemetry.configuredEffort, 'xhigh');
+  assert.equal(resCreate.telemetry.requestedEffort, 'max');
+  assert.equal(resCreate.telemetry.configuredEffort, 'max');
   assert.equal(resCreate.responseEvidence, undefined);
 
   // 2. Live reuse turn with reasoningEffort-only change (no explicit model)

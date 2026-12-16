@@ -412,7 +412,7 @@ function roundRate(count, total) {
 
 function summarizeReasoningTelemetry(messages = []) {
   const list = Array.isArray(messages) ? messages : [];
-  const tierCounts = { low: 0, medium: 0, high: 0, xhigh: 0, unconfirmed: 0 };
+  const tierCounts = Object.fromEntries([...CONCRETE_REASONING_EFFORTS, 'unconfirmed'].map((tier) => [tier, 0]));
   const ttfts = [];
   const durations = [];
   const interactiveDurations = [];
@@ -448,7 +448,8 @@ function summarizeReasoningTelemetry(messages = []) {
     }
     sampleCount += 1;
 
-    const eff = sanitizeResponseEvidence(meta.responseEvidence)?.effort || 'unconfirmed';
+    const observedEffort = sanitizeResponseEvidence(meta.responseEvidence)?.effort;
+    const eff = observedEffort && Object.hasOwn(tierCounts, observedEffort) ? observedEffort : 'unconfirmed';
     tierCounts[eff] += 1;
 
     if (Number.isFinite(meta.ttftMs) && meta.ttftMs >= 0) ttfts.push(meta.ttftMs);
@@ -505,11 +506,11 @@ function summarizeReasoningTelemetry(messages = []) {
     }
 
     // Counterfactual over-provisioned check
-    const isHighOrXhigh = eff === 'high' || eff === 'xhigh';
+    const isHighOrAbove = EFFORT_RANK[eff] >= EFFORT_RANK.high;
     const slowTurn = (dur !== null && dur > 20000) || (Number.isFinite(meta.ttftMs) && meta.ttftMs > 15000);
     const lowTools = Number.isFinite(meta.toolCalls) && meta.toolCalls <= 1;
     const shortReply = String(msg.content || '').trim().length <= 240;
-    if (isHighOrXhigh && slowTurn && lowTools && shortReply) {
+    if (isHighOrAbove && slowTurn && lowTools && shortReply) {
       overProvisionedCount += 1;
     }
   }

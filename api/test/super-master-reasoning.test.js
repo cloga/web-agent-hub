@@ -386,6 +386,22 @@ test('reply provenance requires primary response evidence and keeps routing and 
   assert.deepEqual(legacy, { effectiveEffort: 'xhigh', effortReported: true });
 });
 
+test('reasoning summaries count observed max but not requested, configured or unknown tiers', () => {
+  const message = (reasoningMeta) => ({
+    role: 'assistant', content: 'Done.',
+    reasoningMeta: { durationMs: 25000, toolCalls: 0, ...reasoningMeta },
+  });
+  const summary = summarizeReasoningTelemetry([
+    message({ responseEvidence: { source: 'primary-assistant-response', effort: 'max' } }),
+    message({ requestedEffort: 'max', configuredEffort: 'max',
+      responseEvidence: { source: 'sdk-configuration', effort: 'max' } }),
+    message({ responseEvidence: { source: 'primary-assistant-response', effort: '__proto__' } }),
+  ]);
+  assert.deepEqual(summary.tierCounts, { low: 0, medium: 0, high: 0, xhigh: 0, max: 1, unconfirmed: 2 });
+  assert.deepEqual(summary.tierShare, { low: 0, medium: 0, high: 0, xhigh: 0, max: 0.333, unconfirmed: 0.667 });
+  assert.equal(summary.overProvisionedCount, 1);
+});
+
 test('reasoning summaries do not treat an unknown tool count as zero', () => {
   const message = {
     role: 'assistant', content: 'Done.', ts: new Date().toISOString(),

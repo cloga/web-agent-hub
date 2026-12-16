@@ -68,12 +68,13 @@ test('runner (SDK): only a producing model on the retained primary response is e
   const sessionModel = { type: 'session.model_change', data: { newModel: 'configured-model' } };
   const response = (content, model, fields = {}) => ({ type: 'assistant.message', data: { content, model, ...fields } });
   let events = [];
+  let requestedEffort;
   const runner = createCopilotRunner({
     sdkLoader: async () => ({ CopilotClient: class {
       async start() {}
       async stop() {}
       async createSession(opts) {
-        assert.equal(opts.reasoningEffort, 'high');
+        assert.equal(opts.reasoningEffort, requestedEffort);
         let listener;
         return {
           on(fn) { listener = fn; return () => {}; },
@@ -85,6 +86,7 @@ test('runner (SDK): only a producing model on the retained primary response is e
   });
   const cases = [
     { events: [sessionModel, response('Answer', undefined)], model: undefined },
+    { events: [sessionModel, response('Answer', undefined)], effort: 'max' },
     { events: [sessionModel, response('Answer', 'response-model'), sessionModel], model: 'response-model' },
     { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
       model: undefined, text: 'Answer' },
@@ -94,12 +96,14 @@ test('runner (SDK): only a producing model on the retained primary response is e
   ];
   for (const [index, fixture] of cases.entries()) {
     events = fixture.events;
+    requestedEffort = fixture.effort ?? 'high';
     const result = await runner.runTurn({
       sessionId: `provenance-${index}`, turnId: `turn-${index}`, prompt: 'Check',
-      model: 'requested-model', reasoningEffort: 'high', executionMode: 'readonly',
+      model: 'requested-model', reasoningEffort: requestedEffort, executionMode: 'readonly',
       member: { memberId: 'owner-1', role: 'owner' }, onDelta() {}, onTool() {},
     });
-    assert.equal(result.telemetry.configuredEffort, 'high');
+    assert.equal(result.telemetry.requestedEffort, requestedEffort);
+    assert.equal(result.telemetry.configuredEffort, requestedEffort);
     assert.equal(result.telemetry.effectiveEffort, undefined);
     if (fixture.text) assert.equal(result.text, fixture.text);
     assert.deepEqual(result.responseEvidence, fixture.model

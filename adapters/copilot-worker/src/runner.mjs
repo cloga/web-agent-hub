@@ -170,16 +170,19 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
   return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-const TELEMETRY_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4 });
+const REASONING_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4, max: 5 });
+
+function normalizeReasoningEffort(effort) {
+  const normalized = String(effort || '').trim().toLowerCase();
+  return Object.hasOwn(REASONING_EFFORT_RANK, normalized) ? normalized : '';
+}
 
 function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '', requestedAgentMode = '' } = {}) {
   const deniedTools = [];
   const deniedToolSet = new Set();
   const deniedKinds = [];
   const deniedKindSet = new Set();
-  const normalizedReq = TELEMETRY_EFFORT_RANK[String(requestedEffort || '').trim().toLowerCase()]
-    ? String(requestedEffort).trim().toLowerCase()
-    : '';
+  const normalizedReq = normalizeReasoningEffort(requestedEffort);
   let effortFallback = false;
   let reqAgentMode = normalizeNativeAgentMode(requestedAgentMode);
   let effAgentMode = '';
@@ -228,9 +231,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       effortFallback = true;
     },
     recordDelegatedEffort(effort) {
-      const norm = String(effort || '').trim().toLowerCase();
-      if (!TELEMETRY_EFFORT_RANK[norm]) return;
-      if (!delegatedMaxEffort || TELEMETRY_EFFORT_RANK[norm] > TELEMETRY_EFFORT_RANK[delegatedMaxEffort]) {
+      const norm = normalizeReasoningEffort(effort);
+      if (!norm) return;
+      if (!delegatedMaxEffort || REASONING_EFFORT_RANK[norm] > REASONING_EFFORT_RANK[delegatedMaxEffort]) {
         delegatedMaxEffort = norm;
       }
     },
@@ -1984,10 +1987,7 @@ export function createCopilotRunner({
       ? 'autopilot' : policyExecMode;
     const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
     const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
-    const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
-      ? rawReasoningEffort
-      : (isAsk ? 'low' : '');
+    const reasoningEffort = normalizeReasoningEffort(ctx.reasoningEffort) || (isAsk ? 'low' : '');
     const isNoTools = execMode === 'no_tools';
     const resolvedSkillDirs = (isNoTools || ctx.disableSkills === true || ctx.isSuperMasterAsk === true)
       ? []
@@ -2096,12 +2096,8 @@ export function createCopilotRunner({
     let sessionReused = Boolean(turnLease?.sessionReused && turnLease.warmSession);
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
-    const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
-      ? initialRawEffort
-      : (isAsk ? 'low' : '');
     const telemetry = createTurnTelemetryTracker(Date.now(), {
-      requestedEffort: initialEffort,
+      requestedEffort: reasoningEffort,
       requestedAgentMode: desiredNativeMode,
     });
     let askSession;
