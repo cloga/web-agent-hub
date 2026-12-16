@@ -1625,3 +1625,90 @@ test('real browser: running-tool silence badge and interleaved prompt context re
     await site.close();
   }
 });
+
+test('real browser: queued turn displays host queue reason instead of stale waiting placeholder (#385)', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 390, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, handleHubEvent, renderMessages } = window.uxFixture;
+          state.messages.push({ messageId: 'u-q', turnId: 't-q-385', role: 'user', content: '各个节点的状态正常吗？' });
+          state.sessionStreams.set('chat', {
+            turnId: 't-q-385',
+            awaiting: true,
+            text: '',
+            tool: '已发送到宿主机，等待响应…',
+            tools: [],
+          });
+          renderMessages();
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            turnId: 't-q-385',
+            payload: {
+              queued: true,
+              queuePosition: 1,
+              label: '排队中（等待宿主机空余执行名额）…',
+            },
+          });
+        });
+        const row = page.locator('[data-live-single-stream]');
+        await row.getByRole('status').waitFor({ state: 'visible' });
+        assert.equal(await row.getByRole('status').textContent(), '排队中');
+        const reason = row.locator('.live-progress-current');
+        await reason.waitFor({ state: 'visible' });
+        assert.equal(await reason.textContent(), '排队中（等待宿主机空余执行名额）…');
+        assert.equal(await row.locator('details.activity-trace').count(), 0, 'empty placeholder trace must not stay visible while queued');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
+
+        // Updated queue reason replaces the previous reason in-place, then clears when execution starts.
+        await page.evaluate(() => {
+          const { handleHubEvent } = window.uxFixture;
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            turnId: 't-q-385',
+            payload: {
+              queued: true,
+              queuePosition: 1,
+              label: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…',
+            },
+          });
+        });
+        await reason.filter({ hasText: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…' }).waitFor({ timeout: 3000 });
+
+        await page.evaluate(() => {
+          const { handleHubEvent } = window.uxFixture;
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            turnId: 't-q-385',
+            payload: {
+              label: '正在查询节点健康状态',
+              traceRevision: 1,
+              totalCount: 1,
+              traceStartedAt: Date.now(),
+              step: { ordinal: 1, revision: 1, label: 'get_global_directory', at: Date.now(), status: 'running' },
+            },
+          });
+        });
+        await row.getByRole('status').filter({ hasText: '进行中 · 1 项运行中' }).waitFor({ timeout: 3000 });
+        await reason.filter({ hasText: '正在查询节点健康状态' }).waitFor({ timeout: 3000 });
+        assert.equal(await row.locator('details.activity-trace').count(), 1);
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});

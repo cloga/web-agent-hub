@@ -3342,6 +3342,8 @@ async function submitDirectTurn({
       dshSessionId: session.dshSessionId || undefined,
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
+      ...(isDirectChatTurn && !session.workOrderId && !session.targetWorkOrderId && !session.hidden && !session.sessionRole
+        ? { foregroundInteractive: true } : {}),
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,

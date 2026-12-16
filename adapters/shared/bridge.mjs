@@ -56,6 +56,10 @@ const MAX_PRESTART_PRESSURE = 256;
 const LIVE_PROGRESS_GRACE_MS = 180_000;
 const EXTERNAL_SESSION_ID_PATTERN = /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|hub-[\da-f]{32})$/i;
 const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
+const TRUSTED_INTERACTIVE_START = Symbol('trusted-interactive-start');
+const MAX_DEFERRED_DRAINING_STEERS = 64;
+const DEFERRED_DRAINING_STEER_TTL_MS = 5 * 60 * 1000;
+const DEFERRED_DRAINING_STEER_GRACE_MS = 2000;
 const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
 
 function summarizeToolLabel(label) {
@@ -97,6 +101,16 @@ function isReadonlySuperMasterContext(payload) {
 
 function isInteractiveSuperMaster(payload) {
   return payload?.turnProfile === 'super_master_interactive' && payload.sourceMessageId && isSuperMasterMain(payload);
+}
+
+function isDirectInteractiveChat(payload) {
+  return payload?.foregroundInteractive === true
+    && !payload.isSuperMaster && !payload.isRoom && !payload.isPeerMessage
+    && !payload.workOrderId && !mutesFollowupEvents(payload);
+}
+
+function isForegroundInteractiveTurn(payload) {
+  return Boolean(isInteractiveSuperMaster(payload) || isDirectInteractiveChat(payload));
 }
 
 function isBackgroundSuperMaster(payload) {
@@ -157,6 +171,7 @@ export class WebAgentHubBridge {
     version = '0.2.115',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
+    maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
     machine = '',
     startedAt = '',
@@ -254,6 +269,7 @@ export class WebAgentHubBridge {
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
     this.maxConcurrentTurns = turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
+    this.maxInteractiveOverflowSlots = turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
     this.maxQueuedTurns = turnLimit(maxQueuedTurns, 'WEB_AGENT_HUB_MAX_QUEUED_TURNS', 1, 128);
     this._occupiedTurnSlots = 0;
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
@@ -325,6 +341,8 @@ export class WebAgentHubBridge {
     this._releasedExternalDrainingSessions = new Set();
     this._drainingOwnedSessions = new Set();
     this._drainingReleasedSessions = new Set();
+    this._deferredDrainingSteers = new Map(); // turnId -> { env, fromHub, deferredAt }
+    this._declinedDrainingSteerIds = new Set();
     this._recentlyCompletedSessions = new Map(); // sessionId -> completedAt ms
     this._lastDrainProbeAt = 0;
     this.sessionLockDir = sessionLockDir ? path.resolve(String(sessionLockDir)) : '';
@@ -1079,6 +1097,12 @@ export class WebAgentHubBridge {
     this._lockWaitingSessions.delete(sid);
     if (!this.externalDrainingSessions.delete(sid)) return;
     this._drainQueuesForSession(sid);
+    for (const entry of this._deferredDrainingSteers.values()) {
+      if (entry?.env?.sessionId === sid) {
+        this.pullPendingTurns().catch(() => {});
+        break;
+      }
+    }
   }
 
   _drainQueuesForSession(sessionId) {
@@ -1266,11 +1290,56 @@ export class WebAgentHubBridge {
     );
   }
 
+  _canAdmitTurn(env) {
+    const limit = env?.[TRUSTED_INTERACTIVE_START]
+      ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
+      : this.maxConcurrentTurns;
+    return this._occupiedTurnSlots < limit;
+  }
+
+  _canDrainingBridgeHandleSteer(env) {
+    const payload = env?.payload || {};
+    if (isInteractiveSuperMaster(payload)) {
+      return Boolean(
+        this.adapterType === 'copilot-cli'
+        && env?.[TRUSTED_SUPER_MASTER_START]
+        && payload.superMasterSteerParentTurnId,
+      );
+    }
+    return true;
+  }
+
+  _pruneDeferredDrainingSteers(now = Date.now()) {
+    for (const [turnId, entry] of this._deferredDrainingSteers) {
+      if (!entry || (now - entry.deferredAt) >= DEFERRED_DRAINING_STEER_TTL_MS) {
+        this._deferredDrainingSteers.delete(turnId);
+      }
+    }
+  }
+
+  async _handleDrainingSteerDeclined(turnId) {
+    const deferred = this._deferredDrainingSteers.get(turnId);
+    if (deferred) {
+      this._deferredDrainingSteers.delete(turnId);
+      this._declinedDrainingSteerIds.delete(turnId);
+      await this.handleEnvelope(deferred.env, { fromHub: deferred.originTrusted, steerFallback: true });
+      return;
+    }
+    if (!this._hasSeenTurn(turnId)) {
+      if (this._declinedDrainingSteerIds.size >= MAX_DEFERRED_DRAINING_STEERS) {
+        this._declinedDrainingSteerIds.delete(this._declinedDrainingSteerIds.values().next().value);
+      }
+      this._declinedDrainingSteerIds.add(turnId);
+    }
+  }
+
   _drainSessionQueue(queueKey) {
     const q = this.sessionQueues.get(queueKey);
-    const sid = q?.[0]?.sessionId ? String(q[0].sessionId) : '';
+    const head = q?.[0];
+    const sid = head?.sessionId ? String(head.sessionId) : '';
     if (
-      this._occupiedTurnSlots >= this.maxConcurrentTurns
+      !head
+      || !this._canAdmitTurn(head)
       || this.activeSessionTurns.has(queueKey)
       || this._reapingSessionLocks.has(queueKey)
       || (sid && (this.externalDrainingSessions.has(sid) || this._isExternallyLocked(sid)))
@@ -1287,7 +1356,18 @@ export class WebAgentHubBridge {
   }
 
   _fillTurnSlots() {
-    for (const queueKey of [...this.sessionQueues.keys()]) {
+    const interactiveKeys = [];
+    const backgroundKeys = [];
+    for (const [queueKey, q] of this.sessionQueues.entries()) {
+      if (q?.[0]?.[TRUSTED_INTERACTIVE_START]) interactiveKeys.push(queueKey);
+      else backgroundKeys.push(queueKey);
+    }
+    const maxWithOverflow = this.maxConcurrentTurns + this.maxInteractiveOverflowSlots;
+    for (const queueKey of interactiveKeys) {
+      if (this._occupiedTurnSlots >= maxWithOverflow) break;
+      this._drainSessionQueue(queueKey);
+    }
+    for (const queueKey of backgroundKeys) {
       if (this._occupiedTurnSlots >= this.maxConcurrentTurns) break;
       this._drainSessionQueue(queueKey);
     }
@@ -1331,7 +1411,7 @@ export class WebAgentHubBridge {
 
   _startOrQueueTurn(env) {
     const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
-    if (this._occupiedTurnSlots < this.maxConcurrentTurns && !this.sessionQueues.has(queueKey)) {
+    if (this._canAdmitTurn(env) && !this.sessionQueues.has(queueKey)) {
       return this._runTurn(env);
     }
     const queuePosition = this._enqueueTurn(env);
@@ -1584,6 +1664,8 @@ export class WebAgentHubBridge {
       this._externalLockPollTimer = null;
     }
     this._lockWaitingSessions.clear();
+    this._deferredDrainingSteers.clear();
+    this._declinedDrainingSteerIds.clear();
     for (const ownedSid of Array.from(this._ownedSessionLocks.keys())) {
       this._ownedSessionLocks.delete(ownedSid);
       const ownerKey = this._sessionOwnerKey(ownedSid);
@@ -1681,9 +1763,16 @@ export class WebAgentHubBridge {
           this._ackPendingTurn(env.turnId);
           continue;
         }
+        const deferred = this._deferredDrainingSteers.get(env.turnId);
+        const stillExternallyDraining = Boolean(
+          env.sessionId && (this.externalDrainingSessions.has(env.sessionId) || this._isExternallyLocked(env.sessionId)),
+        );
+        if (deferred && stillExternallyDraining && (Date.now() - deferred.deferredAt) < DEFERRED_DRAINING_STEER_GRACE_MS) {
+          continue;
+        }
         recovered += 1;
         this.logger.info(`[web-agent-hub] recovering unacked turn ${env.turnId} (session=${env.sessionId || ''})`);
-        this.handleEnvelope(env, { fromHub: true }).catch((err) => {
+        this.handleEnvelope(env, { fromHub: true, fromPendingRecovery: true }).catch((err) => {
           this.logger.error('[web-agent-hub] recovered envelope error:', err);
         });
       }
@@ -2223,7 +2312,7 @@ export class WebAgentHubBridge {
     await this.handleEnvelope(frame.data, { fromHub: frame.from === 'server', serverFrame: frame.from === 'server' && frame.dataType === 'json' });
   }
 
-  async handleEnvelope(env, { fromHub = false, serverFrame = false } = {}) {
+  async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
     if (env.type === 'host.protocol_probe') {
       // HTTP pending-turn fallback is also Hub-authenticated but must never stand in for a live WS delivery.
@@ -2247,8 +2336,20 @@ export class WebAgentHubBridge {
       if (this.shuttingDown) return;
       if (!fromHub || env.hostId !== this.hostId) {
         if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId || env.payload?.restartReplayEligible) return;
-      } else if (isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload)) {
-        env = { ...env, [TRUSTED_SUPER_MASTER_START]: true };
+        // Ordinary 1:1 direct chats arrive on host:<hostId> group frames (browsers have no host-group send role).
+        if (env.hostId === this.hostId && isDirectInteractiveChat(env.payload)) {
+          env = { ...env, [TRUSTED_INTERACTIVE_START]: true };
+        }
+      } else {
+        const trustedSuperMaster = isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload);
+        const trustedInteractive = isForegroundInteractiveTurn(env.payload);
+        if (trustedSuperMaster || trustedInteractive) {
+          env = {
+            ...env,
+            ...(trustedSuperMaster ? { [TRUSTED_SUPER_MASTER_START]: true } : {}),
+            ...(trustedInteractive ? { [TRUSTED_INTERACTIVE_START]: true } : {}),
+          };
+        }
       }
     }
 
@@ -2364,6 +2465,30 @@ export class WebAgentHubBridge {
       return;
     }
 
+    if (env.type === 'host.drain.steer_accepted') {
+      const senderId = String((env.payload && env.payload.bridgeId) || '');
+      if (senderId && senderId === this._bridgeInstanceId) return;
+      if (env.hostId && env.hostId !== this.hostId) return;
+      const acceptedTurnId = String((env.payload && env.payload.turnId) || '');
+      if (!this.draining && acceptedTurnId) {
+        this._deferredDrainingSteers.delete(acceptedTurnId);
+        this._declinedDrainingSteerIds.delete(acceptedTurnId);
+        this._markTurnSeen(acceptedTurnId);
+      }
+      return;
+    }
+
+    if (env.type === 'host.drain.steer_declined') {
+      const senderId = String((env.payload && env.payload.bridgeId) || '');
+      if (senderId && senderId === this._bridgeInstanceId) return;
+      if (env.hostId && env.hostId !== this.hostId) return;
+      const declinedTurnId = String((env.payload && env.payload.turnId) || '');
+      if (!this.draining && declinedTurnId) {
+        await this._handleDrainingSteerDeclined(declinedTurnId);
+      }
+      return;
+    }
+
     if (env.type === 'turn.approval_decision') {
       const approvalId = env.payload && env.payload.approvalId;
       const decision = env.payload && env.payload.decision;
@@ -2463,16 +2588,32 @@ export class WebAgentHubBridge {
         const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
         const running = this.activeSessionTurns.get(queueKey);
         const nativeSteer = nativeSuperMasterSteer(running);
-        if (running && deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
-          if (nativeSteer && (this._hasSeenTurn(env.turnId) || this._preparingTurns.has(env.turnId))) return;
-          if (await this._trySteerRunningTurn(env, queueKey, running, nativeSteer) && env.turnId) {
-            this._markTurnSeen(env.turnId);
-            this._ackPendingTurn(env.turnId);
+        if (deliveryMode === 'steer') {
+          let accepted = false;
+          if (running && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
+            if (nativeSteer && (this._hasSeenTurn(env.turnId) || this._preparingTurns.has(env.turnId))) return;
+            accepted = Boolean(await this._trySteerRunningTurn(env, queueKey, running, nativeSteer));
+            if (accepted && env.turnId) {
+              this._markTurnSeen(env.turnId);
+              this._ackPendingTurn(env.turnId);
+              this._publishHostGroup('host.drain.steer_accepted', env.sessionId, { turnId: env.turnId });
+            }
+            if (nativeSteer) {
+              this._notifyActiveSessions();
+              this._maybeReleaseDrainingSession(env.sessionId);
+              this._checkDrainComplete();
+            }
           }
-          if (nativeSteer) {
-            this._notifyActiveSessions();
-            this._maybeReleaseDrainingSession(env.sessionId);
-            this._checkDrainComplete();
+          const sid = String(env.sessionId);
+          if (!accepted && env.turnId && (
+            this._drainingOwnedSessions.has(sid)
+            || this._drainingReleasedSessions.has(sid)
+            || this._hasSessionWork(sid)
+          )) {
+            this._publishHostGroup('host.drain.steer_declined', sid, { turnId: env.turnId });
+            if (!this._hasSessionWork(sid)) {
+              this._maybeReleaseDrainingSession(sid);
+            }
           }
         }
       }
@@ -2558,9 +2699,35 @@ export class WebAgentHubBridge {
       const externallyLocked = Boolean(!running && sid && this._isExternallyLocked(sid));
       const externallyDraining = Boolean(!running && sid && (this.externalDrainingSessions.has(sid) || externallyLocked));
 
-      if (externallyDraining && deliveryMode === 'steer') {
-        // The draining/owning bridge running this active session handles in-flight steering (and ACKs it).
-        return;
+      if (externallyDraining && deliveryMode === 'steer' && !steerFallback) {
+        const turnId = String(env.turnId || '');
+        if (turnId && this._hasSeenTurn(turnId)) {
+          this._deferredDrainingSteers.delete(turnId);
+          this._ackPendingTurn(turnId);
+          return;
+        }
+        const now = Date.now();
+        this._pruneDeferredDrainingSteers(now);
+        const canOldBridgeSteer = this._canDrainingBridgeHandleSteer(env);
+        const alreadyDeclined = Boolean(turnId && this._declinedDrainingSteerIds.delete(turnId));
+        const priorDeferred = turnId ? this._deferredDrainingSteers.get(turnId) : null;
+        const takeoverAfterDefer = Boolean(
+          !canOldBridgeSteer
+          || alreadyDeclined
+          || (fromPendingRecovery && priorDeferred && (now - priorDeferred.deferredAt) >= DEFERRED_DRAINING_STEER_GRACE_MS),
+        );
+        if (!takeoverAfterDefer) {
+          // Give the draining/owning bridge one bounded chance to steer & ACK; fall back if declined or still unacked.
+          if (turnId && !priorDeferred) {
+            if (this._deferredDrainingSteers.size >= MAX_DEFERRED_DRAINING_STEERS) {
+              this._deferredDrainingSteers.delete(this._deferredDrainingSteers.keys().next().value);
+            }
+            this._deferredDrainingSteers.set(turnId, { env, originTrusted: fromHub, deferredAt: now });
+          }
+          this._probeExternalDrainingSessions();
+          return;
+        }
+        if (turnId) this._deferredDrainingSteers.delete(turnId);
       }
 
       if (env.turnId) {
@@ -2593,7 +2760,9 @@ export class WebAgentHubBridge {
           this._lockWaitingSessions.add(sid);
           this._ensureExternalLockPoll();
         }
-        const queuePosition = this._enqueueTurn(env);
+        const queuePosition = this._enqueueTurn(env, {
+          interrupt: deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload),
+        });
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
         if (mutesFollowupEvents(env.payload)) return;

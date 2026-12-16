@@ -9073,8 +9073,11 @@
     }
 
     const hint = stream.tool || '';
+    const queuedReason = stream.queued && typeof stream.queuedReason === 'string' ? stream.queuedReason.trim() : '';
     const notes = Array.isArray(stream.liveProgress) ? stream.liveProgress : [];
-    const currentHint = (!waiting && !stream.queued && hint) ? normalizeLiveProgressSnippet(hint, 220) : '';
+    const currentHint = queuedReason
+      ? normalizeLiveProgressSnippet(queuedReason, 220)
+      : ((!waiting && !stream.queued && hint) ? normalizeLiveProgressSnippet(hint, 220) : '');
     const priorNotes = (!waiting && !stream.queued)
       ? notes.filter((note) => note && note !== currentHint).slice(-2)
       : [];
@@ -9113,6 +9116,10 @@
       ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
     const tools = displayedTrace.tools || [];
     let trace = row.querySelector('details.activity-trace');
+    if (trace && stream.queued && queuedReason && tools.length === 0 && !fragments?.length) {
+      trace.remove();
+      trace = null;
+    }
     if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
       trace = createExecutionTrace({ ...displayedTrace, tools });
       (progressFeed || promptRef || status).after(trace);
@@ -14723,7 +14730,7 @@
     return {
       ...steering,
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
-      ...(stream.queued ? { queued: false } : {}),
+      ...(stream.queued ? { queued: false, queuedReason: '', queuePosition: 0 } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
       ...(eventAt !== null ? { eventAt: Math.max(stream.eventAt || 0, eventAt) } : {}),
       ...(progressAt > 0 ? { lastProgressAt: Math.max(stream.lastProgressAt || 0, progressAt) } : {}),
@@ -15009,9 +15016,21 @@
       }
       if (p.queued) {
         const current = state.sessionStreams.get(targetSid);
-        if (current?.turnId === incomingTurn && current.awaiting && !current.queued) {
-          upsertSessionStream(targetSid, (stream) => ({ ...stream, queued: true }), incomingTurn);
-          if (isActive) scheduleLiveStreamRender();
+        if (current?.turnId === incomingTurn && (current.awaiting || current.queued)) {
+          const queuedLabel = typeof p.label === 'string' ? p.label.trim() : '';
+          const queuePosition = Number.isInteger(p.queuePosition) && p.queuePosition > 0 ? p.queuePosition : 0;
+          const changed = !current.queued
+            || (queuedLabel && current.queuedReason !== queuedLabel)
+            || (queuePosition && current.queuePosition !== queuePosition);
+          if (changed) {
+            upsertSessionStream(targetSid, (stream) => ({
+              ...stream,
+              queued: true,
+              ...(queuedLabel ? { tool: queuedLabel, queuedReason: queuedLabel } : {}),
+              ...(queuePosition ? { queuePosition } : {}),
+            }), incomingTurn);
+            if (isActive) scheduleLiveStreamRender();
+          }
         }
         return;
       }

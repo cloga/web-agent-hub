@@ -4278,6 +4278,9 @@ test('chat preferences round-trip per session without changing legacy DSH or Cop
   assert.equal((await handleSubmitTurn(req('sm', { prompt: 'Check the legacy Super Master path' }))).status, 202);
   const turns = sent.filter((event) => event.type === 'turn.start');
   assert.equal(turns.length, 2);
+  assert.equal(turns[0].payload.foregroundInteractive, true);
+  assert.equal(turns[0].payload.turnProfile, undefined);
+  assert.equal(turns[1].payload.turnProfile, 'super_master_interactive');
   assert.deepEqual(turns.map((event) => [event.hostId, event.payload.model, event.payload.reasoningEffort]), [
     ['desktop', undefined, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
   ]);
