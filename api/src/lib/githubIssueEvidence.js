@@ -41,7 +41,7 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env, fetchImpl = globalThis.fetch } = {}) {
+function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env, fetchImpl } = {}) {
   const repo = normalizeRepo(rawRepo);
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const prefix = `${API}/${repo}`;
@@ -49,7 +49,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
   const repoReadToken = () => premergeReadTokenForRepo(repo, env);
   async function read(path, accessToken = '', requestSignal = signal) {
     try {
-      const response = await fetchImpl(`${prefix}${path}`, {
+      const response = await (fetchImpl || globalThis.fetch)(`${prefix}${path}`, {
         method: 'GET', redirect: 'manual', signal: requestSignal,
         headers: {
           Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
