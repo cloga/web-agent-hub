@@ -1,7 +1,7 @@
 'use strict';
 
-const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
-const { isHostOnline, isHostExecutionHealthy, normalizeHostCapacity, HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { canMemberAccessAgentNode, canMemberAccessSession, canMemberDispatchHost } = require('./auth');
+const { isHostOnline, isHostExecutionHealthy, normalizeHostCapacity, projectHostTelemetry } = require('./hostCapacity');
 const { canMemberAccessSessionRecord, canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -22,6 +22,16 @@ const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const iso = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value))
   ? new Date(value).toISOString() : null;
 
+function canViewOrder(member, order, nodes) {
+  if (!canAccessWorkOrder(member, order, nodes)) return false;
+  const canView = (hostId, workspaceId) => canMemberDispatchHost(member, hostId, { workspaceId }, nodes).allowed;
+  return (!order.targetHostId || canView(order.targetHostId, order.targetWorkspaceId))
+    && (order.targets || []).every((target) => canView(target.hostId, target.workspaceId))
+    && Object.entries(order.nodes || {}).every(([hostId, node]) => !node || canView(node.hostId || hostId, node.workspaceId))
+    && (order.appends || []).every((append) => !append?.targetHostId || canView(append.targetHostId))
+    && Object.entries(order.configSnapshot?.nodes || {}).every(([hostId, node]) => !node || canView(node.hostId || hostId, node.workspaceId));
+}
+
 function label(value, limit, fallback) {
   if (typeof value !== 'string') return fallback;
   const text = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
@@ -32,20 +42,6 @@ function label(value, limit, fallback) {
   return text.slice(0, limit) || fallback;
 }
 
-function projectLoad(hb, now, online) {
-  const load = hb.load;
-  const sampledAt = iso(load?.sampledAt);
-  const age = sampledAt ? now - Date.parse(sampledAt) : Infinity;
-  const pct = (n) => typeof n === 'number' && n >= 0 && n <= 100 ? Math.round(n) : null;
-  const valid = online && age >= 0 && age < HOST_ONLINE_TTL_MS;
-  const cpuPct = valid ? pct(load?.cpuPct) : null;
-  const memPct = valid ? pct(load?.memPct) : null;
-  const group = load?.machineGroupId ?? hb.machineGroupId;
-  const machineGroupId = typeof group === 'string'
-    && /^(?:group_)?[a-f0-9]{16,64}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(group) ? group : null;
-  return { cpuPct, memPct, fresh: cpuPct !== null || memPct !== null, sampledAt, machineGroupId };
-}
-
 function projectHost(hostId, node, hb, member, now, isUpdateAvailable) {
   const lastSeenAt = iso(hb.lastSeenAt);
   const reachable = lastSeenAt && Date.parse(lastSeenAt) <= now && isHostOnline(hb, now);
@@ -53,6 +49,9 @@ function projectHost(hostId, node, hb, member, now, isUpdateAvailable) {
   const healthy = isHostExecutionHealthy(hb, { requireSdk: adapterType === 'copilot-cli' });
   const online = Boolean(reachable && healthy);
   const capacity = normalizeHostCapacity(hb);
+  const telemetry = projectHostTelemetry(hb, now);
+  const { cpuPct, memoryPct, freshness } = telemetry.loadSummary;
+  const fresh = Boolean(reachable && freshness === 'fresh');
   const hidden = member.role !== 'owner' ? (node?.hiddenWorkspaces?.[member.memberId] || []) : [];
   const pushReports = Array.isArray(hb.workspaceTree)
     ? hb.workspaceTree.flatMap((ws) => ws && !hidden.includes(ws.workspaceId) ? [ws.git?.pushHealth] : [])
@@ -64,8 +63,14 @@ function projectHost(hostId, node, hb, member, now, isUpdateAvailable) {
     health: online ? 'ok' : reachable ? 'degraded' : 'unknown',
     version, updateAvailable: isUpdateAvailable(adapterType, hb), pushHealthSummary,
     busy: Boolean(online && capacity.busy), activeTurnsCount: online ? capacity.activeTurnsCount : null,
-    queuedTurnsCount: online && hb.queuedTurnsCount != null ? capacity.queuedTurnsCount ?? null : null,
-    load: projectLoad(hb, now, online), otherActiveTurnsCount: 0,
+    queuedTurnsCount: online ? telemetry.queuedTurnsCount : null,
+    load: {
+      cpuPct: fresh && cpuPct !== 'unknown' ? cpuPct : null,
+      memPct: fresh && memoryPct !== 'unknown' ? memoryPct : null,
+      fresh, sampledAt: fresh ? new Date(hb.loadSummary.sampledAtMs).toISOString() : null,
+      machineGroupId: reachable ? telemetry.machineGroupId ?? null : null,
+    },
+    otherActiveTurnsCount: 0,
     activeWork: [], activeOverflowCount: 0, queuedWork: [], queuedOverflowCount: 0,
     recentCompleted: [], recentOverflowCount: 0,
   };
@@ -106,27 +111,35 @@ function assignOrder(order, owner, hosts, sessions, counts, now) {
   }
   const verified = order.verificationStatus === 'verified';
   if (verified && verifier) recent(verifier, iso(order.verifiedAt), 'verified');
-  for (const hostId of workOrderTargetIds(order)) {
+  const targets = workOrderTargetIds(order);
+  const fallbackAppendHost = (order.targetHostIds || Object.keys(order.nodes || {}))[0] || order.targetHostId;
+  const appendHost = (append) => append?.targetHostId || fallbackAppendHost;
+  const appends = order.appends || [];
+  for (const hostId of new Set([...targets, ...appends.filter(Boolean).map(appendHost)])) {
     const host = hosts.get(hostId);
     if (!host) continue;
     const node = order.nodes?.[hostId];
-    const append = (order.appends || []).findLast((item) => item.targetHostId === hostId && ACTIVE.has(item.status));
+    const append = appends.findLast((item) => appendHost(item) === hostId && ACTIVE.has(item?.status));
+    const queuedAppend = appends.find((item) => appendHost(item) === hostId && item?.status === 'queued');
     const target = order.targets?.find((item) => item.hostId === hostId);
     const runStatus = append?.status || node?.status
-      || (target?.status && target.status !== 'pending' ? target.status : order.status);
+      || (target?.status && target.status !== 'pending' ? target.status : targets.includes(hostId) ? order.status : null);
     if (ACTIVE.has(runStatus)) {
       running = true;
       const rework = ['retrying', 'reworking'].includes(runStatus) || order.verificationReworkPending || append?.rework === true;
       run(host, 'executor', rework ? '自动返工中' : runStatus === 'preparing' ? '准备中' : '开发中',
         append ? append.startedAt : node?.startedAt || (runStatus === 'running' ? order.startedAt : null),
         append?.execSessionId || node?.execSessionId || target?.sessionId || order.execSessionId);
-    } else if (QUEUED.has(order.status)) {
+    }
+    if (queuedAppend || (!ACTIVE.has(runStatus) && targets.includes(hostId) && QUEUED.has(order.status))) {
       queued = true;
       const blockers = order.dependencyState?.blockers;
       const conflict = Array.isArray(blockers) && blockers.some((blocker) => CONFLICTS.has(blocker?.kind));
-      host.queuedWork.push({ ...details(), createdAt: iso(order.createdAt), waitReason: conflict ? '等待路径冲突解除'
-        : order.status === 'queued_blocked' ? '等待前置工单' : '等待调度' });
-    } else if ((verified || COMPLETE.has(node?.status || order.status)) && host !== (verified ? verifier : null)) {
+      host.queuedWork.push({ ...details(), createdAt: iso(queuedAppend?.createdAt || order.createdAt),
+        waitReason: queuedAppend ? '等待会话空闲' : conflict ? '等待路径冲突解除'
+          : order.status === 'queued_blocked' ? '等待前置工单' : '等待调度' });
+    } else if (!ACTIVE.has(runStatus) && targets.includes(hostId)
+      && (verified || COMPLETE.has(node?.status || order.status)) && host !== (verified ? verifier : null)) {
       const completedAt = (verified && order.verifiedAt) || node?.completedAt || node?.finishedAt || order.completedAt || order.finishedAt;
       recent(host, iso(completedAt), verified ? 'verified' : 'completed');
     }
@@ -170,10 +183,11 @@ function fitDashboard(generatedAt, summary, visible) {
   return snapshot;
 }
 
-async function buildAgentDashboard(store, member, now, isUpdateAvailable) {
+async function buildAgentDashboard(store, member, isUpdateAvailable, clock = Date.now) {
   const [nodeList, heartbeatList, sessionList] = await Promise.all([
     store.listAgentNodes(), store.listHosts(), store.listSessionsForMember(member.memberId, member.role === 'owner'),
   ]);
+  const now = clock();
   const nodes = new Map(nodeList.map((node) => [node.agentId, node]));
   const heartbeats = new Map(heartbeatList.map((hb) => [hb.hostId, hb]));
   const hosts = new Map();
@@ -192,7 +206,7 @@ async function buildAgentDashboard(store, member, now, isUpdateAvailable) {
       const orders = await store.listWorkOrders(owner.sessionId, 200, { includeAll: true, projection: 'summary', allowBlobRead: false });
       for (const order of orders) {
         if (order.roomId !== owner.sessionId || !order.workOrderId || !id(order.workOrderId) || isInternalWorkOrder(order)
-          || !canAccessWorkOrder(member, order, nodes)) continue;
+          || !canViewOrder(member, order, nodes)) continue;
         assignOrder(order, owner, hosts, sessions, counts, now);
       }
     }));

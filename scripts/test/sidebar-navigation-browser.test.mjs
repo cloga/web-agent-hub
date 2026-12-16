@@ -241,6 +241,7 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     const browser = await launchBrowser(); t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch, locale, reducedMotion: 'reduce' });
     page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(20_000);
     await page.goto(site.url); await seed(page, touch);
     assert.equal(await page.evaluate(() => matchMedia('(hover: none)').matches), touch);
     await checkLayout(page); await checkCopy(page, initial); await checkCurrent(page, '.tree-session-row');

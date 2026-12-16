@@ -123,8 +123,8 @@
       if (typeof value !== 'number' || value < 0 || value > 100) return element('span', `${name} —`);
       const label = element('label', `${name} ${value}%`, 'agent-dashboard-meter');
       const progress = element('progress');
-      progress.max = 10;
-      progress.value = Math.round(value / 10);
+      progress.max = 100;
+      progress.value = value;
       label.append(progress);
       return label;
     }
@@ -208,7 +208,7 @@
       const load = element('div', '', 'agent-dashboard-capacity');
       load.append(element('span', `活跃回合 ${count(agent.activeTurnsCount)}`), element('span', `队列 ${count(agent.queuedTurnsCount)}`));
       if (agent.load?.fresh) load.append(loadBar('CPU', agent.load.cpuPct), loadBar('内存', agent.load.memPct));
-      else load.append(element('span', '负载未上报', 'agent-dashboard-muted'));
+      else load.append(element('span', '负载未知', 'agent-dashboard-muted'));
       el.append(element('h4', agent.displayName), meta, load, element('h5', '当前工作'));
       const active = agent.activeWork || [];
       if (active.length || agent.activeOverflowCount) el.append(workList(active, 'active', agent.hostId, agent.activeOverflowCount));

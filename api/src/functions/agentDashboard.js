@@ -12,7 +12,7 @@ async function handleAgentDashboard(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, headers, jsonBody: { ok: false, error: 'Unauthorized' } };
   try {
-    const jsonBody = await buildAgentDashboard(getStore(), member, Date.now(), isHostUpdateAvailable);
+    const jsonBody = await buildAgentDashboard(getStore(), member, isHostUpdateAvailable);
     return { status: 200, headers, jsonBody };
   } catch (error) {
     context.error('Cannot load the agent dashboard:', error.name, error.code);

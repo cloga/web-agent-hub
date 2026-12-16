@@ -316,8 +316,7 @@
         </div>
         <div class="sidebar-footer">
           <button id="agent-dashboard-btn" type="button" class="btn-ghost-sm agent-dashboard-entry" aria-haspopup="dialog">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
-            <span id="agent-dashboard-btn-label">Agent 看板</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span id="agent-dashboard-btn-label">Agent 看板</span>
           </button>
           <div class="sidebar-footer-row">
             <div id="member-badge" class="member-badge"></div>
@@ -1392,10 +1391,7 @@
     <div id="agent-dashboard-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="agent-dashboard-title">
       <div class="modal-card agent-dashboard-sheet">
         <header class="agent-dashboard-header">
-          <div class="agent-dashboard-heading">
-            <h3 id="agent-dashboard-title">Agent 看板</h3>
-            <button id="agent-dashboard-close" type="button" class="icon-btn" aria-label="关闭 Agent 看板">×</button>
-          </div>
+          <div class="agent-dashboard-heading"><h3 id="agent-dashboard-title">Agent 看板</h3><button id="agent-dashboard-close" type="button" class="icon-btn" aria-label="关闭 Agent 看板">×</button></div>
           <div class="agent-dashboard-actions">
             <label class="agent-dashboard-auto"><input id="agent-dashboard-auto" type="checkbox" checked /> 自动刷新 15s</label>
             <button id="agent-dashboard-refresh" type="button" class="btn-ghost-sm">刷新</button>
@@ -1410,15 +1406,12 @@
           <button id="agent-dashboard-tab-offline" type="button" role="tab" data-filter="offline" aria-selected="false" aria-controls="agent-dashboard-panel" tabindex="-1">离线</button>
         </div>
         <div id="agent-dashboard-panel" class="agent-dashboard-body" role="tabpanel" aria-labelledby="agent-dashboard-tab-all" tabindex="0">
-          <div class="agent-dashboard-notice hidden">
-            <span id="agent-dashboard-status" role="status"></span>
-            <button id="agent-dashboard-retry" type="button" class="btn-ghost-sm hidden">重试</button>
-          </div>
+          <div class="agent-dashboard-notice hidden"><span id="agent-dashboard-status" role="status"></span><button id="agent-dashboard-retry" type="button" class="btn-ghost-sm hidden">重试</button></div>
           <div class="agent-dashboard-grid"></div>
         </div>
       </div>
     </div>
-
+ 
     <script src="/qr.js" defer></script>
     <script src="/queue-manager.js" defer></script>
     <script src="/game-audio-controls.js" defer></script>

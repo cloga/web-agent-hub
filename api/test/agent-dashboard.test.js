@@ -6,7 +6,7 @@ const Module = require('node:module');
 const { AzureStorageStore } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { buildAgentDashboard: build } = require('../src/lib/agentDashboard');
-const buildAgentDashboard = (store, member, now) => build(store, member, now, () => false);
+const buildAgentDashboard = (store, member, now) => build(store, member, () => false, () => now);
 
 const originalLoad = Module._load;
 let registration;
@@ -23,6 +23,7 @@ try {
 const now = Date.parse('2026-12-16T02:37:00.000Z');
 const time = (minutes) => new Date(now - minutes * 60_000).toISOString();
 const member = { memberId: 'member-a', role: 'member', allowedHosts: [] };
+const group = `mg_${'2a'.repeat(16)}`;
 const node = (agentId, allowedMembers = [member.memberId]) => ({ agentId, allowedMembers, displayName: `Agent ${agentId}` });
 const room = (sessionId, hosts, memberId = member.memberId) => ({ sessionId, memberId, kind: 'room', participants: hosts });
 const order = (workOrderId, overrides = {}) => ({
@@ -32,6 +33,7 @@ const order = (workOrderId, overrides = {}) => ({
 
 test('route is member-authenticated, GET only and never caches the response', async (t) => {
   t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'fetch', () => assert.fail('dashboard must not call GitHub or an LLM'));
   assert.equal(registration.route, 'agent-dashboard');
   assert.deepEqual(registration.methods, ['GET']);
   const anonymous = await registration.handler({ headers: new Headers() });
@@ -63,8 +65,9 @@ test('applies node, room, work-order and session ACL before projecting roles and
     listHosts: async () => [
       { hostId: 'worker', adapterType: 'copilot-cli', lastSeenAt: time(0), activeTurnsCount: 3, queuedTurnsCount: 2,
         machine: 'private-hostname', workspaceTree: [{ path: localPath, git: { pushHealth: 'warning' } }],
-        load: { cpuPct: 0, memPct: 42, sampledAt: time(0), machineGroupId: 'group_0123456789abcdef' } },
-      { hostId: 'reviewer', adapterType: 'dsh', lastSeenAt: time(0), load: { cpuPct: 98, memPct: 20, sampledAt: time(5) } },
+        machineGroupId: group, loadSummary: { cpuPct: 0, memoryPct: 40, sampledAtMs: now } },
+      { hostId: 'reviewer', adapterType: 'dsh', lastSeenAt: time(0),
+        loadSummary: { cpuPct: 90, memoryPct: 20, sampledAtMs: Date.parse(time(2)) } },
     ],
     listSessionsForMember: async () => [
       room('room-a', ['worker', 'reviewer']), room('mixed-room', ['worker', 'foreign']),
@@ -103,7 +106,7 @@ test('applies node, room, work-order and session ACL before projecting roles and
     [['自动返工中', time(2), undefined, 42]]);
   assert.equal(worker.otherActiveTurnsCount, 2);
   assert.equal(worker.pushHealthSummary, 'warning');
-  assert.deepEqual(worker.load, { cpuPct: 0, memPct: 42, fresh: true, sampledAt: time(0), machineGroupId: 'group_0123456789abcdef' });
+  assert.deepEqual(worker.load, { cpuPct: 0, memPct: 40, fresh: true, sampledAt: time(0), machineGroupId: group });
   assert.equal(reviewer.load.cpuPct, null);
   assert.equal(reviewer.load.fresh, false);
   assert.equal(offline.load.memPct, null);
@@ -127,6 +130,43 @@ test('Azure dashboard reads inline summaries but never downloads Blob-only legac
     },
   };
   assert.deepEqual((await buildAgentDashboard(store, member, now)).agents[0].activeWork.map((item) => item.workOrderId), ['inline']);
+});
+
+test('excludes hidden workspace work and respects queued and relocated append attempts', async () => {
+  const store = {
+    listAgentNodes: async () => [
+      { ...node('worker'), hiddenWorkspaces: { [member.memberId]: ['private'] } },
+      node('backup'),
+      node('foreign', ['someone-else']),
+    ],
+    listHosts: async () => [
+      { hostId: 'worker', lastSeenAt: time(0), queuedTurnsCount: 'invalid',
+        loadSummary: { cpuPct: 10, sampledAtMs: now } },
+      { hostId: 'backup', lastSeenAt: time(0),
+        machineGroupId: 'private-hostname', loadSummary: { memoryPct: 40, sampledAtMs: Date.parse(time(5)) } },
+    ],
+    listSessionsForMember: async () => [room('room-a', ['worker', 'backup'])],
+    listWorkOrders: async () => [
+      order('private-workspace', { targetWorkspaceId: 'private' }),
+      order('private-append', { appends: [{ targetHostId: 'foreign', status: 'running' }] }),
+      order('queued-append', { status: 'running', nodes: { worker: { status: 'completed' } },
+        appends: [{ targetHostId: 'worker', status: 'queued', createdAt: time(3) }] }),
+      order('relocated-append', { nodes: { worker: { status: 'completed' } },
+        appends: [{ targetHostId: 'backup', status: 'running', startedAt: time(1) }] }),
+    ],
+  };
+  const snapshot = await buildAgentDashboard(store, member, now);
+  const [backup, worker] = snapshot.agents;
+  assert.equal(backup.hostId, 'backup');
+  assert.deepEqual(backup.activeWork.map((item) => [item.workOrderId, item.currentRunStartedAt]), [['relocated-append', time(1)]]);
+  assert.equal(backup.load.machineGroupId, null);
+  assert.equal(worker.load.cpuPct, 10);
+  assert.equal(worker.load.memPct, null);
+  assert.equal(worker.queuedTurnsCount, null);
+  assert.deepEqual(worker.queuedWork.map((item) => item.workOrderId), ['queued-append']);
+  assert.equal(snapshot.summary.runningWorkOrdersCount, 1);
+  assert.equal(snapshot.summary.queuedWorkOrdersCount, 1);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-|foreign/);
 });
 
 test('enforces the actual UTF-8 envelope with stable, explicit overflows and no fake turns', async () => {

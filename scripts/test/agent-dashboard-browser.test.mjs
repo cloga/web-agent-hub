@@ -37,7 +37,7 @@ test('Agent Dashboard opens on demand and fits all three themes', async (t) => {
           assert.equal(requests, 1);
           assert.equal(await dashboard.getByRole('link', { name: 'PR #42 ↗' }).getAttribute('href'),
             'https://github.com/org/repo/pull/42');
-          assert.equal(await dashboard.getByText('负载未上报').count(), 2);
+          assert.equal(await dashboard.getByText('负载未知').count(), 2);
           await dashboard.getByText('排队中 (1)', { exact: true }).click();
           assert.ok(await dashboard.getByText('等待前置工单').isVisible());
           await dashboard.getByText('近 24h 已完成 (1)', { exact: true }).click();
@@ -63,6 +63,12 @@ test('Agent Dashboard opens on demand and fits all three themes', async (t) => {
             status = 403;
             await dashboard.getByRole('button', { name: '重试' }).click();
             await dashboard.getByText(/无权查看/).waitFor();
+            assert.equal(await dashboard.locator('.agent-dashboard-card').count(), 0);
+            assert.equal(await dashboard.locator('#agent-dashboard-fleet').innerText(), '');
+          } else if (theme === 'tech') {
+            status = 401;
+            await dashboard.getByRole('button', { name: '刷新', exact: true }).click();
+            await dashboard.getByText(/登录已失效/).waitFor();
             assert.equal(await dashboard.locator('.agent-dashboard-card').count(), 0);
           }
           await dashboard.getByRole('button', { name: '任务看板' }).click();
