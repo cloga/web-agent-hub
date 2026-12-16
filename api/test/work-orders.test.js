@@ -732,6 +732,19 @@ test('workOrders status views filter before limiting and keep ledger text out of
   assert.equal(fullList.compact, false);
   assert.equal(fullList.totalCount, 64);
   assert.equal((await list('status=active')).workOrders.find((wo) => wo.workOrderId === 'wo_pending').prompt, large);
+  for (const [workOrderId, createdAt] of [['wo_queue_old', newest], ['wo_queue_new', recent]]) {
+    await store.createWorkOrder(roomId, { workOrderId, roomId, status: 'queued_blocked', createdAt });
+  }
+  const queued = await list('status=queued_blocked&compact=1');
+  assert.equal(queued.totalCount, 2);
+  assert.equal(queued.truncated, false);
+  assert.deepEqual(queued.workOrders.map(({ workOrderId, status }) => [workOrderId, status]), [
+    ['wo_queue_new', 'queued_blocked'], ['wo_queue_old', 'queued_blocked'],
+  ]);
+  const limited = await list('status=queued_blocked&limit=1');
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.totalCount, 2);
+  assert.deepEqual(limited.workOrders.map(({ workOrderId }) => workOrderId), ['wo_queue_new']);
   for (const [query, code] of [
     ['status=', 'INVALID_STATUS_FILTER'], ['status=running', 'INVALID_STATUS_FILTER'],
     ...['', '0', '-1', '51', '1.5', '1e1'].map((value) => [`limit=${value}`, 'INVALID_LIMIT']),

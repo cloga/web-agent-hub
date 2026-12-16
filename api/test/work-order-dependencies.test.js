@@ -11,7 +11,12 @@ const {
   validatePrerequisiteRefs,
   detectDependencyCycle,
   evaluateWorkOrderDependencies,
+  findActiveConflicts,
 } = require('../src/lib/workOrderDependencies');
+const { isClosedForSweep } = require('../src/lib/dueWorkOrderSweep');
+const { isActiveWorkOrderForStatus } = require('../src/lib/workOrders');
+const { TERMINAL_STATUSES } = require('../src/lib/workOrderInbox');
+const { compactSuperMasterDirectory } = require('../src/lib/superMaster');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -320,7 +325,51 @@ test('1->N fan-out and M->1 fan-in persist queued_blocked without occupying slot
   assert.equal((await store.listPendingTurns('worker-a')).length, 3);
 });
 
-test('prerequisite permanent failure records visible permanently_blocked reason; update and cancel work', async (t) => {
+test('permanently blocked queues retire even when dependencyState already recorded the failure', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const nowMs = Date.now();
+  const at = new Date(nowMs).toISOString();
+  const root = await store.createWorkOrder(roomId, { workOrderId: 'wo_pred', status: 'stopped' });
+  const queued = await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_child', status: 'queued_blocked', verificationStatus: 'verifying', verificationReworkPending: true,
+    dependsOn: [{ kind: 'verified', workOrderId: root.workOrderId, roomId }],
+    followupHook: { status: 'wake_pending', wakeLeaseUntil: nowMs + 1000 },
+  });
+  const evaluation = await evaluateWorkOrderDependencies(queued, { roomOrders: [root, queued], nowMs });
+  assert.equal(evaluation.state, 'permanently_blocked');
+  await store.mutateWorkOrder(roomId, queued.workOrderId, () => ({ patch: {
+    dependencyState: { status: evaluation.state, blockers: evaluation.blockers, reason: evaluation.reason, checkedAt: at },
+  } }));
+
+  const promote = () => sessions.promoteQueuedBlockedWorkOrder(store, roomId, queued.workOrderId, { nowMs });
+  assert.deepEqual(await promote(), { changed: true, state: 'permanently_blocked' });
+  const retired = await store.getWorkOrder(roomId, queued.workOrderId);
+  assert.equal(retired.status, 'blocked');
+  assert.equal(retired.archivedAt, at);
+  assert.equal(retired.closedAt, at);
+  assert.equal(retired.closedReason, 'dependency_permanently_blocked');
+  assert.equal(retired.followupHook.status, 'cancelled');
+  assert.equal(retired.followupHook.cancelReason, retired.closedReason);
+  assert.equal(retired.followupHook.wakeLeaseUntil, 0);
+  assert.deepEqual(retired.dependencyState.blockers, evaluation.blockers);
+  assert.equal(isActiveWorkOrderForStatus(retired), false);
+  assert.equal(isClosedForSweep(retired), true);
+  const sibling = { ...queued, workOrderId: 'wo_still_queued' };
+  const activeWorkOrders = [retired, sibling].map((order) => ({
+    workOrderId: order.workOrderId, roomId, status: order.status,
+    ...(order === sibling ? { summary: 'x'.repeat(16_000) } : {}),
+  }));
+  const directory = { agents: [], activeWorkOrders, delegatedWorkOrders: [], groups: [] };
+  assert.equal(compactSuperMasterDirectory(directory, TERMINAL_STATUSES,
+    new Map([[sibling.workOrderId, { tier: 0, createdAt: nowMs }]])), true);
+  assert.equal(directory.queuedBlockedSummary.total, 1);
+  assert.deepEqual(await promote(), { changed: false, state: 'skipped' });
+  assert.deepEqual(await store.getWorkOrder(roomId, queued.workOrderId), retired);
+  assert.equal(sent.length, 0);
+});
+
+test('queued dependencies can be edited and stopped before the order retires', async (t) => {
   const { store, smSession } = await createDependencyFixture(t);
   const sessionId = smSession.sessionId;
   await store.createWorkOrder(sessionId, {
@@ -345,16 +394,6 @@ test('prerequisite permanent failure records visible permanently_blocked reason;
     },
   }));
   const childId = childRes.jsonBody.workOrder.workOrderId;
-
-  // Fail prerequisite -> reconciler marks permanently_blocked with clear reason
-  await store.mutateWorkOrder(sessionId, 'wo_pred', () => ({
-    patch: { status: 'stopped', stoppedAt: new Date().toISOString(), verificationStatus: 'stopped' },
-  }));
-  await sessions.reconcileAllExpiredRoomBatches(store, Date.now());
-  const blocked = await store.getWorkOrder(sessionId, childId);
-  assert.equal(blocked.status, 'queued_blocked');
-  assert.equal(blocked.dependencyState.status, 'permanently_blocked');
-  assert.match(blocked.dependencyState.reason, /wo_pred/);
 
   // Cycle rejection on PATCH /dependencies
   const cycleRes = await sessions.handleUpdateWorkOrderDependencies(makeReq({
@@ -384,6 +423,98 @@ test('prerequisite permanent failure records visible permanently_blocked reason;
   const stoppedChild = await store.getWorkOrder(sessionId, childId);
   assert.ok(stoppedChild.stoppedAt);
   assert.equal(stoppedChild.verificationStatus, 'stopped');
+});
+
+test('archived Super Master queues retire without creating execution; active rooms still dequeue', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const nowMs = Date.now();
+  const archivedAt = new Date(nowMs).toISOString();
+  const archivedRoom = smSession.sessionId;
+  await store.updateSession(archivedRoom, { archivedAt });
+  const activeRoom = 'sm_current';
+  const groupRoom = 's_project';
+  await store.createSession({ sessionId: activeRoom, memberId: 'owner', kind: 'single', isSuperMaster: true });
+  await store.createSession({ sessionId: groupRoom, memberId: 'owner', kind: 'room', participants: ['worker-a'], archivedAt });
+  const repo = 'example/project';
+  const projectRepo = { repo };
+  const createQueued = (roomId, workOrderId, extra = {}) => store.createWorkOrder(roomId, {
+    workOrderId, status: 'queued_blocked', createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo },
+    queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo },
+    ...extra,
+  });
+  await createQueued(archivedRoom, 'wo_stranded', { followupHook: { status: 'registered' } });
+  await createQueued(archivedRoom, 'wo_closed_pr', {
+    dependsOn: [{ kind: 'pr_merged', repo, prNumber: 92 }], followupHook: { status: 'disposed' },
+  });
+  await createQueued(archivedRoom, 'wo_stale_stopped', { verificationStatus: 'stopped', stoppedAt: archivedAt });
+  await createQueued(activeRoom, 'wo_active_phase');
+  await createQueued(groupRoom, 'wo_normal_group');
+  const pubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key;Version=1.0;';
+  t.after(() => {
+    if (pubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = pubSub;
+  });
+  const broadcasts = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    broadcasts.push(JSON.parse(body));
+    return new Response(null, { status: 202 });
+  });
+  const created = t.mock.method(store, 'createSession');
+  const prReader = async () => ({ state: 'closed', merged: false });
+  const promote = (roomId, id) => sessions.promoteQueuedBlockedWorkOrder(store, roomId, id, { nowMs, prReader });
+  for (const [id, status, dependencyStatus] of [
+    ['wo_stranded', 'blocked', 'archived_phase_frozen'], ['wo_closed_pr', 'cancelled', 'superseded'],
+    ['wo_stale_stopped', 'cancelled', 'superseded'],
+  ]) {
+    assert.deepEqual(await promote(archivedRoom, id), { changed: true, state: dependencyStatus });
+    const saved = await store.getWorkOrder(archivedRoom, id);
+    assert.equal(saved.status, status);
+    assert.equal(saved.archivedAt, archivedAt);
+    assert.equal(saved.closedAt, archivedAt);
+    assert.equal(saved.dependencyState.status, dependencyStatus);
+    assert.match(saved.dependencyState.reason, /archived.*active phase/);
+    assert.equal(isClosedForSweep(saved), true);
+    assert.equal(isActiveWorkOrderForStatus(saved), false);
+  }
+  const stranded = await store.getWorkOrder(archivedRoom, 'wo_stranded');
+  assert.equal(stranded.followupHook.status, 'cancelled');
+  assert.equal(stranded.followupHook.cancelReason, 'archived_phase_frozen');
+  assert.deepEqual((await store.getWorkOrder(archivedRoom, 'wo_closed_pr')).followupHook, { status: 'disposed' });
+  assert.deepEqual(broadcasts.map(({ type, sessionId, payload }) =>
+    [type, sessionId, payload.workOrder.workOrderId, payload.workOrder.status]), [
+    ['room.work_order', archivedRoom, 'wo_stranded', 'blocked'],
+    ['room.work_order', archivedRoom, 'wo_closed_pr', 'cancelled'],
+    ['room.work_order', archivedRoom, 'wo_stale_stopped', 'cancelled'],
+  ]);
+  assert.equal(created.mock.callCount(), 0);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await store.listPendingTurns('worker-a'), []);
+  assert.equal((await promote(activeRoom, 'wo_active_phase')).state, 'dispatched');
+  assert.equal((await promote(groupRoom, 'wo_normal_group')).state, 'dispatched');
+  assert.equal((await store.listPendingTurns('worker-a')).length, 2);
+});
+
+test('dequeue retires the order if its Super Master phase is archived while preparing execution', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const nowMs = Date.now();
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_archive_race', status: 'queued_blocked', createdBy: { memberId: 'owner' },
+    queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo: { repo: 'example/project' } },
+  });
+  const createSession = store.createSession.bind(store);
+  let preparedSession;
+  t.mock.method(store, 'createSession', async (input) => {
+    preparedSession = await createSession(input);
+    await store.updateSession(roomId, { archivedAt: new Date(nowMs).toISOString() });
+    return preparedSession;
+  });
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_archive_race', { nowMs });
+  assert.deepEqual(promoted, { changed: true, state: 'archived_phase_frozen' });
+  assert.equal((await store.getWorkOrder(roomId, 'wo_archive_race')).dequeueLease, null);
+  assert.equal(await store.getSession(preparedSession.sessionId), null);
+  assert.deepEqual(await store.listPendingTurns('worker-a'), []);
 });
 
 test('concurrent dequeue sweeps prevent double-dispatch via atomic CAS lease', async (t) => {
@@ -664,6 +795,19 @@ test('a merged PR releases both conflict locks while the former writer is still 
   for (const candidate of [byPath, byScope]) {
     assert.equal((await evaluateWorkOrderDependencies(candidate, { roomOrders: [writer] })).state, 'ready');
   }
+});
+
+test('incomplete lead triage does not retain either lock without an active delivery append', () => {
+  const writer = lineageOrder('writer', {
+    status: 'running', verificationStatus: 'lead_triage_incomplete', conflictPaths: ['api'], conflictScope: 'rollout',
+  });
+  const byPath = lineageOrder('path', { conflictPaths: ['api/src'] });
+  const byScope = lineageOrder('scope', { conflictScope: 'rollout' });
+  assert.deepEqual(findActiveConflicts(byPath, [writer]), []);
+  assert.deepEqual(findActiveConflicts(byScope, [writer]), []);
+  writer.appends = [{ appendId: 'resume', status: 'queued' }];
+  assert.equal(findActiveConflicts(byPath, [writer])[0].kind, 'conflict_paths');
+  assert.equal(findActiveConflicts(byScope, [writer])[0].kind, 'conflict_scope');
 });
 
 test('a post-merge append holds both locks and invalidates local, cached, remote and same-PR lineage satisfaction', async () => {

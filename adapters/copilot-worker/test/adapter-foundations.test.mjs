@@ -112,11 +112,12 @@ test('get_task_status reports progress and delegates the compact list default to
     ['whitespace around current target', { roomId: ' s_master ', workOrderId: 'wo_one' }, 's_master/work-orders/wo_one', {}, direct],
     ['unclassified target', { roomId: 's_room', status: 'active', limit: 3 }, 's_room/work-orders',
       { compact: '1', status: 'active', limit: '3' }, '正在查询工单状态…'],
+    ['blocked queue', { status: 'queued_blocked' }, 's_master/work-orders', { compact: '1', status: 'queued_blocked' }, direct],
     ['full list', { compact: false, status: 'terminal' }, 's_master/work-orders', { status: 'terminal', limit: '15' }, direct],
     ['compact detail', { workOrderId: 'wo_one', compact: true, status: 'all', limit: 2 },
       's_master/work-orders/wo_one', { compact: '1' }, direct],
   ];
-  assert.deepEqual(tool.parameters.properties.status?.enum, ['active', 'terminal', 'all']);
+  assert.deepEqual(tool.parameters.properties.status?.enum, ['active', 'terminal', 'all', 'queued_blocked']);
   for (const [name, args, path, query, notice] of cases) {
     await t.test(name, async () => {
       request.mock.resetCalls();

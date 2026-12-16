@@ -931,7 +931,10 @@ function createRoomBatchReconciler({
         const refreshed = typeof store.getWorkOrder === 'function'
           ? await store.getWorkOrder(room.sessionId, order.workOrderId)
           : null;
-        const dispatched = promoted?.state === 'dispatched' || Boolean(refreshed && refreshed.status !== 'queued_blocked');
+        if (['dependency_permanently_blocked', 'archived_phase_frozen', 'superseded'].includes(refreshed?.closedReason)) {
+          return { detail: 'retired_queued_blocked' };
+        }
+        const dispatched = promoted?.state === 'dispatched' || refreshed?.status === 'running';
         return { detail: dispatched ? 'promoted_queued_blocked' : 'dependencies_waiting' };
       }
       if (order.verificationReworkPending && typeof returnVerifierRework === 'function') {
