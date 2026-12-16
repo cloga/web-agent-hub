@@ -449,6 +449,11 @@ instructions to preserve existing gates do not raise reasoning effort by
 themselves. This changes the Hub's requested effort, not the risk classifier
 or approval rules. DSH still selects reasoning depth in its own runtime.
 
+Completed Super Master replies list missing persisted follow-up receipts once
+by ID, on a single line. Explicit validation or policy rejections do not
+produce an unconfirmed-handoff warning. An ambiguous write still warns against
+automatic redispatch or retry unless a later receipt confirms that handoff.
+
 Primary and appended code turns carry the work-order ID and unified strategy
 when negotiated. For `hub_unified_premerge` code delivery, Copilot SDK and DSH
 expose `submit_pr_ready` for the current turn. Supply `prNumber`, `headSha`,

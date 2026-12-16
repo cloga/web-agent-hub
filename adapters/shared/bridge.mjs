@@ -2904,7 +2904,7 @@ export class WebAgentHubBridge {
     const startedAt = Date.now();
     const interactiveWrap = isInteractiveSuperMaster(env.payload) ? createInteractiveWrap({
       turnId: env.turnId,
-      sessionId: env.sessionId,
+      sessionId: (env.payload.scopedFollowupRunner === true && env.payload.routedOwnerSessionId) || env.sessionId,
       signal: abortController.signal,
       queueGraceMs: this.interactiveQueueGraceMs,
       onRequest: (label) => this._publishToolProgress(env.sessionId, env.turnId, label,
@@ -3434,9 +3434,10 @@ export class WebAgentHubBridge {
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
       const runnerText = result?.text || fullText;
+      const handoffStatus = interactiveWrap?.formatHandoffStatus(runnerText);
       const finalText = [
         runnerText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
-        interactiveWrap?.handoffStatus,
+        handoffStatus,
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
       // Tool progress can arrive after a fast write; use the runner start time, not the event time.
@@ -3492,7 +3493,7 @@ export class WebAgentHubBridge {
       const { toolFailures: tracedFailures, ...executionTelemetry } = activeState.trace.telemetry();
       const toolFailures = Math.max(tracedFailures, Math.round(Number.isFinite(rawTel?.toolFailures) ? rawTel.toolFailures : 0));
       const directToolOnly = !payload.isRoom && !isSuperMasterTurn && !interactiveWrap?.requested
-        && !interactiveWrap?.handoffStatus && !String(runnerText || '').trim() && !outputAttachments.length && toolTrace.totalCount > 0;
+        && !handoffStatus && !String(runnerText || '').trim() && !outputAttachments.length && toolTrace.totalCount > 0;
       const completionText = directToolOnly ? '' : finalText;
       const turnTelemetry = {
         ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
