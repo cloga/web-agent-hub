@@ -997,7 +997,10 @@ async function authorizeFollowupReplay(store, session, member, nodeMap, source, 
 }
 
 async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
-  if (!isFollowupWakeMessage(source) || !isInteractiveSuperMasterSession(session)) return false;
+  const { ROUTED_FOLLOWUP_ROLE, liveEntitledModelsOf } = require('./workOrderFollowupBatch');
+  const routed = session.sessionRole === ROUTED_FOLLOWUP_ROLE && session.hidden && !session.archivedAt
+    && source?.superMasterVerificationMeta?.routedOwnerSessionId === session.parentSuperMasterSessionId;
+  if (!isFollowupWakeMessage(source) || (!routed && !isInteractiveSuperMasterSession(session))) return false;
   for (const { roomId, workOrderId, followupId, wakeEventKey } of followupWakeTargets(source.superMasterVerificationMeta)) {
     const order = roomId && workOrderId && await store.getWorkOrder(roomId, workOrderId);
     const hook = order?.followupHook;
@@ -1007,8 +1010,16 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
       || hook.wakeSessionId !== session.sessionId || hook.wakeHostId !== session.hostId
       || !isCurrentFollowupClaim(order, hook, Date.now())) return false;
     const owner = await resolveFollowupOwnerSession(store, order);
-    if (owner?.sessionId !== session.sessionId || owner.hostId !== session.hostId
+    if (!owner || (routed ? owner.sessionId !== session.parentSuperMasterSessionId
+      : owner.sessionId !== session.sessionId || owner.hostId !== session.hostId)
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
+    if (routed) {
+      const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
+      const host = (await store.listHosts()).find((entry) => entry.hostId === session.hostId);
+      if (!isHostOnline(host) || !isHostExecutionHealthy(host)
+        || !liveEntitledModelsOf(host).includes(hook.modelRouting?.confirmedModel)
+        || !await canAccessLeadTriage(store, member, owner, order, nodeMap)) return false;
+    }
   }
   return true;
 }
@@ -1276,13 +1287,17 @@ async function wakeWorkOrderFollowup({
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current)) return {};
     const curHook = current.followupHook;
+    const quietPolicy = require('./workOrderFollowupBatch').computeFollowupQuietNotificationPolicy({
+      isRealL3: current.verificationStatus === 'escalated' || current.escalationTier === 'needs_human_decision'
+        || current.pendingHumanApproval === true || current.pendingApproval === true,
+    });
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId,
       role: 'system',
       senderType: 'system',
       senderName: '重点工单跟进钩子',
       content: `重点工单跟进唤醒（${curHook.followupId}）：前置工单「${redact(current.title, 80)}」触发 ${curHook.wakeTrigger || 'verified'}`,
-      hidden: true,
+      hidden: quietPolicy.hidden,
       superMasterVerificationMeta: {
         kind: FOLLOWUP_MESSAGE_KIND,
         roomId,
@@ -1290,6 +1305,7 @@ async function wakeWorkOrderFollowup({
         followupId: curHook.followupId,
         wakeEventKey: curHook.wakeEventKey,
         wakeAttempt: nextAttempt,
+        quietPolicy,
       },
     });
     const packet = {
@@ -1330,6 +1346,7 @@ async function wakeWorkOrderFollowup({
       ...superMasterRunnerPayload(runner, { background: true }),
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
+      quietPolicy,
       sourceMessageId: trigger.messageId,
       reportFailureToHub: true,
       queueManaged: true,

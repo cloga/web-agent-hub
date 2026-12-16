@@ -6,6 +6,7 @@ const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
 const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
+const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -36,18 +37,18 @@ const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
 const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
+const ROUTED_FOLLOWUP_ROLE = 'super_master_routed_followup';
+
+function isRealL3Followup(order) {
+  return order.escalationTier === 'needs_human_decision' || order.pendingHumanApproval === true
+    || order.pendingApproval === true || order.verificationStatus === 'escalated';
+}
 
 function isUrgentFollowupTrigger(order, hook) {
   if (!order || !hook) return false;
   if (hook.urgent === true) return true;
   if (order.automationMeta?.kind === 'ledger_wave') return true;
-  if (order.escalationTier === 'needs_human_decision'
-    || order.pendingHumanApproval === true
-    || order.pendingApproval === true
-    || order.verificationStatus === 'escalated') {
-    return true;
-  }
-  return false;
+  return isRealL3Followup(order);
 }
 
 function classifyFollowupRiskClass(order, hook) {
@@ -90,6 +91,11 @@ function resolveAutoWakeModelRouting({
     || policy?.lockedAutoWakeModel
     || '',
   ).trim();
+  const rerouteFor = (model) => {
+    const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
+      && host.online === true && findLiveEntitledModel(liveEntitledModelsOf(host), model));
+    return candidate ? { rerouteHostId: candidate.hostId } : {};
+  };
 
   if (lockedModel) {
     const matchedLocked = findLiveEntitledModel(liveModels, lockedModel);
@@ -113,6 +119,7 @@ function resolveAutoWakeModelRouting({
       reason: liveModels.length
         ? `Locked model ${lockedModel} is not in live-entitled models on target host.`
         : 'Target host has no live-confirmed model entitlement catalog.',
+      ...rerouteFor(lockedModel),
     };
   }
 
@@ -126,6 +133,7 @@ function resolveAutoWakeModelRouting({
       source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
       code: 'MODEL_ENTITLEMENT_UNCONFIRMED',
       reason: 'Target host model catalog is missing or static fallback (not live-entitled).',
+      ...(isHighRisk ? rerouteFor(preferred) : {}),
     };
   }
 
@@ -142,11 +150,6 @@ function resolveAutoWakeModelRouting({
   }
 
   if (isHighRisk) {
-    const reroute = (Array.isArray(candidateHosts) ? candidateHosts : []).find((candidate) => (
-      candidate?.hostId && candidate.hostId !== hostRecord?.hostId
-      && candidate.online !== false
-      && Boolean(findLiveEntitledModel(liveEntitledModelsOf(candidate), preferred))
-    ));
     return {
       allowed: false,
       riskClass,
@@ -155,7 +158,7 @@ function resolveAutoWakeModelRouting({
       source: 'auto_wake_high_risk',
       code: 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE',
       reason: `High-risk auto-wake requires live-entitled ${preferred}; silent downgrade is prohibited.`,
-      ...(reroute ? { rerouteHostId: reroute.hostId } : {}),
+      ...rerouteFor(preferred),
     };
   }
 
@@ -270,21 +273,36 @@ async function dispatchBatchBucket({
 
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
-  const resolvedCandidates = candidateHosts.length > 0 ? candidateHosts : allHosts;
   const highestRisk = authorizedOrders.some((o) => classifyFollowupRiskClass(o, o.followupHook) === 'high') ? 'high' : 'low';
   const contextPreview = await buildRunnerContext(parent, { followupOrders: authorizedOrders });
   if (!contextPreview) return { dispatched: false, count: 0 };
 
   const isLegacyOnlyBucket = authorizedOrders.every((o) => !o.followupHook?.wakeOnTerminal);
-  let modelRouting = resolveAutoWakeModelRouting({
+  const routingOptions = {
     riskClass: highestRisk,
     hostRecord,
-    candidateHosts: resolvedCandidates,
     session: parent,
     policy: contextPreview.policy || {},
-  });
-
-  if (!modelRouting.allowed && isLegacyOnlyBucket && modelRouting.source !== 'explicit_lock') {
+  };
+  let modelRouting = resolveAutoWakeModelRouting(routingOptions);
+  let reroutedHost;
+  if (!modelRouting.allowed && (highestRisk === 'high' || modelRouting.source === 'explicit_lock')) {
+    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId && isHostOnline(host, nowMs)
+      && isHostExecutionHealthy(host) && findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel)
+      && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)));
+    for (const host of candidates) {
+      const route = { ...parent, hostId: host.hostId, workspaceId: '', workspacePath: '', dshSessionId: '' };
+      if (!(await Promise.all(authorizedOrders.map((order) => authorizeRunner(route, order)))).every(Boolean)) continue;
+      modelRouting = resolveAutoWakeModelRouting({ ...routingOptions, candidateHosts: [{ ...host, online: true }] });
+      if (modelRouting.rerouteHostId === host.hostId) {
+        reroutedHost = host;
+        modelRouting = { ...modelRouting, allowed: true,
+          confirmedModel: findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel), code: 'OK_REROUTED' };
+        break;
+      }
+    }
+  }
+  if (!modelRouting.allowed && isLegacyOnlyBucket && highestRisk !== 'high' && modelRouting.source !== 'explicit_lock') {
     modelRouting = {
       ...modelRouting,
       allowed: true,
@@ -331,6 +349,15 @@ async function dispatchBatchBucket({
   const hash = createHash('sha256').update(batchKey).digest('hex').slice(0, 24);
   const messageId = `m_followup_batch_${hash}`;
   const turnId = `t_followup_batch_${hash}`;
+  const destination = reroutedHost ? await store.createSession({
+    sessionId: `sm_wake_${hash}`, ifNotExists: true, memberId: parent.memberId, hostId: reroutedHost.hostId,
+    title: 'Scoped follow-up', isSuperMaster: true, sessionRole: ROUTED_FOLLOWUP_ROLE,
+    parentSuperMasterSessionId: parent.sessionId, agentType: reroutedHost.adapterType,
+  }) : parent;
+  if (reroutedHost && (destination.hostId !== reroutedHost.hostId || destination.memberId !== parent.memberId
+    || destination.parentSuperMasterSessionId !== parent.sessionId || destination.sessionRole !== ROUTED_FOLLOWUP_ROLE)) {
+    return { dispatched: false, count: 0 };
+  }
   const batchItems = claimedOrders.map((o) => ({
     roomId: o.roomId,
     workOrderId: o.workOrderId,
@@ -339,7 +366,7 @@ async function dispatchBatchBucket({
     originRoundKey: originRoundKeyOf(o),
   }));
   const quietPolicy = computeFollowupQuietNotificationPolicy({
-    isRealL3: urgent,
+    isRealL3: claimedOrders.some(isRealL3Followup),
     isFullCompletion: false,
     quietMode: Boolean(contextPreview.policy?.quietMode),
   });
@@ -350,7 +377,13 @@ async function dispatchBatchBucket({
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-      || shouldDeferBackgroundWake(resolved, { ignoreTurnId })) return false;
+      || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
+    if (reroutedHost) {
+      const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
+      if (!isHostOnline(currentHost) || !isHostExecutionHealthy(currentHost)
+        || !liveEntitledModelsOf(currentHost).includes(modelRouting.confirmedModel)
+        || !(await Promise.all(expected.map((order) => authorizeRunner(destination, order)))).every(Boolean)) return false;
+    }
     if (hasMergeHook) {
       const current = await Promise.all(expected.map((order) => store.getWorkOrder(order.roomId, order.workOrderId)));
       if (!current.every((order, i) => isCurrentFollowupClaim(order, expected[i].followupHook, nowMs))) return false;
@@ -374,8 +407,8 @@ async function dispatchBatchBucket({
               wakeLeaseUntil: 0,
               wakeTurnId: turnId,
               wakeMessageId: messageId,
-              wakeSessionId: parent.sessionId,
-              wakeHostId: parent.hostId,
+              wakeSessionId: destination.sessionId,
+              wakeHostId: destination.hostId,
               modelRouting,
               originRoundKey: originRoundKeyOf(cur),
               redeliveryCooldownUntil: nowMs + FOLLOWUP_REDELIVERY_COOLDOWN_MS,
@@ -396,19 +429,21 @@ async function dispatchBatchBucket({
     return enqueued.length === claimedOrders.length;
   };
 
-  const { saved } = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  const { saved } = await withSuperMasterLease(store, destination.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return { saved: false };
-    const context = await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: claimedOrders });
+    const context = reroutedHost ? { member: contextPreview.member, policy: contextPreview.policy,
+      superMasterSystemPrompt: contextPreview.superMasterSystemPrompt }
+      : await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: claimedOrders });
     if (!context || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
-    const trigger = await store.getMessage(parent.sessionId, messageId) || await store.appendMessage(parent.sessionId, {
+    const trigger = await store.getMessage(destination.sessionId, messageId) || await store.appendMessage(destination.sessionId, {
       messageId,
       role: 'system',
       senderType: 'system',
       senderName: '重点工单跟进钩子',
       content: `重点工单合批跟进唤醒（${claimedOrders.length} 项）`,
-      hidden: quietPolicy.hidden,
+      hidden: quietPolicy.hidden || Boolean(reroutedHost),
       superMasterVerificationMeta: {
         kind: FOLLOWUP_MESSAGE_KIND,
         roomId: claimedOrders[0].roomId,
@@ -416,6 +451,7 @@ async function dispatchBatchBucket({
         followupId: claimedOrders[0].followupHook.followupId,
         batchItems,
         quietPolicy,
+        ...(reroutedHost ? { routedOwnerSessionId: parent.sessionId } : {}),
       },
     });
     const packet = {
@@ -459,6 +495,8 @@ async function dispatchBatchBucket({
       ...superMasterRunnerPayload(runner, { background: true }),
       ...(modelRouting.confirmedModel ? { model: modelRouting.confirmedModel } : {}),
       autoWakeModelRouting: modelRouting,
+      quietPolicy,
+      ...(reroutedHost ? { scopedFollowupRunner: true } : {}),
       workspacePath: runner.workspacePath || undefined,
       isSuperMaster: true,
       sourceMessageId: trigger.messageId,
@@ -470,15 +508,15 @@ async function dispatchBatchBucket({
       localEditPolicy: policy?.localEditPolicy || 'orchestrate_only',
       prompt: [handoverContext, wakePrompt].filter(Boolean).join('\n'),
     }, {
-      sessionId: parent.sessionId,
+      sessionId: destination.sessionId,
       turnId,
-      hostId: parent.hostId,
-      sessionGroup: sessionGroup(parent.sessionId),
+      hostId: destination.hostId,
+      sessionGroup: sessionGroup(destination.sessionId),
     });
     envelope.payload.queueBinding = queueRoutingBinding(runner, envelope);
 
     let ok = false;
-    await dispatch(store, parent.hostId, envelope, {
+    await dispatch(store, destination.hostId, envelope, {
       requireDurability: true,
       authorizeDispatch,
       registerActive: false,
@@ -489,7 +527,7 @@ async function dispatchBatchBucket({
         if (!ok) await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders);
         return ok;
       },
-      ...(hasMergeHook ? { authorizeTransport: async () => {
+      ...(hasMergeHook || reroutedHost ? { authorizeTransport: async () => {
         if (await authorizeDispatch(enqueued, { ignoreTurnId: turnId })) return true;
         // Never send a partially valid packet. The next flush regroups the remaining eligible items.
         if (await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders)) ok = false;
@@ -497,11 +535,11 @@ async function dispatchBatchBucket({
       } } : {}),
     });
     if (!ok) {
-      const orphan = await store.getPendingTurn(parent.hostId, turnId);
-      const latestSession = orphan ? await store.getSession(parent.sessionId) : null;
-      if (orphan && orphan.sessionId === parent.sessionId && orphan.envelope?.payload?.sourceMessageId === trigger.messageId
+      const orphan = await store.getPendingTurn(destination.hostId, turnId);
+      const latestSession = orphan ? await store.getSession(destination.sessionId) : null;
+      if (orphan && orphan.sessionId === destination.sessionId && orphan.envelope?.payload?.sourceMessageId === trigger.messageId
         && !latestSession?.superMasterActiveTurns?.[turnId]) {
-        await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(orphan) }).catch(() => {});
+        await store.ackPendingTurn(destination.hostId, turnId, { expectedDigest: require('./store').pendingTurnDigest(orphan) }).catch(() => {});
       }
     }
     return { saved: ok };
@@ -726,6 +764,7 @@ module.exports = {
   FOLLOWUP_REDELIVERY_COOLDOWN_MS,
   AUTO_WAKE_LOW_RISK_MODEL,
   AUTO_WAKE_HIGH_RISK_MODEL,
+  ROUTED_FOLLOWUP_ROLE,
   isUrgentFollowupTrigger,
   classifyFollowupRiskClass,
   liveEntitledModelsOf,

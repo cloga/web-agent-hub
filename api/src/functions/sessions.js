@@ -173,6 +173,7 @@ const { contextForSession } = require('../lib/azureRouting');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
 const { selectPhaseHandover } = require('../lib/superMasterHandover');
+const { canWatchOrder, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake, watchReceiptId } = require('../lib/watchBatch');
 const { createRoomCollaborationHandlers } = require('../lib/roomCollaborationHandlers');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriageDecision,
@@ -1501,10 +1502,20 @@ async function handleAppendMessage(request, {
       const { belongsToSuperMasterSteer, isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
         NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
-      const source = (nativeContextRejection || needsPageProof) && !completed && sourceMessageId
+      const source = (nativeContextRejection || needsPageProof || isBackgroundWake(body.turnId)) && !completed && sourceMessageId
         ? await store.getMessage(sessionId, sourceMessageId) : null;
       const visibleRecoverySource = isNativeReplaySource(source);
       const hiddenFollowup = source?.hidden === true && isFollowupWakeMessage(source);
+      const watchWake = isWatchBatchWake(source);
+      const quietPolicy = source?.superMasterVerificationMeta?.quietPolicy;
+      const watchMember = watchWake && loadMembers().find((member) => member.memberId === latest.memberId);
+      const hiddenReceipt = (isFollowupWakeMessage(source) && (quietPolicy?.hidden === true
+        || Boolean(source.superMasterVerificationMeta.routedOwnerSessionId)))
+        || (watchWake && (entry.role !== 'assistant' || !entry.content?.trim()
+          || ['failed', 'timed_out', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)
+          || !watchMember || !await isCurrentWatchBatchWake(store, source, sessionId, body.turnId, {
+            authorize: (order) => canWatchOrder(store, latest, watchMember, order, nodeMap),
+          })));
       const hiddenTriageHandback = isLeadTriageHandbackMessage(source);
       const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
       if (canReplayNativeSource) {
@@ -1529,6 +1540,8 @@ async function handleAppendMessage(request, {
       const boundSteers = steeredTurnIds.filter((id) => belongsToSuperMasterSteer(latest, hostAuth.hostId, id, body.turnId));
       const entryToSave = {
         ...entry,
+        ...(watchWake ? { messageId: watchReceiptId(body.turnId) } : {}),
+        ...(hiddenReceipt ? { hidden: true } : {}),
         ...(boundSteers.length ? { steeredTurnIds: boundSteers } : {}),
         ...(orphanRecovery ? { createdAt: body.createdAt } : {}),
         ...(requireFreshPage ? {
@@ -1546,7 +1559,8 @@ async function handleAppendMessage(request, {
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
-      const saved = persistedMessage || await store.appendMessage(sessionId, entryToSave);
+      const saved = persistedMessage || (watchWake && await store.getMessage(sessionId, entryToSave.messageId))
+        || await store.appendMessage(sessionId, entryToSave);
       // Leave the wake tracked if storage fails after the receipt landed.
       // Heartbeat can then finish this receipt instead of delivering it again.
       const backgroundWake = isBackgroundWake(body.turnId);
@@ -1584,7 +1598,7 @@ async function handleAppendMessage(request, {
         }
         return { patch: {
           superMasterActiveTurns: active,
-          ...(isOrdinarySuperMaster(current) && sourceMessageId && (observedNativeContextId || contextLost) ? {
+          ...(isOrdinarySuperMaster(current) && !watchWake && sourceMessageId && (observedNativeContextId || contextLost) ? {
             nativeContextSessionId: contextLost ? '' : observedNativeContextId,
             nativeContextNeedsCheckpoint: contextLost,
             ...(!contextLost ? { nativeContextBootstrapEpoch: 0 } : {}),
@@ -1621,11 +1635,36 @@ async function handleAppendMessage(request, {
     if (persisted.sourceMessageId) {
       sourceMessage = await store.getMessage(sessionId, persisted.sourceMessageId);
       const ref = sourceMessage?.superMasterVerificationMeta;
-      if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(sourceMessage)) {
+      if (isWatchBatchWake(sourceMessage)) {
+        const settled = await settleWatchBatchWake(store, sourceMessage, sessionId, body.turnId, message);
+        if (settled && !message.hidden && ref.quietPolicy?.redDotAllowed) {
+          await sendToGroup({ group: sessionGroup(sessionId), message: buildEnvelope(
+            EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId, turnId: body.turnId },
+          ) });
+        }
+      } else if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(sourceMessage)) {
         if (isFollowupWakeMessage(sourceMessage)) {
-          await reconcileFollowupTurnCompleted(
+          const order = await reconcileFollowupTurnCompleted(
             store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message, { retireActiveTurn: false },
           );
+          if (ref.routedOwnerSessionId === session.parentSuperMasterSessionId && session.hidden) {
+            const owner = await store.getSession(ref.routedOwnerSessionId);
+            if (order && owner && !owner.archivedAt && owner.memberId === session.memberId
+              && ref.quietPolicy?.hidden === false && message.role === 'assistant' && message.content?.trim()) {
+              const noticeId = `m_routed_${body.turnId}`;
+              if (!await store.getMessage(owner.sessionId, noticeId)) {
+                const delivered = await store.appendMessage(owner.sessionId, {
+                  messageId: noticeId, role: 'assistant', content: message.content, senderType: 'agent',
+                }, { insertOnly: true });
+                if (delivered && ref.quietPolicy.redDotAllowed) {
+                  await sendToGroup({ group: sessionGroup(owner.sessionId), message: buildEnvelope(
+                    EVENT_TYPES.MESSAGE_CREATED, { message: delivered }, { sessionId: owner.sessionId, turnId: body.turnId },
+                  ) });
+                }
+              }
+            }
+            await store.updateSession(sessionId, { archivedAt: session.archivedAt || new Date().toISOString() });
+          }
         } else {
           await reconcileSerialVerification(store, ref, sessionId, body.turnId);
         }
@@ -4076,6 +4115,12 @@ async function authenticateWorkOrderActor(request, store, session, {
       const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
       if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
     }
+    const routedFollowup = superMasterSession.sessionRole === require('../lib/workOrderFollowupBatch').ROUTED_FOLLOWUP_ROLE;
+    if (routedFollowup && (!isFollowupWakeMessage(sourceMessage) || superMasterSession.archivedAt
+      || sourceMessage.superMasterVerificationMeta.routedOwnerSessionId !== superMasterSession.parentSuperMasterSessionId
+      || !Object.values(superMasterSession.superMasterActiveTurns || {}).some((turn) => turn.sourceMessageId === sourceMessage.messageId))) {
+      return { ok: false, status: 403, code: 'FOLLOWUP_WAKE_SCOPE_DENIED' };
+    }
     if (isFollowupWakeMessage(sourceMessage)) {
       const meta = sourceMessage.superMasterVerificationMeta;
       const deny = {
@@ -4098,7 +4143,7 @@ async function authenticateWorkOrderActor(request, store, session, {
         matchedRef = allowedItems.find((item) => item.roomId === foRoom && item.workOrderId === foWo
           && (!foId || item.followupId === foId));
         if (!matchedRef) return deny;
-      } else if (verifierAction !== 'read') {
+      } else if (verifierAction !== 'read' || routedFollowup) {
         const reqWo = sanitizeId(request.params?.workOrderId);
         matchedRef = allowedItems.find((item) => item.roomId === session.sessionId && item.workOrderId === reqWo);
         if (!matchedRef) return deny;

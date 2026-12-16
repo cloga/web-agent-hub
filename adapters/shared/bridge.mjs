@@ -149,7 +149,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.113',
+    version = '0.2.114',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
@@ -1901,6 +1901,8 @@ export class WebAgentHubBridge {
   }
 
   publishToSession(sessionId, type, turnId, payload) {
+    const activity = this._preparingTurns.get(turnId) || this.activeTurns.get(turnId)?.activityState;
+    if (activity?.muteFollowupEvents && type.startsWith('turn.')) return false;
     return this._sendWs({
       type: 'sendToGroup',
       group: `session:${sessionId}`,
@@ -3655,6 +3657,46 @@ export class WebAgentHubBridge {
         },
       },
       {
+        name: 'manage_watch_batch',
+        description: 'Create, list, get, cancel or dispose a durable WatchBatch. It watches only the authorized work orders and reports blockers or final completion without polling by LLM.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['create', 'list', 'get', 'cancel', 'dispose'] },
+            batchId: { type: 'string' },
+            title: { type: 'string' },
+            targetState: { type: 'string', enum: ['verified', 'pr_merged', 'terminal'] },
+            quietMode: { type: 'boolean' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: { roomId: { type: 'string' }, workOrderId: { type: 'string' }, prNumber: { type: 'integer' } },
+                required: ['roomId', 'workOrderId'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['action'],
+          additionalProperties: false,
+        },
+        execute: async ({ action, batchId, title, targetState, quietMode, items } = {}) => {
+          const individual = ['get', 'cancel', 'dispose'].includes(action);
+          if (!['create', 'list', 'get', 'cancel', 'dispose'].includes(action) || !smSid || (individual && !batchId)) {
+            return { ok: false, httpStatus: 400, error: 'A valid action and session are required; item actions also require batchId.' };
+          }
+          const base = `/api/sessions/${encodeURIComponent(smSid)}/watch-batches`;
+          const path = individual ? `${base}/${encodeURIComponent(batchId)}` : base;
+          const query = new URLSearchParams({ sourceMessageId: srcMsgId || '' });
+          const res = action === 'create'
+            ? await this._hubApiRequest('POST', path, { title, targetState, quietMode, items, sourceMessageId: srcMsgId })
+            : action === 'dispose'
+              ? await this._hubApiRequest('PATCH', path, { action, sourceMessageId: srcMsgId })
+              : await this._hubApiRequest(action === 'cancel' ? 'DELETE' : 'GET', `${path}?${query}`);
+          return { ok: res.ok, httpStatus: res.httpStatus, ...res.data, ...(res.error ? { error: res.error } : {}) };
+        },
+      },
+      {
         name: 'manage_task_followup',
         description: '登记、查询、取消或清账单个重点工单的持久跟进钩子（前置完成/验收后真实唤醒 Super Master，与 append_task 语义分离）。',
         parameters: {
@@ -5064,7 +5106,10 @@ export class WebAgentHubBridge {
       signal: abortController.signal,
       text: '',
       tool: '',
-      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId),
+      muteFollowupEvents: env.payload?.watchBatchReport === true || env.payload?.scopedFollowupRunner === true || env.payload?.quietPolicy?.hidden === true
+        || env.payload?.quietPolicy?.redDotAllowed === false,
+      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId)
+        || env.payload?.quietPolicy?.hidden === true || env.payload?.quietPolicy?.redDotAllowed === false,
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true

@@ -349,6 +349,40 @@ test('PR2-AC3 auto-wake model routing: rejects static fallback catalog, never si
     session: {},
     policy: {},
   });
+
+  test('high-risk coalesced wake actually uses the entitled ACL-authorized host without migrating the owner', async () => {
+    const { store, sm, orders } = await seedMultiOrderFixture(1);
+    const nowMs = Date.now();
+    await store.upsertHost({ hostId: sm.hostId, models: [], modelsSource: 'fallback' });
+    for (const hostId of ['denied', 'entitled']) {
+      await store.upsertHost({ hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString(),
+        modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL] });
+    }
+    await store.mutateWorkOrder(sm.sessionId, orders[0].workOrderId, () => ({
+      patch: { verificationStatus: 'escalated', pendingHumanApproval: true },
+    }));
+    await registerWorkOrderFollowup(store, sm.sessionId, orders[0].workOrderId, {
+      wakeOnTerminal: true, ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId,
+      nextGoal: 'Report the approval boundary', precondition: { kind: 'verified' }, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    const sent = [];
+    const summary = await flushCoalescedFollowupBatches({
+      store, orders: [await store.getWorkOrder(sm.sessionId, orders[0].workOrderId)], nowMs,
+      authorizeRunner: async (runner) => runner.hostId !== 'denied',
+      buildRunnerContext: async () => ({ member: { memberId: sm.memberId }, policy: {} }),
+      dispatch: makeDispatchRecorder(store, sent),
+    });
+    assert.equal(summary.dispatchedItems, 1);
+    assert.equal(sent[0].hostId, 'entitled');
+    assert.equal(sent[0].envelope.payload.model, AUTO_WAKE_HIGH_RISK_MODEL);
+    const routed = await store.getSession(sent[0].envelope.sessionId);
+    assert.equal(routed.parentSuperMasterSessionId, sm.sessionId);
+    assert.equal(routed.hidden, true);
+    assert.equal((await store.getSession(sm.sessionId)).hostId, sm.hostId);
+    const order = await store.getWorkOrder(sm.sessionId, orders[0].workOrderId);
+    assert.equal(order.followupHook.wakeHostId, 'entitled');
+    assert.equal(order.followupHook.wakeSessionId, routed.sessionId);
+  });
   assert.equal(rFallback.allowed, false);
   assert.equal(rFallback.code, 'MODEL_ENTITLEMENT_UNCONFIRMED');
   assert.equal(rFallback.confirmedModel, '');

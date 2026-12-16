@@ -164,6 +164,7 @@ function messagePage(messages, totalCount, hasMore) {
 
 function contextPressurePatch(session, message) {
   if (!session.isSuperMaster) return {};
+  if (message.role === 'assistant' && message.hidden === true) return {};
   const { formatHandoverMessage } = require('./superMaster');
   const pointer = message.role === 'system' && (message.dispatchMeta?.workOrderId || message.superMasterVerificationMeta?.workOrderId);
   return {
@@ -1064,6 +1065,18 @@ function buildStoredHandover(previousSessionId, summary, recentOffset) {
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
 const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-outbox-cleanup' };
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
+const WATCH_BATCH_PARTITION = 'watch-batch';
+const MAX_WATCH_BATCH_RECORDS = 8;
+const INTERNAL_SUPER_MASTER_ROLES = ['super_master_verifier', 'super_master_lead_triage', 'super_master_routed_followup'];
+
+function watchBatchProperties(batches) {
+  if (batches.length > MAX_WATCH_BATCH_RECORDS) throw new RangeError('Too many WatchBatch records.');
+  return Object.fromEntries(batches.map((batch, index) => {
+    const json = JSON.stringify(batch);
+    if (json.length > 28_000) throw new RangeError('WatchBatch exceeds its storage budget.');
+    return [`batch${index}`, json];
+  }));
+}
 
 function dispatchAddress(roomId, dispatchKey, leaseId) {
   const rid = sanitizeId(roomId);
@@ -1092,6 +1105,24 @@ async function* sweepTableRows(table, filter, afterId, limit, abortSignal) {
 }
 
 class MemoryStore {
+  async getWatchBatchSet(sessionId) {
+    return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
+  }
+
+  async saveWatchBatchSet(sessionId, batches, expectedEtag) {
+    watchBatchProperties(batches);
+    this.watchBatchSets ||= new Map();
+    if (this.watchBatchSets.get(sessionId)?.etag !== expectedEtag) return false;
+    this.watchBatchSets.set(sessionId, { batches: structuredClone(batches), etag: (expectedEtag || 0) + 1 });
+    return true;
+  }
+
+  async listActiveWatchBatchSessions({ afterId = '', limit = 3 } = {}) {
+    return [...(this.watchBatchSets || [])]
+      .filter(([id, set]) => id > afterId && set.batches.some((batch) => batch.status === 'active'))
+      .map(([id]) => id).sort().slice(0, limit);
+  }
+
   async getPostMergeDeployBatch() {
     return structuredClone(this.postMergeDeployBatch || null);
   }
@@ -1489,8 +1520,8 @@ class MemoryStore {
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
         ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
-        sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
-        ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
+        sessionRole: INTERNAL_SUPER_MASTER_ROLES.includes(sessionRole) ? sessionRole : 'super_master',
+        ...(INTERNAL_SUPER_MASTER_ROLES.includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
           parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
           targetWorkOrderId: sanitizeId(targetWorkOrderId),
@@ -2029,7 +2060,7 @@ class MemoryStore {
       ...(message.superMasterVerificationMeta && typeof message.superMasterVerificationMeta === 'object'
         ? { superMasterVerificationMeta: message.superMasterVerificationMeta }
         : {}),
-      ...(message.role === 'system' && message.hidden === true ? { hidden: true } : {}),
+      ...(message.hidden === true ? { hidden: true } : {}),
       ...(Number.isSafeInteger(message.toolCallCount) ? { toolCallCount: message.toolCallCount } : {}),
       ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
         ? { reasoningMeta: message.reasoningMeta }
@@ -2467,6 +2498,47 @@ class MemoryStore {
 }
 
 class AzureStorageStore {
+  async getWatchBatchSet(sessionId) {
+    await this._ensureInit();
+    try {
+      const row = await this.sessionsTable.getEntity(WATCH_BATCH_PARTITION, sessionId);
+      if (!row.etag || row.etag === '*') throw new Error('WatchBatch requires a storage ETag.');
+      const batches = [];
+      for (let i = 0; i < MAX_WATCH_BATCH_RECORDS && row[`batch${i}`]; i++) {
+        batches.push(JSON.parse(row[`batch${i}`]));
+      }
+      return { batches, etag: row.etag };
+    } catch (error) {
+      if (error.statusCode === 404) return { batches: [], etag: undefined };
+      throw error;
+    }
+  }
+
+  async saveWatchBatchSet(sessionId, batches, expectedEtag) {
+    await this._ensureInit();
+    const row = { partitionKey: WATCH_BATCH_PARTITION, rowKey: sessionId,
+      active: batches.some((batch) => batch.status === 'active'), ...watchBatchProperties(batches) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
+      throw error;
+    }
+  }
+
+  async listActiveWatchBatchSessions({ afterId = '', limit = 3 } = {}) {
+    await this._ensureInit();
+    const ids = [];
+    for await (const row of sweepTableRows(this.sessionsTable,
+      `PartitionKey eq '${WATCH_BATCH_PARTITION}' and active eq true`, afterId, limit, roomSweepSignal())) {
+      ids.push(row.rowKey);
+      if (ids.length >= limit) break;
+    }
+    return ids;
+  }
+
   async getPostMergeDeployBatch() {
     await this._ensureInit();
     try {
@@ -3418,8 +3490,8 @@ class AzureStorageStore {
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
         ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
-        sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
-        ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
+        sessionRole: INTERNAL_SUPER_MASTER_ROLES.includes(sessionRole) ? sessionRole : 'super_master',
+        ...(INTERNAL_SUPER_MASTER_ROLES.includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
           parentSuperMasterSessionId: sanitizeId(parentSuperMasterSessionId),
           targetWorkOrderId: sanitizeId(targetWorkOrderId),
@@ -4360,7 +4432,7 @@ class AzureStorageStore {
       ? Number(message.seq) : 0;
     const contentText = String(message.content || '');
     const preview = contentText.slice(0, 100);
-    const hidden = message.role === 'system' && message.hidden === true;
+    const hidden = message.hidden === true;
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
     const buildEntry = (seq) => ({
       messageId,

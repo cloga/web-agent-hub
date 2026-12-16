@@ -18,6 +18,7 @@ const {
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,
   handleStopWorkOrder,
+  handleAppendMessage,
   handleVerifyWorkOrder,
   reconcileAllExpiredRoomBatches,
 } = require('../src/functions/sessions');
@@ -39,6 +40,28 @@ const {
   summarizeFollowupHook,
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+
+test('quiet follow-up assistant receipts are durable but do not replace the chat preview', async () => {
+  const { store, sm } = await seedFixture();
+  await store.appendMessage(sm.sessionId, { role: 'user', content: 'Keep this preview' });
+  const source = await store.appendMessage(sm.sessionId, {
+    role: 'system', hidden: true, superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, quietPolicy: { hidden: true, redDotAllowed: false },
+    },
+  });
+  const turnId = 't_followup_batch_quiet_receipt';
+  await store.updateSession(sm.sessionId, { superMasterActiveTurns: {
+    [turnId]: { hostId: sm.hostId, sourceMessageId: source.messageId, runnerEpoch: 1 },
+  } });
+  const result = await handleAppendMessage({
+    params: { sessionId: sm.sessionId },
+    json: async () => ({ turnId, role: 'assistant', content: 'Internal reconciliation only' }),
+  }, { authenticatedHost: { hostId: sm.hostId }, store });
+  assert.equal(result.status, 201);
+  assert.equal(result.jsonBody.message.hidden, true);
+  assert.equal((await store.getMessage(sm.sessionId, result.jsonBody.message.messageId)).hidden, true);
+  assert.equal((await store.getSession(sm.sessionId)).lastMessagePreview, 'Keep this preview');
+});
 
 async function seedFixture() {
   const store = new MemoryStore();

@@ -344,6 +344,7 @@ function serviceFor(store, overrides = {}) {
         queueManaged: true,
         deliveryMode: 'queue',
         reportFailureToHub: true,
+        ...(source.superMasterVerificationMeta?.quietPolicy ? { quietPolicy: source.superMasterVerificationMeta.quietPolicy } : {}),
         ...(wake.model ? { model: wake.model, autoWakeModelRouting: wake.autoWakeModelRouting } : {}),
       }, { sessionId, turnId, hostId, sessionGroup: sessionGroup(sessionId) });
       envelope.payload.queueBinding = queueRoutingBinding(session, envelope);
@@ -396,18 +397,22 @@ async function settleSilentHandbackTurn(store, sessionId, hostId, turnId) {
 // A poll can race a late ACK even after its queue registration was repaired.
 // Check the original binding on every poll; only rebuild a missing index.
 async function pendingWakeRegistration(store, session, record) {
+  const { canWatchOrder, isCurrentWatchBatchWake } = require('../lib/watchBatch');
   const { hostId, sessionId, turnId, envelope } = record;
   const wake = session.superMasterActiveTurns?.[turnId];
   const existing = session.queueActiveTurns?.[turnId];
   const payload = envelope?.payload;
-  if (!isInteractiveSuperMasterSession(session) || session.hostId !== hostId || wake?.hostId !== hostId
+  const watchWake = turnId.startsWith('t_followup_watch_');
+  const routedWake = session.sessionRole === require('../lib/workOrderFollowupBatch').ROUTED_FOLLOWUP_ROLE
+    && session.hidden && !session.archivedAt && payload?.scopedFollowupRunner === true;
+  if ((!routedWake && !isInteractiveSuperMasterSession(session)) || session.hostId !== hostId || wake?.hostId !== hostId
     || session.superMasterCompletedTurns?.[turnId] || session.superMasterLease?.expiresAt > Date.now()
     || wake.deliveredAt || existing?.deliveredAt
     || (existing && existing.hostId !== hostId)
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
     || envelope.sessionId !== sessionId || envelope.turnId !== turnId
     || payload?.isSuperMaster !== true || payload.queueManaged !== true
-    || payload.executionMode !== 'readonly' || payload.autoApprove !== false
+    || payload.executionMode !== (watchWake ? 'no_tools' : 'readonly') || payload.autoApprove !== false
     || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
   if (isNativeWakeReplay(turnId)) return nativeWakeRegistration(session, turnId);
@@ -416,6 +421,10 @@ async function pendingWakeRegistration(store, session, record) {
     const member = findMemberById(session.memberId);
     const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    if (watchWake) {
+      const authorize = (order) => canWatchOrder(store, session, member, order, nodes);
+      return member && existing && await isCurrentWatchBatchWake(store, source, sessionId, turnId, { authorize }) ? existing : null;
+    }
     if (!member || !await authorizeFollowupWake(store, session, member, nodes, source, turnId)) return null;
     if (existing) return existing;
     const outboxId = wake.nativeWakeOutboxId || nativeWakeOutboxId(turnId, wake.runnerEpoch);

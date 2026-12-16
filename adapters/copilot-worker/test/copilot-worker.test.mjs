@@ -3299,6 +3299,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'get_task_status',
         'list_repo_pull_requests',
         'manage_task_followup',
+        'manage_watch_batch',
         'read_session_reference',
         'stop_task',
         'verify_task',
