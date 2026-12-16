@@ -285,7 +285,8 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
   }
 });
 
-test('Append #3 receipt & unresolved boundaries: chat text never creates registered receipt; missing evidence/exhausted retries stay unresolved; stopped/revoked never dispatch', async () => {
+test('Append #3 receipt & unresolved boundaries: chat text never creates registered receipt; missing evidence/exhausted retries stay unresolved; stopped/revoked never dispatch', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_797_400_500_000 });
   const store = new MemoryStore();
   const sm = await store.createSession({
     sessionId: 'sm_syn_2',
@@ -343,7 +344,7 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
   assert.equal(failedReg.receipt.registered, false);
 
   // 2. Missing trusted PR evidence + retry exhaustion -> clearly stays unresolved (BLOCKED) without advancing
-  const t0 = 1_797_400_500_000;
+  const t0 = Date.now();
   const unresolvedOrder = await store.createWorkOrder(sm.sessionId, {
     workOrderId: 'wo_unmerged_exhaust',
     roomId: sm.sessionId,
@@ -368,10 +369,12 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
   const sent = [];
   let cur = await store.getWorkOrder(sm.sessionId, unresolvedOrder.workOrderId);
   for (let i = 1; i <= MAX_FOLLOWUP_WAKE_ATTEMPTS; i += 1) {
+    const nowMs = t0 + i * (FOLLOWUP_MISSED_CHECK_MS + 1000);
+    t.mock.timers.setTime(nowMs);
     cur = await reconcileWorkOrderFollowup({
       store,
       order: cur,
-      nowMs: t0 + i * (FOLLOWUP_MISSED_CHECK_MS + 1000),
+      nowMs,
       dispatch: makeFakeDispatch(store, sent),
       authorizeRunner: async () => true,
       buildRunnerContext: makeRunnerContext(sm),

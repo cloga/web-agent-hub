@@ -504,7 +504,7 @@ function configureMergeOwner(t) {
 function makeMergeHost(hostId, adapterType) {
   const host = makeCapableHost(hostId, adapterType);
   host.workspaceTree = [{
-    workspaceId: 'hub', path: 'C:\\hub',
+    workspaceId: 'hub', path: '/repos/hub',
     git: { repo: 'cloga/web-agent-hub', pushHealth: 'ok', canCreatePr: true, canGitPush: true },
   }];
   return host;
