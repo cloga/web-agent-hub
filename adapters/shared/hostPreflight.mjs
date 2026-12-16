@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
+import { isProbeTimeout, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 import { normalizeGitRepoInput } from './gitRepo.mjs';
 import { githubChildEnvironment, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
 
@@ -24,6 +24,7 @@ export function probeSpawnPipe({ execFileSyncImpl = execFileSync, timeoutMs = SP
     const output = execFileSyncImpl(process.execPath, ['-e', 'process.stdout.write("ok")'], processOptions(timeoutMs));
     return output === 'ok' ? { ok: true } : failure('spawn_invalid_output');
   } catch (error) {
+    if (isProbeTimeout(error)) return failure('spawn_etimedout');
     return failure(PIPE_FAILURE_CODES.has(error.code) ? `spawn_${error.code.toLowerCase()}` : 'spawn_failed');
   }
 }
@@ -83,6 +84,7 @@ export function probeGitHubApi({ ghBinary, env = process.env, configDir, execFil
     });
     return /^HTTP\/[\d.]+\s+2\d\d\b/m.test(output) ? { ok: true } : failure('github_api_failed');
   } catch (error) {
+    if (isProbeTimeout(error)) return failure('github_etimedout');
     if (PIPE_FAILURE_CODES.has(error.code)) return failure(`github_${error.code.toLowerCase()}`);
     const headers = String(error.stdout || '');
     const diagnostics = String(error.stderr || '');

@@ -7,16 +7,33 @@ const envValue = (env, name) => String(env[Object.keys(env).find((key) => key.to
 const windowsAbsolute = (dir) => /^[a-z]:[\\/]/i.test(dir);
 let registryCache;
 
-function readWindowsPath(env) {
+export function boundedProbeTimeoutMs(value, fallback, max) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? Math.min(max, Math.max(1, Math.trunc(ms))) : fallback;
+}
+
+export function isProbeTimeout(error) {
+  return error?.code === 'ETIMEDOUT' || Boolean(error?.killed || error?.signal);
+}
+
+export function readWindowsPath(env, {
+  platform = process.platform,
+  execFileSyncImpl = execFileSync,
+  logger = console,
+  onPathProbeTimeout,
+} = {}) {
   const root = envValue(env, 'SystemRoot');
-  if (process.platform !== 'win32' || !windowsAbsolute(root)) return [];
-  if (registryCache?.env === env && Date.now() - registryCache.at < 60000) return registryCache.dirs;
+  if (platform !== 'win32' || !windowsAbsolute(root)) return [];
+  if (registryCache?.env === env && registryCache.exec === execFileSyncImpl
+    && Date.now() - registryCache.at < 60000) return registryCache.dirs;
   const dirs = [];
+  const timeoutMs = boundedProbeTimeoutMs(envValue(env, 'WEB_AGENT_HUB_WINDOWS_PATH_PROBE_TIMEOUT_MS'), 2000, 5000);
+  let timedOut = false;
   const reg = path.win32.join(root, 'System32', 'reg.exe');
   for (const key of ['HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', 'HKCU\\Environment']) {
     try {
-      const output = execFileSync(reg, ['query', key, '/v', 'Path'], {
-        encoding: 'utf8', windowsHide: true, timeout: 500, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'pipe'],
+      const output = execFileSyncImpl(reg, ['query', key, '/v', 'Path'], {
+        encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'pipe'],
       });
       const row = /^\s*Path[ \t]+(REG_(?:EXPAND_)?SZ)[ \t]+([^\r\n]*)/im.exec(output);
       if (!row) continue;
@@ -24,10 +41,20 @@ function readWindowsPath(env) {
         name.toLowerCase() === 'path' ? match : envValue(env, name) || match) : value;
       dirs.push(...row[2].split(';').map(expand).filter((dir) => !dir.includes('%')));
     } catch (error) {
-      if (error.status !== 1 && !['ENOENT', 'ETIMEDOUT', 'EACCES', 'EPERM', 'ENOBUFS'].includes(error.code)) throw error;
+      if (isProbeTimeout(error)) {
+        timedOut = true;
+      } else if (error.status !== 1 && !['ENOENT', 'EACCES', 'EPERM', 'ENOBUFS'].includes(error.code)) {
+        throw error;
+      }
     }
   }
-  registryCache = { env, at: Date.now(), dirs };
+  if (timedOut) {
+    const diagnostic = { probe: 'windows-path', code: 'ETIMEDOUT', timeoutMs };
+    logger.warn('[web-agent-hub] Windows PATH registry probe timed out', diagnostic);
+    onPathProbeTimeout?.(diagnostic);
+  } else {
+    registryCache = { env, exec: execFileSyncImpl, at: Date.now(), dirs };
+  }
   return dirs;
 }
 
@@ -142,7 +169,7 @@ function windowsRoots(env) {
   return { home, local, programs };
 }
 
-export function resolveGhExecutable({ env = process.env, platform = process.platform, fsImpl = fs } = {}) {
+export function resolveGhExecutable({ env = process.env, platform = process.platform, fsImpl = fs, onPathProbeTimeout } = {}) {
   const win = platform === 'win32';
   const options = { platform, fsImpl };
   const names = win ? ['gh.exe', 'gh'] : ['gh'];
@@ -162,11 +189,12 @@ export function resolveGhExecutable({ env = process.env, platform = process.plat
     dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin');
   }
   const standard = findExecutables(names, dirs, options).next().value;
-  const livePath = win && !standard && fsImpl === fs ? findExecutables(names, readWindowsPath(env), options).next().value : '';
+  const livePath = win && !standard && fsImpl === fs
+    ? findExecutables(names, readWindowsPath(env, { platform, onPathProbeTimeout }), options).next().value : '';
   return { command: standard || livePath || names[0], prefix: [] };
 }
 
-export function* findWindowsPythonExecutables({ env = process.env, fsImpl = fs } = {}) {
+export function* findWindowsPythonExecutables({ env = process.env, fsImpl = fs, onPathProbeTimeout } = {}) {
   const options = { platform: 'win32', fsImpl };
   const join = path.win32.join;
   const { local, programs } = windowsRoots(env);
@@ -187,7 +215,10 @@ export function* findWindowsPythonExecutables({ env = process.env, fsImpl = fs }
     return true;
   });
   yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(dirs), options);
-  if (fsImpl === fs) yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(readWindowsPath(env)), options);
+  if (fsImpl === fs) {
+    const livePath = readWindowsPath(env, { onPathProbeTimeout });
+    yield* findExecutables(['python.exe', 'python3.exe', 'py.exe'], remaining(livePath), options);
+  }
 }
 
 /**
