@@ -213,6 +213,7 @@ export const transportMethods = {
       for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
         if (profileId === 'default') continue;
         const previous = profileMetadata.get(profileId);
+        if (typeof previous?.refreshable === 'boolean' && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
         if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
           profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
         } else if (!login && previous?.status === 'authenticated'
