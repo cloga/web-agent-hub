@@ -1,0 +1,482 @@
+/* ===== Inline MCP OAuth Notice Bar, Interactive Card & MCP Settings Modal ===== */
+
+.mcp-notice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.mcp-notice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-notice-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.mcp-notice-lead svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  color: var(--attention);
+}
+
+.mcp-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-notice-sep {
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.mcp-inline-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--link);
+  font: inherit;
+  font-weight: 500;
+  padding: 4px 6px;
+  min-height: 30px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mcp-inline-link-btn:hover {
+  background: var(--surface-muted);
+  text-decoration: underline;
+}
+
+.mcp-inline-link-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mcp-notice-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mcp-notice-dismiss:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.mcp-auth-card {
+  width: 100%;
+  max-width: 560px;
+  margin: 6px 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-bubble);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+}
+
+.mcp-auth-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mcp-auth-card-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-auth-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.mcp-auth-card-icon svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
+.mcp-auth-card-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-auth-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.mcp-auth-card-subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mcp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.mcp-status-pill[data-status="auth_required"] {
+  color: var(--attention);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.mcp-status-pill[data-status="connecting"] {
+  color: var(--link);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.mcp-status-pill[data-status="connected"] {
+  color: var(--online);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+.mcp-status-pill[data-status="error"] {
+  color: var(--danger);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+.mcp-status-pill[data-status="disabled"] {
+  color: var(--offline);
+}
+
+.mcp-auth-card-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mcp-auth-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-auth-card-actions .btn-primary,
+.mcp-auth-card-actions .btn-secondary {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.mcp-auth-browser-link {
+  font-size: 12px;
+  color: var(--link);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.mcp-loopback-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.mcp-loopback-steps {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mcp-loopback-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-loopback-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  box-sizing: border-box;
+}
+
+.mcp-loopback-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.mcp-loopback-submit {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.modal-card-mcp {
+  max-width: 560px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  max-height: 85vh;
+}
+
+.mcp-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcp-host-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-modal-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-settings-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcp-settings-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.mcp-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-server-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.mcp-server-info {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mcp-server-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-server-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.mcp-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  cursor: pointer;
+}
+
+.mcp-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.mcp-switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.mcp-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.16s ease;
+}
+
+.mcp-switch input:checked + .mcp-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.mcp-switch input:checked + .mcp-switch-track::after {
+  transform: translateX(16px);
+}
+
+.mcp-settings-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+
+@media (max-width: 768px) {
+  .mcp-notice-bar {
+    padding: 8px 10px;
+  }
+
+  .mcp-auth-card {
+    padding: 12px;
+  }
+
+  .mcp-loopback-input {
+    font-size: 16px;
+  }
+
+  .mcp-loopback-submit {
+    width: 100%;
+  }
+
+  .mcp-server-row {
+    flex-wrap: wrap;
+  }
+
+  .mcp-server-controls {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
