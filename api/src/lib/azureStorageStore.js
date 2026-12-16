@@ -13,6 +13,7 @@ const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const messageIndex = require('./messageTableIndex');
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
+const { projectDeliveryBoardOrder } = require('./deliveryBoardProjection');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
 const { toolTelemetryProjection } = require('./toolTelemetry');
@@ -1225,7 +1226,9 @@ class AzureStorageStore {
   async _packWorkOrderPayload(record) {
     const raw = JSON.stringify(record);
     const packed = packMessagePayloadForTable(raw);
-    if (packed.mode !== 'blob') return packed.fields;
+    const boardJson = JSON.stringify(projectDeliveryBoardOrder(record));
+    const fields = { ...packed.fields, ...(boardJson.length <= 28000 ? { deliveryBoardJson: boardJson } : {}) };
+    if (packed.mode !== 'blob') return fields;
     const blobKey = `work-orders/${record.roomId}/${record.workOrderId}/${crypto.randomBytes(16).toString('hex')}.json`;
     await this.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(raw, 'utf8'), {
       abortSignal: roomSweepSignal(),
@@ -1233,7 +1236,7 @@ class AzureStorageStore {
     });
     const listSummaryJson = serializeWorkOrderListSummary(record);
     return {
-      ...packed.fields,
+      ...fields,
       payloadBlobKey: blobKey,
       ...(listSummaryJson ? { listSummaryJson } : {}),
     };
@@ -1369,17 +1372,23 @@ class AzureStorageStore {
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
   }
 
-  async getWorkOrderLedgerSources(roomIds) {
+  async getWorkOrderLedgerSources(roomIds, { tableOnly = false } = {}) {
     await this._ensureInit();
-    this._workOrderLedgerIndex ||= new WorkOrderLedgerIndex(this.sessionsTable, this.blobContainer,
+    const index = tableOnly
+      ? this._tableOnlyLedgerIndex ||= new WorkOrderLedgerIndex(this.sessionsTable, null,
+        (rows) => mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => {
+          if (row.deliveryBoardJson) return JSON.parse(row.deliveryBoardJson);
+          const order = await this._readWorkOrderPayload(row, { projection: 'summary', allowBlobRead: false });
+          return order && projectDeliveryBoardOrder(order);
+        }))
+      : this._workOrderLedgerIndex ||= new WorkOrderLedgerIndex(this.sessionsTable, this.blobContainer,
       (rows) => mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY,
         (row) => this._readWorkOrderPayload(row, { projection: 'summary' })));
-    const index = this._workOrderLedgerIndex;
-    this._azureLedgerPages ||= new AzureLedgerPageCache(this.sessionsTable, this.blobContainer);
+    if (!tableOnly) this._azureLedgerPages ||= new AzureLedgerPageCache(this.sessionsTable, this.blobContainer);
     const heads = await mapWithConcurrency(roomIds, 8, (id) => index.head(id));
     return {
       revision: heads.map(({ generation, revision }) => [generation, revision]),
-      pages: this._azureLedgerPages,
+      pages: tableOnly ? undefined : this._azureLedgerPages,
       load: async () => {
         const entries = await mapWithConcurrency(roomIds, 8, (id, i) => index.load(id, heads[i]));
         return entries.every(Boolean) ? entries.map(({ records }) => Array.from(records.values(), ([, order]) => order)) : null;
@@ -1390,6 +1399,11 @@ class AzureStorageStore {
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
     await this._ensureInit();
     return issueLinks.getAzureLink(this.sessionsTable, repo, roomId, workOrderId);
+  }
+
+  async listPublishedWorkOrderIssueLinks(repo) {
+    await this._ensureInit();
+    return issueLinks.listPublishedAzureLinks(this.sessionsTable, repo);
   }
 
   async *listWorkOrderIssueLinks(issue, options) {
@@ -2756,16 +2770,18 @@ class AzureStorageStore {
     }
   }
 
-  async listAgentNodes() {
+  async listAgentNodes({ strict = false } = {}) {
     await this._ensureInit();
     const out = [];
     for await (const entity of this.authTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'agent'" },
     })) {
       try {
-        out.push(JSON.parse(entity.payloadJson));
-      } catch {
-        // skip
+        const record = JSON.parse(entity.payloadJson);
+        if (strict && record?.agentId !== entity.rowKey) throw new Error('Invalid agent ACL record.');
+        out.push(record);
+      } catch (error) {
+        if (strict) throw error;
       }
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));

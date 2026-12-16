@@ -455,7 +455,8 @@ function runStage1DeterministicPrecheck(workOrder, {
         requiredChecks: PREMERGE_REQUIRED_CHECKS,
       },
     } : {}),
-    ...(hasPassingGitHubChecks(verifiedGitHub) ? { githubVerification: verifiedGitHub } : {}),
+    ...(hasPassingGitHubChecks(verifiedGitHub) || verifiedGitHub?.requiredFailure === true
+      ? { githubVerification: verifiedGitHub } : {}),
   };
 }
 

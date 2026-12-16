@@ -8,6 +8,7 @@ const { isActiveAppend } = require('../workOrderAppendLifecycle');
 const { hasPendingMergeReceipt } = require('../workOrderInbox');
 const { serialDeliveryParts } = require('../workOrderSerialVerification');
 const { detectBlockedWorkOrderReply } = require('../workOrders');
+const { extractWorkOrderPriority } = require('../workOrderPriority');
 
 const DEFAULT_P0_SLA_MS = 15 * 60 * 1000;
 const CLOCK_SKEW_TOLERANCE_MS = 1000;
@@ -26,19 +27,6 @@ const INCONCLUSIVE_STATUSES = Object.freeze({
   RESOLVED_IN_FLIGHT: 'resolved_in_flight',
   RESOLVED_SAFE_TO_COMPENSATE: 'resolved_safe_to_compensate',
   EXHAUSTED_UNCONFIRMED: 'exhausted_unconfirmed',
-});
-
-const PRIORITY_TABLE = Object.freeze({
-  p0: { label: 'P0', rank: 0 },
-  critical: { label: 'P0', rank: 0 },
-  urgent: { label: 'P0', rank: 0 },
-  p1: { label: 'P1', rank: 1 },
-  high: { label: 'P1', rank: 1 },
-  p2: { label: 'P2', rank: 2 },
-  medium: { label: 'P2', rank: 2 },
-  normal: { label: 'P2', rank: 2 },
-  p3: { label: 'P3', rank: 3 },
-  low: { label: 'P3', rank: 3 },
 });
 
 const SHA_RE = /^[0-9a-f]{7,64}$/i;
@@ -77,27 +65,6 @@ function isClosedForSweep(order) {
     || order.verificationStatus === 'superseded'
     || order.humanResolvedAt,
   );
-}
-
-function extractWorkOrderPriority(order) {
-  if (!order || typeof order !== 'object') return { label: 'P2', rank: 2, explicit: false };
-  const rawCandidates = [
-    order.priority,
-    order.configSnapshot?.priority,
-    order.sla?.priority,
-    order.deliveryPlan?.priority,
-    order.issueEvidence?.priority?.status,
-    order.githubIssue?.priority?.status,
-    order.dispatchMeta?.priority,
-  ];
-  for (const raw of rawCandidates) {
-    if (typeof raw !== 'string') continue;
-    const key = raw.trim().toLowerCase();
-    if (Object.hasOwn(PRIORITY_TABLE, key)) {
-      return { ...PRIORITY_TABLE[key], explicit: true };
-    }
-  }
-  return { label: 'P2', rank: 2, explicit: false };
 }
 
 function isHighPriorityWorkOrder(order) {

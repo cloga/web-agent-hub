@@ -458,7 +458,10 @@ function createGitHubIssueReader(rawRepo, {
       const { value, unavailable } = await getPullRequest(candidate.prNumber, accessToken);
       if (unavailable) return blocked('GitHub PR data is unavailable or rate-limited.');
       if (value?.merged === true && isRecent(value.merged_at) && value.head?.sha === candidate.headSha
-        && value.merge_commit_sha === candidate.mergeSha) return { ...candidate, status: 'passed' };
+        && value.merge_commit_sha === candidate.mergeSha) return {
+        ...candidate, status: 'passed', mergedAt: value.merged_at,
+        ...(normalizeRepo(value.base?.repo?.full_name) === repo ? { baseRef: value.base.ref } : {}),
+      };
       return blocked('GitHub does not confirm the requested PR head and merge commit during the order.');
     }
     return blocked('Invalid GitHub operation receipt.');
@@ -504,7 +507,9 @@ function createGitHubIssueReader(rawRepo, {
       return { ...binding, status: 'pending', runId: run.id };
     }
     if (run.status !== 'completed' || run.conclusion !== 'success') {
-      return blocked('The latest GitHub CI workflow run did not complete successfully.');
+      return { ...blocked('The latest GitHub CI workflow run did not complete successfully.'),
+        ...(run.status === 'completed' && FAILED_CHECK_CONCLUSIONS.includes(run.conclusion)
+          ? { runId: run.id, requiredFailure: true } : {}) };
     }
 
     const checks = await read(`/check-suites/${run.check_suite_id}/check-runs?per_page=100&filter=latest`, accessToken);
@@ -517,7 +522,11 @@ function createGitHubIssueReader(rawRepo, {
       const matches = runs.filter((check) => check?.name === name);
       if (matches.length !== 1 || matches[0].head_sha !== headSha || matches[0].app?.id !== GITHUB_ACTIONS_APP_ID
         || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
-        return blocked(`Required GitHub CI check ${name} is not completed/success for the exact head SHA.`);
+        const [check] = matches;
+        const requiredFailure = matches.length === 1 && check.head_sha === headSha && check.app?.id === GITHUB_ACTIONS_APP_ID
+          && check.status === 'completed' && FAILED_CHECK_CONCLUSIONS.includes(check.conclusion);
+        return { ...blocked(`Required GitHub CI check ${name} is not completed/success for the exact head SHA.`),
+          ...(requiredFailure ? { runId: run.id, requiredFailure } : {}) };
       }
       requiredRuns.push({ name, headSha, status: matches[0].status, conclusion: matches[0].conclusion });
     }
