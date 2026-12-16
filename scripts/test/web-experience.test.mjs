@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
 test('sidebar mounts Favorites after Super Master without changing the order of other navigation', () => {
   const expected = ['super-master', 'favorites', 'machines', 'rooms', 'game-room'];
@@ -113,8 +114,7 @@ test('live dispatch fields take precedence, including explicit clears, with top-
 });
 
 test('legacy snapshots keep a bounded window without promoting notification totals', () => {
-  const context = vm.createContext({});
-  vm.runInContext(helpers, context);
+  const context = traceFixture();
   const restored = context.restoreExecutionTrace({ tools: [] }, { tools: Array.from({ length: 95 }, (_, i) => String(i)) });
   assert.equal(restored.tools.length, 80);
   assert.equal(restored.tools[0].label, '15');
@@ -165,25 +165,13 @@ test('reconnect merges by call ordinal and cannot roll back an outcome or resurr
 });
 
 function traceFixture() {
-  class Element {
-    children = [];
-    scrollTop = 0;
-    attributes = {};
-    set textContent(value) { this.text = value; this.children = []; }
-    get textContent() { return this.text || ''; }
-    scrollTo({ top }) { this.scrollTop = top; }
-    append(...children) { this.children.push(...children); }
-    appendChild(child) { this.append(child); }
-    setAttribute(name, value) { this.attributes[name] = value; }
-    constructor(tagName) { this.tagName = tagName; }
-  }
-  const context = vm.createContext({ document: { createElement: (tag) => new Element(tag) } });
-  vm.runInContext(helpers, context);
-  return { context, list: new Element('ol') };
+  const context = vm.createContext({ window: {} });
+  vm.runInContext(`${timeline}\n${helpers}`, context);
+  return context;
 }
 
 test('execution timestamps use local HH:MM:SS, accept epoch/ISO and reject invalid values', () => {
-  const { context } = traceFixture();
+  const context = traceFixture();
   const at = new Date(2026, 11, 12, 3, 4, 5).getTime();
   assert.equal(context.formatExecutionStepTime(at), '03:04:05');
   assert.equal(context.formatExecutionStepTime(new Date(at).toISOString()), '03:04:05');
@@ -195,7 +183,7 @@ test('execution timestamps use local HH:MM:SS, accept epoch/ISO and reject inval
 });
 
 test('live status notifications do not create or timestamp trace rows', () => {
-  const { context } = traceFixture();
+  const context = traceFixture();
   const stream = context.appendExecutionStep({ tools: [] }, 'New', {
     at: 1234, traceRevision: 0, totalCount: 0,
   });
@@ -204,28 +192,12 @@ test('live status notifications do not create or timestamp trace rows', () => {
 });
 
 test('legacy reconnect replaces the snapshot without guessing matching labels or copying timestamps', () => {
-  const { context } = traceFixture();
+  const context = traceFixture();
   const previous = { tools: [{ label: 'B', at: 2000 }, { label: 'B', at: 3000 }], totalCount: 3 };
   const restored = context.restoreExecutionTrace(previous, { tools: ['B', 'B'], totalCount: 30 });
   assert.deepEqual(Array.from(restored.tools, (step) => step.at), [null, null]);
   assert.equal(restored.tools.length, 2);
   assert.equal(context.executionTraceTitle(restored), '执行轨迹（调用总数未知）');
-});
-
-test('mixed timestamp traces render number, time, text in order with aligned missing-time placeholders', () => {
-  const { context, list } = traceFixture();
-  const at = new Date(2026, 11, 12, 10, 15, 12).getTime();
-  context.renderExecutionTraceList(list, { tools: ['Legacy', { label: '<literal>', at }], totalCount: 2 });
-  for (const [index, item] of list.children.entries()) {
-    assert.deepEqual(item.children.map((child) => child.className),
-      ['trace-step-num', 'trace-step-time', 'trace-step-text']);
-    assert.equal(item.children[0].textContent, `${2 - index}.`);
-    assert.equal(item.children[1].textContent, index ? '--:--:--' : '10:15:12');
-    assert.equal(item.children[2].textContent, index ? 'Legacy' : '<literal>');
-    assert.ok(item.children.every((child) => !child.textContent.includes('[object Object]')));
-  }
-  context.renderExecutionTraceList(list, { tools: [{ label: 'Old', at: null }, 'Older'], totalCount: 2 });
-  assert.ok(list.children.every((item) => item.children.length === 2), 'no empty historical time column');
 });
 
 test('stream snapshots survive reload, retain old strings and isolate member/session/turn with bounded storage', () => {
@@ -275,48 +247,6 @@ test('stream snapshots survive reload, retain old strings and isolate member/ses
   storage.set(context.executionTraceStorageKey(), 'invalid json');
   assert.equal(context.restoreExecutionTraceSnapshot('session', 'turn'), null);
   assert.equal(warnings.length, 1, 'storage failures are surfaced');
-});
-
-test('trace rendering reverses without mutating history and uses explicit absolute number/text columns', () => {
-  const { context, list } = traceFixture();
-  for (const [length, totalCount] of [[0, 0], [1, 1], [12, 12], [80, 140], [999, 999], [2, 0]]) {
-    const tools = Object.freeze(Array.from({ length }, (_, i) => `Step ${i + 1} <literal>`));
-    context.renderExecutionTraceList(list, { tools, totalCount });
-    const total = Math.max(length, totalCount);
-    assert.equal(list.children.length, length);
-    assert.equal(list.reversed, true);
-    assert.equal(list.start, total);
-    assert.equal(list.attributes.role, 'list');
-    assert.equal(list.scrollTop, 0);
-    for (const [index, item] of list.children.entries()) {
-      assert.equal(item.tagName, 'li');
-      assert.equal(item.value, total - index);
-      assert.equal(item.children.length, 2);
-      const [number, text] = item.children;
-      assert.equal(number.tagName, 'span');
-      assert.equal(number.className, 'trace-step-num');
-      assert.equal(number.textContent, `${total - index}.`);
-      assert.equal(number.attributes['aria-hidden'], 'true');
-      assert.equal(text.className, 'trace-step-text');
-      assert.equal(text.textContent, tools[length - 1 - index]);
-    }
-  }
-});
-
-test('trace snapshots renumber unchanged labels while preserving the reader scroll position', () => {
-  const { context, list } = traceFixture();
-  const tools = ['Repeated', 'Repeated'];
-  context.renderExecutionTraceList(list, { tools, totalCount: 99 });
-  const first = list.children[0];
-  list.scrollTop = 50;
-  context.renderExecutionTraceList(list, { tools: tools.slice(), totalCount: 99 });
-  assert.equal(list.children[0], first);
-  assert.equal(list.scrollTop, 50, 'unchanged snapshots preserve the reading position');
-  context.renderExecutionTraceList(list, { tools, totalCount: 100 });
-  assert.notEqual(list.children[0], first);
-  assert.equal(list.children[0].children[0].textContent, '100.');
-  assert.equal(list.children[1].children[0].textContent, '99.');
-  assert.equal(list.scrollTop, 50, 'new steps do not pull the reader back to the top');
 });
 
 test('completed trace retention is bounded, session-scoped, opt-in and copies observed history', () => {
@@ -521,7 +451,7 @@ test('completed execution traces never attach to hidden, stripped-system, empty-
 });
 
 test('mergeIdentifiedTrace preserves known step timestamps across restore and late updates without borrowing (#128)', () => {
-  const { context } = traceFixture();
+  const context = traceFixture();
   const t1 = 1765780001000;
   const t2 = 1765780005000;
   const initial = {

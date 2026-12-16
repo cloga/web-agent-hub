@@ -1,3 +1,22 @@
+export function boundArchivedText(text, limit = 4000) {
+  const clean = text.trim();
+  if (clean.length <= limit) return clean;
+  let end = limit - 1;
+  let opening = null;
+  for (const run of clean.matchAll(/`+/g)) {
+    if (run.index >= end) break;
+    if (run.index + run[0].length > end) {
+      end = opening?.index ?? run.index;
+      break;
+    }
+    if (!opening) opening = run;
+    else if (opening[0].length === run[0].length) opening = null;
+  }
+  if (opening) end = opening.index;
+  if (/[\uD800-\uDBFF]$/.test(clean.slice(0, end))) end--;
+  return `${clean.slice(0, end).trimEnd()}…`;
+}
+
 /**
  * Coalesces rapid token deltas to keep Azure Web PubSub Free Tier message usage low.
  */

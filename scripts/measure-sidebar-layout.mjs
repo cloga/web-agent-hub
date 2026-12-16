@@ -102,6 +102,8 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
+  const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
+  const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -116,6 +118,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (req.url.startsWith('/styles.css')) {
       res.setHeader('Content-Type', 'text/css');
       res.end(css);
+    } else if (req.url === '/live-stream-timeline.css') {
+      res.setHeader('Content-Type', 'text/css');
+      res.end(timelineCss);
     } else {
       res.setHeader('Content-Type', 'text/html');
       res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ''));
@@ -211,6 +216,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (mcpSettingsJs) await evaluate(mcpSettingsJs);
     if (azureJs) await evaluate(azureJs);
     if (inboxJs) await evaluate(inboxJs);
+    await evaluate(timelineJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,

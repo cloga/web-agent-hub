@@ -38,6 +38,7 @@ const MAX_APP_JS_LINES = 19700;
 const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
+const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
 const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
 const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
@@ -114,6 +115,7 @@ if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ['web/live-stream-timeline.js', timelineJs],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
@@ -470,7 +472,7 @@ if (!staticOnly) {
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
-    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs);
+    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs);
     await evaluate(`(async () => {
       const frame = document.createElement('iframe');
       frame.style.border = '0';

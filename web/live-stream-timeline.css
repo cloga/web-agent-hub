@@ -1,0 +1,96 @@
+.live-process-card {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  margin-block: 4px 6px;
+}
+
+.live-process-card .activity-trace {
+  margin: 0;
+}
+
+.live-process-card summary {
+  min-height: 32px;
+  padding: 3px 4px;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+.live-process-card .activity-status {
+  display: inline-flex;
+  margin: 0 0 0 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  max-width: calc(100% - 8px);
+  vertical-align: middle;
+}
+
+[data-live-stream-status] > .activity-text[role="status"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.live-progress-feed {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 180ms ease, opacity 140ms ease;
+  min-width: 0;
+}
+
+.live-process-body {
+  min-height: 0;
+  overflow: hidden;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.live-process-omitted {
+  margin-block-start: 4px;
+}
+
+.live-process-card .activity-trace-list:empty {
+  margin: 0;
+}
+
+.live-process-card .activity-trace-list > .live-progress-note {
+  display: block;
+  font-family: var(--font-sans);
+}
+
+.live-progress-current {
+  color: var(--text);
+}
+
+.live-process-card code {
+  font-family: var(--font-mono);
+  background: var(--surface-muted);
+  border-radius: 3px;
+  padding-inline: 3px;
+}
+
+.live-process-card .activity-trace:not([open]) ~ .live-progress-feed :is(.live-process-omitted, li:not([data-process-preview])) {
+  display: none;
+}
+
+.live-process-card .activity-trace:not([open]) ~ .live-progress-feed li[data-process-preview],
+.live-process-card .activity-trace:not([open]) ~ .live-progress-feed .live-progress-current:not([hidden]) {
+  max-height: 2.9em;
+  overflow: hidden;
+}
+
+.live-process-card.is-completed .activity-trace:not([open]) ~ .live-progress-feed {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-progress-feed {
+    transition: none;
+  }
+}

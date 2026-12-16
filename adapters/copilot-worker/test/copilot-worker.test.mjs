@@ -1833,26 +1833,29 @@ test('Copilot names an ID-only tool failure when no other tool remains', () => {
 test('Copilot tool rounds move progress into the trace and reset the preview', () => {
   const state = { fullText: '', streamedMsgIds: new Set() };
   const trace = [];
+  const archived = [];
+  const first = `${'Checking logs. '.repeat(27)}\`#334\``;
   let preview = '';
   const emit = (type, data = {}) => processCopilotJsonlEvent({ type, data }, state, {
     onDelta: (chunk) => { preview += chunk; },
-    onReset: () => { preview = ''; },
+    onReset: ({ archivedText }) => { archived.push(archivedText); preview = ''; },
     onTool: (label) => trace.push(label),
   });
-  emit('assistant.message_delta', { messageId: 'a', deltaContent: 'Checking logs.' });
-  emit('assistant.message', { messageId: 'a', content: 'Checking logs.', toolRequests: [{ name: 'grep' }] });
+  emit('assistant.message_delta', { messageId: 'a', deltaContent: first.slice(0, -2) });
+  emit('assistant.message', { messageId: 'a', content: first, toolRequests: [{ name: 'grep' }] });
   assert.equal(preview, '');
   emit('tool.execution_start', { toolName: 'grep' });
   emit('assistant.turn_start');
   emit('assistant.message_delta', { messageId: 'b', deltaContent: 'Reading source.' });
   emit('tool.execution_start', { toolName: 'read' });
+  emit('assistant.message', { content: 'Reading source.', toolRequests: [{ name: 'read' }] });
   emit('assistant.turn_start');
   emit('assistant.message_delta', { messageId: 'c', deltaContent: 'Fixed the issue.' });
   emit('assistant.message', { messageId: 'c', content: 'Fixed the issue.' });
   assert.equal(state.fullText, 'Fixed the issue.');
   assert.equal(preview, state.fullText);
-  assert.equal(trace.filter((label) => label.includes('Checking logs.')).length, 1);
-  assert.equal(trace.filter((label) => label.includes('Reading source.')).length, 1);
+  assert.deepEqual(archived, [first, 'Reading source.']);
+  assert.ok(trace.every((label) => !/Checking logs|Reading source/.test(label)), 'no duplicate tool hint');
 });
 
 test('SDK uses only the final text or the most recent nonempty round when the last round is blank', async () => {
