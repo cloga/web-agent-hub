@@ -414,6 +414,9 @@ test('capacity edges claim late-bound orders without scanning a steady-state hea
     const queued = await dispatch(status, ['copilot']);
     // The local queue has caught up; the terminal receipt arrives before the next heartbeat.
     await store.upsertHost({ hostId: 'copilot', queuedTurnsCount: 0 });
+    await store.updateSession(direct.sessionId, { queueActiveTurns: {
+      [`turn_${status}`]: { hostId: 'copilot', createdAt: new Date().toISOString() },
+    } });
     const finished = claimOf('copilot');
     const request = () => makeReq({ headers: headers('copilot'), params: { sessionId: direct.sessionId },
       body: { role, status, turnId: `turn_${status}`, content: 'Finished', durationMs: 100 } });

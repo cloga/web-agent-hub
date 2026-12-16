@@ -1352,7 +1352,8 @@ class AzureStorageStore {
 
   async listClaimFences() {
     await this._ensureInit();
-    const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-'";
+    // Negating equality retains legacy rows with no projection; a property comparison alone would omit them.
+    const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-' and not (claimFenceJson eq 'null')";
     const pages = this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: 64 });
     const fences = [];
     let remainingRows = CLAIM_FENCE_LIMIT;
@@ -1365,7 +1366,7 @@ class AzureStorageStore {
         row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson) : claimFence(await this._readWorkOrderPayload(row))
       ));
       fences.push(...entries.filter(Boolean));
-      if (--remainingPages === 0 && (page.continuationToken || remainingRows === 0)) return null;
+      if (--remainingPages === 0 && page.continuationToken) return null;
     }
     return fences;
   }

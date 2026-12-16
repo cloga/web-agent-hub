@@ -89,11 +89,10 @@ function evaluateDequeueHostCandidate(hostId, {
   if (reason) {
     if (requireAvailableCapacity && isWriteTask) {
       const { workspace: reported } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
-      if ((reported?.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
+      if (reported && (reported.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
         member, hostId, { workspaceId: reported.workspaceId }, nodeMap,
       ).allowed) return reject('auth.hub/github-degraded', true);
     }
-    if (requireAvailableCapacity && targetRepo?.repo && !workspace?.path) return reject('workspace_not_found');
     return reject(reason);
   }
   const workspaceId = workspace?.workspaceId || preferredWorkspaceId || '';

@@ -11,6 +11,7 @@ const DEDUP_MS = 60_000;
 const MAX_RECENT_EVENTS = 512;
 const CLAIM_HOST_FIELDS = Array.from({ length: 8 }, (_, i) => `claimHost${i}`);
 const CLAIM_FENCE_LIMIT = 512;
+const MAX_INLINE_FENCE_CHARS = 24 * 1024;
 const runtime = new WeakMap();
 
 function queuedClaimHostIds(order) {
@@ -22,11 +23,12 @@ function queuedClaimHostIds(order) {
 }
 
 function workOrderClaimFields(order) {
+  const fenceJson = JSON.stringify(claimFence(order));
   return {
     claimMemberId: order.createdBy?.memberId || '',
     ...Object.fromEntries(queuedClaimHostIds(order).slice(0, CLAIM_HOST_FIELDS.length)
       .map((hostId, i) => [CLAIM_HOST_FIELDS[i], hostId])),
-    claimFenceJson: JSON.stringify(claimFence(order)),
+    ...(fenceJson.length <= MAX_INLINE_FENCE_CHARS ? { claimFenceJson: fenceJson } : {}),
   };
 }
 

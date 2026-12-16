@@ -1497,6 +1497,7 @@ function createQueueService({
         patch,
         result: {
           completedOutboxIds,
+          releasedHostSlot: parentIsActiveForHost,
           recovery: recoveryPlan ? recoveryPlan.outcome : null,
           shouldBroadcast: Boolean(recoveryPlan?.shouldBroadcast),
         },

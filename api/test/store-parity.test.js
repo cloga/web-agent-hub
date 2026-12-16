@@ -82,6 +82,7 @@ function createMockTableClient({ supportsCas = true } = {}) {
           if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
           if (pkNeMatch && row.partitionKey === pkNeMatch[1]) continue;
           if (claimHosts.length && !claimHosts.some(([, field, value]) => row[field] === value)) continue;
+          if (filter.includes("not (claimFenceJson eq 'null')") && row.claimFenceJson === 'null') continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (messageMatch && row.messageId !== messageMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
@@ -93,10 +94,11 @@ function createMockTableClient({ supportsCas = true } = {}) {
         async *byPage({ maxPageSize }) {
           let page = [];
           for await (const row of scan()) {
+            if (page.length === maxPageSize) {
+              yield Object.assign(page, { continuationToken: 'next' });
+              page = [];
+            }
             page.push(row);
-            if (page.length !== maxPageSize) continue;
-            yield page;
-            page = [];
           }
           if (page.length) yield page;
         },
@@ -190,6 +192,25 @@ test('bounded claim references and conflict fences follow committed work-order w
       await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: { status: 'running', dequeueLease: null } }));
       assert.deepEqual(await store.listQueuedClaimRefs('one', 5), []);
       assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'running']]);
+    });
+  }
+});
+
+test('claim fence reads skip settled history but retain unprojected active orders', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_history';
+      for (let i = 0; i < 520; i++) {
+        await store.createWorkOrder(roomId, { workOrderId: `wo_closed_${i}`, status: 'stopped', conflictPaths: ['api'] });
+      }
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_legacy', status: 'running', conflictPaths: ['api'] });
+      if (store.sessionsTable) {
+        const row = await store.sessionsTable.getEntity(`wo_${roomId}`, 'wo_legacy');
+        delete row.claimFenceJson;
+        await store.sessionsTable.updateEntity(row, 'Replace');
+      }
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_legacy']);
     });
   }
 });

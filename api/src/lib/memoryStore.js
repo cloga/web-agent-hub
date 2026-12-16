@@ -621,12 +621,12 @@ class MemoryStore {
 
   async listClaimFences() {
     const fences = [];
-    let read = 0;
     for (const orders of this.workOrders.values()) {
       for (const order of orders.values()) {
-        if (++read >= CLAIM_FENCE_LIMIT) return null;
         const fence = claimFence(order);
-        if (fence) fences.push(fence);
+        if (!fence) continue;
+        if (fences.length >= CLAIM_FENCE_LIMIT) return null;
+        fences.push(fence);
       }
     }
     return fences;

@@ -6,6 +6,8 @@ const { isDeepStrictEqual } = require('node:util');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
+const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
+const { scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 const { matchesSerialSource } = require('../lib/workOrderSerialVerification');
 const { HOST_RESTART_CONTINUATION, appendOrphanReason } = require('../lib/hostRestartRecovery');
 const { sameOrder } = require('../lib/workOrderContinuation');
@@ -600,6 +602,7 @@ function isPriorDirectOrphan(otherTurnId, otherTurn, parentTurnId, parentTurn) {
 
 async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   receipt = null,
+  claimReceipt = null,
   sourceMessage = null,
   now = Date.now(),
   preStartMaxAutoRetries,
@@ -661,6 +664,10 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     } : {}),
   });
   if (!settled?.session) return;
+  if (settled.result?.releasedHostSlot && claimReceipt && isTerminalExecutionReceipt({ ...claimReceipt, role: receipt.role })) {
+    const failed = classifyTrustedDeliveryState(claimReceipt).phase === 'failed_or_timed_out';
+    void scheduleWorkOrderClaim(store, hostId, failed ? EVENT_TYPES.TURN_ERROR : EVENT_TYPES.TURN_DONE, `turn:${sessionId}:${parentTurnId}`);
+  }
   if (isInternalHiddenRole && !(settled.session.queuedTurns || []).length
     && !(settled.session.queueOutbox || []).length && !settled.session.queueDispatch) {
     return;
