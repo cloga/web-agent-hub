@@ -4571,7 +4571,9 @@ test('single chat reasoning effort: Copilot CLI and DSH apply session preference
   const savedReply = directMessages.find((m) => m.turnId === 't_direct_meta' && m.role === 'assistant');
   assert.ok(savedReply?.reasoningMeta);
   assert.equal(savedReply.reasoningMeta.requestedEffort, 'high');
-  assert.equal(savedReply.reasoningMeta.effectiveEffort, 'high');
+  assert.equal(savedReply.reasoningMeta.effectiveEffort, undefined);
+  assert.equal(savedReply.reasoningMeta.responseEvidence, undefined);
+  assert.equal(savedReply.reasoningMeta.replyNodeAlias, 'Worker');
 
   // 9) Session queue captures direct chat reasoning intent on both Copilot CLI & DSH (with agentNode fallback),
   //    forwards captured reasoningEffort on drain, and rejects invalid/unsupported/unknown runtimes fail-closed

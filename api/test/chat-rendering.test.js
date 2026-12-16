@@ -1301,6 +1301,7 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               verification, dispatch,
               ...Array.from({ length: 20 }, (_, i) => ({
                 messageId: 'history-' + i, role: 'assistant', content: 'History ' + i + '\\n\\n' + 'Long content. '.repeat(30),
+                ...(i === 0 ? { turnId: 'provenance-turn', reasoningMeta: { replyNodeAlias: 'Fixture node', durationMs: 1200 } } : {}),
               })),
             ];
             window.fetch = async (url) => {
@@ -1320,7 +1321,9 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             renderMessages();
             const messages = document.getElementById('messages');
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === 4, 'All disclosure types must be exercised in each chat mode');
+            check(details.length === (mode === 'room' ? 4 : 5), 'All disclosure types must be exercised in each chat mode');
+            check(Boolean(messages.querySelector('details.reply-provenance')) === (mode !== 'room'),
+              'Reply provenance disclosure is restricted to single chat and Super Master');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             const collabKey = messages.querySelector('.sm-collab-card').dataset.collapseKey;
             for (const el of details) el.open = true;

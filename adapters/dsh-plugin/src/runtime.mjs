@@ -943,8 +943,8 @@ export function createCordisRunner(ctx) {
               sessionOpenMs,
               clientReused: true,
               sessionReused: hadLiveAgent,
-              ...(normalizedReasoningEffort ? { requestedReasoningEffort: normalizedReasoningEffort } : {}),
-              ...(appliedSettings.effectiveReasoningEffort ? { effectiveReasoningEffort: appliedSettings.effectiveReasoningEffort } : {}),
+              ...(normalizedReasoningEffort ? { requestedEffort: normalizedReasoningEffort } : {}),
+              ...(appliedSettings.effectiveReasoningEffort ? { configuredEffort: appliedSettings.effectiveReasoningEffort } : {}),
               ...(perm?.sandboxMode ? { effectiveSandboxMode: perm.sandboxMode } : {}),
               ...(perm?.approvalPolicy ? { effectiveApprovalPolicy: perm.approvalPolicy } : {}),
               ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
@@ -1269,17 +1269,19 @@ export function createCordisRunner(ctx) {
           if (trackPrompt && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
           if (trackPrompt && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
-          let effectiveModel = String(model || '');
+          // DSH exposes the selected model, not the model or effort that produced the response.
+          let configuredModel = '';
           try {
             const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;
             if (curSel && curSel.provider && curSel.model) {
-              effectiveModel = `${curSel.provider}/${curSel.model}`;
+              configuredModel = `${curSel.provider}/${curSel.model}`;
             }
           } catch {}
           return {
             externalSessionId: effectiveSessionId,
             ...(textBoundary && !partialText.slice(textBoundary).trim() ? { text: partialText } : {}),
-            ...(effectiveModel ? { effectiveModel } : {}),
+            ...(configuredModel ? { configuredModel } : {}),
+            ...((configuredModel || model) ? { effectiveModel: configuredModel || String(model) } : {}),
           };
         } catch (error) {
           if (askIdle && signal.aborted) {

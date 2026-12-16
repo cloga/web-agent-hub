@@ -59,8 +59,52 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
   assert.equal(res.telemetry.toolCalls, 1);
   assert.equal(res.telemetry.toolFailures, 1);
   assert.equal(res.telemetry.requestedEffort, 'xhigh');
-  assert.equal(res.telemetry.effectiveEffort, 'auto');
+  assert.equal(res.telemetry.configuredEffort, undefined);
+  assert.equal(res.responseEvidence, undefined);
   assert.equal(res.telemetry.effortFallback, true);
+});
+
+test('runner (SDK): only a producing model on the retained primary response is evidence', async () => {
+  const sessionModel = { type: 'session.model_change', data: { newModel: 'configured-model' } };
+  const response = (content, model, fields = {}) => ({ type: 'assistant.message', data: { content, model, ...fields } });
+  let events = [];
+  const runner = createCopilotRunner({
+    sdkLoader: async () => ({ CopilotClient: class {
+      async start() {}
+      async stop() {}
+      async createSession(opts) {
+        assert.equal(opts.reasoningEffort, 'high');
+        let listener;
+        return {
+          on(fn) { listener = fn; return () => {}; },
+          async sendAndWait() { for (const event of events) listener(event); },
+        };
+      }
+    } }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const cases = [
+    { events: [sessionModel, response('Answer', undefined)], model: undefined },
+    { events: [sessionModel, response('Answer', 'response-model'), sessionModel], model: 'response-model' },
+    { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
+      model: undefined, text: 'Answer' },
+    { events: [response('First', 'first-model'), response('Second', 'second-model')], model: undefined },
+    { events: [response('Thinking aloud', 'discarded-model'), { type: 'tool.execution_start', data: { toolName: 'view' } },
+      response('Answer', undefined)], model: undefined },
+  ];
+  for (const [index, fixture] of cases.entries()) {
+    events = fixture.events;
+    const result = await runner.runTurn({
+      sessionId: `provenance-${index}`, turnId: `turn-${index}`, prompt: 'Check',
+      model: 'requested-model', reasoningEffort: 'high', executionMode: 'readonly',
+      member: { memberId: 'owner-1', role: 'owner' }, onDelta() {}, onTool() {},
+    });
+    assert.equal(result.telemetry.configuredEffort, 'high');
+    assert.equal(result.telemetry.effectiveEffort, undefined);
+    if (fixture.text) assert.equal(result.text, fixture.text);
+    assert.deepEqual(result.responseEvidence, fixture.model
+      ? { source: 'primary-assistant-response', model: fixture.model } : undefined);
+  }
 });
 
 test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async (t) => {
@@ -89,7 +133,10 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     }
     if (String(url).includes('/messages')) {
       persisted.push(body);
-      return { ok: true, status: 201, json: async () => ({ message: { messageId: 'm-1' } }) };
+      return { ok: true, status: 201, json: async () => ({
+        message: { messageId: 'm-1', role: 'assistant', turnId: body.turnId,
+          reasoningMeta: { replyNodeAlias: 'Registered node', requestedEffort: 'high', durationMs: 1500 } },
+      }) };
     }
     return { ok: true, status: 200, json: async () => ({}) };
   };
@@ -167,7 +214,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     { tool: 'ask_agents', calls: 1, failures: { not_found: 1 }, latency: { buckets: [1], totalMs: 50, maxMs: 50 } },
   ]);
   assert.equal(msgTel.requestedEffort, 'high');
-  assert.equal(msgTel.effectiveEffort, 'high');
+  assert.equal(msgTel.effectiveEffort, undefined);
+  assert.equal(msgTel.responseEvidence, undefined);
   assert.equal(msgTel.effortFallback, false);
   assert.equal(msgTel.requestedAgentMode, 'autopilot');
   assert.equal(msgTel.effectiveAgentMode, 'autopilot');
@@ -178,6 +226,8 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   assert.ok(doneEvt?.payload?.turnTelemetry, 'turn.done must include turnTelemetry');
   assert.equal(doneEvt.payload.totalCount, persisted[0].toolCallCount);
   assert.equal(doneEvt.payload.turnTelemetry.delegatedMaxEffort, 'xhigh');
+  assert.deepEqual(doneEvt.payload.reasoningMeta,
+    { replyNodeAlias: 'Registered node', requestedEffort: 'high', durationMs: 1500 });
   assert.equal(persisted[0].toolEvents, undefined, 'visible/super-master completions retain their prior contract');
 
   runner.runTurn = async ({ onTool }) => {

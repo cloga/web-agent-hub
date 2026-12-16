@@ -393,6 +393,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
   const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
+    verifyReplyProvenance: true,
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,

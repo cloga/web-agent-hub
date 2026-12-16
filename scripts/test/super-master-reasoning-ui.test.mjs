@@ -487,10 +487,8 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        const badge = page.locator('.msg-reasoning-meta').filter({ hasText: /^高$/ });
-        await badge.waitFor({ timeout: 5000 });
+        await page.locator('.reply-provenance summary').filter({ hasText: '推理：请求高，未确认' }).waitFor({ timeout: 5000 });
         const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
-        assert.equal(await badge.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
 
         // The composer persists intent without changing shared policy.
         await reasoning.focus();
@@ -1146,8 +1144,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         await page.getByRole('button', { name: /推理深度：模型默认 · 当前会话/ }).waitFor({ timeout: 6000 });
         await assertComposerBounds(page, width, { oneRow: true });
 
-        // Assistant message reasoning badge renders in direct chat when effectiveEffort != 'auto'
-        await page.locator('.msg-reasoning-meta').filter({ hasText: /高/ }).waitFor({ timeout: 6000 });
+        await page.locator('.reply-provenance summary').filter({ hasText: '推理：请求高，未确认' }).waitFor({ timeout: 6000 });
 
         // The direct menu adds the shared reset action but still excludes adaptive.
         await reasoning.click();

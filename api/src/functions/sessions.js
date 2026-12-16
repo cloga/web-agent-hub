@@ -1160,9 +1160,19 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
-  if (entry.role === 'assistant' && body.turnTelemetry
-    && ((!isRoom && !isWorkOrderExecution) || Array.isArray(body.turnTelemetry.toolBreakdown))) {
-    entry.reasoningMeta = buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs });
+  const replyNodeAlias = entry.role === 'assistant' && !isRoom && !isWorkOrderExecution && !orphanRecovery
+    ? (hostAuth.agentNode?.displayName?.trim().slice(0, 80)
+      || `Node ${crypto.createHash('sha256').update(JSON.stringify([sessionId, hostAuth.hostId])).digest('hex').slice(0, 8)}`)
+    : '';
+  // Only authenticated chat completions can attach response evidence to a reply.
+  const completionTelemetry = replyNodeAlias || !body.turnTelemetry ? body.turnTelemetry
+    : { ...body.turnTelemetry, responseEvidence: undefined };
+  if (!leasedSuperMaster && entry.role === 'assistant' && (replyNodeAlias || Array.isArray(body.turnTelemetry?.toolBreakdown))) {
+    entry.reasoningMeta = buildMessageReasoningMeta({
+      turnTelemetry: completionTelemetry,
+      fallbackDurationMs: durationMs,
+      replyNodeAlias,
+    });
   }
   let message;
   let sourceMessage = null;
@@ -1245,8 +1255,9 @@ async function handleAppendMessage(request, {
         || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
         ? buildMessageReasoningMeta({
           routing: activeTurn?.reasoning || null,
-          turnTelemetry: body.turnTelemetry || null,
+          turnTelemetry: completionTelemetry,
           fallbackDurationMs: durationMs,
+          replyNodeAlias,
         })
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId

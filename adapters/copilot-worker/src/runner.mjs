@@ -179,8 +179,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
   const deniedKindSet = new Set();
   const normalizedReq = TELEMETRY_EFFORT_RANK[String(requestedEffort || '').trim().toLowerCase()]
     ? String(requestedEffort).trim().toLowerCase()
-    : 'auto';
-  let effectiveEffort = normalizedReq;
+    : '';
   let effortFallback = false;
   let reqAgentMode = normalizeNativeAgentMode(requestedAgentMode);
   let effAgentMode = '';
@@ -225,15 +224,8 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         agentModeFallback = true;
       }
     },
-    setRequestedEffort(effort) {
-      const norm = TELEMETRY_EFFORT_RANK[String(effort || '').trim().toLowerCase()]
-        ? String(effort).trim().toLowerCase()
-        : 'auto';
-      if (!effortFallback) effectiveEffort = norm;
-    },
     recordEffortFallback() {
       effortFallback = true;
-      effectiveEffort = 'auto';
     },
     recordDelegatedEffort(effort) {
       const norm = String(effort || '').trim().toLowerCase();
@@ -277,8 +269,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         preToolUseDenials: counts.preToolUseDenials,
         deniedTools: [...deniedTools],
         deniedKinds: [...deniedKinds],
-        requestedEffort: normalizedReq,
-        effectiveEffort,
+        ...(normalizedReq ? { requestedEffort: normalizedReq } : {}),
         effortFallback,
         ...(reqAgentMode ? { requestedAgentMode: reqAgentMode } : {}),
         ...(effAgentMode ? { effectiveAgentMode: effAgentMode } : {}),
@@ -791,6 +782,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   }
 
   const archiveTransition = () => {
+    state.replyModelCandidate = null;
     const text = state.fullText;
     if (text) {
       if (text.trim()) state.lastTransitionText = text;
@@ -844,6 +836,15 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.needsParagraphBreak = false;
       state.fullText += prefix + text;
       onDelta(prefix + text);
+    }
+    if (normText && normText === state.fullText.trim()) {
+      // Session/model-change events are configuration; only this completed primary message identifies its producer.
+      const model = typeof data.model === 'string' ? data.model.trim() : '';
+      const candidate = state.replyModelCandidate;
+      state.replyModelCandidate = {
+        text: normText,
+        model: candidate?.text === normText && candidate.model !== model ? '' : model,
+      };
     }
   } else if (etype === 'assistant.intent') {
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
@@ -1008,6 +1009,13 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     state.fullText += prefix + summary;
     onDelta(prefix + summary);
   }
+}
+
+function copilotReplyEvidence(state) {
+  const candidate = state.replyModelCandidate;
+  return candidate?.model && candidate.model.toLowerCase() !== 'auto' && candidate.text === state.fullText.trim()
+    ? { source: 'primary-assistant-response', model: candidate.model }
+    : undefined;
 }
 
 export function resolveDisableBuiltinMcps({ ownerOnly = true, env = process.env } = {}) {
@@ -1814,6 +1822,7 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
+          responseEvidence: copilotReplyEvidence(state),
           telemetry: cliTelemetry.snapshot(),
         });
       });
@@ -2090,7 +2099,7 @@ export function createCopilotRunner({
     const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
     const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
       ? initialRawEffort
-      : (isAsk ? 'low' : 'auto');
+      : (isAsk ? 'low' : '');
     const telemetry = createTurnTelemetryTracker(Date.now(), {
       requestedEffort: initialEffort,
       requestedAgentMode: desiredNativeMode,
@@ -3074,9 +3083,14 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          responseEvidence: copilotReplyEvidence(state),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
           ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
-          telemetry: telemetry.snapshot(),
+          telemetry: {
+            ...telemetry.snapshot(),
+            // Acceptance by the SDK describes the session configuration, not the response.
+            ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
+          },
         };
       } catch (error) {
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;

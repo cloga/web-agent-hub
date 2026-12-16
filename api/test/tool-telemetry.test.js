@@ -59,7 +59,7 @@ test('runtime and SWA agree on the wire schema; reasoning checks use actionable 
   assert.doesNotMatch(JSON.stringify(meta), /PRIVATE/);
   const summarize = (reasoningMeta) => summarizeReasoningTelemetry([{ role: 'assistant', reasoningMeta }]);
   assert.equal(summarize(meta).underProvisionedCount, 0);
-  assert.equal(summarize({ effectiveEffort: 'low', toolFailures: 2 }).underProvisionedCount, 1);
+  assert.equal(summarize({ responseEvidence: { source: 'primary-assistant-response', effort: 'low' }, toolFailures: 2 }).underProvisionedCount, 1);
 });
 
 test('host append through metrics read preserves text-turn metadata and enforces host, room and hidden workspace ACLs', async (t) => {

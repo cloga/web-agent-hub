@@ -5190,8 +5190,9 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
     model: 'gpt-5.3-codex',
     reasoningEffort: 'xhigh',
   });
-  assert.equal(resCreate.telemetry.requestedReasoningEffort, 'xhigh');
-  assert.equal(resCreate.telemetry.effectiveReasoningEffort, 'xhigh');
+  assert.equal(resCreate.telemetry.requestedEffort, 'xhigh');
+  assert.equal(resCreate.telemetry.configuredEffort, 'xhigh');
+  assert.equal(resCreate.responseEvidence, undefined);
 
   // 2. Live reuse turn with reasoningEffort-only change (no explicit model)
   const resReuse = await runner.runTurn({
@@ -5207,7 +5208,8 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
     model: 'gpt-5.3-codex',
     reasoningEffort: 'medium',
   });
-  assert.equal(resReuse.telemetry.effectiveReasoningEffort, 'medium');
+  assert.equal(resReuse.telemetry.configuredEffort, 'medium');
+  assert.equal(resReuse.responseEvidence, undefined);
 
   // 3. Resumed persisted session explicitly re-applies model + high reasoningEffort
   liveAgents.clear();
@@ -5245,7 +5247,7 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
     provider: 'github-copilot',
     model: 'gpt-5.3-codex',
   });
-  assert.equal(resClearLive.telemetry.effectiveReasoningEffort, undefined);
+  assert.equal(resClearLive.telemetry.configuredEffort, undefined);
 
   // 5. Persisted resume carrying a stale pinned reasoningEffort clears it when resumed with empty reasoningEffort
   liveAgents.clear();
@@ -5269,7 +5271,7 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
       provider: 'github-copilot',
       model: 'gpt-5.3-codex',
     });
-    assert.equal(resClearResume.telemetry.effectiveReasoningEffort, undefined);
+    assert.equal(resClearResume.telemetry.configuredEffort, undefined);
   } finally {
     ctx.agents.resume = prevResume;
   }
@@ -5289,7 +5291,7 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
   });
   assert.equal(selectedModels.length, countBeforeExternal);
   assert.equal(nativeAgent.model.current().reasoningEffort, 'high');
-  assert.equal(resResume.telemetry.effectiveReasoningEffort, 'high');
+  assert.equal(resResume.telemetry.configuredEffort, 'high');
   await runner.dispose();
 });
 

@@ -301,7 +301,7 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   assert.equal(sanitized.clientStartMs, 0);
   assert.equal(sanitized.sessionOpenMs, 95);
   assert.equal(sanitized.persistMs, 18);
-  assert.equal(sanitized.effectiveEffort, 'auto');
+  assert.equal(sanitized.effectiveEffort, undefined);
   assert.equal(sanitized.effortFallback, true);
   assert.equal(sanitized.requestedAgentMode, 'autopilot');
   assert.equal(sanitized.effectiveAgentMode, 'interactive');
@@ -363,10 +363,33 @@ test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist field
   assert.ok(Buffer.byteLength(JSON.stringify(worstCase)) < 400, `worst-case meta exceeded 400 bytes: ${Buffer.byteLength(JSON.stringify(worstCase))}`);
 });
 
+test('reply provenance requires primary response evidence and keeps routing and legacy claims separate', () => {
+  const fixtures = [
+    { input: { fallbackDurationMs: 1200 }, expected: { durationMs: 1200 } },
+    { input: { routing: { selectedMode: 'auto' }, fallbackDurationMs: 1200 },
+      expected: { selectedMode: 'auto', requestedEffort: 'auto', durationMs: 1200 } },
+    { input: { routing: { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high' },
+      turnTelemetry: { configuredEffort: 'high', effortReported: true } },
+      expected: { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high' } },
+    { input: { routing: { requestedEffort: 'high' },
+      turnTelemetry: { responseEvidence: { source: 'primary-assistant-response', effort: 'medium', model: 'gpt-test', extra: 'ignore' } } },
+      expected: { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', model: 'gpt-test', effort: 'medium' } } },
+    { input: { turnTelemetry: { durationMs: 1200, effectiveEffort: 'xhigh', effortReported: true,
+      responseEvidence: { source: 'sdk-configuration', effort: 'xhigh', model: 'sdk-selected' } } },
+      expected: { durationMs: 1200 } },
+  ];
+  for (const { input, expected } of fixtures) assert.deepEqual(buildMessageReasoningMeta(input), expected);
+  const legacy = { effectiveEffort: 'xhigh', effortReported: true };
+  const summary = summarizeReasoningTelemetry([{ role: 'assistant', reasoningMeta: legacy }]);
+  assert.equal(summary.tierCounts.xhigh, 0);
+  assert.equal(summary.tierCounts.unconfirmed, 1);
+  assert.deepEqual(legacy, { effectiveEffort: 'xhigh', effortReported: true });
+});
+
 test('reasoning summaries do not treat an unknown tool count as zero', () => {
   const message = {
     role: 'assistant', content: 'Done.', ts: new Date().toISOString(),
-    reasoningMeta: { effectiveEffort: 'high', durationMs: 25000 },
+    reasoningMeta: { responseEvidence: { source: 'primary-assistant-response', effort: 'high' }, durationMs: 25000 },
   };
   assert.equal(summarizeReasoningTelemetry([message]).overProvisionedCount, 0);
   message.reasoningMeta.toolCalls = 0;
@@ -425,7 +448,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         selectedMode: 'low',
         classifiedTier: 'xhigh',
         requestedEffort: 'low',
-        effectiveEffort: 'low',
+        responseEvidence: { source: 'primary-assistant-response', effort: 'low' },
         ttftMs: 900,
         durationMs: 4000,
         toolCalls: 3,
@@ -442,7 +465,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         selectedMode: 'adaptive',
         classifiedTier: 'medium',
         requestedEffort: 'medium',
-        effectiveEffort: 'medium',
+        responseEvidence: { source: 'primary-assistant-response', effort: 'medium' },
         ttftMs: 1200,
         durationMs: 3000,
         toolCalls: 1,
@@ -464,7 +487,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
         selectedMode: 'xhigh',
         classifiedTier: 'medium',
         requestedEffort: 'xhigh',
-        effectiveEffort: 'xhigh',
+        responseEvidence: { source: 'primary-assistant-response', effort: 'xhigh' },
         ttftMs: 16500,
         durationMs: 25000,
         toolCalls: 0,
@@ -499,7 +522,7 @@ test('summarizeReasoningTelemetry computes counterfactual under/over-provisioned
   assert.equal(summary.overProvisionedRate, 0.25);
   assert.equal(summary.effortFallbackCount, 1);
   assert.equal(summary.manualLockedCount, 3);
-  assert.equal(summary.shadowDisagreementCount, 3);
+  assert.equal(summary.shadowDisagreementCount, 2);
   assert.equal(summary.ttftMs.p50, 1200);
   assert.equal(summary.durationMs.p95, 25000);
 
@@ -589,11 +612,14 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   // 2. Host appends assistant message with turnTelemetry -> merged into whitelisted reasoningMeta
   const appendRes = await handleAppendMessage({
     params: { sessionId: smSession.sessionId },
-    headers: { get: () => null },
+    headers: { get: (name) => ({ 'x-hub-host-id': hostId, 'x-hub-host-token': hostToken })[name.toLowerCase()] },
     json: async () => ({
       turnId: turnRes.jsonBody.turnId,
       role: 'assistant',
       content: '已完成架构评估。',
+      requestedModel: 'requested-model',
+      effectiveModel: 'legacy-selected-model',
+      modelConfirmed: true,
       durationMs: 5200,
       turnTelemetry: {
         ttftMs: 840,
@@ -602,18 +628,23 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
         toolFailures: 0,
         requestedEffort: 'xhigh',
         effectiveEffort: 'xhigh',
+        effortReported: true,
+        responseEvidence: { source: 'primary-assistant-response', model: 'reported-model', effort: 'medium' },
         effortFallback: false,
         delegatedMaxEffort: 'high',
       },
     }),
-  }, { authenticatedHost: { hostId } });
+  });
   assert.equal(appendRes.status, 201);
   const savedMeta = appendRes.jsonBody.message.reasoningMeta;
   assert.equal(savedMeta.policyMode, 'low');
   assert.equal(savedMeta.isOneTurnOverride, true);
   assert.equal(savedMeta.selectedMode, 'adaptive');
   assert.equal(savedMeta.classifiedTier, 'xhigh');
-  assert.equal(savedMeta.effectiveEffort, 'xhigh');
+  assert.equal(savedMeta.effectiveEffort, undefined);
+  assert.equal(savedMeta.replyNodeAlias, 'SM Host');
+  assert.deepEqual(savedMeta.responseEvidence, { source: 'primary-assistant-response', model: 'reported-model', effort: 'medium' });
+  assert.deepEqual((await store.getMessage(smSession.sessionId, appendRes.jsonBody.message.messageId)).reasoningMeta, savedMeta);
   assert.equal(savedMeta.ttftMs, 840);
   assert.equal(savedMeta.delegatedMaxEffort, 'high');
 
@@ -626,7 +657,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   });
   assert.equal(okTel.status, 200);
   assert.equal(okTel.jsonBody.summary.sampleCount, 1);
-  assert.equal(okTel.jsonBody.summary.tierCounts.xhigh, 1);
+  assert.equal(okTel.jsonBody.summary.tierCounts.medium, 1);
   assert.equal(JSON.stringify(okTel.jsonBody).includes('已完成架构评估'), false);
 
   // 4. dispatch_task with SM locked to 'low' and requestedEffort='low' STILL enforces floor >= high (and xhigh for security)

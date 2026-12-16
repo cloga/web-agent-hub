@@ -101,7 +101,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
+export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage, verifyReplyProvenance = false }) {
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const browserPath = [
@@ -209,18 +209,19 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     }
     const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
     assert.ok(appJs.includes(boot), 'Fixture must replace the real bootstrap, never authenticate or call remote APIs.');
-    await evaluate(i18nJs);
-    await evaluate(`window.SidebarI18n.setLanguage('zh-CN')`);
-    await evaluate(queueJs);
-    if (gameRoomJs) await evaluate(gameRoomJs);
-    if (mcpSettingsJs) await evaluate(mcpSettingsJs);
-    if (azureJs) await evaluate(azureJs);
-    if (inboxJs) await evaluate(inboxJs);
-    await evaluate(timelineJs);
-    await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
+    const installFixture = async () => {
+      await evaluate(i18nJs);
+      await evaluate(`window.SidebarI18n.setLanguage('zh-CN')`);
+      await evaluate(queueJs);
+      if (gameRoomJs) await evaluate(gameRoomJs);
+      if (mcpSettingsJs) await evaluate(mcpSettingsJs);
+      if (azureJs) await evaluate(azureJs);
+      if (inboxJs) await evaluate(inboxJs);
+      await evaluate(timelineJs);
+      await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
-      renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
+      renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream, stageCompletedReply,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
@@ -244,6 +245,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       },
       get liveTurnTimerInterval() { return liveTurnTimerInterval; },
     };`));
+    };
+    await installFixture();
     await evaluate(`(() => {
       const { state, renderSessions } = layoutFixture;
       const fixtureStyle = document.createElement('style');
@@ -623,6 +626,111 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       results.push(metrics);
     }
     if (verifyPage) await verifyPage(evaluate);
+    if (!verifyReplyProvenance) return results;
+    const replyFixtures = [
+      { durationMs: 1200 },
+      { selectedMode: 'auto', requestedEffort: 'auto' },
+      { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high' },
+      { requestedEffort: 'high', responseEvidence: {
+        source: 'primary-assistant-response', model: 'response-model-' + 'm'.repeat(60), effort: 'medium',
+      } },
+      { effectiveEffort: 'xhigh', effortReported: true },
+    ];
+    const showReplies = (mode, kind) => evaluate(`(async () => {
+      const { state, renderMessages, loadMessages, stageCompletedReply, upsertSessionStream, setSuperMasterTestHooks } = layoutFixture;
+      const kind = ${JSON.stringify(kind)};
+      const mode = ${JSON.stringify(mode)};
+      const sessionId = 'provenance-' + kind;
+      const hostId = 'fixture-node';
+      const session = { sessionId, hostId, kind, isSuperMaster: kind === 'super-master', title: 'Provenance fixtures' };
+      state.hosts = [{ hostId, displayName: 'Current node name (not reply evidence)', online: true }];
+      state.member = { memberId: 'fixture-member' };
+      state.sessions = [session];
+      state.activeSessionId = sessionId;
+      state.selectedHostId = hostId;
+      state.messages = [];
+      state.pendingApproval = null;
+      state.sessionStreams.clear();
+      document.getElementById('boot-view').classList.add('hidden');
+      document.getElementById('app-view').classList.remove('hidden');
+      document.querySelector('.sidebar').classList.remove('open');
+      const messages = ${JSON.stringify(replyFixtures)}.map((meta, i) => ({
+        sessionId, messageId: 'reply-' + i, turnId: 'turn-' + i, role: 'assistant', seq: i + 1,
+        content: 'Fixture reply ' + i,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+        ...(i < 4 ? { durationMs: 1200 } : {}),
+        ...(i === 3 ? { requestedModel: 'selected-model' } : {}),
+        effectiveModel: 'legacy-model', modelConfirmed: true,
+        reasoningMeta: i === 4 ? meta : { replyNodeAlias: 'Executing node ' + 'n'.repeat(64), ...meta },
+      }));
+      const restore = setSuperMasterTestHooks({
+        api: async (path) => path.includes('/messages') ? { messages, hasMore: false } : {},
+      });
+      try {
+        if (mode === 'live') {
+          for (const msg of messages) {
+            upsertSessionStream(sessionId, () => ({ turnId: msg.turnId, text: msg.content, hostId }), msg.turnId);
+            stageCompletedReply({ turnId: msg.turnId, ts: msg.createdAt, hostId, payload: {
+              durationMs: msg.durationMs, reasoningMeta: msg.reasoningMeta,
+              replyRequestedModel: msg.requestedModel, effectiveModel: msg.effectiveModel, modelConfirmed: true,
+            } }, sessionId, false, true, false);
+          }
+          state.sessionStreams.clear();
+          renderMessages();
+        } else {
+          await loadMessages(sessionId, { isPoll: mode === 'reconnect' });
+        }
+        return [...document.querySelectorAll('.reply-provenance')].map((details) => {
+          details.querySelector('summary').click();
+          const actions = details.parentElement;
+          const box = actions.getBoundingClientRect();
+          const rects = [...actions.children].map((el) => el.getBoundingClientRect());
+          const overlap = rects.some((a, i) => rects.slice(i + 1).some((b) =>
+            a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1));
+          return {
+            fields: [...details.querySelectorAll('.reply-provenance-fields > span')].map((el) => el.textContent),
+            tooltip: details.querySelector('summary').title,
+            open: details.open,
+            overflow: actions.scrollWidth > actions.clientWidth + 1 || box.right > innerWidth + 1
+              || details.scrollWidth > details.clientWidth + 1,
+            overlap,
+          };
+        });
+      } finally { restore(); }
+    })()`);
+    const reloadFixture = async () => {
+      await send('Page.reload');
+      for (let i = 0; !(await evaluate('document.readyState === "complete" && !window.layoutFixture')); i++) {
+        assert.ok(i < 100, 'Reply provenance reload did not load a fresh document.');
+        await delay(50);
+      }
+      await installFixture();
+    };
+    for (const viewport of [390, 1280]) {
+      await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: viewport === 390 });
+      await send('Emulation.setTouchEmulationEnabled', { enabled: viewport === 390 });
+      for (const kind of ['direct', 'super-master']) {
+        await reloadFixture();
+        const label = `${viewport}px ${kind}`;
+        const live = await showReplies('live', kind);
+        assert.equal(live.length, 5, label);
+        assert.deepEqual(live.map((row) => row.fields[2]), [
+          '推理：未确认', '推理：模型默认，未确认', '推理：请求高，未确认', '推理：响应报告中', '推理：未确认',
+        ], label);
+        assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/);
+        assert.match(live[3].tooltip, /请求模型：selected-model.*响应报告模型：response-model/);
+        assert.match(live[0].fields[0], /^节点：Executing node/);
+        assert.match(live[0].fields[3], /^耗时：1/);
+        assert.deepEqual(live[4].fields, ['节点：未记录', '模型：未确认', '推理：未确认', '耗时：未记录']);
+        assert.ok(live.every(({ open, overflow, overlap }) => open && !overflow && !overlap), label);
+        assert.deepEqual(await showReplies('reconnect', kind), live, `${label} reconnect`);
+        await reloadFixture();
+        assert.deepEqual(await showReplies('reload', kind), live, `${label} reload`);
+      }
+      await reloadFixture();
+      assert.deepEqual(await showReplies('reload', 'room'), [], `${viewport}px room rendering stays unchanged`);
+      console.log(`[reply-provenance] ${viewport}px: five fixtures, single chat and Super Master live/reconnect/reload; room excluded`);
+    }
     return results;
   } finally {
     if (send && socket?.readyState === WebSocket.OPEN) {

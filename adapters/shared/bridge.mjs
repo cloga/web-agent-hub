@@ -3509,8 +3509,11 @@ export class WebAgentHubBridge {
           actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
           toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
         } : {}),
-        requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
-        effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
+        ...(reasoningEffort ? { requestedEffort: reasoningEffort } : {}),
+        ...(!payload.isRoom && rawTel?.configuredEffort ? { configuredEffort: rawTel.configuredEffort } : {}),
+        ...(!payload.isRoom && result?.configuredModel ? { configuredModel: result.configuredModel } : {}),
+        ...(!payload.isRoom && result?.responseEvidence && completionText === runnerText
+          ? { responseEvidence: result.responseEvidence } : {}),
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
@@ -3528,7 +3531,7 @@ export class WebAgentHubBridge {
       const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
       const waiting = deliveryFields.deliveryState === 'in_flight';
       const persistStartedAt = Date.now();
-      await this._persistMessageWithRetry(sessionId, {
+      const persisted = await this._persistMessageWithRetry(sessionId, {
         ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
         turnId,
         role: 'assistant',
@@ -3561,6 +3564,15 @@ export class WebAgentHubBridge {
         this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
         return;
       }
+      let savedReply;
+      if (!payload.isRoom && typeof persisted?.json === 'function' && persisted.status !== 204) {
+        try {
+          const { message } = await persisted.json();
+          if (message?.turnId === turnId && message.role === 'assistant' && message.hidden !== true) savedReply = message;
+        } catch (error) {
+          this.logger.warn?.('[web-agent-hub] Could not read saved reply metadata; history will reconcile:', error?.message);
+        }
+      }
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: completionText.length,
         attachments: outputAttachments,
@@ -3573,6 +3585,8 @@ export class WebAgentHubBridge {
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
+        ...(savedReply?.reasoningMeta ? { reasoningMeta: savedReply.reasoningMeta } : {}),
+        ...(savedReply?.requestedModel ? { replyRequestedModel: savedReply.requestedModel } : {}),
       });
     } catch (err) {
       activeState.closing = true;
