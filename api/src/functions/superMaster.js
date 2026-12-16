@@ -1218,14 +1218,11 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       && normalizeFullSha(order.approvedHeadSha)
       && normalizeFullSha(order.approvedHeadSha) === normalizeFullSha(order.headSha)
       && normalizeFullSha(order.mergeState.reviewedHeadSha) === normalizeFullSha(order.headSha)) {
-      const hostHeartbeats = await store.listHosts();
-      const accessibleHosts = hostHeartbeats
-        .filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
-        .map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
       mergeDispatch = await dispatchHostPrMerge({
         store,
         workOrder: order,
-        hosts: accessibleHosts,
+        nodeMap,
+        member,
         sendToUser,
       });
       if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;

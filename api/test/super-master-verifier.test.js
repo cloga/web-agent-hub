@@ -252,6 +252,10 @@ test('isolated verification dispatches merge as a server frame and the bridge re
     adapterType: 'copilot-cli',
     lastSeenAt: new Date().toISOString(),
     capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
+    workspaceTree: [{
+      workspaceId: 'project', path: '/repos/project',
+      git: { repo: 'example/project', pushHealth: 'ok', canCreatePr: true },
+    }],
   });
   const deliveryEvidence = {
     state: 'pr_ready', repo: 'example/project', prNumber: 123,
@@ -5208,7 +5212,13 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
     if (retry) {
       const result = await verifier.dispatchHostPrMerge({
         store: f.store, workOrder: await read(),
-        hosts: [{ ...f.hosts[1], controlPlane: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 } }],
+        hosts: [{
+          ...f.hosts[1], controlPlane: { unifiedPremerge: true, unifiedPremergeContractVersion: 2 },
+          workspaceTree: [{
+            workspaceId: 'project', path: '/repos/project',
+            git: { repo: base.repo, pushHealth: 'ok', canCreatePr: true },
+          }],
+        }],
         sendToUser: () => assert.fail('Merge must not dispatch with stale review evidence'),
       });
       assert.equal(result.reason, 'stale_review_base');

@@ -501,6 +501,54 @@ function configureMergeOwner(t) {
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
 }
 
+function makeMergeHost(hostId, adapterType) {
+  const host = makeCapableHost(hostId, adapterType);
+  host.workspaceTree = [{
+    workspaceId: 'hub', path: 'C:\\hub',
+    git: { repo: 'cloga/web-agent-hub', pushHealth: 'ok', canCreatePr: true, canGitPush: true },
+  }];
+  return host;
+}
+
+test('merge host selection skips a deficient executor even when it is preferred', async (t) => {
+  for (const [label, change] of Object.entries({
+    'other repository': (h) => { h.workspaceTree[0].git.repo = 'cloga/other'; },
+    'unverified push': (h) => { delete h.workspaceTree[0].git.pushHealth; },
+    'no PR capability': (h) => { delete h.workspaceTree[0].git.canCreatePr; },
+    'push denied': (h) => { h.workspaceTree[0].git.canGitPush = false; },
+    '401 probe': (h) => { h.controlPlane.probes = { githubApi: { ok: false, reason: 'github_unauthorized' } }; },
+    'expired repo profile': (h) => {
+      h.workspaceTree[0].git.githubProfileId = 'cloga';
+      h.githubAuth = { cliAvailable: true, profiles: [{ profileId: 'cloga', status: 'auth_required' }] };
+    },
+    'profile probe failed': (h) => {
+      h.workspaceTree[0].git.githubProfileId = 'cloga';
+      h.controlPlane.probes = { githubApi: { ok: true, profiles: { cloga: { ok: false } } } };
+    },
+    draining: (h) => { h.drainingSessionIds = ['session']; },
+  })) await t.test(label, () => {
+    const workOrder = makeUnifiedOrder({ verificationPrecheck: passingStage1() });
+    const executor = makeMergeHost('host-a');
+    change(executor);
+    const busy = { ...makeMergeHost('host-b'), activeTurnsCount: 2 };
+    const free = makeMergeHost('host-c', 'dsh');
+    assert.equal(verifier.selectMergeHost({ workOrder, hosts: [executor, busy, free] })?.hostId, 'host-c');
+  });
+});
+
+test('merge host selection applies node ACL, hidden workspaces and failed host exclusions', () => {
+  const workOrder = makeUnifiedOrder({
+    mergeState: { repo: 'cloga/web-agent-hub', failedHostIds: ['host-c'] },
+  });
+  const member = { memberId: 'member', role: 'member' };
+  const hosts = ['host-a', 'host-b', 'host-c', 'host-d', 'host-e'].map((id) => makeMergeHost(id));
+  const nodeMap = new Map(hosts.map(({ hostId }) => [hostId, { allowedMembers: ['member'] }]));
+  nodeMap.set('host-a', { allowedMembers: ['other'] });
+  nodeMap.set('host-b', { allowedMembers: ['member'], hiddenWorkspaces: { member: ['hub'] } });
+  assert.equal(verifier.selectMergeHost({ workOrder, hosts, nodeMap, member, excludeHostIds: ['host-d'] })?.hostId, 'host-e');
+  assert.equal(verifier.selectMergeHost({ workOrder, hosts, nodeMap, member, excludeHostIds: ['host-d', 'host-e'] }), null);
+});
+
 test('PR retarget after L3 approval requeues review instead of dispatching merge at the same head', async (t) => {
   const store = new storeModule.MemoryStore();
   const precheck = passingStage1({ riskTier: 'L3' });
@@ -526,7 +574,7 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
     });
   });
   const result = await verifier.dispatchHostPrMerge({
-    store, workOrder, hosts: [makeCapableHost('host-a', 'copilot-cli')],
+    store, workOrder, hosts: [makeMergeHost('host-a', 'copilot-cli')],
     sendToUser: () => assert.fail('A retargeted PR must not be sent to a merge host'),
   });
   assert.equal(fetch.mock.callCount(), 1);
@@ -543,7 +591,7 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   };
   await store.createWorkOrder(replacement.roomId, replacement);
   const blocked = await verifier.dispatchHostPrMerge({
-    store, workOrder: replacement, hosts: [makeCapableHost('host-a')],
+    store, workOrder: replacement, hosts: [makeMergeHost('host-a')],
     sendToUser: () => assert.fail('A previous run cannot authorize this merge'),
   });
   assert.equal(blocked.reason, 'missing_independent_review_for_base');
@@ -565,7 +613,7 @@ test('a same-branch advance queues a full review without setting the target scop
   pull.base.sha = MERGE_SHA;
   t.mock.method(globalThis, 'fetch', () => Response.json(pull));
   const result = await verifier.dispatchHostPrMerge({
-    store, workOrder, hosts: [makeCapableHost('host-a')],
+    store, workOrder, hosts: [makeMergeHost('host-a')],
     sendToUser: () => assert.fail('A stale review must not be used to merge'),
   });
   assert.equal(result.reason, 'stale_review_base');
@@ -602,11 +650,11 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
     sentEnvelopes.push(msg);
     return { sent: true };
   };
-  const hosts = [makeCapableHost('host-a', 'copilot-cli')];
+  const hosts = [makeMergeHost('host-a', 'copilot-cli')];
   const { githubVerification: _untrusted, ...unverifiedPrecheck } = baseOrder.verificationPrecheck;
   assert.equal(verifier.planHostPrMerge({ ...baseOrder, verificationPrecheck: unverifiedPrecheck }).reason, 'github_premerge_unverified');
 
-  const legacy = makeCapableHost('host-a');
+  const legacy = makeMergeHost('host-a');
   legacy.controlPlane.unifiedPremergeContractVersion = 1;
   const blocked = await verifier.dispatchHostPrMerge({ store, workOrder: baseOrder, hosts: [legacy], sendToUser: send, nowMs });
   assert.equal(blocked.reason, 'no_capable_merge_host');
@@ -714,7 +762,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   assert.equal(l3ExactSha.payload.approvedHeadSha, SHA_A);
 });
 
-async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2', transport = 202 } = {}) {
+async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2', transport = 202, alternates = [] } = {}) {
   configureMergeOwner(t);
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
   const store = new storeModule.MemoryStore();
@@ -736,23 +784,24 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
     at, verificationRunId: order.verificationRunId,
   });
   const { roomId, workOrderId } = order;
-  const host = { ...makeCapableHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
+  const host = { ...makeMergeHost('host-a', adapterType), models: ['gpt-6.3-astra'], modelsSource: 'live' };
   await store.createSession({ sessionId: roomId, hostId: host.hostId, memberId: 'owner', isSuperMaster: true });
-  await store.upsertHost(host);
+  const hosts = [host, ...alternates.map((id) => makeMergeHost(id, 'dsh'))];
+  for (const candidate of hosts) await store.upsertHost(candidate);
   await store.createWorkOrder(roomId, order);
   const commands = [];
   let wire;
   t.mock.method(globalThis, 'fetch', () => Response.json(openReviewedPull()));
   const sent = await verifier.dispatchHostPrMerge({
-    store, workOrder: order, hosts: [host], nowMs: start,
+    store, workOrder: order, hosts, nowMs: start,
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
       wire = { url, options };
       commands.push(JSON.parse(options.body));
       if (transport === 'timeout') throw new TypeError('Transport acknowledgement lost');
-      return new Response(null, { status: transport });
+      return new Response(null, { status: transport === 403 && commands.length > 1 ? 202 : transport });
     } }),
   });
-  assert.equal(sent.dispatched, transport === 202);
+  assert.equal(sent.dispatched, transport === 202 || (transport === 403 && alternates.length > 0));
   const due = Date.parse(sent.workOrder.mergeState.leaseUntil);
   const pull = {
     number: 145, html_url: order.deliveryEvidence.prUrl,
@@ -764,10 +813,11 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   const fixture = {
     store, start, due, roomId, workOrderId, pull, commands, reads, wire,
     observe: () => Response.json(pull),
+    transportMerge: async ({ message }) => { commands.push(message); return { sent: true }; },
     read: () => store.getWorkOrder(roomId, workOrderId),
     sweep: (now = due) => sessions.reconcileAllExpiredRoomBatches(store, now),
-    callback: (body) => verifier.recordHostPrMergeResult({
-      store, roomId, workOrderId, hostId: host.hostId, nowIso: at,
+    callback: (body, hostId = host.hostId) => verifier.recordHostPrMergeResult({
+      store, roomId, workOrderId, hostId, nowIso: at, sendToUser: fixture.transportMerge,
       body: { requestId: commands[0].payload.requestId, expectedHeadSha: SHA_A, ...body },
     }),
   };
@@ -782,6 +832,94 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   });
   return fixture;
 }
+
+test('a 401 PR view failure fails over with the same L3 approval, reviewed base and request binding', async (t) => {
+  const f = await dispatchedMerge(t, { riskTier: 'L3', alternates: ['host-b', 'host-c'] });
+  f.observe = () => Response.json(openReviewedPull());
+  const failure = { ok: false, merged: false, code: 'GH_VIEW_FAILED', error: 'HTTP 401: Bad credentials' };
+  const [result] = await Promise.all([f.callback(failure), f.callback(failure)]);
+  assert.equal(result.workOrder.mergeState.hostId, 'host-b');
+  assert.deepEqual(f.commands.map((command) => command.hostId), ['host-a', 'host-b']);
+  assert.deepEqual(f.commands[1].payload, f.commands[0].payload);
+  assert.equal(f.commands[1].payload.expectedBaseSha, REVIEW_BASE.sha);
+  assert.equal(f.commands[1].payload.approvedHeadSha, SHA_A);
+  assert.equal((await f.callback(failure)).code, 'MERGE_HOST_MISMATCH');
+  const confirmed = await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA }, 'host-b');
+  assert.equal(confirmed.workOrder.mergeState.status, 'merged');
+  assert.deepEqual(confirmed.workOrder.mergeState.attemptedHostIds, ['host-a', 'host-b']);
+  assert.deepEqual(confirmed.workOrder.mergeState.failedHostIds, ['host-a']);
+});
+
+test('a rejected PubSub dispatch switches hosts without changing merge intent', async (t) => {
+  const f = await dispatchedMerge(t, { transport: 403, alternates: ['host-b'] });
+  assert.deepEqual(f.commands.map((command) => command.hostId), ['host-a', 'host-b']);
+  assert.deepEqual(f.commands[1].payload, f.commands[0].payload);
+  const saved = await f.read();
+  assert.equal(saved.mergeState.status, 'merging');
+  assert.deepEqual(saved.mergeState.failedHostIds, ['host-a']);
+});
+
+test('merge host failover stops after three distinct hosts', async (t) => {
+  const f = await dispatchedMerge(t, { alternates: ['host-b', 'host-c', 'host-d'] });
+  f.observe = () => Response.json(openReviewedPull());
+  for (const hostId of ['host-a', 'host-b', 'host-c']) {
+    const result = await f.callback({ ok: false, merged: false, code: 'GH_VIEW_FAILED' }, hostId);
+    assert.equal(result.ok, true);
+  }
+  const { mergeState } = await f.read();
+  assert.equal(mergeState.status, 'failed');
+  assert.deepEqual(mergeState.attemptedHostIds, ['host-a', 'host-b', 'host-c']);
+  assert.deepEqual(mergeState.failedHostIds, mergeState.attemptedHostIds);
+  assert.deepEqual(f.commands.map((command) => command.hostId), mergeState.attemptedHostIds);
+  assert.equal(verifier.planHostPrMerge(await f.read()).reason, 'merge_hosts_exhausted');
+});
+
+test('a base advance before failover requires a new review, not a second merge command', async (t) => {
+  const f = await dispatchedMerge(t, { riskTier: 'L3', alternates: ['host-b'] });
+  const pull = openReviewedPull();
+  pull.base.sha = MERGE_SHA;
+  f.observe = () => Response.json(pull);
+  const result = await f.callback({ ok: false, merged: false, code: 'GH_VIEW_FAILED' });
+  assert.equal(result.workOrder.verificationStatus, 'pending_verification');
+  assert.equal(result.workOrder.approvedHeadSha, '');
+  assert.equal(f.commands.length, 1);
+});
+
+test('an expired or unconfirmed merge cannot move to another host', async (t) => {
+  const f = await dispatchedMerge(t, { alternates: ['host-b'] });
+  f.observe = () => Response.json(openReviewedPull());
+  const workOrder = await f.read();
+  const noExecutor = await verifier.dispatchHostPrMerge({
+    store: f.store, workOrder, nowMs: f.due, hosts: [makeMergeHost('host-b')], sendToUser: f.transportMerge,
+  });
+  assert.equal(noExecutor.dispatched, false);
+  assert.equal(f.commands.length, 1);
+  const rejected = await verifier.dispatchHostPrMerge({
+    store: f.store, workOrder, nowMs: f.due, hosts: [makeMergeHost('host-a'), makeMergeHost('host-b')],
+    sendToUser: async ({ message }) => { f.commands.push(message); return { sent: false, status: 401 }; },
+  });
+  assert.equal(rejected.reason, 'merge_unconfirmed');
+  const { mergeState } = await f.read();
+  assert.equal(mergeState.code, 'MERGE_DISPATCH_UNCONFIRMED');
+  assert.deepEqual(f.commands.map((command) => command.hostId), ['host-a', 'host-a']);
+});
+
+test('unconfirmed and PR-level failures do not fail over even with a healthy alternate', async (t) => {
+  for (const [code, status, error] of [
+    ['MERGE_UNCONFIRMED', 'inconclusive'],
+    ['MERGE_DISPATCH_UNCONFIRMED', 'inconclusive'],
+    ['STALE_HEAD', 'stale_head'],
+    ['STALE_BASE', undefined],
+    ['MERGE_FAILED', 'failed', 'Merge conflict or branch protection prevents merging'],
+  ]) await t.test(code, async (t) => {
+    const f = await dispatchedMerge(t, { alternates: ['host-b'] });
+    await f.callback({ ok: false, merged: false, code, error });
+    const saved = await f.read();
+    assert.equal(saved.mergeState?.status, status);
+    assert.equal(f.commands.length, 1);
+    assert.equal(verifier.planHostPrMerge(saved).eligible, false);
+  });
+});
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: the minute sweep recovers a lost merge receipt once, not a deployment`, async (t) => {
@@ -838,7 +976,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
 
 test('lost merge command acknowledgements allow late proof but never cause another write', async (t) => {
   for (const transport of ['timeout', 503, 403]) await t.test(String(transport), async (t) => {
-    const f = await dispatchedMerge(t, { transport });
+    const f = await dispatchedMerge(t, { transport, alternates: transport === 403 ? [] : ['host-b'] });
     if (transport === 'timeout') {
       const late = await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA });
       assert.equal(late.status, 200);
@@ -931,7 +1069,7 @@ test('a replacement review of the same head does not inherit a late merge callba
     verificationHistory: [{ ...prior.verificationHistory.at(-1), verificationRunId: 'replacement' }],
   } }));
   const next = await verifier.dispatchHostPrMerge({
-    store: f.store, workOrder, hosts: [makeCapableHost('host-a')], sendToUser: async () => ({ sent: true }),
+    store: f.store, workOrder, hosts: [makeMergeHost('host-a')], sendToUser: async () => ({ sent: true }),
   });
   assert.equal(next.dispatched, true);
   const stale = await f.callback({ ok: true, merged: true, mergeCommitSha: MERGE_SHA });
@@ -1214,7 +1352,7 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
       isSuperMaster: true,
     });
     await store.upsertHost({
-      hostId: 'host-a',
+      ...makeMergeHost('host-a'),
       displayName: 'Host A',
       adapterType: 'copilot-cli',
       status: 'online',
