@@ -57,11 +57,12 @@ test('route is member-authenticated, GET only and never caches the response', as
 
 test('applies node, room, work-order and session ACL before projecting roles and counts', async () => {
   const seen = [];
+  const localPath = ['C:', 'Users', 'private-user'].join('\\');
   const store = {
     listAgentNodes: async () => [node('worker'), node('reviewer'), node('offline'), node('foreign', ['someone-else'])],
     listHosts: async () => [
       { hostId: 'worker', adapterType: 'copilot-cli', lastSeenAt: time(0), activeTurnsCount: 3, queuedTurnsCount: 2,
-        machine: 'private-hostname', workspaceTree: [{ path: 'C:\\Users\\private-user', git: { pushHealth: 'warning' } }],
+        machine: 'private-hostname', workspaceTree: [{ path: localPath, git: { pushHealth: 'warning' } }],
         load: { cpuPct: 0, memPct: 42, sampledAt: time(0), machineGroupId: 'group_0123456789abcdef' } },
       { hostId: 'reviewer', adapterType: 'dsh', lastSeenAt: time(0), load: { cpuPct: 98, memPct: 20, sampledAt: time(5) } },
     ],
@@ -82,7 +83,8 @@ test('applies node, room, work-order and session ACL before projecting roles and
           appends: [{ targetHostId: 'worker', status: 'running', rework: true, startedAt: time(2), execSessionId: 'foreign-exec' }] }),
         order('foreign-target', { targetHostIds: ['worker', 'foreign'] }),
         order('foreign-row', { roomId: 'foreign-room' }),
-        order('next', { status: 'queued_blocked', dependencyState: { blockers: [{ kind: 'conflict_paths', reason: 'C:\\Users\\private-user' }] } }),
+        order('next', { title: `Queued at ${localPath}`, status: 'queued_blocked',
+          dependencyState: { blockers: [{ kind: 'conflict_paths', reason: localPath }] } }),
         order('recent', { status: 'completed', verificationStatus: 'verified', verifiedAt: time(6), verifierHostId: 'reviewer' }),
         order('too-old', { status: 'completed', completedAt: time(1441) }),
       ];
