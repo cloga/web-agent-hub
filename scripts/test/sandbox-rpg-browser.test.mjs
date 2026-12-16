@@ -40,8 +40,9 @@ test('real browser: sandbox lobby/stage, drafts, controls and private audio at 3
     fs.mkdirSync(artifacts, { recursive: true });
   }
   const assets = ['game-audio-controls.js', 'werewolf-stage.js', 'werewolf-audio.js', 'sandbox-rpg.js'];
+  const stylesheets = ['styles.css', 'game-room.css'];
   const html = `<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <link rel="stylesheet" href="/styles.css">${assets.map((name) => `<script src="/${name}" defer></script>`).join('')}
+    ${stylesheets.map((name) => `<link rel="stylesheet" href="/${name}">`).join('')}${assets.map((name) => `<script src="/${name}" defer></script>`).join('')}
     </head><body><main id="mount" class="game-shell"></main></body></html>`;
   const server = http.createServer((request, response) => {
     if (request.method === 'POST' && request.url === '/api/games') {
@@ -60,7 +61,7 @@ test('real browser: sandbox lobby/stage, drafts, controls and private audio at 3
     }
     const name = request.url.split('?')[0].slice(1);
     response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'");
-    if (name === 'styles.css' || assets.includes(name)) {
+    if (stylesheets.includes(name) || assets.includes(name)) {
       response.setHeader('Content-Type', `${name.endsWith('.css') ? 'text/css' : 'text/javascript'}; charset=utf-8`);
       response.end(fs.readFileSync(path.join(root, 'web', name)));
     } else {

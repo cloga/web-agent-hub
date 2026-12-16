@@ -111,7 +111,9 @@ function writeVersions(root, { worker = '1.2.3', bridge = '4.5.6', recommendedWo
   write(root, HOSTS, `const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({ dsh: '${recommendedDsh}', 'copilot-cli': '${recommendedWorker}' });\n`);
 }
 
-const assets = ['styles.css', 'queue-manager.js', 'game-room.js', 'mcp-settings.js', 'azure-auth.js', 'github-auth.js', 'copilot-auth.js', 'decision-inbox.js', 'pr-metrics.css', 'pr-metrics.js', 'app.js', 'qr.js'];
+const assets = ['styles.css', 'mcp-settings.css', 'super-master.css', 'game-room.css',
+  'queue-manager.js', 'game-room.js', 'mcp-settings.js', 'azure-auth.js', 'github-auth.js', 'copilot-auth.js',
+  'decision-inbox.js', 'pr-metrics.css', 'pr-metrics.js', 'app.js', 'qr.js'];
 
 function cacheFixture(t) {
   const root = fixture(t);

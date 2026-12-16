@@ -71,10 +71,13 @@ const browserAuthPaths = new Set([
   'web/mcp-settings.js',
   'scripts/test/github-auth-ui.test.mjs',
 ]);
-const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
+const browserProbePaths = new Set([
+  'web/styles.css', 'web/game-room.css', 'web/mcp-settings.css', 'web/super-master.css', 'web/index.html', ...webProbeScripts,
+]);
 const browserSuitePaths = new Set([
   'web/decision-inbox.js',
   'web/game-room.js',
+  'web/game-room.css',
   'web/mcp-settings.js',
   'web/pr-metrics.js',
   'web/pr-metrics.css',

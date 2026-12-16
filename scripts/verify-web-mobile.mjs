@@ -11,6 +11,7 @@ import { measureSidebarLayout } from './measure-sidebar-layout.mjs';
 import { verifyLiveTurnProgress, verifyLiveTurnTimers } from './verify-live-turn-timers.mjs';
 import { verifyQueueUi } from './verify-queue-ui.mjs';
 import { verifyAzureUi } from './verify-azure-ui.mjs';
+import { readWebAssetReferences } from './configure-swa-deployment.mjs';
 import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
@@ -34,9 +35,13 @@ const copilotAuthJsPath = path.join(root, 'web', 'copilot-auth.js');
 const embedJsPath = path.join(root, 'web', 'embed.js');
 
 const MAX_APP_JS_LINES = 19700;
+const MAX_STYLES_CSS_LINES = 8800;
 
 const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
+const linkedCss = new Map(readWebAssetReferences(html)
+  .filter(({ asset }) => asset.endsWith('.css') && fs.existsSync(path.join(root, 'web', asset)))
+  .map(({ asset }) => [asset, fs.readFileSync(path.join(root, 'web', asset), 'utf8')]));
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
@@ -57,6 +62,10 @@ const errors = [];
 const appJsLineCount = appJs.split(/\r?\n/).length;
 if (appJsLineCount > MAX_APP_JS_LINES) {
   errors.push(`web/app.js line-count ratchet exceeded: ${appJsLineCount} lines > MAX_APP_JS_LINES (${MAX_APP_JS_LINES}). Extract new features into standalone web/*.js modules instead of growing web/app.js.`);
+}
+const stylesCssLineCount = css.split(/\r?\n/).length - Number(css.endsWith('\n'));
+if (stylesCssLineCount > MAX_STYLES_CSS_LINES) {
+  errors.push(`web/styles.css line-count ratchet exceeded: ${stylesCssLineCount} lines > MAX_STYLES_CSS_LINES (${MAX_STYLES_CSS_LINES}). Add domain rules to standalone web/*.css stylesheets.`);
 }
 if (gameRoomJs === null) errors.push('web/game-room.js: required extracted module is missing.');
 if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted module is missing.');
@@ -177,14 +186,15 @@ if (mobileIdx < 0) {
 }
 
 // Chat-flow notices must use the same centered content column as ordinary messages.
-for (const selector of [
-  '.msg-row',
-  '.sm-verification-notice-row',
-  '.sm-collab-row',
-  '.dispatch-notice-row',
-  '.system-event-row',
+for (const [selector, asset = 'styles.css'] of [
+  ['.msg-row'],
+  ['.sm-verification-notice-row'],
+  ['.sm-collab-row', 'super-master.css'],
+  ['.dispatch-notice-row'],
+  ['.system-event-row'],
 ]) {
-  const rule = css.slice(css.indexOf(`${selector} {`)).split('}')[0];
+  const source = linkedCss.get(asset) ?? '';
+  const rule = source.slice(source.indexOf(`${selector} {`)).split('}')[0];
   for (const required of [
     /(?:^|[;{])\s*width:\s*100%\s*;/,
     /max-width:\s*760px\s*;/,
@@ -192,14 +202,19 @@ for (const selector of [
     /(?:^|[;{])\s*margin:\s*(?:0|\d+px)\s+auto\s*;/,
   ]) {
     if (!required.test(rule)) {
-      errors.push(`web/styles.css: ${selector} must preserve the centered 760px message column (${required}).`);
+      errors.push(`web/${asset}: ${selector} must preserve the centered 760px message column (${required}).`);
     }
   }
 }
-for (const selector of ['.sm-reply-card.sm-verification-card', '.sm-collab-card', '.activity-trace']) {
-  const rule = css.slice(css.indexOf(`${selector} {`)).split('}')[0];
+for (const [selector, asset = 'styles.css'] of [
+  ['.sm-reply-card.sm-verification-card'],
+  ['.sm-collab-card', 'super-master.css'],
+  ['.activity-trace'],
+]) {
+  const source = linkedCss.get(asset) ?? '';
+  const rule = source.slice(source.indexOf(`${selector} {`)).split('}')[0];
   if (!/(?:^|[;{])\s*width:\s*100%\s*;/.test(rule) || !/max-width:\s*100%\s*;/.test(rule)) {
-    errors.push(`web/styles.css: ${selector} must fill its message column without a narrower width cap.`);
+    errors.push(`web/${asset}: ${selector} must fill its message column without a narrower width cap.`);
   }
 }
 assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
@@ -216,15 +231,17 @@ assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
   }
 }
 
-// 5. Undefined CSS custom property check (catches typos like var(--ok))
-for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
-  const definedVars = new Set();
+// 5. Linked stylesheets share the same custom property declarations.
+const definedVars = new Set();
+for (const [, cssSrc] of linkedCss) {
   for (const m of cssSrc.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
+}
+for (const [asset, cssSrc] of linkedCss) {
   for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
     if (!definedVars.has(m[1])) {
-      errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
+      errors.push(`web/${asset}: undefined CSS custom property ${m[1]} referenced.`);
     }
   }
 }

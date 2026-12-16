@@ -6,6 +6,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readWebAssetReferences } from './configure-swa-deployment.mjs';
 
 async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
   const one = '.workspace-sessions .has-favorite-star:has(.tree-session-actions > button:only-child)';
@@ -103,7 +104,11 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
-  const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
+  const stylesheets = new Map(readWebAssetReferences(html)
+    .filter(({ asset }) => asset.endsWith('.css'))
+    .map(({ asset, url }) => [
+      url.pathname, (asset === 'styles.css' ? css : undefined) ?? fs.readFileSync(new URL(`../web${url.pathname}`, import.meta.url)),
+    ]));
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -115,12 +120,10 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-sidebar-'));
   const server = http.createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.url.startsWith('/styles.css')) {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (stylesheets.has(pathname)) {
       res.setHeader('Content-Type', 'text/css');
-      res.end(css);
-    } else if (req.url === '/live-stream-timeline.css') {
-      res.setHeader('Content-Type', 'text/css');
-      res.end(timelineCss);
+      res.end(stylesheets.get(pathname));
     } else {
       res.setHeader('Content-Type', 'text/html');
       res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ''));
@@ -207,6 +210,10 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       assert.ok(i < 100, 'Layout fixture did not load.');
       await delay(50);
     }
+    const loadedStylesheets = await evaluate(`[...document.styleSheets]
+      .filter(sheet => sheet.href && sheet.cssRules.length > 0)
+      .map(sheet => new URL(sheet.href).pathname)`);
+    assert.deepEqual(loadedStylesheets, [...stylesheets.keys()], 'Layout fixture must load the linked stylesheets in document order.');
     const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
     assert.ok(appJs.includes(boot), 'Fixture must replace the real bootstrap, never authenticate or call remote APIs.');
     await evaluate(i18nJs);

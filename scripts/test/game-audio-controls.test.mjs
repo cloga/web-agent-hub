@@ -23,7 +23,7 @@ const controls = () => fs.readFileSync(new URL('../../web/game-audio-controls.js
 
 test('shared stop assets retain CSP-safe loading and idle, hover and keyboard-focus affordances', () => {
   const html = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
-  const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../../web/game-room.css', import.meta.url), 'utf8');
   assert.doesNotMatch(controls(), /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
   assert.match(html, /<script src="\/game-audio-controls\.js" defer>/);
   assert.ok(html.indexOf('src="/game-audio-controls.js"') < html.indexOf('src="/werewolf-stage.js"'));

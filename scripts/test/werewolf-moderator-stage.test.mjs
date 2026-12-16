@@ -118,7 +118,7 @@ test('stage uses actual phase labels, highlights only moderator audio, and idle/
 
 test('moderator assets enforce CSP, bounded layout, reduced motion and clean URLs', () => {
   const html = fs.readFileSync(new URL('index.html', web), 'utf8');
-  const css = fs.readFileSync(new URL('styles.css', web), 'utf8');
+  const css = fs.readFileSync(new URL('game-room.css', web), 'utf8');
   for (const file of ['werewolf-stage.js', 'werewolf-audio.js']) {
     const source = fs.readFileSync(new URL(file, web), 'utf8');
     assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
