@@ -3088,9 +3088,35 @@ test('WebAgentHubBridge.flushActiveTurnsOnShutdown persists partial output and e
   assert.equal(persisted.length, 1);
   assert.equal(persisted[0].body.turnId, 't_live');
   assert.equal(persisted[0].body.status, 'interrupted');
+  assert.deepEqual(persisted[0].body.interruption, {
+    reason: 'worker_restart', interruptedTurnId: 't_live', hadToolExecution: false,
+    recoverable: false, externalSessionId: '', originalPromptPreview: '[redacted]',
+  });
   assert.match(persisted[0].body.content, /已完成前3步检查/);
   assert.match(persisted[0].body.content, /进程重启中断/);
   assert.ok(published.some((p) => p.type === 'turn.error' && p.turnId === 't_live'));
+});
+
+test('shared restart receipt distinguishes tool-free, executed and unobservable turns', async () => {
+  const persisted = [];
+  const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'h1', hostToken: 'tok' });
+  bridge.publishToSession = () => {};
+  bridge._persistMessageWithRetry = async (_session, body) => persisted.push(body);
+  for (const [id, hasToolAdmissionGate, hadToolExecution] of [
+    ['clean', true, false], ['executed', true, true], ['unknown', false, false],
+  ]) {
+    const controller = new AbortController();
+    bridge.activeSessionTurns.set(id, {
+      sessionId: id, turnId: `t_${id}`, signal: controller.signal, cancel: () => controller.abort(),
+      restartReplayEligible: true, runnerEntered: true, hasToolAdmissionGate, hadToolExecution,
+      externalSessionId: 'arbitrary-not-a-session-id',
+    });
+  }
+  await bridge.flushActiveTurnsOnShutdown();
+  assert.deepEqual(persisted.map(({ interruption }) => [
+    interruption.hadToolExecution, interruption.recoverable, interruption.externalSessionId,
+  ]), [[false, true, ''], [true, false, ''], [null, false, '']]);
+  assert.ok([...bridge.activeSessionTurns.values()].every((turn) => turn.signal.aborted));
 });
 
 test('WebAgentHubBridge shutdown flush does not wait on a long Retry-After or retry early', async (t) => {
@@ -3112,6 +3138,23 @@ test('WebAgentHubBridge shutdown flush does not wait on a long Retry-After or re
   await new Promise(setImmediate);
   assert.equal(attempts, 1);
   await flushed;
+});
+
+test('shutdown waits for a closing turn to persist its terminal result without writing a restart receipt', async () => {
+  const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'h1', hostToken: 'tok' });
+  const persisted = [];
+  bridge._persistMessageWithRetry = async (_session, body) => persisted.push(body);
+  const { promise: settledPromise, resolve } = Promise.withResolvers();
+  bridge.activeSessionTurns.set('s_live', { sessionId: 's_live', turnId: 't_live', closing: true });
+  bridge.activeTurns.set('t_live', { settledPromise });
+
+  let flushed = false;
+  const flush = bridge.flushActiveTurnsOnShutdown().then(() => { flushed = true; });
+  await new Promise(setImmediate);
+  assert.equal(flushed, false);
+  resolve();
+  await flush;
+  assert.deepEqual(persisted, []);
 });
 
 test('WebAgentHubBridge isolates per-participant sessions on the same host without serializing independent roles', async () => {
@@ -3282,12 +3325,15 @@ test('deliverables in git repos: skips clean/tracked repo docs (md/html/yml) upd
   }
 });
 
-test('WebAgentHubBridge: tracks turn activity diagnostics, reaps stale zombie turns without killing active turns, and aborts pending approvals on cancel', async () => {
+test('bridge diagnostics and stale reaping protect an in-flight tool and approval until both settle', async () => {
   const published = [];
   const warnings = [];
   const ranTurns = [];
   let approvalOutcome = null;
   let zombieSignalAborted = false;
+  let markToolFinished;
+  let notifyApproval;
+  const approvalRequested = new Promise((resolve) => { notifyApproval = resolve; });
 
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example',
@@ -3306,7 +3352,9 @@ test('WebAgentHubBridge: tracks turn activity diagnostics, reaps stale zombie tu
         ranTurns.push(opts.turnId);
         if (opts.turnId === 't_zombie') {
           opts.signal.addEventListener('abort', () => { zombieSignalAborted = true; }, { once: true });
-          approvalOutcome = await opts.onApproval({ toolName: 'bash', summary: 'rm -rf /tmp/demo' });
+          opts.onTool('build started', { id: 'tool-1', phase: 'start' });
+          markToolFinished = () => opts.onTool('build finished', { id: 'tool-1', phase: 'finish' });
+          approvalOutcome = await opts.onApproval({ toolName: 'bash', summary: 'write test output' });
           return new Promise(() => {});
         }
         return { text: `ok:${opts.turnId}` };
@@ -3315,6 +3363,7 @@ test('WebAgentHubBridge: tracks turn activity diagnostics, reaps stale zombie tu
   });
   bridge.publishToSession = (sessionId, type, turnId, payload) => {
     published.push({ sessionId, type, turnId, payload });
+    if (type === 'turn.approval_request') notifyApproval(payload.approvalId);
   };
 
   bridge.handleEnvelope({
@@ -3340,25 +3389,37 @@ test('WebAgentHubBridge: tracks turn activity diagnostics, reaps stale zombie tu
     },
   });
 
-  await new Promise((r) => setTimeout(r, 20));
+  const approvalId = await approvalRequested;
   const diag = bridge.getActiveTurnDiagnostics();
   assert.equal(diag.activeTurns, 1);
   assert.equal(diag.queuedTurns, 1);
   assert.equal(diag.turns[0].turnId, 't_zombie');
   assert.ok(diag.maxActiveMs >= 0);
+  assert.equal(diag.inFlightToolCount, 1);
+  assert.equal(diag.awaitingApprovalCount, 1);
+  assert.equal(diag.turns[0].hadToolExecution, true);
 
   const lastActivityAt = diag.turns[0].lastActivityAt;
-  assert.deepEqual(bridge.reapStaleTurns(lastActivityAt + 119), []);
+  const muchLater = lastActivityAt + 3600000;
+  assert.equal(bridge.getActiveTurnDiagnostics(muchLater).hasLiveProgress, true);
+  assert.deepEqual(bridge.reapStaleTurns(muchLater), []);
+  bridge.pendingApprovals.get(approvalId).resolve('rejected');
+  assert.deepEqual(bridge.reapStaleTurns(muchLater), []);
+  markToolFinished();
+  const inactive = bridge.getActiveTurnDiagnostics(muchLater);
+  assert.equal(inactive.hasLiveProgress, false);
+  const stallAt = inactive.turns[0].lastActivityAt + 120;
+  assert.deepEqual(bridge.reapStaleTurns(stallAt - 1), []);
   assert.equal(bridge.activeTurns.size, 1);
 
-  const reaped = bridge.reapStaleTurns(lastActivityAt + 120);
+  const reaped = bridge.reapStaleTurns(stallAt);
   assert.deepEqual(reaped, ['t_zombie']);
   assert.equal(zombieSignalAborted, true);
   assert.ok(warnings.some((w) => w.includes('reaping stale turn t_zombie')));
   assert.ok(published.some((e) => e.type === 'turn.error' && e.turnId === 't_zombie'));
 
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(approvalOutcome, 'cancelled');
+  assert.equal(approvalOutcome, 'rejected');
   assert.deepEqual(ranTurns, ['t_zombie', 't_next']);
   assert.equal(bridge.activeTurns.size, 0);
   assert.equal(bridge.getActiveTurnDiagnostics().activeTurns, 0);

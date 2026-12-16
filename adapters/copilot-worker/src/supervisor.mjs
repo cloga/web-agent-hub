@@ -190,7 +190,11 @@ export class CopilotWorkerSupervisor {
     branch = 'main',
     autoUpdate = true,
     byTurnDrain = true,
-    drainTimeoutMs = 30 * 60 * 1000,
+    drainPollIntervalMs = 60_000,
+    drainStallTimeoutMs = 45 * 60_000,
+    drainMaxMissedProbes = 3,
+    drainExitGraceMs = 5_000,
+    drainHardCapMs,
     checkIntervalMs = 5 * 60 * 1000,
     initialCheckDelayMs = 15000,
     restartBaseDelayMs = 3000,
@@ -220,7 +224,14 @@ export class CopilotWorkerSupervisor {
     this.branch = String(branch || 'main').trim() || 'main';
     this.autoUpdate = Boolean(autoUpdate);
     this.byTurnDrain = Boolean(byTurnDrain);
-    this.drainTimeoutMs = Math.max(500, Number(drainTimeoutMs) || 30 * 60 * 1000);
+    this.drainPollIntervalMs = Math.max(1, Number(drainPollIntervalMs) || 60_000);
+    this.drainStallTimeoutMs = Math.max(1, Number(drainStallTimeoutMs) || 45 * 60_000);
+    this.drainMaxMissedProbes = Math.max(1, Math.floor(Number(drainMaxMissedProbes) || 3));
+    this.drainExitGraceMs = Math.max(0, drainExitGraceMs);
+    this.drainHardCapMs = Number(drainHardCapMs ?? env?.COPILOT_WORKER_DRAIN_HARD_CAP_MS ?? 0);
+    if (!Number.isSafeInteger(this.drainHardCapMs) || this.drainHardCapMs < 0) {
+      throw new RangeError('COPILOT_WORKER_DRAIN_HARD_CAP_MS must be a non-negative integer');
+    }
     this.checkIntervalMs = Math.max(10000, Number(checkIntervalMs) || 300000);
     this.initialCheckDelayMs = Math.max(0, Number(initialCheckDelayMs) || 0);
     this.restartBaseDelayMs = Math.max(500, Number(restartBaseDelayMs) || 3000);
@@ -410,8 +421,8 @@ export class CopilotWorkerSupervisor {
       const entries = Array.from(this.drainingChildren.entries());
       this.drainingChildren.clear();
       await Promise.allSettled(entries.map(([c, info]) => {
-        if (info && info.timer) clearTimeout(info.timer);
-        return this._stopChildGracefully(c);
+        clearTimeout(info.timer);
+        return info.stopping || this._stopChildGracefully(c);
       }));
     }
   }
@@ -434,22 +445,70 @@ export class CopilotWorkerSupervisor {
   }
 
   _drainChild(oldChild, sessionIds = [], snapshotAt = 0) {
-    if (!oldChild) return;
+    if (!oldChild || oldChild.exitCode != null || oldChild.signalCode != null) return;
     if (this.child === oldChild) this.child = null;
     const cleanSids = Array.from(new Set((Array.isArray(sessionIds) ? sessionIds : []).filter(Boolean).map(String)));
-    const timer = setTimeout(() => {
-      this._stopChildGracefully(oldChild).catch(() => {});
-    }, this.drainTimeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
     const lastAt = Number.isFinite(snapshotAt) && snapshotAt > 0 ? snapshotAt : 0;
-    this.drainingChildren.set(oldChild, { sessionIds: cleanSids, lastAt, timer });
+    const info = { sessionIds: cleanSids, lastAt, startedAt: Date.now(), misses: 0, idleSince: null, timer: null };
+    this.drainingChildren.set(oldChild, info);
     if (oldChild.connected && typeof oldChild.send === 'function') {
       try {
         oldChild.send({ type: 'drain' });
-        return;
-      } catch {}
+      } catch (error) {
+        this.logger.warn('[copilot-supervisor] could not send drain request:', error.message);
+      }
     }
-    this._stopChildGracefully(oldChild).catch(() => {});
+    this._scheduleDrainProbe(oldChild, info);
+  }
+
+  _scheduleDrainProbe(child, info) {
+    if (this.stopped || this.drainingChildren.get(child) !== info) return;
+    const until = (start, budget) => start + budget - Date.now();
+    const delay = Math.min(this.drainPollIntervalMs,
+      this.drainHardCapMs ? until(info.startedAt, this.drainHardCapMs) : Infinity,
+      info.idleSince !== null ? until(info.idleSince, this.drainExitGraceMs) : Infinity);
+    info.timer = setTimeout(async () => {
+      const current = () => !this.stopped && this.drainingChildren.get(child) === info;
+      if (!current()) return;
+      const capExceeded = () => this.drainHardCapMs > 0 && until(info.startedAt, this.drainHardCapMs) <= 0;
+      let reason = capExceeded() ? 'operator hard cap' : '';
+      if (!reason) {
+        let status;
+        try {
+          status = await this.queryWorkerStatus(child);
+        } catch (error) {
+          this.logger.warn('[copilot-supervisor] drain status probe failed:', error.message);
+        }
+        if (!current()) return;
+        if (!status || !Number.isSafeInteger(status.activeTurns) || status.activeTurns < 0) {
+          info.idleSince = null;
+          if (++info.misses >= this.drainMaxMissedProbes) reason = 'consecutive IPC probe failures';
+        } else {
+          info.misses = 0;
+          if (status.activeTurns === 0 && status.queuedTurns === 0) {
+            info.idleSince ??= Date.now();
+            if (until(info.idleSince, this.drainExitGraceMs) <= 0) reason = 'drained past exit grace';
+          } else {
+            info.idleSince = null;
+            // Legacy workers cannot report approvals/tools; missing diagnostics are not proof of stall.
+            if (status.activeTurns > 0 && status.hasLiveProgress === false
+              && !(status.awaitingApprovalCount > 0 || status.inFlightToolCount > 0)
+              && (status.activeTurns === 1 ? status.maxIdleMs >= this.drainStallTimeoutMs
+                : status.turns?.length === status.activeTurns
+                  && status.turns.every((turn) => turn.idleMs >= this.drainStallTimeoutMs))) {
+              reason = 'all active turns stalled';
+            }
+          }
+        }
+        if (capExceeded()) reason = 'operator hard cap';
+      }
+      if (!reason) return this._scheduleDrainProbe(child, info);
+      this.logger.info(`[copilot-supervisor] stopping draining worker: ${reason}`);
+      info.stopping = this._stopChildGracefully(child).catch((error) => {
+        this.logger.warn('[copilot-supervisor] failed to stop draining worker:', error.message);
+      });
+    }, Math.max(1, delay));
+    info.timer.unref?.();
   }
 
   _rollbackRuntimeRelease(expectedReleaseDir = null) {

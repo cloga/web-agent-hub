@@ -177,6 +177,85 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
 
+test('restart receipt is annotated in place on both stores, including after a duplicate callback', async (t) => {
+  for (const [name, create, failFirstAnnotation] of [
+    ['MemoryStore', () => new MemoryStore()],
+    ['AzureStorageStore', createAzureStore],
+    ['AzureStorageStore after a transient merge failure', createAzureStore, true],
+  ]) {
+    await t.test(name, async (t) => {
+      const store = create();
+      const sessionId = 'restart';
+      const hostId = 'worker';
+      const turnId = 't_original';
+      const messageId = `m_restart_${sha256Hex(turnId).slice(0, 40)}`;
+      await store.createSession({ sessionId, hostId, memberId: 'owner' });
+      await store.appendMessage(sessionId, { role: 'user', turnId, content: 'original task' });
+      await store.updateSession(sessionId, {
+        queueActiveTurns: { [turnId]: { hostId, memberId: 'owner', restartReplayEligible: true } },
+      });
+      const body = {
+        messageId, turnId, role: 'assistant', status: 'interrupted', content: 'a'.repeat(350000),
+        interruption: { reason: 'worker_restart', interruptedTurnId: turnId, recoverable: true, hadToolExecution: false },
+      };
+      const append = (fields) => handleAppendMessage({
+        params: { sessionId }, json: async () => fields,
+      }, { authenticatedHost: { hostId }, store });
+      let warnings;
+      if (failFirstAnnotation) {
+        warnings = t.mock.method(console, 'warn', () => {});
+        t.mock.method(store.messagesTable, 'updateEntity', async () => {
+          throw Object.assign(new Error('Table unavailable'), { statusCode: 503 });
+        }, { times: 1 });
+      }
+      assert.equal((await append(body)).status, 201);
+      if (failFirstAnnotation) {
+        assert.ok(warnings.mock.calls.some(({ arguments: args }) =>
+          args[0].includes('Recovery receipt annotation failed') && args.at(-1) === 503));
+        assert.equal((await store.getInsertedMessage(sessionId, messageId)).recoveryMeta, undefined);
+      }
+      assert.equal((await append({ ...body, content: 'changed callback payload' })).status, 201);
+
+      const session = await store.getSession(sessionId);
+      assert.equal(session.messageCount, 2);
+      assert.equal(session.messageSeq, 2);
+      assert.equal(session.lastMessagePreview, body.content.slice(0, 100));
+      assert.equal(session.queuedTurns.length, 1);
+      assert.equal(session.queuedTurns[0].prompt, 'original task');
+      assert.equal(session.queuedTurns[0].awaitingSettleConfirm, undefined);
+      const receipt = await store.getInsertedMessage(sessionId, messageId);
+      assert.equal(receipt.seq, 2);
+      assert.equal(receipt.content, body.content);
+      assert.equal(receipt.recoveryMeta.reason, 'worker_restart_auto_retry');
+      assert.deepEqual(await store.getMessage(sessionId, messageId, { createdAt: receipt.createdAt }), receipt);
+      const page = await store.listMessagePage(sessionId);
+      assert.equal(page.totalCount, 2);
+      assert.deepEqual(page.messages.filter((entry) => entry.messageId === messageId), [receipt]);
+      if (store instanceof AzureStorageStore) {
+        const blobs = [];
+        for await (const blob of store.blobContainer.listBlobsFlat({ prefix: `messages/${sessionId}/${messageId}` })) blobs.push(blob.name);
+        assert.equal(blobs.length, 1);
+      }
+    });
+  }
+});
+
+test('Azure recovery annotation refuses a stale row and preserves context counters on timestamped receipts', async () => {
+  const store = createAzureStore();
+  const sessionId = 'sm';
+  await store.createSession({ sessionId, hostId: 'worker', memberId: 'owner', isSuperMaster: true });
+  const receipt = await store.appendMessage(sessionId, {
+    messageId: 'm_failure', turnId: 't_failed', role: 'system', status: 'failed', content: 'failed before start',
+  });
+  const before = await store.getSession(sessionId);
+  const meta = { interruptedTurnId: receipt.turnId, reason: 'pre_start_auto_retry' };
+  await assert.rejects(store.updateMessageRecoveryMeta(sessionId, { ...receipt, seq: receipt.seq + 1 }, meta), /not found/);
+  assert.deepEqual(await store.getMessage(sessionId, receipt.messageId), receipt);
+  await store.updateMessageRecoveryMeta(sessionId, receipt, meta);
+  assert.deepEqual(await store.getSession(sessionId), before);
+  assert.deepEqual(await store.listMessages(sessionId), [{ ...receipt, recoveryMeta: meta }]);
+});
+
 test('Azure: a verifier cleanup error does not abort cancellation or skip remaining rows', async (t) => {
   const store = createAzureStore();
   for (const turnId of ['first', 'second']) {

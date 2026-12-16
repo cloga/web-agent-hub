@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.117';
+  return '0.2.118';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -388,7 +388,9 @@ if (isMain && process.env.NODE_ENV !== 'test') {
     shuttingDown = true;
     const forceTimer = setTimeout(() => process.exit(0), 3500);
     if (typeof forceTimer.unref === 'function') forceTimer.unref();
-    await bridge.flushActiveTurnsOnShutdown('宿主机 Copilot Worker 重启，本轮执行被中断').catch(() => {});
+    await bridge.flushActiveTurnsOnShutdown('宿主机 Copilot Worker 重启，本轮执行被中断').catch((error) => {
+      console.warn('[copilot-worker] failed to persist shutdown interruptions:', error.message);
+    });
     await bridge.stop();
     clearTimeout(forceTimer);
     process.exit(0);
@@ -400,22 +402,8 @@ if (isMain && process.env.NODE_ENV !== 'test') {
         supervisorUpdateStatus = { ...supervisorUpdateStatus, ...msg.updateStatus, managed: true };
         bridge.sendHeartbeat().catch(() => {});
       } else if (msg.type === 'status') {
-        if (typeof bridge.reapStaleTurns === 'function') {
-          bridge.reapStaleTurns();
-        }
-        const diag = typeof bridge.getActiveTurnDiagnostics === 'function'
-          ? bridge.getActiveTurnDiagnostics()
-          : { activeTurns: bridge.activeTurns.size, queuedTurns: 0, maxActiveMs: 0, maxIdleMs: 0, turns: [] };
         try {
-          process.send({
-            type: 'status',
-            activeTurns: diag.activeTurns,
-            queuedTurns: diag.queuedTurns,
-            maxActiveMs: diag.maxActiveMs,
-            maxIdleMs: diag.maxIdleMs,
-            turns: diag.turns,
-            sessionIds: diag.sessionIds || [],
-          });
+          process.send({ type: 'status', ...bridge.getActiveTurnDiagnostics() });
         } catch {}
       } else if (msg.type === 'drain') {
         if (typeof bridge.startDraining === 'function') {
