@@ -73,9 +73,13 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   await store.upsertHost({ hostId: 'dsh', adapterType: 'dsh' });
   await store.createSession({ sessionId: 'sess-1', hostId: 'pc', memberId: 'owner' });
 
-  // Unauthenticated and non-owner rejected.
+  // Unauthenticated and non-owner rejected across login, poll, and cancel endpoints.
   assert.equal((await handlers.handleCopilotLogin(memberReq({}, '', { hostId: 'pc' }))).status, 401);
   assert.equal((await handlers.handleCopilotLogin(memberReq({}, 'family', { hostId: 'pc' }))).status, 403);
+  assert.equal((await handlers.handleGetCopilotOperation(memberReq({}, '', { opId: '00000000-0000-0000-0000-000000000000' }))).status, 401);
+  assert.equal((await handlers.handleGetCopilotOperation(memberReq({}, 'family', { opId: '00000000-0000-0000-0000-000000000000' }))).status, 403);
+  assert.equal((await handlers.handleCancelCopilotOperation(memberReq({}, '', { hostId: 'pc', opId: '00000000-0000-0000-0000-000000000000' }))).status, 401);
+  assert.equal((await handlers.handleCancelCopilotOperation(memberReq({}, 'family', { hostId: 'pc', opId: '00000000-0000-0000-0000-000000000000' }))).status, 403);
 
   // DSH adapter rejected with unsupported_adapter.
   const dshRes = await handlers.handleCopilotLogin(memberReq({}, 'owner', { hostId: 'dsh' }));
