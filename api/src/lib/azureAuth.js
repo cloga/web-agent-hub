@@ -3,7 +3,7 @@
 // Credentials stay on hosts. Only bounded display metadata and bindings cross this boundary.
 const PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const REPO_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]{1,100}$/;
+const REPO_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})\/(?:[a-z0-9._-]{1,100}|\*)$/;
 const MAX_PROFILES = 16;
 const ERROR_CODES = new Set([
   'cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
@@ -88,10 +88,11 @@ function azureDirectorySummary(raw) {
     })),
   };
 }
-function normalizeRepo(raw) {
+function normalizeRepo(raw, wildcard = false) {
   if (typeof raw !== 'string' || raw.length > 140) return '';
   const repo = raw.toLowerCase();
-  return REPO_RE.test(repo) && !repo.split('/').some((part) => part === '.' || part === '..' || part.endsWith('.git')) ? repo : '';
+  return REPO_RE.test(repo) && (wildcard || !repo.endsWith('/*'))
+    && !repo.split('/').some((part) => part === '.' || part === '..' || part.endsWith('.git')) ? repo : '';
 }
 function invalidInput() {
   return Object.assign(new Error('Invalid Azure configuration.'), { code: 'invalid_azure_config' });
@@ -102,7 +103,7 @@ function sanitizeAzureConfig(config) {
   const entries = Object.entries(config.bindings);
   if (entries.length > 64) throw invalidInput();
   for (const [rawRepo, binding] of entries) {
-    const repo = normalizeRepo(rawRepo);
+    const repo = normalizeRepo(rawRepo, true);
     if (!repo || !isObject(binding) || !isValidProfileId(binding.profileId) || Object.hasOwn(bindings, repo)) throw invalidInput();
     const clean = { profileId: binding.profileId };
     for (const field of ['subscriptionId', 'tenantId']) {
@@ -123,10 +124,20 @@ function sanitizeAzureConfig(config) {
 function resolveAzureBindingForRepo(bindings, rawRepo) {
   const repo = normalizeRepo(rawRepo);
   if (isObject(bindings) && isObject(bindings.bindings)) bindings = bindings.bindings;
-  if (!repo || !isObject(bindings) || !Object.hasOwn(bindings, repo)) return null;
-  const safe = sanitizeAzureConfig({ bindings: { [repo]: bindings[repo] } }).bindings[repo];
+  if (!repo || !isObject(bindings)) return null;
+  const key = Object.hasOwn(bindings, repo) ? repo : `${repo.split('/')[0]}/*`;
+  if (!Object.hasOwn(bindings, key)) return null;
+  const safe = sanitizeAzureConfig({ bindings: { [key]: bindings[key] } }).bindings[key];
   const { profileId, subscriptionId, tenantId } = safe;
   return { profileId, ...(subscriptionId ? { subscriptionId } : {}), ...(tenantId ? { tenantId } : {}) };
+}
+function parseAzureOverride({ azureProfileId, azureSubscriptionId }) {
+  if (azureProfileId === undefined && azureSubscriptionId === undefined) return {};
+  if (azureProfileId === null && azureSubscriptionId == null) {
+    return { azureProfileId: null, azureSubscriptionId: null };
+  }
+  if (!isValidProfileId(azureProfileId) || (azureSubscriptionId != null && !uuid(azureSubscriptionId))) throw invalidInput();
+  return { azureProfileId, azureSubscriptionId: uuid(azureSubscriptionId) || null };
 }
 const OPERATION_STATUSES = new Set(['pending', 'code_ready', 'succeeded', 'failed', 'cancelled', 'timed_out']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
@@ -156,6 +167,6 @@ function safeOperationStatus(raw, record) {
 }
 module.exports = {
   isObject, isValidProfileId, uuid, display, sanitizeAzureAuth, azureDirectorySummary,
-  normalizeRepo, sanitizeAzureConfig, resolveAzureBindingForRepo,
+  normalizeRepo, sanitizeAzureConfig, resolveAzureBindingForRepo, parseAzureOverride,
   OPERATION_STATUSES, TERMINAL, safeOperationStatus,
 };

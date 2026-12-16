@@ -212,6 +212,40 @@ for (const adapterType of ['copilot', 'dsh']) {
     await starting;
     assert.equal(statuses.at(-1).status, 'cancelled');
   });
+
+  test(`shared ${adapterType} sibling refresh replaces a cached snapshot and sends it without signing in`, async (t) => {
+    const homeDir = fixture(t), heartbeats = [], probes = [];
+    const { configDir } = resolveAzureProfile('team', { homeDir, create: true });
+    const type = 'azure.auth_refresh', payload = { operationId: uuid, profileId: 'team' };
+    const env = { type, hostId: 'host1', payload };
+    let active = false;
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostId: 'host1', hostToken: 'token',
+      azureAuthOptions: { homeDir, execute: async (args, dir) => {
+        assert.deepEqual(args, ['account', 'list', '--output', 'json']);
+        probes.push(dir);
+        return dir === configDir && active ? JSON.stringify([{ id: uuid, tenantId: uuid, isDefault: true }]) : '[]';
+      } },
+      fetchImpl: async (url, init) => {
+        if (url.includes('/command?')) return { ok: true, json: async () => ({ command: { type, payload } }) };
+        assert.ok(url.endsWith('/heartbeat'));
+        heartbeats.push(JSON.parse(init.body));
+        return { ok: true };
+      },
+    });
+    t.after(() => bridge.stop());
+    await bridge.azureAuth.refresh();
+    assert.equal(bridge.azureAuth.getCached().profiles.find((item) => item.profileId === 'team').status, 'auth_required');
+    const before = probes.length;
+    active = true;
+    await bridge.handleEnvelope(env);
+    assert.equal(probes.length, before, 'a group message cannot trigger a probe');
+    await Promise.all([bridge.handleEnvelope(env, { fromHub: true }), bridge.handleEnvelope(env, { fromHub: true })]);
+    await new Promise(setImmediate);
+    assert.equal(probes.length, before + 2, 'one forced probe of default and the named profile');
+    assert.equal(heartbeats.length, 1);
+    assert.equal(heartbeats[0].azureAuth.profiles.find((item) => item.profileId === 'team').subscriptionId, uuid);
+  });
 }
 
 test('named subscription/logout/refresh actions force snapshots without touching native defaults', async (t) => {
@@ -404,6 +438,7 @@ for (const adapterType of ['copilot', 'dsh']) {
     assert.equal(prompts.length, 2);
     for (const context of prompts) {
       assert.equal(context.azureConfigDir, path.join(homeDir, '.web-agent-hub', 'azure-profiles', 'team'));
+      assert.equal(context.azureSubscriptionId, uuid);
       assert.ok(context.prompt.startsWith('deploy safely'));
     }
   });

@@ -47,7 +47,7 @@ export const workspaceMethods = {
     const authSignature = JSON.stringify([githubAuth.cliAvailable,
       Boolean(githubAuth.cliUpgradeRequired), Boolean(githubAuth.probeTimedOut),
       profiles.filter(([, status]) => status !== 'auth_required')]);
-    const readiness = this.getToolchains?.(this.logger, { refreshGitHub, authSignature, onReady: () => this._queueGitHubHeartbeat() });
+    const readiness = this.getToolchains?.(this.logger, { refreshGitHub, authSignature, onReady: () => this._queueAuthHeartbeat() });
     const gitAuthEvidence = JSON.stringify([readiness?.gh, readiness?.ghPrOwners, readiness?.ghActiveProfiles, authSignature, profiles]);
     if (refreshGitHub || this._gitAuthEvidence !== gitAuthEvidence) {
       this._gitAuthEvidence = gitAuthEvidence;

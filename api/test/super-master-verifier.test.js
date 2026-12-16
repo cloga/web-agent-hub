@@ -457,7 +457,16 @@ test('stop racing durable verifier enqueue removes pending turn before host disp
   assert.equal((await f.store.getWorkOrder('sm_parent', 'wo_delivery')).verificationStatus, 'stopped');
 });
 
-async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
+const frozenAzure = { profileId: 'staging', subscriptionId: '12345678-1234-1234-1234-123456789012' };
+
+async function assertContinuedAzure(store, order, hostId) {
+  const { execSessionId, turnId } = order.nodes[hostId];
+  assert.deepEqual(order.configSnapshot.nodes[hostId].azureContext, frozenAzure);
+  assert.deepEqual((await store.getSession(execSessionId)).azureContext, frozenAzure);
+  assert.deepEqual((await store.getPendingTurn(hostId, turnId)).envelope.payload.azureContext, frozenAzure);
+}
+
+async function hostRestartPathB(t, adapterType, { withFollowup = false, azureContext } = {}) {
   const f = await fixture(t, adapterType);
   const { recordLeadTriage } = require('../src/lib/leadTriage');
   const { normalizeFollowupSpec, buildInitialFollowupHook } = require('../src/lib/workOrderFollowup');
@@ -470,7 +479,8 @@ async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
   const root = { roomId: source.roomId, workOrderId: 'wo_root' };
   const configSnapshot = {
     ...f.workOrder.configSnapshot, taskType: 'implementation',
-    nodes: { worker: { hostId: 'worker', workspaceId: 'original', workspacePath: 'C:\\work\\repo' } },
+    nodes: { worker: { hostId: 'worker', workspaceId: 'original', workspacePath: 'C:\\work\\repo',
+      ...(azureContext ? { azureContext } : {}) } },
   };
   await f.store.createWorkOrder(root.roomId, {
     ...delivery({ workOrderId: root.workOrderId, configSnapshot }), status: 'failed',
@@ -584,7 +594,8 @@ test('room continuation retry requires current creator ACL and dispatches the pr
 });
 
 test('Path B reassigns through real creation and inherits lineage, criteria and the active follow-up', async (t) => {
-  const f = await hostRestartPathB(t, 'copilot-cli', { withFollowup: true });
+  const f = await hostRestartPathB(t, 'copilot-cli', { withFollowup: true, azureContext: frozenAzure });
+  await f.store.saveAzureConfig('owner', { bindings: { 'example/project': { profileId: 'prod' } } });
   const { workOrder: retired } = await f.recover();
   assert.ok(retired.supersededBy, 'Real continuation creation must succeed instead of handing back');
   const replacement = await f.store.getWorkOrder(retired.supersededBy.roomId, retired.supersededBy.workOrderId);
@@ -592,6 +603,7 @@ test('Path B reassigns through real creation and inherits lineage, criteria and 
   assert.deepEqual(replacement.pivotRoot, f.root);
   assert.deepEqual(replacement.acceptanceCriteria, f.workOrder.acceptanceCriteria);
   assert.deepEqual(replacement.followupOf, f.followupOf);
+  await assertContinuedAzure(f.store, replacement, 'reviewer');
   const { precondition, nextGoal, dedupeKey, wakeOnTerminal, status, followupId, workOrderId } = replacement.followupHook;
   assert.deepEqual(precondition, f.followupHook.precondition);
   assert.equal(nextGoal, f.followupHook.nextGoal);
@@ -1850,9 +1862,11 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
       }];
     }
     f.store.hosts.get('worker').activeTurnsCount = 3;
+    await f.store.updateSession(f.smSession.sessionId, { azureProfileId: 'prod' });
     const failed = (await f.store.mutateWorkOrder('sm_parent', 'wo_delivery', (latest) => ({
       patch: {
         status: 'failed', taskType: 'implementation', boundedPivot: { count: 1 },
+        configSnapshot: { ...latest.configSnapshot, nodes: { worker: { azureContext: frozenAzure } } },
         nodes: { worker: { ...latest.nodes.worker, status: 'failed', error: 'SDK timed out after 2400s' } },
       },
     }))).workOrder;
@@ -1864,6 +1878,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(child.boundedPivot.count, 1);
     assert.equal(child.timeoutContinuation.count, 1);
     assert.deepEqual(child.acceptanceCriteria, failed.acceptanceCriteria);
+    await assertContinuedAzure(f.store, child, 'reviewer');
     assert.match(child.prompt, /2400s/);
     const queued = await f.store.listPendingTurns('reviewer');
     assert.equal(queued.length, 1);
@@ -3472,6 +3487,9 @@ test('a bound lead callback can reassign through the dispatch gate or hand back 
         workspaceId: 'repo', title: 'project', path: 'C:\\work\\repo',
         git: { repo: 'example/project', pushHealth: 'ok' },
       }];
+      await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, (latest) => ({
+        patch: { configSnapshot: { ...latest.configSnapshot, nodes: { worker: { azureContext: frozenAzure } } } },
+      }));
       const result = await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' });
       const active = result.jsonBody.workOrder;
       const child = await f.store.getSession(active.triageWakeSessionId);
@@ -3519,6 +3537,7 @@ test('a bound lead callback can reassign through the dispatch gate or hand back 
         assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'reviewer').length, manual ? 0 : 1);
         if (manual) assert.equal(replacement.workOrderId, 'manual');
         else {
+          await assertContinuedAzure(f.store, replacement, 'reviewer');
           assert.equal(replacement.triageAttempts, active.triageAttempts);
           assert.deepEqual(replacement.triageHistory, active.triageHistory);
           if (interrupted) {

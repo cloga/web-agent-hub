@@ -174,7 +174,8 @@ const {
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('../lib/sessionFavorites');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
-const { contextForSession } = require('../lib/azureRouting');
+const { contextForSession, frozenWorkOrderAzureContext, ownsWorkOrderAzure } = require('../lib/azureRouting');
+const { parseAzureOverride } = require('../lib/azureAuth');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
 const { isPrimaryPhase, selectPhaseHandover } = require('../lib/superMasterHandover');
@@ -680,6 +681,11 @@ async function handleCreateSession(request) {
   }
 
   const store = getStore();
+  const azure = azureOverrideInput(member, body || {});
+  if (azure.error) return azure.error;
+  if (Object.hasOwn(azure.fields, 'azureProfileId') && (body.kind === 'room' || body.dshSessionId || Object.hasOwn(body, 'favoriteKey'))) {
+    return { status: 400, jsonBody: { error: 'Set the Azure profile on an editable direct session.' } };
+  }
   if (Object.hasOwn(body || {}, 'favoriteKey')) return openFavoriteSession(store, member, body);
   const isRoom = body.kind === 'room';
 
@@ -822,6 +828,9 @@ async function handleCreateSession(request) {
       .filter((s) => s && s.kind !== 'room' && s.isSuperMaster && !s.archivedAt && !s.hidden && s.sessionRole !== VERIFIER_ROLE && s.memberId === member.memberId)
       .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
     if (existingSm) {
+      if (Object.hasOwn(azure.fields, 'azureProfileId')) {
+        return { status: 409, jsonBody: { error: 'Update the Azure profile on the existing session.' } };
+      }
       const requestedHostId = sanitizeId(body.hostId || '');
       const needsHostSwitch = Boolean(requestedHostId && requestedHostId !== existingSm.hostId);
       const hasModelInput = typeof body.preferredModel === 'string';
@@ -900,6 +909,7 @@ async function handleCreateSession(request) {
   }
 
   const session = await store.createSession({
+    ...azure.fields,
     ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
     memberId: member.memberId,
     hostId,
@@ -985,6 +995,39 @@ async function handleCreateSession(request) {
   };
 }
 
+function azureOverrideInput(member, body) {
+  if (Object.hasOwn(body, 'azureProfileId') || Object.hasOwn(body, 'azureSubscriptionId')) {
+    if (member.role !== ROLES.OWNER) return { error: { status: 403, jsonBody: { error: 'Forbidden' } } };
+    try { return { fields: parseAzureOverride(body) }; }
+    catch (error) {
+      if (error.code !== 'invalid_azure_config') throw error;
+      return { error: { status: 400, jsonBody: { error: error.code } } };
+    }
+  }
+  return { fields: {} };
+}
+
+async function updateSessionAzureOverride(store, sessionId, member, body) {
+  const azure = azureOverrideInput(member, body);
+  if (azure.error) return azure.error;
+  if (Object.keys(body).some((key) => key !== 'azureProfileId' && key !== 'azureSubscriptionId')) {
+    return { status: 400, jsonBody: { error: 'Update the Azure profile separately from other session settings.' } };
+  }
+  const { isInteractiveHumanSession } = require('../lib/sessionQueue');
+  const { resolveQueueMember } = require('./sessionQueue');
+  const { session, result } = await store.mutateSession(sessionId, async (current) => {
+    if (current.memberId !== member.memberId || current.kind === 'room' || current.archivedAt
+      || current.rolloverTargetId || !isInteractiveHumanSession(current)
+      || !await resolveQueueMember(store, member.memberId, current)) {
+      return { abort: true, result: 403 };
+    }
+    return { patch: azure.fields };
+  }, { preserveUpdatedAt: true });
+  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (result === 403) return { status: 403, jsonBody: { error: 'Azure profiles require an editable direct session you own.' } };
+  return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session } };
+}
+
 async function updateSessionChatPreferences(store, sessionId, member, body) {
   if (Object.keys(body).length !== 1) {
     return { status: 400, jsonBody: { error: 'Update chatPreferences separately from other session settings.' } };
@@ -1041,6 +1084,10 @@ async function handleUpdateSession(request) {
   }
   if (!isPlainObject(body)) {
     return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
+  }
+  if (Object.hasOwn(body, 'azureProfileId') || Object.hasOwn(body, 'azureSubscriptionId')) {
+    if (sessionId !== request.params.sessionId) return { status: 400, jsonBody: { error: 'Expected the exact sessionId.' } };
+    return updateSessionAzureOverride(store, sessionId, member, body);
   }
   if (Object.hasOwn(body, 'chatPreferences')) {
     if (sessionId !== request.params.sessionId) {
@@ -4931,6 +4978,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap))) {
     return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Automatic dispatch owner access is required.' } };
   }
+  const azure = azureOverrideInput(member, body || {});
+  if (azure.error) return azure.error;
+  const hasAzureOverride = Object.hasOwn(azure.fields, 'azureProfileId');
 
   const prompt = String(body.prompt || '').trim().slice(0, automaticActor ? 24000 : 6000);
   if (!prompt) {
@@ -5007,6 +5057,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const effectiveProjectRepo = bodyProjectRepo || session.projectRepo || null;
   let continuationRoot = null;
   let continuationSource = null;
+  let frozenAzureContext;
   if (restartContinuation && !sameOrder(continuationOf, restartContinuation.source)) return continuationRevokedResponse(true);
   if (leadContinuation && !continuationOf) return continuationRevokedResponse(false);
   if (continuationOf) {
@@ -5028,7 +5079,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       console.warn('[super-master] Continuation lineage unavailable', error.message);
       return { status: 409, jsonBody: { code: 'CONTINUATION_LINEAGE_UNAVAILABLE', error: 'Cannot verify the original pivot budget. Restore the source record before continuing.' } };
     }
+    if (!hasAzureOverride) {
+      try {
+        // All continuation callers supply a source reference, not a trusted copy of its credential selection.
+        frozenAzureContext = frozenWorkOrderAzureContext(continuationSource, targetHostIds[0]);
+      } catch (error) {
+        if (error.code !== 'invalid_azure_config') throw error;
+        return { status: 409, jsonBody: { code: error.code, error: 'The source work order has an invalid Azure selection.' } };
+      }
+      if (frozenAzureContext && (session.memberId !== member.memberId || !ownsWorkOrderAzure(member, sourceSession, continuationSource))) {
+        return continuationFailure('forbidden');
+      }
+    }
   }
+  const workOrderAzure = !hasAzureOverride && frozenAzureContext === undefined && member.role === ROLES.OWNER
+    ? parseAzureOverride(session) : azure.fields;
 
   const rawMode = String(body.executionMode || resolveDefaultExecutionMode()).toLowerCase();
   let executionMode = EXECUTION_MODES.includes(rawMode) ? rawMode : resolveDefaultExecutionMode();
@@ -5197,6 +5262,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
+    azureOverride: frozenAzureContext || (workOrderAzure.azureProfileId ? workOrderAzure : null),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
       && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
   };
@@ -5382,6 +5448,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         ...(normalizedConflictPaths.length > 0 ? { conflictPaths: normalizedConflictPaths } : {}),
         dependencyState: initialDependencyState,
         queuedDispatchSpec: {
+          ...workOrderAzure,
+          ...(frozenAzureContext !== undefined ? { azureContext: frozenAzureContext } : {}),
           targetHostId: targetHostIds[0],
           ...(candidateHostIds ? { candidateHostIds } : {}),
           projectRepo: effectiveProjectRepo || null,
@@ -5733,9 +5801,11 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       workspacePath: wsCheck.workspacePath,
       matchedGit: wsCheck.matchedGit,
     };
-    const azureContext = await contextForSession(store, {
+    const azureContext = frozenAzureContext !== undefined ? frozenAzureContext : await contextForSession(store, {
+      ...workOrderAzure,
       memberId: member.memberId, hostId: hid,
       workspaceId: nodeSnap.workspaceId, workspacePath: nodeSnap.workspacePath,
+      projectRepo: effectiveProjectRepo,
       sourceSessionId: sessionId,
     }, hid);
     if (azureContext) nodeSnap.azureContext = azureContext;
@@ -6720,6 +6790,19 @@ async function handleRetryWorkOrder(request) {
   }
 
   const snap = existing.configSnapshot || {};
+  const azureContexts = new Map();
+  for (const hid of retryHostIds) {
+    try {
+      const context = frozenWorkOrderAzureContext(existing, hid);
+      if (context && !ownsWorkOrderAzure(member, session, existing)) {
+        return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Only the Azure selection owner can retry this work order.' } };
+      }
+      azureContexts.set(hid, context);
+    } catch (error) {
+      if (error.code !== 'invalid_azure_config') throw error;
+      return { status: 409, jsonBody: { code: error.code, error: 'The source work order has an invalid Azure selection.' } };
+    }
+  }
   const executionMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const frozenProjectRepo = snap.projectRepo || null;
   const nowMs = Date.now();
@@ -6818,8 +6901,9 @@ async function handleRetryWorkOrder(request) {
 
     let execSessionId = (existing.nodes && existing.nodes[hid] && existing.nodes[hid].execSessionId) || '';
     if (!execSessionId) {
+      const azureContext = azureContexts.get(hid);
       const execSession = await store.createSession({
-        ...(effectiveSnap.azureContext ? { azureContext: effectiveSnap.azureContext } : {}),
+        ...(azureContext ? { azureContext } : {}),
         memberId: member.memberId,
         hostId: hid,
         title: `[派单] ${existing.title || '派单任务'}`.slice(0, 80),
@@ -7806,7 +7890,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
       && Array.isArray(chosen.host.models) && chosen.host.models.includes(spec.modelOverride));
 
+    const frozenAzureContext = Object.hasOwn(spec, 'azureContext') ? frozenWorkOrderAzureContext(wo, chosenHostId) : undefined;
+    if (frozenAzureContext && !ownsWorkOrderAzure(member, roomSession, wo)) {
+      return { changed: false, state: 'continuation_azure_forbidden' };
+    }
+    const azureContext = frozenAzureContext !== undefined ? frozenAzureContext : await contextForSession(store, {
+      azureProfileId: spec.azureProfileId, azureSubscriptionId: spec.azureSubscriptionId,
+      memberId: member.memberId, hostId: chosenHostId, workspaceId: wsId, workspacePath: wsPath,
+      projectRepo: targetRepo, sourceSessionId: roomId,
+    }, chosenHostId);
     await store.createSession({
+      ...(azureContext ? { azureContext } : {}),
       sessionId: execSessionId,
       memberId: member.memberId,
       hostId: chosenHostId,
@@ -7833,6 +7927,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       workspaceTitle: wsTitle,
       workspacePath: wsPath,
       matchedGit: chosen.workspace?.git || null,
+      ...(azureContext ? { azureContext } : {}),
     };
     const nodeEntry = {
       hostId: chosenHostId,

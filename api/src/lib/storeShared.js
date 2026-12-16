@@ -1023,7 +1023,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
   if (!session) {
     const configKeys = ['memberId', 'hostId', 'title', 'agentType', 'workspaceKey', 'workspaceId',
       'workspaceTitle', 'workspacePath', 'preferredModel', 'allowPeerMessages', 'blockedPeerSessionIds',
-      'azureContext', 'chatPreferences'];
+      'azureContext', 'azureProfileId', 'azureSubscriptionId', 'chatPreferences'];
     const config = Object.fromEntries(configKeys.filter((key) => previous[key] !== undefined).map((key) => [key, previous[key]]));
     const effectiveCarried = Array.isArray(previous.rolloverCarriedTurns) && previous.rolloverCarriedTurns.length > 0
       ? previous.rolloverCarriedTurns.map((item) => ({ ...item, sessionId: targetId }))

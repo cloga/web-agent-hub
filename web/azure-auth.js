@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   const PROFILE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+  const REPO = /^[a-z0-9](?:[a-z0-9-]{0,38})\/(?:[a-z0-9._-]{1,100}|\*)$/;
   const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
   const STATUS = { pending: '等待操作状态…', code_ready: '请打开 Microsoft 登录页并输入设备代码',
@@ -68,10 +69,11 @@
         this.error, this.hostList, node('h4', '仓库 → Azure 档位'), this.bindingList);
       this.buildBindingForm();
       this.buildDialog();
+      this.buildSessionDialog();
     }
     buildBindingForm() {
       const form = node('form', '', 'azure-form auth-binding-form');
-      this.repo = field(form, '仓库 owner/repo', { maxLength: 140, required: true });
+      this.repo = field(form, '仓库 owner/repo 或 owner/*', { maxLength: 140, required: true });
       this.bindingProfile = field(form, '档位 ID', { maxLength: 32, required: true, pattern: PROFILE.source });
       this.bindingSubscription = field(form, '订阅 UUID（可选）', { pattern: UUID.source });
       this.bindingTenant = field(form, '租户 UUID（可选）', { pattern: UUID.source });
@@ -84,8 +86,9 @@
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
         const repo = this.repo.value.trim().toLowerCase(), profileId = this.bindingProfile.value.trim();
-        if (!/^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]{1,100}$/.test(repo) || !PROFILE.test(profileId)) {
-          this.error.textContent = '请填写有效 owner/repo 与小写档位 ID。';
+        const repoName = repo.split('/')[1];
+        if (!REPO.test(repo) || ['.', '..'].includes(repoName) || repoName.endsWith('.git') || !PROFILE.test(profileId)) {
+          this.error.textContent = '请填写有效 owner/repo 或 owner/* 与小写档位 ID。';
           return;
         }
         const binding = { profileId };
@@ -101,6 +104,107 @@
       });
       this.bindingForm = form;
       this.root.append(form);
+    }
+    buildSessionDialog() {
+      const dialog = this.sessionDialog = node('dialog', '', 'azure-auth-dialog');
+      dialog.setAttribute('aria-label', '会话 Azure 档位');
+      const head = node('div', '', 'section-row');
+      head.append(node('h3', '会话 Azure 档位'), button('关闭', () => dialog.close()));
+      const form = node('form', '', 'azure-form');
+      const controls = node('div', '', 'azure-actions');
+      const session = this.sessionSelect = node('select', '', 'host-select');
+      session.setAttribute('aria-label', '会话');
+      const profile = this.sessionProfile = node('select', '', 'host-select');
+      profile.setAttribute('aria-label', 'Azure 档位');
+      controls.append(session, profile);
+      form.append(controls);
+      const subscription = this.sessionSubscription = field(form, '本会话订阅 UUID（可选）');
+      const save = this.sessionSave = node('button', '保存会话档位', 'btn-primary');
+      save.type = 'submit';
+      const status = this.sessionStatus = node('p', '', 'settings-hint');
+      status.setAttribute('role', 'status');
+      form.append(save, status);
+      dialog.append(head, node('p', '只影响此会话后续派发；不更改档位的默认订阅。', 'settings-hint'), form);
+      document.body.append(dialog);
+      session.addEventListener('change', () => this.renderSessionProfile());
+      profile.addEventListener('change', () => {
+        subscription.value = '';
+        subscription.disabled = !profile.value;
+      });
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const picker = this.sessionPicker;
+        const selected = picker?.sessions.find((item) => item.sessionId === session.value);
+        const subscriptionId = subscription.value.trim();
+        if (!selected || save.disabled || !this.isOwner()) return;
+        if (subscriptionId && (!profile.value || !UUID.test(subscriptionId))) {
+          status.textContent = '请输入有效的订阅 UUID。';
+          return;
+        }
+        save.disabled = session.disabled = profile.disabled = subscription.disabled = true;
+        try {
+          const result = await this.api(`/api/sessions/${encodeURIComponent(selected.sessionId)}`, {
+            method: 'PATCH', timeoutMs: 12000,
+            body: JSON.stringify({ azureProfileId: profile.value || null, azureSubscriptionId: subscriptionId || null }),
+          });
+          if (this.sessionPicker !== picker || !this.isOwner()) return;
+          if (result?.session?.sessionId !== selected.sessionId) throw new Error('会话响应不匹配。');
+          selected.azureProfileId = result.session.azureProfileId;
+          selected.azureSubscriptionId = result.session.azureSubscriptionId;
+          this.renderSessionProfile();
+          status.textContent = '已保存；仅用于后续派发。';
+        } catch (error) {
+          if (this.sessionPicker === picker) status.textContent = error.message;
+        } finally {
+          if (this.sessionPicker === picker) {
+            save.disabled = session.disabled = profile.disabled = false;
+            subscription.disabled = !profile.value;
+          }
+        }
+      });
+      dialog.addEventListener('close', () => { if (!dialog.open) this.sessionPicker = null; });
+    }
+    async openSessionProfiles(host) {
+      if (!this.isOwner()) return;
+      const picker = this.sessionPicker = { host, sessions: [] };
+      this.sessionSelect.replaceChildren();
+      this.renderSessionProfile();
+      this.sessionStatus.textContent = '正在读取会话…';
+      if (!this.sessionDialog.open) this.sessionDialog.showModal();
+      try {
+        const { sessions } = await this.api(`/api/azure/hosts/${encodeURIComponent(host.hostId)}/sessions`, {
+          cache: 'no-store', timeoutMs: 12000,
+        });
+        if (this.sessionPicker !== picker || !this.isOwner()) return;
+        picker.sessions = sessions;
+        for (const { sessionId, title } of sessions) {
+          const option = node('option', title || sessionId);
+          option.value = sessionId;
+          this.sessionSelect.append(option);
+        }
+        this.renderSessionProfile();
+        this.sessionStatus.textContent = sessions.length ? '' : '暂无可编辑会话。';
+      } catch (error) {
+        if (this.sessionPicker === picker) this.sessionStatus.textContent = error.message;
+      }
+    }
+    renderSessionProfile() {
+      const { host, sessions } = this.sessionPicker || {};
+      const selected = sessions?.find((item) => item.sessionId === this.sessionSelect.value);
+      const inherit = node('option', '按仓库绑定');
+      inherit.value = '';
+      this.sessionProfile.replaceChildren(inherit);
+      const profiles = new Set(['default', ...(host?.azureAuth?.profiles || []).map((item) => item.profileId), selected?.azureProfileId]);
+      for (const id of profiles) {
+        if (!PROFILE.test(id || '')) continue;
+        const option = node('option', id === 'default' ? 'default（原生，只读）' : id);
+        option.value = id;
+        this.sessionProfile.append(option);
+      }
+      this.sessionProfile.value = selected?.azureProfileId || '';
+      this.sessionSubscription.value = selected?.azureSubscriptionId || '';
+      this.sessionSelect.disabled = this.sessionProfile.disabled = this.sessionSave.disabled = !selected;
+      this.sessionSubscription.disabled = !this.sessionProfile.value;
     }
     buildDialog() {
       this.dialog = node('dialog', '', 'azure-auth-dialog');
@@ -167,18 +271,20 @@
       document.body.append(this.dialog);
       this.clearCode();
     }
-    async load() {
+    async load({ hostsOnly = false } = {}) {
       if (!this.isOwner()) { this.destroy(); return; }
       const generation = this.generation, sequence = this.loadSequence = (this.loadSequence || 0) + 1;
       this.root.classList.remove('hidden');
       try {
         const data = await this.api('/api/azure/config', { cache: 'no-store', timeoutMs: 12000 });
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
-        this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
         this.renderHosts();
-        this.renderBindings();
-        this.error.textContent = '';
+        if (!hostsOnly) {
+          this.bindings = data.bindings || {};
+          this.renderBindings();
+          this.error.textContent = '';
+        }
       } catch (error) { if (generation === this.generation) this.error.textContent = error.message; }
     }
     renderHosts() {
@@ -196,8 +302,9 @@
         const actions = node('div', '', 'azure-actions');
         const login = button('登录新档位', () => this.openLogin(host.hostId, 'personal'));
         const refresh = button('刷新探测', () => this.begin(host.hostId, 'default', 'refresh'));
-        login.disabled = refresh.disabled = !host.online;
-        actions.append(login, refresh);
+        const sessionProfiles = button('会话档位', () => this.openSessionProfiles(host));
+        login.disabled = refresh.disabled = sessionProfiles.disabled = !host.online;
+        actions.append(login, refresh, sessionProfiles);
         card.append(actions);
         for (const profile of auth?.profiles || []) {
           const item = node('div', '', 'azure-profile'), controls = node('div', '', 'azure-actions');
@@ -237,6 +344,25 @@
         }
         this.hostList.append(card);
       }
+    }
+    watchSiblingRefresh(hostId) {
+      const group = this.hosts.find((host) => host.hostId === hostId)?.machineGroupId;
+      if (!group) return;
+      const previous = new Map(this.hosts.filter((host) => host.hostId !== hostId && host.online && host.machineGroupId === group)
+        .map((host) => [host.hostId, host.azureAuth?.checkedAt]));
+      if (!previous.size) return;
+      clearTimeout(this.siblingTimer);
+      const generation = this.generation;
+      const deadline = Date.now() + 12000;
+      const poll = async () => {
+        if (generation !== this.generation || !this.isOwner() || !this.root.getClientRects().length) return;
+        await this.load({ hostsOnly: true });
+        if (generation === this.generation && Date.now() < deadline && this.hosts.some((host) => previous.has(host.hostId)
+          && host.online && host.azureAuth?.checkedAt === previous.get(host.hostId))) {
+          this.siblingTimer = setTimeout(poll, 1500);
+        }
+      };
+      this.siblingTimer = setTimeout(poll, 1000);
     }
     renderBindings() {
       this.bindingList.textContent = '';
@@ -406,6 +532,7 @@
           this.cancelButton.hidden = true;
           this.notice.textContent = '';
           this.status.textContent = [STATUS[state.status], state.error].filter(Boolean).join(' · ');
+          if (state.status === 'succeeded' && active.action !== 'refresh') this.watchSiblingRefresh(active.hostId);
           await this.load();
           if (this.isCurrent(active) && state.status === 'succeeded' && state.profile?.profileId === active.profileId) {
             const host = this.hosts.find((item) => item.hostId === active.hostId);
@@ -504,6 +631,7 @@
       this.generation++;
       clearTimeout(this.timer);
       clearTimeout(this.deadlineTimer);
+      clearTimeout(this.siblingTimer);
       this.active = null;
       this.resumeButton.hidden = true;
       this.bindings = {};
@@ -515,6 +643,8 @@
       this.hostId = null;
       this.bindingForm.reset();
       this.form.reset();
+      this.sessionPicker = null;
+      this.sessionDialog.close();
       this.root.classList.add('hidden');
       this.dialog.close();
     }

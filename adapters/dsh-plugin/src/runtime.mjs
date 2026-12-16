@@ -7,6 +7,7 @@ import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.m
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
+import { installAzureShellScope } from './azureShell.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
@@ -469,6 +470,7 @@ function parseModelSelection(requestedModel, fallbackSelection, requestedReasoni
 }
 
 export function createCordisRunner(ctx) {
+  const azureShell = installAzureShellScope(ctx);
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const registeredHubTools = new Map();
@@ -780,6 +782,7 @@ export function createCordisRunner(ctx) {
       const askTurns = [...activeAsks];
       if (typeof unsubDisposed === 'function') unsubDisposed();
       releaseCopilotSchemaHook?.();
+      azureShell?.dispose();
       const pending = Array.from(handles.values());
       handles.clear();
       activeByDshSession.clear();
@@ -847,7 +850,8 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
+    azureEnvironmentScoped: Boolean(azureShell),
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, azureConfigDir, azureSubscriptionId, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -882,7 +886,8 @@ export function createCordisRunner(ctx) {
       const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
-      const trackPrompt = Boolean(interactiveWrap || boundTools.length);
+      const scopeAzureShell = Boolean(azureConfigDir && azureShell && !restricted && executionMode !== 'no_tools');
+      const trackPrompt = Boolean(interactiveWrap || boundTools.length || scopeAzureShell);
       let askHandle;
       let cleanup;
       const disposeAsk = () => {
@@ -995,6 +1000,11 @@ export function createCordisRunner(ctx) {
           }
         } else if (interactiveWrap && typeof scopedTools?.guard === 'function') {
           toolDisposers.push(scopedTools.guard(denyWrap));
+        }
+        if (scopeAzureShell) {
+          toolDisposers.push(ctx.on('tools/execute', (exec, next) =>
+            isOwnTool(exec) && ownNativeTurn === openNativeTurn && ['bash', 'pwsh'].includes(exec.name)
+              ? azureShell.run(azureConfigDir, azureSubscriptionId, next) : next()));
         }
 
         let turnError = null;

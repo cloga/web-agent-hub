@@ -908,7 +908,7 @@ test('only merge evidence for the current delivery head can settle a completed a
   assert.equal((await evaluate(after)).state, 'ready');
 });
 
-test('dequeue skips pushHealth=blocked preferred host and falls back via compareHostCapacity', async (t) => {
+test('dequeue falls back from a blocked host and preserves the explicit Azure target', async (t) => {
   const { store, smSession } = await createDependencyFixture(t);
   const sessionId = smSession.sessionId;
   const nowIso = new Date().toISOString();
@@ -925,6 +925,8 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
       projectRepo: 'example/project',
       title: 'Fallback Host Test',
       prompt: 'Must route to healthy fallback host',
+      azureProfileId: 'deploy',
+      azureSubscriptionId: '11111111-2222-3333-4444-555555555555',
       acceptanceCriteria: ['Route cleanly'],
       dependsOn: ['wo_pre'],
     },
@@ -951,8 +953,48 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
   const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, sessionId, queuedId, { nowMs: Date.now() });
   assert.equal(promoted.state, 'dispatched');
   assert.equal(promoted.hostId, 'worker-c');
-  assert.equal((await store.listPendingTurns('worker-c')).length, 1);
+  const pending = await store.listPendingTurns('worker-c');
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].envelope.payload.azureContext, {
+    profileId: 'deploy', subscriptionId: '11111111-2222-3333-4444-555555555555',
+  });
   assert.equal((await store.listPendingTurns('worker-a')).length, 0);
+});
+
+test('queued continuations dispatch with the source Azure binding rather than the live binding', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const subscriptionId = '11111111-2222-3333-4444-555555555555';
+  const tenantId = '11111111-2222-3333-4444-666666666666';
+  const azureContext = { profileId: 'staging', subscriptionId, tenantId };
+  await store.saveAzureConfig('owner', { bindings: { 'example/project': azureContext } });
+  const create = (extra) => sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId: roomId }, headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a', projectRepo: 'example/project', acceptanceCriteria: ['Route cleanly'],
+      prompt: 'Check deployment', ...extra,
+    },
+  }));
+  const source = await create();
+  assert.equal(source.status, 201, JSON.stringify(source.jsonBody));
+  const workOrderId = source.jsonBody.workOrder.workOrderId;
+  await store.mutateWorkOrder(roomId, workOrderId, (latest) => ({
+    patch: { status: 'failed', nodes: { 'worker-a': { ...latest.nodes['worker-a'], status: 'failed' } } },
+  }));
+  await store.createWorkOrder(roomId, { workOrderId: 'wo_pre', status: 'running',
+    configSnapshot: { projectRepo: { repo: 'example/project' } } });
+  await store.saveAzureConfig('owner', { bindings: { 'example/project': { profileId: 'prod' } } });
+  const queued = await create({ prompt: 'Continue deployment', continuationOf: { roomId, workOrderId }, dependsOn: ['wo_pre'] });
+  assert.equal(queued.jsonBody.workOrder?.status, 'queued_blocked', JSON.stringify(queued.jsonBody));
+  await store.saveAzureConfig('owner', { bindings: {} });
+  await store.mutateWorkOrder(roomId, 'wo_pre', () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+  const queuedId = queued.jsonBody.workOrder.workOrderId;
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, queuedId);
+  assert.equal(promoted.state, 'dispatched');
+  const child = await store.getWorkOrder(roomId, queuedId);
+  assert.deepEqual(child.configSnapshot.nodes['worker-a'].azureContext, azureContext);
+  const pending = await store.getPendingTurn('worker-a', child.nodes['worker-a'].turnId);
+  assert.deepEqual(pending.envelope.payload.azureContext, azureContext);
 });
 
 test('dequeue reroutes GitHub-auth warnings to a capable workspace without carrying an adapter-specific model', async (t) => {
