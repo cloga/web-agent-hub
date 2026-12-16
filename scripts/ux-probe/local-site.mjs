@@ -15,7 +15,7 @@ const seam = `window.uxFixture = {
   renderPendingAttachments, renderReplyQuoteBanner, loadSessions, selectSession, openSessionRenameModal
 }; showLogin(false);`;
 
-export async function serveLocalSite() {
+export async function serveLocalSite({ bootstrap = false } = {}) {
   const app = await fs.readFile(path.join(root, 'app.js'), 'utf8');
   assert.ok(app.includes(boot), 'Local fixture bootstrap seam changed; update the probe.');
   const unexpected = [];
@@ -33,7 +33,7 @@ export async function serveLocalSite() {
         '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
       res.setHeader('Content-Type', types[path.extname(file)] || 'application/octet-stream');
       res.setHeader('Cache-Control', 'no-store');
-      const content = name === 'app.js' ? app.replaceAll(boot, seam) : await fs.readFile(file);
+      const content = name === 'app.js' ? (bootstrap ? app : app.replaceAll(boot, seam)) : await fs.readFile(file);
       res.end(content);
     } catch (error) {
       unexpected.push(`${req.url}: ${error.code || error.message}`);

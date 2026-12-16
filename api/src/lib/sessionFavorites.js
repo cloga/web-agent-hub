@@ -19,6 +19,7 @@ function parseFavoriteKey(key) {
 
 function isMachineSession(session) {
   return session && session.kind !== 'room' && !session.isSuperMaster
+    && !(session.workOrderId && session.workOrderRoomId)
     && !session.hidden && !session.archivedAt && !session.supersededBy
     && !['super_master_lead_triage', 'super_master_verifier'].includes(session.sessionRole);
 }

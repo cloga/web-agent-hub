@@ -296,3 +296,105 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.deepEqual(site.unexpected, []);
   });
 }
+
+for (const [width, height, touch] of [[1280, 800, false], [360, 800, true]]) {
+  test(`real browser: work-order execution navigation is read-only at ${width}px`, { timeout: 60000 }, async t => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch, locale: 'zh-CN', reducedMotion: 'reduce' });
+    page.setDefaultTimeout(8000);
+    const workOrderId = 'order';
+    const updatedAt = new Date().toISOString();
+    const base = { hostId: 'worker', workspaceId: 'repo', updatedAt };
+    const execution = { ...base, sessionId: 'execution', title: 'Worker execution', dshSessionId: 'native-execution',
+      workOrderId, workOrderRoomId: 'sm', sourceSessionId: 'sm', sourceSessionTitle: 'Super Master' };
+    const sessions = [execution, { ...execution, sessionId: 'loose-execution', title: 'Loose execution', dshSessionId: '', workspaceId: '' },
+      { ...base, sessionId: 'chat', title: '[派单] ordinary chat' },
+      { ...base, sessionId: 'room', kind: 'room', title: 'Project Group', participants: ['worker'] },
+      { ...base, sessionId: 'sm', isSuperMaster: true, memberId: 'probe', title: 'Super Master' }];
+    const order = { workOrderId, roomId: 'sm', ownerKind: 'super_master', title: 'Dispatched work', status: 'running',
+      bucket: 'running', targetSessionId: 'execution', createdAt: updatedAt, updatedAt };
+    const assistant = (id, content) => ({ messageId: id, role: 'assistant', content, createdAt: updatedAt });
+    const history = {
+      chat: [assistant('chat-reply', 'Ordinary reply')],
+      sm: [{ messageId: 'dispatch', role: 'system', content: 'Dispatched work', createdAt: updatedAt,
+        workOrderMeta: { workOrderId, title: order.title, status: 'running' } }],
+      execution: [{ messageId: 'instruction', role: 'user', content: 'Original dispatch instructions', createdAt: updatedAt },
+        assistant('delivery', 'Full worker delivery')],
+    };
+    const sends = [];
+    let executionState = 'active';
+    let hideExecutionFromResponse = false;
+    await page.route('**/api/**', route => {
+      const { pathname } = new URL(route.request().url());
+      const method = route.request().method();
+      if (pathname === '/api/auth/me') return route.fulfill({ json: { authenticated: true, member: { memberId: 'probe', role: 'owner' } } });
+      if (pathname === '/api/hosts') return route.fulfill({ json: { hosts: [{
+        hostId: 'worker', displayName: 'Worker', adapterType: touch ? 'copilot-cli' : 'dsh', online: true,
+        workspaceTree: [{ workspaceId: 'repo', title: 'Repo', sessions: [{ sessionId: 'native-execution', title: 'Native execution', updatedAt }] }],
+      }] } });
+      if (pathname === '/api/sessions') return route.fulfill({ json: { memberId: 'probe',
+        sessions: hideExecutionFromResponse ? sessions.slice(2) : sessions, favorites: { memberId: 'probe', revision: 1, items: [] } } });
+      if (pathname === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
+      if (pathname === '/api/super-master/work-orders') return route.fulfill({ json: { workOrders: [order], hasMore: false, total: 1, offset: 0 } });
+      const [, id, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|queue)$/) || [];
+      if (id && endpoint === 'messages' && method === 'GET') return route.fulfill({ json: {
+        session: sessions.find(session => session.sessionId === id), messages: history[id] || [],
+        ...(id === 'execution' ? { workOrderExecutionState: executionState } : {}),
+      } });
+      if (id && endpoint === 'queue' && method === 'GET') return route.fulfill({ json: { sessionId: id, queuedTurns: [], queueVersion: 1 } });
+      if (method !== 'GET' && /\/(messages|queue|turns|attachments|uploads)(\/|$)/.test(pathname)) sends.push(pathname);
+      return route.fulfill({ json: {} });
+    });
+    const showSidebar = async () => {
+      if (touch && !await page.locator('#sidebar').evaluate(el => el.classList.contains('open'))) {
+        await page.locator('#menu-btn').tap();
+      }
+    };
+    const checkReadonly = async title => {
+      const banner = page.locator('#work-order-execution-banner');
+      await banner.getByText(title, { exact: true }).waitFor();
+      await page.getByText('Original dispatch instructions', { exact: true }).waitFor();
+      await page.getByText('Full worker delivery', { exact: true }).waitFor();
+      assert.match(new URL(page.url()).search, /session=execution\b/);
+      assert.ok(await banner.getByText('仅供查看', { exact: false }).isVisible());
+      for (const id of ['prompt-input', 'send-btn', 'attach-btn', 'steer-btn', 'file-input']) {
+        assert.ok(await page.locator(`#${id}`).isDisabled(), `${id} must be disabled`);
+      }
+      assert.equal(await page.locator('#readonly-watch-banner').isVisible(), false, 'execution overrides native Desktop watch UI');
+      assert.equal(await page.locator('#locate-session-btn').isVisible(), false);
+      assert.ok(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+      await page.locator('#prompt-input').evaluate(el => {
+        el.value = 'Cannot send';
+        el.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+    };
+
+    await page.goto(site.url);
+    await page.getByText('Ordinary reply', { exact: true }).waitFor();
+    await showSidebar();
+    const sidebar = page.locator('#sidebar');
+    await sidebar.getByText('[派单] ordinary chat', { exact: true }).waitFor();
+    await sidebar.getByText('Project Group', { exact: true }).waitFor();
+    assert.equal(await sidebar.getByText(/Worker execution|Loose execution|Native execution/).count(), 0);
+    assert.ok(await page.locator('#prompt-input').isEnabled());
+    await sidebar.locator('.sm-entry-btn').click();
+    await page.getByRole('button', { name: '查看派单详情 →', exact: true }).click();
+    await page.getByRole('button', { name: '打开执行会话', exact: true }).click();
+    await checkReadonly('派单执行');
+    executionState = 'ended';
+    await checkReadonly('派单执行 · 已结束只读');
+
+    hideExecutionFromResponse = true;
+    await page.goto(`${site.url}/?session=execution`);
+    await checkReadonly('派单执行 · 已结束只读');
+    await showSidebar();
+    await sidebar.getByText('[派单] ordinary chat', { exact: true }).click();
+    await page.getByText('Ordinary reply', { exact: true }).waitFor();
+    assert.equal(await page.locator('#work-order-execution-banner').isVisible(), false);
+    assert.ok(await page.locator('#prompt-input').isEnabled());
+    assert.ok(await page.locator('#send-btn').isEnabled());
+    assert.deepEqual(sends, []);
+    assert.deepEqual(site.unexpected, []);
+  });
+}
