@@ -35,6 +35,7 @@ const MERGE_SHA = '3333333333333333333333333333333333333333';
 const ADVANCED_BASE = '4444444444444444444444444444444444444444';
 const SYNCED_HEAD = '5555555555555555555555555555555555555555';
 const PREMERGE_REPO = 'cloga/web-agent-hub';
+const POLICY_PATH = 'config/human-approval-paths.json';
 const REVIEW_BASE = { repo: PREMERGE_REPO, prNumber: 145, ref: 'main', sha: SHA_B, mergeBaseSha: SHA_B };
 
 function openReviewedPull() {
@@ -151,6 +152,7 @@ function makeUnifiedOrder(overrides = {}) {
 function githubVerification(headSha = SHA_A, status = 'passed') {
   return {
     repo: 'cloga/web-agent-hub', prNumber: 145, headSha, status, runId: 123,
+    approvalPolicy: { status: 'verified', matchedPaths: [] },
     checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha, status: 'completed', conclusion: 'success' })),
   };
 }
@@ -697,6 +699,7 @@ test('GitHub base drift proof fails closed on rename overlap and incomplete comp
   });
   for (const [label, args, expected] of [
     ['case-folded rename origin', { baseFiles: [{ filename: 'docs/moved.js', previous_filename: 'API/pr.js', status: 'renamed' }] }, 'overlap'],
+    ['policy change outside the PR diff', { baseFiles: [{ filename: POLICY_PATH, status: 'modified' }] }, 'overlap'],
     ['live base advanced during proof', { refSha: MERGE_SHA }, 'unavailable'],
     ['pagination', { compareLink: '<https://api.github.com/next>; rel="next"' }, 'unavailable'],
     ['GitHub compare file cap', { baseFiles: Array.from({ length: 300 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'added' })) }, 'unavailable'],
@@ -1082,7 +1085,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       let ciGreen = outage;
       let unavailable = outage;
       const pull = { ...f.open, head: { sha: SYNCED_HEAD },
-        base: { ...f.open.base, ref: scenario === 'retarget' ? 'release' : 'main' } };
+        base: { ...f.open.base, sha: ADVANCED_BASE, ref: scenario === 'retarget' ? 'release' : 'main' } };
       f.observe = (_options, url) => {
         const path = new URL(url).pathname;
         if (unavailable && (
@@ -1101,6 +1104,13 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
             name, head_sha: SYNCED_HEAD, status, conclusion, app: { id: 15368 },
           }));
           return Response.json({ total_count: check_runs.length, check_runs });
+        }
+        if (path.endsWith(`/contents/${POLICY_PATH}`)) {
+          const content = Buffer.from(JSON.stringify(require('../../config/human-approval-paths.json'))).toString('base64');
+          return Response.json({ path: POLICY_PATH, type: 'file', encoding: 'base64', content });
+        }
+        if (path.endsWith(`/compare/${ADVANCED_BASE}...${SYNCED_HEAD}`)) {
+          return Response.json({ merge_base_commit: { sha: ADVANCED_BASE }, files: [{ filename: 'api/pr.js', status: 'modified' }] });
         }
         const sha = path.split('/').at(-1);
         if (path.includes('/git/commits/')) {

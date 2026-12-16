@@ -421,6 +421,8 @@ function buildDecisionBrief(order) {
     manual_review: ['需要人工复核', '任务在现有自动恢复范围内未能完成，需要人工复核。', '系统无法在当前授权和恢复限制内继续，需要你确认下一步。', '请查看完整详情，再说明继续执行所需的调整。', 'reject_rework'],
   };
   const [badgeLabel, happened, whyNeedYou, whatToDo, recommendedAction] = templates[decisionKind];
+  const trigger = decisionKind === 'approval_or_choice' ? order.approvalTrigger : null;
+  const paths = trigger?.matchedPaths?.slice(0, 8);
   const timeoutMs = Number(order.timeoutMs || order.configSnapshot?.timeoutMs);
   const duration = Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 7 * DAY_MS
     ? `本次执行的等待上限为 ${Math.ceil(timeoutMs / 1000)} 秒。` : '';
@@ -434,7 +436,10 @@ function buildDecisionBrief(order) {
     whatHappened: (reworkBlocked && decisionKind === 'timeout_retry'
       ? '自动返工无法启动，执行已中断，已有交付仍需重新核对。' : happened)
       + (decisionKind === 'timeout_retry' ? duration : '') + (safeName ? `执行节点为「${name}」。` : ''),
-    whyNeedYou, whatToDo, recommendedAction,
+    whyNeedYou: trigger?.reason
+      ? `${trigger.reason}${paths?.length ? ` ${paths.join(', ')}${trigger.matchedPaths.length > paths.length ? ', ...' : ''}` : ''}`
+      : whyNeedYou,
+    whatToDo, recommendedAction,
   };
 }
 

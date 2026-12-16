@@ -147,6 +147,10 @@ test('every backend decision brief is accepted intact by the browser projection'
       'host_offline_unreachable', 'self_heal_exhausted'].map((blockerCategory) => ({ escalationMeta: { blockerCategory } })),
     { status: 'completed', verificationStatus: 'escalated', verificationAttempts: 2 },
     { status: 'completed', pendingHumanApproval: true },
+    { status: 'completed', pendingHumanApproval: true, approvalTrigger: {
+      source: 'protected_path', riskTier: 'L3', matchedPaths: ['infra/deadbeef/template.yml'],
+      reason: 'PR changed one or more Opt-In protected paths.',
+    } },
     { status: 'failed', verificationStatus: 'escalated', verificationAttempts: 1, escalationMeta: { reworkFailed: true } },
   ]) {
     const decisionBrief = buildDecisionBrief(order);

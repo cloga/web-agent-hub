@@ -883,6 +883,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(record.approvalTrigger ? { approvalTrigger: record.approvalTrigger } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
       ...compactPrIdentity(record.mergeState),

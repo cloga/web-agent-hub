@@ -2913,6 +2913,7 @@ test('Red->Green #11: No fake L3 poison on continuation circuit breaker/downgrad
       passed: true, deliveryKey: '1:0', headSha: SHA_1, prReady: prReady11d,
       githubVerification: {
         status: 'passed', runId: 54321, repo: REPO, prNumber: 111, headSha: SHA_1,
+        approvalPolicy: { status: 'verified', matchedPaths: [] },
         checkRuns: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, headSha: SHA_1, status: 'completed', conclusion: 'success' })),
       },
     },

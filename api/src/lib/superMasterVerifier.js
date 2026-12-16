@@ -41,6 +41,7 @@ const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
+const { normalizeApprovalReason, resolveApproval } = require('./premergeApproval');
 
 const VERIFIER_ROLE = 'super_master_verifier';
 const MISSING_REVIEW_INPUTS_MARKER = '[CRITIC_MISSING_REQUIRED_INPUTS]';
@@ -92,6 +93,7 @@ function normalizePrReadyEvidence(workOrder) {
     headSha,
     riskTier,
     requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
+    approvalReason: normalizeApprovalReason(structured.approvalReason),
     ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
   };
 }
@@ -115,23 +117,44 @@ function hasPassingGitHubChecks(verification) {
       && check.headSha === verification.headSha && check.status === 'completed' && check.conclusion === 'success'));
 }
 
-function verifiedPremergePr(workOrder) {
+function premergeApproval(pr, githubVerification) {
+  const approvalPolicy = githubVerification?.approvalPolicy;
+  const approvalTrigger = resolveApproval(pr, approvalPolicy ?? (githubVerification?.reason
+    ? { reason: githubVerification.reason } : null));
+  return {
+    riskTier: approvalTrigger?.riskTier || pr.riskTier,
+    requiresHumanApproval: Boolean(approvalTrigger),
+    ...(approvalTrigger ? { approvalTrigger } : {}),
+    ...(!approvalTrigger && pr.requiresHumanApproval ? { ungroundedL2ApprovalCleared: true } : {}),
+  };
+}
+
+function verifiedPremergePr(workOrder, { existingDispatch = false } = {}) {
   const precheck = workOrder.verificationPrecheck;
   let candidate = boundPrCandidate(workOrder);
   const sync = precheck?.tier1BranchSync;
   if (sync && candidate && candidate.headSha === sync.originalReviewedHeadSha
-    && candidate.riskTier !== 'L3' && !candidate.requiresHumanApproval && !workOrder.verificationScopeRequiresApproval) {
+    && !precheck.prReady?.requiresHumanApproval && !workOrder.verificationScopeRequiresApproval) {
     candidate = { ...candidate, headSha: sync.headSha };
   }
   if (!precheck?.passed || precheck.inFlight
     || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
     || !samePrBinding(candidate, precheck.prReady) || !samePrBinding(candidate, precheck.githubVerification)
-    || candidate.riskTier !== precheck.prReady.riskTier
-    || candidate.requiresHumanApproval !== Boolean(precheck.prReady.requiresHumanApproval)
     || candidate.live_e2e === null || candidate.live_e2e?.track !== precheck.prReady.live_e2e?.track
     || (candidate.live_e2e?.track === 'exempt' && precheck.githubVerification.docsTestsOnly !== true)
     || !hasPassingGitHubChecks(precheck.githubVerification)) return null;
-  return precheck.prReady;
+  const approval = premergeApproval(candidate, precheck.githubVerification);
+  if (!precheck.githubVerification.approvalPolicy
+    && candidate.riskTier === precheck.prReady.riskTier
+    && candidate.requiresHumanApproval === Boolean(precheck.prReady.requiresHumanApproval)) {
+    // Let receipts settle an already-issued command without granting a new
+    // automatic merge from a pre-upgrade snapshot that never checked policy.
+    return existingDispatch ? precheck.prReady : { ...precheck.prReady, ...approval };
+  }
+  if (approval.riskTier !== precheck.prReady.riskTier
+    || approval.requiresHumanApproval !== Boolean(precheck.prReady.requiresHumanApproval)
+    || candidate.approvalReason !== (precheck.prReady.approvalReason || '')) return null;
+  return { ...precheck.prReady, ...approval };
 }
 
 function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
@@ -450,8 +473,8 @@ function runStage1DeterministicPrecheck(workOrder, {
         prUrlValid: prReady.prUrlValid,
         repo: prReady.repo,
         headSha: prReady.headSha,
-        riskTier: prReady.riskTier,
-        requiresHumanApproval: prReady.requiresHumanApproval,
+        ...premergeApproval(prReady, verifiedGitHub),
+        ...(prReady.approvalReason ? { approvalReason: prReady.approvalReason } : {}),
         requiredChecks: PREMERGE_REQUIRED_CHECKS,
       },
     } : {}),
@@ -903,6 +926,7 @@ function resetHumanDecisionState() {
     humanAckAt: '', humanAckNote: '', humanResolvedAt: '', resolutionNote: '',
     humanApprovedAt: '', approvedHeadSha: '', approvalNote: '', headSha: '',
     pendingHumanApproval: false, pendingApproval: false, escalationTier: '', triageState: '', triageReason: '',
+    approvalTrigger: null, ungroundedL2ApprovalCleared: false,
     verifierInfraExhausted: false, autonomyBreakerReason: '',
   };
 }
@@ -1025,7 +1049,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
-  const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
+  const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo)
+    .verifyPremerge({ ...candidate, verifyApprovalPolicy: true }) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution
     ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
   const githubOperationVerification = operationCandidate
@@ -1086,6 +1111,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? boundOperationCandidate(latest, structuredDeliveryEvidence(latest)) : null;
     if (deliveryKey !== observedDeliveryKey || latest.verificationRunId !== workOrder.verificationRunId
       || ((candidate || currentCandidate) && !samePrBinding(candidate, currentCandidate))
+      || (candidate && (candidate.riskTier !== currentCandidate.riskTier
+        || candidate.requiresHumanApproval !== currentCandidate.requiresHumanApproval
+        || candidate.approvalReason !== currentCandidate.approvalReason))
       || ((operationCandidate || currentOperation) && !sameOperationBinding(operationCandidate, currentOperation))) {
       return { abort: true };
     }
@@ -1186,6 +1214,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
               verifiedAt: now,
               ...resetHumanDecisionState(),
               headSha: precheck.headSha,
+              ...(precheck.prReady?.approvalTrigger ? { approvalTrigger: precheck.prReady.approvalTrigger } : {}),
               hostRestartRecovery: { count: restartCount + 1, maxCount: maxRestarts, lastAt: now, lastDeliveryKey: deliveryKey },
               verificationStatus: 'rejected',
               verificationAlertPending: false,
@@ -1604,7 +1633,7 @@ function currentIsolatedPass(order, headSha, { requireBase = true } = {}) {
 function hasCurrentMergeBinding(order) {
   if (!hasPendingMergeReceipt(order)) return false;
   const merge = order.mergeState;
-  const pr = verifiedPremergePr(order);
+  const pr = verifiedPremergePr(order, { existingDispatch: true });
   if (!samePrBinding(merge, pr) || merge.prUrl !== pr.prUrl || merge.riskTier !== pr.riskTier
     || !merge.hostId || merge.reviewerVerified !== true || merge.reviewedHeadSha !== pr.headSha
     || (merge.expectedBaseSha && merge.expectedBaseSha !== order.verificationPrecheck.reviewBase?.sha)
@@ -2132,8 +2161,8 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
     code = observed.status === 'unavailable' ? 'unavailable' : 'BRANCH_UPDATE_BINDING_CHANGED';
     if (observed.status === 'confirmed' && samePrTarget(observed.base, reviewBase)) {
       ci = await reader.verifyPremerge({ prNumber: merge.prNumber, headSha: update.headSha,
-        live_e2e: pr.live_e2e, awaitingBranchUpdateCi: true });
-      if (ci.status === 'passed' && samePrTarget(ci.base, observed.base)) {
+        live_e2e: pr.live_e2e, awaitingBranchUpdateCi: true, verifyApprovalPolicy: true });
+      if (ci.status === 'passed' && !premergeApproval(pr, ci).requiresHumanApproval && samePrTarget(ci.base, observed.base)) {
         const checkDrift = (oldBaseSha) => reader.checkBaseDriftZeroOverlap({
           oldBaseSha, newBaseSha: observed.base.sha,
           prNumber: pr.prNumber, baseRef: observed.base.ref, headSha: update.headSha, reviewedHeadSha: pr.headSha,

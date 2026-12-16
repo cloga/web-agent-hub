@@ -73,9 +73,11 @@
               : category === 'self_heal_exhausted' ? 'manual_review'
                 : ['failed', 'blocked', 'timed_out', 'error'].includes(order.status) ? 'timeout_retry' : 'manual_review';
     const provided = order.decisionBrief;
+    const hasApprovalTrigger = provided?.decisionKind === 'approval_or_choice' && Boolean(order.approvalTrigger?.reason);
     if (provided && BRIEFS[provided.decisionKind]
       && ['badgeLabel', 'whatHappened', 'whyNeedYou', 'whatToDo', 'recommendedAction'].every((field) => (
-        typeof provided[field] === 'string' && provided[field].trim() && !MACHINE_TEXT.test(provided[field])
+        typeof provided[field] === 'string' && provided[field].trim()
+        && ((field === 'whyNeedYou' && hasApprovalTrigger) || !MACHINE_TEXT.test(provided[field]))
       ))) return provided;
     let [badgeLabel, whatHappened, whyNeedYou, whatToDo, action] = BRIEFS[kind];
     if (kind === 'timeout_retry' && /timed?\s*out|timeout|超时|2400s/i.test(`${order.status} ${order.error || ''}`)) {

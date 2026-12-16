@@ -16,6 +16,7 @@ const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
 const REPO_SLUG_RE = /^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/i;
 const REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
+const MAX_APPROVAL_REASON = 500;
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED', 'EXPECTED']);
 const BLOCKED_MERGE_STATES = new Set(['DIRTY', 'BEHIND', 'BLOCKED', 'DRAFT']);
@@ -41,7 +42,14 @@ export function createPrReadyTool(binding) {
       items: { type: 'string', minLength: 1, maxLength: 128 },
       description: 'Names of checks observed completed/success on this exact head, including all required checks.',
     },
-    requiresHumanApproval: { type: 'boolean' },
+    requiresHumanApproval: {
+      type: 'boolean',
+      description: 'Set false for ordinary autopilot L1/L2 PRs with no protected paths or rules. Set true only for a concrete human boundary and include approvalReason.',
+    },
+    approvalReason: {
+      type: 'string', minLength: 1, maxLength: MAX_APPROVAL_REASON,
+      description: 'Required when requiresHumanApproval is true. Name the specific protected path, policy guard, or human-only action and affected resource or decision. A concise concrete reason is enough; a /spec or L2 label is not. Do not include credentials.',
+    },
   };
   return {
     name: 'submit_pr_ready',
@@ -53,7 +61,7 @@ export function createPrReadyTool(binding) {
       if (!args || typeof args !== 'object' || Array.isArray(args)) {
         return { ok: false, code: 'INVALID_PR_READY', error: 'A PR candidate object is required.' };
       }
-      const { prNumber, riskTier, passedChecks, requiresHumanApproval } = args;
+      const { prNumber, riskTier, passedChecks, requiresHumanApproval, approvalReason } = args;
       const headSha = typeof args.headSha === 'string' && normalizeFullSha(args.headSha);
       if (Object.keys(args).some((name) => !Object.hasOwn(properties, name))
         || !Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !RISK_TIERS.has(riskTier)
@@ -64,10 +72,16 @@ export function createPrReadyTool(binding) {
         || new Set(passedChecks.map((name) => name.trim().toLowerCase())).size !== passedChecks.length) {
         return { ok: false, code: 'INVALID_PR_READY', error: 'Provide the bound PR number, full head SHA, risk tier and distinct successful check names.' };
       }
+      if ((approvalReason !== undefined && (typeof approvalReason !== 'string' || !approvalReason.trim()
+        || [...approvalReason].length > MAX_APPROVAL_REASON)) || (requiresHumanApproval === true && !approvalReason)) {
+        return { ok: false, code: 'INVALID_PR_READY', error: 'An explicit human approval claim requires a concrete approvalReason (1-500 characters).' };
+      }
       const requiredChecks = passedChecks.map((name) => name.trim()).sort();
       const next = {
         state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier,
-        ...(requiresHumanApproval || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
+        ...(riskTier === 'L3' ? { requiresHumanApproval: true }
+          : requiresHumanApproval !== undefined ? { requiresHumanApproval } : {}),
+        ...(approvalReason ? { approvalReason: approvalReason.trim() } : {}),
         requiredChecks,
         checkRuns: requiredChecks.map((name) => ({ name, headSha, status: 'completed', conclusion: 'success' })),
       };

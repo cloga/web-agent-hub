@@ -69,6 +69,7 @@ const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
+const { normalizeApprovalReason } = require('./premergeApproval');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage } = require('./leadTriage');
@@ -1275,11 +1276,21 @@ function createSuperMasterVerificationHandlers({
           error: 'The current delivery has no verified GitHub PR and CI evidence.',
         } } };
       }
+      let approvalGuardReason = '';
+      if (prReady && latest.verificationScopeRequiresApproval) {
+        approvalGuardReason = 'The PR or its target branch changed from the previously reviewed scope.';
+      } else if (prReady && hasActiveL3Boundary(latest, latest.blockedAsWork, lineageCheck.root)) {
+        const meta = latest.escalationMeta || lineageCheck.root?.escalationMeta;
+        approvalGuardReason = normalizeApprovalReason(meta?.whyNotSelfHealable)
+          || `The work-order ledger has an active human approval boundary${meta?.blockerCategory ? ` (${meta.blockerCategory})` : ''}.`;
+      }
+      const verifiedApprovalTrigger = prReady?.approvalTrigger;
+      const approvalTrigger = prReady && approvalGuardReason
+        && !['protected_path', 'risk_tier_l3'].includes(verifiedApprovalTrigger?.source)
+        ? { source: 'policy_guard', riskTier: prReady.riskTier, matchedPaths: [], reason: approvalGuardReason }
+        : verifiedApprovalTrigger;
       const unifiedNeedsL3Approval = Boolean(
-        unifiedOrder && rawVerdict === 'verified' && prReady
-        && (prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true
-          || latest.verificationScopeRequiresApproval === true
-          || hasActiveL3Boundary(latest, latest.blockedAsWork, lineageCheck.root))
+        rawVerdict === 'verified' && approvalTrigger
         && !(latest.humanApprovedAt && normalizeFullSha(latest.approvedHeadSha) === reviewedSha && reviewedSha),
       );
       const actorAdapterType = actor.hostId ? (nodeMap.get(actor.hostId)?.adapterType || '') : '';
@@ -1565,6 +1576,8 @@ function createSuperMasterVerificationHandlers({
             ...(mergedPrecheck ? { verificationPrecheck: mergedPrecheck } : {}),
           }) } : {}),
           ...(unifiedMergeState ? { mergeState: unifiedMergeState } : {}),
+          ...(unifiedMergeState ? { approvalTrigger: approvalTrigger || null,
+            ungroundedL2ApprovalCleared: !approvalTrigger && prReady.ungroundedL2ApprovalCleared === true } : {}),
           ...(finalPivot ? { boundedPivot: finalPivot } : {}),
           ...(actor.verifierSession && finalVerdict === 'rejected' ? {
             verificationReworkPending: true, verificationReworkRunId: latest.verificationRunId,
