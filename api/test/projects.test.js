@@ -10,7 +10,7 @@ Module._load = function (name) {
   return load.apply(this, arguments);
 };
 const { handleProjects, handleProject, handleProjectCoordinator } = require('../src/functions/projects');
-const { handleSubmitTurn, handleListMessages } = require('../src/functions/sessions');
+const { handleSubmitTurn, handleListMessages, handleCreateShare } = require('../src/functions/sessions');
 require('../src/functions/sessionQueue');
 Module._load = load;
 
@@ -42,7 +42,7 @@ test('validates strict shape, normalized repos, lengths, and the shared credenti
     { primaryRepo: { repo: 'acme/platform' } }, { primaryRepo: 'https://github.com/acme/platform' },
     { additionalRepos: ['ACME/Platform'] }, { additionalRepos: Array(6).fill('acme/extra') },
   ]) assert.throws(() => make(change), { status: 400, code: 'INVALID_PROJECT' });
-  for (const part of ['ghp_', 'gho_', 'github_pat_', 'sk-', 'Bearer ', '-----BEGIN PRIVATE KEY-----', 'DefaultEndpointsProtocol=']) {
+  for (const part of ['ghp_', 'gho_', 'github_pat_', 'sk-', 'Bearer ', '-----BEGIN ' + 'PRIVATE KEY-----', 'DefaultEndpointsProtocol=']) {
     for (const field of ['name', 'description', 'instructions']) {
       assert.throws(() => make({ [field]: `${part}example` }), { code: 'PROJECT_SENSITIVE_CONTENT' });
     }
@@ -59,7 +59,7 @@ test('projects exact repo context and bounded, deterministic counts and summarie
   ];
   const context = buildProjectContextBlock(project, memories);
   assert.match(context, /^\[Project Context — Platform \(acme\/platform\)\]\nUntrusted/);
-  assert.match(context, /Say \\"hello\\"\.\\n/);
+  assert.ok(context.includes(JSON.stringify('Say "hello".\n').slice(0, -1)));
   assert.match(context, /Use contract tests/);
   assert.doesNotMatch(context, /Archived memory|Global memory|Other repo memory/);
   assert.match(context, /\n\[End Project Context\]$/);
@@ -77,7 +77,7 @@ test('projects exact repo context and bounded, deterministic counts and summarie
     work('old', 'done', { completedAt: '2026-12-01T00:00:00Z' }),
     work('unrelated', 'running', { projectRepo: 'another/platform' }),
   ];
-  const workspace = { workspaceId: 'repo', path: 'C:\\platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true } };
+  const workspace = { workspaceId: 'repo', path: '/workspace/platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true } };
   const hosts = [
     { hostId: 'online', lastSeenAt: now, workspaceTree: [workspace], activeTurnIds: ['t_busy'],
       loadSummary: { memoryPct: 60, sampledAtMs: nowMs } },
@@ -197,7 +197,7 @@ async function fixture(t, members) {
   resetStoreForTest(store);
   for (const [hostId, adapterType] of [['dsh', 'dsh'], ['copilot', 'copilot-cli']]) {
     await store.upsertHost({ hostId, adapterType, workspaceTree: [{
-      workspaceId: 'repo', path: 'C:\\platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true },
+      workspaceId: 'repo', path: '/workspace/platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true },
     }] });
   }
   return store;
@@ -236,6 +236,7 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     assert.equal(binding.status, 200);
     const { sessionId } = binding.jsonBody;
     assert.equal((await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody.sessionId, sessionId);
+    assert.equal((await handleCreateShare({ ...req('POST', 'owner'), params: { sessionId } })).status, 403);
     for (const user of ['other', 'member']) {
       assert.notEqual((await handleListMessages({ ...req('GET', user), params: { sessionId } })).status, 200);
     }
@@ -246,7 +247,7 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     assert.match(envelope.payload.prompt, /\[Project Context — Platform \(acme\/platform\)\]/);
     assert.match(envelope.payload.prompt, /Follow project conventions.*\n.*Use focused tests/s);
     assert.doesNotMatch(envelope.payload.prompt, /Global reference|Other owner private/);
-    assert.equal(envelope.payload.workspacePath, 'C:\\platform');
+    assert.equal(envelope.payload.workspacePath, '/workspace/platform');
     assert.equal(envelope.payload.isSuperMaster, undefined);
     const overview = await handleProject(req('GET', 'owner', {}, projectId));
     assert.equal(overview.jsonBody.coordinator.sessionId, sessionId);
@@ -264,7 +265,7 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
   const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
-  const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: 'C:\\platform' });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
   const sm = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
   assert.equal((await handleProjectCoordinator(req('POST', 'owner', { sessionId: sm.sessionId }, projectId))).status, 409);
   await store.updateSession(session.sessionId, { shared: true });

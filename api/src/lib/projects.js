@@ -133,11 +133,26 @@ function matchesCoordinator(project, session) {
     && normalizeRepo(session.projectRepo) === project.primaryRepo);
 }
 
-async function loadProjectContextForTurn(store, session, member) {
-  if (session.sessionRole !== PROJECT_COORDINATOR_ROLE || session.memberId !== member.memberId) return '';
+function isProjectCoordinator(session) {
+  return session.sessionRole === PROJECT_COORDINATOR_ROLE;
+}
+
+async function withProjectContext(store, session, member, prompt) {
+  if (!isProjectCoordinator(session) || session.memberId !== member.memberId) return prompt;
   const project = await store.getProject(member.memberId, session.projectId);
-  if (!project || project.archived || !matchesCoordinator(project, session)) return '';
-  return buildProjectContextBlock(project, await store.listSuperMasterMemory(member.memberId));
+  if (!project || project.archived || !matchesCoordinator(project, session)) return prompt;
+  const context = buildProjectContextBlock(project, await store.listSuperMasterMemory(member.memberId));
+  return `${context}\n\n${prompt}`;
+}
+
+async function enableShareIfNotCoordinator(store, sessionId) {
+  const share = await store.mutateSession(sessionId, (current) => {
+    if (isProjectCoordinator(current)) return { abort: true, result: 'private' };
+    return current.shared === true ? { abort: true } : { patch: { shared: true } };
+  });
+  if (!share.session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (share.result === 'private') return { status: 403, jsonBody: { error: 'Project coordinator sessions are private.' } };
+  return null;
 }
 
 function matchingProjectWorkspaces(host, repo) {
@@ -232,6 +247,7 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 
 module.exports = {
   applyProjectInput, buildProjectContextBlock, buildProjectOverview,
-  isProjectWorkOrder, loadProjectContextForTurn, matchesCoordinator, normalizeRepo, optionalResourceId,
+  enableShareIfNotCoordinator, isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   projectError, projectWorkspace, matchingProjectWorkspaces, validateFields, validateProjectId,
+  withProjectContext,
 };
