@@ -59,7 +59,7 @@ const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
 const TRUSTED_INTERACTIVE_START = Symbol('trusted-interactive-start');
 const MAX_DEFERRED_DRAINING_STEERS = 64;
 const DEFERRED_DRAINING_STEER_TTL_MS = 5 * 60 * 1000;
-const DEFERRED_DRAINING_STEER_GRACE_MS = 2000;
+const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 const NON_FILE_CHAT_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
 
 function summarizeToolLabel(label) {
@@ -325,6 +325,7 @@ export class WebAgentHubBridge {
     this.reconnectTimer = null;
     this._heartbeatInFlight = false;
     this._pullPendingInFlight = false;
+    this._pullPendingAgain = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
     this._prestartQueuePressure = new Map();
     this._lastWorkspaceTree = null;
@@ -1082,6 +1083,7 @@ export class WebAgentHubBridge {
         this._ensureExternalLockPoll();
       } else {
         this._drainQueuesForSession(sid);
+        this._maybeRecoverDeferredSteersForSession(sid);
       }
     }
   }
@@ -1097,12 +1099,40 @@ export class WebAgentHubBridge {
     this._lockWaitingSessions.delete(sid);
     if (!this.externalDrainingSessions.delete(sid)) return;
     this._drainQueuesForSession(sid);
+    this._maybeRecoverDeferredSteersForSession(sid);
+  }
+
+  _maybeRecoverDeferredSteersForSession(sessionId) {
+    const sid = String(sessionId || '');
+    if (!sid || this.stopped || this.draining) return;
     for (const entry of this._deferredDrainingSteers.values()) {
       if (entry?.env?.sessionId === sid) {
-        this.pullPendingTurns().catch(() => {});
+        if (this._pullPendingInFlight) {
+          this._pullPendingAgain = true;
+        } else {
+          this.pullPendingTurns().catch(() => {});
+        }
         break;
       }
     }
+  }
+
+  _removeQueuedTurnById(turnId, sessionId = '') {
+    const tid = String(turnId || '');
+    const sid = String(sessionId || '');
+    if (!tid) return false;
+    let removedAny = false;
+    for (const [queueKey, q] of this.sessionQueues) {
+      if (!Array.isArray(q) || q.length === 0) continue;
+      const idx = q.findIndex((item) => item && item.turnId === tid && (!sid || item.sessionId === sid));
+      if (idx >= 0) {
+        q.splice(idx, 1);
+        if (q.length === 0) this.sessionQueues.delete(queueKey);
+        removedAny = true;
+      }
+    }
+    if (removedAny) this._notifyActiveSessions();
+    return removedAny;
   }
 
   _drainQueuesForSession(sessionId) {
@@ -1782,6 +1812,10 @@ export class WebAgentHubBridge {
       return recovered;
     } finally {
       this._pullPendingInFlight = false;
+      if (this._pullPendingAgain && !this.stopped && !this.draining) {
+        this._pullPendingAgain = false;
+        this.pullPendingTurns().catch(() => {});
+      }
     }
   }
 
@@ -2335,11 +2369,8 @@ export class WebAgentHubBridge {
     if (env.type === 'turn.start') {
       if (this.shuttingDown) return;
       if (!fromHub || env.hostId !== this.hostId) {
-        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId || env.payload?.restartReplayEligible) return;
-        // Ordinary 1:1 direct chats arrive on host:<hostId> group frames (browsers have no host-group send role).
-        if (env.hostId === this.hostId && isDirectInteractiveChat(env.payload)) {
-          env = { ...env, [TRUSTED_INTERACTIVE_START]: true };
-        }
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId
+          || env.payload?.restartReplayEligible || env.payload?.foregroundInteractive) return;
       } else {
         const trustedSuperMaster = isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload);
         const trustedInteractive = isForegroundInteractiveTurn(env.payload);
@@ -2424,7 +2455,16 @@ export class WebAgentHubBridge {
       this._preparingTurns.set(turnId, preparing);
       this._notifyActiveSessions();
       try {
+        const preserveTrustedSuperMaster = Boolean(env[TRUSTED_SUPER_MASTER_START]);
+        const preserveTrustedInteractive = Boolean(env[TRUSTED_INTERACTIVE_START]);
         env = await this._authorizeAzureTaskContext(env);
+        if (preserveTrustedSuperMaster || preserveTrustedInteractive) {
+          env = {
+            ...env,
+            ...(preserveTrustedSuperMaster ? { [TRUSTED_SUPER_MASTER_START]: true } : {}),
+            ...(preserveTrustedInteractive ? { [TRUSTED_INTERACTIVE_START]: true } : {}),
+          };
+        }
         if (preparing.cancelled || this.stopped) return;
       } finally {
         if (this._preparingTurns.get(turnId) === preparing) {
@@ -2467,12 +2507,24 @@ export class WebAgentHubBridge {
 
     if (env.type === 'host.drain.steer_accepted') {
       const senderId = String((env.payload && env.payload.bridgeId) || '');
-      if (senderId && senderId === this._bridgeInstanceId) return;
-      if (env.hostId && env.hostId !== this.hostId) return;
+      if (!senderId || senderId === this._bridgeInstanceId) return;
+      if (env.hostId !== this.hostId) return;
       const acceptedTurnId = String((env.payload && env.payload.turnId) || '');
-      if (!this.draining && acceptedTurnId) {
+      const sid = String(env.sessionId || (env.payload && env.payload.sessionId) || '');
+      const inDrainContext = Boolean(
+        acceptedTurnId && (
+          this._deferredDrainingSteers.has(acceptedTurnId)
+          || (sid && (
+            this.externalDrainingSessions.has(sid)
+            || this._isExternallyLocked(sid)
+            || this._releasedExternalDrainingSessions.has(sid)
+          ))
+        ),
+      );
+      if (!this.draining && acceptedTurnId && inDrainContext) {
         this._deferredDrainingSteers.delete(acceptedTurnId);
         this._declinedDrainingSteerIds.delete(acceptedTurnId);
+        this._removeQueuedTurnById(acceptedTurnId, sid);
         this._markTurnSeen(acceptedTurnId);
       }
       return;
@@ -2480,10 +2532,17 @@ export class WebAgentHubBridge {
 
     if (env.type === 'host.drain.steer_declined') {
       const senderId = String((env.payload && env.payload.bridgeId) || '');
-      if (senderId && senderId === this._bridgeInstanceId) return;
-      if (env.hostId && env.hostId !== this.hostId) return;
+      if (!senderId || senderId === this._bridgeInstanceId) return;
+      if (env.hostId !== this.hostId) return;
       const declinedTurnId = String((env.payload && env.payload.turnId) || '');
-      if (!this.draining && declinedTurnId) {
+      const sid = String(env.sessionId || (env.payload && env.payload.sessionId) || '');
+      const inDrainContext = Boolean(
+        declinedTurnId && (
+          this._deferredDrainingSteers.has(declinedTurnId)
+          || (sid && (this.externalDrainingSessions.has(sid) || this._isExternallyLocked(sid)))
+        ),
+      );
+      if (!this.draining && declinedTurnId && inDrainContext) {
         await this._handleDrainingSteerDeclined(declinedTurnId);
       }
       return;
@@ -2528,6 +2587,24 @@ export class WebAgentHubBridge {
       if (active && typeof active.cancel === 'function') {
         active.cancel();
         return;
+      }
+      if (env.turnId && this._deferredDrainingSteers.has(env.turnId)) {
+        const deferred = this._deferredDrainingSteers.get(env.turnId);
+        if (!env.sessionId || deferred?.env?.sessionId === env.sessionId) {
+          this._deferredDrainingSteers.delete(env.turnId);
+          this._declinedDrainingSteerIds.delete(env.turnId);
+          this._markTurnSeen(env.turnId);
+          this._ackPendingTurn(env.turnId);
+          const cancelSid = env.sessionId || deferred?.env?.sessionId || '';
+          const cancelPid = deferred?.env?.payload?.participantId ? String(deferred.env.payload.participantId) : '';
+          if (cancelSid && !mutesFollowupEvents(deferred?.env?.payload)) {
+            this.publishToSession(cancelSid, 'turn.error', env.turnId, {
+              message: '已取消排队中的任务',
+              ...(cancelPid ? { participantId: cancelPid } : {}),
+            });
+          }
+          return;
+        }
       }
       if (env.sessionId && env.turnId) {
         for (const [queueKey, q] of this.sessionQueues) {
@@ -2718,6 +2795,11 @@ export class WebAgentHubBridge {
         );
         if (!takeoverAfterDefer) {
           // Give the draining/owning bridge one bounded chance to steer & ACK; fall back if declined or still unacked.
+          this.externalDrainingSessions.add(sid);
+          if (externallyLocked) {
+            this._lockWaitingSessions.add(sid);
+            this._ensureExternalLockPoll();
+          }
           if (turnId && !priorDeferred) {
             if (this._deferredDrainingSteers.size >= MAX_DEFERRED_DRAINING_STEERS) {
               this._deferredDrainingSteers.delete(this._deferredDrainingSteers.keys().next().value);

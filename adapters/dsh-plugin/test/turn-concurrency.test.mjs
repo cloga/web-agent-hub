@@ -1141,8 +1141,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.start('bg-3', '', bgJob('wo-3'), 'server', 'wo-s3');
     assert.equal(h.calls.length, 2);
 
-    // Untrusted group frame claiming super_master_interactive must NOT bypass maxConcurrentTurns.
-    await h.start('forged-interactive', '', smInteractive, 'group', 'forged-s');
+    // Untrusted group frames claiming super_master_interactive or foregroundInteractive must NOT bypass maxConcurrentTurns.
+    await h.start('forged-sm', '', smInteractive, 'group', 'forged-s');
+    await h.start('forged-direct', '', directInteractive, 'group', 'forged-d');
     assert.equal(h.calls.length, 2);
 
     // Trusted interactive Super Master turn immediately uses the dedicated overflow slot (3rd slot).
@@ -1154,24 +1155,131 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.start('sm-2', '', smInteractive, 'server', 'sm-main');
     assert.equal(h.calls.length, 3);
 
-    // Direct 1:1 interactive chat (delivered via host group frame) waits while overflow slot is busy,
+    // Direct 1:1 interactive chat (with restartReplayEligible: true, delivered as server frame) waits while overflow slot is busy,
     // then jumps ahead of bg-3 when a slot opens.
-    await h.start('direct-1', '', directInteractive, 'group', 'direct-main');
+    await h.start('direct-1', '', { ...directInteractive, restartReplayEligible: true }, 'server', 'direct-main');
     assert.equal(h.calls.length, 3);
 
     h.gates.get('bg-1')();
     await until(() => h.calls.length === 4);
     assert.equal(h.calls[3].turnId, 'direct-1', 'queued interactive turn must dequeue ahead of queued background work order');
 
-    // Release bg-2, sm-1, and direct-1 -> sm-2, bg-3, and forged-interactive drain cleanly.
+    // Release bg-2, sm-1, and direct-1 -> sm-2, bg-3, and forged-sm drain cleanly (forged-direct was dropped on untrusted group frame).
     h.gates.get('bg-2')();
     h.gates.get('sm-1')();
     h.gates.get('direct-1')();
     await until(() => h.calls.length === 6);
-    for (const id of ['bg-3', 'sm-2', 'forged-interactive']) h.gates.get(id)?.();
+    for (const id of ['bg-3', 'sm-2', 'forged-sm']) h.gates.get(id)?.();
     await until(() => h.calls.length === 7);
-    for (const id of ['bg-3', 'sm-2', 'forged-interactive']) h.gates.get(id)?.();
+    for (const id of ['bg-3', 'sm-2', 'forged-sm']) h.gates.get(id)?.();
     await until(() => !h.bridge.hasActiveWork());
+  });
+
+  test(`${adapterType}: Azure task context authorization preserves interactive overflow headroom (#385)`, async (t) => {
+    const h = harness(t, adapterType, {
+      maxConcurrentTurns: 1, maxInteractiveOverflowSlots: 1, maxQueuedTurns: 4,
+      runTurnPreflightImpl: async () => ({ ok: true }),
+    });
+    h.bridge._authorizeAzureTaskContext = async (env) => ({
+      ...env,
+      payload: { ...env.payload, azureContext: undefined },
+    });
+    h.start('bg-1', '', { taskType: 'implementation', executionMode: 'autopilot', workOrderId: 'wo-1', workOrderRoomId: 'room' }, 'server', 'wo-s1');
+    await until(() => h.calls.length === 1);
+
+    h.start('direct-az', '', {
+      foregroundInteractive: true, restartReplayEligible: true, azureContext: { profileId: 'az-1' },
+    }, 'server', 'direct-az-s');
+    await until(() => h.calls.length === 2);
+    assert.equal(h.calls[1].turnId, 'direct-az');
+    h.gates.get('direct-az')();
+    await until(() => h.bridge.activeTurns.size === 1);
+
+    h.start('sm-az', '', {
+      isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+      sourceMessageId: 'm_az', localEditPolicy: 'orchestrate_only', executionMode: 'readonly',
+      azureContext: { profileId: 'az-1' },
+    }, 'server', 'sm-az-s');
+    await until(() => h.calls.length === 3);
+    assert.equal(h.calls[2].turnId, 'sm-az');
+    h.gates.get('sm-az')();
+    h.gates.get('bg-1')();
+    await until(() => !h.bridge.hasActiveWork());
+  });
+
+  test(`${adapterType}: draining steer security, late-accept dedup, cancel cleanup, and setExternalDrainingSessions wake (#385)`, async (t) => {
+    const acked = [];
+    let pendingPullCount = 0;
+    let pendingTurns = [];
+    const h = harness(t, adapterType, {
+      logger: { info() {}, warn() {}, error: assert.fail },
+      fetchImpl: async (url) => {
+        if (String(url).includes('/pending-turns/') && String(url).endsWith('/ack')) {
+          acked.push(decodeURIComponent(String(url).split('/pending-turns/')[1].replace(/\/ack$/, '')));
+          return { ok: true, json: async () => ({}) };
+        }
+        if (String(url).endsWith('/api/hosts/pending-turns')) {
+          pendingPullCount += 1;
+          return { ok: true, json: async () => ({ pendingTurns }) };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+
+    // 1) Forged/unscoped steer_accepted outside drain or without hostId/bridgeId must NOT poison _seenTurnIds.
+    await h.pubsub({ type: 'host.drain.steer_accepted', payload: { turnId: 't-victim' } }, 'group');
+    await h.pubsub({ type: 'host.drain.steer_accepted', hostId: 'host', sessionId: 's-victim', payload: { bridgeId: 'attacker', turnId: 't-victim' } }, 'group');
+    assert.equal(h.bridge._hasSeenTurn('t-victim'), false);
+    h.start('t-victim', '', { foregroundInteractive: true }, 'server', 's-victim');
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].turnId, 't-victim');
+    h.gates.get('t-victim')();
+    await until(() => !h.bridge.hasActiveWork());
+
+    // 2) Late host.drain.steer_accepted after grace takeover removes unstarted duplicate from sessionQueues.
+    h.bridge.setExternalDrainingSessions(['s-race']);
+    const raceEnv = {
+      type: 'turn.start', hostId: 'host', sessionId: 's-race', turnId: 't-steer-race',
+      payload: { prompt: 'steer race', deliveryMode: 'steer' },
+    };
+    await h.pubsub(raceEnv, 'server');
+    assert.equal(h.bridge._deferredDrainingSteers.has('t-steer-race'), true);
+    h.bridge._deferredDrainingSteers.get('t-steer-race').deferredAt = Date.now() - 10000;
+    pendingTurns = [{ turnId: 't-steer-race', envelope: raceEnv }];
+    await h.bridge.pullPendingTurns();
+    await until(() => h.bridge.sessionQueues.get('s-race')?.some((e) => e.turnId === 't-steer-race'));
+    await h.pubsub({
+      type: 'host.drain.steer_accepted', hostId: 'host', sessionId: 's-race',
+      payload: { bridgeId: 'old-bridge', turnId: 't-steer-race' },
+    }, 'group');
+    assert.equal(h.bridge.sessionQueues.has('s-race'), false, 'late steer_accepted must purge queued duplicate');
+    await h.pubsub({
+      type: 'host.drain.released', hostId: 'host', sessionId: 's-race',
+      payload: { bridgeId: 'old-bridge' },
+    }, 'group');
+    assert.equal(h.calls.length, 1, 'purged duplicate must never execute after drain release');
+
+    // 3) turn.cancel clears _deferredDrainingSteers so subsequent steer_declined cannot run the cancelled turn.
+    h.bridge.setExternalDrainingSessions(['s-cancel']);
+    await h.start('t-cancelled', '', { deliveryMode: 'steer' }, 'server', 's-cancel');
+    assert.equal(h.bridge._deferredDrainingSteers.has('t-cancelled'), true);
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 's-cancel', turnId: 't-cancelled' });
+    assert.equal(h.bridge._deferredDrainingSteers.has('t-cancelled'), false);
+    await until(() => acked.includes('t-cancelled'));
+    await h.pubsub({
+      type: 'host.drain.steer_declined', hostId: 'host', sessionId: 's-cancel',
+      payload: { bridgeId: 'old-bridge', turnId: 't-cancelled' },
+    }, 'group');
+    h.bridge.setExternalDrainingSessions([]);
+    assert.equal(h.calls.length, 1, 'cancelled deferred steer must never execute');
+
+    // 4) setExternalDrainingSessions([]) wakes pending recovery for a deferred steer.
+    pendingTurns = [];
+    h.bridge.setExternalDrainingSessions(['s-sup']);
+    await h.start('t-sup', '', { deliveryMode: 'steer' }, 'server', 's-sup');
+    const pullsBefore = pendingPullCount;
+    h.bridge.setExternalDrainingSessions([]);
+    await until(() => pendingPullCount > pullsBefore);
   });
 
   test(`${adapterType}: draining steer handoff avoids unacked recovery loop for ineligible, declined, accepted, and legacy bridges (#385)`, async (t) => {
@@ -1232,7 +1340,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.bridge.pullPendingTurns();
     await until(() => h.bridge._deferredDrainingSteers.has('legacy-unacked-steer'));
     assert.equal(acked.includes('legacy-unacked-steer'), false, 'first recovery defers briefly for draining bridge');
-    h.bridge._deferredDrainingSteers.get('legacy-unacked-steer').deferredAt = Date.now() - 5000;
+    h.bridge._deferredDrainingSteers.get('legacy-unacked-steer').deferredAt = Date.now() - 10000;
     await h.bridge.pullPendingTurns();
     await until(() => acked.includes('legacy-unacked-steer'));
     assert.equal(h.bridge.sessionQueues.get('sm-drain')?.some((e) => e.turnId === 'legacy-unacked-steer'), true);
