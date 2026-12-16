@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
+import { parseComputeProfiles } from './computeCatalog.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
 
 function readWorkerPackageVersion() {
@@ -124,6 +125,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     },
     engine,
     sdkLoader,
+    computeProfiles: parseComputeProfiles(env.COPILOT_WORKER_COMPUTE_PROFILES_JSON),
     ownerOnly,
     disableBuiltinMcps,
     configDir: env.COPILOT_WORKER_CONFIG_DIR || '',
@@ -282,6 +284,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         runtimeMode: env.COPILOT_WORKER_RUNTIME_MODE === 'http-release' ? 'http-release' : 'local-checkout',
         autoUpdateEnabled: Boolean(env.COPILOT_WORKER_SUPERVISOR_MODE) && env.COPILOT_WORKER_AUTO_UPDATE !== '0',
         ...(copilotAuthController?.isSupported?.() === true ? { copilotAuthDeviceLogin: true } : {}),
+        ...(runner.computeRoutingCapable ? { copilotComputeRouting: true } : {}),
         ...(skillBudget ? { skillBudget } : {}),
         ...supervisor,
       };
@@ -330,6 +333,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const origStart = bridge.start.bind(bridge);
   let sdkWarmupStarted = false;
   bridge.start = (...args) => {
+    if (runner.computeRoutingCapable) runner.startComputeCatalog();
     if (engine === 'sdk' && (env.NODE_ENV || process.env.NODE_ENV) !== 'test' && !sdkAvailable && !sdkWarmupStarted) {
       sdkWarmupStarted = true;
       Promise.resolve().then(sdkLoader).catch((error) => {

@@ -13,7 +13,7 @@ const {
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { resolveDirectChatReasoning } = require('./chatPreferences');
+const { mergeComputeSelection, resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -160,7 +160,7 @@ function buildRecoveredQueueItem(userMsg, {
     prompt,
     attachments,
     replyTo,
-    model,
+    ...(userMsg.computeSelection ? { computeSelection: userMsg.computeSelection } : { model }),
     ...(pageContext ? { pageContext } : {}),
     ...persistedQueueExecutionOptions(userMsg),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
@@ -394,12 +394,17 @@ function createQueueService({
           throw new QueueError(400, 'Invalid execution mode.');
         }
         let reasoningEffort = '';
-        if (interactiveSuperMaster) {
+        const compute = mergeComputeSelection(body, latest.chatPreferences, latest.preferredModel);
+        if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code);
+        if (compute.selection && (latest.kind === 'room' || latest.dshSessionId || body.deliveryMode === 'steer')) {
+          throw new QueueError(409, 'Scoped compute requires a new turn in a Hub-managed Copilot conversation.', 'COPILOT_COMPUTE_CONFLICT');
+        }
+        if (interactiveSuperMaster && !compute.selection) {
           reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
           if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
             throw new QueueError(400, 'Invalid Super Master reasoning effort.');
           }
-        } else if (latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
+        } else if (!compute.selection && latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
           const hostRecord = typeof store.getHost === 'function'
             ? await store.getHost(latest.hostId).catch(() => null)
             : null;
@@ -422,7 +427,8 @@ function createQueueService({
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
+          replyTo: sanitizeQueuedReplyTo(body.replyTo),
+          ...(compute.selection ? { computeSelection: compute.selection } : { model: String(body.model || '').slice(0, 100) }),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -823,6 +829,11 @@ function createQueueService({
   }
 
   async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
+    const snapshot = await store.getSession(sessionId);
+    if (!snapshot) throw new QueueError(404, 'Session not found.');
+    const compute = mergeComputeSelection(body, snapshot.chatPreferences, snapshot.preferredModel);
+    if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code);
+    if (compute.selection) body = { ...body, computeSelection: compute.selection };
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
@@ -922,7 +933,7 @@ function createQueueService({
           }
           return response;
         }
-        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error);
+        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error, response.jsonBody.code);
         if (!envelopes.length) throw new QueueError(409, 'No host dispatch was prepared; targets may be unavailable. Queued message retained for retry.');
         prepared = await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
           createdAt: new Date().toISOString(), memberId: claim.reservation.memberId, envelopes, response,
@@ -1110,7 +1121,7 @@ function createQueueService({
           nativeReplayMessageId: source.messageId,
           sourceTurnId: source.turnId,
           ...(queuedActive.autoRetryCount ? { autoRetryCount: queuedActive.autoRetryCount } : {}),
-          ...(active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
+          ...(!source.computeSelection && active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
         },
       });
       // Retire the rejection and reserve the replay in the same CAS as the epoch rotation.
@@ -1196,7 +1207,7 @@ function createQueueService({
     const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
       && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
-    if (!siblingPaused && (isPreStartZero || restartReplay) && !requireNewPage
+    if (!siblingPaused && !originalUserMsg?.computeSelection && (isPreStartZero || restartReplay) && !requireNewPage
       && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;

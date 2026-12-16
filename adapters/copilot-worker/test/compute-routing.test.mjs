@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { classifyComputeFailure, createComputeCatalog, parseComputeProfiles } from '../src/computeCatalog.mjs';
+import { createCopilotRunner } from '../src/runner.mjs';
+
+const member = { memberId: 'owner', workspaceKey: 'owner', role: 'owner' };
+const choice = (extra = {}) => ({ account: 'auto', model: 'auto', reasoningEffort: 'auto', ...extra });
+const model = (id, efforts, multiplier, extra = {}) => ({
+  id, supportedReasoningEfforts: efforts,
+  ...(multiplier === undefined ? {} : { billing: { multiplier } }), ...extra,
+});
+const logger = { warn() {}, info() {} };
+const providerError = (statusCode, errorType) => Object.assign(new Error('synthetic runtime failure'), {
+  data: { statusCode, errorType },
+});
+
+function fixture(t, { alternateGrant = true, protocolVersion = 4, onSend, onOpen, prices } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-compute-'));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const ctx = { workspaceDir: root, computeRepo: 'org/repo', member };
+  const profiles = parseComputeProfiles(JSON.stringify(['a', 'b'].map((id) => ({
+    id, login: `account-${id}`, maxMultiplier: 2,
+    grants: [{ memberId: id === 'b' && !alternateGrant ? 'other' : 'owner', workspace: root, repo: 'org/repo',
+      allowSuperMaster: true }],
+  }))));
+  const accounts = {
+    a: { token: 'fixture-a-credential', listed: [
+      model('shared', ['low', 'medium'], 1),
+      model('a-only', ['high'], 2),
+      model('disabled', ['max'], 0, { policy: { state: 'disabled' } }),
+      model('unknown-price', ['max']),
+    ] },
+    b: { token: 'fixture-b-credential', listed: [model('shared', ['medium', 'high'], 1), model('b-only', ['xhigh'], 2)] },
+  };
+  if (prices) prices(accounts);
+  const calls = [];
+  let version = 'fixture-runtime-1';
+  let clients = 0;
+  let sessions = 0;
+  const byToken = (token) => Object.entries(accounts).find(([, a]) => a.token === token)?.[0];
+  class Client {
+    constructor(options) {
+      this.id = ++clients;
+      this.options = options;
+      this.rpc = {
+        account: {
+          getAllUsers: async () => {
+            calls.push(['accounts']);
+            return Object.entries(accounts).map(([id, { token }]) => ({
+              authInfo: { type: 'user', host: 'github.com', login: `account-${id}` }, selectionId: `selector-${id}`, token,
+            }));
+          },
+          getQuota: async (request) => {
+            calls.push(['quota', request]);
+            return { quotaSnapshots: { chat: { remainingPercentage: request.selectionId === 'selector-a' ? 50 : undefined } } };
+          },
+        },
+        models: { list: async (request) => {
+          calls.push(['models', request]);
+          return { models: accounts[request.selectionId.slice(-1)].listed };
+        } },
+      };
+    }
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() {}
+    async getStatus() { return { version, protocolVersion }; }
+    async createSession(opts) { return this.open(`sdk-${++sessions}`, opts, false); }
+    async resumeSession(sid, opts) { return this.open(sid, opts, true); }
+    async open(sid, opts, resuming) {
+      const account = byToken(opts.github?.token);
+      if (opts.enableSessionStore === false && !opts.model) {
+        calls.push(['probe', account]);
+        return {
+          disconnect: async () => {},
+          rpc: { model: {
+            list: async () => ({ list: accounts[account].listed.filter(({ id }) => id !== 'only-in-client') }),
+            getSelectionPolicy: async () => {
+              calls.push(['policy', account]);
+              return { ready: true, models: accounts[account].listed.map(({ id, supportedReasoningEfforts }) => ({
+                modelId: id, needsEnablement: id === 'needs-enable', reasoningEfforts: supportedReasoningEfforts,
+              })) };
+            },
+          } },
+        };
+      }
+      calls.push(['open', { sid, account, resuming, client: this.id, opts, env: this.options.env }]);
+      await onOpen?.(opts);
+      let listener;
+      const emit = (type, data) => listener?.({ type, data });
+      return {
+        sessionId: sid, on: (fn) => { listener = fn; return () => { listener = null; }; },
+        abort: async () => {}, disconnect: async () => {},
+        async sendAndWait() {
+          calls.push(['send', { sid, account, opts }]);
+          await onSend?.({ account, emit, opts });
+          emit('assistant.message_delta', { deltaContent: 'ok' });
+          emit('session.idle', {});
+        },
+      };
+    }
+  }
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot', computeProfiles: profiles, sdkLoader: async () => ({ CopilotClient: Client }),
+    startupMaxRetries: 0, sessionMapPath: path.join(root, 'bindings.json'), logger,
+  });
+  t.after(() => runner.stop());
+  const turn = (selection, extra = {}) => runner.runTurn({
+    ...ctx, sessionId: 'chat', prompt: 'fixture', computeSelection: selection, ...extra,
+  });
+  const events = (name) => calls.filter(([type]) => type === name).map(([, data]) => data);
+  return { Client, profiles, ctx, events, accounts, runner, turn, setVersion: (v) => { version = v; } };
+}
+
+test('background SDK catalog is account-scoped, single-flight, TTL-bound and preserves unknown quota and entitlement', async (t) => {
+  const { Client, profiles, ctx, events, accounts, setVersion } = fixture(t);
+  let time = 0;
+  const catalog = createComputeCatalog({ profiles, withClient: (use) => use(new Client(), 'sdk-a'),
+    now: () => time, logger });
+  t.after(() => catalog.stop());
+  assert.deepEqual(catalog.snapshot(), [{ account: 'a', models: null, quota: null }, { account: 'b', models: null, quota: null }]);
+  const initial = catalog.refresh();
+  assert.equal(catalog.refresh(), initial);
+  await initial;
+  assert.deepEqual(events('probe'), ['a', 'b']);
+  assert.deepEqual(events('policy'), ['a', 'b']);
+  assert.deepEqual(events('models'), [{ selectionId: 'selector-a' }, { selectionId: 'selector-b' }]);
+  assert.deepEqual(events('quota'), events('models'));
+  const initialA = catalog.select(choice(), ctx);
+  assert.equal(catalog.snapshot()[1].quota.chat.remainingPercentage, null);
+  assert.equal(catalog.snapshot()[0].quota.chat.isUnlimitedEntitlement, null);
+  assert.equal(catalog.snapshot()[0].models.find(({ id }) => id === 'unknown-price').multiplier, null);
+  assert.ok(!JSON.stringify(catalog.snapshot()).includes('credential'));
+  for (const id of ['disabled', 'unknown-price']) {
+    assert.throws(() => catalog.select(choice({ model: id }), ctx), { computeConflict: { axis: 'model', reason: 'model_not_permitted' } });
+  }
+  time += 90_000;
+  await catalog.refresh();
+  assert.equal(events('models').length, 2);
+  assert.equal(events('quota').length, 4);
+  time = 600_001;
+  assert.equal(catalog.snapshot()[0].models, null);
+  await catalog.refresh();
+  assert.equal(events('models').length, 4);
+  accounts.a.token = 'fixture-a-rotated';
+  catalog.authChanged();
+  assert.equal(catalog.snapshot()[0].models, null);
+  await catalog.refresh();
+  assert.notEqual(catalog.select(choice(), ctx).generation, initialA.generation);
+  const before = catalog.select(choice(), ctx).key;
+  setVersion('fixture-runtime-2');
+  await catalog.refresh();
+  assert.notEqual(catalog.select(choice(), ctx).key, before);
+});
+
+test('3-axis matrix changes only auto dimensions and respects member, repo, data and role constraints', async (t) => {
+  const { Client, profiles, ctx, events } = fixture(t, {
+    protocolVersion: 3,
+    prices: ({ a }) => a.listed.push(model('only-in-client', ['max'], 0)),
+  });
+  const catalog = createComputeCatalog({ profiles, withClient: (use) => use(new Client(), 'sdk-b'), logger });
+  await catalog.refresh();
+  assert.deepEqual(events('policy'), []);
+  const cases = [
+    [{}, ['a', 'shared', 'low']],
+    [{ account: 'b' }, ['b', 'shared', 'medium']],
+    [{ model: 'b-only' }, ['b', 'b-only', 'xhigh']],
+    [{ reasoningEffort: 'xhigh' }, ['b', 'b-only', 'xhigh']],
+    [{ account: 'b', model: 'shared' }, ['b', 'shared', 'medium']],
+    [{ account: 'a', reasoningEffort: 'high' }, ['a', 'a-only', 'high']],
+    [{ model: 'shared', reasoningEffort: 'high' }, ['b', 'shared', 'high']],
+    [{ account: 'a', model: 'shared', reasoningEffort: 'medium' }, ['a', 'shared', 'medium']],
+    [{ minimumReasoningEffort: 'xhigh' }, ['b', 'b-only', 'xhigh']],
+  ];
+  for (const [input, expected] of cases) {
+    const result = catalog.select(choice(input), ctx);
+    assert.deepEqual([result.profile, result.model, result.reasoningEffort], expected);
+  }
+  for (const [input, axis] of [
+    [{ account: 'a', model: 'b-only' }, 'model'],
+    [{ model: 'only-in-client' }, 'model'],
+    [{ account: 'a', model: 'shared', reasoningEffort: 'high' }, 'reasoningEffort'],
+    [{ model: 'shared', reasoningEffort: 'low', minimumReasoningEffort: 'medium' }, 'reasoningEffort'],
+  ]) assert.throws(() => catalog.select(choice(input), ctx), (e) => e.computeConflict.axis === axis);
+  for (const extra of [{ computeRepo: 'org/other' }, { computeRepo: undefined },
+    { member: { ...member, memberId: 'guest' } }, { attachments: [{}] }]) {
+    assert.throws(() => catalog.select(choice(), { ...ctx, ...extra }), { computeConflict: { axis: 'account', reason: 'account_not_authorized' } });
+  }
+  assert.equal(events('models').length, 2, 'routing and reads never add catalog RPCs');
+});
+
+test('Ask and Turn pools keep compute credentials and SDK session IDs isolated across profiles and rotation', async (t) => {
+  const prior = process.env.COPILOT_GITHUB_TOKEN;
+  process.env.COPILOT_GITHUB_TOKEN = 'fixture-process-credential';
+  t.after(() => {
+    if (prior === undefined) delete process.env.COPILOT_GITHUB_TOKEN;
+    else process.env.COPILOT_GITHUB_TOKEN = prior;
+  });
+  const { runner, turn, events, accounts } = fixture(t);
+  const a = choice({ account: 'a', model: 'shared', reasoningEffort: 'medium' });
+  const b = { ...a, account: 'b' };
+  await assert.rejects(turn(a), { computeConflict: { axis: 'account', reason: 'catalog_or_quota_unavailable' } });
+  assert.equal(events('accounts').length, 0);
+  await runner.startComputeCatalog();
+
+  const a1 = await turn(a);
+  const a2 = await turn(a);
+  const b1 = await turn(b);
+  const a3 = await turn(a);
+  assert.equal(a1.externalSessionId, a2.externalSessionId);
+  assert.equal(a1.externalSessionId, a3.externalSessionId);
+  assert.notEqual(b1.externalSessionId, a1.externalSessionId);
+  await assert.rejects(turn(undefined, { externalSessionId: b1.externalSessionId }), { code: 'COPILOT_COMPUTE_CONFLICT' });
+
+  for (const selection of [a, a, b]) await turn(selection, { isSuperMasterAsk: true, disableMcp: true });
+  const [askA1, askA2, askB] = events('open').slice(-3);
+  assert.equal(askA1.client, askA2.client);
+  assert.notEqual(askA1.sid, askA2.sid);
+  assert.notEqual(askA1.client, askB.client);
+  assert.ok(events('open').every(({ opts, env }) => opts.policy.allowedModels[0] === 'shared'
+    && env.COPILOT_GITHUB_TOKEN === undefined));
+  assert.equal(events('accounts').length, 1, 'turns and Ask reuse the background catalog');
+
+  accounts.a.token = 'fixture-a-rotated';
+  await runner.invalidateAuthCache();
+  await runner.startComputeCatalog();
+  const a4 = await turn(a);
+  assert.notEqual(a4.externalSessionId, a1.externalSessionId);
+  await turn(a, { isSuperMasterAsk: true, disableMcp: true });
+  const rotatedAsk = events('open').at(-1);
+  assert.notEqual(rotatedAsk.client, askA1.client);
+  assert.equal(rotatedAsk.opts.github.token, accounts.a.token);
+  assert.ok(events('open').filter(({ account }) => account === 'b').every(({ sid, resuming }) =>
+    !resuming || sid === b1.externalSessionId));
+});
+
+test('explicit 3-axis effort is never stripped but legacy SDK compatibility retry remains', async (t) => {
+  const { runner, turn, events } = fixture(t, {
+    onOpen: (opts) => { if (opts.reasoningEffort) throw new Error('Unsupported reasoningEffort'); },
+  });
+  await runner.startComputeCatalog();
+  await assert.rejects(turn(choice({ account: 'a', model: 'shared', reasoningEffort: 'medium' })),
+    { computeConflict: { reason: 'runtime_rejected_reasoning', axis: 'reasoningEffort' } });
+  assert.equal(events('open').length, 1);
+  assert.equal(events('send').length, 0);
+  await turn(undefined, { model: 'shared', reasoningEffort: 'medium' });
+  assert.deepEqual(events('open').map(({ opts }) => opts.reasoningEffort), ['medium', 'medium', undefined]);
+});
+
+for (const [status, errorType] of [[429, 'rate_limit'], [402, 'quota'], [401, 'authentication']]) {
+  test(`structured ${status} refreshes the failed account and allows one eligible Auto retry before output`, async (t) => {
+    const { runner, turn, events } = fixture(t, {
+      onSend: ({ account }) => { if (account === 'a') throw providerError(status, errorType); },
+    });
+    await runner.startComputeCatalog();
+    assert.equal((await turn(choice({ model: 'shared', reasoningEffort: 'medium' }))).text, 'ok');
+    assert.deepEqual(events('send').map(({ account, opts }) => [account, opts.model, opts.reasoningEffort]),
+      [['a', 'shared', 'medium'], ['b', 'shared', 'medium']]);
+    assert.equal(new Set(events('open').map(({ sid }) => sid)).size, 2);
+    await runner.startComputeCatalog();
+    assert.ok(events('models').filter(({ selectionId }) => selectionId === 'selector-a').length > 1);
+  });
+}
+
+test('never retries locked, incompatible, unauthorized, MCP, or side-effecting attempts; stops at one retry', async (t) => {
+  for (const [label, { selection, onSend, alternateGrant, expected }] of Object.entries({
+    locked: { selection: { account: 'a' }, expected: ['a'] },
+    incompatible: { selection: { model: 'a-only' }, expected: ['a'] },
+    unauthorized: { alternateGrant: false, expected: ['a'] },
+    mcp: { onSend: () => { throw Object.assign(new Error('MCP login required'), { data: { statusCode: 401, code: 'auth_required' } }); },
+      expected: ['a'] },
+    text: { onSend: ({ emit }) => { emit('assistant.message_delta', { deltaContent: 'partial' }); throw providerError(429, 'rate_limit'); },
+      expected: ['a'] },
+    tool: { onSend: ({ emit }) => { emit('tool.execution_start', { toolName: 'edit', toolCallId: 'x' }); throw providerError(402, 'quota'); },
+      expected: ['a'] },
+    both: { expected: ['a', 'b'] },
+  })) {
+    await t.test(label, async (sub) => {
+      const f = fixture(sub, { alternateGrant, onSend: onSend || (() => { throw providerError(429, 'rate_limit'); }) });
+      await f.runner.startComputeCatalog();
+      await assert.rejects(f.turn(choice(selection)));
+      assert.deepEqual(f.events('send').map(({ account }) => account), expected);
+    });
+  }
+  assert.equal(classifyComputeFailure(new Error('429 rate limited')), null);
+  assert.equal(classifyComputeFailure({ data: { statusCode: 401, errorType: 'authorization' } }), null);
+  assert.equal(classifyComputeFailure({ data: { errorCode: 'no_account', errorType: 'authentication' } }).status, 401);
+});

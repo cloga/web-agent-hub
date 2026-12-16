@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
+const { mergeComputeSelection, computeConflictMeta } = require('./chatPreferences');
 const { sanitizeGithubAuth } = require('./githubAuth');
 const { sanitizeCopilotQuota } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
@@ -242,6 +243,9 @@ function messageExecutionMeta(message) {
     ? [...new Set(message.steeredTurnIds.slice(0, 10).map(sanitizeId).filter(Boolean))] : [];
   const authRequired = message.authRequired && (message.authRequired.kind === 'copilot' || message.authRequired.kind === 'github')
     ? { kind: message.authRequired.kind } : null;
+  const computeSelection = message.role === 'user' && message.computeSelection
+    ? mergeComputeSelection({ computeSelection: message.computeSelection }).selection : null;
+  const computeConflict = message.role === 'system' && message.status === 'failed' && computeConflictMeta(message.computeConflict);
   return {
     ...(typeof message.durationMs === 'number' && Number.isFinite(message.durationMs)
       && message.durationMs >= 0 && message.durationMs <= 86400000
@@ -250,6 +254,10 @@ function messageExecutionMeta(message) {
     ...(failurePhase ? { failurePhase } : {}),
     ...(typeof message.zeroSideEffect === 'boolean' ? { zeroSideEffect: message.zeroSideEffect } : {}),
     ...(authRequired ? { authRequired } : {}),
+    ...(computeSelection ? { computeSelection } : {}),
+    ...(computeConflict ? { computeConflict } : {}),
+    ...([401, 402, 429].includes(message.computeFailure) && message.role === 'system' && message.status === 'failed'
+      ? { computeFailure: message.computeFailure } : {}),
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(interruption ? { interruption } : {}),
     ...(executionMode ? { executionMode } : {}),

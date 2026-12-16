@@ -1081,6 +1081,7 @@ export class WebAgentHubBridge {
 
   async _trySteerRunningTurn(env, queueKey, running, nativeSteer) {
     const { sessionId, turnId, payload = {} } = env;
+    if (payload.computeSelection || running.scopedCompute) return false;
     const controller = nativeSteer ? new AbortController() : null;
     if (controller) {
       // Keep ambiguous SDK delivery visible to heartbeat recovery until it resolves.
@@ -1606,6 +1607,27 @@ export class WebAgentHubBridge {
       void this._publishGitHubTurnAuthStatus({ sessionId, turnId, profileId, repo });
     }
     return { profileId, configDir, ...(repo ? { repo } : {}), ...(expectedLogin ? { login: expectedLogin } : {}) };
+  }
+
+  async _computeContext(payload, workspaceDir) {
+    if (!payload.computeSelection) return {};
+    if (this.adapterType !== 'copilot-cli' || this.runner?.computeRoutingCapable !== true) {
+      throw Object.assign(new Error('This host cannot enforce scoped Copilot compute.'), {
+        code: 'COPILOT_COMPUTE_CONFLICT', computeConflict: { axis: 'account', reason: 'unsupported_runtime' },
+        failurePhase: 'pre_start', zeroSideEffect: true,
+      });
+    }
+    const resolved = fs.realpathSync(workspaceDir);
+    let computeRepo = null;
+    if (hasGitWorkspace(resolved)) {
+      const workspace = await this.inspectGitWorkspace(resolved, { cacheTtlMs: 0, probeSsh: async () => '' });
+      computeRepo = workspace?.remoteHost === 'github.com' && workspace?.repo
+        ? workspace.repo.toLowerCase() : undefined;
+    }
+    const requestedRepo = payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo;
+    if (requestedRepo && normalizeGitRepoInput(requestedRepo).repo?.toLowerCase() !== computeRepo) computeRepo = undefined;
+    return { computeSelection: payload.computeSelection, computeRepo, workspaceDir: resolved,
+      computeIsSuperMaster: payload.isSuperMaster === true };
   }
 
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
@@ -2846,6 +2868,7 @@ export class WebAgentHubBridge {
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null,
+    computeConflict, computeFailure,
     deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
@@ -2874,6 +2897,8 @@ export class WebAgentHubBridge {
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(safeAuthRequired ? { authRequired: safeAuthRequired } : {}),
+      ...(computeConflict ? { computeConflict } : {}),
+      ...(computeFailure ? { computeFailure } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -3327,6 +3352,8 @@ export class WebAgentHubBridge {
           })
           : (prReadyTool ? [prReadyTool] : []));
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
+      const computeContext = await this._computeContext(payload, workspaceDir);
+      activeState.scopedCompute = Boolean(payload.computeSelection);
       activeState.githubProfileId = githubContext?.profileId || '';
       activeState.githubRepo = githubContext?.repo || '';
       const githubConfigDir = githubContext?.profileId !== 'default' ? githubContext?.configDir : '';
@@ -3405,6 +3432,7 @@ export class WebAgentHubBridge {
         autoApprove: executionMode === 'autopilot',
         member,
         workspaceDir,
+        ...computeContext,
         signal: abortController.signal,
         hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
         ...(interactiveWrap ? { interactiveWrap } : {}),
@@ -3669,6 +3697,8 @@ export class WebAgentHubBridge {
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       const authRequired = resolveTurnAuthRequired(err, msg);
+      const computeConflict = err?.code === 'COPILOT_COMPUTE_CONFLICT' ? err.computeConflict : null;
+      const computeFailure = [401, 402, 429].includes(err?.computeFailure) ? err.computeFailure : null;
       if (authRequired && activeState.githubProfileId && activeState.githubProfileId !== 'default') {
         void this._publishGitHubTurnAuthStatus({
           sessionId,
@@ -3685,6 +3715,8 @@ export class WebAgentHubBridge {
         failurePhase,
         zeroSideEffect,
         ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
+        ...(computeConflict ? { code: err.code, computeConflict } : {}),
+        ...(computeFailure ? { computeFailure } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
@@ -3701,6 +3733,8 @@ export class WebAgentHubBridge {
           failurePhase,
           zeroSideEffect,
           authRequired,
+          computeConflict,
+          computeFailure,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
           deliveryBinding,

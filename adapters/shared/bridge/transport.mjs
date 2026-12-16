@@ -100,7 +100,7 @@ export const transportMethods = {
         const { runtimeMode, autoUpdateEnabled, skillBudget } = controlPlaneResult;
         if (['http-release', 'local-checkout'].includes(runtimeMode) && typeof autoUpdateEnabled === 'boolean') {
           controlPlane = { runtimeMode, autoUpdateEnabled };
-          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin']) {
+          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin', 'copilotComputeRouting']) {
             if (typeof controlPlaneResult[key] === 'boolean') controlPlane[key] = controlPlaneResult[key];
           }
           if (this.copilotAuth && controlPlane.copilotAuthDeviceLogin === undefined && this.copilotAuth.isSupported?.() === true) {

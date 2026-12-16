@@ -31,11 +31,12 @@ const {
 } = require('../src/lib/superMaster');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
-const { handleSubmitTurn, handleAppendMessage, handleCreateWorkOrder } = require('../src/functions/sessions');
+const { handleSubmitTurn, handleAppendMessage, handleCreateWorkOrder, submitTurnForMember } = require('../src/functions/sessions');
 const { handleSuperMasterAsk, handleSuperMasterReasoningTelemetry } = require('../src/functions/superMaster');
 const { startIsolatedVerification } = require('../src/lib/superMasterVerifier');
 const { wakeLeadTriage, LEAD_TRIAGE } = require('../src/lib/leadTriage');
 const { runSuperMasterCadence } = require('../src/lib/superMasterCadence');
+const { applyChatPreferenceEdits, parseChatPreferenceEdits, mergeComputeSelection } = require('../src/lib/chatPreferences');
 
 const TEST_SECRET = 'test-reasoning-secret-0123456789abcdef';
 
@@ -46,6 +47,58 @@ function makeMemberHeader(member = { memberId: 'owner-1', displayName: 'Owner', 
   const cookie = buildSessionCookie(token, { secure: false }).split(';')[0];
   return { cookie, member };
 }
+
+test('three chat preference axes merge independently; legacy overrides alone do not enable account routing', () => {
+  const prefs = applyChatPreferenceEdits(undefined, parseChatPreferenceEdits({
+    account: { expectedRevision: 0, value: { mode: 'pinned', id: 'a' } },
+    model: { expectedRevision: 0, value: { mode: 'pinned', id: 'provider/exact-model' } },
+    reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+  }));
+  assert.deepEqual(mergeComputeSelection({ computeSelection: { account: 'auto', reasoningEffort: 'low' } }, prefs),
+    { ok: true, selection: { account: 'auto', model: 'provider/exact-model', reasoningEffort: 'low' } });
+  assert.deepEqual(mergeComputeSelection({ computeSelection: { model: 'auto' } }, prefs),
+    { ok: true, selection: { account: 'a', model: 'auto', reasoningEffort: 'high' } });
+  assert.equal(mergeComputeSelection({ account: 'b', computeSelection: { account: 'a' } }, prefs).code, 'INVALID_COMPUTE_SELECTION');
+  assert.equal(mergeComputeSelection({ computeSelection: { minimumReasoningEffort: 'low' } }, prefs).ok, false);
+  assert.deepEqual(mergeComputeSelection({ model: 'auto', reasoningEffort: 'auto' }), { ok: true });
+  assert.equal(applyChatPreferenceEdits(prefs, parseChatPreferenceEdits({
+    account: { expectedRevision: 0, value: { mode: 'automatic' } },
+  })), null);
+});
+
+test('direct and Super Master dispatch preserve selected axes without falling back to an old adapter', async () => {
+  const store = new MemoryStore();
+  const member = { memberId: 'owner', role: 'owner', workspaceKey: 'owner' };
+  const envelopeLog = [];
+  const dispatch = async (_store, _host, envelope) => {
+    envelopeLog.push(envelope);
+    return { sent: true };
+  };
+  for (const [hostId, adapterType] of [['old-dsh', 'dsh'], ['sdk', 'copilot-cli']]) {
+    await store.saveAgentNode({ agentId: hostId, adapterType, enabled: true, allowedMembers: [member.memberId] });
+    await store.upsertHost({ hostId, adapterType, online: true, lastSeenAt: new Date().toISOString(),
+      controlPlane: { copilotComputeRouting: adapterType === 'copilot-cli', sdkAvailable: true } });
+  }
+  const selection = { account: 'b', model: 'org/model', reasoningEffort: 'xhigh' };
+  for (const [hostId, isSuperMaster] of [['old-dsh', false], ['sdk', false], ['sdk', true]]) {
+    const session = await store.createSession({ hostId, memberId: member.memberId, isSuperMaster,
+      sessionId: `compute-${hostId}-${isSuperMaster}` });
+    const result = await submitTurnForMember(store, session, member, {
+      prompt: 'Investigate the security policy', computeSelection: selection,
+    }, { dispatch });
+    if (hostId === 'old-dsh') {
+      assert.equal(result.status, 409);
+      assert.equal(result.jsonBody.code, 'COPILOT_COMPUTE_CONFLICT');
+    } else {
+      assert.equal(result.status, 202);
+      assert.deepEqual(result.jsonBody.message.computeSelection, selection);
+      assert.deepEqual(envelopeLog.at(-1).payload.computeSelection, {
+        ...selection, ...(isSuperMaster ? { minimumReasoningEffort: 'xhigh' } : {}),
+      });
+    }
+  }
+  assert.equal(envelopeLog.length, 2);
+});
 
 test('SUPER_MASTER_REASONING_EFFORTS includes adaptive and preserves existing persisted xhigh/high', () => {
   assert.deepEqual(SUPER_MASTER_REASONING_EFFORTS, ['adaptive', 'auto', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -545,6 +598,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
     online: true,
     lastSeenAt: new Date().toISOString(),
     capabilities: { readonly: true, superMaster: true, sdkAvailable: true, readonlyCapable: true, github: true },
+    controlPlane: { copilotComputeRouting: true },
     workspaceTree: [{
       workspaceId: 'ws-hub',
       title: 'web-agent-hub',
@@ -575,6 +629,15 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
     agentType: 'copilot-cli',
     isSuperMaster: true,
   });
+
+  const locked = await handleSubmitTurn({
+    params: { sessionId: smSession.sessionId },
+    headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : null) },
+    json: async () => ({ prompt: 'Investigate the security policy', account: 'a', model: 'shared', reasoningEffort: 'low' }),
+  });
+  assert.equal(locked.status, 409);
+  assert.equal(locked.jsonBody.code, 'COPILOT_COMPUTE_CONFLICT');
+  assert.ok(!published.some((p) => p.message?.type === 'turn.start'));
 
   // 1. Submit turn with one-turn override 'adaptive' on an architecture prompt -> resolves xhigh
   const turnRes = await handleSubmitTurn({
