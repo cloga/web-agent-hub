@@ -3,8 +3,10 @@
 const { isDeepStrictEqual } = require('node:util');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { roomSweepSignal } = require('./roomSweepDeadline');
-const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult } = require('./superMasterVerifier');
+const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult, dispatchHostPrMerge,
+  reconcileTier1BranchUpdate, branchSyncFallback } = require('./superMasterVerifier');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
+const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
 const READ_WINDOW_MS = 15 * 60_000;
@@ -22,7 +24,41 @@ function exhausted(check, at) {
   return { ...check, exhaustedAt: at, nextCheckAt: '', nextAction: 'inspect_merge_evidence' };
 }
 
-async function reconcileMergeReceipt({ store, order, nowMs, send }) {
+async function reconcileTier1Sync({ store, order, nowMs, send, hosts }) {
+  const { mergeState: merge } = order;
+  if (!hasPendingMergeReceipt(order)) return order;
+  if (merge.status === 'waiting_sync_ci') {
+    const reader = createGitHubIssueReader(merge.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
+    order = await reconcileTier1BranchUpdate({ store, order, reader, nowMs });
+    if (order.mergeState?.status !== 'sync_ready') {
+      if (order.mergeState?.status === 'failed') await notifyMergeResult(order, send);
+      return order;
+    }
+  }
+  const ready = order.mergeState;
+  if (!await authorizedMergeOwner(store, order)) return order;
+  if (nowMs >= ready.syncReadyDeadlineAt) {
+    const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => (
+      isDeepStrictEqual(ready, latest.mergeState) && await authorizedMergeOwner(store, latest)
+        ? { patch: branchSyncFallback(latest, 'REDISPATCH_EXHAUSTED', nowMs), result: { expired: true } }
+        : { abort: true }
+    ));
+    if (saved.result?.expired) await notifyMergeResult(saved.workOrder, send);
+    return saved.workOrder || order;
+  }
+  const result = await dispatchHostPrMerge({
+    store, workOrder: order, hosts: hosts.filter((host) => host.hostId === ready.hostId), sendToUser, nowMs,
+  });
+  if (result.workOrder && (!result.workOrder.mergeState || result.workOrder.mergeState.status === 'failed')) {
+    await notifyMergeResult(result.workOrder, send);
+  }
+  return result.workOrder || order;
+}
+
+async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) {
+  if (['waiting_sync_ci', 'sync_ready'].includes(order.mergeState?.status)) {
+    return reconcileTier1Sync({ store, order, nowMs, send, hosts });
+  }
   if (!due(order, nowMs)) return order;
   const { roomId, workOrderId } = order;
   const at = new Date(nowMs).toISOString();

@@ -983,6 +983,14 @@ function createRoomBatchReconciler({
       delete checkpoint.postMergeRefs;
       postMergeOrders.clear();
     };
+    const runMergeReceipt = async (order) => {
+      if (['waiting_sync_ci', 'sync_ready'].includes(order.mergeState.status)) await loadMaps();
+      const host = hostMap?.get(order.mergeState.hostId);
+      return reconcileMergeReceipt({
+        store, order, nowMs, send: sendToGroup,
+        hosts: host ? [{ ...host, online: isHostOnline(host, nowMs) }] : [],
+      });
+    };
     const reconcileAppends = async (room, order) => {
       const next = await reconcileWorkOrderLiveness(store, room.sessionId, order, nowMs, { hostMap, appendOnly: true });
       const advanced = workOrderGeneration(next).key !== workOrderGeneration(order).key;
@@ -1021,7 +1029,7 @@ function createRoomBatchReconciler({
         if (wo.status === 'running') {
           next = await reconcileWorkOrderLiveness(store, room.sessionId, wo, nowMs, { hostMap });
         } else if (wo.mergeState) {
-          next = await reconcileMergeReceipt({ store, order: wo, nowMs, send: sendToGroup });
+          next = await runMergeReceipt(wo);
           if (!next) return;
         }
         if (next !== wo) queuePostMerge(next);
@@ -1251,7 +1259,7 @@ function createRoomBatchReconciler({
 
       const runIsolatedMergeReceipt = async (order) => {
         try {
-          await reconcileMergeReceipt({ store, order, nowMs, send: sendToGroup });
+          await runMergeReceipt(order);
         } catch (error) {
           if (stopped()) throw error;
           recordIsolatedError({

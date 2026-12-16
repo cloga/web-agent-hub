@@ -66,7 +66,7 @@ test('copilot-worker shared premerge: evaluatePrMergeReadiness fails closed on h
   assert.equal(evaluatePrMergeReadiness(greenPr, { expectedHeadSha: SHA_A, requiredChecks: ['Missing Check'] }).code, 'CI_REQUIRED_MISSING');
 });
 
-test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-head-commit without --admin and confirms merge', async () => {
+test('CLEAN uses the live base ref before squashing with --match-head-commit and without --admin', async () => {
   const calls = [];
   const runGh = async (args) => {
     calls.push(args);
@@ -80,11 +80,15 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
           isDraft: false,
           headRefOid: SHA_A,
           baseRefName: 'main',
-          baseRefOid: SHA_B,
+          baseRefOid: MERGE_SHA,
           mergeStateStatus: 'CLEAN',
           statusCheckRollup: [{ name: 'API + Adapter Unit Tests', status: 'COMPLETED', conclusion: 'SUCCESS' }],
         }),
       };
+    }
+    if (args[0] === 'api') {
+      assert.deepEqual(args, ['api', 'repos/cloga/web-agent-hub/git/ref/heads/main']);
+      return { code: 0, stdout: JSON.stringify({ ref: 'refs/heads/main', object: { type: 'commit', sha: SHA_B } }) };
     }
     if (args[1] === 'merge') {
       assert.ok(args.includes('--squash'));
@@ -105,11 +109,58 @@ test('copilot-worker shared premerge: executeHostPrMerge runs squash --match-hea
     };
   };
 
-  const res = await executeHostPrMerge(basePayload(), { runGh });
+  const res = await executeHostPrMerge(basePayload({ allowTier1BranchSync: true }), { runGh });
   assert.equal(res.ok, true);
   assert.equal(res.merged, true);
   assert.equal(res.mergeCommitSha, MERGE_SHA);
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map(([cmd, op]) => cmd === 'api' ? 'ref' : op), ['view', 'ref', 'merge', 'view']);
+});
+
+test('BEHIND updates only the bound head and returns a receipt instead of merging', async () => {
+  const calls = [];
+  let views = 0;
+  const payload = basePayload({ allowTier1BranchSync: true });
+  const pr = {
+    state: 'OPEN', isDraft: false, headRefOid: SHA_A, baseRefName: 'main', baseRefOid: MERGE_SHA, mergeStateStatus: 'BEHIND',
+  };
+  const runGh = async (args) => {
+    calls.push(args);
+    if (args[0] === 'api' && args[1].includes('/git/ref/')) {
+      return { code: 0, stdout: JSON.stringify({ ref: 'refs/heads/main', object: { type: 'commit', sha: SHA_B } }) };
+    }
+    if (args[0] === 'api') return { code: 0, stdout: 'HTTP/2 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}' };
+    return { code: 0, stdout: JSON.stringify({ ...pr, headRefOid: ++views > 2 ? MERGE_SHA : SHA_A }) };
+  };
+  const result = await executeHostPrMerge(payload, { runGh, waitForBranchUpdate: async () => {} });
+  assert.equal(result.code, 'BRANCH_UPDATED_CLEAN');
+  assert.equal(result.merged, false);
+  assert.equal(result.headSha, MERGE_SHA);
+  assert.equal(result.previousHeadSha, SHA_A);
+  assert.deepEqual(calls.map(([cmd, op]) => cmd === 'api' && op.includes('/git/ref/') ? 'ref' : op),
+    ['view', 'ref', '--method', 'view', 'view', 'ref']);
+  const put = calls[2];
+  assert.equal(put[2], 'PUT');
+  assert.ok(put.includes(`expected_head_sha=${SHA_A}`));
+  assert.ok(put.includes(`repos/${payload.repo}/pulls/${payload.prNumber}/update-branch`));
+});
+
+test('a stale or unavailable live ref prevents GitHub writes even when the PR snapshot matches', async () => {
+  for (const [refResult, code] of [
+    [{ code: 0, stdout: JSON.stringify({ ref: 'refs/heads/main', object: { type: 'commit', sha: MERGE_SHA } }) }, 'STALE_BASE'],
+    [{ code: 1, stderr: 'gh: Not Found (HTTP 404)' }, 'PR_STATE_UNAVAILABLE'],
+  ]) {
+    const result = await executeHostPrMerge(basePayload({ allowTier1BranchSync: true }), {
+      runGh: async (args) => {
+        if (args[0] === 'api' && args[1].includes('/git/ref/')) return refResult;
+        assert.deepEqual(args.slice(0, 2), ['pr', 'view']);
+        return { code: 0, stdout: JSON.stringify({
+          state: 'OPEN', isDraft: false, headRefOid: SHA_A, baseRefName: 'main', baseRefOid: SHA_B, mergeStateStatus: 'BEHIND',
+        }) };
+      },
+    });
+    assert.equal(result.code, code);
+    assert.equal(result.merged, false);
+  }
 });
 
 test('copilot-worker bridge: advertises unified pre-merge in heartbeat and handles work_order.merge_pr idempotently', async () => {

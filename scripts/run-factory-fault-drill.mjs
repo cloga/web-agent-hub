@@ -1298,6 +1298,9 @@ export async function runFactoryFaultDrill({
     let dispatched;
     try {
       globalThis.fetch = async (url) => {
+        if (String(url) === `https://api.github.com/repos/${REPO}/git/ref/heads/${reviewBase.ref}`) {
+          return Response.json({ ref: `refs/heads/${reviewBase.ref}`, object: { type: 'commit', sha: baseSha } });
+        }
         if (String(url) !== `https://api.github.com/repos/${REPO}/pulls/${prNumber}`) {
           throw new Error(`Unexpected external fetch during isolated drill: ${url}`);
         }

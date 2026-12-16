@@ -1,11 +1,12 @@
 import { stripVTControlCharacters } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   githubChildEnvironment,
   launchGitHubProcess,
   resolveGitHubProfile,
 } from './githubAuth.mjs';
 
-export const UNIFIED_PREMERGE_CONTRACT_VERSION = 2;
+export const UNIFIED_PREMERGE_CONTRACT_VERSION = 3;
 export const VERIFICATION_STRATEGIES = Object.freeze({
   LEGACY_DUAL: 'legacy_dual',
   HUB_UNIFIED_PREMERGE: 'hub_unified_premerge',
@@ -107,7 +108,7 @@ export function validateMergePrRequest(payload) {
   }
   const { expectedBaseRef } = payload;
   const expectedBaseSha = normalizeFullSha(payload.expectedBaseSha);
-  if ((expectedBaseRef !== undefined || payload.expectedBaseSha !== undefined)
+  if ((expectedBaseRef !== undefined || payload.expectedBaseSha !== undefined || payload.allowTier1BranchSync === true)
     && (typeof expectedBaseRef !== 'string' || !expectedBaseRef || expectedBaseRef.length > 255 || !expectedBaseSha)) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'Expected PR base requires a ref and a full commit SHA.' };
   }
@@ -141,12 +142,15 @@ export function validateMergePrRequest(payload) {
       expectedBaseSha,
       riskTier,
       approvedHeadSha,
+      allowTier1BranchSync: payload.allowTier1BranchSync === true && riskTier !== 'L3' && !approvedHeadSha,
       requiredChecks,
     },
   };
 }
 
-export function evaluatePrMergeReadiness(prData, { expectedHeadSha, expectedBaseRef, expectedBaseSha, requiredChecks = [] } = {}) {
+export function evaluatePrMergeReadiness(prData, {
+  expectedHeadSha, expectedBaseRef, expectedBaseSha, liveBaseSha, requiredChecks = [], allowTier1BranchSync, riskTier, approvedHeadSha,
+} = {}) {
   const targetSha = normalizeFullSha(expectedHeadSha);
   if (!targetSha) {
     return { ok: false, code: 'INVALID_MERGE_REQUEST', error: 'expectedHeadSha must be a full 40-character SHA.' };
@@ -156,11 +160,13 @@ export function evaluatePrMergeReadiness(prData, { expectedHeadSha, expectedBase
   }
   const state = String(prData.state || '').trim().toUpperCase();
   if (expectedBaseRef) {
-    const actualBaseSha = normalizeFullSha(prData.baseRefOid);
-    if (!prData.baseRefName || (state === 'OPEN' && !actualBaseSha)) {
+    if (!prData.baseRefName) {
       return { ok: false, code: 'PR_STATE_UNAVAILABLE', error: 'GitHub did not report the PR base.' };
     }
-    if (prData.baseRefName !== expectedBaseRef || (state === 'OPEN' && actualBaseSha !== expectedBaseSha)) {
+    if (prData.baseRefName === expectedBaseRef && state === 'OPEN' && !liveBaseSha) {
+      return { ok: false, code: 'PR_STATE_UNAVAILABLE', error: 'GitHub did not confirm the PR base branch tip.' };
+    }
+    if (prData.baseRefName !== expectedBaseRef || (state === 'OPEN' && liveBaseSha !== expectedBaseSha)) {
       return { ok: false, code: 'STALE_BASE', error: 'The PR base no longer matches the independent review.' };
     }
   }
@@ -187,6 +193,10 @@ export function evaluatePrMergeReadiness(prData, { expectedHeadSha, expectedBase
     };
   }
   const mergeStateStatus = String(prData.mergeStateStatus || '').trim().toUpperCase();
+  if (mergeStateStatus === 'BEHIND' && allowTier1BranchSync === true && riskTier !== 'L3' && !approvedHeadSha
+    && expectedBaseRef && expectedBaseSha && prData.isDraft === false) {
+    return { ok: true, updateBranch: true };
+  }
   if (BLOCKED_MERGE_STATES.has(mergeStateStatus)) {
     return {
       ok: false,
@@ -257,6 +267,63 @@ async function defaultRunGh(args, { env, timeoutMs = 30000 } = {}) {
   return proc.completion;
 }
 
+async function readLiveBaseSha(req, runGh, env) {
+  const ref = req.expectedBaseRef.split('/').map(encodeURIComponent).join('/');
+  const result = await runGh(['api', `repos/${req.repo}/git/ref/heads/${ref}`], { env, timeoutMs: 3500 });
+  if (result?.code !== 0) return '';
+  try {
+    const body = JSON.parse(stripVTControlCharacters(String(result.stdout || '')));
+    return body?.ref === `refs/heads/${req.expectedBaseRef}` && body.object?.type === 'commit'
+      ? normalizeFullSha(body.object.sha) : '';
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return '';
+  }
+}
+
+async function updatePrBranch(req, runGh, viewArgs, env, wait) {
+  const binding = { requestId: req.requestId, expectedHeadSha: req.expectedHeadSha, prNumber: req.prNumber };
+  const failure = (code, error) => ({ ...binding, ok: false, merged: false, code, error });
+  const updated = await runGh(['api', '--method', 'PUT', `repos/${req.repo}/pulls/${req.prNumber}/update-branch`,
+    '-f', `expected_head_sha=${req.expectedHeadSha}`, '--include'], { env, timeoutMs: 30000 });
+  const stdout = stripVTControlCharacters(String(updated?.stdout || ''));
+  if (updated?.code !== 0 || !/^HTTP\/[\d.]+ (202|200)\b/.test(stdout)) {
+    const error = stripVTControlCharacters(String(updated?.stderr || '')).trim();
+    const stale = /(?:expected.+head|head.+(?:mismatch|does not match|modified))/i.test(error);
+    const conflict = /\b422\b|conflict/i.test(`${stdout}\n${error}`);
+    return failure(stale ? 'STALE_HEAD' : conflict ? 'BRANCH_UPDATE_CONFLICT' : 'BRANCH_UPDATE_FAILED',
+      error.slice(0, 400) || 'GitHub did not accept the PR branch update.');
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await wait(1500);
+    const poll = await runGh(viewArgs, { env, timeoutMs: 3500 });
+    if (poll?.code !== 0) continue;
+    let pr;
+    try {
+      pr = JSON.parse(stripVTControlCharacters(String(poll.stdout || '')));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      continue;
+    }
+    const headSha = normalizeFullSha(pr?.headRefOid);
+    if (!headSha) continue;
+    if (pr.state !== 'OPEN' || pr.isDraft !== false || pr.baseRefName !== req.expectedBaseRef) {
+      return failure('BRANCH_UPDATE_UNCONFIRMED', 'PR scope or base changed while confirming the branch update.');
+    }
+    if (headSha !== req.expectedHeadSha) {
+      if (await readLiveBaseSha(req, runGh, env) !== req.expectedBaseSha) {
+        return failure('BRANCH_UPDATE_UNCONFIRMED', 'PR base branch tip changed or could not be confirmed after updating.');
+      }
+      return {
+        ...binding, ok: true, merged: false, branchUpdated: true, code: 'BRANCH_UPDATED_CLEAN',
+        previousHeadSha: req.expectedHeadSha, headSha, baseSha: req.expectedBaseSha,
+      };
+    }
+  }
+  return failure('BRANCH_UPDATE_UNCONFIRMED', 'GitHub did not expose a new PR head within the branch update poll budget.');
+}
+
 export async function executeHostPrMerge(payload, options = {}) {
   const validated = validateMergePrRequest(payload);
   if (!validated.ok) {
@@ -296,7 +363,7 @@ export async function executeHostPrMerge(payload, options = {}) {
   const viewArgs = [
     'pr', 'view', String(req.prNumber),
     '--repo', req.repo,
-    '--json', 'number,url,state,isDraft,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,baseRefName,baseRefOid',
+    '--json', 'number,url,state,isDraft,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,baseRefName',
   ];
   const preView = await runGh(viewArgs, { env: childEnv, timeoutMs: options.timeoutMs || 30000 });
   if (!preView || preView.code !== 0) {
@@ -324,7 +391,9 @@ export async function executeHostPrMerge(payload, options = {}) {
       error: 'Unable to parse gh pr view JSON output.',
     };
   }
-  const readiness = evaluatePrMergeReadiness(prData, req);
+  const liveBaseSha = req.expectedBaseRef && prData?.state === 'OPEN' && prData.baseRefName === req.expectedBaseRef
+    ? await readLiveBaseSha(req, runGh, childEnv) : '';
+  const readiness = evaluatePrMergeReadiness(prData, { ...req, liveBaseSha });
   if (!readiness.ok) {
     return {
       ok: false,
@@ -335,6 +404,9 @@ export async function executeHostPrMerge(payload, options = {}) {
       code: readiness.code,
       error: readiness.error,
     };
+  }
+  if (readiness.updateBranch) {
+    return updatePrBranch(req, runGh, viewArgs, childEnv, options.waitForBranchUpdate || delay);
   }
   if (readiness.alreadyMerged) {
     return {

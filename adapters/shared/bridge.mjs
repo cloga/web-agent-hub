@@ -4655,8 +4655,8 @@ export class WebAgentHubBridge {
     if (this._inFlightMergeRequests.has(requestId)) {
       return;
     }
-    if (this._completedMergeRequests.has(requestId)) {
-      const cached = this._completedMergeRequests.get(requestId);
+    const cached = this._completedMergeRequests.get(requestId);
+    if (cached?.merged === true) {
       this.publishToSession(roomId, 'work_order.merge_pr_result', '', { ...cached, hostId: this.hostId, deduplicated: true });
       return;
     }
@@ -4668,7 +4668,7 @@ export class WebAgentHubBridge {
       const profileId = repo
         ? (resolveGitHubProfileForRepo(repo, this.githubBindings, this.githubPromptOptions) || 'default')
         : 'default';
-      result = await this.executeHostPrMergeImpl(payload, {
+      result = cached || await this.executeHostPrMergeImpl(payload, {
         profileId,
         logger: this.logger,
       });
@@ -4686,7 +4686,7 @@ export class WebAgentHubBridge {
       this._inFlightMergeRequests.delete(requestId);
     }
 
-    if (result && result.ok === true && result.merged === true) {
+    if (result?.ok === true && (result.merged === true || result.branchUpdated === true) && !cached) {
       if (this._completedMergeRequests.size >= 128) {
         const oldestKey = this._completedMergeRequests.keys().next().value;
         if (oldestKey) this._completedMergeRequests.delete(oldestKey);

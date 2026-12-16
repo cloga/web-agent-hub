@@ -51,6 +51,9 @@ const IN_FLIGHT_CI_STATUSES = new Set(['pending', 'queued', 'in_progress', 'runn
 const FAILED_CI_STATUSES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MERGE_LEASE_MS = 120 * 1000;
+const MAX_AUTO_SYNCS = 1;
+const MAX_BASE_RETRIES = 2;
+const SYNC_CI_WINDOW_MS = 30 * 60_000;
 const MAX_MERGE_HOSTS = 3;
 // These shared-adapter results are emitted only before invoking `gh pr merge`.
 const MERGE_HOST_PRECHECK_FAILURES = new Set(['GITHUB_PROFILE_ERROR', 'GH_VIEW_FAILED', 'PR_STATE_UNAVAILABLE']);
@@ -113,7 +116,12 @@ function hasPassingGitHubChecks(verification) {
 
 function verifiedPremergePr(workOrder) {
   const precheck = workOrder.verificationPrecheck;
-  const candidate = boundPrCandidate(workOrder);
+  let candidate = boundPrCandidate(workOrder);
+  const sync = precheck?.tier1BranchSync;
+  if (sync && candidate && candidate.headSha === sync.originalReviewedHeadSha
+    && candidate.riskTier !== 'L3' && !candidate.requiresHumanApproval && !workOrder.verificationScopeRequiresApproval) {
+    candidate = { ...candidate, headSha: sync.headSha };
+  }
   if (!precheck?.passed || precheck.inFlight
     || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
     || !samePrBinding(candidate, precheck.prReady) || !samePrBinding(candidate, precheck.githubVerification)
@@ -512,13 +520,57 @@ function sameReviewBase(left, right) {
   return samePrTarget(left, right) && Boolean(left.mergeBaseSha && left.mergeBaseSha === right.mergeBaseSha);
 }
 
-async function checkLiveReviewBase(workOrder) {
+function mergeNeedsApproval(workOrder, pr) {
+  return pr?.riskTier === 'L3' || pr?.requiresHumanApproval === true || workOrder.verificationScopeRequiresApproval === true
+    || workOrder.pendingHumanApproval === true || workOrder.pendingApproval === true || Boolean(workOrder.approvedHeadSha);
+}
+
+function tier1ReviewBase(reviewBase, observedBase, mergeBaseSha = reviewBase.mergeBaseSha) {
+  return {
+    ...observedBase, mergeBaseSha,
+    originalReviewedBaseSha: reviewBase.originalReviewedBaseSha || reviewBase.sha,
+    tier1BaseDriftReused: true, fileOverlap: false,
+  };
+}
+
+async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) {
   const { reviewBase, headSha } = workOrder.verificationPrecheck || {};
   if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
-  const observed = await createGitHubIssueReader(reviewBase.repo)
-    .readPullRequestBase(reviewBase.prNumber, headSha, { allowMerged: !isUnifiedPremergeOrder(workOrder) });
-  return observed.status === 'confirmed' && !samePrTarget(reviewBase, observed.base)
-    ? { status: 'changed', scopeChanged: !samePrScope(reviewBase, observed.base) } : observed;
+  const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
+  const unified = isUnifiedPremergeOrder(workOrder);
+  const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, unified
+    ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
+  if (observed.status !== 'confirmed') return observed;
+  const sameTarget = samePrTarget(reviewBase, observed.base);
+  const scopeChanged = !samePrScope(reviewBase, observed.base);
+  const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
+  const needsApproval = pr && mergeNeedsApproval(workOrder, pr);
+  // A pre-existing BEHIND target needs a drift proof to reuse a recorded PASS for merge, not to record the verdict.
+  if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha
+    || !currentIsolatedPass(workOrder, headSha))) return observed;
+  if (pr && (!needsApproval || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
+    const driftBaseSha = sameTarget ? reviewBase.mergeBaseSha : reviewBase.sha;
+    const proveDrift = (oldBaseSha) => reader.checkBaseDriftZeroOverlap({
+      oldBaseSha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
+    });
+    const readMergeBase = () => reader.readMergeBase(observed.base.sha, headSha);
+    let [drift, mergeBaseSha] = await Promise.all([proveDrift(driftBaseSha), readMergeBase()]);
+    if (sameTarget && drift.status !== 'overlap' && (drift.status === 'unavailable' || !mergeBaseSha)) {
+      [drift, mergeBaseSha] = await Promise.all([
+        drift.status === 'unavailable' ? proveDrift(driftBaseSha) : drift,
+        mergeBaseSha || readMergeBase(),
+      ]);
+    }
+    if (drift.status === 'zero_overlap' && mergeBaseSha === reviewBase.mergeBaseSha) {
+      const reusedReviewBase = tier1ReviewBase(reviewBase, observed.base);
+      if (!needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
+        const syncDrift = mergeBaseSha === driftBaseSha ? drift : await proveDrift(mergeBaseSha);
+        if (syncDrift.status === 'zero_overlap') reusedReviewBase.branchSyncBaseSha = mergeBaseSha;
+      }
+      return { ...observed, reusedReviewBase };
+    }
+  }
+  return sameTarget ? observed : { status: 'changed', scopeChanged };
 }
 
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated } = {}) {
@@ -1481,7 +1533,7 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   return result.workOrder;
 }
 
-function selectMergeHost({ workOrder, hosts = [], nodeMap, member, excludeHostIds = [] }) {
+function selectMergeHost({ workOrder, hosts = [], nodeMap, member, excludeHostIds = [], preferTier1BranchSync = false }) {
   const repo = normalizeRepo(workOrder.verificationPrecheck?.prReady?.repo || workOrder.prReady?.repo || workOrder.mergeState?.repo);
   const excluded = new Set([...excludeHostIds, ...(workOrder.mergeState?.failedHostIds || [])]);
   const eligible = hosts.filter((host) => {
@@ -1505,9 +1557,11 @@ function selectMergeHost({ workOrder, hosts = [], nodeMap, member, excludeHostId
     });
   });
   if (!eligible.length) return null;
+  const tier1Hosts = preferTier1BranchSync ? eligible.filter((host) => isHostUnifiedPremergeCapable(host, { minVersion: 3 })) : [];
+  const candidates = tier1Hosts.length ? tier1Hosts : eligible;
   const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
-  const preferred = eligible.filter((h) => executors.has(h.hostId));
-  const pool = preferred.length ? preferred : eligible;
+  const preferred = candidates.filter((h) => executors.has(h.hostId));
+  const pool = preferred.length ? preferred : candidates;
   return pool.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
 }
 
@@ -1529,6 +1583,22 @@ function mergeRequestId(order, pr) {
   return `merge_${crypto.createHash('sha256').update(JSON.stringify(binding)).digest('hex').slice(0, 32)}`;
 }
 
+function currentIsolatedPass(order, headSha, { requireBase = true } = {}) {
+  const review = order.verificationHistory?.at(-1);
+  const precheck = order.verificationPrecheck;
+  const base = precheck?.reviewBase;
+  const sync = precheck?.tier1BranchSync;
+  if (!review || review.isolatedVerifier !== true || review.verdict !== 'verified' || review.stage1ShortCircuit === true
+    || !order.verificationRunId || review.verificationRunId !== order.verificationRunId
+    || review.reviewedSha !== (sync?.originalReviewedHeadSha || headSha) || (sync && sync.headSha !== headSha)) return null;
+  if (!requireBase && !sync) return review;
+  if (base?.tier1BaseDriftReused === true) {
+    return base.fileOverlap === false && samePrScope(review.reviewedBase, base)
+      && review.reviewedBase.sha === base.originalReviewedBaseSha ? review : null;
+  }
+  return sameReviewBase(review.reviewedBase, base) ? review : null;
+}
+
 function hasCurrentMergeBinding(order) {
   if (!hasPendingMergeReceipt(order)) return false;
   const merge = order.mergeState;
@@ -1545,11 +1615,12 @@ function hasCurrentMergeBinding(order) {
     || merge.approvedHeadSha || order.verificationStatus === 'escalated';
   if (needsApproval && (merge.approvedHeadSha !== pr.headSha || order.approvedHeadSha !== pr.headSha
     || !(Date.parse(order.humanApprovedAt) <= Date.parse(merge.dispatchedAt)))) return false;
-  const review = order.verificationHistory?.at(-1);
-  if (review?.isolatedVerifier !== true || review.verdict !== 'verified' || review.stage1ShortCircuit === true
-    || review.reviewedSha !== pr.headSha || review.verificationRunId !== order.verificationRunId
-    || !(Date.parse(review.at) <= Date.parse(merge.dispatchedAt))) return false;
-  if (merge.verificationRunId || merge.deliveryKey) {
+  const legacyReceipt = !merge.verificationRunId && !merge.deliveryKey;
+  const review = currentIsolatedPass(order, pr.headSha, {
+    requireBase: !legacyReceipt || Boolean(merge.expectedBaseRef || order.verificationPrecheck.reviewBase),
+  });
+  if (!review || !(Date.parse(review.at) <= Date.parse(merge.dispatchedAt))) return false;
+  if (!legacyReceipt) {
     return merge.verificationRunId === order.verificationRunId && merge.deliveryKey === order.verificationPrecheck.deliveryKey
       && merge.requestId === mergeRequestId(order, pr);
   }
@@ -1588,6 +1659,7 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
     return { eligible: false, reason: 'work_order_active' };
   }
   const existingMerge = workOrder.mergeState || null;
+  if (existingMerge?.status === 'waiting_sync_ci') return { eligible: false, reason: 'ci_in_flight' };
   if (existingMerge?.status === 'stale_head') {
     return { eligible: false, reason: 'stale_head' };
   }
@@ -1612,7 +1684,8 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
   const trustedMergeReviewedSha = existingMerge?.reviewerVerified === true
     ? normalizeFullSha(existingMerge.reviewedHeadSha || '')
     : '';
-  const latestVerifiedSha = normalizeFullSha(latestVerified?.reviewedSha || '');
+  const latestVerifiedSha = normalizeFullSha(currentIsolatedPass(workOrder, currentHeadSha)
+    ? currentHeadSha : latestVerified?.reviewedSha || '');
   const reviewedSha = trustedMergeReviewedSha || latestVerifiedSha;
   const reviewerVerified = Boolean(
     (existingMerge?.reviewerVerified === true || latestVerified)
@@ -1639,8 +1712,7 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
     && Date.parse(existingMerge.leaseUntil || '') > nowMs) {
     return { eligible: false, reason: 'merge_in_flight', duplicate: true };
   }
-  const isL3 = prReady.riskTier === 'L3' || prReady.requiresHumanApproval === true || workOrder.verificationScopeRequiresApproval === true
-    || workOrder.pendingHumanApproval === true || workOrder.pendingApproval === true;
+  const isL3 = mergeNeedsApproval(workOrder, prReady);
   if (isL3) {
     const approvedSha = normalizeFullSha(workOrder.approvedHeadSha || '');
     if (!workOrder.humanApprovedAt || !approvedSha || approvedSha !== currentHeadSha) {
@@ -1691,29 +1763,26 @@ async function dispatchHostPrMerge({
   hosts ??= (await store.listHosts()).map((host) => ({
     ...host, online: host.online !== false && isHostOnline(host, nowMs),
   }));
-  const selectTarget = (order) => {
+  const selectTarget = (order, preferTier1BranchSync) => {
     const merge = order.mergeState;
     const reclaim = merge?.status === 'merging';
     return selectMergeHost({
       workOrder: order, hosts: reclaim ? hosts.filter((host) => host.hostId === merge.hostId) : hosts,
-      nodeMap, member, excludeHostIds: canRetryMergeOnAnotherHost(merge)
+      nodeMap, member, preferTier1BranchSync, excludeHostIds: canRetryMergeOnAnotherHost(merge)
         ? [...excludeHostIds, ...trackMergeHost(merge.attemptedHostIds, merge.hostId)] : excludeHostIds,
     });
   };
   const currentBaseReview = (order) => {
-    const reviewed = order.verificationHistory?.at(-1);
-    const { reviewBase } = order.verificationPrecheck;
-    return reviewed?.verdict === 'verified' && reviewed.isolatedVerifier === true
-      && reviewed.stage1ShortCircuit !== true && Boolean(order.verificationRunId)
-      && reviewed.verificationRunId === order.verificationRunId && reviewed.reviewedSha === order.verificationPrecheck.headSha
-      && reviewBase?.repo === plan.payload.repo && reviewBase.prNumber === plan.payload.prNumber
-      && sameReviewBase(reviewed.reviewedBase, reviewBase);
+    const { reviewBase, headSha } = order.verificationPrecheck;
+    return reviewBase?.repo === plan.payload.repo && reviewBase.prNumber === plan.payload.prNumber
+      && headSha === plan.payload.expectedHeadSha && Boolean(currentIsolatedPass(order, headSha));
   };
   const baseReviewed = currentBaseReview(workOrder);
   if (!selectTarget(workOrder)) {
     return { dispatched: false, reason: 'no_capable_merge_host', workOrder };
   }
-  const liveBase = baseReviewed ? await checkLiveReviewBase(workOrder) : { status: 'changed' };
+  const liveBase = baseReviewed ? await checkLiveReviewBase(workOrder, { allowTier1Reuse: true }) : { status: 'changed' };
+  roomSweepSignal()?.throwIfAborted();
   const nowIso = new Date(nowMs).toISOString();
   const leaseUntil = new Date(nowMs + MERGE_LEASE_MS).toISOString();
   const claim = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, async (latest) => {
@@ -1721,21 +1790,42 @@ async function dispatchHostPrMerge({
     if (!rechecked.eligible || rechecked.requestId !== plan.requestId) {
       return { abort: true, result: { ...rechecked, dispatched: false } };
     }
+    const reviewBase = liveBase.reusedReviewBase || latest.verificationPrecheck.reviewBase;
+    const autoSyncCount = latest.mergeState?.autoSyncCount || 0;
+    const tier1SyncEligible = !rechecked.isL3 && autoSyncCount < MAX_AUTO_SYNCS
+      && liveBase.reusedReviewBase?.tier1BaseDriftReused === true && reviewBase.branchSyncBaseSha === reviewBase.mergeBaseSha;
+    const targetHost = selectTarget(latest, tier1SyncEligible);
+    if (!targetHost) return { abort: true, result: { dispatched: false, reason: 'no_capable_merge_host' } };
+    const syncReady = latest.mergeState?.status === 'sync_ready';
+    const retryOnAnotherHost = canRetryMergeOnAnotherHost(latest.mergeState);
+    if (syncReady && (workOrder.mergeState?.status !== 'sync_ready'
+      || targetHost.hostId !== latest.mergeState.hostId || !await authorizedMergeOwner(store, latest))) return { abort: true };
     if (liveBase.status !== 'confirmed' || !currentBaseReview(latest)
       || !sameReviewBase(workOrder.verificationPrecheck?.reviewBase, latest.verificationPrecheck?.reviewBase)) {
       const result = { dispatched: false, reason: !baseReviewed ? 'missing_independent_review_for_base'
         : liveBase.status === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
-      return (['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status) || canRetryMergeOnAnotherHost(latest.mergeState))
+      if (syncReady && liveBase.status === 'unavailable') return { abort: true, result };
+      if (autoSyncCount > 0 && (syncReady || retryOnAnotherHost)) {
+        return { patch: branchSyncFallback(latest, 'BRANCH_UPDATE_BINDING_CHANGED', nowMs, liveBase.scopeChanged), result };
+      }
+      return (syncReady || retryOnAnotherHost || ['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status))
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
     }
-    const targetHost = selectTarget(latest);
-    if (!targetHost) return { abort: true, result: { dispatched: false, reason: 'no_capable_merge_host' } };
+    if (syncReady && latest.mergeState.code === 'STALE_BASE'
+      && reviewBase.sha === latest.mergeState.expectedBaseSha) {
+      return { patch: branchSyncFallback(latest, 'STALE_BASE', nowMs), result: { dispatched: false, reason: 'stale_review_base' } };
+    }
+    const verificationPrecheck = { ...latest.verificationPrecheck, reviewBase };
+    const { ref, sha } = reviewBase;
+    const requestId = mergeRequestId({ ...latest, verificationPrecheck }, verifiedPremergePr(latest));
+    const tier1Capable = isHostUnifiedPremergeCapable(targetHost, { minVersion: 3 });
+    const allowTier1BranchSync = tier1Capable && tier1SyncEligible;
+    const payload = { ...rechecked.payload, requestId, expectedBaseRef: ref, expectedBaseSha: sha,
+      ...(allowTier1BranchSync ? { allowTier1BranchSync: true } : {}) };
     const prior = latest.mergeState?.requestId === plan.requestId ? latest.mergeState : null;
-    const { ref, sha } = latest.verificationPrecheck.reviewBase;
-    const payload = { ...rechecked.payload, expectedBaseRef: ref, expectedBaseSha: sha };
     const mergeState = {
       status: 'merging',
-      requestId: rechecked.requestId,
+      requestId,
       verificationRunId: payload.verificationRunId,
       deliveryKey: latest.verificationPrecheck.deliveryKey,
       hostId: targetHost.hostId,
@@ -1748,6 +1838,10 @@ async function dispatchHostPrMerge({
       prUrl: payload.prUrl,
       expectedBaseRef: ref,
       expectedBaseSha: sha,
+      ...(tier1Capable ? { tier1Capable: true } : {}),
+      ...(allowTier1BranchSync ? { allowTier1BranchSync: true } : {}),
+      ...(autoSyncCount ? { autoSyncCount } : {}),
+      ...(latest.mergeState?.baseRetryCount ? { baseRetryCount: latest.mergeState.baseRetryCount } : {}),
       headSha: payload.expectedHeadSha,
       reviewedHeadSha: payload.expectedHeadSha,
       reviewerVerified: true,
@@ -1757,10 +1851,11 @@ async function dispatchHostPrMerge({
       leaseUntil,
       error: '',
     };
-    if (canRetryMergeOnAnotherHost(latest.mergeState) && !await authorizedMergeOwner(store, { ...latest, mergeState })) {
+    const patch = { ...(liveBase.reusedReviewBase ? { verificationPrecheck } : {}), mergeState };
+    if (retryOnAnotherHost && !await authorizedMergeOwner(store, { ...latest, ...patch })) {
       return { abort: true, result: { dispatched: false, reason: 'merge_owner_unauthorized' } };
     }
-    return { patch: { mergeState }, result: { claimed: true, payload, hostId: targetHost.hostId } };
+    return { patch, result: { claimed: true, payload, hostId: targetHost.hostId } };
   });
   if (!claim.result?.claimed) {
     return { dispatched: false, ...(claim.result || {}), workOrder: claim.workOrder || workOrder };
@@ -1783,7 +1878,7 @@ async function dispatchHostPrMerge({
     const failed = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
       const state = latest.mergeState;
       // The request ID stays stable across retries; only the current lease can be cleared.
-      if (state?.requestId !== plan.requestId || state.hostId !== hostId
+      if (state?.requestId !== payload.requestId || state.hostId !== hostId
         || state.status !== 'merging' || state.leaseUntil !== leaseUntil) {
         return { abort: true };
       }
@@ -1813,7 +1908,7 @@ async function dispatchHostPrMerge({
   }
   return {
     dispatched: true,
-    requestId: plan.requestId,
+    requestId: payload.requestId,
     hostId,
     payload,
     workOrder: claim.workOrder,
@@ -1877,6 +1972,21 @@ function matchesMergeReceipt(order, body, nowIso) {
     && Date.parse(verifiedAt) <= Date.parse(nowIso);
 }
 
+function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
+  const merge = order.mergeState;
+  return {
+    mergeState: {
+      ...merge, status: 'failed', code, leaseUntil: '', allowTier1BranchSync: false, failedAt: new Date(nowMs).toISOString(),
+      ...(merge.allowTier1BranchSync && code.startsWith('BRANCH_UPDATE_')
+        ? { autoSyncCount: Math.max(merge.autoSyncCount || 0, 1) } : {}),
+      error: `Tier-1 merge stopped (${code}). Resolve the branch or merge policy and submit the updated PR head for independent review.`,
+    },
+    ...(scopeChanged ? { verificationBaseRetry: {
+      ...order.verificationBaseRetry, forceFull: true, scopeChanged: true, previousBase: order.verificationPrecheck.reviewBase,
+    } } : {}),
+  };
+}
+
 async function recordHostPrMergeResult({
   store, roomId, workOrderId, hostId, body = {}, send, sendToUser, nowIso = new Date().toISOString(),
 }) {
@@ -1904,6 +2014,28 @@ async function recordHostPrMergeResult({
     if (!matchesMergeReceipt(latest, body, nowIso)) {
       return { abort: true, result: { ok: false, status: 409, code: 'MERGE_RECEIPT_MISMATCH', error: 'Merge receipt contradicts the dispatch.' } };
     }
+    if (['waiting_sync_ci', 'sync_ready'].includes(ms.status)) {
+      return { abort: true, result: { ok: true, deduplicated: true, merged: false } };
+    }
+    const nowMs = Date.parse(nowIso);
+    if (body.code === 'BRANCH_UPDATED_CLEAN' || body.branchUpdated === true) {
+      const pr = verifiedPremergePr(latest);
+      const syncedHeadSha = normalizeFullSha(body.headSha);
+      if (ms.allowTier1BranchSync !== true || mergeNeedsApproval(latest, pr) || !syncedHeadSha || syncedHeadSha === ms.headSha
+        || body.ok !== true || body.merged !== false || body.branchUpdated !== true || body.code !== 'BRANCH_UPDATED_CLEAN'
+        || body.previousHeadSha !== ms.headSha || body.baseSha !== ms.expectedBaseSha || body.prNumber !== ms.prNumber
+        || (ms.autoSyncCount || 0) >= MAX_AUTO_SYNCS) {
+        return { abort: true, result: { ok: false, status: 409, code: 'BRANCH_UPDATE_RECEIPT_MISMATCH',
+          error: 'Branch update receipt contradicts the authorized sync.' } };
+      }
+      return {
+        patch: { mergeState: {
+          ...ms, status: 'waiting_sync_ci', leaseUntil: '', code: '', autoSyncCount: (ms.autoSyncCount || 0) + 1,
+          branchUpdate: { headSha: syncedHeadSha, deadlineAt: nowMs + SYNC_CI_WINDOW_MS, nextCheckAt: nowMs },
+        } },
+        result: { ok: true, merged: false, branchUpdated: true, code: body.code },
+      };
+    }
     if (body.ok === true && body.merged === true && mergeCommitSha && !/^0+$/.test(mergeCommitSha)) {
       const verifiedAt = body.verifiedAt || nowIso;
       return {
@@ -1913,7 +2045,21 @@ async function recordHostPrMergeResult({
     }
     const code = String(body.code || (body.merged === true ? 'MERGE_UNCONFIRMED' : 'MERGE_FAILED')).trim().slice(0, 64);
     if (code === 'STALE_BASE' && ms.expectedBaseRef && ['merging', 'inconclusive'].includes(ms.status)) {
-      return { patch: retryPrReviewPatch(latest, { status: 'changed' }, Date.parse(nowIso)), result: { ok: true, merged: false, code } };
+      const retryExhausted = (ms.baseRetryCount || 0) >= MAX_BASE_RETRIES;
+      const canRetry = ms.tier1Capable === true && !mergeNeedsApproval(latest, verifiedPremergePr(latest))
+        && !retryExhausted;
+      return {
+        patch: canRetry ? { mergeState: { ...ms, status: 'sync_ready', code, leaseUntil: '',
+          baseRetryCount: (ms.baseRetryCount || 0) + 1, syncReadyDeadlineAt: nowMs + MERGE_LEASE_MS } }
+          : retryExhausted || ms.autoSyncCount > 0 ? branchSyncFallback(latest, code, nowMs)
+            : retryPrReviewPatch(latest, { status: 'changed' }, nowMs),
+        result: { ok: true, merged: false, code },
+      };
+    }
+    const reviewBase = latest.verificationPrecheck.reviewBase;
+    if (code.startsWith('BRANCH_UPDATE_') || (code === 'POLICY_BLOCKED' && reviewBase
+      && (reviewBase.tier1BaseDriftReused === true || reviewBase.mergeBaseSha !== reviewBase.sha))) {
+      return { patch: branchSyncFallback(latest, code, nowMs), result: { ok: true, merged: false, code } };
     }
     const isStale = code === 'STALE_HEAD';
     if (!isStale && ms.status === 'inconclusive') {
@@ -1968,6 +2114,82 @@ async function recordHostPrMergeResult({
   return { ok: true, status: 200, ...result, workOrder: order };
 }
 
+async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
+  const { mergeState: merge } = order;
+  const update = merge.branchUpdate;
+  if (update.nextCheckAt > nowMs && nowMs < update.deadlineAt) return order;
+  const owner = await authorizedMergeOwner(store, order);
+  if (!owner || mergeNeedsApproval(order, verifiedPremergePr(order))) return order;
+  const pr = verifiedPremergePr(order);
+  const reviewBase = order.verificationPrecheck.reviewBase;
+  let observed;
+  let ci;
+  let code = 'CI_WAIT_EXHAUSTED';
+  if (nowMs < update.deadlineAt) {
+    observed = await reader.readPullRequestBase(merge.prNumber, update.headSha, { liveBaseRef: reviewBase.ref });
+    code = observed.status === 'unavailable' ? 'unavailable' : 'BRANCH_UPDATE_BINDING_CHANGED';
+    if (observed.status === 'confirmed' && samePrTarget(observed.base, reviewBase)) {
+      ci = await reader.verifyPremerge({ prNumber: merge.prNumber, headSha: update.headSha,
+        live_e2e: pr.live_e2e, awaitingBranchUpdateCi: true });
+      if (ci.status === 'passed' && samePrTarget(ci.base, observed.base)) {
+        const checkDrift = (oldBaseSha) => reader.checkBaseDriftZeroOverlap({
+          oldBaseSha, newBaseSha: observed.base.sha,
+          prNumber: pr.prNumber, baseRef: observed.base.ref, headSha: update.headSha, reviewedHeadSha: pr.headSha,
+        });
+        const [reviewDrift, syncDrift] = await Promise.all([
+          checkDrift(reviewBase.originalReviewedBaseSha),
+          ...(reviewBase.branchSyncBaseSha !== reviewBase.originalReviewedBaseSha ? [checkDrift(reviewBase.branchSyncBaseSha)] : []),
+        ]);
+        const drift = [reviewDrift, syncDrift].find((result) => result?.status === 'overlap')
+          || (reviewDrift.status === 'zero_overlap' ? (syncDrift || reviewDrift) : reviewDrift);
+        if (drift.status === 'zero_overlap') {
+          const proof = await reader.verifyBranchUpdate({
+            reviewedHeadSha: pr.headSha, syncedHeadSha: update.headSha, newBaseSha: observed.base.sha, baseFiles: drift.baseFiles,
+          });
+          code = proof.status === 'confirmed' ? '' : proof.status;
+        } else {
+          code = drift.status;
+        }
+      } else {
+        code = ci.status === 'pending' || ci.retryable ? 'CI_PENDING' : 'CI_NOT_VERIFIED';
+      }
+    }
+  }
+  roomSweepSignal()?.throwIfAborted();
+  const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
+    if (latest.mergeState?.status !== 'waiting_sync_ci' || latest.mergeState.requestId !== merge.requestId
+      || latest.mergeState.branchUpdate?.nextCheckAt !== update.nextCheckAt
+      || latest.mergeState.branchUpdate?.headSha !== update.headSha || !await authorizedMergeOwner(store, latest)
+      || mergeNeedsApproval(latest, verifiedPremergePr(latest))) return { abort: true };
+    if (code === 'CI_PENDING' || code === 'unavailable') {
+      return { patch: { mergeState: { ...merge, branchUpdate: {
+        ...update, nextCheckAt: Math.min(update.deadlineAt, nowMs + 60_000),
+      } } } };
+    }
+    if (code) {
+      return { patch: branchSyncFallback(latest, code, nowMs,
+        observed?.base && !samePrScope(observed.base, reviewBase)) };
+    }
+    const headSha = update.headSha;
+    const verificationPrecheck = {
+      ...latest.verificationPrecheck, headSha, githubVerification: ci, prReady: { ...pr, headSha },
+      reviewBase: tier1ReviewBase(reviewBase, observed.base, observed.base.sha),
+      tier1BranchSync: { originalReviewedHeadSha: pr.headSha, headSha },
+    };
+    const requestId = mergeRequestId({ ...latest, verificationPrecheck }, verificationPrecheck.prReady);
+    const { branchUpdate, reconciliation, ...priorMerge } = merge;
+    return { patch: {
+      verificationPrecheck, headSha,
+      ...(latest.acceptedDelivery ? { acceptedDelivery: { ...latest.acceptedDelivery, headSha } } : {}),
+      mergeState: {
+        ...priorMerge, status: 'sync_ready', requestId, headSha, reviewedHeadSha: headSha,
+        allowTier1BranchSync: false, syncReadyDeadlineAt: nowMs + MERGE_LEASE_MS,
+      },
+    } };
+  });
+  return saved.workOrder || order;
+}
+
 module.exports = {
   VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
   verifiedPremergePr, evaluatePremergeFindings, delegatedReviewBase, checkLiveReviewBase, samePrScope, sameReviewBase, retryPrReviewPatch,
@@ -1975,6 +2197,6 @@ module.exports = {
   resolveIncrementalReviewBaseline, buildCategorySweepReworkEvidence, updateReviewMetrics, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,
   selectMergeHost, planHostPrMerge, dispatchHostPrMerge, recordHostPrMergeResult,
-  authorizedMergeOwner, confirmedMergePatch, notifyMergeResult,
+  authorizedMergeOwner, confirmedMergePatch, notifyMergeResult, reconcileTier1BranchUpdate, branchSyncFallback,
   resetHumanDecisionState, archiveVerifierSession, inspectVerifierExit,
 };
