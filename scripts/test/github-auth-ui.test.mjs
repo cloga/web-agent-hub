@@ -816,6 +816,117 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     } finally { await f.close(); }
   });
 
+  for (const status of ['authenticated', 'auth_required']) {
+    test(`restored GitHub probe errors reconcile to ${status} without a host action`, async () => {
+      const f = await fixture(390), { page } = f;
+      const releaseConfig = Promise.withResolvers();
+      try {
+        const ts = '2026-12-10T10:00:00.000Z';
+        const snapshot = { ...required, ts, payload: { ...required.payload, status: 'error',
+          ...(status === 'auth_required' ? { probeTimedOut: true } : {}) } };
+        const checkedAt = new Date(Date.parse(ts) + (status === 'authenticated' ? -5000 : 1000)).toISOString();
+        await page.route(/\/api\/sessions\/chat\/messages(\?|$)/, (route) => route.fulfill({
+          json: { session: { sessionId: 'chat', hostId: 'host-0', githubAuthStatuses: [snapshot] }, messages: [] },
+        }));
+        await page.route('**/api/github-auth/config', async (route) => {
+          await releaseConfig.promise;
+          await route.fulfill({ json: { hosts: [{ hostId: 'host-0', online: true, githubAuth: {
+            deviceLoginConfigured: true, profiles: [{ profileId: PROFILE_ID, status, checkedAt, login: LOGIN }],
+          } }] } });
+        });
+        const reloadChat = () => page.evaluate(() => window.uxFixture.loadMessages('chat', { isPoll: true }));
+        await reloadChat();
+        const card = page.locator('#messages .github-auth-card');
+        await card.getByText(status === 'authenticated' ? 'GitHub 状态检查失败' : 'GitHub 状态探测超时', { exact: true }).waitFor();
+        releaseConfig.resolve();
+        const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+        if (status === 'authenticated') await card.waitFor({ state: 'detached' });
+        else await login.and(page.locator('button:enabled')).waitFor();
+        await reloadChat();
+        if (status === 'authenticated') assert.equal(await card.count(), 0, 'same-timestamp replay cannot reopen the card');
+        else assert.equal(await card.getByText(/本地凭据未丢失|无需重新登录/).count(), 0);
+        assert.equal(f.calls.some(({ path, method }) => method === 'POST' && path.includes('/github-auth/')), false);
+      } finally {
+        releaseConfig.resolve();
+        await f.close();
+      }
+    });
+  }
+
+  test('chat refresh probes the matching online profile and waits for fresh inventory before showing login', async () => {
+    const f = await fixture(360), { page } = f;
+    const releaseResult = Promise.withResolvers();
+    try {
+      const ts = '2026-12-10T10:00:00.000Z';
+      let recovered = false, polls = 0;
+      await page.route('**/api/github-auth/config', (route) => route.fulfill({ json: {
+        hosts: [{ hostId: 'host-0', online: true, githubAuth: {
+          deviceLoginConfigured: true, checkedAt: '2026-12-10T10:01:00Z', profiles: [
+            { profileId: PROFILE_ID, status: 'auth_required', checkedAt: recovered ? '2026-12-10T10:00:01Z' : ts },
+            { profileId: 'other', status: 'authenticated', checkedAt: '2026-12-10T10:01:00Z', login: 'other' },
+          ],
+        } }],
+      } }));
+      await page.route('**/api/github-auth/operations/*', async (route) => {
+        if (++polls > 1) {
+          await releaseResult.promise;
+          recovered = true;
+        }
+        await route.fulfill({ json: {
+          operationId: new URL(route.request().url()).pathname.split('/').at(-1),
+          hostId: 'host-0', profileId: PROFILE_ID, status: recovered ? 'succeeded' : 'pending',
+        } });
+      });
+      await page.evaluate((event) => window.uxFixture.handleHubEvent(event), {
+        ...required, ts, payload: { ...required.payload, status: 'error' },
+      });
+      const card = page.locator('#messages .github-auth-card');
+      const refresh = card.getByRole('button', { name: '刷新宿主状态', exact: true });
+      const firstPoll = page.waitForResponse((response) => response.url().includes('/github-auth/operations/'));
+      await refresh.click();
+      await firstPoll;
+      assert.equal(await refresh.isDisabled(), true);
+      assert.equal(await card.getByText('GitHub 状态检查失败', { exact: true }).count(), 1);
+      const login = card.getByRole('button', { name: '登录 GitHub', exact: true });
+      assert.equal(await login.count(), 0, 'old evidence and a different profile cannot replace the error');
+      releaseResult.resolve();
+      await advancePoll(page);
+      await login.and(page.locator('button:enabled')).waitFor();
+      assert.equal(await card.getByText(/无需重新登录/).count(), 0);
+      assert.deepEqual(f.calls.filter(({ path }) => path.endsWith('/action')), [{
+        path: '/api/github-auth/hosts/host-0/action', method: 'POST', body: { action: 'refresh', profileId: PROFILE_ID },
+      }]);
+    } finally {
+      releaseResult.resolve();
+      await f.close();
+    }
+  });
+
+  for (const online of [true, false]) {
+    test(`chat refresh falls back to inventory when the host profile is ${online ? 'busy' : 'offline'}`, async () => {
+      const f = await fixture(390), { page } = f;
+      try {
+        let configReads = 0;
+        f.setBusy({ error: 'profile_busy' });
+        await page.route('**/api/github-auth/config', (route) => route.fulfill({ json: {
+          hosts: [{ hostId: 'host-0', online, githubAuth: {
+            profiles: ++configReads === 1 ? [] : [{
+              profileId: PROFILE_ID, status: 'authenticated', login: LOGIN, checkedAt: '2026-12-10T10:00:01Z',
+            }],
+          } }],
+        } }));
+        await page.evaluate((event) => window.uxFixture.handleHubEvent(event), {
+          ...required, ts: '2026-12-10T10:00:00Z', payload: { ...required.payload, status: 'error' },
+        });
+        const card = page.locator('#messages .github-auth-card');
+        await card.getByRole('button', { name: '刷新宿主状态', exact: true }).click();
+        await card.waitFor({ state: 'detached' });
+        assert.equal(f.calls.filter(({ path }) => path.endsWith('/action')).length, online ? 1 : 0);
+        assert.equal(f.calls.some(({ path }) => path.startsWith('/api/github-auth/operations/')), false);
+      } finally { await f.close(); }
+    });
+  }
+
   test('Receive-only WebSocket clients keep MCP, approval and question controls through authenticated HTTP', async () => {
     const f = await fixture(390), { page } = f;
     try {

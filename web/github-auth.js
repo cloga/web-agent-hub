@@ -128,13 +128,62 @@
       return this.hubDeviceLoginConfigured ? WAIT_FOR_UPDATE : LOGIN_SETUP;
     }
     loadCardHosts() {
-      if (this.cardHostsPending) return;
+      if (this.cardHostsPending) return this.cardHostsPending;
       const pending = this.cardHostsPending = this.load();
       void pending.then(() => {
         if (this.cardHostsPending !== pending) return;
         this.cardHostsPending = null;
         this.changed();
       });
+      return pending;
+    }
+    async refreshCardHost(entry) {
+      if (!this.isOwner() || entry.active || entry.submitting || entry.refreshing || entry.dismissed) return;
+      const generation = this.generation;
+      const current = () => generation === this.generation && this.isOwner() && this.entries.get(this.key(entry)) === entry;
+      entry.refreshing = true;
+      entry.refreshError = '';
+      this.changed();
+      try {
+        if (!this.hostFor(entry)) await this.loadCardHosts();
+        if (!current() || entry.dismissed) return;
+        const sameProfile = (other) => other.hostId === entry.hostId && other.profileId === entry.profileId;
+        const localBusy = [this.pendingSettingsOperation(entry.hostId), ...this.entries.values()]
+          .some((other) => other && other !== entry && sameProfile(other) && (other.active || other.submitting || other.refreshing));
+        if (!this.hostFor(entry)?.online) {
+          entry.refreshError = '宿主不可用，仅同步已保存的状态。';
+        } else if (localBusy || (entry.busy && !entry.busy.expired)) {
+          entry.refreshError = PROFILE_BUSY_FALLBACK;
+        } else {
+          // A host probe updates inventory without replacing the session's persisted evidence.
+          const target = { hostId: entry.hostId, profileId: entry.profileId };
+          const { operationId, expiresAt } = await this.requestOperation(target, 'refresh');
+          const deadline = Math.min(Date.parse(expiresAt), Date.now() + 30000);
+          while (current() && !entry.dismissed) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error(LABELS.timed_out);
+            const state = await this.getOperation(target, operationId, Math.min(12000, remaining));
+            if (!current() || entry.dismissed || state.status === 'succeeded') break;
+            if (state.status !== 'pending') throw new Error(statusError(state.error) || LABELS[state.status]);
+            await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now()))));
+          }
+        }
+      } catch (error) {
+        if (current()) {
+          entry.refreshError = isProfileBusyError(error) ? PROFILE_BUSY_FALLBACK
+            : error.data?.error === 'host_offline' ? '宿主离线，仅同步已保存的状态。'
+              : `刷新宿主状态失败：${error.message}`;
+        }
+      } finally {
+        if (current()) {
+          const loaded = await this.load();
+          if (current()) {
+            if (loaded === false) entry.refreshError ||= '宿主状态同步失败，请重试。';
+            entry.refreshing = false;
+            this.changed();
+          }
+        }
+      }
     }
     changed(entry) {
       if (entry?.settings) {
@@ -159,7 +208,7 @@
       const probeTimedOut = payload.probeTimedOut === true;
       const status = probeTimedOut ? 'error' : payload.status;
       const authenticated = status === 'authenticated';
-      if (status === 'auth_required' && entry?.authRecovered && evidenceAt <= previousEvidenceAt) return false;
+      if (!authenticated && entry?.authRecovered && evidenceAt <= previousEvidenceAt) return false;
       const interacting = entry?.active || entry?.submitting;
       if (interacting && (payload.repo !== entry.repo || (!authenticated && evidenceAt <= previousEvidenceAt))) return false;
       if (interacting && status === 'error') return true;
@@ -216,6 +265,9 @@
       for (const envelope of session.githubAuthStatuses.slice(0, 16)) {
         if (envelope?.sessionId === session.sessionId && Number.isFinite(Date.parse(envelope.ts))) this.handleEvent(envelope);
       }
+      if ([...this.entries.values()].some((entry) => entry.sessionId === session.sessionId && !entry.dismissed && entry.status === 'error')) {
+        this.loadCardHosts();
+      }
     }
     renderTo(container, sessionId) {
       if (!this.isOwner()) return;
@@ -255,6 +307,8 @@
         head.append(identity);
         card.append(head);
         const actions = node('div', '', 'mcp-auth-card-actions github-auth-actions');
+        const refresh = button('刷新宿主状态', () => this.refreshCardHost(entry));
+        refresh.disabled = Boolean(entry.refreshing || entry.submitting);
         if (deviceState(entry) && entry.active) {
           card.append(node('code', entry.userCode, 'github-device-code'));
           actions.append(button('复制代码', async () => {
@@ -276,11 +330,11 @@
           actions.append(cancel);
         } else if (entry.status === 'error') {
           card.append(node('p', entry.probeTimedOut ? PROBE_TIMEOUT_HINT : PROBE_ERROR_HINT, 'settings-hint'));
-          actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
+          actions.append(refresh);
         } else if (entry.status !== 'succeeded') {
           const login = button('登录 GitHub', () => this.begin(entry, 'login'), true);
           const host = this.hostFor(entry);
-          login.disabled = Boolean(entry.submitting) || !this.canDeviceLogin(host);
+          login.disabled = refresh.disabled || !this.canDeviceLogin(host);
           if (host && !this.canDeviceLogin(host)) card.append(node('p', this.loginHint(host), 'settings-hint'));
           else if (host?.online && host.githubAuth?.cliUpgradeRequired) {
             const ver = host.githubAuth.cliVersion ? `（当前 ${host.githubAuth.cliVersion}）` : '';
@@ -290,8 +344,7 @@
             actions.append(button('取消原操作', () => this.cancelBusy(entry)));
             actions.append(button('恢复查看原操作', () => this.resumeBusy(entry)));
           }
-          actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
-          actions.append(login);
+          actions.append(refresh, login);
         }
         if (!entry.active && !entry.submitting) actions.append(button('忽略', () => {
           entry.ignored = true;
@@ -302,6 +355,7 @@
         }));
         card.append(actions);
         if (entry.notice) card.append(node('p', entry.notice, 'settings-hint'));
+        if (entry.refreshError) card.append(node('p', entry.refreshError, 'settings-hint'));
         if (entry.error) card.append(node('p', entry.error, 'mcp-auth-card-error'));
         row.append(card);
         container.append(row);
@@ -400,8 +454,25 @@
       entry.finishedAt = Date.now();
       this.clearCode(entry);
     }
+    async requestOperation(entry, action) {
+      const operation = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/${action === 'login' ? 'login' : 'action'}`, {
+        method: 'POST', body: JSON.stringify({ profileId: entry.profileId,
+          ...(action === 'login' ? {} : { action }),
+          ...(action === 'login' && entry.force ? { force: true } : {}),
+          ...(entry.sessionId ? { sessionId: entry.sessionId } : {}), ...(entry.repo ? { repo: entry.repo } : {}) }),
+        timeoutMs: 12000,
+      });
+      if (!UUID.test(operation.operationId || '') || !Number.isFinite(Date.parse(operation.expiresAt))) throw new Error('无效的登录操作响应');
+      return operation;
+    }
+    async getOperation(entry, operationId, timeoutMs = 12000) {
+      const state = await this.api(`/api/github-auth/operations/${encodeURIComponent(operationId)}`, { cache: 'no-store', timeoutMs });
+      if (state.operationId !== operationId || state.hostId !== entry.hostId || state.profileId !== entry.profileId
+        || !['pending', 'code_ready', ...TERMINAL].includes(state.status)) throw new Error('无效的登录状态响应');
+      return state;
+    }
     async begin(entry, action) {
-      if (!this.isOwner() || entry.active || entry.submitting) return;
+      if (!this.isOwner() || entry.active || entry.submitting || entry.refreshing) return;
       const host = this.hostFor(entry);
       if (action === 'login' && !this.canDeviceLogin(host)) return;
       const existingProfile = host?.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
@@ -412,19 +483,12 @@
       entry.lastAction = action;
       entry.submitting = true;
       entry.status = 'pending';
-      entry.error = entry.notice = '';
+      entry.error = entry.notice = entry.refreshError = '';
       this.clearCode(entry);
       this.changed(entry);
       try {
-        const operation = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/${action === 'login' ? 'login' : 'action'}`, {
-          method: 'POST', body: JSON.stringify({ profileId: entry.profileId,
-            ...(action === 'login' ? {} : { action }),
-            ...(action === 'login' && entry.force ? { force: true } : {}),
-            ...(entry.sessionId ? { sessionId: entry.sessionId } : {}), ...(entry.repo ? { repo: entry.repo } : {}) }),
-          timeoutMs: 12000,
-        });
+        const operation = await this.requestOperation(entry, action);
         if (generation !== this.generation || !this.isOwner()) return;
-        if (!UUID.test(operation.operationId || '') || !Number.isFinite(Date.parse(operation.expiresAt))) throw new Error('无效的登录操作响应');
         entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt };
       } catch (error) {
         if (generation === this.generation && this.isOwner()) {
@@ -455,11 +519,8 @@
           this.changed(entry);
           return;
         }
-        const state = await this.api(`/api/github-auth/operations/${encodeURIComponent(active.operationId)}`,
-          { cache: 'no-store', timeoutMs: 12000 });
+        const state = await this.getOperation(entry, active.operationId);
         if (!current()) return;
-        if (state.operationId !== active.operationId || state.hostId !== entry.hostId || state.profileId !== entry.profileId
-          || !['pending', 'code_ready', ...TERMINAL].includes(state.status)) throw new Error('无效的登录状态响应');
         this.clearCode(entry);
         entry.status = entry.cancelPending ? 'cancel_pending' : state.status;
         if (!entry.cancelPending) entry.error = statusError(state.error) || '';
@@ -817,6 +878,29 @@
         }
       }
     }
+    reconcileCardHosts() {
+      let changed = false;
+      for (const entry of this.entries.values()) {
+        if (entry.dismissed || entry.active || entry.submitting || !['error', 'auth_required'].includes(entry.status)) continue;
+        const profile = this.hostFor(entry)?.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
+        const checkedAt = Date.parse(profile?.checkedAt);
+        if (!Number.isFinite(checkedAt)) continue;
+        if (profile.status === 'authenticated' && checkedAt >= entry.evidenceAt - 5000) {
+          entry.status = 'succeeded';
+          entry.login = profile.login || '';
+          entry.authRecovered = entry.dismissed = true;
+        } else if (entry.status === 'error' && profile.status === 'auth_required' && checkedAt > entry.evidenceAt) {
+          entry.status = 'auth_required';
+          entry.authRecovered = false;
+        } else continue;
+        entry.evidenceAt = Math.max(entry.evidenceAt, checkedAt);
+        entry.probeTimedOut = false;
+        this.clearBusy(entry);
+        entry.error = entry.notice = entry.refreshError = '';
+        changed = true;
+      }
+      return changed;
+    }
     async load() {
       if (!this.isOwner()) return;
       const generation = this.generation, sequence = this.loadSequence = (this.loadSequence || 0) + 1;
@@ -827,6 +911,7 @@
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         if (bindingRevision === this.bindingRevision) this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
+        const cardsChanged = this.reconcileCardHosts();
         for (const host of this.hosts) {
           const entry = this.settingsEntries.get(host.hostId);
           if (!entry || entry.active || entry.submitting || entry.busy) continue;
@@ -847,12 +932,14 @@
           this.renderBindings();
           this.renderDialog();
         }
+        if (cardsChanged) this.changed();
       } catch (error) {
-        if (generation !== this.generation || !this.isOwner()) return;
+        if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         if (this.panelError) this.panelError.textContent = error.message;
         else {
           for (const entry of this.entries.values()) if (entry.status === 'succeeded') entry.notice = `状态同步失败：${error.message}`;
         }
+        return false;
       }
     }
     async openPanel() {
