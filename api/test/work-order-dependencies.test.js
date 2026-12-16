@@ -330,16 +330,27 @@ test('permanently blocked queues retire even when dependencyState already record
   const roomId = smSession.sessionId;
   const nowMs = Date.now();
   const at = new Date(nowMs).toISOString();
-  const root = await store.createWorkOrder(roomId, { workOrderId: 'wo_pred', status: 'stopped' });
-  const queued = await store.createWorkOrder(roomId, {
-    workOrderId: 'wo_child', status: 'queued_blocked', verificationStatus: 'verifying', verificationReworkPending: true,
-    dependsOn: [{ kind: 'verified', workOrderId: root.workOrderId, roomId }],
-    followupHook: { status: 'wake_pending', wakeLeaseUntil: nowMs + 1000 },
-  });
-  const evaluation = await evaluateWorkOrderDependencies(queued, { roomOrders: [root, queued], nowMs });
+  const projectRepo = { repo: 'example/project' };
+  const root = await store.createWorkOrder(roomId, { workOrderId: 'wo_pred', status: 'running', projectRepo });
+  const dispatch = () => sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId: roomId },
+    headers: { cookie: ownerCookie() },
+    body: {
+      targetHostId: 'worker-a', projectRepo: projectRepo.repo, title: 'Blocked child', prompt: 'Run after the prerequisite',
+      acceptanceCriteria: ['Verify the outcome'], dependsOn: [root.workOrderId], idempotencyKey: 'blocked-child',
+    },
+  }));
+  const created = await dispatch();
+  assert.equal(created.status, 201);
+  const { workOrder: queued } = created.jsonBody;
+  assert.deepEqual(queued.nodes, {});
+  const { workOrder: stopped } = await store.mutateWorkOrder(roomId, root.workOrderId, () => ({ patch: { status: 'stopped' } }));
+  const evaluation = await evaluateWorkOrderDependencies(queued, { roomOrders: [stopped, queued], nowMs });
   assert.equal(evaluation.state, 'permanently_blocked');
   await store.mutateWorkOrder(roomId, queued.workOrderId, () => ({ patch: {
     dependencyState: { status: evaluation.state, blockers: evaluation.blockers, reason: evaluation.reason, checkedAt: at },
+    verificationStatus: 'verifying', verificationReworkPending: true,
+    followupHook: { status: 'wake_pending', wakeLeaseUntil: nowMs + 1000 },
   } }));
 
   const promote = () => sessions.promoteQueuedBlockedWorkOrder(store, roomId, queued.workOrderId, { nowMs });
@@ -367,6 +378,12 @@ test('permanently blocked queues retire even when dependencyState already record
   assert.deepEqual(await promote(), { changed: false, state: 'skipped' });
   assert.deepEqual(await store.getWorkOrder(roomId, queued.workOrderId), retired);
   assert.equal(sent.length, 0);
+  const replay = await dispatch();
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.deduplicated, true);
+  assert.equal(replay.jsonBody.queuedBlocked, false);
+  assert.equal(replay.jsonBody.workOrder.workOrderId, queued.workOrderId);
+  assert.equal(replay.jsonBody.summary.status, retired.status);
 });
 
 test('queued dependencies can be edited and stopped before the order retires', async (t) => {
@@ -439,6 +456,7 @@ test('archived Super Master queues retire without creating execution; active roo
   const projectRepo = { repo };
   const createQueued = (roomId, workOrderId, extra = {}) => store.createWorkOrder(roomId, {
     workOrderId, status: 'queued_blocked', createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo },
+    targetHostIds: ['worker-a'], nodes: {},
     queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo },
     ...extra,
   });
@@ -476,16 +494,27 @@ test('archived Super Master queues retire without creating execution; active roo
     assert.match(saved.dependencyState.reason, /archived.*active phase/);
     assert.equal(isClosedForSweep(saved), true);
     assert.equal(isActiveWorkOrderForStatus(saved), false);
+    await t.test(`${id}: full and compact detail agree on the retired status`, async () => {
+      for (const compact of ['0', '1']) {
+        const detail = await sessions.handleGetWorkOrder({
+          ...makeReq({ params: { sessionId: archivedRoom, workOrderId: id }, headers: { cookie: ownerCookie() } }),
+          query: new URLSearchParams({ compact }),
+        });
+        assert.equal(detail.status, 200);
+        assert.equal(detail.jsonBody.workOrder.status, status);
+        assert.equal(detail.jsonBody.summary.status, status);
+      }
+    });
   }
   const stranded = await store.getWorkOrder(archivedRoom, 'wo_stranded');
   assert.equal(stranded.followupHook.status, 'cancelled');
   assert.equal(stranded.followupHook.cancelReason, 'archived_phase_frozen');
   assert.deepEqual((await store.getWorkOrder(archivedRoom, 'wo_closed_pr')).followupHook, { status: 'disposed' });
   assert.deepEqual(broadcasts.map(({ type, sessionId, payload }) =>
-    [type, sessionId, payload.workOrder.workOrderId, payload.workOrder.status]), [
-    ['room.work_order', archivedRoom, 'wo_stranded', 'blocked'],
-    ['room.work_order', archivedRoom, 'wo_closed_pr', 'cancelled'],
-    ['room.work_order', archivedRoom, 'wo_stale_stopped', 'cancelled'],
+    [type, sessionId, payload.workOrder.workOrderId, payload.workOrder.status, payload.summary.status]), [
+    ['room.work_order', archivedRoom, 'wo_stranded', 'blocked', 'blocked'],
+    ['room.work_order', archivedRoom, 'wo_closed_pr', 'cancelled', 'cancelled'],
+    ['room.work_order', archivedRoom, 'wo_stale_stopped', 'cancelled', 'cancelled'],
   ]);
   assert.equal(created.mock.callCount(), 0);
   assert.equal(sent.length, 0);

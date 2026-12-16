@@ -204,11 +204,14 @@ function summarizeWorkOrder(workOrder) {
     (a) => a && (a.status === WORK_ORDER_APPEND_STATUSES.QUEUED || a.status === WORK_ORDER_APPEND_STATUSES.RUNNING),
   ).length;
   const latestAppend = appends.length > 0 ? appends[appends.length - 1] : null;
+  // An order can be retired before any execution node exists to derive a status from.
+  const lifecycleStatus = workOrder.status === 'queued_blocked'
+    || (TERMINAL_STATUSES.has(workOrder.status) && Object.keys(nodes).length === 0);
   return {
     workOrderId: workOrder.workOrderId,
     roomId: workOrder.roomId,
     title: workOrder.title || '派单任务',
-    status: workOrder.status === 'queued_blocked' ? 'queued_blocked' : deriveWorkOrderStatus(nodes, targetIds, appends),
+    status: lifecycleStatus ? workOrder.status : deriveWorkOrderStatus(nodes, targetIds, appends),
     executionMode: (workOrder.configSnapshot && workOrder.configSnapshot.executionMode) || 'hitl',
     appendCount: appends.length,
     activeAppendCount,
