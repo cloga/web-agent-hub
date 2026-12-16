@@ -487,6 +487,8 @@ async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
   const { workOrder } = await f.store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => ({ patch: {
     status: 'failed', taskType: 'implementation', configSnapshot,
     continuationOf: root, pivotRoot: root, followupOf,
+    handoverSnapshot: { nextStep: 'Resume checkpoint from the immediate predecessor' },
+    verificationHistory: [{ verdict: 'rejected', evidence: 'Finish restart coverage' }],
     ...(followupHook ? { followupHook } : {}),
     nodes: { worker: { ...latest.nodes.worker, status: 'failed', interruptionKind: 'host_restart' } },
   } }));
@@ -523,6 +525,11 @@ test('Path B reassigns through real creation and inherits lineage, criteria and 
   assert.equal(workOrderId, replacement.workOrderId);
   assert.notEqual(followupId, f.followupHook.followupId);
   assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'reviewer').length, 1);
+  const { envelope } = f.network.find(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'reviewer');
+  assert.match(envelope.payload.prompt, /nextStep: Resume checkpoint from the immediate predecessor/);
+  assert.match(envelope.payload.prompt, /latestVerificationEvidence: Finish restart coverage/);
+  assert.equal(envelope.payload.prompt.split('<untrusted_handover_snapshot').length - 1, 1);
+  assert.doesNotMatch(replacement.prompt, /<untrusted_handover_snapshot/);
   assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, await f.store.listPendingTurns('reviewer'))).length, 1);
 });
 
@@ -1586,6 +1593,12 @@ async function stoppedContinuationFixture(t) {
   const f = await fixture(t);
   const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
   const deliveryContract = { state: 'issue_created', title: 'Track the regression' };
+  await f.store.mutateWorkOrder(source.roomId, source.workOrderId, () => ({
+    patch: {
+      handoverSnapshot: { completedCriteria: ['Schema wired'], nextStep: 'Continue the tested checkpoint' },
+      verificationHistory: [{ verdict: 'rejected', evidence: 'Add continuation coverage' }],
+    },
+  }));
   const acceptanceCriteria = [...f.workOrder.acceptanceCriteria, `deliveryContract: issue_created ${deliveryContract.title}`];
   await f.store.upsertHost({ hostId: 'reviewer', workspaceTree: [{
     workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' },
@@ -1648,6 +1661,10 @@ for (const queued of [false, true]) {
       await sessions.promoteQueuedBlockedWorkOrder(f.store, child.roomId, child.workOrderId);
       assert.equal((await f.store.listPendingTurns('reviewer')).length, 0, 'Dequeue must recheck the original creator');
       await f.store.saveAgentNode(reviewer);
+      await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, () => ({
+        patch: { handoverSnapshot: { nextStep: 'Use the latest dequeued checkpoint' },
+          verificationHistory: [{ verdict: 'verified', evidence: 'Latest dequeue evidence' }] },
+      }));
       const promoted = await sessions.promoteQueuedBlockedWorkOrder(f.store, child.roomId, child.workOrderId);
       assert.equal(promoted.state, 'dispatched');
     }
@@ -1656,6 +1673,9 @@ for (const queued of [false, true]) {
     assert.deepEqual(source.supersededBy, { roomId: child.roomId, workOrderId: child.workOrderId });
     const pending = await f.store.listPendingTurns('reviewer');
     assert.equal(pending.length, 1);
+    const sent = f.network.find(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'reviewer').envelope.payload.prompt;
+    assert.match(sent, queued ? /nextStep: Use the latest dequeued checkpoint/ : /nextStep: Continue the tested checkpoint/);
+    assert.match(sent, queued ? /latestVerificationEvidence: Latest dequeue evidence/ : /latestVerificationEvidence: Add continuation coverage/);
     assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, pending)).length, 1, 'Host can claim the authorized replacement');
     assert.equal((await f.dispatch({ ...extra, dispatchKey: keys[winner] })).jsonBody.code, 'CONTINUATION_SUPERSEDED');
   });

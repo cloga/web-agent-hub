@@ -5654,9 +5654,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           if (!currentAccess.ok) failure = currentAccess.reason;
           return currentAccess.ok;
         };
+        const dispatchAccess = await checkAccess(claim.workOrder);
+        if (!dispatchAccess.ok) return { error: continuationFailure(dispatchAccess.reason) };
         const execPrompt = buildWorkOrderPrompt({
           workOrder: claim.workOrder, nodeSnapshot: snapshot,
           roomTitle: session.isSuperMaster ? 'Super Master 直派' : (session.title || 'Group Chat'),
+          continuationSource: dispatchAccess.sourceOrder,
         });
         await store.appendMessage(node.execSessionId, {
           messageId: sanitizeId(`resume_${node.turnId}`), createdAt: order.createdAt, turnId: node.turnId,
@@ -6433,7 +6436,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       }
       return true;
     };
-    let accessFailure;
+    let accessFailure, continuationSource;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
       const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
       const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
@@ -6442,6 +6445,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         accessFailure = access.reason;
         return false;
       }
+      continuationSource = access.sourceOrder;
       if (hostRestart) {
         const { roomId, workOrderId } = order.continuationOf;
         const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
@@ -6461,7 +6465,9 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
     const snapshot = order.configSnapshot.nodes[node.hostId];
-    const prompt = buildWorkOrderPrompt({ workOrder: order, nodeSnapshot: snapshot, roomTitle: ownerSession.title });
+    const prompt = buildWorkOrderPrompt({
+      workOrder: order, nodeSnapshot: snapshot, roomTitle: ownerSession.title, continuationSource,
+    });
     await store.appendMessage(node.execSessionId, {
       messageId: sanitizeId(`auto_${node.turnId}`), createdAt: order.createdAt, turnId: node.turnId,
       role: 'user', content: prompt, senderType: 'member', senderId: member.memberId,
@@ -7741,9 +7747,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       { kind: 'direct', hostId: chosenHostId, workspaceId: wsId, workspacePath: wsPath },
       currentNodes, order, { ...explicitContinuationAccess(order), targetRoomId: order.roomId },
     );
+    let continuationSource;
     if (wo.continuationOf) {
       const access = await checkContinuation(wo, maps.nodeMap);
       if (!access.ok) return { changed: false, state: `continuation_${access.reason}` };
+      continuationSource = access.sourceOrder;
     }
     const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
@@ -7829,6 +7837,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       workOrder: promoted.workOrder,
       nodeSnapshot: nodeSnap,
       roomTitle: roomSession?.isSuperMaster ? 'Super Master 直派' : (roomSession?.title || 'Group Chat'),
+      continuationSource,
     });
     await store.appendMessage(execSessionId, {
       turnId,

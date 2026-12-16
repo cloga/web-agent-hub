@@ -32,7 +32,7 @@ When a long-running work order is interrupted by a host restart or reassigned ac
   - Writable only by authorized members or hosts assigned to the target work order.
   - Rejects writes on stopped, cancelled, or superseded work orders (`409 work_order_closed`).
   - Rejects Git branch/commit checkpoints on read-only work orders (`400 readonly_order_cannot_publish_git_checkpoint`).
-  - Supports optional remote GitHub ref verification (`verifyGitHubRemoteBranchSha` when `HUB_HANDOVER_VERIFY_GITHUB_REMOTE=1` or an injected `verifyRemoteCommit` verifier).
+  - Verifies Git checkpoints against the exact branch tip in the bound GitHub repository, using the existing scoped read credential when configured. Caller-supplied `verifiedRemoteSha` or `pushStatus` is not proof. Ref lookup failure leaves the prior checkpoint intact. Older non-reserved branch receipts remain readable but cannot advance on that branch.
 
 ## Explicit continuation after `stop_task` (2026-12-16)
 
@@ -40,15 +40,13 @@ An authorized `dispatch_task` with `continuationOf` can replace a stopped work o
 
 Automatic host-restart, lead-triage, and timeout continuation still reject a stopped source with `409 CONTINUATION_SOURCE_STOPPED`. A competing replacement returns `409 CONTINUATION_IN_PROGRESS` or `CONTINUATION_SUPERSEDED`; revoked route access returns `403 FORBIDDEN`.
 
-## Milestone WIP Push Gate (`pushMilestoneWipCheckpoint`)
+## Milestone WIP Push
 
-Before advancing `branch` / `headSha` at milestones (`implementation_complete`, `local_tests_passed`, `critic_returned`, `wip_checkpoint`):
+At `implementation_complete`, `local_tests_passed`, or `critic_returned`, use this only for commits already reviewed and explicitly allowed to publish under the work order's existing permissions. It works the same from DSH and Copilot on the execution host:
 
-1. Blocks force-push (`forcePush: true`) and protected/baseline branches (`main`, `master`, `HEAD`, `baselineRef`).
-2. Requires the isolated worktree `HEAD` branch to match the declared isolated work-order branch.
-3. Validates all committed changed file paths are safe repository-relative paths (blocking sensitive files) and scans added diff lines for high-confidence credentials.
-4. Pushes only `HEAD:refs/heads/<branch>` without `--force`, then confirms via `git ls-remote <remote> refs/heads/<branch>` that the remote SHA equals local `HEAD` before returning `verifiedRemoteSha`.
-5. Never modifies the primary target checkout or `main`. WIP checkpoints are recovery state only and never satisfy delivery or merge gates.
+1. Use the reserved branch `wip/<first 32 hex characters of SHA-256(roomId + "/" + workOrderId)>` in a linked worktree of the locked checkout. Fetch the authorized baseline first. Review the entire range, including changes in earlier commits; leave unrelated files, staged changes and merge commits out of the WIP.
+2. From a Hub source checkout run `node scripts/push-work-order-checkpoint.mjs <locked-checkout> <worktree> <roomId> <workOrderId> <reviewedHeadSha> [baselineRef]` (`baselineRef` defaults to `main`). This checks worktree identity, branch ownership, reviewed SHA, changed paths, and high-confidence credentials. It pushes only the pinned SHA to the reserved ref on `origin`, without force, tags or submodule pushes. It verifies the destination ref before returning a receipt and does not change checkout branches, indexes or files.
+3. Only on `ok: true`, send the receipt's `branch`, `headSha`, `verifiedRemoteSha` and `verifiedRemoteAt` with the milestone and sanitized progress fields to the handover endpoint. Send a stable `eventId` and the `checkpoint.expectedRevision` read from the ledger (zero for a new snapshot). On a conflict, reread the ledger before sending any new update. WIP checkpoints are recovery state only, not delivery, verification, or merge approval.
 
 ## Automatic Prompt Injection
 
@@ -56,9 +54,9 @@ Before advancing `branch` / `headSha` at milestones (`implementation_complete`, 
 - **Hard context budget**: The entire rendered block including opening and closing tags is strictly `<= 4,096` UTF-8 bytes, sliced cleanly at Unicode code-point boundaries.
 - **Missing or unsafe snapshots**: When no snapshot exists, the block explicitly reports `snapshotStatus: missing` and supplies only the bounded latest `verificationHistory` summary. If a stored snapshot fails safety validation on read, injection fails closed (`snapshotStatus: omitted`).
 - **Entry points wired in Phase 1**:
-  - `api/src/lib/hostRestartRecovery.js`: both `buildHostRestartResumePrompt` (same-host hot resume) and `buildHostRestartReassignPrompt` (cross-host deterministic reassignment).
-  - `api/src/lib/workOrders.js`: `buildWorkOrderPrompt` automatically injects `<untrusted_handover_snapshot>` for `continuationOf` work orders (accepting `continuationSource`, `workOrder.priorHandoverSnapshot`, or `workOrder.handoverSnapshot`, and deduplicating if the prompt already embeds `<untrusted_handover_snapshot>`).
-- **Known follow-up seam**: Manual `POST /api/sessions/{sessionId}/work-orders` continuation creation in `api/src/functions/sessions.js` already copies `verificationHistory` from `continuationSource`; forwarding `priorHandoverSnapshot: continuationSource.handoverSnapshot` in `sessions.js` (or calling `resolveContinuationHandoverContext`) was intentionally deferred from this PR to keep parallel orchestration PRs conflict-free. Phase 2 will add zero-LLM graceful-shutdown / crash-restart extraction in host adapters.
+  - `api/src/lib/hostRestartRecovery.js` builds the same-host resume block after recovery and execution route authorization.
+  - `api/src/functions/sessions.js` passes the immediate, ACL-checked predecessor to the shared dispatch prompt for manual, dependency-queued and automatic `continuationOf` orders, including cross-host restart recovery. The block is generated at dispatch, not copied into the replacement ledger prompt. Handover tags in task prose are escaped and cannot substitute for the real block. Unsafe verification evidence is withheld while safe fields such as the verdict are retained.
+- Phase 2 shutdown and crash-time extraction is not part of milestone publication.
 
 ## Running append recovery
 

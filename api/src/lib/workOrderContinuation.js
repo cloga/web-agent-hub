@@ -82,7 +82,8 @@ async function evaluateContinuationAccess(store, member, sourceRef, rootRef, tar
       || (creator !== member && !await canAccessWorkOrderTargets(store, creator, order, nodeMap))) return denied('forbidden');
     ref = order.continuationOf || (rootRef && !seen.has(`${rootRef.roomId}/${rootRef.workOrderId}`) ? rootRef : null);
   }
-  return continuationSourceState(source, replacement, options);
+  const state = continuationSourceState(source, replacement, options);
+  return state.ok ? { ...state, sourceOrder: source } : state;
 }
 
 async function canAccessContinuation(...args) {

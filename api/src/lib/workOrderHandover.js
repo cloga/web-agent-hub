@@ -1,6 +1,9 @@
 'use strict';
 
 const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { realpathSync } = require('node:fs');
+const { isAbsolute } = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { escapeXmlText } = require('./superMaster');
@@ -135,6 +138,7 @@ const ABSOLUTE_PATH_PATTERNS = [
   /(?:^|[\s"'`(=,;])\/\/[a-z0-9_.-]+\/[a-z0-9_.$ -]+/i,
   /\bfile:\/\/[^\s"'`<>]*/i,
   /(?:^|[\s"'`(=:,;[\]])\/(?:Users|home|root|etc|var|tmp|opt|usr|srv|mnt|Volumes|private|proc|sys|dev|Library|Applications|Windows|ProgramData)(?:\/|\b)/i,
+  /(?:^|[\s"'`(=:,;[\]])\/[\p{L}\p{N}_.-]+[\\/]/u,
   /(?:^|[\s"'`(=:,;[\]])~(?:[a-z0-9._-]+)?\/[^\s"'`<>]*/i,
 ];
 
@@ -652,7 +656,7 @@ function validateHandoverSnapshot(rawInput, {
 
   if (rawInput.eventId !== undefined && rawInput.eventId !== '') {
     const cleanEventId = sanitizeId(rawInput.eventId);
-    if (!cleanEventId || cleanEventId !== String(rawInput.eventId).trim() || cleanEventId.length > 80) {
+    if (typeof rawInput.eventId !== 'string' || !cleanEventId || cleanEventId !== rawInput.eventId.trim() || cleanEventId.length > 80) {
       return { ok: false, status: 400, code: 'invalid_event_id', field: 'eventId', reason: 'eventId must be a safe identifier (1–80 chars).' };
     }
     const forbiddenEvent = detectForbiddenHandoverText(cleanEventId, { forbiddenIdentifiers });
@@ -926,6 +930,11 @@ function makeRejectionRecord(validation, nowMs = Date.now()) {
   };
 }
 
+function milestoneWipBranch(roomId, workOrderId) {
+  if (!roomId || !workOrderId || sanitizeId(roomId) !== roomId || sanitizeId(workOrderId) !== workOrderId) return '';
+  return `wip/${createHash('sha256').update(`${roomId}/${workOrderId}`).digest('hex').slice(0, 32)}`;
+}
+
 async function verifyGitHubRemoteBranchSha({
   repo,
   branch,
@@ -982,12 +991,17 @@ function summarizeLatestVerification(verificationHistory) {
   const list = Array.isArray(verificationHistory) ? verificationHistory.filter((entry) => entry && typeof entry === 'object') : [];
   if (!list.length) return null;
   const latest = list[list.length - 1];
-  const verdict = String(latest.verdict || latest.status || '').trim().slice(0, 40);
-  const at = String(latest.at || latest.createdAt || '').trim().slice(0, 40);
+  const safeSummary = (value, limit) => {
+    if (typeof value !== 'string' || value.length > 4096
+      || detectForbiddenHandoverText(value.replace(/\r\n?/g, '\n'))) return '';
+    return redact(value.replace(/\s+/g, ' ').trim(), limit).toWellFormed();
+  };
+  const verdict = safeSummary(latest.verdict || latest.status, 40);
+  const at = safeSummary(latest.at || latest.createdAt, 40);
   const attempt = Number.isSafeInteger(Number(latest.attempt)) ? Number(latest.attempt) : null;
-  const verificationRunId = String(latest.verificationRunId || '').trim().slice(0, 64);
-  const reason = redact(String(latest.reason || '').replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim(), 220);
-  const evidence = redact(String(latest.evidence || '').replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim(), 260);
+  const verificationRunId = safeSummary(latest.verificationRunId, 64);
+  const reason = safeSummary(latest.reason, 220);
+  const evidence = safeSummary(latest.evidence, 260);
   if (!verdict && !reason && !evidence) return null;
   return {
     ...(verdict ? { verdict } : {}),
@@ -1017,10 +1031,8 @@ function formatFailedApproachLine(item) {
   return '';
 }
 
-function hasHandoverInjectionBlock(text) {
-  const value = String(text || '');
-  return (value.includes(HANDOVER_OPEN_TAG) || /^<untrusted_handover_snapshot\s+trust="untrusted_data"/m.test(value))
-    && value.includes(HANDOVER_CLOSE_TAG);
+function escapeHandoverTags(text) {
+  return text.replace(/<\/?untrusted_handover_snapshot\b[^<>]*>/gi, escapeXmlText);
 }
 
 function buildHandoverInjectionBlock({
@@ -1028,13 +1040,12 @@ function buildHandoverInjectionBlock({
   handoverSnapshot,
   verificationHistory,
   sourceRef = null,
-  targetHostId = '',
   includeMissingNotice = true,
   maxBytes = HANDOVER_INJECTION_MAX_BYTES,
 } = {}) {
   const effectiveSnapshot = handoverSnapshot !== undefined
     ? handoverSnapshot
-    : (sourceOrder?.handoverSnapshot || (targetHostId ? sourceOrder?.nodes?.[targetHostId]?.handoverSnapshot : null) || null);
+    : (sourceOrder?.handoverSnapshot || null);
   const effectiveHistory = verificationHistory !== undefined
     ? verificationHistory
     : (sourceOrder?.verificationHistory || []);
@@ -1045,7 +1056,8 @@ function buildHandoverInjectionBlock({
       : null);
 
   const wrapperOverhead = utf8ByteLength(`${HANDOVER_OPEN_TAG}\n\n${HANDOVER_CLOSE_TAG}`);
-  const bodyBudget = Math.max(0, maxBytes - wrapperOverhead);
+  const bodyBudget = Math.min(maxBytes, HANDOVER_INJECTION_MAX_BYTES) - wrapperOverhead;
+  if (bodyBudget < 0) return '';
   const lines = [];
   let usedBytes = 0;
 
@@ -1094,11 +1106,11 @@ function buildHandoverInjectionBlock({
   );
   const snapshotBudget = Math.max(0, bodyBudget - verificationReserve);
 
-  const tryPushSnapshotLine = (rawLine) => {
-    const escaped = escapeXmlText(String(rawLine || '').replace(/\r\n?/g, '\n'));
+  const tryPushSnapshotLine = (rawLine, reserve = 0) => {
+    const escaped = escapeXmlText(String(rawLine || '').replace(/\r\n?/g, '\n')).toWellFormed();
     if (!escaped) return false;
     const sep = lines.length ? 1 : 0;
-    const remaining = snapshotBudget - usedBytes - sep;
+    const remaining = snapshotBudget - usedBytes - sep - reserve;
     if (remaining < 16) return false;
     const candidate = utf8ByteLength(escaped) <= remaining ? escaped : sliceUtf8Bytes(escaped, remaining, '…');
     if (!candidate) return false;
@@ -1108,7 +1120,7 @@ function buildHandoverInjectionBlock({
   };
 
   const hasLegacySummary = effectiveSnapshot && typeof effectiveSnapshot === 'object' && !Array.isArray(effectiveSnapshot)
-    && !isStructuredHandoverSnapshot(effectiveSnapshot)
+    && Object.keys(effectiveSnapshot).every((key) => key === 'summary' || key === 'checkpoint')
     && (typeof effectiveSnapshot.summary === 'string' || typeof effectiveSnapshot.checkpoint === 'string');
 
   if (!effectiveSnapshot) {
@@ -1116,9 +1128,8 @@ function buildHandoverInjectionBlock({
     tryPushSnapshotLine('snapshotStatus: missing (no handover snapshot recorded on predecessor; rely on verified remote Git state and verification summary)');
   } else if (hasLegacySummary) {
     const rawLegacy = String(effectiveSnapshot.summary || effectiveSnapshot.checkpoint || '').trim();
-    const unsafe = detectForbiddenHandoverText(rawLegacy);
-    if (unsafe) {
-      tryPushSnapshotLine(`snapshotStatus: omitted (${unsafe.code}; unsafe legacy snapshot was not injected)`);
+    if (utf8ByteLength(rawLegacy) > HANDOVER_SNAPSHOT_MAX_BYTES || detectForbiddenHandoverText(rawLegacy)) {
+      tryPushSnapshotLine('snapshotStatus: omitted (unsafe legacy snapshot was not injected)');
     } else {
       const safeLegacy = redact(rawLegacy, 600);
       tryPushSnapshotLine('snapshotStatus: legacy');
@@ -1127,28 +1138,33 @@ function buildHandoverInjectionBlock({
   } else if (!isSafeForInjection(effectiveSnapshot, { baselineRef: sourceOrder?.configSnapshot?.baselineRef || '' })) {
     tryPushSnapshotLine('snapshotStatus: omitted (stored snapshot failed safety validation and was not injected)');
   } else {
-    tryPushSnapshotLine('snapshotStatus: verified');
+    tryPushSnapshotLine('snapshotStatus: recorded');
     if (effectiveSnapshot.branch) tryPushSnapshotLine(`branch: ${effectiveSnapshot.branch}`);
     if (effectiveSnapshot.headSha) tryPushSnapshotLine(`headSha: ${effectiveSnapshot.headSha}`);
     if (effectiveSnapshot.verifiedRemoteSha) tryPushSnapshotLine(`verifiedRemoteSha: ${effectiveSnapshot.verifiedRemoteSha}`);
     if (effectiveSnapshot.milestone) tryPushSnapshotLine(`milestone: ${effectiveSnapshot.milestone}`);
     if (Number.isSafeInteger(effectiveSnapshot.revision)) tryPushSnapshotLine(`revision: ${effectiveSnapshot.revision}`);
     if (effectiveSnapshot.updatedAt) tryPushSnapshotLine(`updatedAt: ${effectiveSnapshot.updatedAt}`);
-    if (effectiveSnapshot.nextStep) tryPushSnapshotLine(`nextStep: ${effectiveSnapshot.nextStep}`);
+    const progressLines = [];
+    if (effectiveSnapshot.nextStep) progressLines.push(`nextStep: ${effectiveSnapshot.nextStep}`);
     if (Array.isArray(effectiveSnapshot.remainingCriteria) && effectiveSnapshot.remainingCriteria.length) {
-      tryPushSnapshotLine(`remainingCriteria: ${effectiveSnapshot.remainingCriteria.map((c, i) => `(${i + 1}) ${c}`).join('; ')}`);
+      progressLines.push(`remainingCriteria: ${effectiveSnapshot.remainingCriteria.map((c, i) => `(${i + 1}) ${c}`).join('; ')}`);
     }
     if (Array.isArray(effectiveSnapshot.completedCriteria) && effectiveSnapshot.completedCriteria.length) {
-      tryPushSnapshotLine(`completedCriteria: ${effectiveSnapshot.completedCriteria.map((c, i) => `(${i + 1}) ${c}`).join('; ')}`);
+      progressLines.push(`completedCriteria: ${effectiveSnapshot.completedCriteria.map((c, i) => `(${i + 1}) ${c}`).join('; ')}`);
     }
     if (Array.isArray(effectiveSnapshot.touchedFiles) && effectiveSnapshot.touchedFiles.length) {
-      tryPushSnapshotLine(`touchedFiles: ${effectiveSnapshot.touchedFiles.join(', ')}`);
+      progressLines.push(`touchedFiles: ${effectiveSnapshot.touchedFiles.join(', ')}`);
     }
     if (Array.isArray(effectiveSnapshot.failedApproaches) && effectiveSnapshot.failedApproaches.length) {
       const formatted = effectiveSnapshot.failedApproaches.map(formatFailedApproachLine).filter(Boolean);
       if (formatted.length) {
-        tryPushSnapshotLine(`failedApproaches: ${formatted.map((entry, i) => `(${i + 1}) ${entry}`).join('; ')}`);
+        progressLines.push(`failedApproaches: ${formatted.map((entry, i) => `(${i + 1}) ${entry}`).join('; ')}`);
       }
+    }
+    for (const [index, line] of progressLines.entries()) {
+      // An oversized field must not hide the rest of the handover.
+      tryPushSnapshotLine(line, (progressLines.length - index - 1) * 100);
     }
   }
 
@@ -1245,7 +1261,7 @@ async function saveWorkOrderHandoverSnapshot({
         },
       };
     }
-    if (verified.remoteSha && String(verified.remoteSha).toLowerCase() !== headSha) {
+    if (String(verified.remoteSha || '').toLowerCase() !== headSha) {
       return {
         ok: false,
         failure: {
@@ -1257,7 +1273,7 @@ async function saveWorkOrderHandoverSnapshot({
         },
       };
     }
-    return { ok: true, pair: { branch, headSha } };
+    return { ok: true, pair: { branch, headSha, previousRevision: orderForVerify.handoverSnapshot?.revision } };
   };
 
   let verifiedPair = null;
@@ -1352,7 +1368,8 @@ async function saveWorkOrderHandoverSnapshot({
 
       // Never commit a non-idempotent headSha update unless verifyRemoteCommit confirmed this exact (branch, headSha).
       if (validated.snapshot.headSha && typeof verifyRemoteCommit === 'function'
-        && (!verifiedPair || verifiedPair.branch !== validated.snapshot.branch || verifiedPair.headSha !== validated.snapshot.headSha)) {
+        && (!verifiedPair || verifiedPair.branch !== validated.snapshot.branch || verifiedPair.headSha !== validated.snapshot.headSha
+          || verifiedPair.previousRevision !== latest.handoverSnapshot?.revision)) {
         return {
           abort: true,
           result: {
@@ -1669,11 +1686,15 @@ async function handleUpsertWorkOrderHandover(req, {
     });
   }
 
-  const effectiveVerifyRemote = verifyRemoteCommit || (
-    env.HUB_HANDOVER_VERIFY_GITHUB_REMOTE === '1'
-      ? ({ repo, branch, headSha }) => verifyGitHubRemoteBranchSha({ repo, branch, headSha, env })
-      : null
-  );
+  const effectiveVerifyRemote = (args) => {
+    const { branch, headSha, workOrder } = args;
+    const previous = workOrder.handoverSnapshot;
+    if (branch !== milestoneWipBranch(roomId, workOrderId)
+      && (previous?.branch !== branch || previous?.headSha !== headSha)) {
+      return { ok: false, code: 'branch_not_owned_by_work_order', reason: 'Git checkpoint must use the reserved WIP branch for this work order.' };
+    }
+    return verifyRemoteCommit ? verifyRemoteCommit(args) : verifyGitHubRemoteBranchSha({ ...args, env });
+  };
 
   const saved = await saveWorkOrderHandoverSnapshot({
     store,
@@ -1692,11 +1713,12 @@ async function handleUpsertWorkOrderHandover(req, {
 }
 
 function runGit(gitPath, args, cwd, env, { trim = true } = {}) {
-  const out = execFileSync(gitPath, args, {
+  const out = execFileSync(gitPath, ['--no-replace-objects', ...args], {
     cwd,
     env,
     encoding: 'utf8',
     maxBuffer: GIT_MAX_BUFFER_BYTES,
+    timeout: 30_000,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -1733,8 +1755,12 @@ function tryResolveGitCommit(gitPath, ref, cwd, env) {
 
 function pushMilestoneWipCheckpoint({
   worktreePath,
+  checkoutPath,
+  roomId,
+  workOrderId,
+  reviewedHeadSha,
   remote = 'origin',
-  branch,
+  branch = milestoneWipBranch(roomId, workOrderId),
   baselineRef = 'main',
   forcePush = false,
   gitPath = 'git',
@@ -1764,17 +1790,28 @@ function pushMilestoneWipCheckpoint({
   }
   const branchCheck = validateIsolatedBranchName(branch, { baselineRef, remote });
   if (!branchCheck.ok) return branchCheck;
+  if (branchCheck.value !== milestoneWipBranch(roomId, workOrderId)) {
+    return { ok: false, code: 'branch_not_owned_by_work_order', reason: 'Push must use the reserved WIP branch for this work order.' };
+  }
 
   let currentBranch = '';
   let headSha = '';
   try {
+    const gitDir = (args, cwd) => realpathSync(runGit(gitPath, ['rev-parse', '--path-format=absolute', args], cwd, env));
+    const commonDir = gitDir('--git-common-dir', worktreePath);
+    if (!checkoutPath || gitDir('--git-common-dir', checkoutPath) !== commonDir
+      || gitDir('--git-dir', worktreePath) === commonDir
+      || gitDir('--show-toplevel', worktreePath) !== realpathSync(worktreePath)
+      || realpathSync(checkoutPath) === realpathSync(worktreePath)) {
+      return { ok: false, code: 'worktree_not_isolated', reason: 'Use a separate linked worktree of the locked checkout.' };
+    }
     currentBranch = runGit(gitPath, ['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, env);
     headSha = runGit(gitPath, ['rev-parse', 'HEAD'], worktreePath, env).toLowerCase();
-  } catch (error) {
+  } catch {
     return {
       ok: false,
       code: 'worktree_unavailable',
-      reason: `Failed to inspect isolated worktree: ${error.stderr?.toString?.().trim() || error.message}`,
+      reason: 'Failed to inspect the locked checkout or its isolated worktree.',
     };
   }
 
@@ -1788,6 +1825,9 @@ function pushMilestoneWipCheckpoint({
   if (!COMMIT_SHA_RE.test(headSha)) {
     return { ok: false, code: 'invalid_commit_sha', reason: 'Could not resolve a valid HEAD commit SHA.' };
   }
+  if (headSha !== reviewedHeadSha) {
+    return { ok: false, code: 'unreviewed_head', reason: 'HEAD must match the full SHA explicitly reviewed for publication.' };
+  }
 
   // Enumerate ALL unpushed commits against remote-tracking refs (never fall back to local refs or raw baselineRef).
   const baseShort = stripBranchPrefix(baselineRef, remote) || 'main';
@@ -1797,7 +1837,7 @@ function pushMilestoneWipCheckpoint({
     const remoteBaseSha = tryResolveGitCommit(gitPath, `refs/remotes/${remote}/${baseShort}`, worktreePath, env);
     if (remoteBaseSha) {
       try {
-        mergeBase = runGit(gitPath, ['merge-base', remoteBaseSha, 'HEAD'], worktreePath, env).toLowerCase();
+        mergeBase = runGit(gitPath, ['merge-base', remoteBaseSha, headSha], worktreePath, env).toLowerCase();
         if (!COMMIT_SHA_RE.test(mergeBase)) mergeBase = '';
       } catch {
         mergeBase = '';
@@ -1807,12 +1847,12 @@ function pushMilestoneWipCheckpoint({
 
   const commitSet = new Set();
   try {
-    const unpushedRaw = runGit(gitPath, ['rev-list', 'HEAD', '--not', `--remotes=${remote}`], worktreePath, env);
+    const unpushedRaw = runGit(gitPath, ['rev-list', headSha, '--not', `--remotes=${remote}`], worktreePath, env);
     for (const sha of unpushedRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
       commitSet.add(sha);
     }
     if (mergeBase) {
-      const baseRangeRaw = runGit(gitPath, ['rev-list', `${mergeBase}..HEAD`], worktreePath, env);
+      const baseRangeRaw = runGit(gitPath, ['rev-list', `${mergeBase}..${headSha}`], worktreePath, env);
       for (const sha of baseRangeRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
         commitSet.add(sha);
       }
@@ -1829,6 +1869,10 @@ function pushMilestoneWipCheckpoint({
   const touchedSet = new Set();
   try {
     for (const sha of commitShas) {
+      const ancestry = runGit(gitPath, ['rev-list', '--parents', '-n', '1', sha], worktreePath, env);
+      if (ancestry.split(' ').length > 2) {
+        return { ok: false, code: 'merge_commit_forbidden', reason: 'WIP checkpoints cannot publish merged topic histories.' };
+      }
       const namesRaw = runGit(
         gitPath,
         ['-c', 'core.quotePath=false', 'diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-m', '--no-renames', '-z', sha],
@@ -1852,7 +1896,7 @@ function pushMilestoneWipCheckpoint({
 
       const patchRaw = runGit(
         gitPath,
-        ['-c', 'core.quotePath=false', 'show', '-m', '--pretty=format:', '-U0', sha],
+        ['show', '--no-ext-diff', '--no-textconv', '--no-color', '--text', '--pretty=format:', '-U0', sha],
         worktreePath,
         env,
         { trim: false },
@@ -1876,8 +1920,22 @@ function pushMilestoneWipCheckpoint({
   }
   const touchedFiles = [...touchedSet];
 
+  if (!mergeBase) {
+    return { ok: false, code: 'baseline_unavailable', reason: 'The reviewed checkpoint must share history with the remote-tracking baseline.' };
+  }
+  const remoteRef = `refs/heads/${branchCheck.value}`;
   try {
-    runGit(gitPath, ['push', '--', remote, `HEAD:refs/heads/${branchCheck.value}`], worktreePath, env);
+    const fetchUrl = runGit(gitPath, ['remote', 'get-url', '--all', remote], checkoutPath, env);
+    const worktreeFetchUrl = runGit(gitPath, ['remote', 'get-url', '--all', remote], worktreePath, env);
+    const pushUrl = runGit(gitPath, ['remote', 'get-url', '--push', '--all', remote], worktreePath, env);
+    const absoluteRemote = isAbsolute(fetchUrl) || /^(?:(?:https?|ssh|git|file):\/\/|[^/\\:\s]+:[^:\s])/i.test(fetchUrl);
+    if (!absoluteRemote || /[\r\n]/.test(fetchUrl) || fetchUrl !== worktreeFetchUrl || fetchUrl !== pushUrl) {
+      return { ok: false, code: 'remote_mismatch', reason: 'Push and verification must use the same single locked-checkout remote.' };
+    }
+    runGit(gitPath, [
+      '-c', `remote.${remote}.mirror=false`, 'push', '--no-follow-tags', '--recurse-submodules=no',
+      '--', remote, `${headSha}:${remoteRef}`,
+    ], worktreePath, env);
   } catch {
     return {
       ok: false,
@@ -1889,7 +1947,7 @@ function pushMilestoneWipCheckpoint({
 
   let remoteOutput = '';
   try {
-    remoteOutput = runGit(gitPath, ['ls-remote', '--', remote, `refs/heads/${branchCheck.value}`], worktreePath, env);
+    remoteOutput = runGit(gitPath, ['ls-remote', '--refs', '--', remote, remoteRef], worktreePath, env);
   } catch {
     return {
       ok: false,
@@ -1939,12 +1997,13 @@ module.exports = {
   validateHandoverSnapshot,
   isStructuredHandoverSnapshot,
   summarizeLatestVerification,
-  hasHandoverInjectionBlock,
+  escapeHandoverTags,
   buildHandoverInjectionBlock,
   verifyGitHubRemoteBranchSha,
   saveWorkOrderHandoverSnapshot,
   resolveContinuationHandoverContext,
   handleGetWorkOrderHandover,
   handleUpsertWorkOrderHandover,
+  milestoneWipBranch,
   pushMilestoneWipCheckpoint,
 };
