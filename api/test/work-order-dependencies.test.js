@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const { runFactoryMetamonitor } = require('../src/lib/factoryMetamonitor');
 const {
   normalizeDependsOn,
   normalizeConflictScope,
@@ -88,6 +89,115 @@ async function createDependencyFixture(t) {
   });
   return { store, smSession, sent };
 }
+
+test('scheduler and monitor leave a recovered order waiting on its host without rewriting it', async (t) => {
+  const { store, smSession, sent } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const nowMs = Date.now() + 20 * 60_000;
+  const old = new Date(nowMs - 20 * 60_000).toISOString();
+  const repo = 'example/project';
+  const projectRepo = { repo };
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId, repo });
+  const scope = { createdAt: old, updatedAt: old, createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo } };
+  await store.upsertHost({ hostId: 'worker-a', online: false });
+  await store.createWorkOrder(roomId, {
+    ...scope, workOrderId: 'wo_recovered', status: 'superseded', deliveryEvidence: { repo, prNumber: 92 },
+  });
+  const prReader = async () => ({ merged: true, state: 'closed', mergedAt: old });
+  const promote = (id, time) => sessions.promoteQueuedBlockedWorkOrder(store, roomId, id, { nowMs: time, prReader });
+  const ids = ['wo_host_wait', 'wo_host_wait_partial'];
+  for (const id of ids) {
+    await store.createWorkOrder(roomId, {
+      ...scope, workOrderId: id, status: 'queued_blocked', targetHostIds: ['worker-a'],
+      dependsOn: [ref('wo_recovered'), ...(id.endsWith('partial') ? [{ kind: 'pr_merged', repo, prNumber: 93 }] : [])],
+    });
+    assert.equal((await promote(id, nowMs)).state, 'no_healthy_host');
+  }
+  // Keep one row in the format already written by the scheduler before this fix.
+  await store.mutateWorkOrder(roomId, ids[0], (latest) => ({
+    patch: { dependencyState: {
+      status: latest.dependencyState.status, blockers: latest.dependencyState.blockers,
+      reason: latest.dependencyState.reason, checkedAt: latest.dependencyState.checkedAt,
+    } },
+  }));
+  const waiting = await Promise.all(ids.map((id) => store.getWorkOrder(roomId, id)));
+  assert.ok(waiting.every((order) => order.dependencyRecovery.resolutions[0].outcome === 'pr_merged'));
+  assert.ok(waiting.every((order) => /ineligible: host_offline/.test(order.dependencyState.reason)));
+  const mutations = t.mock.method(store, 'mutateWorkOrder');
+  for (const time of [nowMs + 60_000, nowMs + 20 * 60_000]) {
+    const report = await runFactoryMetamonitor({ store, nowMs: time, members: auth.loadMembers() });
+    assert.equal(report.readOnly, true);
+    assert.deepEqual(report.planes.schedulerFollowup.dependencyRecoveries, []);
+    assert.ok(!report.planes.schedulerFollowup.stalledQueuedBlocked.some((item) => ids.includes(item.workOrderId)));
+    for (const [i, id] of ids.entries()) {
+      const retry = await promote(id, time);
+      assert.deepEqual(retry, { changed: false, state: 'no_healthy_host' });
+      assert.deepEqual(await store.getWorkOrder(roomId, id), waiting[i]);
+    }
+  }
+  assert.equal(mutations.mock.calls.filter(({ arguments: args }) => ids.includes(args[1])).length, 0);
+  assert.equal(sent.length, 0);
+
+  const resumedAt = nowMs + 21 * 60_000;
+  t.mock.timers.enable({ apis: ['Date'], now: resumedAt });
+  await store.upsertHost({ hostId: 'worker-a', online: true });
+  assert.equal((await promote(ids[0], resumedAt)).state, 'dispatched');
+  const dispatched = await store.getWorkOrder(roomId, ids[0]);
+  assert.equal(dispatched.dependencyState.status, 'ready');
+  assert.deepEqual(dispatched.dependencyRecovery, waiting[0].dependencyRecovery);
+
+  await store.mutateWorkOrder(roomId, 'wo_recovered', () => ({ patch: {
+    status: 'running', appends: [{ appendId: 'rework', status: 'running' }],
+  } }));
+  const blocked = await promote(ids[1], resumedAt);
+  assert.deepEqual(blocked, { changed: true, state: 'waiting' });
+  const reblocked = await store.getWorkOrder(roomId, ids[1]);
+  assert.equal(reblocked.dependencyState.blockers[0].workOrderId, 'wo_recovered');
+  assert.deepEqual(reblocked.dependencyRecovery, waiting[1].dependencyRecovery);
+});
+
+test('monitor can record a new quiet-lineage receipt without discarding valid sibling evidence or the host wait', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const nowMs = Date.now() + 20 * 60_000;
+  const old = new Date(nowMs - 20 * 60_000).toISOString();
+  const repo = 'example/project';
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId, repo });
+  const scope = { createdAt: old, updatedAt: old, createdBy: { memberId: 'owner' }, projectRepo: { repo } };
+  const dependencyState = {
+    status: 'waiting', blockers: [], reason: 'Dependencies satisfied; waiting for a healthy host.', checkedAt: old,
+  };
+  const earlier = { workOrderId: 'wo_recent', replacementWorkOrderId: 'wo_recent',
+    outcome: 'pr_merged', repo, prNumber: 94, mergedAt: old };
+  await store.createWorkOrder(roomId, {
+    ...scope, workOrderId: 'wo_recent', status: 'superseded', deliveryEvidence: { repo, prNumber: 94 },
+    supersededAt: new Date(nowMs - 60_000).toISOString(),
+  });
+  await store.createWorkOrder(roomId, {
+    ...scope, workOrderId: 'wo_stale', status: 'superseded', deliveryEvidence: { repo, prNumber: 95 },
+  });
+  await store.createWorkOrder(roomId, {
+    ...scope, workOrderId: 'wo_wait_host', status: 'queued_blocked', dependencyState,
+    dependsOn: [ref('wo_recent'), ref('wo_stale')], dependencyRecovery: { at: old, resolutions: [earlier] },
+  });
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, `https://api.github.com/repos/${repo}/pulls/95`);
+    return Response.json({ number: 95, html_url: `https://github.com/${repo}/pull/95`,
+      base: { repo: { full_name: repo } }, state: 'closed', merged: true, merged_at: old });
+  });
+  const options = { store, nowMs, members: auth.loadMembers() };
+  const report = await runFactoryMetamonitor(options);
+  const saved = await store.getWorkOrder(roomId, 'wo_wait_host');
+  assert.equal(report.readOnly, false);
+  assert.equal(report.planes.schedulerFollowup.dependencyRecoveries.length, 1);
+  assert.deepEqual(saved.dependencyState, dependencyState);
+  assert.deepEqual(saved.dependencyRecovery.resolutions[0], earlier);
+  assert.equal(saved.dependencyRecovery.resolutions[1].prNumber, 95);
+  const repeated = await runFactoryMetamonitor({ ...options, nowMs: nowMs + 60_000 });
+  assert.equal(repeated.readOnly, true);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(await store.getWorkOrder(roomId, 'wo_wait_host'), saved);
+});
 
 test('normalizeDependsOn & detectDependencyCycle enforce same-repo refs and reject direct/indirect cycles', () => {
   const good = normalizeDependsOn([
@@ -750,12 +860,19 @@ test('dependency edits during asynchronous dequeue invalidate both pre-lease and
   await store.createWorkOrder(roomId, {
     workOrderId: runningId, status: 'running', configSnapshot: { projectRepo }, nodes: {},
   });
-  for (const phase of ['pr_read', 'binding_read', 'no_healthy_host']) {
+  const listWorkOrders = store.listWorkOrders.bind(store);
+  for (const phase of ['pr_read', 'binding_read', 'lease_recheck', 'no_healthy_host']) {
     const workOrderId = `wo_race_${phase}`;
     const entered = Promise.withResolvers();
     const resume = Promise.withResolvers();
     const read = async () => { entered.resolve(); await resume.promise; };
-    const getConfig = phase !== 'pr_read' ? t.mock.method(store, 'getGithubConfig', read) : null;
+    const getConfig = phase === 'binding_read' || phase === 'no_healthy_host'
+      ? t.mock.method(store, 'getGithubConfig', read) : null;
+    let orderReads = 0;
+    const recheck = phase === 'lease_recheck' ? t.mock.method(store, 'listWorkOrders', async (...args) => {
+      if (++orderReads === 2) await read();
+      return listWorkOrders(...args);
+    }) : null;
     if (phase === 'no_healthy_host') await store.upsertHost({ hostId: 'worker-a', draining: true });
     await store.createWorkOrder(roomId, {
       workOrderId, status: 'queued_blocked', createdBy: { memberId: 'owner' },
@@ -770,6 +887,7 @@ test('dependency edits during asynchronous dequeue invalidate both pre-lease and
     try {
       const phaseReached = await Promise.race([entered.promise.then(() => true), promotion.then(() => false)]);
       assert.equal(phaseReached, true, `${phase} must be part of the dequeue attempt`);
+      assert.equal(Boolean((await store.getWorkOrder(roomId, workOrderId)).dequeueLease), phase === 'lease_recheck');
       const edit = await sessions.handleUpdateWorkOrderDependencies(makeReq({
         params: { sessionId: roomId, workOrderId },
         headers: { cookie: ownerCookie() },
@@ -779,6 +897,7 @@ test('dependency edits during asynchronous dequeue invalidate both pre-lease and
     } finally {
       resume.resolve();
       getConfig?.mock.restore();
+      recheck?.mock.restore();
     }
     const result = await promotion;
     assert.equal(result.changed, false, phase);

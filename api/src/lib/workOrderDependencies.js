@@ -447,9 +447,10 @@ async function evaluateWorkOrderDependencies(workOrder, {
 }
 
 function queuedDependencyBasis(order) {
-  const { dependsOn, conflictScope, conflictPaths, dependencyState, queuedDispatchSpec, configSnapshot, targetHostIds } = order;
+  const { dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery,
+    queuedDispatchSpec, configSnapshot, targetHostIds } = order;
   return [
-    dependsOn, conflictScope, conflictPaths, dependencyState, queuedDispatchSpec, targetHostIds,
+    dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery, queuedDispatchSpec, targetHostIds,
     configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
     order.roomId, order.projectRepo, order.createdBy?.memberId,
   ];
@@ -460,18 +461,42 @@ function matchesQueuedDependencySnapshot(latest, previous) {
     && isDeepStrictEqual(queuedDependencyBasis(latest), queuedDependencyBasis(previous));
 }
 
-async function persistQueuedDependencyEvaluation(store, order, evaluation, { nowMs, resolutions = [] }) {
-  const { state: status, blockers, reason } = evaluation;
-  if (order.dependencyState?.status === status && order.dependencyState?.reason === reason
-    && isDeepStrictEqual(order.dependencyState?.blockers, blockers)) return { workOrder: null, queueChanged: false };
+function isQueuedHostWait(state) {
+  return state?.status === 'waiting' && state.blockers?.length === 0
+    // Older scheduler rows identify this wait only by their routing reason.
+    && (state.waitingOn === 'host' || /^Dependencies satisfied; waiting for a healthy (?:online )?host(?:\.| \(preferred )/.test(state.reason));
+}
+
+function dependencyRecoveryPatch(order, resolutions, at) {
+  return resolutions.length && !isDeepStrictEqual(order.dependencyRecovery?.resolutions, resolutions)
+    ? { dependencyRecovery: { at, resolutions } } : {};
+}
+
+async function persistQueuedDependencyEvaluation(store, order, evaluation, { nowMs, recoverable = null }) {
+  const { state: status, blockers, reason, waitingOn, resolutions = [] } = evaluation;
+  const previous = order.dependencyState;
   const checkedAt = new Date(nowMs).toISOString();
+  const patch = {};
+
+  if (recoverable) {
+    const recorded = (entry) => order.dependencyRecovery?.resolutions?.some((prior) => isDeepStrictEqual(prior, entry));
+    const quiet = (entry) => recoverable.some((item) => isDeepStrictEqual(item, entry));
+    if (!recoverable.some((entry) => !recorded(entry))) return { workOrder: null, queueChanged: false };
+    Object.assign(patch, dependencyRecoveryPatch(order, resolutions.filter((entry) => quiet(entry) || recorded(entry)), checkedAt));
+  } else {
+    Object.assign(patch, dependencyRecoveryPatch(order, resolutions, checkedAt));
+  }
+  const hostWait = isQueuedHostWait(previous);
+  if (!(recoverable && hostWait) && (previous?.status !== status || previous?.reason !== reason
+    || !isDeepStrictEqual(previous?.blockers, blockers) || hostWait !== (waitingOn === 'host'))) {
+    patch.dependencyState = { status, blockers, reason, ...(waitingOn ? { waitingOn } : {}), checkedAt };
+  }
+  if (!Object.keys(patch).length) return { workOrder: null, queueChanged: false };
+
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
     if (!matchesQueuedDependencySnapshot(latest, order) || latest.dequeueLease?.expiresAt > nowMs) return { abort: true };
     return {
-      patch: {
-        dependencyState: { status, blockers, reason, checkedAt }, updatedAt: checkedAt,
-        ...(resolutions.length ? { dependencyRecovery: { at: checkedAt, resolutions } } : {}),
-      },
+      patch: { ...patch, ...(waitingOn === 'host' ? { dequeueLease: null } : {}), updatedAt: checkedAt },
       result: true,
     };
   });
@@ -493,6 +518,8 @@ module.exports = {
   createDependencyPrReader,
   createWorkOrderDependencyContext,
   evaluateWorkOrderDependencies,
+  isQueuedHostWait,
+  dependencyRecoveryPatch,
   matchesQueuedDependencySnapshot,
   persistQueuedDependencyEvaluation,
 };

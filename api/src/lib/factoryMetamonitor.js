@@ -34,7 +34,7 @@ const {
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const {
   DEAD_PREREQUISITE_AGE_MS, createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
-  persistQueuedDependencyEvaluation,
+  isQueuedHostWait, persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 const { matchesDependencyScope } = require('./workOrderLineage');
 
@@ -788,10 +788,10 @@ async function evaluateSchedulerFollowupPlane({
         depEval = await evaluateWorkOrderDependencies(order, {
           context, nowMs, monitor: true, prReader: readStalePr,
         });
-        const resolutions = depEval.stallEvidence.recoverable;
-        if (resolutions.length && dependencyRepair?.remaining > 0
+        const recoverable = depEval.stallEvidence.recoverable;
+        if (recoverable.length && dependencyRepair?.remaining > 0
           && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
-          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, resolutions });
+          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, recoverable });
           if (updated) {
             dependencyRepair.remaining--;
             dependencyRecoveries.push({
@@ -818,7 +818,8 @@ async function evaluateSchedulerFollowupPlane({
           prerequisiteIds: deadPrerequisites,
           ageMs: nowMs - parseMs(order.createdAt),
         });
-      } else if (depEval?.state === 'ready' && effectiveAgeMs >= promotionStallMs && !recovered) {
+      } else if (depEval?.state === 'ready' && !isQueuedHostWait(order.dependencyState)
+        && effectiveAgeMs >= promotionStallMs && !recovered) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'dependencies_ready_not_promoted', ageMs: effectiveAgeMs,
         });

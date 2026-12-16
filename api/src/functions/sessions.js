@@ -107,6 +107,7 @@ const {
   detectDependencyCycle,
   createDependencyPrReader,
   evaluateWorkOrderDependencies,
+  dependencyRecoveryPatch,
   matchesQueuedDependencySnapshot,
   persistQueuedDependencyEvaluation,
 } = require('../lib/workOrderDependencies');
@@ -7391,10 +7392,9 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     },
   });
   const nowIso = new Date(nowMs).toISOString();
-  const resolutions = depEval.resolutions || [];
 
   if (depEval.state !== 'ready') {
-    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, depEval, { nowMs, resolutions });
+    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, depEval, { nowMs });
     if (queueChanged) return { changed: false, state: 'queue_changed' };
     if (updated) {
       await sendToGroup({
@@ -7404,6 +7404,45 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     }
     return { changed: Boolean(updated), state: depEval.state };
   }
+  if (wo.dequeueLease?.expiresAt > nowMs) return { changed: false, state: 'lease_busy' };
+
+  const spec = wo.queuedDispatchSpec || {};
+  const maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : await loadNodeAndHostMaps(store);
+  const roomSession = await store.getSession(roomId);
+  const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
+  if (!member) return { changed: false, state: 'missing_member' };
+  const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
+  const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
+  const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
+  const isWriteTask = execMode !== 'readonly';
+  const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
+  const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
+    ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.workspaceId || '',
+    targetRepo, isWriteTask, nowMs,
+    mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
+      preserveReportedGitCapabilities: true,
+    }),
+  });
+  // An append can reopen a prerequisite while the PR read or host lookup is in flight.
+  const recheckDependencies = async () => evaluateWorkOrderDependencies(wo, {
+    roomOrders: await loadRoomOrders(), nowMs,
+    prReader: (repo, number) => prReads.get(`${repo}#${number}`) || { unavailable: true },
+  });
+
+  if (!chosen) {
+    const confirmed = await recheckDependencies();
+    if (confirmed.state !== 'ready') return { changed: false, state: 'dependency_changed' };
+    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, {
+      ...confirmed,
+      state: 'waiting',
+      waitingOn: 'host',
+      reason: preferredRejectionReason
+        ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
+        : 'Dependencies satisfied; waiting for a healthy host.',
+    }, { nowMs });
+    return { changed: Boolean(updated), state: queueChanged ? 'queue_changed' : 'no_healthy_host' };
+  }
+
   // Acquire an atomic dequeue lease to prevent concurrent double-dispatch across simultaneous sweeps.
   const leaseToken = `dq_${crypto.randomUUID().slice(0, 12)}`;
   const leaseExpiresAt = nowMs + DEQUEUE_LEASE_MS;
@@ -7418,63 +7457,12 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   if (leased.result !== true) return { changed: false, state: leased.result || 'queue_changed' };
   const canCommitRoute = (latest) => latest?.dequeueLease?.token === leaseToken && matchesQueuedDependencySnapshot(latest, wo);
 
-  const spec = wo.queuedDispatchSpec || {};
   let committed = false;
   let createdExecSessionId = '';
   try {
-    const maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : await loadNodeAndHostMaps(store);
-    const roomSession = await store.getSession(roomId);
-    const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
-    if (!member) {
-      return { changed: false, state: 'missing_member' };
-    }
-    const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
-    const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
-    const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
-    const isWriteTask = execMode !== 'readonly';
-    const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
-    const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
-      ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.workspaceId || '',
-      targetRepo, isWriteTask, nowMs,
-      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
-        preserveReportedGitCapabilities: true,
-      }),
-    });
-
-    // An append can reopen a prerequisite while the PR read or host lookup is in flight.
-    const confirmed = await evaluateWorkOrderDependencies(wo, {
-      roomOrders: await loadRoomOrders(), nowMs,
-      prReader: (repo, number) => prReads.get(`${repo}#${number}`) || { unavailable: true },
-    });
+    const confirmed = await recheckDependencies();
     if (confirmed.state !== 'ready') return { changed: false, state: 'dependency_changed' };
-    const readyResolutions = confirmed.resolutions || [];
-    const recoveryPatch = readyResolutions.length && JSON.stringify(wo.dependencyRecovery?.resolutions) !== JSON.stringify(readyResolutions)
-      ? { dependencyRecovery: { at: nowIso, resolutions: readyResolutions } } : {};
-
-    if (!chosen) {
-      const waiting = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-        if (!canCommitRoute(latest)) return { abort: true };
-        return {
-          patch: {
-            dequeueLease: null,
-            dependencyState: {
-              status: 'waiting',
-              blockers: [],
-              reason: preferredRejectionReason
-                ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
-                : 'Dependencies satisfied; waiting for a healthy host.',
-              checkedAt: nowIso,
-            },
-            ...recoveryPatch,
-            updatedAt: nowIso,
-          },
-          result: true,
-        };
-      });
-      if (!waiting.result) return { changed: false, state: 'lease_lost' };
-      committed = true;
-      return { changed: true, state: 'no_healthy_host' };
-    }
+    const recoveryPatch = dependencyRecoveryPatch(wo, confirmed.resolutions || [], nowIso);
 
     const chosenHostId = chosen.hostId;
     const execSessionId = `exec_${crypto.randomUUID().slice(0, 12)}`;
