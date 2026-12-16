@@ -357,6 +357,7 @@ for (const [executionMode, localEditPolicy] of [
           const invalidSources = [
             { serverName: toolName, readOnly: true },
             { kind: 'mcp', readOnly: true },
+            { kind: 'custom-tool' },
             { readOnly: false },
             { managedApprovalRequired: true },
             { requestSandboxBypass: true },
@@ -389,7 +390,7 @@ for (const [executionMode, localEditPolicy] of [
     if (wrap) assert.match(notice, /150 seconds.*advisory/s);
     for (const { toolName, gate, directHook, blockedPre, blockedPermissions } of calls) {
       if (directHook && !isolated) {
-        assert.equal(gate.preResult, undefined, toolName);
+        assert.equal(gate.preResult?.permissionDecision, 'ask', toolName);
         assert.deepEqual(directHook, { kind: 'approve-once' });
       }
       if (isolated) assert.equal(gate.preResult?.permissionDecision, 'deny', toolName);

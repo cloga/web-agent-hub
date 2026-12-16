@@ -88,8 +88,8 @@ test('restricted policy admits only bare built-in lifecycle tools', () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
     for (const toolName of ['task_complete', 'report_intent']) {
       assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), true, toolName);
-      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName }, policy), true, toolName);
-      for (const source of [{ serverName: toolName }, { kind: 'mcp' }]) {
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName }, policy), true, toolName);
+      for (const source of [{ serverName: toolName }, { kind: 'mcp' }, { kind: 'custom-tool' }, { kind: 'read' }]) {
         assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy, source), false, toolName);
         assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName, readOnly: true, ...source }, policy),
           false, JSON.stringify(source));

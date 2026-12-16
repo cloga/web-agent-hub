@@ -1845,7 +1845,8 @@ export function createCopilotRunner({
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
     const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly'))
+      ? ctx.hubTools.filter((spec) => !readonly
+        || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly', { kind: 'custom-tool' }))
       : [];
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
@@ -2087,8 +2088,8 @@ export function createCopilotRunner({
             return { permissionDecision: 'deny', permissionDecisionReason: isNoTools
               ? 'No-tools game isolation.' : 'No interactive user input handler is registered.' };
           }
-          if (isTurnLifecycleToolName(lowerToolName)) {
-            if (isPermissionAllowedUnderLocalEditPolicy(req, 'readonly')) return;
+          const lifecycleTool = isTurnLifecycleToolName(lowerToolName);
+          if (lifecycleTool && !isPermissionAllowedUnderLocalEditPolicy({ ...req, kind: req.kind ?? 'hook' }, 'readonly')) {
             // An SDK-generated 'ask' hook can drop MCP provenance.
             logAndRecordDenial({
               phase: 'pre_tool_use',
@@ -2124,7 +2125,7 @@ export function createCopilotRunner({
           // Fresh isolated ask sessions have no remembered approvals; return undefined so
           // Copilot SDK preserves native permission classification (read/url/mcp with serverName & readOnly).
           if (isAsk) return;
-          if (isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
+          if (!lifecycleTool && isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
           // Fresh non-ask readonly sessions also have no historical approvals; preserve native kind:'mcp'.
           if (!isResumedSession) return;
           // Force classification on resumed sessions in case an earlier approval was remembered.

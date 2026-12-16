@@ -82,7 +82,8 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { s
   const name = String(toolName || '').trim().toLowerCase();
   if (!name) return false;
   if (BUILTIN_TURN_LIFECYCLE_TOOLS.has(name)) {
-    return !serverName && String(kind || '').trim().toLowerCase() !== 'mcp';
+    const requestKind = String(kind || '').trim().toLowerCase();
+    return !serverName && (!requestKind || requestKind === 'hook');
   }
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
@@ -112,9 +113,9 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
-  const lifecycleTool = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) && BUILTIN_TURN_LIFECYCLE_TOOLS.has(name);
-  if (lifecycleTool && !isToolAllowedUnderLocalEditPolicy(name, localEditPolicy, req)) return false;
-  if (kind === 'hook') return lifecycleTool;
+  if (isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) && BUILTIN_TURN_LIFECYCLE_TOOLS.has(name)) {
+    return kind === 'hook' && isToolAllowedUnderLocalEditPolicy(name, localEditPolicy, req);
+  }
   if (kind === 'mcp') {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
     if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
