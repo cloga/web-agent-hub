@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
+const { gzipSync, gunzipSync } = require('node:zlib');
 const { indexedTable } = require('./helpers/indexed-table');
 
 const origLoad = Module._load;
@@ -407,6 +408,50 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
     );
   } finally {
     resetStoreForTest();
+  }
+});
+
+test('Azure ledger retries first head conflicts and adopts the concurrent winner', async (t) => {
+  for (const statusCode of [409, 412]) {
+    await t.test(String(statusCode), async (t) => {
+      const { store } = createMockAzureStore();
+      const create = store.sessionsTable.createEntity.bind(store.sessionsTable);
+      let attempts = 0;
+      t.mock.method(store.sessionsTable, 'createEntity', async (row) => {
+        assert.equal(row.rowKey, '!ledger1');
+        if (++attempts === (statusCode === 412 ? 2 : 1)) await create({ ...row, generation: 'winner' });
+        throw Object.assign(new Error('head creation raced'), { statusCode });
+      });
+      const source = await store.getWorkOrderLedgerSources(['first']);
+      assert.deepEqual(source.revision, [['winner', 0]]);
+      assert.deepEqual(await source.load(), [[]]);
+    });
+  }
+});
+
+test('Azure ledger rebuilds corrupt checkpoints from canonical rows on a cold instance', async (t) => {
+  const { store, open, metrics, blobs } = createMockAzureStore();
+  const order = { roomId: 'repair', workOrderId: 'first', title: 'Canonical order', status: 'failed' };
+  await store.sessionsTable.createEntity({ partitionKey: 'wo_repair', rowKey: 'first', payloadJson: JSON.stringify(order) });
+  const load = async (backing) => (await backing.getWorkOrderLedgerSources(['repair'])).load();
+  const expected = await load(store);
+  assert.equal(expected[0][0].title, order.title);
+  const [[key, original]] = blobs;
+  const checkpoint = JSON.parse(gunzipSync(original.data));
+  for (const [label, data] of [
+    ['broken gzip', Buffer.from('not gzip')],
+    ['broken JSON', gzipSync('{')],
+    ['broken records', gzipSync(JSON.stringify({ ...checkpoint, records: [[]] }))],
+  ]) {
+    await t.test(label, async () => {
+      blobs.set(key, { ...original, data });
+      metrics.orderQueries.length = 0;
+      assert.deepEqual(await load(open()), expected);
+      assert.equal(metrics.orderQueries.length, 1);
+      assert.match(metrics.orderQueries[0], /RowKey ge '-'/);
+      assert.deepEqual(await load(open()), expected);
+      assert.equal(metrics.orderQueries.length, 1, 'a repaired checkpoint must not scan again');
+    });
   }
 });
 

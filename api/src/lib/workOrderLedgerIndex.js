@@ -72,16 +72,18 @@ class WorkOrderLedgerIndex {
 
   async head(roomId) {
     const partitionKey = `wo_${roomId}`;
-    let head = await getRow(this.table, partitionKey, HEAD);
-    if (!head) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const head = await getRow(this.table, partitionKey, HEAD);
+      if (head) return head;
       try {
         await this.table.createEntity(newHead(partitionKey));
       } catch (error) {
-        if (error.statusCode !== 409) throw error;
+        if (!writeConflict(error)) throw error;
+        continue;
       }
-      head = await this.table.getEntity(partitionKey, HEAD);
+      return this.table.getEntity(partitionKey, HEAD);
     }
-    return head;
+    throw new Error('Concurrent work-order ledger head creation exceeded retries.');
   }
 
   async _loadCheckpoint(blob, head) {
@@ -92,11 +94,33 @@ class WorkOrderLedgerIndex {
       if (error.statusCode !== 404) throw error;
       return null;
     }
-    const checkpoint = JSON.parse((await decompress(raw)).toString('utf8'));
+    const rebuild = () => {
+      console.warn('Invalid work-order ledger checkpoint; rebuilding from canonical Table rows.');
+      return null;
+    };
+    let checkpoint;
+    try {
+      checkpoint = JSON.parse((await decompress(raw)).toString('utf8'));
+    } catch (error) {
+      if (error instanceof SyntaxError || ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT'].includes(error.code)) return rebuild();
+      throw error;
+    }
+    if (typeof checkpoint?.generation !== 'string'
+      || !Number.isSafeInteger(checkpoint.revision) || checkpoint.revision < 0
+      || typeof checkpoint.fingerprint !== 'string' || !/^[0-9a-f]{1,64}$/.test(checkpoint.fingerprint)
+      || !Array.isArray(checkpoint.records)) return rebuild();
     if (checkpoint.generation !== head.generation || checkpoint.revision > head.revision) return null;
+    const records = new Map();
+    for (const record of checkpoint.records) {
+      if (!Array.isArray(record) || typeof record[0] !== 'string' || !Array.isArray(record[1])) return rebuild();
+      const [rowKey, [revision, order]] = record;
+      if (!Number.isSafeInteger(revision) || revision < 0 || revision > checkpoint.revision
+        || !order || typeof order !== 'object' || Array.isArray(order) || records.has(rowKey)) return rebuild();
+      records.set(rowKey, [revision, order]);
+    }
     return {
       generation: checkpoint.generation, revision: checkpoint.revision, checkpointRevision: checkpoint.revision,
-      records: new Map(checkpoint.records), fingerprint: BigInt(`0x${checkpoint.fingerprint}`),
+      records, fingerprint: BigInt(`0x${checkpoint.fingerprint}`),
     };
   }
 
