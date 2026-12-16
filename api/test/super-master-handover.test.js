@@ -19,6 +19,7 @@ const {
 const {
   handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleSuperMasterReset, handleListMessages, handleStopSession,
+  handleReadPeerReferences,
   handleUpsertWorkOrderFollowup, handleCancelWorkOrderFollowup,
   dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches, flushFollowupBatches,
 } = require('../src/functions/sessions');
@@ -184,6 +185,74 @@ test('all short unanswered instructions survive handover and bounded excerpts re
   assert.match(text, /\/api\/sessions\/sm\/messages/);
   const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages, activeWorkOrders: [] });
   for (const message of messages) assert.ok(summary.includes(message.content));
+});
+
+for (const early of [true, false]) {
+  test(`reset injects the semantic Brief once when ${early ? 'already ready' : 'ready later'}`, async (t) => {
+    const { store, headers, sent, submit, reply } = await fixture(t);
+    await store.appendMessage('sm', msg('oldUser', 'user', 'Raw transcript only.', 'oldTurn'));
+    await store.appendMessage('sm', msg('oldAnswer', 'assistant', 'Raw decision only.', 'oldTurn'));
+    const result = await handleSuperMasterReset(req({ sessionId: 'sm' }, headers));
+    assert.equal(result.status, 201);
+    assert.equal(result.jsonBody.session.handoverBrief.status, 'pending');
+    const { sessionId } = result.jsonBody;
+    const ready = async () => {
+      const { handoverBrief } = await store.getSession(sessionId);
+      await store.updateSession(sessionId, { handoverBrief: { ...handoverBrief, status: 'ready', text: '当前主线：Semantic objective' } });
+    };
+    if (early) await ready();
+    for (let index = 0; index < 3; index += 1) {
+      if (index === 1 && !early) await ready();
+      const turn = await submit(`New instruction ${index}`, sessionId);
+      assert.equal(turn.status, 202);
+      const { prompt } = sent.find((event) => event.type === 'turn.start' && event.turnId === turn.jsonBody.turnId).payload;
+      assert.equal(prompt.includes('Raw decision only.'), index === 0 && !early);
+      assert.equal(prompt.includes('Semantic objective'), index === (early ? 0 : 1));
+      if (index === (early ? 0 : 1)) {
+        assert.equal((await store.getSession(sessionId)).handoverBrief.deliveredTurnId, turn.jsonBody.turnId);
+      }
+      await reply(turn.jsonBody.turnId, 'a', `Next reply ${index}`, sessionId);
+    }
+  });
+}
+
+test('previous-phase tool pages original UTF-8 text and rejects sibling, foreign and unbound reads', async (t) => {
+  const { store, headers, submit } = await fixture(t);
+  const text = '旧指令 😀 。'.repeat(300);
+  await store.appendMessage('sm', msg('longOld', 'user', text));
+  for (let i = 0; i < 13; i += 1) await store.appendMessage('sm', msg(`recent${i}`, 'assistant', `reply ${i}`));
+  await store.createSession({ sessionId: 'unrelated', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+  await store.createSession({ sessionId: 'room', memberId: 'owner', hostId: 'a', kind: 'room', participants: ['a'] });
+  const { jsonBody: { sessionId } } = await handleSuperMasterReset(req({ sessionId: 'sm' }, headers));
+  const get = (query, actor = headers, source = sessionId) => handleReadPeerReferences({
+    params: { sessionId: source }, query, headers: actor,
+  });
+  assert.equal((await get({ refSessionId: 'unrelated' })).status, 403);
+  assert.equal((await get({ refSessionId: 'sm' }, headers, 'room')).status, 403);
+  const list = await get({ refSessionId: 'sm' });
+  assert.equal(list.status, 200);
+  assert.equal(list.jsonBody.messages.length, 12);
+  const oldest = await get({ refSessionId: 'sm', before: list.jsonBody.nextBeforeCursor });
+  assert.equal(oldest.jsonBody.messages[0].messageId, 'longOld');
+  let assembled = '';
+  let offset = 0;
+  do {
+    const page = await get({ refSessionId: 'sm', messageId: 'longOld', offset, limit: '257' });
+    assert.equal(page.status, 200);
+    assembled += page.jsonBody.content;
+    offset = page.jsonBody.hasMore ? page.jsonBody.nextOffset : 0;
+  } while (offset);
+  assert.equal(assembled, text);
+
+  const host = { authorization: 'Bearer host-token', 'x-hub-host-id': 'a' };
+  const { jsonBody: { message } } = await submit('Look up my previous phase', sessionId);
+  const query = { superMasterSessionId: sessionId, sourceMessageId: message.messageId, refSessionId: 'sm' };
+  assert.equal((await get({ ...query, sourceMessageId: 'forged' }, host)).status, 403);
+  assert.equal((await get(query, { ...host, 'x-hub-host-id': 'b' })).status, 403);
+  assert.equal((await get(query, host)).status, 200);
+  await store.updateSession('sm', { memberId: 'someone-else' });
+  assert.equal((await get(query, host)).status, 403);
+  assert.equal((await get(query)).status, 403);
 });
 
 test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
@@ -2584,17 +2653,25 @@ test('active work orders include archived owners and pending acceptance, excludi
   for (const [workOrderId, status, verificationStatus] of [
     ['active', 'running', 'pending_delivery'], ['pending', 'completed', 'pending_verification'],
     ['decision', 'blocked', 'escalated'], ['obsolete', 'blocked', 'escalated'], ['done', 'completed', 'verified'],
+    ['incomplete', 'blocked', 'lead_triage_incomplete'], ['resolved', 'blocked', 'lead_triage_incomplete'],
+    ['escalation', 'blocked', 'escalated'],
   ]) await store.createWorkOrder('sm', {
     workOrderId, status, verificationStatus, targetHostIds: ['a'],
-    ...(workOrderId === 'decision' ? { escalationMeta: { blockerCategory: 'interactive_auth' } } : {}),
+    ...(workOrderId === 'decision' ? {
+      escalationTier: 'needs_human_decision', escalationMeta: { blockerCategory: 'interactive_auth' },
+    } : {}),
+    ...(workOrderId === 'escalation' ? { escalationMeta: { blockerCategory: 'verification_failed' } } : {}),
+    ...(workOrderId === 'resolved' ? { humanResolvedAt: new Date().toISOString() } : {}),
   });
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
   const orders = await loadSuperMasterActiveWorkOrders(store, member, new Map());
-  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending']);
+  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'escalation', 'incomplete', 'pending']);
   const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages: [], activeWorkOrders: orders });
-  assert.match(summary, /sm\/active/);
-  assert.match(summary, /sm\/pending/);
-  assert.match(summary, /sm\/decision/);
+  assert.match(summary, /sm\/active \[running\]/);
+  assert.match(summary, /sm\/pending \[verifying\]/);
+  assert.match(summary, /sm\/decision \[needs_human_decision\]/);
+  assert.match(summary, /sm\/escalation \[escalated\]/);
+  assert.match(summary, /sm\/incomplete \[lead_triage_incomplete\]/);
   const limited = { memberId: 'kid', role: 'member', allowedHosts: ['a'] };
   await store.createWorkOrder('sm', { workOrderId: 'hidden', status: 'running', targetHostIds: ['b'] });
   const nodes = new Map([['a', { allowedMembers: ['kid'] }], ['b', { allowedMembers: ['owner'] }]]);

@@ -1091,6 +1091,13 @@ async function recoverHostQueues(store, hostId, {
       console.error('[session.queue] Host heartbeat recovery failed.', session.sessionId, error.message);
     }
   }
+  const pendingBrief = sessions.find((session) => isInteractiveSuperMasterSession(session) && session.hostId === hostId
+    && session.handoverBrief?.status === 'pending' && (!session.handoverBrief.leaseId || session.handoverBrief.leaseUntil <= now));
+  if (pendingBrief) {
+    await require('../lib/superMasterHandover').dispatchHandoverBrief(store, pendingBrief).catch(() => {
+      console.warn('[super-master] Semantic Brief recovery deferred.');
+    });
+  }
 }
 
 async function authorizeQueue(request) {
