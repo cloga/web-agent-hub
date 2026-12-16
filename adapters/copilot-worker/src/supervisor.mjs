@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
+import { buildCopilotWorkerBundle } from './releaseBundle.mjs';
 
 const execFileAsync = promisify(execFileCb);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -548,6 +550,18 @@ export class CopilotWorkerSupervisor {
     if (this.stopped) return;
     const target = this._resolveActiveSpawnTarget();
     if (target.isRuntimeRelease) this._linkHostNodeModules(target.cwd);
+    if (this.updateMode === 'http') {
+      this.baselineBundle = null;
+      if (!target.isRuntimeRelease && path.resolve(target.entry) === path.join(this.repoRoot, 'adapters', 'copilot-worker', 'src', 'index.mjs')) {
+        try {
+          const { sha256, uncompressedSha256 } = buildCopilotWorkerBundle(this.repoRoot);
+          this.baselineBundle = { sha256, uncompressedSha256 };
+        } catch (error) {
+          this.logger.warn('[copilot-supervisor] Cannot fingerprint baseline worker:', error.message);
+        }
+      }
+      this.updateStatus.currentSha = (target.sha256 || this.baselineBundle?.sha256 || '').slice(0, 12);
+    }
     const hostNodeModules = path.join(this.repoRoot, 'adapters', 'copilot-worker', 'node_modules');
     const mergedNodePath = [hostNodeModules, this.env && this.env.NODE_PATH].filter(Boolean).join(path.delimiter);
     const drainingSids = this._getAllDrainingSessionIds();
@@ -629,7 +643,7 @@ export class CopilotWorkerSupervisor {
         return;
       }
       if (msg.type === 'trigger-update') {
-        this.checkForUpdate({ force: true }).catch((err) => {
+        this.checkForUpdate().catch((err) => {
           this.logger.warn('[copilot-supervisor] remote trigger-update failed:', err?.message || err);
         });
       }
@@ -820,7 +834,7 @@ export class CopilotWorkerSupervisor {
     return { idle: true };
   }
 
-  async _checkForHttpUpdate({ force = false } = {}) {
+  async _checkForHttpUpdate() {
     if (!this.manifestUrl || typeof this.fetchImpl !== 'function') {
       return { status: 'error', reason: 'manifest-url-missing' };
     }
@@ -837,10 +851,10 @@ export class CopilotWorkerSupervisor {
     const ptr = this._readRuntimePointer();
     const currentSha = String((ptr && ptr.sha256) || '').trim().toLowerCase();
     const currentVer = String((ptr && ptr.version) || this.updateStatus.currentVersion || '').trim();
-    if (!force && ((currentSha && currentSha === remoteSha) || (!currentSha && currentVer === remoteVersion))) {
-      return { status: 'up-to-date', version: currentVer || remoteVersion, sha256: remoteSha };
-    }
-    if (force && currentSha && currentSha === remoteSha) {
+    const baselineMatches = !currentSha && !ptr?.activeReleaseDir && currentVer === remoteVersion
+      && matchesBaselineBundle(this.baselineBundle, { ...manifest, sha256: remoteSha });
+    if (currentSha === remoteSha || baselineMatches) {
+      if (baselineMatches) this.updateStatus.currentSha = remoteSha.slice(0, 12);
       return { status: 'up-to-date', version: currentVer || remoteVersion, sha256: remoteSha };
     }
 
@@ -1073,12 +1087,12 @@ export class CopilotWorkerSupervisor {
     };
   }
 
-  async checkForUpdate({ force = false } = {}) {
+  async checkForUpdate() {
     if (this.stopped || this.checkingUpdate || this.performingSupervisorUpgrade) return { status: 'skipped', reason: 'busy-or-stopped' };
     this.checkingUpdate = true;
     try {
       const result = this.updateMode === 'http'
-        ? await this._checkForHttpUpdate({ force })
+        ? await this._checkForHttpUpdate()
         : await this._checkForGitUpdate();
       this.updateStatus.lastCheckedAt = new Date().toISOString();
       this.updateStatus.lastResult = result.status || 'unknown';

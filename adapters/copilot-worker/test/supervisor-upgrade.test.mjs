@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import zlib from 'node:zlib';
 import { CopilotWorkerSupervisor, createSupervisorFromEnv } from '../src/supervisor.mjs';
+import { buildCopilotWorkerBundle } from '../src/releaseBundle.mjs';
 
 test('supervisor honors the documented manifest alias without overriding the existing variable', () => {
   const env = {
@@ -357,6 +358,36 @@ test('HTTP apply persists both supervisor entries, detects new self, and worker 
   assert.equal(f.supervisor.pendingSupervisorUpgrade.targetSha, hash(supported('new-supervisor')));
   assert.equal(f.supervisor._rollbackRuntimeRelease(), true);
   assert.equal(f.supervisor._readRuntimePointer().supervisorEntry, 'old/launcher.mjs');
+});
+
+test('HTTP first run drains a same-version baseline when the bundle digest changes', async (t) => {
+  const f = fixture(t, { updateMode: 'http', manifestUrl: 'https://example.test/manifest.json', env: {} });
+  for (const dir of ['copilot-worker/src', 'shared']) {
+    fs.cpSync(new URL(`../../${dir}`, import.meta.url), path.join(f.root, 'adapters', dir), { recursive: true });
+  }
+  f.supervisor.workerEntry = path.join(f.root, workerEntry);
+  const baseline = buildCopilotWorkerBundle(f.root);
+  const files = { [workerEntry]: 'worker', [supervisorEntry]: supported('new-supervisor') };
+  const buffer = zlib.gzipSync(Buffer.from(JSON.stringify({ entry: workerEntry, supervisorEntry, files })));
+  let sha256 = baseline.sha256;
+  let downloads = 0;
+  f.supervisor.fetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ version: '1.0.0', sha256, bundlePath: 'bundle.bin' }),
+    arrayBuffer: async () => { downloads += 1; return buffer; },
+  });
+  f.supervisor.start();
+  assert.equal((await f.supervisor.checkForUpdate()).status, 'up-to-date');
+  assert.equal(f.supervisor.updateStatus.currentSha, baseline.sha256.slice(0, 12));
+  assert.equal(downloads, 0);
+  sha256 = hash(buffer);
+  f.children[0].status = { activeTurns: 1, queuedTurns: 0 };
+  const result = await f.supervisor.checkForUpdate();
+  assert.equal(result.status, 'updated');
+  assert.equal(result.drained, true);
+  assert.equal(f.supervisor.updateStatus.currentSha, hash(buffer).slice(0, 12));
+  assert.equal((await f.supervisor.checkForUpdate()).status, 'up-to-date');
+  assert.equal(downloads, 1);
 });
 
 test('HTTP legacy pointer remains a worker target but never schedules an unsupported supervisor handover', async (t) => {

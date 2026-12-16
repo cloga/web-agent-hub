@@ -457,10 +457,10 @@ test('DshHotUpdater: by-turn drain starts new runtime immediately while old runt
   });
 
   const rel = makeSignedRelease({
-    version: '0.2.25',
+    version: '0.2.24',
     minShellVersion: '0.2.24',
     entryCode: `
-      export const RUNTIME_VERSION = '0.2.25';
+      export const RUNTIME_VERSION = '0.2.24';
       export function startRuntime(_ctx, opts) {
         globalThis.__dshDrainTestNewOpts = opts;
         return {
@@ -481,10 +481,13 @@ test('DshHotUpdater: by-turn drain starts new runtime immediately while old runt
   });
   globalThis.__dshDrainCleared = clearedSessions;
 
+  const baselineBundle = { sha256: 'b'.repeat(64), uncompressedSha256: 'a'.repeat(64) };
+  let manifest = { ...rel.manifest, ...baselineBundle };
+  let downloads = 0;
   const mockFetch = async (url) => {
     const pathname = new URL(String(url)).pathname;
-    if (pathname.endsWith('/manifest.json')) return { ok: true, status: 200, json: async () => rel.manifest };
-    if (pathname.endsWith('.bin')) return { ok: true, status: 200, arrayBuffer: async () => rel.gzBuf };
+    if (pathname.endsWith('/manifest.json')) return { ok: true, status: 200, json: async () => manifest };
+    if (pathname.endsWith('.bin')) return { ok: true, status: 200, arrayBuffer: async () => { downloads += 1; return rel.gzBuf; } };
     return { ok: false, status: 404 };
   };
 
@@ -494,6 +497,7 @@ test('DshHotUpdater: by-turn drain starts new runtime immediately while old runt
     startBaselineRuntime,
     hubUrl: 'https://hub.example.com',
     runtimeDir: tmpDir,
+    baselineBundle,
     autoUpdate: true,
     byTurnDrain: true,
     initialCheckDelayMs: 0,
@@ -503,10 +507,16 @@ test('DshHotUpdater: by-turn drain starts new runtime immediately while old runt
 
   try {
     updater.start();
+    assert.equal((await updater.checkForUpdate()).reason, 'up-to-date');
+    assert.equal(updater.updateStatus.currentSha, baselineBundle.sha256.slice(0, 12));
+    assert.equal(downloads, 0);
+    manifest = rel.manifest;
     const res = await updater.checkForUpdate();
     assert.equal(res.updated, true, 'must hot-swap immediately via by-turn drain instead of deferring');
     assert.equal(res.drained, true);
-    assert.equal(updater.activeVersion, '0.2.25');
+    assert.equal(updater.activeVersion, '0.2.24');
+    assert.equal((await updater.checkForUpdate()).reason, 'up-to-date');
+    assert.equal(downloads, 1);
     assert.equal(updater.drainingRuntimes.size, 1);
     assert.equal(updater.drainingSessions.has('sess_active_1'), true);
     assert.equal(oldStopped, false, 'old runtime must stay alive until its active turn finishes');

@@ -138,14 +138,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (deployment?.url === 'https://ai.cloga.cc' && values.out === undefined) {
     const root = resolve(WEB_ROOT, '..');
     const sha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-    const versions = Object.fromEntries(Object.entries({
-      dsh: 'dsh-plugin', 'copilot-cli': 'copilot-worker',
-    }).map(([adapter, path]) => [adapter, JSON.parse(readFileSync(join(root, 'adapters', path, 'package.json'), 'utf8')).version]));
+    const [{ buildDshPluginBundle }, { buildCopilotWorkerBundle }] = await Promise.all([
+      import('../adapters/dsh-plugin/scripts/build-release.mjs'),
+      import('../adapters/copilot-worker/src/releaseBundle.mjs'),
+    ]);
+    const bundles = [
+      ['dsh', buildDshPluginBundle({ repoRoot: root })],
+      ['copilot-cli', buildCopilotWorkerBundle(root)],
+    ];
+    const versions = Object.fromEntries(bundles.map(([adapter, { version }]) => [adapter, version]));
+    const adapterDigests = Object.fromEntries(bundles.map(([adapter, { sha256 }]) => [adapter, sha256]));
     if (!/^(?!0{40}$)[a-f0-9]{40}$/.test(sha) ||
       Object.values(versions).some((version) => typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version))) {
       throw new Error('Cannot stamp production API: checkout SHA or adapter package versions are invalid.');
     }
-    writeFileSync(join(root, 'api', 'production-release.json'), `${JSON.stringify({ sha, versions })}\n`);
+    writeFileSync(join(root, 'api', 'production-release.json'), `${JSON.stringify({ sha, versions, adapterDigests })}\n`);
   }
   if (deployment && process.env.GITHUB_OUTPUT) {
     writeFileSync(process.env.GITHUB_OUTPUT, `url=${deployment.url}\n`, { flag: 'a' });
