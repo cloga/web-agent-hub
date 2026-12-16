@@ -293,9 +293,32 @@ function isPrimaryPhase(session) {
     && !session.targetWorkOrderId && (!session.sessionRole || session.sessionRole === 'super_master');
 }
 
-async function resolvePreviousPhase(store, current, refSessionId, member, nodeMap) {
-  const allowed = (session) => isPrimaryPhase(session) && session.memberId === member?.memberId
+function canReadPrimaryPhase(session, member, nodeMap) {
+  return isPrimaryPhase(session) && !session.workOrderRoomId && session.memberId === member?.memberId
     && canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap);
+}
+
+async function listAccessibleSuperMasterPhases(store, current, member, nodeMap) {
+  if (!canReadPrimaryPhase(current, member, nodeMap)) return [];
+  const memberSessions = await store.listSessionsForMember(member.memberId, false, { abortSignal: AbortSignal.timeout(8000) });
+  const remaining = new Map(memberSessions.map((session) => [session.sessionId, session]));
+  const phases = [current];
+  remaining.delete(current.sessionId);
+  const isAccessibleArchive = (session) => session?.archivedAt && canReadPrimaryPhase(session, member, nodeMap);
+  for (let parent = remaining.get(current.previousSessionId); isAccessibleArchive(parent);
+    parent = remaining.get(parent.previousSessionId)) {
+    phases.push(parent);
+    remaining.delete(parent.sessionId);
+  }
+  for (const session of remaining.values()) {
+    if (isAccessibleArchive(session)) phases.push(session);
+  }
+  const phaseTime = (session) => Date.parse(session.archivedAt || session.createdAt) || 0;
+  return phases.sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
+}
+
+async function resolvePreviousPhase(store, current, refSessionId, member, nodeMap) {
+  const allowed = (session) => canReadPrimaryPhase(session, member, nodeMap);
   if (!refSessionId || !allowed(current)) return null;
   const visited = new Set([current.sessionId]);
   let child = current;
@@ -410,6 +433,7 @@ module.exports = {
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, boundHandoverText, escapeXmlText, superMasterConversation,
   unfinishedSuperMasterMessages, formatHandoverMessage,
   formatUnfinishedHandover, formatTieredWorkOrders, buildPhaseSnapshot, buildSuperMasterRolloverSummary,
-  buildSuperMasterHandoverContext, phaseLookupHint, isPrimaryPhase, resolvePreviousPhase, normalizeBrief, selectPhaseHandover,
+  buildSuperMasterHandoverContext, phaseLookupHint, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases,
+  resolvePreviousPhase, normalizeBrief, selectPhaseHandover,
   deliveryPatch, pendingBrief, dispatchHandoverBrief, recordBriefEvent, retainsHandoverException,
 };

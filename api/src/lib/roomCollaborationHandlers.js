@@ -26,13 +26,15 @@ const {
   sliceUtf8Page,
   utf8ByteLength,
 } = require('./groupChat');
-const { isPrimaryPhase, resolvePreviousPhase } = require('./superMasterHandover');
+const {
+  boundHandoverText, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases, resolvePreviousPhase,
+} = require('./superMasterHandover');
 
 const PEER_MESSAGE_MAX_CHARS = 16000;
 const PEER_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const PEER_RATE_LIMIT_MAX_PER_WINDOW = 5;
 
-function getQueryParam(request, name) {
+function getQueryParam(request, name, fallback = '') {
   if (request && request.query && typeof request.query.get === 'function') {
     const val = request.query.get(name);
     if (val !== null && val !== undefined) return String(val);
@@ -49,7 +51,7 @@ function getQueryParam(request, name) {
       // ignore malformed URL
     }
   }
-  return '';
+  return fallback;
 }
 
 async function authorizeRoomReadAccess(request, store, session) {
@@ -103,6 +105,90 @@ function canActorUpdateParticipantCursor(auth, session, participantId) {
 const forbiddenSuperMasterReference = {
   status: 403, jsonBody: { error: 'Reference session not accessible.', code: 'FORBIDDEN_REFERENCE_ACL' },
 };
+const superMasterReferenceHeaders = { 'Cache-Control': 'no-store' };
+const SEARCH_MAX_PHASES = 12;
+const SEARCH_MAX_MESSAGES_PER_PHASE = 220;
+const SEARCH_MAX_MESSAGES = 600;
+const SEARCH_MAX_RESPONSE_BYTES = 16 * 1024;
+const SEARCH_SNIPPET_BYTES = 320;
+const SEARCH_ROLES = ['user', 'assistant', 'system'];
+
+function phaseIndex(currentSessionId, phases) {
+  const ids = new Set(phases.map((phase) => phase.sessionId));
+  return {
+    mode: 'phases_index', currentSessionId,
+    phases: phases.map((phase) => ({
+      sessionId: phase.sessionId,
+      createdAt: phase.createdAt || null,
+      archivedAt: phase.archivedAt || null,
+      updatedAt: phase.updatedAt || null,
+      previousSessionId: ids.has(phase.previousSessionId) ? phase.previousSessionId : null,
+      nextSessionId: ids.has(phase.nextSessionId) ? phase.nextSessionId : null,
+      messageCount: phase.messageCount ?? 0,
+      isCurrent: phase.sessionId === currentSessionId,
+      title: phase.title || 'Super Master',
+    })),
+  };
+}
+
+function searchSnippet(content, index) {
+  const ellipsis = '…';
+  const prefix = [...content.slice(Math.max(0, index - 128), index)].reverse().join('');
+  const before = [...boundHandoverText(prefix, 128)].reverse().join('');
+  const leading = (index > before.length ? ellipsis : '') + before;
+  const budget = SEARCH_SNIPPET_BYTES - Buffer.byteLength(leading + ellipsis);
+  const after = boundHandoverText(content.slice(index), budget);
+  return `${leading}${after}${index + after.length < content.length ? ellipsis : ''}`.toWellFormed().replace(/\s+/gu, ' ').trim();
+}
+
+async function searchSuperMasterPhases(store, phases, currentSessionId, { query, role, limit }) {
+  const terms = [...new Set(query.toLowerCase().split(/\s+/u))]
+    .map((term) => new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu'));
+  const result = {
+    mode: 'search_results', query, searchedPhaseCount: 0, scannedMessageCount: 0, truncated: false, matches: [],
+  };
+  // Reserve room for the envelope, including its final counters and truncation flag.
+  let bytesLeft = SEARCH_MAX_RESPONSE_BYTES - Buffer.byteLength(JSON.stringify(result)) - 32;
+  for (const phase of phases) {
+    const remaining = SEARCH_MAX_MESSAGES - result.scannedMessageCount;
+    if (result.searchedPhaseCount >= SEARCH_MAX_PHASES || !remaining) {
+      result.truncated = true;
+      break;
+    }
+    const page = await store.listMessagePage(phase.sessionId, {
+      limit: Math.min(remaining, SEARCH_MAX_MESSAGES_PER_PHASE), readOnly: true, includeLegacy: true,
+    });
+    result.searchedPhaseCount++;
+    result.truncated ||= page.hasMore;
+    for (const message of [...page.messages].reverse()) {
+      result.scannedMessageCount++;
+      if (message.hidden || (role && message.role !== role) || typeof message.content !== 'string') continue;
+      let first = Infinity;
+      let matchCount = 0;
+      for (const term of terms) {
+        let count = 0;
+        for (const match of message.content.matchAll(term)) {
+          first = Math.min(first, match.index);
+          count++;
+        }
+        if (!count) { matchCount = 0; break; }
+        matchCount += count;
+      }
+      if (!matchCount) continue;
+      const hit = {
+        refSessionId: phase.sessionId, phaseCreatedAt: phase.createdAt || null, phaseArchivedAt: phase.archivedAt || null,
+        isCurrentPhase: phase.sessionId === currentSessionId, messageId: message.messageId, role: message.role,
+        createdAt: message.createdAt, snippet: searchSnippet(message.content, first), matchCount,
+      };
+      bytesLeft -= Buffer.byteLength(JSON.stringify(hit)) + 1;
+      if (result.matches.length >= limit || bytesLeft < 0) {
+        return { ...result, truncated: true };
+      }
+      result.matches.push(hit);
+    }
+  }
+  return result;
+}
 
 async function readSuperMasterReference(request, store, session, nodeMap) {
   const forbidden = forbiddenSuperMasterReference;
@@ -122,14 +208,46 @@ async function readSuperMasterReference(request, store, session, nodeMap) {
   const canRead = (candidate) => candidate && !candidate.hidden && candidate.memberId === member.memberId
     && candidate.sessionRole !== ROUTED_FOLLOWUP_ROLE
     && canMemberAccessSession(member, candidate, nodeMap.get(candidate.hostId), nodeMap);
-  if (!canRead(session)) return forbidden;
+  if (!canReadPrimaryPhase(session, member, nodeMap)) return forbidden;
+  const listPhases = getQueryParam(request, 'listPhases') === '1';
+  const rawQuery = getQueryParam(request, 'query', null);
   const explicitRefId = getQueryParam(request, 'refSessionId');
+  const canReferencePhase = (candidate) => canReadPrimaryPhase(candidate, member, nodeMap)
+    && (candidate.sessionId === session.sessionId || Boolean(candidate.archivedAt));
+  const headers = superMasterReferenceHeaders;
+  if (listPhases || rawQuery !== null) {
+    const getPhases = () => listAccessibleSuperMasterPhases(store, session, member, nodeMap);
+    if (listPhases) return { status: 200, headers, jsonBody: phaseIndex(session.sessionId, await getPhases()) };
+
+    const query = rawQuery.trim();
+    const role = getQueryParam(request, 'role');
+    const includeCurrent = getQueryParam(request, 'includeCurrent', 'true');
+    const rawLimit = getQueryParam(request, 'limit');
+    const limit = rawLimit === '' ? 12 : Number(rawLimit);
+    if (!query || rawQuery.length > 200 || (role && !SEARCH_ROLES.includes(role))
+      || !['true', 'false'].includes(includeCurrent) || !Number.isSafeInteger(limit) || limit < 1) {
+      return { status: 400, jsonBody: { error: 'Invalid phase search query, role, includeCurrent or page size.' } };
+    }
+    let phases;
+    if (explicitRefId) {
+      if (sanitizeId(explicitRefId) !== explicitRefId) return forbidden;
+      const candidate = explicitRefId === session.sessionId ? session : await store.getSession(explicitRefId);
+      if (!canReferencePhase(candidate)) return forbidden;
+      phases = [candidate];
+    } else {
+      phases = (await getPhases()).filter((phase) => includeCurrent === 'true' || phase.sessionId !== session.sessionId);
+    }
+    return { status: 200, headers, jsonBody: await searchSuperMasterPhases(store, phases, session.sessionId,
+      { query, role, limit: Math.min(limit, 25) }) };
+  }
+
   const refSessionId = explicitRefId || session.previousSessionId;
   if (!refSessionId || sanitizeId(refSessionId) !== refSessionId) return forbidden;
   if (explicitRefId) {
-    const refSession = await store.getSession(refSessionId);
+    const refSession = refSessionId === session.sessionId ? session : await store.getSession(refSessionId);
     if (!canRead(refSession)) return forbidden;
-    if (refSession.isSuperMaster && !await resolvePreviousPhase(store, session, refSessionId, member, nodeMap)) return forbidden;
+    if ((refSession.isSuperMaster || refSession.sessionRole === 'super_master_verifier')
+      && !canReferencePhase(refSession)) return forbidden;
   } else if (!await resolvePreviousPhase(store, session, refSessionId, member, nodeMap)) return forbidden;
 
   const messageId = getQueryParam(request, 'messageId');
@@ -143,7 +261,6 @@ async function readSuperMasterReference(request, store, session, nodeMap) {
     || (!messageId && (offset || (before && sanitizeId(before) !== before)))) {
     return { status: 400, jsonBody: { error: 'Invalid reference cursor or page size.' } };
   }
-  const headers = { 'Cache-Control': 'no-store' };
   if (messageId) {
     const message = await store.getMessage(refSessionId, messageId);
     if (!message || message.hidden) return { status: 404, jsonBody: { error: 'Message not found in reference session.' } };
@@ -182,7 +299,10 @@ function createRoomCollaborationHandlers({
     if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
 
     const primaryPhase = isPrimaryPhase(session);
-    if (!primaryPhase && getQueryParam(request, 'superMasterSessionId')) return forbiddenSuperMasterReference;
+    if (!primaryPhase && (getQueryParam(request, 'superMasterSessionId')
+      || getQueryParam(request, 'listPhases') === '1' || getQueryParam(request, 'query', null) !== null)) {
+      return forbiddenSuperMasterReference;
+    }
     const { nodeMap } = await loadNodeAndHostMaps(store);
     if (primaryPhase) return readSuperMasterReference(request, store, session, nodeMap);
     const auth = await authorizeRoomReadAccess(request, store, session);

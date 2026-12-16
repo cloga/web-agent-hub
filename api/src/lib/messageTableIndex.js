@@ -143,6 +143,11 @@ async function readPage(table, partitionKey, state, { limit, before, after }) {
   return { rows, count: state.count, hasMore };
 }
 
+function readLegacyPage(table, partitionKey, limit) {
+  // Same key range as the index backfill, but without writes or an unbounded walk.
+  return readRange(table, partitionKey, { ge: '-' }, limit);
+}
+
 async function appendIndexedMessage(table, partitionKey, messageId, explicitSeq, insertOnly, minSeq, build) {
   for (let attempt = 0; attempt < 32; attempt++) {
     const [state, pointer] = await Promise.all([
@@ -191,4 +196,7 @@ function readToolTelemetry(table, partitionKey, limit, abortSignal) {
   });
 }
 
-module.exports = { annotateRecovery, appendIndexedMessage, compareMessages, ensureIndex, getIndexState, readMessage, readPage, readToolTelemetry };
+module.exports = {
+  annotateRecovery, appendIndexedMessage, compareMessages, ensureIndex, getIndexState, readMessage, readPage,
+  readLegacyPage, readToolTelemetry,
+};

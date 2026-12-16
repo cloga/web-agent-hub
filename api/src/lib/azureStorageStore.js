@@ -2175,12 +2175,18 @@ class AzureStorageStore {
     return messageIndex.readToolTelemetry(this.messagesTable, sanitizeId(sessionId), limit, abortSignal);
   }
 
-  async listMessagePage(sessionId, { limit = 60, before = '', after = '', readOnly = false } = {}) {
+  async listMessagePage(sessionId, { limit = 60, before = '', after = '', readOnly = false, includeLegacy = false } = {}) {
     if (!readOnly) await this._ensureInit();
     const partitionKey = sanitizeId(sessionId);
     let state = await messageIndex.getIndexState(this.messagesTable, partitionKey);
     if (!state?.ready) {
-      if (readOnly) return { ...messagePage([], 0, false), unavailable: true };
+      if (readOnly) {
+        if (!includeLegacy || before || after) return { ...messagePage([], 0, false), unavailable: true };
+        const rows = await messageIndex.readLegacyPage(this.messagesTable, partitionKey, limit + 1);
+        const messages = await mapWithConcurrency(rows.slice(0, limit), WORK_ORDER_BLOB_READ_CONCURRENCY,
+          (row) => this._decodeMessage(row));
+        return messagePage(messages.sort(messageIndex.compareMessages), rows.length, rows.length > limit);
+      }
       if (!await this.getSession(partitionKey)) return before || after ? null : messagePage([], 0, false);
       state = await this._ensureMessageIndex(partitionKey);
     }

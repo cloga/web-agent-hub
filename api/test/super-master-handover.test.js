@@ -11,6 +11,7 @@ Module._load = function (name) {
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { ROUTED_FOLLOWUP_ROLE } = require('../src/lib/protocol');
 const {
   buildSuperMasterHandoverContext: handover, buildSuperMasterRolloverSummary,
   unfinishedSuperMasterMessages, selectSuperMasterHost,
@@ -302,6 +303,163 @@ test('Super Master reads same-owner direct message links without falling back to
   }
   assert.equal((await get({ refSessionId: 'direct', sourceMessageId: 'forged' })).status, 403);
   assert.equal((await get({ refSessionId: 'direct', messageId: 'hidden' })).status, 404);
+});
+
+test('phase directory orders all accessible archives and does not expose excluded sessions or links', async (t) => {
+  const { store, headers } = await fixture(t);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }, { memberId: 'family', role: 'family' }]);
+  await store.saveAgentNode({ ...(await store.getAgentNode('a')), allowedMembers: ['owner', 'family'] });
+  const memberHeaders = { cookie: buildSessionCookie(signSessionToken('family'), { secure: false }).split(';')[0] };
+  await store.updateSession('sm', { memberId: 'family', createdAt: '2026-12-17T00:00:00Z', previousSessionId: 'newer' });
+  const excluded = {
+    foreign: { memberId: 'owner' },
+    verifier: { sessionRole: 'super_master_verifier' },
+    hidden: { hidden: true },
+    workOrder: { workOrderId: 'task' },
+    routed: { sessionRole: ROUTED_FOLLOWUP_ROLE },
+    room: { kind: 'room' },
+    revoked: { hostId: 'b' },
+    sibling: { archivedAt: '' },
+    direct: { isSuperMaster: false },
+  };
+  for (const [sessionId, patch] of Object.entries({
+    detached: { nextSessionId: 'foreign' },
+    older: { previousSessionId: 'hidden', nextSessionId: 'newer', archivedAt: '2026-12-13T00:00:00Z' },
+    newer: { previousSessionId: 'older', nextSessionId: 'sm', archivedAt: '2026-12-16T00:00:00Z' },
+    ...excluded,
+  })) {
+    await store.createSession({ sessionId, memberId: 'family', hostId: 'a', isSuperMaster: true });
+    await store.updateSession(sessionId, { createdAt: '2026-12-11T00:00:00Z', archivedAt: '2026-12-12T00:00:00Z', ...patch });
+    await store.appendMessage(sessionId, msg('note', 'user', 'Unique phase keyword'));
+  }
+  await store.updateSession('detached', { title: 'Updated old archive' });
+  const get = (query, actor = memberHeaders, sessionId = 'sm') => handleReadPeerReferences({
+    params: { sessionId }, headers: actor, query,
+  });
+  const directory = await get({ listPhases: '1' });
+  assert.equal(directory.status, 200);
+  assert.equal(directory.headers['Cache-Control'], 'no-store');
+  const { mode, currentSessionId, phases } = directory.jsonBody;
+  assert.equal(mode, 'phases_index');
+  assert.equal(currentSessionId, 'sm');
+  assert.deepEqual(phases.map((p) => [p.sessionId, p.previousSessionId, p.nextSessionId, p.isCurrent]), [
+    ['sm', 'newer', null, true], ['newer', 'older', 'sm', false], ['older', null, 'newer', false], ['detached', null, null, false],
+  ]);
+  assert.equal(phases[3].title, 'Updated old archive');
+  assert.equal(phases[3].messageCount, 1);
+  assert.ok(phases[3].createdAt && phases[3].archivedAt && phases[3].updatedAt);
+  assert.equal((await get({ listPhases: '1' }, headers)).status, 403, 'owner role cannot read another member’s phases');
+  assert.equal((await get({ listPhases: '1' }, {})).status, 401);
+  const search = await get({ query: 'unique keyword' });
+  assert.deepEqual(search.jsonBody.matches.map((m) => m.refSessionId), ['newer', 'older', 'detached']);
+  for (const id of Object.keys(excluded)) {
+    assert.equal((await get({ query: 'keyword', refSessionId: id })).status, 403, id);
+    if (id !== 'sibling') assert.equal((await get({ listPhases: '1' }, memberHeaders, id)).status, 403, id);
+  }
+  assert.equal((await get({ refSessionId: 'older' })).jsonBody.messages[0].messageId, 'note');
+  assert.equal((await get({ refSessionId: 'detached', messageId: 'note' })).jsonBody.content, 'Unique phase keyword');
+});
+
+test('existing shared tool searches multilingual phases and uses exact hit IDs to retrieve originals', async (t) => {
+  const { store, submit } = await fixture(t);
+  await store.createSession({ sessionId: 'archive', memberId: 'owner', hostId: 'b', isSuperMaster: true });
+  await store.updateSession('archive', { archivedAt: '2026-12-12T00:00:00Z' });
+  await store.appendMessage('sm', msg('current', 'user', '发布: ROLLBACK'));
+  const full = `${'😀旧'.repeat(160)}发布 RollBack rollback ${'后文'.repeat(150)}`;
+  await store.appendMessage('archive', msg('long', 'assistant', full));
+  await store.appendMessage('archive', msg('only-one-term', 'assistant', '发布'));
+  await store.appendMessage('archive', { ...msg('hidden-hit', 'assistant', '发布 rollback'), hidden: true });
+  const { jsonBody: { message } } = await submit('Find the phase decision');
+  const host = { authorization: 'Bearer host-token', 'x-hub-host-id': 'a' };
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    _hubApiRequest: async (method, path) => {
+      assert.equal(method, 'GET');
+      const { status, jsonBody, headers } = await handleReadPeerReferences({
+        params: { sessionId: 'sm' }, url: `https://hub.example.test${path}`, headers: host,
+      });
+      if (status === 200) assert.equal(headers['Cache-Control'], 'no-store');
+      return { ok: status < 400, httpStatus: status, data: jsonBody };
+    },
+  });
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 'sm', sourceMessageId: message.messageId })
+    .find((spec) => spec.name === 'read_session_reference');
+  const directory = await tool.execute({ listPhases: true });
+  assert.deepEqual(directory.phases.map((p) => p.sessionId), ['sm', 'archive']);
+  const query = '发布 \t ROLLBACK';
+  const search = await tool.execute({ query });
+  assert.equal(search.mode, 'search_results');
+  assert.equal(search.searchedPhaseCount, 2);
+  assert.equal(search.scannedMessageCount, 5);
+  assert.equal(search.truncated, false);
+  assert.deepEqual(search.matches.map((hit) => [hit.refSessionId, hit.messageId, hit.isCurrentPhase, hit.matchCount]),
+    [['sm', 'current', true, 2], ['archive', 'long', false, 3]]);
+  const [current, archive] = search.matches;
+  assert.match(archive.snippet, /^….*发布 RollBack rollback .*…$/u);
+  assert.ok(Buffer.byteLength(archive.snippet) <= 320);
+  assert.ok(archive.snippet.isWellFormed());
+  assert.equal(archive.phaseArchivedAt, '2026-12-12T00:00:00Z');
+  for (const [filter, expected] of [
+    [{ role: 'assistant' }, ['long']],
+    [{ includeCurrent: false }, ['long']],
+    [{ refSessionId: 'archive' }, ['long']],
+    [{ refSessionId: 'sm', role: 'assistant' }, []],
+  ]) {
+    const result = await tool.execute({ query, ...filter });
+    assert.deepEqual(result.matches.map((hit) => hit.messageId), expected);
+    if (filter.refSessionId || filter.includeCurrent === false) assert.equal(result.searchedPhaseCount, 1);
+  }
+  assert.equal((await tool.execute({ refSessionId: current.refSessionId, messageId: current.messageId })).content, '发布: ROLLBACK');
+  assert.equal((await tool.execute({ refSessionId: archive.refSessionId, messageId: archive.messageId })).content, full);
+  for (const invalid of [{ query: '' }, { query: ' \t ' }, { query: '字'.repeat(201) }, { query, role: 'tool' },
+    { query, includeCurrent: 'maybe' }, { query, limit: 0 }]) {
+    assert.equal((await tool.execute(invalid)).httpStatus, 400);
+  }
+  await store.updateSession('sm', { runnerEpoch: 2 });
+  assert.equal((await tool.execute({ query })).httpStatus, 403, 'stale host turn cannot search history');
+});
+
+test('phase search reports phase, per-phase, total-message, result and payload caps', async (t) => {
+  const { store, headers } = await fixture(t);
+  for (let i = 0; i < 13; i++) {
+    const id = `phase-${i}`;
+    await store.createSession({ sessionId: id, memberId: 'owner', hostId: 'a', isSuperMaster: true });
+    await store.updateSession(id, { archivedAt: new Date(Date.UTC(2026, 11, 14 - i)).toISOString() });
+  }
+  const search = async (filters) => {
+    const res = await handleReadPeerReferences({ params: { sessionId: 'sm' }, headers, query: { query: 'needle', ...filters } });
+    assert.equal(res.status, 200);
+    return res.jsonBody;
+  };
+  const phaseLimited = await search({});
+  assert.equal(phaseLimited.searchedPhaseCount, 12);
+  assert.equal(phaseLimited.truncated, true);
+  for (const sessionId of ['sm', 'phase-0', 'phase-1']) {
+    for (let i = 0; i < 221; i++) {
+      await store.appendMessage(sessionId, msg(`note-${i}`, 'user', 'needle'));
+    }
+  }
+  const query = 'missing';
+  const all = await search({ query });
+  assert.equal(all.searchedPhaseCount, 3);
+  assert.equal(all.scannedMessageCount, 600);
+  assert.equal(all.truncated, true);
+  const onePhase = await search({ query, refSessionId: 'phase-0' });
+  assert.equal(onePhase.scannedMessageCount, 220);
+  assert.equal(onePhase.truncated, true);
+  const defaultLimit = await search({ refSessionId: 'sm' });
+  assert.equal(defaultLimit.matches.length, 12);
+  assert.equal(defaultLimit.truncated, true);
+  const hitLimit = await search({ refSessionId: 'sm', limit: 50 });
+  assert.equal(hitLimit.matches.length, 25);
+  assert.equal(hitLimit.truncated, true);
+  for (let i = 0; i < 25; i++) {
+    await store.appendMessage('phase-12', msg(`low-${i}`, 'user', `needle${'\0'.repeat(340)}`));
+  }
+  const payload = await search({ refSessionId: 'phase-12', limit: 25 });
+  assert.ok(payload.matches.length > 0 && payload.matches.length < 25);
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 16 * 1024);
+  assert.equal(payload.truncated, true);
 });
 
 test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
@@ -2603,6 +2761,7 @@ test('the first idle normal send at exactly 200 messages opens a new phase', asy
   assert.equal(result.jsonBody.previousSession.sessionId, 'sm');
   assert.equal(result.jsonBody.previousSession.messageCount, 200);
   assert.notEqual(result.jsonBody.message.sessionId, 'sm');
+  assert.match(result.jsonBody.notice, /200 条消息上限.*自动归档并开启新阶段/u);
 });
 
 test('busy and quoted sends stay in phase; the next idle unquoted send moves exactly once', async (t) => {

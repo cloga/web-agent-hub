@@ -538,6 +538,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
           return {
           turnId: 'ui-auto-turn', session: next, previousSession: archived,
+          notice: '旧阶段已达到 200 条消息上限，已自动归档并开启新阶段。',
           message: { messageId: 'ui-auto-user', sessionId: next.sessionId, role: 'user', content: 'Automatic phase instruction' },
           systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
           };
@@ -578,10 +579,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(state.queuedTurns[0].sessionId === old.sessionId, 'queue remains attached to the permanent session');
       check(!state.sessions.find((s) => s.sessionId === old.sessionId).archivedAt, 'current history is never archived');
       check(document.querySelector('.context-compact-divider .context-compact-text')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
-      state.sessions.push({ ...archived, sessionId: 'sm-ui-history' });
+      state.sessions.push(
+        { ...archived, sessionId: 'sm-ui-history', archivedAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-17T00:00:00Z' },
+        { ...archived, sessionId: 'sm-ui-recent-b', archivedAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T00:00:00Z' },
+        { ...archived, sessionId: 'sm-ui-recent-a', archivedAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T00:00:00Z' },
+      );
       await app.openSuperMasterPolicyModal();
       const history = document.getElementById('sm-history-select');
-      check([...history.options].some((option) => option.value === 'sm-ui-history'), 'legacy archive remains reachable in settings');
+      check([...history.options].map((option) => option.value).join(',') === ',sm-ui-recent-a,sm-ui-recent-b,sm-ui-history',
+        'legacy archive order is stable, newest by archive date even after old phases receive updates');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = theme;
         const box = modal.querySelector('.modal-card').getBoundingClientRect();
@@ -802,6 +808,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(input.value === 'Newer instruction typed while successor loads', 'new phase draft survives reload');
       check(state.messages.some((m) => m.messageId === 'ui-auto-user'), 'automatic rollover keeps persisted user instruction');
       check(state.messages.some((m) => m.messageId === 'ui-notice'), 'failover notice is shown in chat');
+      check(preview.includes('200 条消息上限') && preview.includes('自动归档'), 'automatic rollover shows the server reason');
       check(state.sessionStreams.get(next.sessionId)?.turnId === 'ui-auto-turn', 'stream belongs to the new session');
       check(!state.sessionStreams.has(old.sessionId), 'retired stream is removed');
       app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-0',

@@ -2713,13 +2713,14 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         const phase = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
         if (phase.status >= 400) return phase;
         if (phase.status === 201) {
-          const { session: next, previousSession } = phase.jsonBody;
+          const { session: next, previousSession, notice } = phase.jsonBody;
           return withSuperMasterLease(store, next.sessionId, async (current) => {
             if (current.archivedAt || current.rolloverTargetId) return archivedSuperMasterResponse(current);
             const result = await submit(current);
             if (result.status < 300) {
               result.jsonBody.session ??= current;
               result.jsonBody.previousSession = previousSession;
+              result.jsonBody.notice = notice;
             }
             return result;
           });

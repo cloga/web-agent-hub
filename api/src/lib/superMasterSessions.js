@@ -362,7 +362,10 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { a
     console.warn('[super-master] Could not dispatch phase handover brief:', error.message);
   });
   return { status: 201, jsonBody: {
-    ...result, notice: '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
+    ...result,
+    notice: automatic
+      ? `旧阶段已达到 ${PHASE_MESSAGE_THRESHOLD} 条消息上限，已自动归档并开启新阶段，携带近期摘要与待办；旧阶段仍可回看。`
+      : '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
   } };
 }
 
