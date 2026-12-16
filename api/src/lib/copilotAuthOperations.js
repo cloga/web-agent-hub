@@ -17,9 +17,16 @@ const ERROR_CODES = new Set([
 ]);
 const PARTITION_KEY = 'copilot_operations';
 
+const ALLOWED_GHE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com$/i;
 const validUuid = (value) => typeof value === 'string' && UUID_RE.test(value);
 const slotKey = (hostId) => `host_${crypto.createHash('sha256').update(String(hostId || '')).digest('hex')}`;
-const live = (record) => Boolean(record && Date.parse(record.expiresAt) > Date.now() && !TERMINAL.has(record.state?.status));
+const effectiveExpiryMs = (record) => {
+  const base = Date.parse(record?.expiresAt);
+  const stateExpiry = record?.state?.status === 'code_ready' ? Date.parse(record?.state?.expiresAt) : NaN;
+  if (!Number.isFinite(base)) return NaN;
+  return Number.isFinite(stateExpiry) ? Math.min(base, stateExpiry) : base;
+};
+const live = (record) => Boolean(record && effectiveExpiryMs(record) > Date.now() && !TERMINAL.has(record.state?.status));
 const conflict = (err) => [409, 412].includes(err?.statusCode);
 
 function isValidVerificationUri(uri) {
@@ -29,7 +36,7 @@ function isValidVerificationUri(uri) {
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
     if (parsed.pathname !== '/login/device') return false;
-    return parsed.hostname === 'github.com' || /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parsed.hostname);
+    return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
   } catch {
     return false;
   }

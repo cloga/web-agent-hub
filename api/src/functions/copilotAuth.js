@@ -3,6 +3,7 @@
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
 const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode } = require('../lib/auth');
+const { getRoomHostIds } = require('../lib/groupChat');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup } = require('../lib/protocol');
 const { sendToUser } = require('../lib/webPubSub');
@@ -22,7 +23,12 @@ const isObject = (value) => Boolean(value && typeof value === 'object' && !Array
 const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
 const expired = (record) => {
   const deadline = Date.parse(record?.expiresAt);
-  return !Number.isFinite(deadline) || deadline <= Date.now();
+  if (!Number.isFinite(deadline) || deadline <= Date.now()) return true;
+  if (record?.state?.status === 'code_ready') {
+    const codeDeadline = Date.parse(record.state.expiresAt);
+    if (Number.isFinite(codeDeadline) && codeDeadline <= Date.now()) return true;
+  }
+  return false;
 };
 const finished = (record) => expired(record) || TERMINAL.has(record?.state?.status);
 const online = (hb) => Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000);
@@ -58,11 +64,7 @@ async function sessionMatchesHost(store, member, sessionId, hostId) {
   const session = await store.getSession(sessionId);
   if (!session || session.memberId !== member.memberId) return false;
   if (session.kind === 'room') {
-    const roomHosts = new Set([
-      ...(Array.isArray(session.hostIds) ? session.hostIds : []),
-      ...(Array.isArray(session.participants) ? session.participants.map((p) => p?.hostId).filter(Boolean) : []),
-    ]);
-    return roomHosts.has(hostId);
+    return getRoomHostIds(session).includes(hostId);
   }
   return session.hostId === hostId;
 }
@@ -193,9 +195,6 @@ async function handleGetCopilotOperation(request) {
   const result = await ownerOperation(request);
   if (result.error) return result.error;
   const record = await expireOperation(result.store, result.record);
-  if (record.state.status === 'code_ready' && Date.parse(record.state.expiresAt) <= Date.now()) {
-    return response(200, safeCopilotOperationState({ status: 'timed_out', error: 'timeout' }, record));
-  }
   return response(200, record.state);
 }
 

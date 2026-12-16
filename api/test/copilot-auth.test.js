@@ -106,13 +106,20 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   // Another owner cannot inspect or cancel the operation.
   assert.equal((await handlers.handleGetCopilotOperation(memberReq({}, 'owner2', { opId: operationId }))).status, 404);
 
-  // Reject unsafe verification URI or malformed userCode from host.
-  const badUri = await handlers.handleUpdateCopilotOperation(hostReq({
-    status: 'code_ready',
-    verificationUri: 'http://github.com/login/device',
-    userCode: 'ABCD-1234',
-  }, 'pc', { opId: operationId }));
-  assert.equal(badUri.status, 400);
+  // Reject unsafe or arbitrary external verification URIs and malformed userCodes from host.
+  for (const uri of [
+    'http://github.com/login/device',
+    'https://evil.attacker.com/login/device',
+    'https://a..b.ghe.com/login/device',
+    'https://sub.sub.ghe.com/login/device',
+  ]) {
+    const badUri = await handlers.handleUpdateCopilotOperation(hostReq({
+      status: 'code_ready',
+      verificationUri: uri,
+      userCode: 'ABCD-1234',
+    }, 'pc', { opId: operationId }));
+    assert.equal(badUri.status, 400, `must reject ${uri}`);
+  }
 
   const badCode = await handlers.handleUpdateCopilotOperation(hostReq({
     status: 'code_ready',
@@ -121,10 +128,10 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   }, 'pc', { opId: operationId }));
   assert.equal(badCode.status, 400);
 
-  // Valid code_ready update.
+  // Valid code_ready update with single-label *.ghe.com host.
   const ready = await handlers.handleUpdateCopilotOperation(hostReq({
     status: 'code_ready',
-    verificationUri: 'https://github.com/login/device',
+    verificationUri: 'https://acme.ghe.com/login/device',
     userCode: 'ABCD-1234',
   }, 'pc', { opId: operationId }));
   assert.equal(ready.status, 200);
@@ -132,7 +139,7 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   assert.equal(polled.status, 200);
   assert.equal(polled.jsonBody.status, 'code_ready');
   assert.equal(polled.jsonBody.userCode, 'ABCD-1234');
-  assert.equal(polled.jsonBody.verificationUri, 'https://github.com/login/device');
+  assert.equal(polled.jsonBody.verificationUri, 'https://acme.ghe.com/login/device');
 
   // Transition to succeeded locks terminal state.
   const done = await handlers.handleUpdateCopilotOperation(hostReq({ status: 'succeeded' }, 'pc', { opId: operationId }));
@@ -140,17 +147,41 @@ test('copilotAuth login enforces owner role, adapter capability, single active o
   const afterTerminal = await handlers.handleUpdateCopilotOperation(hostReq({ status: 'failed', error: 'login_failed' }, 'pc', { opId: operationId }));
   assert.equal(afterTerminal.status, 409);
 
+  // Room session matching uses getRoomHostIds (participants + participantConfigs).
+  await store.createSession({
+    sessionId: 'room-1',
+    kind: 'room',
+    memberId: 'owner',
+    participants: ['dev-alias'],
+    participantConfigs: { 'dev-alias': { hostId: 'pc', role: 'developer' } },
+  });
+  const roomStart = await handlers.handleCopilotLogin(memberReq({ sessionId: 'room-1' }, 'owner', { hostId: 'pc' }));
+  assert.equal(roomStart.status, 202);
+  const op2 = roomStart.jsonBody.operationId;
+
+  // Early code_ready expiry persists timed_out and immediately frees the slot for retry.
+  await handlers.handleUpdateCopilotOperation(hostReq({
+    status: 'code_ready',
+    verificationUri: 'https://github.com/login/device',
+    userCode: 'WXYZ-9999',
+    expiresAt: new Date(Date.now() + 30).toISOString(),
+  }, 'pc', { opId: op2 }));
+  await new Promise((r) => setTimeout(r, 50));
+  const expiredPoll = await handlers.handleGetCopilotOperation(memberReq({}, 'owner', { opId: op2 }));
+  assert.equal(expiredPoll.status, 200);
+  assert.equal(expiredPoll.jsonBody.status, 'timed_out');
+
   // Cancel flow on a fresh operation dispatches COPILOT_AUTH_CANCEL.
-  const started2 = await handlers.handleCopilotLogin(memberReq({ sessionId: 'sess-1' }, 'owner', { hostId: 'pc' }));
-  assert.equal(started2.status, 202);
-  const op2 = started2.jsonBody.operationId;
-  const cancelled = await handlers.handleCancelCopilotOperation(memberReq({}, 'owner', { hostId: 'pc', opId: op2 }));
+  const started3 = await handlers.handleCopilotLogin(memberReq({ sessionId: 'sess-1' }, 'owner', { hostId: 'pc' }));
+  assert.equal(started3.status, 202);
+  const op3 = started3.jsonBody.operationId;
+  const cancelled = await handlers.handleCancelCopilotOperation(memberReq({}, 'owner', { hostId: 'pc', opId: op3 }));
   assert.equal(cancelled.status, 202);
   assert.equal(sent.at(-1).body.type, EVENT_TYPES.COPILOT_AUTH_CANCEL);
-  assert.equal(sent.at(-1).body.payload.operationId, op2);
+  assert.equal(sent.at(-1).body.payload.operationId, op3);
 });
 
-test('handleAppendMessage persists allowlisted authRequired metadata on failed system messages', async (t) => {
+test('handleAppendMessage persists allowlisted authRequired and senderHostId metadata on failed system messages', async (t) => {
   const { store } = setup(t);
   await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli' });
   await store.createSession({ sessionId: 'sess-auth', hostId: 'pc', memberId: 'owner' });
@@ -164,9 +195,11 @@ test('handleAppendMessage persists allowlisted authRequired metadata on failed s
   }, 'pc', { sessionId: 'sess-auth' }), { store });
   assert.equal(res.status, 201);
   assert.deepEqual(res.jsonBody.message.authRequired, { kind: 'copilot' });
+  assert.equal(res.jsonBody.message.senderHostId, 'pc');
 
   const stored = await store.listMessages('sess-auth');
   assert.deepEqual(stored[0].authRequired, { kind: 'copilot' });
+  assert.equal(stored[0].senderHostId, 'pc');
 
   const invalid = await handleAppendMessage(hostReq({
     turnId: 't_auth_2',

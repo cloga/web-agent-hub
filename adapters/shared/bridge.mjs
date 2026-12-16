@@ -119,8 +119,8 @@ function isBackgroundSuperMaster(payload) {
 }
 
 const HIDDEN_INTERNAL_STREAM_ROLES = new Set(['super_master_verifier', 'super_master_lead_triage']);
-const TURN_COPILOT_AUTH_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证|unauthorized/i;
 const TURN_GITHUB_AUTH_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
+const TURN_COPILOT_AUTH_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证/i;
 
 function resolveTurnAuthRequired(err, message) {
   if (err && typeof err === 'object' && err.authRequired && typeof err.authRequired === 'object') {
@@ -128,8 +128,8 @@ function resolveTurnAuthRequired(err, message) {
     if (kind === 'copilot' || kind === 'github') return { kind };
   }
   const text = String(message || '');
-  if (TURN_COPILOT_AUTH_RE.test(text)) return { kind: 'copilot' };
   if (TURN_GITHUB_AUTH_RE.test(text)) return { kind: 'github' };
+  if (TURN_COPILOT_AUTH_RE.test(text)) return { kind: 'copilot' };
   return null;
 }
 

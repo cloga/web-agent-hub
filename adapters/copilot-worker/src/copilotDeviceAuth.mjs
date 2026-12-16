@@ -3,11 +3,12 @@ import { launchAzureProcess } from '../../shared/azureProcess.mjs';
 import { resolveCopilotLoginBin } from './runner.mjs';
 
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
-const DEVICE_URI_RE = /\b(https:\/\/(?:github\.com|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)\/login\/device)\b/;
-const DEVICE_CODE_RE = /\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/;
-const DEFAULT_VERIFY_URI = 'https://github.com/login/device';
+const ALLOWED_GHE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com$/i;
+const DEVICE_URI_RE = /\b(https:\/\/(?:github\.com|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com)\/login\/device)\b/i;
+const CONTEXTUAL_DEVICE_CODE_RE = /(?:one-time\s+code|device\s+code|user\s+code|enter\s+(?:the\s+)?code|copy\s+your\s+one-time\s+code|\bcode\s*[:：])[\s:：]{1,12}([A-Z0-9]{4}-[A-Z0-9]{4})\b/i;
 const MAX_TTL_MS = 10 * 60 * 1000;
 const CODE_READY_TIMEOUT_MS = 30_000;
+const CANCEL_SETTLE_WAIT_MS = 3_000;
 
 const EXCLUDED_LOGIN_ENV = new Set([
   'GH_CONFIG_DIR',
@@ -24,9 +25,15 @@ const EXCLUDED_LOGIN_ENV = new Set([
   'WEB_PUBSUB_CONNECTION_STRING',
 ]);
 
-export function copilotLoginChildEnvironment(env = process.env) {
+export function copilotLoginChildEnvironment(env = process.env, configDir = '') {
+  const safeConfigDir = String(configDir || '').trim();
+  const base = Object.fromEntries(
+    Object.entries(env || {}).filter(([key]) => !EXCLUDED_LOGIN_ENV.has(key.toUpperCase())
+      && (!safeConfigDir || key.toUpperCase() !== 'COPILOT_HOME')),
+  );
   return {
-    ...Object.fromEntries(Object.entries(env || {}).filter(([key]) => !EXCLUDED_LOGIN_ENV.has(key.toUpperCase()))),
+    ...base,
+    ...(safeConfigDir ? { COPILOT_HOME: safeConfigDir } : {}),
     GH_PROMPT_DISABLED: '1',
     NO_COLOR: '1',
   };
@@ -39,7 +46,7 @@ export function isValidCopilotVerificationUri(uri) {
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
     if (parsed.pathname !== '/login/device') return false;
-    return parsed.hostname === 'github.com' || /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parsed.hostname);
+    return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
   } catch {
     return false;
   }
@@ -47,20 +54,19 @@ export function isValidCopilotVerificationUri(uri) {
 
 export function parseCopilotDeviceCode(raw) {
   const cleaned = stripVTControlCharacters(String(raw || ''));
-  const codeMatch = DEVICE_CODE_RE.exec(cleaned);
-  if (!codeMatch) return null;
   const uriMatch = DEVICE_URI_RE.exec(cleaned);
-  const verificationUri = uriMatch && isValidCopilotVerificationUri(uriMatch[1])
-    ? uriMatch[1]
-    : DEFAULT_VERIFY_URI;
+  if (!uriMatch || !isValidCopilotVerificationUri(uriMatch[1])) return null;
+  const codeMatch = CONTEXTUAL_DEVICE_CODE_RE.exec(cleaned);
+  if (!codeMatch) return null;
   return {
-    verificationUri,
-    userCode: codeMatch[1],
+    verificationUri: uriMatch[1].toLowerCase(),
+    userCode: codeMatch[1].toUpperCase(),
   };
 }
 
 export function createCopilotDeviceAuthController({
   copilotBin = '',
+  configDir = '',
   env = process.env,
   platform = process.platform,
   resolveLoginBin = resolveCopilotLoginBin,
@@ -68,12 +74,14 @@ export function createCopilotDeviceAuthController({
   emit = async () => {},
   onSucceeded = null,
   codeReadyTimeoutMs = CODE_READY_TIMEOUT_MS,
+  cancelSettleWaitMs = CANCEL_SETTLE_WAIT_MS,
   logger = console,
 } = {}) {
   const active = new Map();
   const seen = new Set();
   const cancellations = new Map();
   let disposed = false;
+  let terminationUnconfirmed = false;
 
   const pruneCancellations = () => {
     const now = Date.now();
@@ -121,9 +129,27 @@ export function createCopilotDeviceAuthController({
         await report(operationId, { status: 'timed_out', error: 'timeout' });
         return;
       }
-      if (active.size > 0) {
+      if (terminationUnconfirmed) {
         await report(operationId, { status: 'failed', error: 'host_busy' });
         return;
+      }
+      if (active.size > 0) {
+        const cancelling = [...active.values()].filter((item) => item.cancelling && item.done);
+        if (cancelling.length === active.size) {
+          let waitTimer;
+          await Promise.race([
+            Promise.allSettled(cancelling.map((item) => item.done)),
+            new Promise((resolve) => {
+              waitTimer = setTimeout(resolve, Math.max(50, Number(cancelSettleWaitMs) || CANCEL_SETTLE_WAIT_MS));
+              waitTimer.unref?.();
+            }),
+          ]);
+          clearTimeout(waitTimer);
+        }
+        if (terminationUnconfirmed || active.size > 0) {
+          await report(operationId, { status: 'failed', error: 'host_busy' });
+          return;
+        }
       }
       const loginBin = resolveLoginBin({ explicitBin: copilotBin, env, platform });
       if (!loginBin) {
@@ -150,11 +176,16 @@ export function createCopilotDeviceAuthController({
       let codeTimedOut = false;
       let cancelled = false;
       let proc = null;
+      let resolveDone;
+      const done = new Promise((resolve) => { resolveDone = resolve; });
 
       const entry = {
         operationId,
+        cancelling: false,
+        done,
         cancel() {
           cancelled = true;
+          entry.cancelling = true;
           proc?.cancel();
         },
       };
@@ -171,7 +202,7 @@ export function createCopilotDeviceAuthController({
       try {
         proc = launch(['login', '--device-code'], {
           executable,
-          env: copilotLoginChildEnvironment(env),
+          env: copilotLoginChildEnvironment(env, configDir),
           platform,
           timeoutMs: remainingMs,
           captureStdout: false,
@@ -192,6 +223,9 @@ export function createCopilotDeviceAuthController({
         });
         const result = await proc.completion;
         clearTimeout(codeTimer);
+        if (result.terminationUnconfirmed === true) {
+          terminationUnconfirmed = true;
+        }
         if (cancelled) {
           await report(operationId, { status: 'cancelled' });
           return;
@@ -219,6 +253,7 @@ export function createCopilotDeviceAuthController({
       } finally {
         clearTimeout(codeTimer);
         active.delete(operationId);
+        resolveDone();
       }
     },
 

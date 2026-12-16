@@ -4,8 +4,9 @@
   const ID = /^[a-zA-Z0-9._-]{1,64}$/;
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+  const ALLOWED_GHE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com$/i;
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
-  const COPILOT_AUTH_TEXT_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证|unauthorized/i;
+  const COPILOT_AUTH_TEXT_RE = /authentication required|not authenticated|no authentication|not signed in|not logged in|please run [`'"]?copilot login|尚未登录认证/i;
   const LABELS = {
     auth_required: '需要登录 Copilot CLI',
     pending: '正在向宿主机请求设备码…',
@@ -42,7 +43,7 @@
       if (parsed.protocol !== 'https:') return false;
       if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
       if (parsed.pathname !== '/login/device') return false;
-      return parsed.hostname === 'github.com' || /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parsed.hostname);
+      return parsed.hostname === 'github.com' || ALLOWED_GHE_HOST_RE.test(parsed.hostname);
     } catch {
       return false;
     }
@@ -114,6 +115,7 @@
       this.stopTimer(entry);
       entry.active = false;
       entry.cancelling = false;
+      entry.cancelPending = false;
       entry.operationId = '';
       entry.verificationUri = '';
       entry.userCode = '';
@@ -147,6 +149,7 @@
           active: false,
           submitting: false,
           cancelling: false,
+          cancelPending: false,
           operationId: '',
           verificationUri: '',
           userCode: '',
@@ -171,7 +174,9 @@
     }
 
     observeTurnError({ sessionId, hostId, turnId = '', message = '', authRequired = null }) {
-      const isCopilotAuth = authRequired?.kind === 'copilot' || isCopilotAuthErrorMessage(message);
+      const explicitKind = typeof authRequired?.kind === 'string' ? authRequired.kind.trim() : '';
+      if (explicitKind && explicitKind !== 'copilot') return false;
+      const isCopilotAuth = explicitKind === 'copilot' || isCopilotAuthErrorMessage(message);
       if (!isCopilotAuth || !ID.test(sessionId || '') || !ID.test(hostId || '')) return false;
       if (this.isDismissed(sessionId, hostId, turnId)) return false;
       const entry = this.ensureEntry(sessionId, hostId, turnId);
@@ -185,46 +190,66 @@
       return true;
     }
 
-    syncFromMessages({ sessionId, messages, sessionHostId = '' }) {
+    syncFromMessages({ sessionId, messages, isRoom = false, sessionHostId = '', resolveParticipantHost = null }) {
       if (!ID.test(sessionId || '') || !Array.isArray(messages)) return;
-      let latestAuthFailure = null;
+      const resolveMsgHost = (msg) => {
+        if (msg.senderHostId && ID.test(msg.senderHostId)) return msg.senderHostId;
+        if (isRoom && msg.senderId && typeof resolveParticipantHost === 'function') {
+          const mapped = resolveParticipantHost(msg.senderId);
+          if (ID.test(mapped || '')) return mapped;
+        }
+        if (msg.senderId && ID.test(msg.senderId)) return msg.senderId;
+        return !isRoom && ID.test(sessionHostId || '') ? sessionHostId : '';
+      };
+      const latestFailures = new Map();
+      const succeededHosts = new Set();
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const msg = messages[i];
         if (!msg || msg.hidden) continue;
         if (msg.role === 'assistant' && msg.status !== 'failed' && msg.status !== 'interrupted'
           && (String(msg.content || '').trim() || (Array.isArray(msg.attachments) && msg.attachments.length > 0))) {
-          break;
+          if (!isRoom) break;
+          const okHost = resolveMsgHost(msg);
+          if (okHost) succeededHosts.add(okHost);
+          continue;
         }
-        if (msg.role === 'system' && msg.status === 'failed'
-          && (msg.authRequired?.kind === 'copilot' || isCopilotAuthErrorMessage(msg.content || ''))) {
-          const targetHost = msg.senderHostId || msg.senderId || sessionHostId || '';
-          if (ID.test(targetHost) && (!sessionHostId || !msg.senderHostId || msg.senderHostId === sessionHostId)) {
-            latestAuthFailure = { hostId: targetHost, turnId: String(msg.turnId || '') };
+        if (msg.role === 'system' && msg.status === 'failed') {
+          const explicitKind = typeof msg.authRequired?.kind === 'string' ? msg.authRequired.kind.trim() : '';
+          const isCopilotAuth = explicitKind === 'copilot'
+            || (!explicitKind && isCopilotAuthErrorMessage(msg.content || ''));
+          if (!isCopilotAuth) {
+            if (!isRoom) break;
+            continue;
           }
-          break;
-        }
-      }
-      if (!latestAuthFailure) {
-        for (const [k, entry] of this.entries) {
-          if (entry.sessionId !== sessionId) continue;
-          if (!entry.active && !entry.submitting && entry.status !== 'succeeded') {
-            this.stopTimer(entry);
-            this.entries.delete(k);
+          const targetHost = resolveMsgHost(msg);
+          if (ID.test(targetHost)) {
+            if (!isRoom) {
+              if (!sessionHostId || targetHost === sessionHostId) {
+                latestFailures.set(targetHost, { hostId: targetHost, turnId: String(msg.turnId || '') });
+              }
+              break;
+            }
+            if (!succeededHosts.has(targetHost) && !latestFailures.has(targetHost)) {
+              latestFailures.set(targetHost, { hostId: targetHost, turnId: String(msg.turnId || '') });
+            }
+          } else if (!isRoom) {
+            break;
           }
         }
-        return;
       }
       for (const [k, entry] of this.entries) {
-        if (entry.sessionId === sessionId && entry.hostId !== latestAuthFailure.hostId
-          && !entry.active && !entry.submitting) {
+        if (entry.sessionId !== sessionId) continue;
+        if (!latestFailures.has(entry.hostId) && !entry.active && !entry.submitting && entry.status !== 'succeeded') {
           this.stopTimer(entry);
           this.entries.delete(k);
         }
       }
-      if (this.isDismissed(sessionId, latestAuthFailure.hostId, latestAuthFailure.turnId)) return;
-      const entry = this.ensureEntry(sessionId, latestAuthFailure.hostId, latestAuthFailure.turnId);
-      if (entry && !entry.active && !entry.submitting && entry.status !== 'succeeded') {
-        entry.dismissed = false;
+      for (const failure of latestFailures.values()) {
+        if (this.isDismissed(sessionId, failure.hostId, failure.turnId)) continue;
+        const entry = this.ensureEntry(sessionId, failure.hostId, failure.turnId);
+        if (entry && !entry.active && !entry.submitting && entry.status !== 'succeeded') {
+          entry.dismissed = false;
+        }
       }
     }
 
@@ -290,21 +315,40 @@
     async cancelBusy(entry) {
       const op = entry.busy?.activeOperation;
       if (!this.isOwner() || !op || !UUID.test(op.operationId || '') || entry.cancelling) return;
-      entry.cancelling = true;
-      entry.error = '';
-      this.changed();
+      entry.operationId = op.operationId;
+      entry.expiresAt = op.expiresAt || '';
+      entry.active = true;
+      entry.busy = null;
+      await this.cancel(entry);
+    }
+
+    async attemptCancelDelivery(entry, opId) {
       try {
-        await this.api(
-          `/api/copilot-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(op.operationId)}/cancel`,
+        const res = await this.api(
+          `/api/copilot-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(opId)}/cancel`,
           { method: 'POST', body: JSON.stringify({}) },
         );
-        entry.busy = null;
-        entry.notice = '已取消原登录操作，请重新点击登录';
+        if (this.destroyed || entry.operationId !== opId) return true;
+        if (res && res.cancelDelivered === true) {
+          this.endOperation(entry, 'cancelled');
+          entry.error = '';
+          entry.notice = '已取消登录';
+          return true;
+        }
+        entry.error = '';
+        entry.notice = '正在取消，等待送达…';
+        return false;
       } catch (err) {
+        if (this.destroyed || entry.operationId !== opId) return true;
+        if (err?.status === 404 || err?.data?.error === 'operation_terminal') {
+          this.endOperation(entry, 'cancelled');
+          entry.error = '';
+          entry.notice = '已取消登录';
+          return true;
+        }
         entry.error = errorText(err);
-      } finally {
-        entry.cancelling = false;
-        this.changed();
+        entry.notice = '正在取消，等待送达…';
+        return false;
       }
     }
 
@@ -314,17 +358,43 @@
       const opId = entry.operationId;
       entry.timer = setTimeout(async () => {
         if (this.destroyed || !entry.active || entry.operationId !== opId) return;
+        if (entry.cancelPending) {
+          if (entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()) {
+            this.endOperation(entry, 'timed_out');
+            entry.error = errorText('timeout');
+            entry.notice = '';
+            this.changed();
+            return;
+          }
+          if (!entry.cancelling) {
+            entry.cancelling = true;
+            const delivered = await this.attemptCancelDelivery(entry, opId);
+            if (!this.destroyed && entry.operationId === opId) entry.cancelling = false;
+            this.changed();
+            if (delivered) return;
+          }
+          this.poll(entry);
+          return;
+        }
         try {
           const state = await this.api(`/api/copilot-auth/operations/${encodeURIComponent(opId)}`);
-          if (this.destroyed || !entry.active || entry.operationId !== opId) return;
+          if (this.destroyed || !entry.active || entry.operationId !== opId || entry.cancelPending) return;
           if (!state || typeof state !== 'object') {
             this.poll(entry);
             return;
           }
           entry.status = state.status || entry.status;
           if (state.status === 'code_ready') {
-            entry.verificationUri = isValidVerificationUri(state.verificationUri) ? state.verificationUri : '';
-            entry.userCode = CODE.test(state.userCode || '') ? state.userCode : '';
+            if (!isValidVerificationUri(state.verificationUri) || !CODE.test(state.userCode || '')) {
+              entry.verificationUri = '';
+              entry.userCode = '';
+              entry.error = '收到无效的 Copilot 设备码或授权地址，请取消后重试';
+              this.changed();
+              this.poll(entry);
+              return;
+            }
+            entry.verificationUri = state.verificationUri;
+            entry.userCode = state.userCode;
             entry.expiresAt = state.expiresAt || entry.expiresAt;
             entry.error = '';
             this.changed();
@@ -349,7 +419,7 @@
           this.changed();
           this.poll(entry);
         } catch (err) {
-          if (this.destroyed || !entry.active || entry.operationId !== opId) return;
+          if (this.destroyed || !entry.active || entry.operationId !== opId || entry.cancelPending) return;
           if (err?.status === 404) {
             this.endOperation(entry, 'failed');
             entry.error = '登录操作已过期，请重新点击登录';
@@ -363,24 +433,21 @@
 
     async cancel(entry) {
       if (!this.isOwner() || !entry.active || !entry.operationId || entry.cancelling) return;
+      this.stopTimer(entry);
+      entry.cancelPending = true;
       entry.cancelling = true;
+      entry.verificationUri = '';
+      entry.userCode = '';
       entry.error = '';
+      entry.notice = '正在取消，等待送达…';
       this.changed();
       const opId = entry.operationId;
-      try {
-        await this.api(
-          `/api/copilot-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(opId)}/cancel`,
-          { method: 'POST', body: JSON.stringify({}) },
-        );
-        if (entry.operationId === opId) {
-          this.endOperation(entry, 'cancelled');
-          entry.notice = '已取消登录';
-        }
-      } catch (err) {
-        entry.cancelling = false;
-        entry.error = errorText(err);
-      }
+      const delivered = await this.attemptCancelDelivery(entry, opId);
+      if (!this.destroyed && entry.operationId === opId) entry.cancelling = false;
       this.changed();
+      if (!delivered && !this.destroyed && entry.active && entry.operationId === opId) {
+        this.poll(entry);
+      }
     }
 
     dismiss(entry) {
@@ -433,11 +500,13 @@
         const meta = node('div', '', 'mcp-auth-card-text');
         const titleText = !this.isOwner()
           ? '当前节点 Copilot 登录已失效'
-          : isDsh && entry.status !== 'succeeded'
-            ? '需要在 DSH Desktop 中重新登录'
-            : isOffline && !entry.active && entry.status !== 'succeeded'
-              ? '宿主机离线，暂无法登录 Copilot'
-              : (LABELS[entry.status] || LABELS.auth_required);
+          : entry.cancelPending
+            ? '正在取消 Copilot 登录…'
+            : isDsh && entry.status !== 'succeeded'
+              ? '需要在 DSH Desktop 中重新登录'
+              : isOffline && !entry.active && entry.status !== 'succeeded'
+                ? '宿主机离线，暂无法登录 Copilot'
+                : (LABELS[entry.status] || LABELS.auth_required);
         const title = node('div', titleText, 'mcp-auth-card-title');
         title.setAttribute('role', 'status');
         title.setAttribute('aria-live', 'polite');
@@ -457,7 +526,7 @@
         card.append(head);
 
         const actions = node('div', '', 'mcp-auth-card-actions github-auth-actions');
-        if (deviceReady(entry) && entry.active) {
+        if (deviceReady(entry) && entry.active && !entry.cancelPending) {
           card.append(node('code', entry.userCode, 'github-device-code'));
           actions.append(button('复制代码', async () => {
             try {

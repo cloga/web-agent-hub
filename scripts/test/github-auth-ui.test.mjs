@@ -1474,6 +1474,129 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     }
   });
 
+  test('Copilot chat card rejects phishing URIs, retries undelivered cancel, ignores explicit github auth errors, and respects handover/rooms', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      const opId = '22222222-3333-4444-5555-666666666666';
+      let pollUri = 'https://evil.attacker.com/login/device';
+      let opStatus = 'code_ready';
+      let cancelCalls = 0;
+
+      await page.route('**/api/hosts', (route) => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          hosts: [
+            { hostId: 'host-0', displayName: 'Dev PC', adapterType: 'copilot-cli', online: true, controlPlane: { copilotAuthDeviceLogin: true }, workspaceTree: [] },
+            { hostId: 'host-1', displayName: 'Host B', adapterType: 'copilot-cli', online: true, controlPlane: { copilotAuthDeviceLogin: true }, workspaceTree: [] },
+          ],
+        }),
+      }));
+      await page.route('**/api/copilot-auth/hosts/host-0/login', (route) => route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({ operationId: opId, expiresAt: new Date(Date.now() + 60000).toISOString() }),
+      }));
+      await page.route(`**/api/copilot-auth/operations/${opId}`, (route) => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          operationId: opId,
+          hostId: 'host-0',
+          status: opStatus,
+          ...(opStatus === 'code_ready' ? { verificationUri: pollUri, userCode: 'ABCD-1234' } : {}),
+          expiresAt: new Date(Date.now() + 60000).toISOString(),
+        }),
+      }));
+      await page.route(`**/api/copilot-auth/hosts/host-0/operations/${opId}/cancel`, (route) => {
+        cancelCalls += 1;
+        if (cancelCalls === 1) {
+          opStatus = 'cancelled';
+          return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'cancel_dispatch_failed' }) });
+        }
+        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ operationId: opId, cancelRequested: true, cancelDelivered: true }) });
+      });
+
+      // 1) Explicit github authRequired must never render a Copilot login card even with auth wording.
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const h0 = state.hosts.find((h) => h.hostId === 'host-0');
+        if (h0) {
+          h0.displayName = 'Dev PC';
+          h0.adapterType = 'copilot-cli';
+          h0.online = true;
+          h0.controlPlane = { copilotAuthDeviceLogin: true };
+        }
+        window.uxFixture.handleHubEvent({
+          type: 'turn.error',
+          hostId: 'host-0',
+          sessionId: 'chat',
+          turnId: 't_gh_only',
+          payload: { message: 'HTTP 401 Unauthorized: authentication required', authRequired: { kind: 'github' } },
+        });
+      });
+      const card = page.locator('#messages .copilot-auth-card');
+      assert.equal(await card.count(), 0);
+
+      // 2) Phishing verification URI is rejected without rendering a link; cancel retries after 503 even though op is cancelled.
+      await page.evaluate(() => {
+        window.uxFixture.handleHubEvent({
+          type: 'turn.error',
+          hostId: 'host-0',
+          sessionId: 'chat',
+          turnId: 't_cop_sec',
+          payload: { message: 'This session is not signed in.', authRequired: { kind: 'copilot' } },
+        });
+      });
+      await card.waitFor();
+      await card.getByRole('button', { name: '登录 Copilot', exact: true }).click();
+      await advancePoll(page);
+      await card.getByText(/无效的 Copilot 设备码/).waitFor();
+      assert.equal(await card.locator('a[href]').count(), 0);
+
+      pollUri = 'https://acme.ghe.com/login/device';
+      await advancePoll(page);
+      assert.equal(await card.getByRole('link', { name: '前往 GitHub 授权 ↗' }).getAttribute('href'), 'https://acme.ghe.com/login/device');
+
+      await card.getByRole('button', { name: '取消', exact: true }).click();
+      await card.getByText('正在取消，等待送达…', { exact: true }).waitFor();
+      await advancePoll(page);
+      await card.getByText('已取消登录', { exact: true }).waitFor();
+      assert.equal(cancelCalls, 2);
+
+      // 3) Handover to host-1 drops stale host-0 card; room session resolves aliased participant host.
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const chat = state.sessions.find((s) => s.sessionId === 'chat');
+        chat.hostId = 'host-1';
+        window.uxFixture.renderMessages();
+      });
+      assert.equal(await card.count(), 0);
+
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const chat = state.sessions.find((s) => s.sessionId === 'chat');
+        chat.kind = 'room';
+        chat.hostId = '';
+        chat.participants = ['dev-alias'];
+        chat.participantConfigs = { 'dev-alias': { hostId: 'host-0' } };
+        state.messages = [{
+          messageId: 'm_room_err',
+          turnId: 't_room_1',
+          role: 'system',
+          status: 'failed',
+          senderId: 'dev-alias',
+          content: '⚠️ This session is not signed in.',
+          authRequired: { kind: 'copilot' },
+        }];
+        window.uxFixture.renderMessages();
+      });
+      await card.waitFor();
+      assert.equal(await card.getAttribute('aria-label'), 'Copilot CLI Dev PC');
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
   test('Queued turn preserves and displays host queue reason text under 排队中 at 360px', async () => {
     const f = await fixture(360), { page } = f;
     try {

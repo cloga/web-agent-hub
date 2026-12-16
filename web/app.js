@@ -11779,7 +11779,12 @@
       getCopilotAuth()?.syncFromMessages({
         sessionId: state.activeSessionId,
         messages: state.messages,
-        sessionHostId: activeSession?.hostId || state.selectedHostId || '',
+        isRoom: inRoomRender,
+        sessionHostId: inRoomRender ? '' : (activeSession?.hostId || state.selectedHostId || ''),
+        resolveParticipantHost: (pid) => {
+          const cfg = activeSession?.participantConfigs?.[pid];
+          return (cfg && typeof cfg.hostId === 'string' && cfg.hostId) || pid || '';
+        },
       });
     }
     const hasMessages = state.messages.length > 0 || liveStreams.length > 0 || state.syncingSessionState
@@ -15584,7 +15589,7 @@
         role: 'system',
         status: 'failed',
         turnId: env.turnId || '',
-        ...(errHostId ? { senderId: errHostId } : {}),
+        ...(errHostId ? { senderId: errHostId, senderHostId: errHostId } : {}),
         senderName: `${baseName}${machineTag}`,
         ...(errAdapter ? { senderAdapterType: errAdapter } : {}),
         ...(errStream && errStream.replyToTurnId ? { replyToTurnId: errStream.replyToTurnId } : {}),

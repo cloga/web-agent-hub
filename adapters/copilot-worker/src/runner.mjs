@@ -17,7 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
-import { githubChildEnvironment, launchGitHubProcess } from '../../shared/githubAuth.mjs';
+import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import fs from 'node:fs';
@@ -1153,34 +1153,6 @@ export function resolveCopilotLoginBin({
   return '';
 }
 
-const DEFAULT_ENGINE_TOKEN_TTL_MS = 60_000;
-const ENGINE_TOKEN_TIMEOUT_MS = 3000;
-
-function sanitizeEngineToken(raw) {
-  const token = stripVTControlCharacters(String(raw || '')).trim();
-  if (!token || /[\r\n\s\x00-\x1f\x7f]/.test(token)) return '';
-  if (token.length < 10 || token.length > 512) return '';
-  return token;
-}
-
-export async function resolveDefaultGhEngineToken({
-  env = process.env,
-  launch = launchGitHubProcess,
-  timeoutMs = ENGINE_TOKEN_TIMEOUT_MS,
-} = {}) {
-  try {
-    const proc = launch(['auth', 'token', '--hostname', 'github.com'], {
-      env: { ...env, GH_PROMPT_DISABLED: '1' },
-      timeoutMs,
-    });
-    const result = await proc.completion;
-    if (result.code !== 0) return '';
-    return sanitizeEngineToken(result.stdout);
-  } catch {
-    return '';
-  }
-}
-
 export function createCopilotRunner({
   copilotBin = resolveLatestCopilotBin({ env: process.env }),
   engine = process.env.COPILOT_WORKER_ENGINE || 'sdk', // 'sdk' (default, auto-fallback to 'acp') | 'acp' | 'cli'
@@ -1211,8 +1183,6 @@ export function createCopilotRunner({
   autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
   spawnImpl = spawn,
   sdkLoader = null,
-  resolveEngineToken = undefined,
-  engineTokenCacheTtlMs = DEFAULT_ENGINE_TOKEN_TTL_MS,
   logger = console,
 } = {}) {
   const autopilotMaxContinuesExplicit = autopilotMaxContinues !== undefined
@@ -1325,50 +1295,11 @@ export function createCopilotRunner({
     logger,
   });
 
-  const engineTokenCache = { token: '', at: 0, pending: null, generation: 0 };
-  const clearEngineTokenCache = () => {
-    engineTokenCache.generation += 1;
-    engineTokenCache.token = '';
-    engineTokenCache.at = 0;
-    engineTokenCache.pending = null;
-  };
-  const getDefaultEngineToken = async (parentEnv) => {
-    if (resolveEngineToken === null || resolveEngineToken === false) return '';
-    const ttl = Math.max(0, Number(engineTokenCacheTtlMs) || 0);
-    if (ttl > 0 && engineTokenCache.at > 0 && Date.now() - engineTokenCache.at < ttl) {
-      return engineTokenCache.token;
-    }
-    if (engineTokenCache.pending) return engineTokenCache.pending;
-    const gen = engineTokenCache.generation;
-    const loader = typeof resolveEngineToken === 'function'
-      ? () => Promise.resolve(resolveEngineToken({ env: parentEnv }))
-      : () => resolveDefaultGhEngineToken({ env: parentEnv });
-    const pending = Promise.resolve()
-      .then(loader)
-      .then((raw) => sanitizeEngineToken(raw))
-      .catch(() => '')
-      .then((token) => {
-        if (engineTokenCache.generation === gen) {
-          engineTokenCache.token = token;
-          engineTokenCache.at = Date.now();
-          engineTokenCache.pending = null;
-        }
-        return token;
-      });
-    engineTokenCache.pending = pending;
-    return pending;
-  };
-
-  const taskEnvironment = async ({ azureConfigDir, githubConfigDir }) => {
+  const taskEnvironment = ({ azureConfigDir, githubConfigDir }) => {
     let env = azureConfigDir ? azureChildEnvironment(azureConfigDir) : { ...process.env };
     if (githubConfigDir) {
-      const parentGhDirKey = Object.keys(env).find((key) => key.toUpperCase() === 'GH_CONFIG_DIR');
-      const parentGhDir = parentGhDirKey ? String(env[parentGhDirKey] || '').trim() : '';
-      let engineToken = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'].map((name) =>
+      const engineToken = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'].map((name) =>
         env[Object.keys(env).find((key) => key.toUpperCase() === name)]).find(Boolean);
-      if (!engineToken && (!parentGhDir || path.resolve(parentGhDir) !== path.resolve(githubConfigDir))) {
-        engineToken = await getDefaultEngineToken(env);
-      }
       env = githubChildEnvironment(githubConfigDir, env);
       if (engineToken) {
         for (const key of Object.keys(env)) if (key.toUpperCase() === 'COPILOT_GITHUB_TOKEN') delete env[key];
@@ -1399,7 +1330,7 @@ export function createCopilotRunner({
   }) {
     const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
-      ? await taskEnvironment({ azureConfigDir, githubConfigDir })
+      ? taskEnvironment({ azureConfigDir, githubConfigDir })
       : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,
@@ -1757,7 +1688,7 @@ export function createCopilotRunner({
     }
 
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
-      ? await taskEnvironment({ azureConfigDir, githubConfigDir })
+      ? taskEnvironment({ azureConfigDir, githubConfigDir })
       : undefined;
     const child = spawnImpl(copilotBin, args, {
       cwd: workspaceDir,
@@ -2007,7 +1938,7 @@ export function createCopilotRunner({
     const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
     const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
     const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
-      ? await taskEnvironment(ctx)
+      ? taskEnvironment(ctx)
       : undefined;
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
@@ -3184,7 +3115,6 @@ export function createCopilotRunner({
           const authFailure = isCopilotAuthError(error.message || '');
           if (authFailure) {
             healthy = false;
-            clearEngineTokenCache();
             error.authRequired = { kind: 'copilot' };
           }
           const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
@@ -3319,7 +3249,6 @@ export function createCopilotRunner({
       return mcpController.disposeAll();
     },
     async invalidateAuthCache() {
-      clearEngineTokenCache();
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),
         turnPool.invalidateIdle().catch(() => {}),
@@ -3329,7 +3258,6 @@ export function createCopilotRunner({
       return Promise.all([turnPool.drainIdle(), mcpController.disposeAll()]);
     },
     stop() {
-      clearEngineTokenCache();
       return Promise.all([askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
@@ -3418,7 +3346,6 @@ export function createCopilotRunner({
             throw nativeFailure(formatCopilotError(msg, copilotBin));
           }
           if (isCopilotAuthError(msg)) {
-            clearEngineTokenCache();
             void askPool.invalidateIdle().catch(() => {});
             void turnPool.invalidateIdle().catch(() => {});
             err.authRequired = { kind: 'copilot' };
@@ -3454,7 +3381,6 @@ export function createCopilotRunner({
           return attachModel(await runViaCli(effectiveCtx));
         } catch (cliErr) {
           if (cliErr && isCopilotAuthError(cliErr.message || '')) {
-            clearEngineTokenCache();
             cliErr.authRequired = { kind: 'copilot' };
           }
           throw cliErr;
@@ -3472,7 +3398,6 @@ export function createCopilotRunner({
         return attachModel(await runViaAcp(effectiveCtx));
       } catch (acpErr) {
         if (acpErr && isCopilotAuthError(acpErr.message || '')) {
-          clearEngineTokenCache();
           acpErr.authRequired = { kind: 'copilot' };
         }
         throw acpErr;

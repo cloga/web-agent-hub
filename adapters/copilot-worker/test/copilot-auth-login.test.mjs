@@ -58,7 +58,7 @@ test('resolveCopilotLoginBin skips copilot-runtime.exe and selects latest full c
 });
 
 for (const engine of ['sdk', 'acp', 'cli']) {
-  test(`runner (${engine}) preserves default gh engine token when GH_CONFIG_DIR is isolated and invalidates cache on sign-in failure`, async (t) => {
+  test(`runner (${engine}) never leaks ambient gh tokens into isolated GH_CONFIG_DIR env and marks sign-in errors authRequired`, async (t) => {
     const dir = makeTmpDir(t);
     const tokenNames = ['GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_GITHUB_TOKEN', 'GH_CONFIG_DIR'];
     const saved = Object.fromEntries(tokenNames.map((k) => [k, process.env[k]]));
@@ -71,15 +71,9 @@ for (const engine of ['sdk', 'acp', 'cli']) {
     });
 
     const captures = [];
-    let tokenCalls = 0;
-    let shouldFailAuth = true;
-
     class FakeClient {
       constructor(options) { captures.push(options); }
-      async start() {
-        if (shouldFailAuth) throw new Error('This session is not signed in.');
-        throw new Error('expected-after-refresh');
-      }
+      async start() { throw new Error('This session is not signed in.'); }
       async stop() {}
     }
 
@@ -87,10 +81,6 @@ for (const engine of ['sdk', 'acp', 'cli']) {
       engine,
       sessionMapPath: '',
       copilotBin: 'fake-copilot',
-      resolveEngineToken: async () => {
-        tokenCalls += 1;
-        return `gho_engine_token_${tokenCalls}_abcdefghij`;
-      },
       sdkLoader: async () => ({ CopilotClient: FakeClient }),
       spawnImpl(_bin, _args, options) {
         captures.push(options);
@@ -99,7 +89,7 @@ for (const engine of ['sdk', 'acp', 'cli']) {
         child.stdout = new PassThrough();
         child.stderr = new PassThrough();
         child.kill = () => true;
-        setImmediate(() => child.emit('error', new Error(shouldFailAuth ? 'This session is not signed in.' : 'expected-after-refresh')));
+        setImmediate(() => child.emit('error', new Error('This session is not signed in.')));
         return child;
       },
     });
@@ -119,26 +109,28 @@ for (const engine of ['sdk', 'acp', 'cli']) {
     assert.equal(captures[0].env.GH_CONFIG_DIR, dir);
     assert.equal(captures[0].env.GH_TOKEN, undefined);
     assert.equal(captures[0].env.GITHUB_TOKEN, undefined);
-    assert.equal(captures[0].env.COPILOT_GITHUB_TOKEN, 'gho_engine_token_1_abcdefghij');
-    assert.equal(tokenCalls, 1);
-
-    // After auth failure invalidated cache, the next turn must fetch a fresh engine token.
-    shouldFailAuth = false;
-    await assert.rejects(runner.runTurn({
-      sessionId: `iso-${engine}`,
-      prompt: 'retry',
-      githubConfigDir: dir,
-      workspaceDir: dir,
-      member: { role: 'owner' },
-      onDelta() {},
-      onTool() {},
-    }), /expected-after-refresh/);
-    assert.equal(tokenCalls, 2);
-    assert.equal(captures[1].env.COPILOT_GITHUB_TOKEN, 'gho_engine_token_2_abcdefghij');
+    assert.equal(captures[0].env.COPILOT_GITHUB_TOKEN, undefined);
   });
 }
 
-test('parseCopilotDeviceCode strips ANSI, validates URI and rejects unsafe URLs', () => {
+test('askPool invalidateIdle retires busy clients upon release so post-login asks get fresh clients', async () => {
+  const { createAskClientPool } = await import('../src/ask-client-pool.mjs');
+  const destroyed = [];
+  let seq = 0;
+  const pool = createAskClientPool({ destroy: (c) => { destroyed.push(c.id); } });
+  const lease1 = await pool.acquire('k', () => ({ id: ++seq }));
+  await pool.invalidateIdle();
+  assert.deepEqual(destroyed, []);
+  await lease1.release(true);
+  assert.deepEqual(destroyed, [1]);
+  const lease2 = await pool.acquire('k', () => ({ id: ++seq }));
+  assert.equal(lease2.reused, false);
+  assert.equal(lease2.client.id, 2);
+  await lease2.release(true);
+  await pool.stop();
+});
+
+test('parseCopilotDeviceCode requires validated github.com or single-label *.ghe.com URI plus code context', () => {
   const parsed = parseCopilotDeviceCode(
     '\x1b[32mOpen https://github.com/login/device and enter code \x1b[1mABCD-1234\x1b[0m\n',
   );
@@ -147,15 +139,25 @@ test('parseCopilotDeviceCode strips ANSI, validates URI and rejects unsafe URLs'
     userCode: 'ABCD-1234',
   });
 
-  const enterprise = parseCopilotDeviceCode('Visit https://ghe.corp.example/login/device with WXYZ-9876');
+  const enterprise = parseCopilotDeviceCode('Visit https://acme.ghe.com/login/device\nFirst copy your one-time code: WXYZ-9876');
   assert.deepEqual(enterprise, {
-    verificationUri: 'https://ghe.corp.example/login/device',
+    verificationUri: 'https://acme.ghe.com/login/device',
     userCode: 'WXYZ-9876',
   });
+
+  // Rejects bare XXXX-XXXX without URI or code context, and rejects arbitrary HTTPS / malformed hosts.
+  assert.equal(parseCopilotDeviceCode('WARN-1234 something happened'), null);
+  assert.equal(parseCopilotDeviceCode('Open https://github.com/login/device then WARN-1234'), null);
+  assert.equal(parseCopilotDeviceCode('Open https://evil.attacker.com/login/device and enter code ABCD-1234'), null);
+  assert.equal(parseCopilotDeviceCode('First copy your one-time code: ABCD-1234'), null);
 
   assert.equal(isValidCopilotVerificationUri('http://github.com/login/device'), false);
   assert.equal(isValidCopilotVerificationUri('https://github.com/login/device?evil=1'), false);
   assert.equal(isValidCopilotVerificationUri('https://github.com/other'), false);
+  assert.equal(isValidCopilotVerificationUri('https://evil.attacker.com/login/device'), false);
+  assert.equal(isValidCopilotVerificationUri('https://a..b.ghe.com/login/device'), false);
+  assert.equal(isValidCopilotVerificationUri('https://sub.sub.ghe.com/login/device'), false);
+  assert.equal(isValidCopilotVerificationUri('https://acme.ghe.com/login/device'), true);
   assert.equal(isValidCopilotVerificationUri('https://github.com/login/device'), true);
 
   const cleanEnv = copilotLoginChildEnvironment({
@@ -164,33 +166,41 @@ test('parseCopilotDeviceCode strips ANSI, validates URI and rejects unsafe URLs'
     GH_TOKEN: 'secret',
     COPILOT_GITHUB_TOKEN: 'secret2',
     COPILOT_HUB_HOST_TOKEN: 'secret3',
-  });
+    COPILOT_HOME: '/old-home',
+  }, '/custom-copilot-home');
   assert.equal(cleanEnv.GH_CONFIG_DIR, undefined);
   assert.equal(cleanEnv.GH_TOKEN, undefined);
   assert.equal(cleanEnv.COPILOT_GITHUB_TOKEN, undefined);
   assert.equal(cleanEnv.COPILOT_HUB_HOST_TOKEN, undefined);
+  assert.equal(cleanEnv.COPILOT_HOME, '/custom-copilot-home');
   assert.equal(cleanEnv.GH_PROMPT_DISABLED, '1');
 });
 
-test('createCopilotDeviceAuthController completes device login, invokes onSucceeded and supports cancellation', async () => {
+test('createCopilotDeviceAuthController forwards configDir, awaits cancelling child before retry, and fails closed on unconfirmed termination', async () => {
   const events = [];
+  const launchedEnvs = [];
   let succeededCalls = 0;
   let resolveChild;
   let cancelledCount = 0;
+  let nextTerminationUnconfirmed = false;
 
   const controller = createCopilotDeviceAuthController({
+    configDir: '/worker-copilot-config',
     resolveLoginBin: () => 'C:\\tools\\copilot.exe',
-    launch(_args, { onData }) {
+    launch(_args, { onData, env }) {
+      launchedEnvs.push(env);
       const completion = new Promise((resolve) => {
         resolveChild = resolve;
       });
       setImmediate(() => {
+        onData('WARN-9999 banner\n');
         onData('Please open https://github.com/login/device and enter code QWER-5678\n');
       });
       return {
         cancel() {
           cancelledCount += 1;
-          resolveChild({ code: null, timedOut: false });
+          const unconfirmed = nextTerminationUnconfirmed;
+          setTimeout(() => resolveChild({ code: null, timedOut: false, terminationUnconfirmed: unconfirmed }), 25);
         },
         completion,
       };
@@ -202,6 +212,7 @@ test('createCopilotDeviceAuthController completes device login, invokes onSuccee
   const expiresAt = new Date(Date.now() + 60_000).toISOString();
   const op1 = controller.startDeviceCodeLogin({ operationId: 'op-1', expiresAt });
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(launchedEnvs[0].COPILOT_HOME, '/worker-copilot-config');
   assert.equal(events.length, 1);
   assert.equal(events[0].status, 'code_ready');
   assert.equal(events[0].userCode, 'QWER-5678');
@@ -218,13 +229,23 @@ test('createCopilotDeviceAuthController completes device login, invokes onSuccee
   assert.equal(events.at(-1).operationId, 'op-pre-cancelled');
   assert.equal(events.at(-1).status, 'cancelled');
 
-  // Active cancellation terminates child process.
+  // Immediate retry while prior cancelled child is exiting awaits clean exit instead of spurious host_busy.
   const op2 = controller.startDeviceCodeLogin({ operationId: 'op-2', expiresAt });
-  await new Promise((r) => setTimeout(r, 20));
-  await controller.cancel({ operationId: 'op-2', expiresAt });
+  await new Promise((r) => setTimeout(r, 15));
+  void controller.cancel({ operationId: 'op-2', expiresAt });
+  const op3 = controller.startDeviceCodeLogin({ operationId: 'op-3', expiresAt });
   await op2;
-  assert.equal(cancelledCount, 1);
-  assert.equal(events.at(-1).status, 'cancelled');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(events.some((e) => e.operationId === 'op-3' && e.status === 'code_ready'));
+  nextTerminationUnconfirmed = true;
+  await controller.cancel({ operationId: 'op-3', expiresAt });
+  await op3;
+  assert.equal(cancelledCount, 2);
+
+  // After unconfirmed termination, host fails closed with host_busy.
+  await controller.startDeviceCodeLogin({ operationId: 'op-after-unconfirmed', expiresAt });
+  assert.equal(events.at(-1).operationId, 'op-after-unconfirmed');
+  assert.equal(events.at(-1).error, 'host_busy');
   controller.dispose();
 });
 
@@ -344,4 +365,32 @@ test('bridge force-probes bound GitHub profile on auth error, propagates authReq
   assert.equal(dshPosts.length, 1);
   assert.equal(dshPosts[0].body.status, 'failed');
   assert.equal(dshPosts[0].body.error, 'unsupported_adapter');
+
+  // 401 Unauthorized is classified as github, not shadowed by Copilot auth regex.
+  const ghPublished = [];
+  const ghBridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'host-gh',
+    hostToken: 'tok',
+    displayName: 'Host GH',
+    adapterType: 'copilot-cli',
+    workspacesBaseRoot: homeDir,
+    runner: {
+      async runTurn() { throw new Error('HTTP 401 Unauthorized: Bad credentials'); },
+    },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  });
+  t.after(() => ghBridge.stop());
+  ghBridge.publishToSession = (sid, type, turnId, payload) => {
+    ghPublished.push({ sid, type, turnId, payload });
+  };
+  await ghBridge._runTurn({
+    type: 'turn.start',
+    hostId: 'host-gh',
+    sessionId: 'sess-gh',
+    turnId: 't_gh_1',
+    payload: { prompt: 'hi', reportFailureToHub: false },
+  });
+  const ghErr = ghPublished.find((e) => e.type === 'turn.error');
+  assert.deepEqual(ghErr?.payload?.authRequired, { kind: 'github' });
 });

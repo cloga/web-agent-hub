@@ -1453,6 +1453,7 @@ async function handleAppendMessage(request, {
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
     ...(authRequired ? { authRequired } : {}),
+    ...(body.role === 'system' && body.status === 'failed' && hostAuth?.hostId ? { senderHostId: hostAuth.hostId } : {}),
     ...(body.status === 'interrupted' || orphanRecovery ? { interruption: body.interruption } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
     ...(body.effectiveModel ? { effectiveModel: String(body.effectiveModel).slice(0, 80) } : {}),

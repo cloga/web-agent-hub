@@ -235,6 +235,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     ? overrides.copilotAuthController
     : createCopilotDeviceAuthController({
       copilotBin: resolvedCopilotBin,
+      configDir: env.COPILOT_WORKER_CONFIG_DIR || '',
       env,
       emit: (payload) => bridge._emitCopilotAuthStatus(payload),
       onSucceeded: async () => {
