@@ -451,6 +451,20 @@
 
         <div id="room-context-banner" class="room-context-banner hidden" role="status" aria-live="polite"></div>
 
+        <section id="sm-archived-phase" class="sm-archived-phase hidden" aria-labelledby="sm-archived-phase-label">
+          <span id="sm-archived-phase-label">已归档历史阶段 · 只读</span>
+          <div class="sm-phase-nav">
+            <button id="sm-phase-previous" type="button" class="context-compact-action-btn hidden">上一阶段</button>
+            <button id="sm-phase-next" type="button" class="context-compact-action-btn hidden">下一阶段</button>
+            <button id="sm-phase-current" type="button" class="context-compact-action-btn sm-phase-current hidden">返回当前会话</button>
+          </div>
+          <div class="sm-phase-search">
+            <input id="sm-archived-phase-search" type="search" aria-label="搜索当前阶段消息" placeholder="搜索当前阶段消息…" />
+            <button id="sm-phase-search-clear" type="button" class="context-compact-action-btn hidden" aria-label="清除搜索">清除</button>
+            <span id="sm-phase-match-count" role="status"></span>
+          </div>
+        </section>
+
         <div id="messages-stage" class="messages-stage">
           <section id="messages" class="messages" aria-live="polite"></section>
           <nav id="turn-rail" class="turn-rail hidden" aria-label="对话轮次快捷跳转"></nav>
@@ -1212,6 +1226,20 @@
         </div>
       </div>
     </div>
+
+    <dialog id="sm-inline-reset-dialog" class="sm-inline-reset-dialog" aria-labelledby="sm-inline-reset-title" aria-describedby="sm-inline-reset-description">
+      <h3 id="sm-inline-reset-title">重置并交接</h3>
+      <p id="sm-inline-reset-description" class="sm-reset-confirm-text">将归档当前会话、取消残留或运行中的轮次，并开启新会话携带近期摘要与活跃工单继续工作。</p>
+      <label class="sm-reset-carry-label">
+        <input id="sm-inline-reset-carry" type="checkbox" checked />
+        <span id="sm-inline-reset-carry-label">自动将待发送队列带入新会话继续发送</span>
+      </label>
+      <p id="sm-inline-reset-error" class="error-text hidden" role="alert"></p>
+      <div class="sm-reset-confirm-actions">
+        <button id="sm-inline-reset-cancel" type="button" class="btn-ghost-sm" autofocus>取消</button>
+        <button id="sm-inline-reset-confirm" type="button" class="btn-danger-outline sm-reset-btn">确认重置并交接</button>
+      </div>
+    </dialog>
 
     <div id="sm-policy-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="sm-policy-modal-title">
       <div class="modal-card modal-card-sm-policy">

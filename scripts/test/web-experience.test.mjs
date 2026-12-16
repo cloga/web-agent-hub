@@ -46,6 +46,17 @@ vm.runInContext(app.slice(app.indexOf('  function getWorkOrderNoticeOwnership(')
   app.indexOf('  function applyWorkOrderNoticeOwnership(')), ownershipContext);
 const ownership = (meta, live) => ownershipContext.getWorkOrderNoticeOwnership(meta, live);
 
+test('metadata-only Super Master reset notices can anchor a timeline receipt', () => {
+  const context = vm.createContext({});
+  vm.runInContext(helpers, context);
+  const reset = { role: 'system', turnId: 'reset', resetMeta: { previousSessionId: 'old' } };
+  const hidden = { ...reset, hidden: true };
+  const trace = { turnId: 'reset' };
+  const result = context.attachCompletedExecutionTraces([reset, hidden], [trace]);
+  assert.equal(result[1]._traceAnchorMessage, reset);
+  assert.equal(result[2], hidden);
+});
+
 test('dispatch ownership distinguishes automatic processing, closure and human decisions', () => {
   for (const [fields, label, kind = 'system'] of [
     [{ verificationStatus: 'verifying' }, '系统自动验收中 · 无需介入'],
