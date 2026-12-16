@@ -294,21 +294,33 @@ Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth
 without starting the GitHub CLI login command. Register an OAuth app, enable Device
 Flow, and save its public Client ID once in the Owner's **GitHub 多账号治理** settings.
 Copilot Worker and DSH advertise `supportsRemoteClientId` after updating and receive
-the public ID only for a login request. No client secret is needed. An adapter
+the public ID for a login request. No client secret is needed. An adapter
 can still use its host-local `HUB_GITHUB_OAUTH_CLIENT_ID` when the Hub does not
-send an ID. Existing profiles can be refreshed or used without any Client ID.
+send an ID. For expiring credentials returned by Device Flow, the adapter
+retains the Client ID and refresh token in the named profile's `oauth-state.json`.
+Profiles created before this change keep working without that file, but need a
+new Device Flow login to obtain a refresh token.
 
 The adapter verifies the newly authorized account with `GET /user` before
 atomically writing its single account to the named profile's `hosts.yml`.
-Keep that host-user directory private; on Windows it inherits the host user's
-directory ACL. Authorize again when an expiring access token stops working.
-Logout deletes only the isolated file. Upstream `gh` activation can mutate the
+Both credential files are written atomically with mode `0600`; on Windows
+they inherit the host user's directory ACL. Keep that directory private.
+The adapters refresh within 30 minutes of expiry or once after a GitHub 401,
+including on an explicit refresh or a non-forced login. Workers sharing a local
+profile serialize refreshes under a PID-owned lock (recovered only once its
+owner exits) and save rotated OAuth state before replacing `hosts.yml`.
+Interrupted writes can recover on the next probe.
+Network failures preserve credentials; a rejected or expired refresh token
+requires reauthorization. Heartbeats expose only `refreshable`,
+`tokenExpiresAt`, and `lastRefreshedAt` from the lifecycle state.
+Logout deletes both isolated credential files. Upstream `gh` activation can mutate the
 shared keyring even with `--insecure-storage`, so neither login nor logout
 invokes it. No global Git configuration, parent environment or native account
 is changed. A named profile that is also selected by the host's default
 `GH_CONFIG_DIR` remains read-only.
 
-Both adapters watch named and native `hosts.yml` updates for the same OS user.
+Both adapters watch named `hosts.yml` and `oauth-state.json` and native `hosts.yml`
+updates for the same OS user.
 After a short debounce they re-probe auth and refresh Hub heartbeat and Git/toolchain
 readiness. If directory watching is unavailable, the next snapshot read still
 checks for changes on disk. A normal login request reuses an already verified

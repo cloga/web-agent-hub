@@ -33,10 +33,15 @@ function sanitizeGithubAuth(raw) {
     const identity = login(item.login);
     const validHost = item.host === 'github.com';
     const status = PROFILE_STATUSES.has(item.status) ? item.status : 'error';
+    const tokenExpiresAt = validHost && timestamp(item.tokenExpiresAt);
+    const lastRefreshedAt = validHost && timestamp(item.lastRefreshedAt);
     profiles.push({
       profileId: item.profileId,
       status: status === 'authenticated' && (!identity || !validHost) ? 'error' : status,
       login: validHost ? identity : '', host: 'github.com', checkedAt: timestamp(item.checkedAt),
+      ...(validHost && typeof item.refreshable === 'boolean' ? { refreshable: item.refreshable } : {}),
+      ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
+      ...(lastRefreshedAt ? { lastRefreshedAt } : {}),
     });
     if (profiles.length === 16) break;
   }
