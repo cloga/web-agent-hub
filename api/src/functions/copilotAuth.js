@@ -180,7 +180,7 @@ async function handleCopilotLogin(request) {
 
 async function ownerOperation(request) {
   const caller = owner(request);
-  if (caller.error) return caller.error;
+  if (caller.error) return caller;
   const store = getStore();
   const record = await store.getCopilotAuthOperation(request.params?.opId);
   if (!record || record.memberId !== caller.member.memberId
