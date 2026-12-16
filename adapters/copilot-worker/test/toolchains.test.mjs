@@ -9,6 +9,14 @@ import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
 import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains } from '../../shared/toolchains.mjs';
 
+function ghStatusJson(entries) {
+  if (!entries || entries.length === 0) return '{"hosts":{}}';
+  const list = entries.map((entry, index) => (typeof entry === 'string'
+    ? { state: 'success', active: index === 0, host: 'github.com', login: entry }
+    : { state: 'success', active: index === 0, host: 'github.com', login: '', ...entry }));
+  return JSON.stringify({ hosts: { 'github.com': list } });
+}
+
 function fakeExec({ python = 'Python 3.12.8', login = 'example-owner', accounts = login, az = '2.67.0', installedGh = true } = {}) {
   const calls = [];
   const exec = (binary, args, options) => {
@@ -20,7 +28,21 @@ function fakeExec({ python = 'Python 3.12.8', login = 'example-owner', accounts 
       if (!installedGh) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       if (args[0] === '--version') return 'gh version 2.65.0 (2025-01-01)';
       if (args[0] === 'api') return 'HTTP/2.0 200 OK\r\n';
-      return args.includes('--active') ? login : accounts;
+      if (options?.env?.GH_CONFIG_DIR) return ghStatusJson([]);
+      if (typeof accounts === 'string' && accounts.trim().startsWith('{')) return accounts;
+      const list = Array.isArray(accounts)
+        ? accounts
+        : [login, ...String(accounts || '').split(/\r?\n/)].filter(Boolean);
+      const unique = [];
+      const seen = new Set();
+      for (const item of list) {
+        if (typeof item === 'string') {
+          if (seen.has(item)) continue;
+          seen.add(item);
+        }
+        unique.push(item);
+      }
+      return ghStatusJson(unique);
     }
     if (binary === 'az') return az;
     throw Object.assign(new Error('missing'), { code: 'ENOENT' });
@@ -54,8 +76,7 @@ test('toolchains probe publishes only compact versions and verified GitHub login
     assert.equal(options.shell, undefined);
   }
   const auth = calls.find(({ binary, args }) => binary === 'gh' && args[0] === 'auth');
-  assert.ok(auth.args.includes('github.com'));
-  assert.match(auth.args.at(-1), /active.*state.*success/);
+  assert.deepEqual(auth.args, ['auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts']);
 });
 
 test('cold GitHub CLI version and API probes succeed within their bounded budgets', () => {
@@ -138,7 +159,7 @@ test('stale Windows PATH finds gh and Python without changing inherited PATH or 
       assert.equal(options.env.Path, env.Path);
       if (binary === nativePy) return 'Windows Store alias';
       if (binary === py) return 'Python 3.12.8';
-      if (binary === gh) return args[0] === '--version' ? 'gh version 2.107.0' : 'example-owner';
+      if (binary === gh) return args[0] === '--version' ? 'gh version 2.107.0' : ghStatusJson(['example-owner']);
       throw missing();
     },
   });
@@ -368,9 +389,14 @@ test('ghPrOwners records only successful sanitized accounts, independently of Gi
   const { exec } = fakeExec();
   const result = probeHostToolchains({ cacheTtlMs: 0, playwrightSearchRoots: [],
     execFileSyncImpl(binary, args, options) {
-      if (binary === 'gh' && args[0] === 'auth' && !args.includes('--active')) {
-        assert.match(args.at(-1), /state.*success/);
-        return 'example-owner\nalice_microsoft\nexample-owner\nghp_secret\nC:\\private';
+      if (binary === 'gh' && args[0] === 'auth') {
+        assert.deepEqual(args, ['auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts']);
+        return ghStatusJson([
+          { state: 'success', active: true, login: 'example-owner' },
+          { state: 'success', active: false, login: 'alice_microsoft' },
+          { state: 'success', active: false, login: 'example-owner' },
+          { state: 'error', active: false, login: 'broken-user', error: 'HTTP 401: Bad credentials' },
+        ]);
       }
       return exec(binary, args, options);
     },
@@ -391,10 +417,13 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
     execFileSyncImpl(binary, args, options) {
       if (args[0] === 'api') assert.equal(options.env.GH_CONFIG_DIR, configDir);
       if (binary !== 'gh' || args[0] !== 'auth') return exec(binary, args, options);
-      if (options.env.GH_CONFIG_DIR !== configDir) return '';
+      if (options.env.GH_CONFIG_DIR !== configDir) return ghStatusJson([]);
       assert.equal(options.env.GH_TOKEN, undefined);
       assert.equal(options.env.GITHUB_TOKEN, undefined);
-      return 'active:example-owner\nEXAMPLE-OWNER\nghp_secret';
+      return ghStatusJson([
+        { state: 'success', active: true, login: 'example-owner' },
+        { state: 'success', active: false, login: 'EXAMPLE-OWNER' },
+      ]);
     },
   });
   assert.equal(result.gh, 'auth:example-owner');
@@ -414,10 +443,13 @@ test('named profile auth timeout is inconclusive and does not overwrite verified
   const options = {
     homeDir, cacheTtlMs: 0, playwrightSearchRoots: [],
     execFileSyncImpl(binary, args, options) {
-      if (binary === 'gh' && args[0] === 'auth' && !args.includes('--active')) {
+      if (binary === 'gh' && args[0] === 'auth') {
         assert.ok(options.timeout >= 8000, 'auth can tolerate slow startup');
-        if (timedOut) throw Object.assign(new Error('account enumeration timed out'), { code: 'ETIMEDOUT' });
-        return options.env.GH_CONFIG_DIR === configDir ? '' : 'example-owner';
+        if (options.env.GH_CONFIG_DIR === configDir) {
+          if (timedOut) throw Object.assign(new Error('account enumeration timed out'), { code: 'ETIMEDOUT' });
+          return ghStatusJson([]);
+        }
+        return ghStatusJson(['example-owner']);
       }
       return exec(binary, args, options);
     },
@@ -432,6 +464,48 @@ test('named profile auth timeout is inconclusive and does not overwrite verified
   const signedOut = probeHostToolchains(options);
   assert.deepEqual(signedOut.ghActiveProfiles, { default: 'example-owner', secondary: null });
   assert.equal(signedOut.probes.githubApi.profiles.secondary, undefined);
+});
+
+test('issue-387: Go-level gh auth status network/TLS/timeout errors stay inconclusive while HTTP 401 marks signed out', (t) => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-gh-go-errors-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'cloga');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  const { exec } = fakeExec();
+  for (const [entry, expectedReason] of [
+    [{ state: 'timeout', active: true, login: 'cloga', error: 'request timed out' }, 'github_etimedout'],
+    [{ state: 'error', active: true, login: 'cloga', error: 'Get "https://api.github.com/": net/http: TLS handshake timeout' }, 'github_etimedout'],
+    [{ state: 'error', active: true, login: 'cloga', error: 'Get "https://api.github.com/": proxyconnect tcp: dial tcp 127.0.0.1:1: connectex: actively refused' }, 'github_connection_refused'],
+    [{ state: 'error', active: true, login: 'cloga', error: 'Get "https://api.github.com/": dial tcp: lookup api.github.com: no such host' }, 'github_dns_failed'],
+    [{ state: 'error', active: true, login: 'cloga', error: 'Get "https://api.github.com/": x509: certificate verify failed' }, 'github_tls_failed'],
+    [{ state: 'error', active: true, login: 'cloga', error: 'HTTP 502: Bad Gateway' }, 'github_api_failed'],
+  ]) {
+    const result = probeHostToolchains({
+      homeDir, cacheTtlMs: 0, playwrightSearchRoots: [],
+      execFileSyncImpl(binary, args, options) {
+        if (binary === 'gh' && args[0] === 'auth' && options.env.GH_CONFIG_DIR === configDir) {
+          return ghStatusJson([entry]);
+        }
+        return exec(binary, args, options);
+      },
+    });
+    assert.equal(Object.hasOwn(result.ghActiveProfiles, 'cloga'), false,
+      `transient error (${expectedReason}) must NOT mark cloga as null / signed out`);
+    assert.deepEqual(result.probes.githubApi.profiles.cloga, { ok: false, reason: expectedReason });
+  }
+
+  const revoked = probeHostToolchains({
+    homeDir, cacheTtlMs: 0, playwrightSearchRoots: [],
+    execFileSyncImpl(binary, args, options) {
+      if (binary === 'gh' && args[0] === 'auth' && options.env.GH_CONFIG_DIR === configDir) {
+        return ghStatusJson([{ state: 'error', active: true, login: 'cloga', error: 'HTTP 401: Bad credentials (https://api.github.com/)' }]);
+      }
+      return exec(binary, args, options);
+    },
+  });
+  assert.equal(revoked.ghActiveProfiles.cloga, null, 'confirmed HTTP 401 must mark profile unauthenticated');
+  assert.deepEqual(revoked.probes.githubApi.profiles.cloga, { ok: false, reason: 'github_unauthorized' });
 });
 
 test('GitHub API failures are classified without copying credential-bearing diagnostics', () => {
@@ -535,7 +609,7 @@ test('a full account display still probes isolated profiles for workspace readin
     homeDir, env: {}, cacheTtlMs: 0, playwrightSearchRoots: [],
     execFileSyncImpl(binary, args, options) {
       return binary === 'gh' && args[0] === 'auth' && options.env.GH_CONFIG_DIR === configDir
-        ? 'active:example-owner\nanother' : exec(binary, args, options);
+        ? ghStatusJson(['example-owner', 'another']) : exec(binary, args, options);
     },
   });
   assert.deepEqual(result.ghPrOwners, accounts);
