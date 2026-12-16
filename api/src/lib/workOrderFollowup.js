@@ -12,7 +12,8 @@ const {
   hasLeadTriageHandbackIntent,
   canAccessLeadTriage,
 } = require('./leadTriage');
-const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
+const { withSuperMasterLease, recordSuperMasterDelivery, runnerNeedsCopilotLogin,
+  prepareSuperMasterBackgroundRunner } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
   shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
   nativeWakeOutboxId: wakePacketId } = require('./superMaster');
@@ -1193,7 +1194,7 @@ async function wakeWorkOrderFollowup({
     return res.workOrder;
   }
 
-  const parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
+  let parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
   if (shouldDeferBackgroundWake(parent)) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
@@ -1202,6 +1203,8 @@ async function wakeWorkOrderFollowup({
     });
     return res.workOrder;
   }
+  parent = await prepareSuperMasterBackgroundRunner(store, parent, (runner) => authorizeRunner(runner, latest));
+  if (!parent) return latest;
 
   const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
@@ -1228,7 +1231,7 @@ async function wakeWorkOrderFollowup({
       return false;
     }
     return resolved?.sessionId === parent.sessionId && resolved.hostId === parent.hostId
-      && await authorizeRunner(resolved, current);
+      && !await runnerNeedsCopilotLogin(store, resolved.hostId) && await authorizeRunner(resolved, current);
   };
 
   const recordEnqueued = (nowIso) => store.mutateWorkOrder(roomId, workOrderId, (current) => {

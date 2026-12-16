@@ -27,6 +27,7 @@ const {
   utf8ByteLength,
 } = require('./groupChat');
 const { isPrimaryPhase, resolvePreviousPhase } = require('./superMasterHandover');
+const { isCopilotAuthRequired } = require('./hostCapacity');
 
 const PEER_MESSAGE_MAX_CHARS = 16000;
 const PEER_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -569,14 +570,17 @@ function createRoomCollaborationHandlers({
       };
     }
 
-    // Initial peer ask (peerDepth === 0): check target host liveness
+    // Unlike a reply, the initial peer ask starts execution on the target.
     const targetHost = hostMap.get(targetSession.hostId) || null;
-    if (!isHostOnline(targetHost)) {
+    const signedOut = isCopilotAuthRequired(targetHost);
+    if (signedOut || !isHostOnline(targetHost)) {
+      const status = signedOut ? 'rejected' : 'offline';
+      const reason = signedOut ? 'target_copilot_auth_required' : 'target_host_offline';
       const fromMsg = await store.appendMessage(fromSessionId, {
         ...baseMeta,
         peerDirection: 'outgoing',
-        deliveryStatus: 'offline',
-        peerReason: 'target_host_offline',
+        deliveryStatus: status,
+        peerReason: reason,
       });
       await sendToGroup({
         group: sessionGroup(fromSessionId),
@@ -587,12 +591,12 @@ function createRoomCollaborationHandlers({
         headers: { 'Cache-Control': 'no-store' },
         jsonBody: {
           ok: false,
-          status: 'offline',
+          status,
           delivered: false,
           peerMessageId,
           fromMessageId: fromMsg.messageId,
-          reason: 'target_host_offline',
-          error: '目标会话所在宿主机当前离线，无法投递。',
+          reason,
+          error: signedOut ? '目标会话宿主机 Copilot 未登录，无法唤醒。' : '目标会话所在宿主机当前离线，无法投递。',
         },
       };
     }

@@ -872,7 +872,7 @@ function createQueueService({
         });
         if (completedDuringSubmit) return response;
         if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
-          throw new QueueError(409, response.jsonBody.error);
+          throw new QueueError(409, response.jsonBody.error, response.jsonBody.code);
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>

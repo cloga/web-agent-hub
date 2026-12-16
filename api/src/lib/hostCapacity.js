@@ -86,8 +86,8 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
   };
 }
 
-function isCopilotAuthRequired(host = {}) {
-  return host.adapterType === 'copilot-cli' && host.controlPlane?.copilotAuthStatus === 'auth_required';
+function isCopilotAuthRequired(host) {
+  return host?.adapterType === 'copilot-cli' && host.controlPlane?.copilotAuthStatus === 'auth_required';
 }
 
 function isHostExecutionHealthy(host = {}, { requireSdk = false } = {}) {

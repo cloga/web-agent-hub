@@ -1084,6 +1084,72 @@ async function prepareHiddenWake(store, {
   return { orders, wakeOptions, pending };
 }
 
+for (const batch of [false, true]) {
+  test(`Copilot sign-out defers and then reroutes ${batch ? 'batched' : 'single'} follow-up`, async (t) => {
+    const { store, sent } = await fixture(t);
+    for (const hostId of ['a', 'b', 'c']) await store.upsertHost({ hostId, controlPlane: signedOut });
+    const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, live: true });
+    const wake = () => batch ? flushCoalescedFollowupBatches({ ...wakeOptions, orders })
+      : wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0] });
+    await wake();
+    assert.equal(sent.filter((event) => event.type === 'turn.start').length, 0);
+    for (const order of orders) {
+      const { followupHook } = await store.getWorkOrder('sm', order.workOrderId);
+      assert.equal(followupHook.status, 'wake_pending');
+      assert.equal(followupHook.wakeAttempts, 0);
+    }
+
+    await store.upsertHost({ hostId: 'c', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'],
+      controlPlane: { ...signedOut, copilotAuthStatus: 'authenticated' } });
+    await wake();
+    await wake();
+    assert.deepEqual(sent.filter((event) => event.type === 'turn.start').map((event) => event.hostId), ['c']);
+    assert.deepEqual(await store.listPendingTurns('a'), []);
+    assert.deepEqual((await store.getSession('sm')).activeRunner, { hostId: 'c', runnerEpoch: 2 });
+    for (const order of orders) {
+      assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.wakeHostId, 'c');
+    }
+  });
+}
+
+test('Copilot sign-out does not replay a follow-up with an existing pending envelope on another host', async (t) => {
+  const { store, sent } = await fixture(t);
+  const { orders: [order], pending, wakeOptions } = await prepareHiddenWake(store, { interrupt: true, live: true });
+  await store.upsertHost({ hostId: 'a', controlPlane: signedOut });
+  await wakeWorkOrderFollowup({ ...wakeOptions, order });
+  assert.equal((await store.getSession('sm')).hostId, 'a');
+  assert.equal((await store.getWorkOrder('sm', order.workOrderId)).followupHook.status, 'wake_pending');
+  assert.equal((await store.getPendingTurn('a', pending.turnId)).dispatchLeaseSeq, pending.dispatchLeaseSeq);
+  assert.equal(sent.filter((event) => event.type === 'turn.start').length, 0);
+});
+
+for (const child of [false, true]) {
+  test(`Copilot sign-out reroutes a new lead triage ${child ? 'child' : 'handback'} without moving its scope`, async (t) => {
+    const { store, sent } = await fixture(t);
+    const { handbackIncompleteLeadTriage, wakeLeadTriage, LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+    for (const hostId of ['a', 'b']) await store.upsertHost({ hostId, controlPlane: signedOut });
+    const order = await store.createWorkOrder('sm', {
+      workOrderId: 'triage-auth', ownerKind: 'super_master', dispatchedBySuperMasterSessionId: 'sm',
+      status: 'failed', verificationStatus: child ? LEAD_TRIAGE : LEAD_TRIAGE_INCOMPLETE,
+      triageState: child ? LEAD_TRIAGE : LEAD_TRIAGE_INCOMPLETE, triageAttempts: 1,
+      triageParentHandbackLeaseUntil: 0,
+      lastTriagedAt: new Date().toISOString(), targetHostIds: ['b'],
+    });
+    const options = { store, order, dispatch: dispatchTurnStartReliably,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({ member: { memberId: 'owner', role: 'owner' } }) };
+    const wake = child ? wakeLeadTriage : handbackIncompleteLeadTriage;
+    const saved = await wake(options);
+    await wake(options);
+    const turns = sent.filter((event) => event.type === 'turn.start');
+    assert.deepEqual(turns.map((event) => event.hostId), ['c']);
+    assert.deepEqual(await store.listPendingTurns('a'), []);
+    assert.equal(turns[0].sessionId, child ? saved.triageWakeSessionId : 'sm');
+    assert.equal(child ? (await store.getSession(saved.triageWakeSessionId)).parentSuperMasterSessionId : saved.triageParentHostId,
+      child ? 'sm' : 'c');
+  });
+}
+
 async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true, live = false } = {}) {
   const epoch = (await store.getSession('sm')).runnerEpoch || 1;
   const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending, live });
@@ -2820,6 +2886,11 @@ test('serial verification waits for an eligible backup after Copilot sign-out an
   assert.deepEqual(await store.listPendingTurns('a'), []);
 
   await store.upsertHost({ hostId: 'c', controlPlane: { ...signedOut, copilotAuthStatus: 'authenticated' } });
+  await store.enqueuePendingTurn('a', 't_bound', { sessionId: 'sm', turnId: 't_bound', payload: {} });
+  await assert.rejects(triggerSuperMasterWorkOrderVerification(store, 'sm', order), /Copilot 未登录/);
+  assert.equal((await store.getSession('sm')).hostId, 'a');
+  assert.ok(await store.getPendingTurn('a', 't_bound'));
+  await store.ackPendingTurn('a', 't_bound');
   const { turnId, triggerMessageId } = await triggerSuperMasterWorkOrderVerification(store, 'sm', order);
   assert.equal(await triggerSuperMasterWorkOrderVerification(store, 'sm', order), null);
   const turns = sent.filter((event) => event.type === 'turn.start');

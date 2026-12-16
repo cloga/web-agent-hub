@@ -382,8 +382,10 @@ sign-in error takes precedence over stale local configuration until in-chat
 Copilot login or a turn succeeds, or local credential evidence changes. An
 online host that reports `auth_required` stays accessible for chat and history,
 but shows an amber sign-in warning and is excluded from automatic turn
-placement. Existing Super Master sessions hand off new turns to a healthy backup
-with their context; without a backup, drafts and queued turns are retained.
+placement. Existing Super Master sessions hand off new turns and eligible
+background wakes to a healthy backup with their context. Without a backup,
+drafts, queued turns, and unstarted wakes are retained; an already bound wake
+is not replayed on another host just because the current host signs out.
 Older workers without this field and DSH agents retain their existing behavior.
 SDK dependency recovery serializes installers through an OS-owned local endpoint:
 a named pipe on Windows (avoiding reserved TCP ranges), or a loopback listener on

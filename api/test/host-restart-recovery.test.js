@@ -201,6 +201,8 @@ test('host_restart + original host offline past grace window deterministically r
     listReassignCandidates: async () => [
       { hostId: 'host-a', online: true, matchedWorkspaceCanCreatePr: true },
       { hostId: 'host-blocked', online: true, matchedWorkspacePushHealth: 'blocked', matchedWorkspaceCanCreatePr: true },
+      { hostId: 'host-auth', online: true, adapterType: 'copilot-cli', controlPlane: { copilotAuthStatus: 'auth_required' },
+        matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
       { hostId: 'host-b', online: true, matchedWorkspaceCanCreatePr: false, matchedWorkspaceCanGitPush: true },
       { hostId: 'host-c', online: true, matchedWorkspaceCanCreatePr: true, matchedWorkspaceCanGitPush: true },
     ],
@@ -237,6 +239,39 @@ test('host_restart + original host offline past grace window deterministically r
   assert.equal(retired.triageHistory.at(-1).deterministicRecovery.hostId, 'host-c');
   const sessions = await store.listSessionsForMember('owner', true);
   assert.equal(sessions.some((s) => s.sessionId.startsWith('sm_triage_')), false, 'Zero sm_triage_* sessions created');
+});
+
+test('host_restart Path A does not resume a connected Copilot worker that signed out', async (t) => {
+  const env = process.env;
+  process.env = { ...env, HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]) };
+  t.after(() => { process.env = env; });
+  const store = new MemoryStore();
+  for (const hostId of ['host-sm', 'host-a']) {
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true,
+      copilotAuthStatus: hostId === 'host-a' ? 'auth_required' : 'authenticated' } });
+  }
+  const { order } = await seedOrder(store, { configSnapshot: {} });
+  const { workOrder } = await recordLeadTriage(store, order, {
+    failureKey: 'exec:signed-out', reason: 'Worker restarted', hostRestartInterrupted: true,
+  });
+  const { createSuperMasterVerificationHandlers } = require('../src/lib/superMasterVerificationHandlers');
+  const { mergeAgentWithHeartbeat } = require('../src/functions/hosts');
+  const { wakeTriage } = createSuperMasterVerificationHandlers({
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map((await store.listHosts()).map((h) => [h.hostId, h])), nodeMap: new Map() }),
+    mergeAgentWithHeartbeat,
+    buildParticipantInfos: (ids) => ids.map((hostId) => ({ hostId })),
+    canMemberDispatchHost: () => ({ allowed: true }),
+    dispatchTurnStartReliably: async (target, hostId, envelope, options) => {
+      await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+      assert.equal(await options.beforeSend(), true);
+      return { sent: true };
+    },
+    appendWorkOrder: async () => assert.fail('Signed-out worker must not be hot-resumed'),
+  });
+  const result = await wakeTriage(store, workOrder);
+  assert.equal(result.verificationStatus, LEAD_TRIAGE_INCOMPLETE);
+  assert.equal(result.triageParentHostId, 'host-sm');
+  assert.deepEqual(await store.listPendingTurns('host-a'), []);
 });
 
 test('host_restart fail-closed: respects maxHostRestartRecoveries budget, stoppedAt, pendingHumanApproval, L3, and ACL denial', async () => {

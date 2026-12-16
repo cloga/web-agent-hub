@@ -935,20 +935,22 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
 });
 
 test('active lead triage directory exposes only ACL-visible routing metadata and the bound order', async (t) => {
-  const { store, session } = await createAskFixture(t, ['worker', 'candidate', 'offline']);
+  const { store, session } = await createAskFixture(t, ['worker', 'candidate', 'offline', 'signed-out']);
   const memberId = 'family';
-  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId, role: 'family', allowedHosts: ['worker', 'candidate', 'offline'] }]);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId, role: 'family', allowedHosts: ['worker', 'candidate', 'offline', 'signed-out'] }]);
   await store.updateSession(session.sessionId, { memberId });
-  for (const hostId of ['worker', 'candidate', 'offline', 'private-host']) {
+  for (const hostId of ['worker', 'candidate', 'offline', 'private-host', 'signed-out']) {
     const node = await store.getAgentNode(hostId);
     await store.saveAgentNode({ ...node, agentId: hostId, allowedMembers: [hostId === 'private-host' ? 'someone-else' : memberId],
       hiddenWorkspaces: { [memberId]: ['hidden'] } });
   }
   const route = (workspaceId, repo) => ({ workspaceId, path: `/fixtures/private-workspace/${workspaceId}`, git: { repo, pushHealth: 'ok' } });
   await store.upsertHost({
-    hostId: 'candidate', controlPlane: { toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
+    hostId: 'candidate', controlPlane: { copilotAuthStatus: 'authenticated', toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
     workspaceTree: [route('matching', 'example/project'), route('unrelated', 'example/other'), route('hidden', 'example/project')],
   });
+  await store.upsertHost({ hostId: 'signed-out', adapterType: 'copilot-cli',
+    controlPlane: { copilotAuthStatus: 'auth_required' }, workspaceTree: [route('matching', 'example/project')] });
   await store.upsertHost({ hostId: 'private-host', workspaceTree: [route('private', 'example/project')] });
   store.hosts.get('offline').lastSeenAt = '2020-01-01T00:00:00Z';
   const roomId = session.sessionId;
@@ -976,6 +978,7 @@ test('active lead triage directory exposes only ACL-visible routing metadata and
   assert.deepEqual(result.jsonBody.agents.map((host) => host.hostId), ['candidate']);
   assert.deepEqual(result.jsonBody.agents[0].workspaces.map((ws) => ws.workspaceId), ['matching']);
   assert.equal(result.jsonBody.agents[0].controlPlane.canCreatePr, true);
+  assert.equal(result.jsonBody.agents[0].controlPlane.copilotAuthStatus, 'authenticated');
   assert.doesNotMatch(JSON.stringify(result.jsonBody), /other-order|example\/other|PRIVATE_ORDER_TEXT|private-host|offline|private-workspace|scheduledTasks|referenceableSessions|groups|memory/);
   assert.equal((await handleSuperMasterAsk(req, { log() {} })).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
 

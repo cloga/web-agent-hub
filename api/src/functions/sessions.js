@@ -1967,8 +1967,10 @@ async function handleAppendMessage(request, {
               skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason: perm.reason });
               continue;
             }
-            if (!isHostOnline(hostMap.get(backingHostId))) {
-              skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason: '节点当前离线' });
+            const worker = hostMap.get(backingHostId);
+            if (!isHostOnline(worker) || !isHostExecutionHealthy(worker)) {
+              const reason = isCopilotAuthRequired(worker) ? 'Copilot 未登录' : isHostOnline(worker) ? '节点执行状态异常' : '节点当前离线';
+              skippedHosts.push({ participantId: wid, hostId: backingHostId, displayName: wInfo.displayName || wid, reason });
               continue;
             }
             eligibleWorkers.push(wInfo);
@@ -2091,7 +2093,7 @@ async function handleAppendMessage(request, {
             || { participantId: decision.nextHostId, hostId: resolveParticipantHostId(decision.nextHostId, latest.participantConfigs) };
           const nextBackingHostId = nextHostInfo.hostId || decision.nextHostId;
           const perm = canMemberDispatchHost(c.member || null, nextBackingHostId, nextHostInfo, nodeMap);
-          if (perm.allowed) {
+          if (perm.allowed && !isCopilotAuthRequired(hostMap.get(nextBackingHostId))) {
             const nextTurnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
             const nextPid = nextHostInfo.participantId || decision.nextHostId;
             remainingTurns[nextTurnId] = nextPid;
@@ -2246,7 +2248,9 @@ async function handleAppendMessage(request, {
             sessionGroup: sessionGroup(sessionId),
           },
         );
-        const dispatch = await dispatchTurnStartReliably(store, wBackingHostId, env);
+        const dispatch = await dispatchTurnStartReliably(store, wBackingHostId, env, {
+          authorizeDispatch: async () => !isCopilotAuthRequired(await store.getHost(wBackingHostId)),
+        });
         workerDispatches.push({
           participantId: wPid,
           hostId: wBackingHostId,
@@ -2338,7 +2342,9 @@ async function handleAppendMessage(request, {
           sessionGroup: sessionGroup(sessionId),
         },
       );
-      const dispatch = await dispatchTurnStartReliably(store, nextBackingHostId, handoffEnvelope);
+      const dispatch = await dispatchTurnStartReliably(store, nextBackingHostId, handoffEnvelope, {
+        authorizeDispatch: async () => !isCopilotAuthRequired(await store.getHost(nextBackingHostId)),
+      });
       handoff = {
         fromParticipantId: senderParticipantId,
         fromHostId: hostAuth.hostId,
@@ -4333,7 +4339,9 @@ async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowM
   const index = (order.appends || []).findIndex((append) => append?.status === 'running'
     && append.dispatchStatus === 'pending' && !append.orphanRecoveryAttempts
     && findBoundAppend(order, hostId, sessionId, append.turnId) === append);
-  if (index < 0 || !canRecoverRunningAppend(order) || !isHostOnline(await store.getHost(hostId), nowMs)) return order;
+  if (index < 0 || !canRecoverRunningAppend(order)) return order;
+  const host = await store.getHost(hostId);
+  if (!isHostOnline(host, nowMs) || isCopilotAuthRequired(host)) return order;
   const append = order.appends[index];
   if (await findStoredAppendReceipt(store, order, append)) return order;
   if (await hasAppendDispatch(store, hostId, sessionId, append)) return markAppendDispatchQueued(store, order, append);
@@ -4375,7 +4383,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
     });
   };
 
-  if (!isHostOnline(host, nowMs)) return order;
+  if (!isHostOnline(host, nowMs) || isCopilotAuthRequired(host)) return order;
   if (append.orphanRecoveryAttempts && append.dispatchStatus === 'pending') {
     const [session, heartbeat, pending] = await Promise.all([
       store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, append.turnId),
@@ -4385,7 +4393,8 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       return markAppendDispatchQueued(store, order, append);
     }
     // An unacknowledged registration may still be delivering. Let the heartbeat retire it before retrying.
-    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
+    if (active || !isHostOnline(heartbeat, nowMs) || isCopilotAuthRequired(heartbeat)
+      || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
     return dispatch(order, append, order.appends.indexOf(append));
   }
   if (!appendOrphanReason(append, host, nowMs)) return order;
@@ -4395,7 +4404,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       || current?.appendId !== append.appendId || current?.status !== 'running') return { abort: true };
     const [session, heartbeat] = await Promise.all([store.getSession(sessionId), store.getHost(hostId)]);
     const reason = appendOrphanReason(current, heartbeat, nowMs);
-    if (!reason || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
+    if (!reason || isCopilotAuthRequired(heartbeat) || session?.workOrderId !== latest.workOrderId || session.workOrderRoomId !== latest.roomId
       || session.archivedAt || session.hostId !== hostId || session.queueActiveTurns?.[current.turnId]
       || session.superMasterActiveTurns?.[current.turnId]
       || session.queueOutbox?.some((entry) => entry.hostId === hostId && entry.turnId === current.turnId)
@@ -5714,6 +5723,11 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     const agentNode = nodeMap.get(hid) || null;
     const online = isHostOnline(hostRecord, nowMs);
     const perm = canMemberDispatchHost(member, hid, pInfo, nodeMap);
+    if (automaticActor && perm.allowed && isCopilotAuthRequired(hostRecord)) {
+      return { status: 409, jsonBody: {
+        error: '目标节点 Copilot 未登录，无法自动派单。', code: 'COPILOT_AUTH_REQUIRED', hostId: hid,
+      } };
+    }
     const wsCheck = resolveWorkOrderNodeWorkspace({
       hostId: hid,
       hostInfo: pInfo,
@@ -6412,6 +6426,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       overrideWorkspaceId: snapshot.workspaceId,
     });
     if (!snapshot || !execution || !info || !isHostOnline(hostMap.get(node.hostId), Date.now())
+      || !isHostExecutionHealthy(hostMap.get(node.hostId))
       || !canMemberAccessAgentNode(member, node.hostId, nodeMap.get(node.hostId))
       || !canMemberDispatchHost(member, node.hostId, info, nodeMap).allowed
       || !canMemberAccessSession(member, execution, nodeMap.get(node.hostId), nodeMap)
@@ -6451,7 +6466,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     };
     let accessFailure;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
-      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      const { nodeMap: currentNodes, hostMap: currentHosts } = await loadNodeAndHostMaps(store);
+      if (isCopilotAuthRequired(currentHosts.get(node.hostId))) return false;
       const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
         { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order, { targetRoomId: order.roomId });
       if (!access.ok) {
@@ -7273,6 +7289,9 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
   const hostRecord = hostMap.get(targetHostId) || null;
   const online = isHostOnline(hostRecord, Date.now());
+  if (reworkActor?.hostRestartResume && isCopilotAuthRequired(hostRecord)) {
+    return { status: 409, jsonBody: { error: '目标节点 Copilot 未登录，无法自动续跑。', code: 'COPILOT_AUTH_REQUIRED' } };
+  }
   const allowHostRestartResume = Boolean(reworkActor?.hostRestartResume) && online && Boolean(node.execSessionId);
   if (!online || (node.status === WORK_ORDER_NODE_STATUSES.OFFLINE && !allowHostRestartResume)) {
     return {
@@ -7525,6 +7544,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   const readLatest = async () => ({ workOrder: await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId), accessDenied });
   const authorizeDispatch = async () => {
     if (await findStoredAppendReceipt(store, workOrder, append)) return false;
+    if (isCopilotAuthRequired(await store.getHost(targetHostId))) return false;
     const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
     const current = findBoundAppend(latest, targetHostId, sessionId, append.turnId);
     if (current?.appendId !== append.appendId || !isActiveAppend(current) || isStoppedWorkOrder(latest)) {

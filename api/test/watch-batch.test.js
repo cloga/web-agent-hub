@@ -90,6 +90,36 @@ test('automatic routing considers an online live-entitled candidate even with no
   assert.equal(resolveAutoWakeModelRouting({ ...options, session: { modelLocked: true, preferredModel: 'locked' } }).rerouteHostId, 'target');
 });
 
+test('Copilot sign-out defers a WatchBatch wake without spending an attempt, then resumes on a backup', async (t) => {
+  const env = process.env;
+  process.env = { ...env, HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]) };
+  t.after(() => { process.env = env; });
+  const store = new MemoryStore();
+  const member = { memberId: 'owner', role: 'owner' };
+  const owner = await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'primary', isSuperMaster: true });
+  await store.createWorkOrder('sm', { workOrderId: 'task', status: 'completed', verificationStatus: 'verified', targetHostIds: ['primary'] });
+  const signOut = { sdkAvailable: true, copilotAuthStatus: 'auth_required' };
+  await store.upsertHost({ hostId: 'primary', adapterType: 'copilot-cli', controlPlane: signOut });
+  const nodeMap = new Map();
+  const seeded = await createWatchBatch(store, owner, member, {
+    title: 'Release window', targetState: 'verified', items: [{ roomId: 'sm', workOrderId: 'task' }],
+  }, nodeMap);
+  const sent = [];
+  const opts = { nowMs: Date.now(), nodeMap, dispatch: async (target, hostId, envelope, options) => {
+    assert.equal(await options.authorizeDispatch(), true);
+    await target.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+    if (await options.beforeSend()) sent.push(envelope);
+  } };
+  await reconcileWatchBatch(store, seeded, opts);
+  assert.deepEqual(sent, []);
+  const { batches: [waiting] } = await store.getWatchBatchSet('sm');
+  assert.equal(waiting.wakeAttempts, 0);
+  await store.upsertHost({ hostId: 'backup', adapterType: 'copilot-cli', controlPlane: { ...signOut, copilotAuthStatus: 'authenticated' } });
+  await reconcileWatchBatch(store, waiting, opts);
+  assert.deepEqual(sent.map((event) => [event.hostId, event.sessionId, event.payload.runnerEpoch]), [['backup', 'sm', 2]]);
+  assert.deepEqual(await store.listPendingTurns('primary'), []);
+});
+
 test('progress is silent, L3 handbacks are scoped and deduped, and completion requires its exact receipt', async (t) => {
   const store = new MemoryStore();
   const ownerEnv = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'], displayName: 'Owner' }]);

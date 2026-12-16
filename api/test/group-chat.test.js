@@ -93,6 +93,44 @@ test('group lead election and healthy fallback use capacity without losing parti
   assert.equal(choose().hostId, 'small', 'Unrestricted ACP/CLI execution must not require the SDK');
 });
 
+for (const stage of ['workers', 'summary']) {
+  test(`Copilot sign-out excludes Group Chat automatic ${stage} targets`, async (t) => {
+    const env = { ...process.env };
+    t.after(() => { process.env = env; resetStoreForTest(null); });
+    process.env.HUB_SESSION_SECRET = 'group-routing-test-secret';
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]);
+    process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ lead: 'lead-token', worker: 'worker-token' });
+    delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    for (const [hostId, adapterType] of [['lead', 'copilot-cli'], ['signedout', 'copilot-cli'], ['worker', 'dsh']]) {
+      await store.upsertHost({ hostId, adapterType, displayName: hostId });
+    }
+    const expire = (hostId) => store.upsertHost({ hostId, controlPlane: { copilotAuthStatus: 'auth_required' } });
+    const headers = { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] };
+    const { jsonBody: { session } } = await handleCreateSession(makeReq({
+      headers, body: { kind: 'room', participants: ['lead', 'signedout', 'worker'], leadHostId: 'lead' },
+    }));
+    const params = { sessionId: session.sessionId };
+    const reply = (hostId, turnId, content) => handleAppendMessage(makeReq({
+      params, headers: { 'x-hub-host-id': hostId, 'x-hub-host-token': `${hostId}-token` }, body: { turnId, content },
+    }));
+    const root = await handleSubmitTurn(makeReq({ params, headers, body: { prompt: 'Coordinate the team' } }));
+    await expire('signedout');
+    const workers = await reply('lead', root.jsonBody.turns[0].turnId,
+      stage === 'workers' ? '@signedout check logs; @worker check results' : '@worker check results');
+    if (stage === 'workers') {
+      assert.deepEqual(workers.jsonBody.batch.workers.map(({ hostId }) => hostId), ['worker']);
+      assert.deepEqual(workers.jsonBody.batch.skippedHosts.map(({ hostId }) => hostId), ['signedout']);
+    } else {
+      await expire('lead');
+      const completed = await reply('worker', workers.jsonBody.batch.workers[0].turnId, 'Results confirmed');
+      assert.equal(completed.jsonBody.handoff?.toHostId, 'worker');
+    }
+    assert.deepEqual(await store.listPendingTurns('signedout'), []);
+  });
+}
+
 test('groupChat: parses @displayName with spaces, @hostId, @all, and blocks self-mention in Phase 2 handoff', () => {
   const infos = [
     { hostId: 'example-dsh', displayName: '家里 DSH 助手', adapterType: 'dsh' },

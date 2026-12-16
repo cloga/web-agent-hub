@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
+const { isHostExecutionHealthy } = require('./hostCapacity');
 const { extractAgentModels, pickSeatVoice, ALLOWED_AZURE_VOICES, MODERATOR_VOICE } = require('./gameEngine');
 
 const SANDBOX_TEMPLATES = [
@@ -70,7 +71,7 @@ function createSandboxGame(options = {}) {
   fields(options, WORLD_LIMITS, config);
   const rawSeats = options.customSeats === undefined ? template.customSeats : options.customSeats;
   if (!Array.isArray(rawSeats) || rawSeats.length < 2 || rawSeats.length > 6) throw new Error('Sandbox requires 2–6 AI characters.');
-  const agents = (options.availableAgents || []).filter((a) => a.online && a.hostId && a.hostId !== 'rule-bot');
+  const agents = (options.availableAgents || []).filter((a) => a.online && a.hostId && a.hostId !== 'rule-bot' && isHostExecutionHealthy(a));
   if (!agents.length) throw new Error('No accessible online host. Connect an agent before creating a sandbox.');
   const voices = new Set();
   const seats = rawSeats.map((raw, index) => {

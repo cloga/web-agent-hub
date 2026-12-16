@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { redact } = require('./anomalyInbox');
-const { withSuperMasterLease } = require('./superMasterSessions');
+const { withSuperMasterLease, runnerNeedsCopilotLogin, prepareSuperMasterBackgroundRunner } = require('./superMasterSessions');
 const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
@@ -92,7 +92,7 @@ function resolveAutoWakeModelRouting({
   ).trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
-      && host.online === true && findLiveEntitledModel(liveEntitledModelsOf(host), model));
+      && host.online === true && isHostExecutionHealthy(host) && findLiveEntitledModel(liveEntitledModelsOf(host), model));
     return candidate ? { rerouteHostId: candidate.hostId } : {};
   };
 
@@ -230,7 +230,7 @@ async function dispatchBatchBucket({
 }) {
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
-  const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
+  let parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
   if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
@@ -270,6 +270,9 @@ async function dispatchBatchBucket({
     return { dispatched, count: dispatched ? 1 : 0, turnId };
   }
 
+  parent = await prepareSuperMasterBackgroundRunner(store, parent, async (runner) =>
+    (await Promise.all(authorizedOrders.map((order) => authorizeRunner(runner, order)))).every(Boolean));
+  if (!parent) return { dispatched: false, count: 0 };
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
   const highestRisk = authorizedOrders.some((o) => classifyFollowupRiskClass(o, o.followupHook) === 'high') ? 'high' : 'low';
@@ -377,6 +380,7 @@ async function dispatchBatchBucket({
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
       || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
+    if (await runnerNeedsCopilotLogin(store, destination.hostId)) return false;
     if (reroutedHost) {
       const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
       if (!isHostOnline(currentHost) || !isHostExecutionHealthy(currentHost)
@@ -520,7 +524,7 @@ async function dispatchBatchBucket({
       authorizeDispatch,
       registerActive: false,
       beforeSend: async () => {
-        if (hasMergeHook && !await authorizeDispatch()) return false;
+        if (!await authorizeDispatch()) return false;
         await recordFollowupWakeDelivery(store, runner, trigger, turnId, envelope.payload, wakePrompt);
         ok = await recordBatchEnqueued(new Date(nowMs).toISOString());
         if (!ok) await withdrawUnsentWake(store, runner, turnId, messageId, claimedOrders);

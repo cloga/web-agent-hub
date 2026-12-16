@@ -150,11 +150,12 @@ function contextPressure(session, messages, { nativeContext = false } = {}) {
 }
 
 function superMasterHostAvailabilityReason(host, online = isHostOnline(host)) {
+  if (isCopilotAuthRequired(host)) return 'copilot_auth_required';
   if (!online) return 'offline';
   const unavailable = ['unhealthy', 'failed', 'offline', 'unreachable', 'error'];
   if (unavailable.includes(host.health)) return `health:${host.health}`;
   if (unavailable.includes(host.status)) return `status:${host.status}`;
-  return isCopilotAuthRequired(host) ? 'copilot_auth_required' : '';
+  return '';
 }
 
 function selectSuperMasterHost(hosts, excludedIds = []) {

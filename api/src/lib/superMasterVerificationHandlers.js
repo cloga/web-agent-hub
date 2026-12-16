@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { isCopilotAuthRequired } = require('./hostCapacity');
+const { isCopilotAuthRequired, isHostExecutionHealthy } = require('./hostCapacity');
 const {
   authenticateHostRequestAsync,
   canMemberAccessAgentNode,
@@ -227,8 +227,8 @@ function createSuperMasterVerificationHandlers({
           }
           const merged = host ? mergeAgentWithHeartbeat(node, host, ts, member) : { online: false };
           if (!merged.online) return { resumable: false, online: false, reason: 'host_offline' };
-          if (['failed', 'unhealthy'].includes(merged.health) || merged.sdkAvailable === false
-            || merged.controlPlane?.sdkAvailable === false || merged.capabilities?.sdkAvailable === false) {
+          if (isCopilotAuthRequired(merged)) return { resumable: false, online: true, reason: 'copilot_auth_required' };
+          if (!isHostExecutionHealthy(host, { requireSdk: true }) || !isHostExecutionHealthy(merged, { requireSdk: true })) {
             return { resumable: false, online: true, reason: 'host_unhealthy' };
           }
           const orderNode = current.nodes?.[targetHostId];
@@ -260,9 +260,12 @@ function createSuperMasterVerificationHandlers({
           }
           return { resumable: true, online: true };
         },
-        resumeSameHost: async ({ store: s, order: current, parent, idempotencyKey, content }) => {
+        resumeSameHost: async ({ store: s, order: current, parent, targetHostId, idempotencyKey, content }) => {
           const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
           if (!member) return { ok: false, status: 403, code: 'FORBIDDEN' };
+          if (isCopilotAuthRequired(await s.getHost(targetHostId))) {
+            return { ok: false, status: 409, code: 'COPILOT_AUTH_REQUIRED' };
+          }
           return appendWorkOrder({
             params: { sessionId: current.roomId, workOrderId: current.workOrderId },
             json: async () => ({ content, idempotencyKey }),
@@ -444,6 +447,7 @@ function createSuperMasterVerificationHandlers({
       && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed).flatMap((info) => {
       const host = hostMap.get(info.hostId);
       const node = nodeMap.get(info.hostId);
+      if (isCopilotAuthRequired(host)) return [];
       const workspace = resolveWorkOrderNodeWorkspace({ hostId: info.hostId, hostInfo: info, hostRecord: host,
         agentNode: node, member, projectRepo });
       return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
@@ -811,9 +815,12 @@ function createSuperMasterVerificationHandlers({
       if (!currentDelivery(currentOrder)) return { status: 202, alreadyNotified: true };
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       if (isCopilotAuthRequired(hostMap.get(latest.hostId))) {
-        const moved = await failoverSuperMasterHost(store, latest, member, hostMap, nodeMap, { reason: 'copilot_auth_required' });
+        const moved = await failoverSuperMasterHost(store, latest, member, hostMap, nodeMap, {
+          reason: 'copilot_auth_required', background: true,
+          authorizeTarget: (target) => nodeMap.get(target.hostId)?.enabled !== false,
+        });
         if (moved.session.hostId === latest.hostId) {
-          throw new Error('当前宿主 Copilot 未登录，暂无健康在线的备用宿主；验收通知等待重试。');
+          throw new Error('当前宿主 Copilot 未登录，无法安全切换到备用宿主；验收通知等待重试。');
         }
         latest = moved.session;
       }
