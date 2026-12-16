@@ -1574,7 +1574,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
     const githubConfig = await loadGithubReadinessBindings(store, member);
     const routeNowMs = Date.now();
-    const { chosen } = selectDequeueHost({
+    const { chosen, blockingTaintKeys } = selectDequeueHost({
       hostMap, nodeMap, roomSession: session, member, candidateHostIds,
       targetRepo: effectiveProjectRepo, isWriteTask: true, nowMs: routeNowMs,
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, routeNowMs, member, githubConfig, {
@@ -1583,7 +1583,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     });
     if (!chosen) {
       return { status: 409, jsonBody: { code: 'NO_QUALIFIED_ROUTING_HOST',
-        error: 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.' } };
+        error: blockingTaintKeys.length ? `No candidate is schedulable; cluster taints blocked eligible hosts: ${blockingTaintKeys.join(', ')}.`
+          : 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.',
+        ...(blockingTaintKeys.length ? { blockingTaintKeys } : {}),
+      } };
     }
     targetHostIds.push(chosen.hostId);
     workspaceOverrides = { [chosen.hostId]: chosen.workspaceId };
@@ -4144,7 +4147,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
   const isWriteTask = execMode !== 'readonly';
   const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
-  const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
+  const { chosen, rerouted, preferredRejectionReason, blockingTaintKeys } = selectDequeueHost({
     ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.candidateHostIds ? '' : spec.workspaceId || '',
     candidateHostIds: spec.candidateHostIds,
     targetRepo, isWriteTask, nowMs,
@@ -4165,7 +4168,9 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       ...confirmed,
       state: 'waiting',
       waitingOn: 'host',
-      reason: preferredRejectionReason
+      reason: blockingTaintKeys.length
+        ? `Dependencies satisfied; waiting for a schedulable host (cluster taints: ${blockingTaintKeys.join(', ')}).`
+        : preferredRejectionReason
         ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
         : 'Dependencies satisfied; waiting for a healthy host.',
     }, { nowMs });

@@ -154,3 +154,37 @@ test('load-ranked dequeue honors the saved shortlist and reranks a healthy forme
   assert.equal(result.chosen.hostId, 'second');
   assert.equal(result.rerouted, true);
 });
+
+test('automatic dequeue excludes cordoned and shared-memory-pressure hosts; an explicit preference tolerates maintenance only', () => {
+  const workspaceTree = [workspace('repo', ready)];
+  const controlPlane = { toolchains: { node: '22.14', git: '2.47' } };
+  const group = `mg_${'a'.repeat(32)}`;
+  const entry = (id, overrides) => [id, host({ workspaceTree, controlPlane, ...overrides })];
+  const hostMap = new Map([
+    entry('hot', { machineGroupId: group, loadSummary: { cpuPct: 10, memoryPct: 90, sampledAtMs: nowMs } }),
+    entry('sibling', { machineGroupId: group }),
+    entry('cordoned', { cordoned: true }),
+    entry('legacy', { activeTurnsCount: 7 }),
+  ]);
+  const route = (overrides) => selectDequeueHost({ ...inputs, hostMap, ...overrides });
+  const tainted = { candidateHostIds: ['sibling', 'cordoned'] };
+  const blocked = route({ ...tainted, preferredHostId: 'cordoned' });
+  assert.equal(blocked.chosen, null);
+  assert.deepEqual(blocked.blockingTaintKeys, ['node.hub/cordoned', 'node.hub/memory-pressure']);
+  assert.equal(route({ candidateHostIds: [...tainted.candidateHostIds, 'legacy'] }).chosen.hostId, 'legacy');
+  for (const preferredHostId of tainted.candidateHostIds) {
+    const result = route({ preferredHostId });
+    assert.equal(result.chosen.hostId, preferredHostId);
+    assert.equal(result.rerouted, false);
+  }
+  try {
+    hostMap.get('cordoned').draining = true;
+    const result = route({ preferredHostId: 'cordoned' });
+    assert.equal(result.preferredRejectionReason, 'host_draining');
+    assert.equal(result.chosen.hostId, 'legacy');
+  } finally {
+    delete hostMap.get('cordoned').draining;
+  }
+  const stale = selectDequeueHost({ ...inputs, hostMap, nowMs: nowMs + 60_001, ...tainted });
+  assert.equal(stale.chosen.hostId, 'sibling');
+});

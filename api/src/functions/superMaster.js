@@ -62,6 +62,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
+const { isWithinSuperMasterToolBudget } = require('../lib/superMasterToolBudget');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
@@ -1602,6 +1603,11 @@ async function handleSuperMasterDirectory(request) {
         requiredBytes: Buffer.byteLength(JSON.stringify(jsonBody)),
       },
     };
+  }
+  const cordonedAgents = jsonBody.agents.filter(({ hostId }) => hbMap.get(hostId)?.cordoned === true);
+  for (const agent of cordonedAgents) agent.cordoned = true;
+  if (cordonedAgents.length && !isWithinSuperMasterToolBudget(jsonBody)) {
+    for (const agent of cordonedAgents) delete agent.cordoned;
   }
   return {
     status: 200,

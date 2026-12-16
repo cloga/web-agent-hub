@@ -19,7 +19,7 @@ const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, sanitizeHostCapabilities,
+  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, sanitizeHostCapabilities,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
   messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
@@ -347,10 +347,11 @@ class AzureStorageStore {
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
       && typeof this.hostsTable?.createEntity === 'function';
-    const buildEntity = (existingPayload) => {
+    const buildEntity = (existing) => {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
-      const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
+      const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
+      const cordon = readHostCordon(existing);
       const askRuntimeFenceAt = nextAskRuntimeFence(host, parsed, nowMs);
       if (askRuntimeFenceAt === null) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
@@ -411,59 +412,31 @@ class AzureStorageStore {
         updatedAt: now,
       });
       return {
-        record,
+        record: { ...record, ...cordon },
         entity: {
           partitionKey: 'host',
           rowKey: record.hostId,
           payloadJson: JSON.stringify(record),
           lastSeenAt: now,
+          ...cordon,
         },
       };
     };
 
-    if (!supportsCas) {
-      let existingPayload = null;
-      const needsMerge = !Array.isArray(host.workspaceTree)
-        || !Array.isArray(host.mcpServers)
-        || !Array.isArray(host.scheduledTasks)
-        || !Object.hasOwn(host, 'azureAuth')
-        || !Object.hasOwn(host, 'githubAuth')
-        || !Object.hasOwn(host, 'controlPlane')
-        || !Object.hasOwn(host, 'capabilities')
-        || !Object.hasOwn(host, 'machineGroupId')
-        || !Object.hasOwn(host, 'loadSummary')
-        || Object.hasOwn(host, 'askRuntimeId');
-      if (needsMerge) {
-        try {
-          const existing = await this.hostsTable.getEntity('host', safeHostId);
-          existingPayload = JSON.parse(existing.payloadJson || '{}');
-        } catch (error) {
-          if (error.statusCode !== 404) throw error;
-        }
-      }
-      const next = buildEntity(existingPayload);
-      if (!next) return null;
-      const { record, entity } = next;
-      await this.hostsTable.upsertEntity(entity, 'Replace');
-      return record;
-    }
-
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
       let existing = null;
-      let existingPayload = null;
       try {
         existing = await this.hostsTable.getEntity('host', safeHostId);
-        existingPayload = JSON.parse(existing.payloadJson || '{}');
       } catch (error) {
         if (error.statusCode !== 404) throw error;
       }
-      const next = buildEntity(existingPayload);
+      const next = buildEntity(existing);
       if (!next) return null;
       const { record, entity } = next;
       try {
-        if (existing && existing.etag) {
+        if (supportsCas && existing?.etag) {
           await this.hostsTable.updateEntity(entity, 'Replace', { etag: existing.etag });
-        } else if (!existing) {
+        } else if (supportsCas && !existing) {
           await this.hostsTable.createEntity(entity);
         } else {
           await this.hostsTable.upsertEntity(entity, 'Replace');
@@ -483,11 +456,31 @@ class AzureStorageStore {
   async getHost(hostId) {
     try {
       const entity = await this.hostsTable.getEntity('host', sanitizeId(hostId));
-      return readPersistedHost(JSON.parse(entity.payloadJson));
+      return { ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) };
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
     }
+  }
+
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8 } = {}) {
+    await this._ensureInit();
+    const rowKey = sanitizeId(hostId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      try {
+        const row = await this.hostsTable.getEntity('host', rowKey);
+        const state = nextHostCordon(row, cordoned, reason, nowMs);
+        if (row.cordoned === state.cordoned && row.cordonedAt === state.cordonedAt
+          && row.cordonedReason === state.cordonedReason) return state;
+        if (!row.etag || row.etag === '*') throw new Error('Host cordon requires a storage ETag.');
+        await this.hostsTable.updateEntity({ partitionKey: 'host', rowKey, ...state }, 'Merge', { etag: row.etag });
+        return state;
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        if (error.statusCode !== 412 || attempt + 1 >= maxRetries) throw error;
+      }
+    }
+    throw new Error(`Host cordon concurrency conflict for ${rowKey}`);
   }
 
   async listHosts() {
@@ -497,7 +490,7 @@ class AzureStorageStore {
       queryOptions: { filter: "PartitionKey eq 'host'" },
     })) {
       try {
-        out.push(readPersistedHost(JSON.parse(entity.payloadJson)));
+        out.push({ ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) });
       } catch {
         // skip malformed
       }

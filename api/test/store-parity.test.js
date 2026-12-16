@@ -166,6 +166,41 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
 
+test('Azure cordon and heartbeat updates preserve one another under ETag conflicts', async () => {
+  const store = createAzureStore();
+  await store.upsertHost({ hostId: 'worker', activeTurnsCount: 1 });
+  const table = store.hostsTable;
+  const update = table.updateEntity.bind(table);
+  let heartbeatRace = true;
+  let cordonRace = false;
+  table.updateEntity = async (entity, mode, opts) => {
+    if (mode === 'Replace' && heartbeatRace) {
+      heartbeatRace = false;
+      await store.setHostCordon('worker', true, 'maintenance');
+    } else if (mode === 'Merge' && cordonRace) {
+      cordonRace = false;
+      await store.upsertHost({ hostId: 'worker', activeTurnsCount: 3 });
+    }
+    return update(entity, mode, opts);
+  };
+  await store.upsertHost({ hostId: 'worker', activeTurnsCount: 2, cordoned: false });
+  const host = await store.getHost('worker');
+  assert.equal(host.activeTurnsCount, 2);
+  assert.equal(host.cordoned, true);
+  assert.equal(host.cordonedReason, 'maintenance');
+  assert.deepEqual(await store.listHosts(), [host]);
+  const { lastSeenAt, payloadJson } = await table.getEntity('host', 'worker');
+  const repeated = await store.setHostCordon('worker', true, 'maintenance');
+  assert.equal(repeated.cordonedAt, host.cordonedAt);
+  assert.equal((await table.getEntity('host', 'worker')).payloadJson, payloadJson);
+  assert.equal((await table.getEntity('host', 'worker')).lastSeenAt, lastSeenAt);
+  cordonRace = true;
+  assert.equal((await store.setHostCordon('worker', false, '')).cordoned, false);
+  assert.equal((await store.getHost('worker')).activeTurnsCount, 3);
+  assert.equal((await store.getHost('worker')).cordoned, false);
+  assert.equal(await store.setHostCordon('missing', true, ''), null);
+});
+
 test('telemetry baseline rings enforce cooldown and exact bounds on both durable store paths', async (t) => {
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
   for (const { name, create } of STORE_FACTORIES) {

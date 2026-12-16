@@ -255,7 +255,7 @@ test('strict verification pure gate requires completed status and substantive an
 });
 
 test('Super Master direct dispatch ranks only authorized repo-ready candidates and keeps a stable replay identity', async (t) => {
-  const { store, session } = await createAskFixture(t, ['sm', 'a-busy', 'a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo']);
+  const { store, session } = await createAskFixture(t, ['sm', 'a-busy', 'a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo', 'cordoned', 'hot']);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
   const [source] = await store.listMessages(session.sessionId, 10);
   const now = Date.now();
@@ -266,12 +266,14 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
     ['no-git', 'c', { canCreatePr: true, git: null }, 0],
     ['no-pr', 'd', { canCreatePr: false }, 0],
     ['wrong-repo', 'e', { canCreatePr: true }, 0],
+    ['cordoned', 'f', { canCreatePr: true }, 0],
+    ['hot', '0', { canCreatePr: true }, 0],
   ]) {
     const ready = hostId === 'a-idle' || hostId === 'b-idle';
     await store.upsertHost({
       hostId, lastSeenAt: new Date(now).toISOString(),
       machineGroupId: `mg_${group.repeat(32)}`, activeTurnsCount, queuedTurnsCount: 0,
-      loadSummary: { cpuPct: ready ? 30 : 0, memoryPct: 10, sampledAtMs: now },
+      loadSummary: { cpuPct: ready ? 30 : 0, memoryPct: hostId === 'hot' ? 90 : 10, sampledAtMs: now },
       controlPlane: { canCreatePr: cp.canCreatePr, ghPrOwners: ['alice'],
         toolchains: { node: '22.14', git: Object.hasOwn(cp, 'git') ? cp.git : '2.47', gh: 'auth:alice' } },
       workspaceTree: [{ workspaceId: 'workspace', path: 'C:\\work\\repo', git: {
@@ -280,26 +282,34 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
       } }],
     });
   }
-  const dispatch = (candidateHostIds) => handleCreateWorkOrder(makeReq({
+  await store.setHostCordon('cordoned', true, 'maintenance');
+  const dispatch = (target) => handleCreateWorkOrder(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' },
     params: { sessionId: session.sessionId },
     body: {
-      candidateHostIds, projectRepo: 'alice/project', taskType: 'implementation', executionMode: 'autopilot',
+      ...target, projectRepo: 'alice/project', taskType: 'implementation', executionMode: 'autopilot',
       prompt: 'Implement the change', acceptanceCriteria: ['Regression tests pass'],
       superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
     },
   }));
-  const deficient = await dispatch(['no-pr', 'wrong-repo', 'no-git']);
+  const deficient = await dispatch({ candidateHostIds: ['no-pr', 'wrong-repo', 'no-git'] });
   assert.equal(deficient.status, 409);
   assert.equal(deficient.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
-  const candidates = ['a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo'];
-  const first = await dispatch(candidates);
+  const tainted = await dispatch({ candidateHostIds: ['cordoned', 'hot'] });
+  assert.equal(tainted.status, 409);
+  assert.equal(tainted.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
+  assert.deepEqual(tainted.jsonBody.blockingTaintKeys, ['node.hub/cordoned', 'node.hub/memory-pressure']);
+  const candidates = ['a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo', 'cordoned', 'hot'];
+  const first = await dispatch({ candidateHostIds: candidates });
   assert.equal(first.status, 201, JSON.stringify(first.jsonBody));
   assert.deepEqual(first.jsonBody.workOrder.targetHostIds, ['b-idle']);
   await store.upsertHost({ hostId: 'b-idle', activeTurnsCount: 2 });
-  const replay = await dispatch([...candidates].reverse());
+  const replay = await dispatch({ candidateHostIds: [...candidates].reverse() });
   assert.equal(replay.status, 200, JSON.stringify(replay.jsonBody));
   assert.equal(replay.jsonBody.workOrder.workOrderId, first.jsonBody.workOrder.workOrderId);
+  const explicit = await dispatch({ targetHostId: 'cordoned', dispatchKey: 'maintenance-target' });
+  assert.equal(explicit.status, 201, JSON.stringify(explicit.jsonBody));
+  assert.deepEqual(explicit.jsonBody.workOrder.targetHostIds, ['cordoned']);
 });
 
 test('strict API gates and explicit workspace selection apply equally to both adapter types', async (t) => {
@@ -1129,10 +1139,18 @@ test('directory budget preserves live work while compacting empty details and ol
   const boundary = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(boundary.status, 200);
   assert.equal(toolBytes(boundary.jsonBody), 15999);
+  await store.setHostCordon('worker', true, 'private maintenance note');
+  const cordonedBoundary = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(cordonedBoundary.status, 200);
+  assert.equal(toolBytes(cordonedBoundary.jsonBody), 15999);
+  assert.equal(cordonedBoundary.jsonBody.agents[0].cordoned, undefined);
   store.agentNodes.set('worker', { ...node, displayName: boundaryName + 'a' });
   const atLimit = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.ok(toolBytes(atLimit.jsonBody) < 16000);
   store.agentNodes.set('worker', node);
+  const cordonedDirectory = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(cordonedDirectory.jsonBody.agents[0].cordoned, true);
+  assert.doesNotMatch(JSON.stringify(cordonedDirectory.jsonBody), /private maintenance note|cordonedAt|blockingTaints/);
   for (let i = 0; i < 60; i++) {
     const created = await store.createSession({
       sessionId: `budget_ref_${i}`, memberId: 'owner', hostId: 'worker', title: '旧参考会话'.repeat(30),

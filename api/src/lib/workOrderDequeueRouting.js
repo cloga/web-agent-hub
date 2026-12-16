@@ -1,6 +1,7 @@
 'use strict';
 
 const { canMemberAccessAgentNode, canMemberDispatchHost } = require('./auth');
+const { collectMachineLoads, evaluateHostSchedulability } = require('./clusterModel');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
@@ -45,7 +46,7 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
 
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
-  requireVerifiedWriteReadiness,
+  requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads,
 }) {
   const reject = (reason) => ({ candidate: null, reason });
   if (roomHostIds && !roomHostIds.has(hostId)) return reject('outside_room_scope');
@@ -75,7 +76,12 @@ function evaluateDequeueHostCandidate(hostId, {
   if (reason) return reject(reason);
   const workspaceId = workspace?.workspaceId || preferredWorkspaceId || '';
   if (!canMemberDispatchHost(member, hostId, { workspaceId }, nodeMap).allowed) return reject('acl_denied');
-  return { candidate: { hostId, host: merged, workspace, workspaceId }, reason: '' };
+  const { schedulable, blockingTaints, scorePenalty } = evaluateHostSchedulability({ ...host, ...merged }, {
+    nowMs, machineLoad: machineLoads?.get(host), repo: targetRepo?.repo, requirePush: isWriteTask, workspace,
+    allowCordoned: allowMaintenance, allowMemoryPressure: allowMaintenance,
+  });
+  if (!schedulable) return { candidate: null, reason: blockingTaints[0].key, blockingTaints };
+  return { candidate: { hostId, host: merged, workspace, workspaceId, scorePenalty }, reason: '' };
 }
 
 function selectDequeueHost({
@@ -84,24 +90,31 @@ function selectDequeueHost({
 }) {
   const roomHostIds = roomSession?.isSuperMaster ? null : new Set(getRoomHostIds(roomSession));
   const candidateScope = candidateHostIds && new Set(candidateHostIds);
-  const evaluate = (hostId) => evaluateDequeueHostCandidate(hostId, {
+  const evaluate = (hostId, allowMaintenance, machineLoads) => evaluateDequeueHostCandidate(hostId, {
     hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost,
     requireVerifiedWriteReadiness: Boolean(candidateScope),
     preferredWorkspaceId: hostId === preferredHostId ? preferredWorkspaceId : '',
+    allowMaintenance, machineLoads,
   });
-  const preferred = preferredHostId && !candidateScope ? evaluate(preferredHostId) : null;
+  const preferred = preferredHostId && !candidateScope ? evaluate(preferredHostId, true) : null;
   let evaluatedCount = Number(Boolean(preferred));
   let chosen = preferred?.candidate || null;
+  const blockingTaintKeys = new Set();
   if (!chosen) {
     const candidates = [];
     const loadHosts = new Map();
+    const machineLoads = collectMachineLoads([...hostMap].filter(([hostId]) => (
+      canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))
+    )).map(([, heartbeat]) => heartbeat), nowMs);
     for (const hostId of roomHostIds || hostMap.keys()) {
       const heartbeat = hostMap.get(hostId);
       const alreadyEvaluated = preferred && hostId === preferredHostId;
       const eligibleForEvaluation = !candidateScope || candidateScope.has(hostId);
-      const { candidate } = alreadyEvaluated ? preferred : eligibleForEvaluation ? evaluate(hostId) : {};
+      const { candidate, blockingTaints } = alreadyEvaluated ? preferred
+        : eligibleForEvaluation ? evaluate(hostId, false, machineLoads) : {};
       if (eligibleForEvaluation && !alreadyEvaluated) evaluatedCount++;
       if (candidate) candidates.push(candidate);
+      for (const { key } of blockingTaints || []) blockingTaintKeys.add(key);
       if (candidate || (isHostOnline(heartbeat, nowMs) && heartbeat.status !== 'offline' && heartbeat.online !== false
         && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))) {
         loadHosts.set(hostId, candidate ? { ...heartbeat, ...candidate.host } : heartbeat);
@@ -112,6 +125,7 @@ function selectDequeueHost({
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
     const loadRank = (a, b) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId));
     candidates.sort((a, b) => Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace))
+      || a.scorePenalty - b.scorePenalty
       || (candidateScope ? loadRank(a, b) || adapterRank(b) - adapterRank(a)
         : adapterRank(b) - adapterRank(a) || loadRank(a, b))
       || a.hostId.localeCompare(b.hostId));
@@ -122,6 +136,7 @@ function selectDequeueHost({
     rerouted: Boolean(chosen && chosen.hostId !== preferredHostId),
     preferredHostId,
     preferredRejectionReason: preferred?.reason || '',
+    blockingTaintKeys: [...blockingTaintKeys].sort(),
     evaluatedCount,
   };
 }

@@ -77,6 +77,20 @@ function readPersistedHost(host) {
   return record;
 }
 
+function readHostCordon(host) {
+  if (typeof host?.cordoned !== 'boolean') return {};
+  const { cordoned, cordonedAt, cordonedReason } = host;
+  return { cordoned, cordonedAt, cordonedReason };
+}
+
+function nextHostCordon(host, cordoned, reason, nowMs) {
+  return {
+    cordoned,
+    cordonedAt: (host.cordoned === cordoned && host.cordonedAt) || new Date(nowMs).toISOString(),
+    cordonedReason: reason,
+  };
+}
+
 function sanitizeHostCapabilities(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const { unifiedPremerge, unifiedPremergeContractVersion } = raw;
@@ -1154,7 +1168,7 @@ function observeCommittedOperations(Store, { skipMutateSuperMasterRun = false } 
 module.exports = {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   wakeCheckpointGuard, invalidateWakeCheckpoint, pendingLeaseCompare,
-  omitLegacyHostLimits, readPersistedHost, sanitizeHostCapabilities, sanitizeHostProbes,
+  omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, sanitizeHostCapabilities, sanitizeHostProbes,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
   messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,

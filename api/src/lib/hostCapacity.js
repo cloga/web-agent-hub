@@ -146,5 +146,5 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 module.exports = {
   HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
-  hasRepoWriteToolchains,
+  hasRepoWriteToolchains, opaqueMachineGroupId,
 };
