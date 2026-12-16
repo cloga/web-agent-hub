@@ -67,6 +67,17 @@ function pendingProtocolOrder(order, deployedCommit, hostId) {
 
 async function pendingPage(store, deployedCommit, after, signal) {
   const orders = await store.listLiveE2eWorkOrderPage(after, PAGE_SIZE + 1, signal);
+  signal?.throwIfAborted();
+  if (orders.length > PAGE_SIZE + 1) throw new Error('Live E2E page exceeded the storage limit.');
+  let previous = after;
+  for (const order of orders) {
+    if (!validId(order?.roomId) || !validId(order.workOrderId)) throw new Error('Invalid live E2E page work-order identity.');
+    if (previous && (order.roomId < previous.roomId
+      || (order.roomId === previous.roomId && order.workOrderId <= previous.workOrderId))) {
+      throw new Error('Live E2E page is out of order.');
+    }
+    previous = order;
+  }
   const page = orders.slice(0, PAGE_SIZE);
   const pending = page.flatMap((order) => {
     const release = confirmedProbe(order);

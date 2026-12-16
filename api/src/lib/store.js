@@ -1080,6 +1080,7 @@ const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-o
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 const WATCH_BATCH_PARTITION = 'watch-batch';
 const MAX_WATCH_BATCH_RECORDS = 8;
+const WORK_ORDER_DISPATCH_PARTITION = 'wo_dispatch';
 const INTERNAL_SUPER_MASTER_ROLES = ['super_master_verifier', 'super_master_lead_triage', ROUTED_FOLLOWUP_ROLE];
 
 function watchBatchProperties(batches) {
@@ -1095,7 +1096,7 @@ function dispatchAddress(roomId, dispatchKey, leaseId) {
   const rid = sanitizeId(roomId);
   const hash = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
   // Only executor claims need to commit in the order's partition. "!" cannot start a sanitized order ID.
-  return leaseId ? { partitionKey: `wo_${rid}`, rowKey: `!${hash}` } : { partitionKey: 'wo_dispatch', rowKey: hash };
+  return leaseId ? { partitionKey: `wo_${rid}`, rowKey: `!${hash}` } : { partitionKey: WORK_ORDER_DISPATCH_PARTITION, rowKey: hash };
 }
 
 function currentExecutor(record, orderId, lease) {
@@ -3727,8 +3728,8 @@ class AzureStorageStore {
     return true;
   }
 
-  _downloadJsonBlob(blobKey) {
-    const abortSignal = roomSweepSignal();
+  _downloadJsonBlob(blobKey, signal) {
+    const abortSignal = roomSweepSignal(signal);
     abortSignal?.throwIfAborted();
     return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
   }
@@ -3750,7 +3751,8 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
@@ -3763,7 +3765,7 @@ class AzureStorageStore {
     const unpacked = unpackMessagePayloadFromTable(entity);
     if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
-      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey, abortSignal)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
@@ -3901,21 +3903,33 @@ class AzureStorageStore {
   async listLiveE2eWorkOrderPage(after, limit, signal) {
     await this._ensureInit();
     const rows = [];
-    const collect = async (filter, afterId) => {
-      for await (const row of sweepTableRows(this.sessionsTable, filter, afterId, limit - rows.length, signal)) {
+    const collect = async (filter, afterId = '') => {
+      if (rows.length === limit) return;
+      for await (const row of sweepTableRows(this.sessionsTable, `${filter} and RowKey ge '-'`, afterId, limit - rows.length, signal)) {
         rows.push(row);
         if (rows.length === limit) break;
       }
     };
     const partition = after && `wo_${escapeOdata(after.roomId)}`;
-    if (partition) await collect(`PartitionKey eq '${partition}'`, after.workOrderId);
-    if (rows.length < limit) {
-      // Include existing orders written before the live E2E API was deployed.
+    const dispatch = WORK_ORDER_DISPATCH_PARTITION;
+    if (partition && partition !== dispatch) await collect(`PartitionKey eq '${partition}'`, after.workOrderId);
+    if (!partition || partition < dispatch) {
       const lower = partition ? `PartitionKey gt '${partition}'` : "PartitionKey ge 'wo_'";
-      await collect(`${lower} and PartitionKey lt 'wo\`' and RowKey ge '-'`, '');
+      await collect(`${lower} and PartitionKey lt '${dispatch}'`);
     }
-    return mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (row) => this._readWorkOrderPayload(row, { projection: 'summary' }));
+    if (!partition || partition <= dispatch) {
+      // Reservations have no Table roomId property; real rows in a room named "dispatch" do.
+      await collect(`PartitionKey eq '${dispatch}' and roomId eq 'dispatch'`, partition === dispatch ? after.workOrderId : '');
+    }
+    const lower = partition && partition > dispatch ? partition : dispatch;
+    await collect(`PartitionKey gt '${lower}' and PartitionKey lt 'wo\`'`);
+    return mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => {
+      const order = await this._readWorkOrderPayload(row, { projection: 'summary', abortSignal: signal });
+      if (!order || row.partitionKey !== `wo_${order.roomId}` || row.rowKey !== order.workOrderId) {
+        throw new Error('Invalid live E2E work-order row identity.');
+      }
+      return order;
+    });
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {

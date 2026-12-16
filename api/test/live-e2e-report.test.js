@@ -95,6 +95,44 @@ for (const [name, makeStore] of [['memory', () => new MemoryStore()], ['azure', 
     }], nextCursor: null });
   });
 
+  test(`${name}: live E2E cursors page real orders exactly once across shared dispatch storage`, async () => {
+    const store = makeStore();
+    const options = { store, env };
+    // Exercise partition and row ordering as well as a real room named "dispatch".
+    const expected = [
+      ...Array.from({ length: 49 }, (_, i) => ['a', `item-${String(i).padStart(2, '0')}`]),
+      ['a-room', 'last-before'],
+      ...Array.from({ length: 50 }, (_, i) => ['dispatch', `item-${String(i).padStart(2, '0')}`]),
+      ['dispatch', 'z-last'],
+      ['s_room', 'f'.repeat(64)], ['s_room', 'first-after'],
+    ];
+    for (const [roomId, workOrderId] of expected.slice().reverse()) {
+      await store.createWorkOrder(roomId, order(workOrderId));
+    }
+    // One bad boundary advances using a reservation's payload IDs, not its Table key.
+    for (let i = 0; i < 53; i++) {
+      const roomId = i % 2 ? 's_room' : 'dispatch';
+      const dispatchKey = `non-lease-${i}`;
+      await store.reserveWorkOrderDispatch(roomId, dispatchKey,
+        { roomId, dispatchKey, workOrderId: `reserved-${i}`, createdAt: checkedAt });
+    }
+    await store.reserveWorkOrderDispatch('dispatch', 'executor',
+      { roomId: 'dispatch', workOrderId: 'executor-reservation', leaseId: 'lease' });
+
+    let cursor;
+    for (const offset of [0, 50, 100]) {
+      const wanted = expected.slice(offset, offset + 50);
+      const page = await handlePending(get(credential, sha, cursor), options);
+      assert.equal(page.status, 200);
+      assert.deepEqual(page.jsonBody.pending.map(({ roomId, workOrderId }) => [roomId, workOrderId]), wanted);
+      assert.equal(page.jsonBody.nextCursor, offset + wanted.length < expected.length ? wanted.at(-1).join(':') : null);
+      cursor = page.jsonBody.nextCursor;
+    }
+    const tail = await handlePending(get(credential, sha, `s_room:${'f'.repeat(64)}`), options);
+    assert.deepEqual(tail.jsonBody.pending.map(({ workOrderId }) => workOrderId), ['first-after']);
+    assert.equal(tail.jsonBody.nextCursor, null);
+  });
+
   test(`${name}: report validates input, redacts evidence, deduplicates failure and cannot downgrade success`, async () => {
     const store = makeStore();
     const options = { store, env };
@@ -171,6 +209,39 @@ for (const [name, makeStore] of [['memory', () => new MemoryStore()], ['azure', 
     assert.deepEqual((await store.listAnomalies()).map((item) => item.occurrences), [1]);
   });
 }
+
+test('Azure pending refuses to paginate on a payload identity that disagrees with its Table address', async () => {
+  const store = azureStore();
+  await store.sessionsTable.createEntity({
+    partitionKey: 'wo_a', rowKey: 'actual-key', roomId: 'a',
+    payloadJson: JSON.stringify({ ...order('advertised-key'), roomId: 's_unrelated' }),
+  });
+  await assert.rejects(handlePending(get(), { store, env }), /work-order row identity/i);
+});
+
+test('Azure pending carries the page deadline into blob-backed work-order reads without returning a partial page', async () => {
+  const store = azureStore();
+  const controller = new AbortController();
+  await store.sessionsTable.createEntity({
+    partitionKey: 'wo_a', rowKey: 'blob-order', roomId: 'a', payloadBlobKey: 'fixture-blob',
+  });
+  store.blobContainer = {
+    getBlockBlobClient: () => ({
+      downloadToBuffer: async (_offset, _size, { abortSignal }) => {
+        assert.equal(abortSignal, controller.signal);
+        controller.abort();
+        abortSignal.throwIfAborted();
+      },
+    }),
+  };
+  await assert.rejects(store.listLiveE2eWorkOrderPage(undefined, 51, controller.signal), { name: 'AbortError' });
+});
+
+test('pending rejects a non-advancing page rather than returning a looping cursor', async () => {
+  const repeated = { ...order('work'), roomId: 'room' };
+  const store = { listLiveE2eWorkOrderPage: async () => Array(51).fill(repeated) };
+  await assert.rejects(handlePending(get(credential, sha, 'room:work'), { store, env }), /live E2E page.*out of order/i);
+});
 
 test('deploy probe token is scoped to the order, dry-run host and receipt; owner-only slots remain private', async () => {
   const store = new MemoryStore();
