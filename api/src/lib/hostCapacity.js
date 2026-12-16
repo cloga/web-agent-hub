@@ -99,7 +99,52 @@ function compareHostCapacity(a, b) {
   return (left.activeTurnsCount ?? Number(left.busy)) - (right.activeTurnsCount ?? Number(right.busy));
 }
 
+function hasRepoWriteToolchains(host, { requireVerified = false } = {}) {
+  const tools = host.controlPlane?.toolchains;
+  // Old heartbeats can omit these probes; explicit probe failures still fail closed.
+  return [tools?.node, tools?.git].every((tool) => (tool === undefined && !requireVerified)
+    || (typeof tool === 'string' && /^\d{1,3}\.\d{1,3}$/.test(tool)));
+}
+
+function createHostLoadComparator(hosts, nowMs = Date.now()) {
+  const machines = new Map();
+  const nodes = new Map();
+  for (const host of hosts) {
+    const telemetry = host.loadSummary?.freshness === 'fresh' ? host : projectHostTelemetry(host, nowMs);
+    const groupKey = opaqueMachineGroupId(telemetry.machineGroupId) || host;
+    const machine = machines.get(groupKey) || { demand: 0, cpu: null, memory: null, unknownQueues: 0 };
+    const { activeTurnsCount, busy } = normalizeHostCapacity(host);
+    const queue = measuredQueue(telemetry.queuedTurnsCount);
+    const demand = (activeTurnsCount || Number(busy)) + (queue ?? 1);
+    const load = telemetry.loadSummary;
+    // Work belongs to individual nodes; CPU and memory samples describe the same machine.
+    machine.demand += demand;
+    machine.unknownQueues += Number(queue === null);
+    if (typeof load.cpuPct === 'number') machine.cpu = Math.max(machine.cpu ?? 0, load.cpuPct);
+    if (typeof load.memoryPct === 'number') machine.memory = Math.max(machine.memory ?? 0, load.memoryPct);
+    machines.set(groupKey, machine);
+    nodes.set(host, { machine, demand, queue });
+  }
+  const pressure = ({ cpu, memory }) => Math.max(cpu ?? 50, memory ?? 50);
+  const missingMetrics = ({ cpu, memory }) => Number(cpu === null) + Number(memory === null);
+  return (a, b) => {
+    const left = nodes.get(a);
+    const right = nodes.get(b);
+    const leftPressure = pressure(left.machine);
+    const rightPressure = pressure(right.machine);
+    return Number(leftPressure >= 90) - Number(rightPressure >= 90)
+      || left.machine.demand - right.machine.demand
+      || leftPressure - rightPressure
+      || missingMetrics(left.machine) - missingMetrics(right.machine)
+      || left.machine.unknownQueues - right.machine.unknownQueues
+      || left.demand - right.demand
+      || Number(left.queue === null) - Number(right.queue === null)
+      || compareHostCapacity(a, b);
+  };
+}
+
 module.exports = {
   HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
-  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry,
+  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
+  hasRepoWriteToolchains,
 };

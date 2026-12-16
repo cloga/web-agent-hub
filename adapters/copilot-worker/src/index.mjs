@@ -237,6 +237,8 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     machine,
     adapterType: 'copilot-cli',
     version: COPILOT_WORKER_VERSION,
+    maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
+    maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,
     sessionLockDir,
     workspacesMap,
     workspacesBaseRoot,

@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry,
+  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry, createHostLoadComparator,
 } = require('../src/lib/hostCapacity');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 
@@ -190,4 +190,56 @@ test('host telemetry tolerates a slightly faster writer clock without reviving e
     ...host, loadSummary: { ...host.loadSummary, sampledAtMs: seenAt - 60_001 },
   }, now), { queuedTurnsCount: 2, loadSummary: unknown });
   assert.deepEqual(projectHostTelemetry(host, now - 10_000), { queuedTurnsCount: null, loadSummary: unknown });
+});
+
+test('load routing keeps fresh low load ahead of unknown, respects backlog and avoids a saturated machine', () => {
+  const now = 1_800_000_000_000;
+  const node = (hostId, cpuPct, { ageMs = 0, activeTurnsCount = 0, queuedTurnsCount = 0 } = {}) => ({
+    hostId, lastSeenAt: new Date(now).toISOString(), activeTurnsCount, queuedTurnsCount,
+    ...(cpuPct === undefined ? {} : { loadSummary: { cpuPct, memoryPct: 10, sampledAtMs: now - ageMs } }),
+  });
+  const hosts = [
+    node('saturated', 90), node('backlog', 0, { queuedTurnsCount: 3 }),
+    node('missing'), node('stale', 0, { ageMs: 60_001 }),
+    node('active', 20, { activeTurnsCount: 1 }), node('fresh', 20),
+  ];
+  const compare = createHostLoadComparator(hosts, now);
+  assert.deepEqual(hosts.sort((a, b) => compare(a, b) || a.hostId.localeCompare(b.hostId)).map((h) => h.hostId),
+    ['fresh', 'missing', 'stale', 'active', 'backlog', 'saturated']);
+  const unknownQueue = node('unknown-queue', 0, { queuedTurnsCount: null });
+  const knownIdle = node('known-idle', 20);
+  assert.ok(createHostLoadComparator([unknownQueue, knownIdle], now)(knownIdle, unknownQueue) < 0);
+});
+
+test('synthetic heavy jobs reduce same-machine overlap and waiting without double-counting machine samples', () => {
+  const now = 1_800_000_000_000;
+  const groupA = 'mg_' + 'a'.repeat(32);
+  const groupB = 'mg_' + 'b'.repeat(32);
+  const hosts = [
+    ['a-1', groupA, 50], ['a-2', groupA, 50], ['b-1', groupB, 70],
+  ].map(([hostId, machineGroupId, cpuPct]) => ({
+    hostId, machineGroupId, activeTurnsCount: 0, queuedTurnsCount: 0, lastSeenAt: new Date(now).toISOString(),
+    loadSummary: { cpuPct, memoryPct: 30, sampledAtMs: now },
+  }));
+  function simulate(comparator) {
+    const pool = structuredClone(hosts);
+    const availableAt = new Map();
+    const assigned = [];
+    let overlaps = 0;
+    let wait = 0;
+    // Two ten-tick jobs arrive at time zero, with the first admission visible to the second route.
+    for (let i = 0; i < 2; i++) {
+      const compare = comparator(pool);
+      const [chosen] = pool.sort((a, b) => compare(a, b) || a.hostId.localeCompare(b.hostId));
+      assigned.push(chosen.hostId);
+      const start = availableAt.get(chosen.machineGroupId) || 0;
+      if (start > 0) overlaps++;
+      wait += start;
+      availableAt.set(chosen.machineGroupId, start + 10);
+      chosen.activeTurnsCount++;
+    }
+    return { assigned, overlaps, wait };
+  }
+  assert.deepEqual(simulate(() => compareHostCapacity), { assigned: ['a-1', 'a-2'], overlaps: 1, wait: 10 });
+  assert.deepEqual(simulate((pool) => createHostLoadComparator(pool, now)), { assigned: ['a-1', 'b-1'], overlaps: 0, wait: 0 });
 });

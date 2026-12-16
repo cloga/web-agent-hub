@@ -117,6 +117,29 @@ export function resolveTurnQueueKey(sessionId, participantId) {
   return pid ? `${sessionId}#p:${pid}` : sessionId;
 }
 
+function turnDeliveryBinding({ sessionId, turnId, payload = {} }) {
+  return normalizeDeliveryBinding({
+    workOrderId: payload.workOrderId,
+    workOrderAppendId: payload.workOrderAppendId,
+    roomId: payload.workOrderRoomId,
+    sessionId,
+    turnId,
+    repo: payload.projectRepo?.repo || payload.repo,
+    prNumber: payload.prNumber,
+    headSha: payload.headSha,
+    deliveryKey: payload.deliveryKey,
+    criteriaDigest: payload.criteriaDigest,
+  });
+}
+
+function turnLimit(value, name, min, max) {
+  const parsed = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new RangeError(`${name} must be an integer from ${min} to ${max}.`);
+  }
+  return parsed;
+}
+
 export class WebAgentHubBridge {
   static _localSessionOwners = new Map();
 
@@ -128,6 +151,8 @@ export class WebAgentHubBridge {
     adapterType = 'dsh',
     version = '0.2.113',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
+    maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
+    maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
     machine = '',
     startedAt = '',
     workspacesMap = {},
@@ -222,6 +247,9 @@ export class WebAgentHubBridge {
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
+    this.maxConcurrentTurns = turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
+    this.maxQueuedTurns = turnLimit(maxQueuedTurns, 'WEB_AGENT_HUB_MAX_QUEUED_TURNS', 1, 128);
+    this._occupiedTurnSlots = 0;
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
     if (this.interactiveQueueGraceMs !== undefined && (!Number.isSafeInteger(this.interactiveQueueGraceMs)
       || this.interactiveQueueGraceMs < 1 || this.interactiveQueueGraceMs >= 150_000)) {
@@ -578,7 +606,7 @@ export class WebAgentHubBridge {
       }
       const mcpServers = Array.from(this._mcpServerCache.values());
 
-      const activeTurnsCount = this.activeTurns.size;
+      const activeTurnsCount = this._occupiedTurnSlots;
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
       const busy = activeTurnsCount > 0 || drainingSessionIds.length > 0;
       const diag = this.getActiveTurnDiagnostics();
@@ -777,11 +805,15 @@ export class WebAgentHubBridge {
     ]);
   }
 
-  getActiveTurnDiagnostics(now = Date.now()) {
+  _queuedTurnCount() {
     let queuedTurns = 0;
     for (const q of this.sessionQueues.values()) {
       queuedTurns += Array.isArray(q) ? q.length : 0;
     }
+    return queuedTurns;
+  }
+
+  getActiveTurnDiagnostics(now = Date.now()) {
     const turns = [];
     let maxActiveMs = 0;
     let maxIdleMs = 0;
@@ -818,7 +850,7 @@ export class WebAgentHubBridge {
     }
     return {
       activeTurns: turns.length,
-      queuedTurns,
+      queuedTurns: this._queuedTurnCount(),
       sessionIds: [...new Set([
         ...turns.map((turn) => turn.sessionId),
         ...Array.from(this.sessionQueues.values()).flatMap((queue) => queue.map((env) => env.sessionId)),
@@ -857,17 +889,14 @@ export class WebAgentHubBridge {
   }
 
   hasActiveWork() {
-    let queued = 0;
-    for (const q of this.sessionQueues.values()) {
-      if (Array.isArray(q)) queued += q.length;
-    }
     return (
-      this.activeTurns.size > 0
+      this._occupiedTurnSlots > 0
+      || this.activeTurns.size > 0
       || this._preparingTurns.size > 0
       || this.activeSessionTurns.size > 0
       || this.pendingApprovals.size > 0
       || this.pendingQuestions.size > 0
-      || queued > 0
+      || this._queuedTurnCount() > 0
     );
   }
 
@@ -1217,30 +1246,86 @@ export class WebAgentHubBridge {
     const q = this.sessionQueues.get(queueKey);
     const sid = q?.[0]?.sessionId ? String(q[0].sessionId) : '';
     if (
-      this.activeSessionTurns.has(queueKey)
+      this._occupiedTurnSlots >= this.maxConcurrentTurns
+      || this.activeSessionTurns.has(queueKey)
       || this._reapingSessionLocks.has(queueKey)
       || (sid && (this.externalDrainingSessions.has(sid) || this._isExternallyLocked(sid)))
     ) return;
     if (q && q.length > 0 && !this.stopped && !this.shuttingDown) {
       const nextEnv = q.shift();
-      if (q.length === 0) this.sessionQueues.delete(queueKey);
+      // Rotate runnable keys so a busy session cannot continually refill the same slot.
+      this.sessionQueues.delete(queueKey);
+      if (q.length > 0) this.sessionQueues.set(queueKey, q);
       this._runTurn(nextEnv).catch((err) => {
         this.logger.error('[web-agent-hub] queued turn error:', err);
       });
     }
   }
 
-  _queueSteeredTurn(env, { interrupt = true } = {}) {
+  _fillTurnSlots() {
+    for (const queueKey of [...this.sessionQueues.keys()]) {
+      if (this._occupiedTurnSlots >= this.maxConcurrentTurns) break;
+      this._drainSessionQueue(queueKey);
+    }
+  }
+
+  _enqueueTurn(env, { interrupt = false } = {}) {
+    if (this._queuedTurnCount() >= this.maxQueuedTurns) return 0;
     const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
     const q = this.sessionQueues.get(queueKey) || [];
-    let insertIdx = interrupt ? 0 : q.length;
-    while (insertIdx < q.length && String(q[insertIdx]?.payload?.deliveryMode || '').toLowerCase() === 'steer') insertIdx++;
-    q.splice(insertIdx, 0, env);
+    if (interrupt) {
+      let insertIdx = 0;
+      while (insertIdx < q.length && String(q[insertIdx]?.payload?.deliveryMode || '').toLowerCase() === 'steer') insertIdx++;
+      q.splice(insertIdx, 0, env);
+    } else {
+      q.push(env);
+    }
     this.sessionQueues.set(queueKey, q);
     this._notifyActiveSessions();
+    return q.length;
+  }
+
+  async _reportUnstartedTurn(env, message, metadata = {}) {
+    const { sessionId, turnId, payload = {} } = env;
+    const { participantId } = payload;
+    const failure = { failurePhase: 'pre_start', zeroSideEffect: true };
+    this.publishToSession(sessionId, 'turn.error', turnId, {
+      message, ...failure, ...metadata, ...(participantId ? { participantId } : {}),
+    });
+    if (payload.reportFailureToHub) {
+      await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, {
+        ...failure, deliveryBinding: turnDeliveryBinding(env),
+      });
+    }
+  }
+
+  _rejectTurnAtCapacity(env) {
+    return this._reportUnstartedTurn(env, '宿主机任务队列已满，请稍后重试。 [HOST_CAPACITY_EXCEEDED]', {
+      code: 'HOST_CAPACITY_EXCEEDED', retryable: true,
+    });
+  }
+
+  _startOrQueueTurn(env) {
+    const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
+    if (this._occupiedTurnSlots < this.maxConcurrentTurns && !this.sessionQueues.has(queueKey)) {
+      return this._runTurn(env);
+    }
+    const queuePosition = this._enqueueTurn(env);
+    if (!queuePosition) return this._rejectTurnAtCapacity(env);
+    this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
+      queued: true, queuePosition,
+      ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
+    });
+    this._fillTurnSlots();
+  }
+
+  _queueSteeredTurn(env, { interrupt = true } = {}) {
+    const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
+    const queuePosition = this._enqueueTurn(env, { interrupt });
+    if (!queuePosition) return this._rejectTurnAtCapacity(env);
     if (!interrupt && env.turnId) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
       queued: true,
-      queuePosition: q.length,
+      queuePosition,
       ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
     });
     const running = this.activeSessionTurns.get(queueKey);
@@ -2476,16 +2561,14 @@ export class WebAgentHubBridge {
           this._lockWaitingSessions.add(sid);
           this._ensureExternalLockPoll();
         }
-        const q = this.sessionQueues.get(queueKey) || [];
-        q.push(env);
-        this.sessionQueues.set(queueKey, q);
-        this._notifyActiveSessions();
+        const queuePosition = this._enqueueTurn(env);
+        if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this._publishToolProgress(sid, env.turnId, '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…', {
             queued: true,
-            queuePosition: q.length,
+            queuePosition,
             ...(queuedPid ? { participantId: queuedPid } : {}),
           });
         }
@@ -2497,7 +2580,7 @@ export class WebAgentHubBridge {
         const nativeSteer = nativeSuperMasterSteer(running);
         if (deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
-          if (!steered && !this.stopped) this._queueSteeredTurn(env, { interrupt: !nativeSteer });
+          if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer });
           if (nativeSteer) {
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(sid);
@@ -2506,41 +2589,37 @@ export class WebAgentHubBridge {
           return;
         }
         // Queue behind running turn in FIFO order
-        const q = this.sessionQueues.get(queueKey) || [];
-        q.push(env);
-        this.sessionQueues.set(queueKey, q);
-        this._notifyActiveSessions();
+        const queuePosition = this._enqueueTurn(env);
+        if (!queuePosition) return this._rejectTurnAtCapacity(env);
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId && env.turnId !== running.turnId) {
-          this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${q.length} 条任务）…`, {
+          this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${queuePosition} 条任务）…`, {
             queued: true,
-            queuePosition: q.length,
+            queuePosition,
             ...(queuedPid ? { participantId: queuedPid } : {}),
           });
         } else {
-          this._publishToolProgress(sid, running.turnId, `已排队（当前队列 ${q.length} 条），将在本轮结束后自动执行…`);
+          this._publishToolProgress(sid, running.turnId, `已排队（当前队列 ${queuePosition} 条），将在本轮结束后自动执行…`);
         }
         return;
       }
 
       if (sid && this._reapingSessionLocks.has(queueKey)) {
-        const q = this.sessionQueues.get(queueKey) || [];
-        q.push(env);
-        this.sessionQueues.set(queueKey, q);
-        this._notifyActiveSessions();
+        const queuePosition = this._enqueueTurn(env);
+        if (!queuePosition) return this._rejectTurnAtCapacity(env);
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this.publishToSession(sid, 'turn.tool', env.turnId, {
-            label: `排队中（等待上一轮收尾释放，前方还有 ${q.length} 条任务）…`,
+            label: `排队中（等待上一轮收尾释放，前方还有 ${queuePosition} 条任务）…`,
             queued: true,
-            queuePosition: q.length,
+            queuePosition,
             ...(queuedPid ? { participantId: queuedPid } : {}),
           });
         }
         return;
       }
 
-      await this._runTurn(env);
+      await this._startOrQueueTurn(env);
     }
   }
 
@@ -2678,6 +2757,7 @@ export class WebAgentHubBridge {
   async dispatchWorkOrder({
     sessionId,
     targetHostId,
+    candidateHostIds,
     title = '',
     prompt = '',
     projectRepo = '',
@@ -2711,6 +2791,7 @@ export class WebAgentHubBridge {
     const cleanWorkspaceId = String(workspaceId || '').trim();
     const body = {
       targetHostId: String(targetHostId || '').trim(),
+      ...(candidateHostIds !== undefined ? { candidateHostIds } : {}),
       title: String(title || '').trim(),
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
@@ -3228,7 +3309,9 @@ export class WebAgentHubBridge {
           type: 'object',
           properties: {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；仅在用户明确指定发到某项目群时填写，省略则由 Super Master 直接派单' },
-            targetHostId: { type: 'string', description: '目标执行节点 ID' },
+            targetHostId: { type: 'string', description: '固定执行节点 ID，与 candidateHostIds 二选一' },
+            candidateHostIds: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' },
+              description: '新建仓库实现/重构直派的合格候选节点，由 Hub 选择 1 个；须传 projectRepo，不与 roomId 或宿主覆盖项同用' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
             title: { type: 'string', description: '简洁工单标题' },
@@ -3315,17 +3398,18 @@ export class WebAgentHubBridge {
             },
             explicitApproval: { type: 'boolean', description: '仅在 Opt-in 权限护栏设为 confirm 且用户已在本轮明确同意时传 true' },
           },
-          required: ['targetHostId', 'prompt'],
+          required: ['prompt'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
           const targetSid = String(args.roomId || smSid || '').trim();
           notify(args.roomId
             ? `正在向群 ${args.roomId} 发起派单（${args.targetHostId || ''}）…`
-            : `正在直派任务给节点 ${args.targetHostId || ''}…`);
+            : args.targetHostId ? `正在直派任务给节点 ${args.targetHostId}…` : '正在从合格候选节点中按负载直派任务…');
           const res = await this.dispatchWorkOrder({
             sessionId: targetSid,
             targetHostId: args.targetHostId,
+            candidateHostIds: args.candidateHostIds,
             projectRepo: args.projectRepo || '',
             workspaceId: args.workspaceId || '',
             title: args.title,
@@ -4348,15 +4432,23 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(targetSessionId, peerTurnEnv.payload.participantId);
     const running = this.activeSessionTurns.get(queueKey);
     if (running) {
-      const q = this.sessionQueues.get(queueKey) || [];
-      q.push(peerTurnEnv);
-      this.sessionQueues.set(queueKey, q);
-      this._notifyActiveSessions();
+      if (!this._enqueueTurn(peerTurnEnv)) return this._rejectTurnAtCapacity(peerTurnEnv);
       this._publishToolProgress(targetSessionId, running.turnId, `收到来自会话 ${fromSessionId} 的跨会话消息，已排队等待本轮结束后处理…`);
       return;
     }
 
-    await this._runTurn(peerTurnEnv);
+    const externallyLocked = this._isExternallyLocked(targetSessionId);
+    if (this._reapingSessionLocks.has(queueKey) || this.externalDrainingSessions.has(targetSessionId) || externallyLocked) {
+      if (!this._enqueueTurn(peerTurnEnv)) return this._rejectTurnAtCapacity(peerTurnEnv);
+      if (externallyLocked) {
+        this.externalDrainingSessions.add(targetSessionId);
+        this._lockWaitingSessions.add(targetSessionId);
+        this._ensureExternalLockPoll();
+      }
+      this._probeExternalDrainingSessions();
+      return;
+    }
+    await this._startOrQueueTurn(peerTurnEnv);
   }
 
   async _getAllowedDownloadRoots(member, sessionWorkspacePath = '') {
@@ -4986,13 +5078,20 @@ export class WebAgentHubBridge {
       updateQueuePressure,
       nativeAutopilot,
     };
-    // Reserve the participant before workspace discovery or any other asynchronous setup.
+    // Keep the slot through settlement, even if stale-turn recovery has already announced a timeout.
+    this._occupiedTurnSlots++;
     this.activeSessionTurns.set(queueKey, activeState);
     this._preparingTurns.set(env.turnId, activeState);
-    this._acquireSessionLock(env.sessionId, env.turnId);
-    this._notifyActiveSessions();
     try {
+      this._acquireSessionLock(env.sessionId, env.turnId);
+      this._notifyActiveSessions();
       return await this._executeTurn(env, activeState, abortController);
+    } catch (error) {
+      if (this._preparingTurns.get(env.turnId) !== activeState) throw error;
+      if (activeState.interrupted) return;
+      this.logger.warn('[web-agent-hub] turn preparation failed:', error?.message || error);
+      await this._reportUnstartedTurn(env, abortController.signal.aborted
+        ? '已取消准备中的任务' : `任务准备失败：${error?.message || '未知错误'}`);
     } finally {
       interactiveWrap?.stop();
       this._preparingTurns.delete(env.turnId);
@@ -5000,9 +5099,8 @@ export class WebAgentHubBridge {
         this.activeSessionTurns.delete(queueKey);
       }
       this._releaseSessionLock(env.sessionId, env.turnId);
-      if (!this.activeSessionTurns.has(queueKey) && !this._reapingSessionLocks.has(queueKey)) {
-        this._drainSessionQueue(queueKey);
-      }
+      this._occupiedTurnSlots--;
+      this._fillTurnSlots();
       this._notifyActiveSessions();
       this._maybeReleaseDrainingSession(env.sessionId);
       this._checkDrainComplete();
@@ -5011,18 +5109,7 @@ export class WebAgentHubBridge {
 
   async _executeTurn(env, activeState, abortController) {
     const { sessionId, turnId, payload = {} } = env;
-    const deliveryBinding = normalizeDeliveryBinding({
-      workOrderId: payload.workOrderId,
-      workOrderAppendId: payload.workOrderAppendId,
-      roomId: payload.workOrderRoomId,
-      sessionId,
-      turnId,
-      repo: payload.projectRepo?.repo || payload.repo,
-      prNumber: payload.prNumber,
-      headSha: payload.headSha,
-      deliveryKey: payload.deliveryKey,
-      criteriaDigest: payload.criteriaDigest,
-    });
+    const deliveryBinding = turnDeliveryBinding(env);
     const { interactiveWrap } = activeState;
     const queuedAt = activeState.acceptsQueuePressure ? Date.parse(payload.queuedAt) : NaN;
     const interactiveTelemetry = (durationMs) => interactiveWrap ? {
@@ -5070,7 +5157,10 @@ export class WebAgentHubBridge {
             } catch {}
             if (this.getWorkspaceTree) {
               try {
-                const tree = await this._getCachedWorkspaceTree({ forceFresh });
+                const tree = await this._withTimeout(
+                  this._getCachedWorkspaceTree({ forceFresh }), this.heartbeatCollectTimeoutMs, null,
+                );
+                if (tree === null) this.logger.warn('[web-agent-hub] workspace discovery timed out during turn preparation');
                 for (const ws of (Array.isArray(tree) ? tree : [])) {
                   if (ws && typeof ws.path === 'string' && ws.path.trim()) paths.push(ws.path);
                 }
@@ -5121,6 +5211,7 @@ export class WebAgentHubBridge {
     }
 
     let preflightContext;
+    abortController.signal.throwIfAborted();
     if (requiresPreflight) {
       const result = await this.runTurnPreflight({
         ...preflightInput, workspaceDir,
@@ -5129,8 +5220,8 @@ export class WebAgentHubBridge {
         githubBindings: payload.githubBindings ?? this.githubBindings,
         githubProfileOptions: { homeDir: this.githubPromptOptions.homeDir, env: this.githubPromptOptions.env },
       });
+      abortController.signal.throwIfAborted();
       if (!result.ok) return reportPreflightFailure(result.reason);
-      if (abortController.signal.aborted) return;
       preflightContext = result.githubTaskContext;
     }
 
@@ -5652,13 +5743,7 @@ export class WebAgentHubBridge {
         }
       }
       this.activeTurns.delete(turnId);
-      if (this.activeSessionTurns.get(runnerSessionId) === activeState) {
-        this.activeSessionTurns.delete(runnerSessionId);
-      }
       if (resolveSettled) resolveSettled();
-      if (!activeTurnEntry.reaped) {
-        this._drainSessionQueue(runnerSessionId);
-      }
     }
   }
 

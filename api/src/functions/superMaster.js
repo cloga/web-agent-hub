@@ -19,7 +19,7 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { projectHostTelemetry } = require('../lib/hostCapacity');
+const { createHostLoadComparator, projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
@@ -1418,6 +1418,9 @@ async function handleSuperMasterDirectory(request) {
     }
   }
 
+  const byLoad = createHostLoadComparator(agents.filter((host) => host.online), now);
+  agents.sort((a, b) => Number(b.online) - Number(a.online)
+    || (a.online && b.online ? byLoad(a, b) : 0) || a.hostId.localeCompare(b.hostId));
   sortWorkOrderSummaries(activeWorkOrders);
   const terminalStatuses = TERMINAL_WORK_ORDER_STATUSES;
   let terminalCount = 0;

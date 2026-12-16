@@ -1338,6 +1338,8 @@ export function startRuntime(ctx, opts = {}) {
     machine,
     adapterType: 'dsh',
     version: effectiveVersion,
+    maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
+    maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,

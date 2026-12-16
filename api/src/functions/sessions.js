@@ -4800,7 +4800,18 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     rawTargets.push(...body.targetHostIds);
   }
   const targetHostIds = Array.from(new Set(rawTargets.map((id) => sanitizeId(id)).filter(Boolean)));
-  if (targetHostIds.length === 0) {
+  let candidateHostIds = null;
+  if (body.candidateHostIds !== undefined) {
+    const supplied = body.candidateHostIds;
+    if (!actor.delegatedBySuperMaster || !session.isSuperMaster || rawTargets.length
+      || !Array.isArray(supplied) || supplied.length < 1 || supplied.length > 8
+      || supplied.some((id) => typeof id !== 'string' || !sanitizeId(id) || sanitizeId(id) !== id)) {
+      return { status: 400, jsonBody: { code: 'INVALID_ROUTING_CANDIDATES',
+        error: 'Direct Super Master dispatch accepts 1–8 candidate host IDs instead of a pinned target.' } };
+    }
+    candidateHostIds = [...new Set(supplied)].filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
+  }
+  if (targetHostIds.length === 0 && !candidateHostIds) {
     return { status: 400, jsonBody: { error: '请选择 1 位执行人。' } };
   }
   if (targetHostIds.length > 1) {
@@ -4900,7 +4911,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const sourceMessageId = actor.sourceMessage?.messageId || String(body.sourceMessageId || '').trim().slice(0, 80);
   const sourceTurnId = String(body.sourceTurnId || '').trim().slice(0, 80);
   const sourceSnippet = String(body.sourceSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-  const workspaceOverrides = (body.workspaceOverrides && typeof body.workspaceOverrides === 'object' && !Array.isArray(body.workspaceOverrides))
+  let workspaceOverrides = (body.workspaceOverrides && typeof body.workspaceOverrides === 'object' && !Array.isArray(body.workspaceOverrides))
     ? { ...body.workspaceOverrides }
     : {};
   const explicitWorkspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim().slice(0, 120) : '';
@@ -4977,6 +4988,29 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
+  if (candidateHostIds) {
+    if (!effectiveProjectRepo?.repo || continuationOf || !['implementation', 'refactor'].includes(taskType)
+      || executionMode === 'readonly' || explicitWorkspaceId || Object.keys(workspaceOverrides).length
+      || body.modelOverride || Object.keys(modelOverrides).length) {
+      return { status: 400, jsonBody: { code: 'INVALID_ROUTING_CANDIDATES',
+        error: 'Load routing requires repo-bound implementation or refactor without continuation or host-specific overrides.' } };
+    }
+    const githubConfig = await loadGithubReadinessBindings(store, member);
+    const routeNowMs = Date.now();
+    const { chosen } = selectDequeueHost({
+      hostMap, nodeMap, roomSession: session, member, candidateHostIds,
+      targetRepo: effectiveProjectRepo, isWriteTask: true, nowMs: routeNowMs,
+      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, routeNowMs, member, githubConfig, {
+        preserveReportedGitCapabilities: true,
+      }),
+    });
+    if (!chosen) {
+      return { status: 409, jsonBody: { code: 'NO_QUALIFIED_ROUTING_HOST',
+        error: 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.' } };
+    }
+    targetHostIds.push(chosen.hostId);
+    workspaceOverrides = { [chosen.hostId]: chosen.workspaceId };
+  }
   let followupSpec = null;
   const wakeOnTerminal = body.wakeOnTerminal === true;
   const rawFollowupInput = (body.followup !== undefined && body.followup !== null)
@@ -5014,7 +5048,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const hasDependencyOrConflict = normalizedDependsOn.length > 0 || Boolean(normalizedConflictScope) || normalizedConflictPaths.length > 0;
   // Queue readiness changes over time; it must not change the identity of a dispatch.
   const dispatchIdentity = {
-    roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt, targetHostIds, executionMode, taskType,
+    roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
+    targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
@@ -5203,6 +5238,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         dependencyState: initialDependencyState,
         queuedDispatchSpec: {
           targetHostId: targetHostIds[0],
+          ...(candidateHostIds ? { candidateHostIds } : {}),
           projectRepo: effectiveProjectRepo || null,
           workspaceId: workspaceOverrides[targetHostIds[0]] || '',
           executionMode,
@@ -7476,7 +7512,8 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const isWriteTask = execMode !== 'readonly';
   const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
   const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
-    ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.workspaceId || '',
+    ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.candidateHostIds ? '' : spec.workspaceId || '',
+    candidateHostIds: spec.candidateHostIds,
     targetRepo, isWriteTask, nowMs,
     mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
       preserveReportedGitCapabilities: true,

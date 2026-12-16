@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { compareHostCapacity } = require('./hostCapacity');
+const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, normalizeHostCapacity } = require('./hostCapacity');
 const { isWorkOrderTimeout, loadBoundedPivotRoot, escapeXmlText } = require('./superMaster');
 const { LEAD_TRIAGE, LEAD_TRIAGE_CONTINUATION, leadContinuationAuthorized } = require('./leadTriage');
 const { canMemberAccessSession } = require('./auth');
@@ -32,6 +32,13 @@ function gitPushRank(host = {}) {
   if (pushReady === true) return 0;
   if (pushReady === false) return 2;
   return 1;
+}
+
+function localCheckpointHost(order) {
+  const snapshot = order.handoverSnapshot;
+  if (!snapshot?.branch || !snapshot.touchedFiles?.length || snapshot.verifiedRemoteSha) return '';
+  return order.targetHostIds?.length === 1 && order.targetHostIds[0] === snapshot.updatedByHostId
+    ? snapshot.updatedByHostId : '';
 }
 
 function buildTimeoutInterruptionLead(workOrder, previousNodes = []) {
@@ -116,14 +123,18 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (root[field]?.state === 'blocked') {
     return { handled: false, reason: root[field].reason };
   }
-  const candidates = hosts.filter((host) => host.online === true && !['failed', 'unhealthy'].includes(host.health)
-    && host.sdkAvailable !== false && host.controlPlane?.sdkAvailable !== false
-    && host.capabilities?.sdkAvailable !== false && host.pushHealth !== 'blocked'
-    && host.matchedWorkspacePushHealth !== 'blocked');
+  const candidates = hosts.filter((host) => host.online === true && isHostExecutionHealthy(host, { requireSdk: true })
+    && !normalizeHostCapacity(host).draining && host.controlPlane?.probes?.spawnPipe?.ok !== false
+    && host.pushHealth !== 'blocked' && !['blocked', 'warning'].includes(host.matchedWorkspacePushHealth)
+    && (!workOrder.configSnapshot?.projectRepo?.repo || (hasRepoWriteToolchains(host)
+      && capabilityRank(host) < 2 && gitPushRank(host) < 2)));
+  const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true), nowMs);
+  const checkpointHost = localCheckpointHost(workOrder);
   const chosen = candidates.sort((a, b) => (
     capabilityRank(a) - capabilityRank(b)
     || gitPushRank(a) - gitPushRank(b)
-    || compareHostCapacity(a, b)
+    || Number(b.hostId === checkpointHost) - Number(a.hostId === checkpointHost)
+    || byLoad(a, b)
     || a.hostId.localeCompare(b.hostId)
   ))[0];
   if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
@@ -134,9 +145,11 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     const previous = latest[field];
     if (previous?.count && (!sameReference(previous.source, source)
       || previous.state !== 'preparing' || previous.leaseUntil > nowMs)) return { abort: true };
+    const targetHostId = candidates.some((host) => host.hostId === previous?.targetHostId)
+      ? previous.targetHostId : chosen.hostId;
     return { patch: { [field]: {
       count: 1, source, state: 'preparing', dispatchKey, leaseId, leaseUntil: nowMs + 180000,
-      targetHostId: previous?.targetHostId || chosen.hostId,
+      targetHostId, routingReason: targetHostId === checkpointHost ? 'unpublished_checkpoint' : 'eligible_host_load',
       ...(leadTriageSessionId ? { triageSessionId: leadTriageSessionId } : {}),
     } }, result: { claimed: true } };
   });
@@ -162,6 +175,8 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
       `[Task update ${index + 1}; later restrictions and rework instructions remain binding]\n${escapeXmlText(String(append.content || ''))}`)),
     '</original_task>',
     '<continuation_instructions>',
+    ...(reservation.routingReason === 'unpublished_checkpoint'
+      ? ['选回原宿主是因为宿主登记的断点未确认推送；先只读核对原 worktree，再决定是否复用。'] : []),
     leadTriageSessionId ? '内部自治分诊已改派同仓库健康节点。先检查已完成的 commit/PR/测试，只处理剩余缺口。'
       : buildTimeoutInterruptionLead(workOrder, previousNodes),
     '保留原仓库、DoD 和全部权限边界；不得扩大授权或绕过 L3 人类审批。不要重启宿主、申请新凭据或向外发送邮件/Teams。',
