@@ -140,21 +140,22 @@ const page = (workOrders, extra = {}) => ({
 test('decision retry opens its Super Master, preserves existing drafts and never auto-sends', async () => {
   const calls = [];
   const c = vm.createContext({
-    state: { activeSessionId: 'other', sessions: [
-      { sessionId: 'sm', isSuperMaster: true }, { sessionId: 'other' },
+    state: { activeSessionId: 'other', hosts: [], sessions: [
+      { sessionId: 'sm', isSuperMaster: true }, { sessionId: 'other', isSuperMaster: true },
     ] },
     els: { promptInput: { value: 'Unsent human draft', focus() { calls.push('focus'); } } },
     selectSession: async (id) => { calls.push(id); c.state.activeSessionId = id; c.els.promptInput.value = 'Existing SM draft'; },
     saveDraft: (id, value) => calls.push([id, value]),
     autoResizePrompt: () => calls.push('resize'),
     syncComposerActionButtons: () => calls.push('buttons'),
-    closeSuperMasterLedgerModal: () => calls.push('close'),
+    closeSuperMasterLedgerModal: ({ restoreFocus }) => calls.push(['close', restoreFocus]),
   });
-  load(c, 'prepareSuperMasterDecisionRetry');
+  load(c, 'getActiveSession', 'isRoomSession', 'isReadonlyWatchSession', 'isWritableSuperMasterSession',
+    'getCurrentSuperMasterSession', 'getSuperMasterDecisionTarget', 'selectSuperMasterDecisionChat', 'prepareSuperMasterDecisionRetry');
   await c.prepareSuperMasterDecisionRetry({ dispatchedBySuperMasterSessionId: 'sm' }, 'Safe continuation instruction');
   assert.equal(c.state.activeSessionId, 'sm');
   assert.equal(c.els.promptInput.value, 'Existing SM draft\n\nSafe continuation instruction');
-  assert.ok(calls.includes('close') && calls.includes('focus'));
+  assert.deepEqual(calls, [['close', false], 'sm', ['sm', c.els.promptInput.value], 'resize', 'buttons', 'focus']);
   c.state.sessions = [];
   await assert.rejects(() => c.prepareSuperMasterDecisionRetry({}, 'retry'), /Super Master/);
 });
@@ -558,6 +559,7 @@ test('post-cleanup refresh waits for a pre-POST load and then requests a fresh l
   let refresh, release;
   c.els.smLedgerList = {};
   c.prepareSuperMasterDecisionRetry = () => {};
+  c.submitSuperMasterDecisionRecheck = () => {};
   c.window = { DecisionInbox: class {
     constructor(options) { refresh = options.refresh; }
     render() {}
@@ -586,6 +588,7 @@ test('events during post-cleanup reconciliation cause one follow-up refresh afte
   c.setTimeout = (callback) => { timers.push(callback); return timers.length; };
   c.els.smLedgerList = {};
   c.prepareSuperMasterDecisionRetry = () => {};
+  c.submitSuperMasterDecisionRecheck = () => {};
   c.window = { DecisionInbox: class {
     constructor(options) { refresh = options.refresh; settle = options.onBulkSettled; this.bulkPending = true; }
     render() {}
