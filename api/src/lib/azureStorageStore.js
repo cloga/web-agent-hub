@@ -2180,7 +2180,10 @@ class AzureStorageStore {
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
-      ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
+      ...(message.compactMeta ? { compactMeta: {
+        runnerEpoch: message.compactMeta.runnerEpoch,
+        ...(typeof message.compactMeta.reason === 'string' ? { reason: message.compactMeta.reason.slice(0, 40) } : {}),
+      } } : {}),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),

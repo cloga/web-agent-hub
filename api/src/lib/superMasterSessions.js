@@ -98,7 +98,7 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
   return message;
 }
 
-async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { activeWorkOrders, pending = [] } = {}) {
+async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { reason, activeWorkOrders, pending = [] }) {
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
   activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
@@ -106,6 +106,10 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
+    runnerTransition: {
+      kind: session.hostId === target.hostId ? 'same_host_checkpoint' : 'cross_host_handover',
+      reason, hostId: target.hostId, runnerEpoch: epoch,
+    },
     ...(pending.length || session.checkpointRetiredWakes?.length ? { checkpointRetiredWakes: pending } : {}),
     lastCompactedMsgId: messages.at(-1)?.messageId || '',
     lastCompactedSeq: messages.at(-1)?.seq || 0,
@@ -159,7 +163,9 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
     || (session.queueDispatch?.inputOutboxId && `m_${session.queueDispatch.turnId}`);
   const history = inputMessageId ? messages.filter((m) => m.messageId !== inputMessageId) : messages;
   const transition = {
-    ...await runnerTransitionPatch(store, session, target, member, nodeMap, history),
+    ...await runnerTransitionPatch(store, session, target, member, nodeMap, history, {
+      reason: failedTurn ? 'dispatch_failover' : 'host_switch',
+    }),
     hostId: target.hostId, agentType: target.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
     workspaceId: '', workspaceTitle: '', workspacePath: '',
   };
@@ -703,6 +709,8 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
   if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
+  const reason = !automatic ? 'manual' : needsCheckpoint ? 'native_checkpoint_recovery'
+    : nativeContext ? 'hub_safety_ceiling' : 'legacy_pressure';
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
     if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
     const unsettledTurns = Object.values(latest.queueActiveTurns || {}).some((turn) => background || !turn?.cancelRequestedAt);
@@ -718,7 +726,9 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     }
     const wakes = await checkpointPendingWakes(store, latest, member, nodeMap);
     if (!wakes) return { abort: true };
-    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, { activeWorkOrders, pending: wakes });
+    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, {
+      reason, activeWorkOrders, pending: wakes,
+    });
     if (latest.superMasterLease.expiresAt <= Date.now()) return { abort: true };
     return { patch, result: wakes };
   });
@@ -730,8 +740,16 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     } };
   }
   await retireCheckpointWakes(store, session.hostId, pending);
-  const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
-  const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
+  const action = {
+    manual: '已手动原地压缩上下文',
+    native_checkpoint_recovery: '已原地重建原生上下文检查点',
+    hub_safety_ceiling: '已达 Hub 上下文安全上限，原地重建检查点',
+    legacy_pressure: '已按传统上下文压力阈值原地压缩',
+  }[reason];
+  const notice = `${action} · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
+  const message = await postSuperMasterNotice(store, updated, notice, {
+    compactMeta: { runnerEpoch: updated.runnerEpoch, reason },
+  });
   return { session: updated, message, status: 201, jsonBody: {
     session: updated, sessionId: session.sessionId, previousSession: session, compacted: true,
     runnerEpoch: updated.runnerEpoch, notice, message,
@@ -747,7 +765,7 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
     if (phase.base) return context;
     const regularArgs = { ...args, maxChars: budget - Buffer.byteLength(context) - 1 };
     const preview = buildSuperMasterHandoverContext(regularArgs);
-    const regular = preview.startsWith('<handover_context trust="untrusted_data" mode="warm_start">')
+    const regular = preview.startsWith('<handover_context trust="untrusted_data" mode="warm_start" ')
       ? buildSuperMasterHandoverContext({
         ...regularArgs, activeWorkOrders: activeWorkOrders ?? await loadSuperMasterActiveWorkOrders(store, member, nodeMap),
       })
