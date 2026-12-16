@@ -316,6 +316,13 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   const replay = await dispatch({ candidateHostIds: [...candidates].reverse() });
   assert.equal(replay.status, 200, JSON.stringify(replay.jsonBody));
   assert.equal(replay.jsonBody.workOrder.workOrderId, first.jsonBody.workOrder.workOrderId);
+  await store.upsertHost({
+    hostId: 'b-idle', activeTurnsCount: 0,
+    loadSummary: { cpuPct: 0, memoryPct: 10, diskFreePct: 5, sampledAtMs: now },
+  });
+  const underPressure = await dispatch({ candidateHostIds: candidates, independentTask: true, dispatchKey: 'disk-pressure' });
+  assert.equal(underPressure.status, 201, JSON.stringify(underPressure.jsonBody));
+  assert.deepEqual(underPressure.jsonBody.workOrder.targetHostIds, ['a-idle']);
   const explicit = await dispatch({ targetHostId: 'cordoned', dispatchKey: 'maintenance-target' });
   assert.equal(explicit.status, 201, JSON.stringify(explicit.jsonBody));
   assert.deepEqual(explicit.jsonBody.workOrder.targetHostIds, ['cordoned']);
@@ -965,11 +972,66 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
   assert.equal(final.jsonBody.agents.find((agent) => agent.hostId === 'legacy').controlPlane.canDispatchSelfHeal, true);
 });
 
+test('heartbeat tracks update lag until version convergence on both adapters', async (t) => {
+  const { store, cookie } = await createAskFixture(t, ['dsh-node', 'copilot-node']);
+  const started = Date.now();
+  const dayMs = 86_400_000;
+  t.mock.timers.enable({ apis: ['Date'], now: started });
+  const entries = [['dsh-node', 'dsh'], ['copilot-node', 'copilot-cli']];
+  const heartbeat = async (versionFor) => {
+    for (const [hostId, adapterType] of entries) {
+      const response = await handleHostHeartbeat(makeReq({
+        headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+        body: { adapterType, version: versionFor(adapterType), updateAvailableSince: '2000-01-01T00:00:00Z' },
+      }));
+      assert.equal(response.status, 200);
+    }
+  };
+  for (const [hostId, adapterType] of entries) {
+    await store.saveAgentNode({ ...await store.getAgentNode(hostId), adapterType });
+  }
+  const cards = async () => {
+    const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+    assert.equal(response.status, 200);
+    return response.jsonBody.agents.filter((agent) => entries.some(([id]) => agent.hostId === id));
+  };
+  await heartbeat(() => '0.1.0');
+  t.mock.timers.tick(dayMs - 1);
+  await heartbeat(() => '0.1.0');
+  for (const card of await cards()) {
+    assert.equal(card.updateAvailableSince, new Date(started).toISOString());
+    assert.equal(card.updateStale, false);
+  }
+  t.mock.timers.tick(1);
+  for (const card of await cards()) {
+    assert.equal(card.updateAvailable, true);
+    assert.equal(card.updateLagHours, 24);
+    assert.equal(card.updateStale, false);
+  }
+  t.mock.timers.tick(1);
+  for (const card of await cards()) {
+    assert.ok(card.updateLagHours > 24);
+    assert.equal(card.updateStale, true);
+  }
+  await heartbeat((type) => RECOMMENDED_ADAPTER_VERSIONS[type]);
+  for (const card of await cards()) {
+    assert.equal(card.updateAvailable, false);
+    assert.equal(card.updateAvailableSince, null);
+    assert.equal(card.updateLagHours, null);
+    assert.equal(card.updateStale, false);
+    assert.equal((await store.getHost(card.hostId)).updateAvailableSince, null);
+  }
+  t.mock.timers.tick(1);
+  await heartbeat(() => '0.1.0');
+  for (const card of await cards()) assert.equal(card.updateAvailableSince, new Date(started + dayMs + 2).toISOString());
+});
+
 test('host telemetry survives directory compaction without exposing private hosts or machine data', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['dsh-node', 'copilot-node', 'legacy', 'malformed', 'private-node']);
   const opaque = 'mg_' + 'ad'.repeat(16);
-  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
-  const fresh = { cpuPct: 0, memoryPct: 70, freshness: 'fresh' };
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', diskFreePct: null, diskFreeGb: null,
+    orphanWorktreesCount: null, freshness: 'unknown' };
+  const fresh = { cpuPct: 0, memoryPct: 70, diskFreePct: 4, diskFreeGb: 8, orphanWorktreesCount: 5, freshness: 'fresh' };
   const sentinels = ['private-machine-name', 'private-os-user', '/fixtures/private/machine-id', '00:11:22:33:44:55', 'private-token'];
   const heartbeat = (hostId, body) => handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
@@ -991,7 +1053,8 @@ test('host telemetry survives directory compaction without exposing private host
     const saved = await store.getHost(hostId);
     assert.equal(saved.machineGroupId, opaque);
     assert.equal(saved.queuedTurnsCount, queuedTurnsCount);
-    assert.deepEqual(Object.keys(saved.loadSummary).sort(), ['cpuPct', 'memoryPct', 'sampledAtMs']);
+    assert.deepEqual(Object.keys(saved.loadSummary).sort(),
+      ['cpuPct', 'diskFreeGb', 'diskFreePct', 'memoryPct', 'orphanWorktreesCount', 'sampledAtMs']);
   }
   const invalid = await heartbeat('malformed', {
     queuedTurnsCount: '0', machineGroupId: sentinels[2],
@@ -1008,6 +1071,7 @@ test('host telemetry survives directory compaction without exposing private host
       assert.equal(cards.get(id).machineGroupId, opaque);
       assert.equal(cards.get(id).queuedTurnsCount, queue);
       assert.deepEqual(cards.get(id).loadSummary, fresh);
+      assert.equal(cards.get(id).resourcePressure, 'disk_low');
     }
     for (const id of ['legacy', 'malformed']) {
       assert.equal(cards.get(id).machineGroupId, undefined);
@@ -1077,7 +1141,9 @@ test('directory projects a heartbeat committed while the directory is reading ho
   assert.equal(result.status, 200);
   const card = result.jsonBody.agents.find((agent) => agent.hostId === 'worker');
   assert.equal(card.queuedTurnsCount, 0);
-  assert.deepEqual(card.loadSummary, { cpuPct: 0, memoryPct: 70, freshness: 'fresh' });
+  assert.deepEqual(card.loadSummary, {
+    cpuPct: 0, memoryPct: 70, diskFreePct: null, diskFreeGb: null, orphanWorktreesCount: null, freshness: 'fresh',
+  });
 });
 
 test('supervisor telemetry survives heartbeat and directory allowlists without leaking paths or coercing legacy values', async (t) => {

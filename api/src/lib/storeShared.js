@@ -91,6 +91,12 @@ function nextHostCordon(host, cordoned, reason, nowMs) {
   };
 }
 
+function updateHostLag(record, previous, isUpdateAvailable) {
+  if (!isUpdateAvailable) return;
+  record.updateAvailableSince = isUpdateAvailable(record)
+    ? previous.updateAvailableSince || record.lastSeenAt : null;
+}
+
 function sanitizeHostCapabilities(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const { unifiedPremerge, unifiedPremergeContractVersion } = raw;
@@ -1181,7 +1187,7 @@ function observeCommittedOperations(Store, { skipMutateSuperMasterRun = false } 
 module.exports = {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   wakeCheckpointGuard, invalidateWakeCheckpoint, pendingLeaseCompare,
-  omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, sanitizeHostCapabilities, sanitizeHostProbes,
+  omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities, sanitizeHostProbes,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
   messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,

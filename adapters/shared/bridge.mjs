@@ -270,7 +270,10 @@ export class WebAgentHubBridge {
     this.fetchImpl = fetchImpl;
     this.WebSocketImpl = WebSocketImpl;
     this.logger = logger;
-    this.hostTelemetry = createHostTelemetry({ hubUrl: this.hubUrl, logger });
+    this.hostTelemetry = createHostTelemetry({
+      hubUrl: this.hubUrl, logger, workspaceBase: this.workspacesBaseRoot,
+      workspaces: Object.values(this.workspacesMap), managedRoot: this.managedReposRoot,
+    });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
