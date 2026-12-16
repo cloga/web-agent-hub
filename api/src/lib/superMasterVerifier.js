@@ -1537,7 +1537,7 @@ function mergeRequestId(order, pr) {
   return `merge_${crypto.createHash('sha256').update(JSON.stringify(binding)).digest('hex').slice(0, 32)}`;
 }
 
-function currentIsolatedPass(order, headSha) {
+function currentIsolatedPass(order, headSha, { requireBase = true } = {}) {
   const review = order.verificationHistory?.at(-1);
   const precheck = order.verificationPrecheck;
   const base = precheck?.reviewBase;
@@ -1545,6 +1545,7 @@ function currentIsolatedPass(order, headSha) {
   if (!review || review.isolatedVerifier !== true || review.verdict !== 'verified' || review.stage1ShortCircuit === true
     || !order.verificationRunId || review.verificationRunId !== order.verificationRunId
     || review.reviewedSha !== (sync?.originalReviewedHeadSha || headSha) || (sync && sync.headSha !== headSha)) return null;
+  if (!requireBase && !sync) return review;
   if (base?.tier1BaseDriftReused === true) {
     return base.fileOverlap === false && samePrScope(review.reviewedBase, base)
       && review.reviewedBase.sha === base.originalReviewedBaseSha ? review : null;
@@ -1567,9 +1568,12 @@ function hasCurrentMergeBinding(order) {
     || merge.approvedHeadSha || order.verificationStatus === 'escalated';
   if (needsApproval && (merge.approvedHeadSha !== pr.headSha || order.approvedHeadSha !== pr.headSha
     || !(Date.parse(order.humanApprovedAt) <= Date.parse(merge.dispatchedAt)))) return false;
-  const review = currentIsolatedPass(order, pr.headSha);
+  const legacyReceipt = !merge.verificationRunId && !merge.deliveryKey;
+  const review = currentIsolatedPass(order, pr.headSha, {
+    requireBase: !legacyReceipt || Boolean(merge.expectedBaseRef || order.verificationPrecheck.reviewBase),
+  });
   if (!review || !(Date.parse(review.at) <= Date.parse(merge.dispatchedAt))) return false;
-  if (merge.verificationRunId || merge.deliveryKey) {
+  if (!legacyReceipt) {
     return merge.verificationRunId === order.verificationRunId && merge.deliveryKey === order.verificationPrecheck.deliveryKey
       && merge.requestId === mergeRequestId(order, pr);
   }
