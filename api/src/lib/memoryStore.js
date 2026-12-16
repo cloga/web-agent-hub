@@ -8,6 +8,7 @@ const { sanitizeGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
+const { projectDeliveryBoardOrder } = require('./deliveryBoardProjection');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
@@ -615,16 +616,23 @@ class MemoryStore {
       .slice(0, includeAll ? undefined : Math.max(1, Math.min(200, Number(limit) || 50)));
   }
 
-  async getWorkOrderLedgerSources(roomIds) {
+  async getWorkOrderLedgerSources(roomIds, { tableOnly = false } = {}) {
     const revision = this.getLedgerRevision();
     return {
       revision,
-      load: () => Promise.all(roomIds.map((id) => this.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))),
+      load: () => tableOnly
+        ? (revision === this.getLedgerRevision() ? roomIds.map((id) =>
+          Array.from(this.workOrders.get(id)?.values() || [], projectDeliveryBoardOrder)) : null)
+        : Promise.all(roomIds.map((id) => this.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))),
     };
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
     return issueLinks.getMemoryLink(this.workOrderIssueLinks, repo, roomId, workOrderId);
+  }
+
+  async listPublishedWorkOrderIssueLinks(repo) {
+    return issueLinks.listPublishedMemoryLinks(this.workOrderIssueLinks, repo);
   }
 
   listWorkOrderIssueLinks(issue) {

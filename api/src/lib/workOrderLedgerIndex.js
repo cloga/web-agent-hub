@@ -75,6 +75,7 @@ class WorkOrderLedgerIndex {
     for (let attempt = 0; attempt < 16; attempt++) {
       const head = await getRow(this.table, partitionKey, HEAD);
       if (head) return head;
+      if (!this.blobs) return { partitionKey, generation: '', revision: 0, fingerprint: '0' };
       try {
         await this.table.createEntity(newHead(partitionKey));
       } catch (error) {
@@ -126,10 +127,10 @@ class WorkOrderLedgerIndex {
 
   async load(roomId, head) {
     const cached = this.rooms.get(roomId);
-    if (cached?.generation === head.generation && cached.revision === head.revision) return cached;
-    const blob = this.blobs.getBlockBlobClient(`ledger-checkpoints/v1/${roomId}/${head.generation}.json.gz`);
+    if (head.generation && cached?.generation === head.generation && cached.revision === head.revision) return cached;
+    const blob = this.blobs?.getBlockBlobClient(`ledger-checkpoints/v1/${roomId}/${head.generation}.json.gz`);
     const baseline = cached?.generation === head.generation && cached.revision <= head.revision
-      ? cached : await this._loadCheckpoint(blob, head);
+      ? cached : blob && await this._loadCheckpoint(blob, head);
     const entry = {
       generation: head.generation, revision: head.revision, records: new Map(baseline?.records),
       checkpointRevision: baseline?.checkpointRevision, fingerprint: baseline?.fingerprint ?? 0n,
@@ -159,16 +160,18 @@ class WorkOrderLedgerIndex {
       }
       if (entry.fingerprint.toString(16) !== head.fingerprint) throw new Error('Ledger source revision does not match canonical work orders.');
     }
-    if (rebuilt || head.revision - baseline.checkpointRevision >= CHECKPOINT_INTERVAL) {
+    if (blob && (rebuilt || head.revision - baseline.checkpointRevision >= CHECKPOINT_INTERVAL)) {
       await blob.uploadData(await compress(JSON.stringify({
         generation: head.generation, revision: head.revision, records: [...entry.records],
         fingerprint: entry.fingerprint.toString(16),
       })), { blobHTTPHeaders: { blobContentType: 'application/gzip' } });
       entry.checkpointRevision = head.revision;
     }
-    this.rooms.delete(roomId);
-    this.rooms.set(roomId, entry);
-    if (this.rooms.size > MAX_ROOM_ENTRIES) this.rooms.delete(this.rooms.keys().next().value);
+    if (head.generation) {
+      this.rooms.delete(roomId);
+      this.rooms.set(roomId, entry);
+      if (this.rooms.size > MAX_ROOM_ENTRIES) this.rooms.delete(this.rooms.keys().next().value);
+    }
     return entry;
   }
 
@@ -195,11 +198,11 @@ class WorkOrderLedgerIndex {
   async _merge(entry, rows) {
     const decoded = await this.decodeRows(rows);
     for (let i = 0; i < rows.length; i++) {
-      const { prompt, ...order } = decoded[i];
+      const { prompt, ...order } = decoded[i] || {};
       const { rowKey, ledgerGeneration, ledgerRevision } = rows[i];
       const revision = ledgerGeneration === entry.generation ? ledgerRevision : 0;
       entry.fingerprint ^= fingerprint(rowKey, entry.records.get(rowKey)?.[0]) ^ fingerprint(rowKey, revision);
-      entry.records.set(rowKey, [revision, order]);
+      entry.records.set(rowKey, [revision, decoded[i] ? order : null]);
     }
   }
 }

@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
+const { tableRows } = require('./tablePagination');
 
 const MAX_PRS_PER_ORDER = 4;
 const MAX_PATROL_LINKS = 8;
@@ -31,6 +32,17 @@ async function readEntity(table, partitionKey, rowKey, signal) {
 
 async function getAzureLink(table, repo, roomId, workOrderId) {
   return publishedLink(await readEntity(table, partition(repo), orderKey(roomId, workOrderId)));
+}
+
+async function listPublishedAzureLinks(table, repo) {
+  const links = [];
+  for await (const row of tableRows(table, partition(repo), { ge: 'order_', lt: 'order_~' }, {
+    pageSize: 100, select: ['payloadJson'],
+  })) {
+    const link = publishedLink(row);
+    if (link) links.push(link);
+  }
+  return links;
 }
 
 async function* listAzureLinks(table, { repo, number }, { signal, strict = false } = {}) {
@@ -145,6 +157,11 @@ function getMemoryLink(partitions, repo, roomId, workOrderId) {
   return link ? structuredClone(link) : null;
 }
 
+function listPublishedMemoryLinks(partitions, repo) {
+  return [...(partitions.get(repo) || [])].flatMap(([key, link]) =>
+    key.startsWith('order_') ? [structuredClone(link)] : []);
+}
+
 function* listMemoryLinks(partitions, { repo, number }) {
   const rows = partitions.get(repo);
   for (const key of rows?.get(issuePrefix(number)) || []) yield structuredClone(rows.get(key));
@@ -169,5 +186,6 @@ async function saveMemoryLink(partitions, input, authorize) {
 
 module.exports = {
   MAX_PRS_PER_ORDER, MAX_PATROL_LINKS, getAzureLink, listAzureLinks, saveAzureLink, getMemoryLink, listMemoryLinks, saveMemoryLink,
+  listPublishedAzureLinks, listPublishedMemoryLinks,
   nextAzurePatrolIssue, nextMemoryPatrolIssue, getAzurePatrolCheckpoint, saveAzurePatrolCheckpoint,
 };
