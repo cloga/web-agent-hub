@@ -2030,7 +2030,7 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const interactiveWrap = ctx.interactiveWrap;
-    const hasUserInputHandler = !isAsk && !isNoTools && typeof ctx.onQuestion === 'function';
+    const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,

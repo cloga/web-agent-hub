@@ -860,6 +860,28 @@ test('healthy non-SSH workspaces reuse the shared TTL cache for repo metadata', 
   assert.notEqual((await inspectGitWorkspace(dir, { timeoutMs: 0, cacheTtlMs: 0 })).repo, first.repo);
 });
 
+test('turn Git identity is cached for SSH repos without using or replacing push readiness', async (t) => {
+  const dir = temporary(t);
+  const git = resolveGitExecutable();
+  const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
+  run('init', '-b', 'main');
+  run('remote', 'add', 'origin', 'git@github.com:example-owner/project.git');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const opts = { timeoutMs: 0, probeSsh: async () => assert.fail('Unexpected SSH authentication probe') };
+  const identity = await inspectGitWorkspace(dir, { ...opts, identityOnly: true });
+  assert.deepEqual(identity, { repo: 'example-owner/project', remoteHost: 'github.com' });
+  run('remote', 'set-url', 'origin', 'https://gitlab.com/example/new.git');
+  t.mock.timers.tick(59_999);
+  assert.deepEqual(await inspectGitWorkspace(dir, { ...opts, identityOnly: true }), identity);
+  const readiness = await inspectGitWorkspace(dir, opts);
+  assert.equal(readiness.repo, 'gitlab.com/example/new');
+  assert.equal(readiness.canGitPush, true);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await inspectGitWorkspace(dir, { ...opts, identityOnly: true }), {
+    repo: readiness.repo, remoteHost: 'gitlab.com',
+  });
+});
+
 test('a previously verified SSH workspace rechecks its effective push target before reporting readiness', { timeout: 120000 }, async (t) => {
   const dir = temporary(t);
   const git = resolveGitExecutable();

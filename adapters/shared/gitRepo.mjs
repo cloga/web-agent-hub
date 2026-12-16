@@ -199,6 +199,8 @@ export function clearGitInspectCache(dirPath = '') {
     const key = path.resolve(dirPath);
     gitInspectCache.delete(key);
     gitInspectInflight.delete(key);
+    gitInspectCache.delete(`${key}\0identity`);
+    gitInspectInflight.delete(`${key}\0identity`);
   } catch {
     // ignore
   }
@@ -463,10 +465,12 @@ async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
 /**
  * Strictly read-only inspection of a local directory's Git metadata.
  * Never runs fetch, pull, checkout, or any mutating command.
+ * identityOnly returns only repo/remoteHost, without checking push readiness.
  */
 export async function inspectGitWorkspace(dirPath, {
   timeoutMs = 2000,
   cacheTtlMs = 60000,
+  identityOnly = false,
   execFileSyncImpl = execFileSync,
   probeSsh = execFileSyncImpl === execFileSync ? probeGitHubSshIdentity : async () => '',
   env = process.env,
@@ -483,19 +487,21 @@ export async function inspectGitWorkspace(dirPath, {
   }
 
   const useSharedCache = execFileSyncImpl === execFileSync && env === process.env && cacheTtlMs > 0;
+  const cacheKey = identityOnly ? `${resolved}\0identity` : resolved;
   const now = Date.now();
-  const cached = gitInspectCache.get(resolved);
-  if (useSharedCache && cached && cached.value?.pushTransport !== 'ssh' && (!cached.value || cached.value.canGitPush)
+  const cached = gitInspectCache.get(cacheKey);
+  if (useSharedCache && cached
+    && (identityOnly || (!cached.value || (cached.value.canGitPush && cached.value.pushTransport !== 'ssh')))
     && (now - cached.ts) < cacheTtlMs) {
     return cached.value;
   }
-  if (useSharedCache && gitInspectInflight.has(resolved)) {
-    return gitInspectInflight.get(resolved);
+  if (useSharedCache && gitInspectInflight.has(cacheKey)) {
+    return gitInspectInflight.get(cacheKey);
   }
 
   const storeCache = (val) => {
-    if (useSharedCache && gitInspectInflight.get(resolved) === inspectTask) {
-      gitInspectCache.set(resolved, { ts: Date.now(), value: val });
+    if (useSharedCache && gitInspectInflight.get(cacheKey) === inspectTask) {
+      gitInspectCache.set(cacheKey, { ts: Date.now(), value: val });
       if (gitInspectCache.size > 200) {
         const firstKey = gitInspectCache.keys().next().value;
         if (firstKey !== undefined) gitInspectCache.delete(firstKey);
@@ -534,8 +540,8 @@ export async function inspectGitWorkspace(dirPath, {
       return '';
     };
 
-    const [remoteUrl, fullBranch, commit, dirty, proxyRewrite] = await Promise.all([
-      resolveRemote(),
+    const remotePromise = resolveRemote();
+    const statePromise = identityOnly ? null : Promise.all([
       runGitInspection(execFileSyncImpl, resolved, ['symbolic-ref', '--quiet', 'HEAD'], timeoutMs)
         .then((ref) => ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : '')
         .catch((err) => err?.code === 1 && !err.signal && !err.killed ? 'HEAD' : ''),
@@ -547,7 +553,7 @@ export async function inspectGitWorkspace(dirPath, {
         .catch(() => false),
       detectProxyInsteadOf(execFileSyncImpl, resolved, timeoutMs),
     ]);
-    const branch = fullBranch.slice(0, 80);
+    const [remoteUrl, state] = await Promise.all([remotePromise, statePromise]);
 
     let repo = '';
     let remoteHost = '';
@@ -566,6 +572,13 @@ export async function inspectGitWorkspace(dirPath, {
       }
     }
 
+    if (identityOnly) {
+      if (!remoteUrl) return null;
+      return storeCache({ ...(repo ? { repo } : {}), ...(remoteHost ? { remoteHost } : {}) });
+    }
+
+    const [fullBranch, commit, dirty, proxyRewrite] = state;
+    const branch = fullBranch.slice(0, 80);
     if (!repo && !branch && !commit) {
       return storeCache(null);
     }
@@ -666,12 +679,12 @@ export async function inspectGitWorkspace(dirPath, {
   })();
 
   if (!useSharedCache) return inspectTask;
-  gitInspectInflight.set(resolved, inspectTask);
+  gitInspectInflight.set(cacheKey, inspectTask);
   try {
     return await inspectTask;
   } finally {
-    if (gitInspectInflight.get(resolved) === inspectTask) {
-      gitInspectInflight.delete(resolved);
+    if (gitInspectInflight.get(cacheKey) === inspectTask) {
+      gitInspectInflight.delete(cacheKey);
     }
   }
 }
