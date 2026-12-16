@@ -5,6 +5,7 @@ const test = require('node:test');
 const Module = require('node:module');
 const { AzureStorageStore } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { ROUTED_FOLLOWUP_ROLE } = require('../src/lib/protocol');
 const { buildAgentDashboard: build } = require('../src/lib/agentDashboard');
 const buildAgentDashboard = (store, member, now) => build(store, member, () => false, () => now);
 
@@ -74,6 +75,8 @@ test('applies node, room, work-order and session ACL before projecting roles and
       room('foreign-room', ['worker'], 'someone-else'),
       { sessionId: 'foreign-exec', memberId: 'someone-else', hostId: 'worker' },
       { sessionId: 'review-session', memberId: member.memberId, hostId: 'reviewer' },
+      { sessionId: 'routed-run', memberId: member.memberId, hostId: 'worker', isSuperMaster: true,
+        sessionRole: ROUTED_FOLLOWUP_ROLE },
     ],
     listWorkOrders: async (id, _, opts) => {
       seen.push(id);
