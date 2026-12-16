@@ -1117,6 +1117,7 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             const details = [...messages.querySelectorAll('details')];
             check(details.length === 4, 'All disclosure types must be exercised in each chat mode');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
+            const collabKey = messages.querySelector('.sm-collab-card').dataset.collapseKey;
             for (const el of details) el.open = true;
             // Force replacement before the asynchronous native toggle has fired.
             ctx.content += ' changed';
@@ -1124,12 +1125,14 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             verification.superMasterVerificationMeta.deliverySummary += ' changed';
             renderMessages();
             check([...messages.querySelectorAll('details')].every((el) => el.open), 'Immediate rebuild must capture open intent');
+            check(messages.querySelector('.sm-collab-card').dataset.collapseKey === collabKey,
+              'Rebuilding a collaboration card must preserve its disclosure key');
             check(messages.querySelector('.sm-reply-card.is-expanded'), 'Restored reply must restore its expanded class');
             const lateRun = { ...run, checkedCount: run.checkedCount + 1, status: 'completed' };
             const emitRun = () => handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: lateRun } });
             emitRun();
             const runRow = messages.querySelector('.sm-collab-row');
-            check(runRow.dataset.renderKey && runRow.querySelector('details').dataset.collapseKey,
+            check(runRow.dataset.renderKey && runRow.querySelector('details').dataset.collapseKey === collabKey,
               'Late receipts must retain reconciliation and disclosure keys');
             check(runRow.querySelector('details').open, 'Late receipts must preserve expanded state');
             emitRun();

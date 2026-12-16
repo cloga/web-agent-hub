@@ -2,17 +2,31 @@ import assert from 'node:assert/strict';
 
 let nativeReplayQueueVersion = 0;
 
-export async function verifySuperMasterCollaboration(evaluate, viewport, { capture, pressEnter }) {
+export async function verifySuperMasterCollaboration(evaluate, viewport, { capture, pressEnter, tapSummary, setTimezone }) {
+  await setTimezone('Asia/Shanghai');
   const saved = await evaluate(`(() => {
-    const { state, renderMessages } = layoutFixture;
+    const { state, smPanelState, renderMessages, setSuperMasterTestHooks } = layoutFixture;
     window.collaborationFixtureState = {
-      sessions: state.sessions, activeSessionId: state.activeSessionId, messages: state.messages,
+      sessions: state.sessions, activeSessionId: state.activeSessionId, messages: state.messages, roomWorkOrders: state.roomWorkOrders,
       autoScrollPinned: state.autoScrollPinned, messagePaging: state.messagePaging,
+      expandedMessageDetails: state.expandedMessageDetails,
     };
+    window.collaborationFixtureLedger = {
+      activeWorkOrders: smPanelState.activeWorkOrders, delegatedWorkOrders: smPanelState.delegatedWorkOrders,
+      pendingVerifications: smPanelState.pendingVerifications, ledgerFilter: smPanelState.ledgerFilter,
+      error: smPanelState.error, loadPromise: smPanelState.loadPromise,
+    };
+    window.collaborationFixtureRequests = 0;
+    window.restoreCollaborationFixture = setSuperMasterTestHooks({ api: async () => {
+      window.collaborationFixtureRequests++;
+      throw new Error('Collaboration rendering must not request anything');
+    } });
     const sessionId = 'sm-collaboration-probe';
     const batch = (runId, status, result) => ({ role: 'system', sessionId, turnId: 'turn',
-      messageId: 'smrun_' + runId, superMasterRun: { runId, status, results: [{ hostId: 'same-node', ...result }] } });
-    const first = batch('first', 'partial', { status: 'timeout', error: 'Deadline expired', checkedAt: '2026-01-01T00:00:00Z' });
+      messageId: 'smrun_' + runId, superMasterRun: { runId, status, createdAt: '2026-01-01T00:00:00Z',
+        results: [{ hostId: 'same-node', ...result }] } });
+    const first = batch('first', 'partial', { status: 'timeout', error: 'Super Master overall query deadline exceeded.',
+      checkedAt: '2026-01-01T00:01:00Z' });
     first.seq = 3;
     first.superMasterRun.unavailableSources = first.superMasterRun.results;
     delete first.superMasterRun.results;
@@ -20,9 +34,15 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       checkedAt: '2026-01-01T00:00:00Z' });
     second.seq = 4;
     second.superMasterRun.relatedWorkOrders = [{ roomId: 'group', targetSessionId: 'execution' }];
+    first.superMasterRun.relatedWorkOrders = second.superMasterRun.relatedWorkOrders;
+    const linked = { workOrderId: 'linked', roomId: 'group', targetSessionId: 'execution', title: 'Linked task',
+      status: 'completed', verificationStatus: 'pending_verification', bucket: 'in_flight' };
+    smPanelState.activeWorkOrders = [linked, { ...linked, workOrderId: 'other', targetSessionId: 'unrelated' }];
+    state.roomWorkOrders = new Map();
     state.sessions = [{ sessionId, hostId: 'host-0', isSuperMaster: true }];
     state.activeSessionId = sessionId;
     state.autoScrollPinned = false;
+    state.expandedMessageDetails = new Map();
     state.messagePaging = { hasMore: false, viewingOlder: false };
     state.messages = [first, second];
     renderMessages();
@@ -30,6 +50,27 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
   })()`);
   assert.equal(saved, viewport);
   try {
+    const initial = await evaluate(`(() => {
+      const card = document.querySelector('.sm-collab-card');
+      return { summaries: document.querySelectorAll('.sm-collab-summary').length, open: card.open,
+        legacyErrors: card.textContent.split('Super Master overall query deadline exceeded.').length - 1,
+        timeoutReasons: card.querySelectorAll('.sm-source-empty.is-err').length,
+        unknown: card.textContent.includes('执行状态未知'),
+        offline: card.textContent.includes('离线'),
+        linked: [...card.querySelectorAll('[data-collab-work-order]')].map((el) => el.dataset.collabWorkOrder),
+        localTimes: card.querySelector('.sm-collab-batch-label').textContent.includes('08:00')
+          && card.querySelector('.sm-source-time').textContent.includes('08:01') };
+    })()`);
+    console.log(`[collaboration ${viewport}px] ${JSON.stringify(initial)}`);
+    assert.deepEqual(initial, { summaries: 1, open: true, legacyErrors: 0, timeoutReasons: 1,
+      unknown: true, offline: false, linked: ['linked'], localTimes: true });
+    assert.equal(await evaluate(`(() => {
+      const card = document.querySelector('.sm-collab-card');
+      return card.textContent.includes('执行：已完成') && card.textContent.includes('验收：待验收')
+        && card.querySelectorAll('.sm-jump-btn[data-session-target="execution"]').length === 1;
+    })()`), true);
+    await evaluate(`document.querySelector('.sm-collab-summary').focus()`);
+    await pressEnter();
     const collapsed = await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');
       const summary = card.querySelector('summary');
@@ -41,20 +82,21 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         arrow: css.borderLeftWidth === '6px' && css.transform === 'none',
         fits: card.scrollWidth <= card.clientWidth + 1 };
     })()`);
-    assert.deepEqual(collapsed, { cards: 1, open: false, stats: ['协作核查', '2 批', '1 返回', '1 未返回'],
+    assert.deepEqual(collapsed, { cards: 1, open: false, stats: ['协作记录', '2 批', '1 回执', '1 未回执'],
       warning: true, nowrap: true, arrow: true, fits: true });
     await capture(`collaboration-${viewport}-collapsed`);
     await evaluate(`document.querySelector('.sm-collab-summary').focus()`);
-    await pressEnter();
+    if (viewport <= 390) await tapSummary();
+    else await pressEnter();
     const expanded = await evaluate(`(() => {
       const card = document.querySelector('.sm-collab-card');
       return { open: card.open, arrow: getComputedStyle(card.querySelector('summary'), '::before').transform !== 'none',
         fits: card.scrollWidth <= card.clientWidth + 1,
         batches: card.querySelectorAll('.sm-collab-body').length,
-        timeout: card.querySelector('.sm-warn-box')?.textContent.includes('Deadline expired'),
+        timeout: card.querySelector('.sm-source-empty')?.textContent.includes('等待查询回执已超时'),
         answer: card.querySelector('.sm-source-quote')?.textContent.includes('Second batch reply'),
         counts: card.querySelector('.sm-collab-counts').textContent,
-        jumps: card.querySelectorAll('.sm-jump-btn').length };
+        jumps: card.querySelectorAll('.sm-jump-btn[data-session-target]').length };
     })()`);
     assert.deepEqual(expanded, { open: true, arrow: true, fits: true, batches: 2, timeout: true, answer: true,
       counts: '2 次来源核查 · 1 个已识别独立来源', jumps: 2 });
@@ -64,12 +106,12 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       const { state, handleHubEvent } = app;
       const card = document.querySelector('.sm-collab-card');
       const summary = card.querySelector('summary');
-      const link = card.querySelector('.sm-jump-btn');
+      const link = card.querySelector('[data-run-id="second"] a[href]');
       const secondBatch = card.querySelectorAll('.sm-collab-body')[1];
       const [first, second] = state.messages;
       const history = structuredClone(state.messages);
       const run = { ...first.superMasterRun, status: 'completed', unavailableSources: [],
-        results: [{ hostId: 'same-node', status: 'ok', answer: 'Late reply', checkedAt: '2026-01-01T00:00:30Z' }] };
+        results: [{ hostId: 'same-node', status: 'ok', answer: 'Late reply', checkedAt: '2026-01-01T00:01:30Z' }] };
       const emit = (run) => handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: { run } });
       link.focus();
       emit(run); emit(run); emit(first.superMasterRun);
@@ -108,22 +150,24 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
           sameBatch: currentSecondBatch === card.querySelector('[data-run-id="second"]'),
           anchored: before < 0 && before >= -6 && Math.abs(summaryOffset() - before) <= 1,
           fresh: card.textContent.includes('Late reply'), messages: state.messages.length - tail.length };
-        const lastLink = card.querySelector('[data-run-id="second"] .sm-jump-btn');
+        const lastLink = card.querySelector('[data-run-id="second"] a[href]');
         lastLink.focus();
         state.messagePaging.viewingOlder = false;
         handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId, payload: { messages: [
           ...state.messages, { messageId: 'barrier', seq: 3.5, role: 'assistant', turnId: 'turn', content: 'Between batches' },
         ] } });
         const split = document.querySelectorAll('.sm-collab-card');
+        const keys = [...split].map((details) => details.dataset.collapseKey);
+        if (!keys.every(Boolean) || new Set(keys).size !== keys.length) throw new Error('Split cards must have distinct disclosure keys');
         const splitFocus = split.length === 2 && split[1].open
-          && document.activeElement === split[1].querySelector('.sm-jump-btn');
-        split[0].open = false;
+          && document.activeElement === split[1].querySelector('a[href]');
+        if (split[0].open) split[0].querySelector('summary').click();
         split[1].querySelector('summary').focus();
         state.messages = state.messages.filter((message) => message.messageId !== 'barrier');
         app.renderMessages();
         const merged = document.querySelector('.sm-collab-card');
         return { late: Boolean(late), answerFocus, page, split: splitFocus,
-          merged: merged === card && merged.open && document.activeElement === summary };
+          merged: merged === card && merged.dataset.collapseKey === keys[0] && merged.open && document.activeElement === summary };
       } finally {
         restore();
       }
@@ -135,12 +179,179 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       card.querySelector('summary').click();
       return card.open;
     })()`), false);
+    assert.equal(await evaluate(`(() => {
+      const { state, smPanelState, renderMessages, buildSuperMasterRunCard, handleHubEvent } = layoutFixture;
+      const success = { runId: 'success', status: 'completed', results: [{ status: 'ok', answer: 'Returned' }] };
+      const empty = { status: 'completed', checkedCount: 0, okCount: 0, results: [] };
+      const statuses = buildSuperMasterRunCard([{ status: 'partial', results: [
+        { status: 'failed', error: 'Super Master synchronous wait deadline exceeded.' },
+        { status: 'failed', failureReason: 'timeout' },
+        { status: 'offline' }, { status: 'forbidden' }, { status: 'mcp_unavailable' }, { status: 'failed' },
+        { status: 'timeout', executionState: 'confirmed_stopped', stages: { reply: 'storage_deadline' } },
+        { status: 'pending', executionState: 'still_running' },
+      ] }]).textContent;
+      if (buildSuperMasterRunCard([success]).firstElementChild.open) throw new Error('Successful run should start collapsed');
+      if (buildSuperMasterRunCard([empty]).textContent.includes('全部已回执')) throw new Error('Empty run must not claim success');
+      if (!/离线/.test(statuses) || !/无权限/.test(statuses) || !/MCP 不可用/.test(statuses) || !/执行失败/.test(statuses)
+          || (statuses.match(/等待查询回执已超时/g) || []).length !== 3 || /deadline exceeded|storage_deadline/.test(statuses)
+          || !statuses.includes('执行状态：已确认停止') || !statuses.includes('执行状态：已报告启动，未确认停止')) {
+        throw new Error('Failure types must be distinct and legacy and structured deadline reasons localized once each');
+      }
+      const [first, second] = state.messages.filter((msg) => msg.superMasterRun).slice(-2);
+      const pending = { runId: 'pending', status: 'running', results: [{ status: 'pending', hostId: 'same-node' }],
+        relatedWorkOrders: [{ roomId: 'different-room', targetSessionId: 'execution' }] };
+      state.messages = [{ ...first, superMasterRun: success }, { ...second, turnId: 'next-turn', superMasterRun: pending }];
+      renderMessages();
+      const pendingCard = document.querySelectorAll('.sm-collab-card')[1];
+      if (pendingCard.open) throw new Error('Pending run should start collapsed');
+      const emitTimeout = (checkedAt) => handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId,
+        payload: { run: { ...pending, status: 'partial', results: [{ status: 'timeout', hostId: 'same-node', checkedAt }] } } });
+      emitTimeout('2026-01-01T00:01:00Z');
+      if (!pendingCard.open) throw new Error('A new exception should open automatically');
+      pendingCard.querySelector('summary').click();
+      emitTimeout('2026-01-01T00:02:00Z');
+      if (pendingCard.open) throw new Error('An update should respect manual collapse');
+      const orders = smPanelState.activeWorkOrders;
+      smPanelState.activeWorkOrders = [...orders, { ...orders[0], workOrderId: 'ambiguous' }];
+      try {
+        const ambiguous = buildSuperMasterRunCard([{ ...success, relatedWorkOrders: [
+          { roomId: 'group', targetSessionId: 'execution' }, { roomId: 'group' },
+        ] }]);
+        if (ambiguous.querySelector('[data-collab-work-order]')) throw new Error('Ambiguous or partial keys must not link');
+      } finally {
+        smPanelState.activeWorkOrders = orders;
+      }
+      return !document.querySelector('[data-collab-work-order]') && document.querySelectorAll('.sm-collab-card').length === 2
+        && window.collaborationFixtureRequests === 0;
+    })()`), true);
+    const rework = await evaluate(`(() => {
+      const { state, smPanelState, buildSuperMasterRunCard } = layoutFixture;
+      const timedOut = [
+        ['confirmed_stopped', '执行状态：已确认停止'],
+        ['still_running', '执行状态：已报告启动，未确认停止'],
+        ['unknown', '执行状态未知'],
+      ].map(([executionState, expected]) => {
+        const card = buildSuperMasterRunCard([{ requiredMcp: 'synthetic-service', status: 'partial',
+          results: [{ status: 'timeout', executionState, error: 'Super Master overall query deadline exceeded.' }] }]);
+        const diagnosis = card.querySelector('.sm-source-diagnosis').textContent;
+        return diagnosis.split('等待查询回执已超时。').length === 2 && !/停止|deadline|离线/.test(diagnosis)
+          && diagnosis.includes('不会改动宿主或重新发送消息') && card.textContent.includes(expected);
+      });
+      const [linked, unrelated] = smPanelState.activeWorkOrders;
+      const sessions = state.sessions;
+      const roomOrders = state.roomWorkOrders;
+      const secondary = { sessionId: 'secondary', workOrderId: linked.workOrderId, workOrderRoomId: linked.roomId };
+      const resolve = (targetSessionId) => Array.from(buildSuperMasterRunCard([{ status: 'partial',
+        relatedWorkOrders: [{ roomId: linked.roomId, targetSessionId }],
+      }]).querySelectorAll('[data-collab-work-order]'), (button) => button.dataset.collabWorkOrder);
+      try {
+        state.sessions = [...sessions, secondary, { ...secondary, sessionId: 'wrong-room', workOrderRoomId: 'another-room' },
+          { sessionId: 'verifier', targetWorkOrderId: linked.workOrderId, targetWorkOrderRoomId: linked.roomId },
+          { ...secondary, sessionId: 'recovered-session', workOrderId: 'recovered' }];
+        const cachedSession = resolve('secondary');
+        state.roomWorkOrders = new Map([[linked.roomId, [
+          { ...linked, nodes: { node: { execSessionId: 'room-only' } } },
+          { ...linked, workOrderId: 'recovered', targetSessionId: 'recovered-session', recoveredFromSession: true },
+        ]]]);
+        const roomNode = resolve('room-only');
+        const duplicateSnapshot = resolve(linked.targetSessionId);
+        const untrusted = ['wrong-room', 'verifier', 'recovered-session'].flatMap(resolve);
+        smPanelState.activeWorkOrders = [linked, { ...unrelated, targetSessionId: 'secondary' }];
+        return { timedOut, cachedSession, roomNode, duplicateSnapshot, untrusted, conflictingEvidence: resolve('secondary') };
+      } finally {
+        state.sessions = sessions;
+        state.roomWorkOrders = roomOrders;
+        smPanelState.activeWorkOrders = [linked, unrelated];
+      }
+    })()`);
+    const refreshedBinding = await evaluate(`(async () => {
+      const { state, smPanelState, refreshSessionsStatus, renderMessages, setSuperMasterTestHooks } = layoutFixture;
+      const order = smPanelState.activeWorkOrders[0];
+      const target = { sessionId: 'refreshed-execution', workOrderId: order.workOrderId, workOrderRoomId: order.roomId };
+      const sessions = state.sessions;
+      const run = { runId: 'binding', status: 'partial',
+        relatedWorkOrders: [{ roomId: order.roomId, targetSessionId: target.sessionId }] };
+      state.messages.push({ role: 'system', messageId: 'binding', turnId: 'binding', superMasterRun: run });
+      renderMessages();
+      const card = document.querySelector('[data-run-id="binding"]').closest('details');
+      const hasLink = () => Boolean(card.querySelector('[data-collab-work-order="linked"]'));
+      const before = hasLink();
+      const requests = [];
+      const restore = setSuperMasterTestHooks({ api: async (route) => {
+        requests.push(route);
+        return { sessions: requests.length === 1 ? [...sessions, target] : sessions };
+      } });
+      try {
+        await refreshSessionsStatus();
+        const after = hasLink();
+        await refreshSessionsStatus();
+        return { before, after, removed: !hasLink(), requests };
+      } finally {
+        restore();
+        state.sessions = sessions;
+      }
+    })()`);
+    const navigation = await evaluate(`(async () => {
+      const { state, smPanelState, renderMessages, setSuperMasterTestHooks } = layoutFixture;
+      const [linked, unrelated] = smPanelState.activeWorkOrders;
+      const run = { runId: 'navigation', status: 'partial', relatedWorkOrders: [
+        { roomId: linked.roomId, targetSessionId: linked.targetSessionId },
+      ], results: [{ status: 'timeout' }] };
+      state.messages.push({ role: 'system', messageId: 'navigation', turnId: 'navigation', superMasterRun: run });
+      renderMessages();
+      const button = document.querySelector('[data-collab-work-order="linked"]');
+      const requests = [];
+      let respond;
+      const restore = setSuperMasterTestHooks({ api: (route) => {
+        requests.push(route);
+        return new Promise((resolve) => {
+          respond = () => resolve({ workOrders: [{ ...linked, verificationStatus: 'verified', bucket: 'completed_digest' }, unrelated ],
+            offset: 0, total: 2, hasMore: false });
+        });
+      } });
+      try {
+        button.focus();
+        button.click();
+        const ledger = document.getElementById('sm-ledger-modal');
+        const initialFocus = ledger.contains(document.activeElement);
+        const tab = ledger.querySelector('[role="tab"][aria-selected="true"]');
+        tab.focus();
+        respond();
+        await smPanelState.loadPromise;
+        await new Promise(requestAnimationFrame);
+        const focusedOrder = ledger.querySelector('.is-focus-highlight')?.dataset.ledgerWoId;
+        const settledFocus = ledger.contains(document.activeElement);
+        const preservedTab = document.activeElement.id === tab.id && !tab.isConnected;
+        layoutFixture.renderSuperMasterLedgerList('other');
+        const open = !ledger.classList.contains('hidden');
+        document.getElementById('sm-ledger-close').click();
+        return { requests, open, focusedOrder, initialFocus, settledFocus, preservedTab, closed: ledger.classList.contains('hidden'),
+          restoredFocus: document.activeElement.matches('[data-collab-work-order="linked"]') && !button.isConnected,
+          unrelatedStillInLedger: Boolean(ledger.querySelector('[data-ledger-wo-id="other"]')),
+          liveAcceptance: document.querySelector('.sm-collab-order')?.textContent.includes('验收：已验收') };
+      } finally {
+        document.getElementById('sm-ledger-close').click();
+        restore();
+      }
+    })()`);
+    assert.deepEqual({ rework, refreshedBinding, navigation }, {
+      rework: { timedOut: [true, true, true], cachedSession: ['linked'], roomNode: ['linked'],
+        duplicateSnapshot: ['linked'], untrusted: [], conflictingEvidence: [] },
+      refreshedBinding: { before: false, after: true, removed: true, requests: ['/api/sessions', '/api/sessions'] },
+      navigation: { requests: ['/api/super-master/work-orders?limit=100&offset=0&status=all'],
+        open: true, focusedOrder: 'linked', initialFocus: true, settledFocus: true, preservedTab: true, closed: true,
+        restoredFocus: true, unrelatedStillInLedger: true, liveAcceptance: true },
+    });
   } finally {
     await evaluate(`(() => {
       Object.assign(layoutFixture.state, window.collaborationFixtureState);
+      Object.assign(layoutFixture.smPanelState, window.collaborationFixtureLedger);
+      window.restoreCollaborationFixture();
       delete window.collaborationFixtureState;
+      layoutFixture.renderSessions();
       layoutFixture.renderMessages();
     })()`);
+    await setTimezone('');
   }
 }
 

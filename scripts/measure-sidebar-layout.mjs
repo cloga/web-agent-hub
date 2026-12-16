@@ -213,7 +213,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      refreshSessionsStatus, deleteWebSession, currentFavorites,
+      refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
       renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
@@ -441,7 +441,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         fs.writeFileSync(path.join(artifactDir, `sidebar-${viewport}-${sidebar}.png`), Buffer.from(screenshot.data, 'base64'));
       }
       metrics.chatStates = [];
-      await evaluate(`document.querySelector('.sidebar').classList.remove('open')`);
+      await evaluate(`layoutFixture.toggleSidebar(false)`);
       for (const mode of ['idle', 'streaming', 'readonly', 'approval']) {
         const chatState = await evaluate(`(() => {
           const { state, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner } = layoutFixture;
@@ -557,6 +557,26 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
           await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
           await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+        },
+        async tapSummary() {
+          const point = await evaluate(`(() => {
+            const summary = document.querySelector('.sm-collab-summary');
+            summary.scrollIntoView({ block: 'center', behavior: 'instant' });
+            const { x, y, height, width } = summary.getBoundingClientRect();
+            const point = { x: x + width / 2, y: y + height / 2 };
+            const hit = document.elementFromPoint(point.x, point.y);
+            if (!summary.contains(hit)) {
+              throw new Error('Collaboration summary tap hit ' + (hit ? hit.tagName + '#' + hit.id : 'nothing')
+                + ' at ' + JSON.stringify(point));
+            }
+            return point;
+          })()`);
+          await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+          await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await evaluate('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        },
+        async setTimezone(timezoneId) {
+          await send('Emulation.setTimezoneOverride', { timezoneId });
         },
       });
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);

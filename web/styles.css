@@ -10603,7 +10603,7 @@ body.msg-sheet-open {
   font-weight: 500;
   cursor: pointer;
   list-style: none;
-  min-height: 34px;
+  min-height: 36px;
 }
 
 .sm-collab-summary:focus-visible {
@@ -10728,13 +10728,25 @@ body.msg-sheet-open {
   overflow-wrap: anywhere;
 }
 
-.sm-warn-box {
-  padding: 7px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--warn-bg);
-  border: 1px solid var(--warn-border);
-  color: var(--attention);
+.sm-collab-orders {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 12px;
+  overflow-wrap: anywhere;
+}
+
+.sm-collab-order {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--text-muted);
   font-size: 12px;
+}
+
+.sm-collab-orders .sm-jump-btn {
+  max-width: 100%;
+  min-height: 36px;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
