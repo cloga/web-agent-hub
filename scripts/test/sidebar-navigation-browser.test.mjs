@@ -362,20 +362,73 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await page.reload(); await seed(page, touch); await checkCopy(page, next);
     await checkAliasNavigation(page, touch);
     await checkGameNavigation(page, touch);
-    // Verify top-right Collapse All / Expand All controls Game Room alongside Rooms & Machines
+    // Verify top-right Collapse All / Expand All controls Favorites alongside Game Room, Rooms & Machines,
+    // updates aggregate button state accurately, and persists Favorites fold state across reloads (#335).
     const foldAllBtn = page.locator('#sidebar-fold-all-btn');
+    const favDisclosure = page.locator('[data-sidebar-disclosure="favorites"]');
+    const machinesDisclosure = page.locator('[data-sidebar-disclosure="machines"]');
+    const roomsDisclosure = page.locator('[data-sidebar-disclosure="rooms"]');
     const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
-    if (await gamesDisclosure.getAttribute('aria-expanded') === 'false') {
-      await gamesDisclosure.click();
+    const expectedLabel = (key) => page.evaluate((k) => window.SidebarI18n.t(k), key);
+    for (const disclosure of [favDisclosure, machinesDisclosure, roomsDisclosure, gamesDisclosure]) {
+      if (await disclosure.getAttribute('aria-expanded') === 'false') {
+        await disclosure.click();
+      }
     }
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+
+    // Direction 1: Collapse All folds Favorites alongside other groups and switches button to Expand All.
     await foldAllBtn.click();
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Favorites');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 0);
+    assert.equal(await favDisclosure.locator('.sidebar-section-count').textContent(), '4');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Machines');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'true');
+
+    // Aggregate state: opening only Favorites must switch the toggle back to Collapse All.
+    await favDisclosure.click();
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'),
+      'button must not report all collapsed while Favorites is expanded');
     await foldAllBtn.click();
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Favorites when only Favorites is open');
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'true');
+
+    // Persistence across reload (collapsed state).
+    await page.reload(); await seed(page, touch);
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'collapsed Favorites persists across reload');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 0);
+    assert.equal(await favDisclosure.locator('.sidebar-section-count').textContent(), '4');
+
+    // Direction 2: Expand All re-expands Favorites alongside other groups and persists across reload.
+    if (await foldAllBtn.getAttribute('aria-label') === await expectedLabel('collapseAll')) {
+      await foldAllBtn.click();
+      assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    }
+    await foldAllBtn.click();
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Favorites');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Machines');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'false');
+
+    // Persistence across reload (expanded state).
+    await page.reload(); await seed(page, touch);
+    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true', 'expanded Favorites persists across reload');
+    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
     assert.deepEqual(site.unexpected, []);
   });
 }

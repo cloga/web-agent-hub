@@ -131,11 +131,26 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
         return { favorites: result };
       },
     });
+    const savedFavFold = localStorage.getItem('hub_favorites_fold_v1');
+    const savedWsFold = localStorage.getItem('hub_ws_fold_v1');
+    const savedMachineFold = localStorage.getItem('hub_machine_fold_v1');
+    const savedExpandedGameTypes = new Set(state.gameRoom?.expandedGameTypes || []);
+    localStorage.removeItem('hub_favorites_fold_v1');
     fixture.restore = () => {
       if (state.fallbackPollTimer) { clearInterval(state.fallbackPollTimer); state.fallbackPollTimer = null; }
       if (state.loadingSessionTimer) { clearTimeout(state.loadingSessionTimer); state.loadingSessionTimer = null; }
+      if (savedFavFold === null) localStorage.removeItem('hub_favorites_fold_v1');
+      else localStorage.setItem('hub_favorites_fold_v1', savedFavFold);
+      if (savedWsFold === null) localStorage.removeItem('hub_ws_fold_v1');
+      else localStorage.setItem('hub_ws_fold_v1', savedWsFold);
+      if (savedMachineFold === null) localStorage.removeItem('hub_machine_fold_v1');
+      else localStorage.setItem('hub_machine_fold_v1', savedMachineFold);
       restore();
       Object.assign(state, savedState);
+      if (state.gameRoom?.expandedGameTypes) {
+        state.gameRoom.expandedGameTypes.clear();
+        for (const item of savedExpandedGameTypes) state.gameRoom.expandedGameTypes.add(item);
+      }
       layoutFixture.renderSessions();
       layoutFixture.renderMessages();
     };
@@ -158,7 +173,35 @@ export async function verifyFavoritesUi(evaluate, viewport, { activate, capture 
       && document.querySelector('.favorites-section').nextElementSibling.matches('.machines-section')`, 'Favorites precedes Machines');
     await activate(disclosure, viewport > 390);
     await check(`!document.querySelector('${visible}')`, 'collapse works');
+    await check(`localStorage.getItem('hub_favorites_fold_v1') === 'true'`, 'disclosure collapse persists Favorites fold state');
     await activate(disclosure);
+    await check(`localStorage.getItem('hub_favorites_fold_v1') === 'false'`, 'disclosure expand persists Favorites fold state');
+    // Issue #335: sidebar-wide Collapse All / Expand All includes Favorites and reflects its state.
+    const foldAll = '#sidebar-fold-all-btn';
+    await check(`document.querySelector('${foldAll}').getAttribute('aria-label') === window.SidebarI18n.t('collapseAll')`,
+      'fold-all button starts in Collapse All state');
+    await activate(foldAll);
+    await check(`document.querySelector('${disclosure}').getAttribute('aria-expanded') === 'false'
+      && !document.querySelector('${visible}')
+      && localStorage.getItem('hub_favorites_fold_v1') === 'true'
+      && document.querySelector('${foldAll}').getAttribute('aria-label') === window.SidebarI18n.t('expandAll')`,
+    'Collapse All collapses Favorites, persists state, and switches button to Expand All');
+    await activate(disclosure);
+    await check(`document.querySelector('${disclosure}').getAttribute('aria-expanded') === 'true'
+      && document.querySelectorAll('${visible}').length === 8
+      && document.querySelector('${foldAll}').getAttribute('aria-label') === window.SidebarI18n.t('collapseAll')`,
+    'opening only Favorites switches aggregate button back to Collapse All');
+    await activate(foldAll);
+    await check(`document.querySelector('${disclosure}').getAttribute('aria-expanded') === 'false'
+      && !document.querySelector('${visible}')
+      && document.querySelector('${foldAll}').getAttribute('aria-label') === window.SidebarI18n.t('expandAll')`,
+    'Collapse All from Favorites-only-open collapses Favorites and returns button to Expand All');
+    await activate(foldAll);
+    await check(`document.querySelector('${disclosure}').getAttribute('aria-expanded') === 'true'
+      && document.querySelectorAll('${visible}').length === 8
+      && localStorage.getItem('hub_favorites_fold_v1') === 'false'
+      && document.querySelector('${foldAll}').getAttribute('aria-label') === window.SidebarI18n.t('collapseAll')`,
+    'Expand All re-expands Favorites, persists state, and switches button back to Collapse All');
     await evaluate(`favoritesProbe.delayCommit = Promise.withResolvers()`);
     await activate(stars, viewport > 390);
     await evaluate(`

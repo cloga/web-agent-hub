@@ -10,6 +10,7 @@
 
   const WORKSPACE_FOLD_STORAGE_KEY = 'hub_ws_fold_v1';
   const MACHINE_FOLD_STORAGE_KEY = 'hub_machine_fold_v1';
+  const FAVORITES_FOLD_STORAGE_KEY = 'hub_favorites_fold_v1';
   const MACHINE_ORDER_STORAGE_KEY = 'hub_machine_order_v1';
   const AGENT_ORDER_STORAGE_KEY = 'hub_agent_order_v1';
   const WORKSPACE_SESSION_PREVIEW_LIMIT = 6;
@@ -496,6 +497,15 @@
     }
   }
 
+  function loadFavoritesCollapsed() {
+    try {
+      const raw = localStorage.getItem(FAVORITES_FOLD_STORAGE_KEY);
+      return raw === 'true' || raw === '1';
+    } catch {
+      return false;
+    }
+  }
+
   function loadStringOrder(storageKey) {
     try {
       const raw = localStorage.getItem(storageKey);
@@ -585,6 +595,7 @@
       : { active: false, view: 'lobby', activeGameType: 'undercover', expandedGameTypes: new Set(), catalog: [], games: [], gamesLoaded: false, activeGame: null },
     foldableMachineKeys: [],
     foldableAgentIds: [],
+    hasFoldableFavorites: false,
     hasFoldableRooms: false,
     hasFoldableGameRooms: false,
     anyWorkspaceExpanded: false,
@@ -4496,6 +4507,20 @@
     }
   }
 
+  function saveFavoritesCollapsed(collapsed) {
+    try {
+      localStorage.setItem(FAVORITES_FOLD_STORAGE_KEY, collapsed ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function setFavoritesCollapsed(collapsed) {
+    const next = Boolean(collapsed);
+    currentFavorites().collapsed = next;
+    saveFavoritesCollapsed(next);
+  }
+
   function uncollapseMachineForHost(hostId) {
     if (!hostId) return;
     state.machinesSectionCollapsed = false;
@@ -4531,13 +4556,18 @@
     updateSidebarReorderButton();
   }
 
-  function updateSidebarFoldAllButton() {
-    if (!els.sidebarFoldAllBtn) return;
-    const hasFoldable = state.foldableWorkspaceKeys.length > 0
+  function hasFoldableSidebarSections() {
+    return state.foldableWorkspaceKeys.length > 0
       || state.foldableMachineKeys.length > 0
       || state.foldableAgentIds.length > 0
+      || state.hasFoldableFavorites
       || state.hasFoldableRooms
       || state.hasFoldableGameRooms;
+  }
+
+  function updateSidebarFoldAllButton() {
+    if (!els.sidebarFoldAllBtn) return;
+    const hasFoldable = hasFoldableSidebarSections();
     els.sidebarFoldAllBtn.classList.toggle('hidden', !hasFoldable);
     const expandAction = !state.anyWorkspaceExpanded;
     const label = nav(expandAction ? 'expandAll' : 'collapseAll');
@@ -4552,13 +4582,11 @@
   }
 
   function toggleAllWorkspaces() {
-    const hasFoldable = state.foldableWorkspaceKeys.length > 0
-      || state.foldableMachineKeys.length > 0
-      || state.foldableAgentIds.length > 0
-      || state.hasFoldableRooms
-      || state.hasFoldableGameRooms;
-    if (!hasFoldable) return;
+    if (!hasFoldableSidebarSections()) return;
     const shouldExpand = !state.anyWorkspaceExpanded;
+    if (state.hasFoldableFavorites) {
+      setFavoritesCollapsed(!shouldExpand);
+    }
     if (shouldExpand) {
       state.roomsCollapsed = false;
       state.gameRoomsCollapsed = false;
@@ -4566,6 +4594,17 @@
       state.collapsedMachines.clear();
       saveCollapsedMachines();
       state.collapsedAgents.clear();
+      for (const wsKey of Object.keys(state.workspaceExpandPref)) {
+        state.workspaceExpandPref[wsKey] = true;
+      }
+      for (const host of (state.hosts || [])) {
+        if (!host || !host.hostId) continue;
+        for (const ws of (Array.isArray(host.workspaceTree) ? host.workspaceTree : [])) {
+          if (ws && ws.workspaceId) {
+            state.workspaceExpandPref[`${host.hostId}:${ws.workspaceId}`] = true;
+          }
+        }
+      }
     } else {
       state.roomsCollapsed = true;
       state.gameRoomsCollapsed = true;
@@ -4928,7 +4967,7 @@
   function currentFavorites() {
     if (favorites?.member !== state.member) {
       favorites = { member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0, error: '', pending: false,
-        collapsed: false, expanded: false, details: '', selectedKey: '', locatedSessionId: '', itemRevisions: new Map(),
+        collapsed: loadFavoritesCollapsed(), expanded: false, details: '', selectedKey: '', locatedSessionId: '', itemRevisions: new Map(),
         openIntent: null, openedBinding: null };
     }
     return favorites;
@@ -5217,7 +5256,7 @@
     const items = offline ? [] : view.snapshot?.items || [];
     const { section } = createSidebarSection({
       key: 'favorites', className: 'favorites-section', icon: createFavoriteIcon(), collapsed: view.collapsed,
-      count: view.snapshot && !offline ? items.length : null, setCollapsed: (value) => { view.collapsed = value; },
+      count: view.snapshot && !offline ? items.length : null, setCollapsed: (value) => { setFavoritesCollapsed(value); },
     });
     const notice = document.createElement('div');
     notice.className = 'favorite-notice';
@@ -5357,6 +5396,7 @@
       state.foldableWorkspaceKeys = [];
       state.foldableMachineKeys = [];
       state.foldableAgentIds = [];
+      state.hasFoldableFavorites = false;
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
       state.anyWorkspaceExpanded = false;
@@ -5752,9 +5792,11 @@
     const unlinkedOfflineHosts = hosts.filter((h) => !h.online && !normalizeMachineKey(h.machine));
     const foldableWorkspaceKeys = [];
     const foldableAgentIds = hosts.map((h) => h.hostId);
+    const hasFoldableFavorites = !embedMode && Boolean(state.member);
     const hasFoldableRooms = roomSessions.length > 0;
     const hasFoldableGameRooms = !embedMode && gameCatalog.length > 0;
-    let anyWorkspaceExpanded = (hasFoldableRooms && !state.roomsCollapsed)
+    let anyWorkspaceExpanded = (hasFoldableFavorites && !favoriteView.collapsed)
+      || (hasFoldableRooms && !state.roomsCollapsed)
       || (hasFoldableGameRooms && !state.gameRoomsCollapsed);
 
     const createDragHandleIcon = (titleText) => {
@@ -6876,6 +6918,7 @@
     state.foldableWorkspaceKeys = foldableWorkspaceKeys;
     state.foldableMachineKeys = foldableMachineKeys;
     state.foldableAgentIds = foldableAgentIds;
+    state.hasFoldableFavorites = hasFoldableFavorites;
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded;
