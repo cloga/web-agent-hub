@@ -10552,7 +10552,53 @@
     if (!incoming) return existing;
     const existingAt = String(existing.updatedAt || existing.createdAt || '');
     const incomingAt = String(incoming.updatedAt || incoming.createdAt || '');
-    return incomingAt >= existingAt ? { ...existing, ...incoming } : { ...incoming, ...existing };
+    const newer = incomingAt >= existingAt ? incoming : existing;
+    const older = incomingAt >= existingAt ? existing : incoming;
+    const merged = { ...older, ...newer };
+    if (newer.broadcastCompact) {
+      if (older.configSnapshot && older.configSnapshot.nodes
+        && newer.configSnapshot && !newer.configSnapshot.nodes) {
+        merged.configSnapshot = { ...older.configSnapshot, ...newer.configSnapshot, nodes: older.configSnapshot.nodes };
+      }
+      if (!older.broadcastCompact && older.nodes && newer.nodes) {
+        const mergedNodes = { ...newer.nodes };
+        for (const [hid, nextNode] of Object.entries(newer.nodes)) {
+          const prevNode = older.nodes[hid];
+          if (!prevNode || !nextNode) continue;
+          const sameCompletion = prevNode.status === nextNode.status && prevNode.completedAt === nextNode.completedAt;
+          if (sameCompletion && typeof prevNode.resultPreview === 'string' && typeof nextNode.resultPreview === 'string'
+            && prevNode.resultPreview.length > nextNode.resultPreview.length
+            && prevNode.resultPreview.startsWith(nextNode.resultPreview)) {
+            mergedNodes[hid] = { ...nextNode, resultPreview: prevNode.resultPreview };
+          }
+        }
+        merged.nodes = mergedNodes;
+      }
+      if (Array.isArray(older.appends) && Array.isArray(newer.appends)) {
+        const prevById = new Map(older.appends.filter((a) => a && a.appendId).map((a) => [a.appendId, a]));
+        merged.appends = newer.appends.map((nextApp) => {
+          if (!nextApp || !nextApp.appendId) return nextApp;
+          const prevApp = prevById.get(nextApp.appendId);
+          if (!prevApp) return nextApp;
+          const keepContent = typeof prevApp.content === 'string' && typeof nextApp.content === 'string'
+            && prevApp.content.length > nextApp.content.length && prevApp.content.startsWith(nextApp.content);
+          const keepResult = nextApp.resultPreview === undefined && prevApp.resultPreview !== undefined;
+          return (keepContent || keepResult)
+            ? {
+                ...nextApp,
+                ...(keepContent ? { content: prevApp.content } : {}),
+                ...(keepResult ? { resultPreview: prevApp.resultPreview } : {}),
+              }
+            : nextApp;
+        });
+      }
+      if (!older.broadcastCompact && older.prompt !== undefined) {
+        delete merged.broadcastCompact;
+      }
+    } else if (merged.broadcastCompact) {
+      delete merged.broadcastCompact;
+    }
+    return merged;
   }
 
   function upsertSuperMasterWorkOrder(roomId, workOrder, { refresh = true } = {}) {
@@ -15506,6 +15552,10 @@
           syncRoomSubviewUI();
           refreshRenderedWorkOrderCards();
         }
+        if (isActive && state.roomActiveTab === 'workorders'
+          && state.activeWorkOrderId === p.workOrder.workOrderId && p.workOrder.broadcastCompact) {
+          scheduleRoomWorkOrdersRefresh(targetSid);
+        }
       }
       return;
     }
@@ -18325,6 +18375,20 @@
     syncRoomSubviewUI();
   }
 
+  function scheduleRoomWorkOrdersRefresh(roomId) {
+    if (!roomId) return;
+    if (state.roomWorkOrderRefreshTimer && state.roomWorkOrderRefreshRoomId === roomId) return;
+    if (state.roomWorkOrderRefreshTimer) clearTimeout(state.roomWorkOrderRefreshTimer);
+    state.roomWorkOrderRefreshRoomId = roomId;
+    state.roomWorkOrderRefreshTimer = setTimeout(() => {
+      state.roomWorkOrderRefreshTimer = null;
+      state.roomWorkOrderRefreshRoomId = '';
+      if (state.activeSessionId === roomId && state.roomActiveTab === 'workorders') {
+        loadRoomWorkOrders(roomId).catch(() => {});
+      }
+    }, 350);
+  }
+
   function openWorkOrderDetail(workOrderId) {
     if (!workOrderId) return;
     const active = getActiveSession();
@@ -18332,8 +18396,11 @@
       return openSuperMasterLedgerModal(workOrderId);
     }
     setRoomActiveTab('workorders', { workOrderId });
-    if (active && isRoomSession(active) && !findRoomWorkOrder(active.sessionId, workOrderId)) {
-      loadRoomWorkOrders(active.sessionId).catch(() => {});
+    if (active && isRoomSession(active)) {
+      const cached = findRoomWorkOrder(active.sessionId, workOrderId);
+      if (!cached || cached.broadcastCompact || cached.prompt === undefined) {
+        loadRoomWorkOrders(active.sessionId).catch(() => {});
+      }
     }
   }
 

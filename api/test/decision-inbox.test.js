@@ -1278,3 +1278,122 @@ test('lossless internal redesign is bounded automatic rework, never an invented 
   assert.equal(result.allowed, false);
   assert.equal(result.code, 'ESCALATION_CATEGORY_REQUIRED');
 });
+
+test('room.work_order Web PubSub broadcasts compact bulky fields while preserving inbox classification and UI metadata', async (t) => {
+  const f = await fixture(t);
+  const { sendToGroup } = require('../src/lib/webPubSub');
+  const { summarizeWorkOrder } = require('../src/lib/workOrders');
+  const bigPrompt = 'P'.repeat(6000);
+  const bigEvidence = 'E'.repeat(2500);
+  const bigCriteria = Array.from({ length: 8 }, (_, i) => `Criterion ${i}: ${'C'.repeat(200)}`);
+  const bulkyOrder = {
+    workOrderId: 'wo_compact_broadcast',
+    roomId: 'sm',
+    title: 'Compact Broadcast Test',
+    status: 'completed',
+    ownerKind: 'super_master',
+    verificationStatus: 'escalated',
+    escalationMeta: {
+      blockerCategory: 'interactive_auth',
+      checkedControlPlanes: ['directory'],
+      whyNotSelfHealable: 'W'.repeat(600),
+      extraNoise: 'N'.repeat(1000),
+    },
+    prompt: bigPrompt,
+    acceptanceCriteria: bigCriteria,
+    verificationEvidence: bigEvidence,
+    verificationHistory: [{ attempt: 1, evidence: 'H'.repeat(1500) }],
+    triageHistory: [{ reason: 'T'.repeat(1500) }],
+    verificationPrecheck: { passed: true, rawLog: 'L'.repeat(1200) },
+    verificationReworkEvidence: { detail: 'R'.repeat(1000) },
+    acceptedDelivery: { raw: 'D'.repeat(1000) },
+    followupHook: { status: 'armed', prompt: 'F'.repeat(1200) },
+    configSnapshot: {
+      executionMode: 'autopilot',
+      projectRepo: { repo: 'example/demo' },
+      baselineRef: 'main',
+      baselineCommit: 'a'.repeat(40),
+      frozenAt: '2026-12-16T00:00:00.000Z',
+      nodes: { worker: { rolePrompt: 'ROLE'.repeat(500), workspacePath: '/workspace/demo' } },
+    },
+    targetHostIds: ['worker'],
+    nodes: {
+      worker: {
+        hostId: 'worker',
+        displayName: 'Worker Node',
+        status: 'completed',
+        execSessionId: 'exec_1',
+        resultPreview: 'O'.repeat(3000),
+        error: '',
+        turnTelemetry: { huge: 'X'.repeat(500) },
+      },
+    },
+    appends: [
+      {
+        appendId: 'app_1',
+        status: 'completed',
+        content: 'A'.repeat(1500),
+        resultPreview: 'Z'.repeat(3000),
+        createdAt: '2026-12-16T00:01:00.000Z',
+        completedAt: '2026-12-16T00:02:00.000Z',
+      },
+    ],
+    createdAt: '2026-12-16T00:00:00.000Z',
+    updatedAt: '2026-12-16T00:02:00.000Z',
+  };
+  const rawPayloadBytes = Buffer.byteLength(JSON.stringify({ workOrder: bulkyOrder, summary: summarizeWorkOrder(bulkyOrder) }));
+  await sendToGroup({
+    group: 'member:owner',
+    message: {
+      type: 'room.work_order',
+      sessionId: 'sm',
+      payload: { workOrder: bulkyOrder, summary: summarizeWorkOrder(bulkyOrder) },
+    },
+  });
+  const deliveredEnv = f.events.at(-1).message;
+  const delivered = deliveredEnv.payload.workOrder;
+  const deliveredBytes = Buffer.byteLength(JSON.stringify(deliveredEnv.payload));
+
+  assert.ok(deliveredBytes < rawPayloadBytes * 0.25, `expected >=75% size reduction (raw=${rawPayloadBytes}, delivered=${deliveredBytes})`);
+  assert.equal(delivered.prompt, undefined, 'bulky prompt omitted from realtime broadcast');
+  assert.equal(delivered.acceptanceCriteria, undefined);
+  assert.equal(delivered.verificationHistory, undefined);
+  assert.equal(delivered.triageHistory, undefined);
+  assert.equal(delivered.configSnapshot.nodes, undefined);
+  assert.equal(delivered.configSnapshot.projectRepo.repo, 'example/demo');
+  assert.equal(delivered.nodes.worker.execSessionId, 'exec_1');
+  assert.equal(delivered.nodes.worker.resultPreview.length, 300);
+  assert.equal(delivered.appends.length, 1);
+  assert.equal(delivered.appends[0].status, 'completed');
+  assert.equal(delivered.appends[0].resultPreview, undefined);
+  assert.equal(delivered.verificationEvidence.length, 400);
+  assert.equal(delivered.escalationMeta.whyNotSelfHealable.length, 240);
+  assert.equal(Object.hasOwn(delivered, 'escalationTier'), false, 'must preserve legacy !hasOwn(escalationTier) semantics');
+  assert.equal(delivered.bucket, classifyWorkOrder(delivered), 'compacted order preserves exact classifyWorkOrder bucket');
+  assert.equal(delivered.bucket, 'needs_decision');
+  assert.equal(delivered.broadcastCompact, true);
+  assert.equal(deliveredEnv.payload.summary.acceptanceCriteria, undefined, 'summary omits duplicated acceptanceCriteria array');
+  assert.equal(deliveredEnv.payload.summary.acceptanceCriteriaCount, 8);
+
+  // Active LEAD_TRIAGE work order: inboxState.triageReason must also be clipped to 240 chars after merge
+  const longTriageOrder = {
+    workOrderId: 'wo_triage_reason_clip',
+    roomId: 'sm',
+    title: 'Long Triage Reason',
+    status: 'failed',
+    ownerKind: 'super_master',
+    triageState: 'needs_lead_triage',
+    verificationStatus: 'needs_lead_triage',
+    triageReason: 'R'.repeat(600),
+    createdAt: '2026-12-16T00:00:00.000Z',
+    updatedAt: '2026-12-16T00:05:00.000Z',
+  };
+  await sendToGroup({
+    group: 'member:owner',
+    message: { type: 'room.work_order', sessionId: 'sm', payload: { workOrder: longTriageOrder } },
+  });
+  const deliveredTriage = f.events.at(-1).message.payload.workOrder;
+  assert.equal(deliveredTriage.bucket, 'in_flight');
+  assert.equal(deliveredTriage.triageState, 'needs_lead_triage');
+  assert.equal(deliveredTriage.triageReason.length, 240, 'triageReason from workOrderInboxState must stay clipped to 240 chars');
+});

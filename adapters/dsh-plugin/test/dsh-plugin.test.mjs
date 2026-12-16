@@ -5483,3 +5483,102 @@ test('issue-275: unattended autopilot rejects routine user-questions while prese
   await rt.stop();
 });
 
+test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames for hidden internal roles while keeping telemetry and visible streaming', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-hidden-stream-'));
+  const published = [];
+  const persisted = [];
+  try {
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'sm-host',
+      hostToken: 'tok_test',
+      displayName: 'SM Host',
+      workspacesBaseRoot: wsDir,
+      deltaIntervalMs: 10,
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).includes('/messages') && init.method === 'POST') {
+          persisted.push(JSON.parse(init.body));
+          return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm_1' } }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+      },
+      runner: {
+        async runTurn({ onDelta, onTool, onReset }) {
+          onTool('Inspecting PR', { id: 'tc_1', name: 'read_file', phase: 'start', at: Date.now() });
+          onDelta('part 1 ');
+          onReset();
+          onDelta('final verdict');
+          onTool('Inspecting PR', { id: 'tc_1', name: 'read_file', phase: 'finish', success: true, at: Date.now() });
+          return { text: 'final verdict' };
+        },
+      },
+    });
+    bridge.publishToSession = (sid, type, turnId, payload) => {
+      published.push({ sid, type, turnId, payload });
+    };
+
+    // 1. Hidden verifier session: zero turn.delta / turn.tool frames, telemetry toolCalls=1 still persisted, turn.done sent
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 'sm_verify_run_1',
+      turnId: 't_sm_verify_run_1',
+      hostId: 'sm-host',
+      payload: {
+        prompt: 'Verify PR',
+        executionMode: 'readonly',
+        isSuperMaster: true,
+        sessionRole: 'super_master_verifier',
+        localEditPolicy: 'orchestrate_only',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+    const verifyEvents = published.filter((e) => e.sid === 'sm_verify_run_1');
+    assert.equal(verifyEvents.filter((e) => e.type === 'turn.delta').length, 0, 'verifier must suppress turn.delta WS frames');
+    assert.equal(verifyEvents.filter((e) => e.type === 'turn.tool').length, 0, 'verifier must suppress turn.tool WS frames');
+    assert.equal(verifyEvents.filter((e) => e.type === 'turn.done').length, 1, 'verifier still emits terminal turn.done');
+    assert.equal(persisted.at(-1).turnTelemetry.toolCalls, 1, 'verifier still records tool trace telemetry');
+
+    // 2. Hidden lead triage session: zero turn.delta / turn.tool frames
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 'sm_triage_run_2',
+      turnId: 't_sm_triage_run_2',
+      hostId: 'sm-host',
+      payload: {
+        prompt: 'Triage order',
+        executionMode: 'readonly',
+        isSuperMaster: true,
+        sessionRole: 'super_master_lead_triage',
+        localEditPolicy: 'orchestrate_only',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+    const triageEvents = published.filter((e) => e.sid === 'sm_triage_run_2');
+    assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
+    assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
+    assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);
+
+    // 3. Visible interactive session: normal turn.delta and turn.tool streaming unchanged
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's_visible_1',
+      turnId: 't_vis_1',
+      hostId: 'sm-host',
+      payload: {
+        prompt: 'Hello',
+        executionMode: 'hitl',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+    const visEvents = published.filter((e) => e.sid === 's_visible_1');
+    assert.ok(visEvents.some((e) => e.type === 'turn.delta'), 'visible session must stream turn.delta');
+    assert.ok(visEvents.some((e) => e.type === 'turn.tool'), 'visible session must stream turn.tool');
+    bridge.stop();
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+

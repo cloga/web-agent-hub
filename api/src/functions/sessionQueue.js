@@ -605,9 +605,13 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   const priorOrphanTurns = new Map();
   let activeTurnSnapshot = null;
   let backgroundWake = isInternalHandbackTurn(parentTurnId);
+  let isInternalHiddenRole = false;
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
     if (current && isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return;
+    isInternalHiddenRole = Boolean(current && (
+      current.sessionRole === VERIFIER_ROLE || current.sessionRole === 'super_master_lead_triage'
+    ));
     if (current?.queueActiveTurns?.[parentTurnId]) {
       activeTurnSnapshot = { ...current.queueActiveTurns[parentTurnId] };
     }
@@ -631,7 +635,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   }
   const shouldRecoverFailure = Boolean(
     (restartReplay || (receipt && receipt.role === 'system' && receipt.status === 'failed'))
-    && parentTurnId && !backgroundWake && !backgroundNativeFailure,
+    && parentTurnId && !backgroundWake && !backgroundNativeFailure && !isInternalHiddenRole,
   );
   const settled = await service.settle(sessionId, turnIds, hostId, {
     priorOrphans: { parent: activeTurnSnapshot, turns: priorOrphanTurns },
@@ -645,6 +649,10 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     } : {}),
   });
   if (!settled?.session) return;
+  if (isInternalHiddenRole && !(settled.session.queuedTurns || []).length
+    && !(settled.session.queueOutbox || []).length && !settled.session.queueDispatch) {
+    return;
+  }
   // Host retrying a terminal report is safe: the successor was registered by the same CAS that consumed its item.
   try {
     await service.drain(sessionId, { now });

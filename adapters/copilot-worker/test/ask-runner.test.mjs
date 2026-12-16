@@ -429,6 +429,100 @@ test('capacity eviction marks the client unavailable before another borrower can
   await pool.stop();
 });
 
+test('WebAgentHubBridge routes isolated super_master_verifier with readonly GitHub MCP tools, no native autopilot, and zero WS stream spam', async (t) => {
+  const { WebAgentHubBridge } = await import('../../shared/bridge.mjs');
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-verifier-e2e-'));
+  t.after(() => fs.rmSync(wsDir, { recursive: true, force: true }));
+  let capturedSessionOpts = null;
+  let capturedPreToolDeny = null;
+  const published = [];
+  const persisted = [];
+
+  class MockClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession(opts) {
+      capturedSessionOpts = opts;
+      capturedPreToolDeny = opts.hooks?.onPreToolUse?.({ toolName: 'mcp__github__merge_pull_request' });
+      let listener;
+      return {
+        sessionId: 'sdk-verifier-1',
+        on(handler) { listener = handler; return () => { listener = undefined; }; },
+        abort: async () => {},
+        disconnect: async () => {},
+        sendAndWait: async () => {
+          listener?.({ type: 'tool.execution_start', data: { toolCallId: 'tc-1', toolName: 'pull_request_read' } });
+          listener?.({ type: 'assistant.message_delta', data: { deltaContent: 'VERDICT: PASS' } });
+          listener?.({ type: 'tool.execution_complete', data: { toolCallId: 'tc-1', toolName: 'pull_request_read', success: true } });
+          listener?.({ type: 'assistant.message', data: { content: 'VERDICT: PASS' } });
+          return { data: { content: 'VERDICT: PASS' } };
+        },
+      };
+    }
+  }
+
+  const runner = createCopilotRunner({
+    clientFactory: () => new MockClient(),
+    sdkLoader: async () => ({ CopilotClient: MockClient }),
+    githubReadCatalog,
+    verifyBuiltinGitHub: async () => true,
+  });
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'ver-host',
+    hostToken: 'tok_test',
+    displayName: 'Verifier Host',
+    adapterType: 'copilot-cli',
+    workspacesBaseRoot: wsDir,
+    deltaIntervalMs: 10,
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).includes('/messages') && init.method === 'POST') {
+        persisted.push(JSON.parse(init.body));
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm_v1' } }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    },
+    runner,
+  });
+  t.after(() => bridge.stop());
+  bridge.publishToSession = (sid, type, turnId, payload) => {
+    published.push({ sid, type, turnId, payload });
+  };
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sm_verify_e2e_1',
+    turnId: 't_sm_verify_e2e_1',
+    hostId: 'ver-host',
+    payload: {
+      prompt: '<untrusted_delivery_packet>{}</untrusted_delivery_packet>\n<verification_task>Inspect PR</verification_task>',
+      executionMode: 'readonly',
+      isSuperMaster: true,
+      sessionRole: 'super_master_verifier',
+      localEditPolicy: 'orchestrate_only',
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+
+  assert.ok(capturedSessionOpts, 'verifier turn must create SDK session');
+  assert.deepEqual(capturedSessionOpts.githubMcpToolConfig, { additionalTools: GITHUB_MCP_READ_TOOLS },
+    'isolated verifier must retain readonly GitHub MCP tools via readonlySuperMaster');
+  assert.equal(capturedPreToolDeny?.permissionDecision, 'deny',
+    'isolated verifier must deny mutating GitHub MCP tools in onPreToolUse');
+  assert.notEqual(capturedSessionOpts.mode, 'autopilot',
+    'isolated verifier must NOT enable native autopilot');
+  assert.equal(published.filter((e) => e.type === 'turn.delta').length, 0,
+    'isolated verifier must suppress turn.delta WS frames');
+  assert.equal(published.filter((e) => e.type === 'turn.tool').length, 0,
+    'isolated verifier must suppress turn.tool WS frames');
+  assert.equal(published.filter((e) => e.type === 'turn.done').length, 1,
+    'isolated verifier still emits terminal turn.done');
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].content, 'VERDICT: PASS');
+});
+
 test('ask enables built-in github-mcp-server without mcp-config.json, isolates poolKey, and enforces strict readonly GitHub permissions', async (t) => {
   const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ask-builtin-mcp-'));
   t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));

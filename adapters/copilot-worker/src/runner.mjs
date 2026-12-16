@@ -1765,7 +1765,8 @@ export function createCopilotRunner({
       }
     }
     const readonly = policyExecMode === 'readonly' || restrictedLocalEdit;
-    const readonlySuperMaster = ctx.isSuperMasterMain === true && !scoped && readonly && !isNoTools;
+    const readonlySuperMaster = (ctx.isSuperMasterMain === true || ctx.readonlySuperMaster === true)
+      && !scoped && readonly && !isNoTools;
     const githubDisabledInSettings = disabledMcpServers.some((name) => isBuiltinGitHubMcpName(name.toLowerCase()));
     const builtinGitHubRead = scopedBuiltinGitHub
       || (readonlySuperMaster && !effectiveDisableBuiltinMcps && !githubDisabledInSettings);
