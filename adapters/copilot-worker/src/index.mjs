@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.124';
+  return '0.2.126';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -102,6 +102,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     const becameAvailable = !sdkAvailable;
     sdkAvailable = true;
     if (becameAvailable && bridge && !bridge.stopped) {
+      runner.startQuotaPolling?.(mod);
       if (bridge._heartbeatInFlight) {
         sdkHeartbeatPending = true;
       } else if (lastHeartbeatSdkAvailable === false) {

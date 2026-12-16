@@ -19,6 +19,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
+const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
@@ -92,7 +93,7 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
   dsh: '0.2.117',
-  'copilot-cli': '0.2.124',
+  'copilot-cli': '0.2.126',
 });
 
 function parseSemverTuple(raw) {
@@ -304,6 +305,7 @@ function loadGithubReadinessBindings(store, member) {
 
 function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = null, {
   preserveReportedGitCapabilities = false,
+  includeCopilotQuota = false,
 } = {}) {
   const lastSeenAt = (hb && hb.lastSeenAt) || null;
   const lastSeenMs = Date.parse(lastSeenAt || '') || 0;
@@ -409,6 +411,8 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
       ? { githubAuth: sanitizeGithubAuth(hb.githubAuth, { includeEvents: false }) } : {}),
+    ...(includeCopilotQuota && member?.role === ROLES.OWNER && adapterType === 'copilot-cli' && hb?.copilotQuota
+      ? { copilotQuota: hb.copilotQuota } : {}),
     version,
     recommendedVersion: recommended.version,
     ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
@@ -516,7 +520,9 @@ async function handleListHosts(request) {
 
   const hosts = allIds
     .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-    .map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+    .map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig, {
+      includeCopilotQuota: true,
+    }));
 
   return {
     status: 200,
@@ -564,11 +570,12 @@ async function handleHostHeartbeat(request) {
   const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
+  const adapterType = body.adapterType || node?.adapterType || 'dsh';
   let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
-    adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
+    adapterType,
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
@@ -582,6 +589,9 @@ async function handleHostHeartbeat(request) {
     ...(hasScheduledTasks ? { scheduledTasks: sanitizeScheduledTasks(body.scheduledTasks) } : {}),
     ...(Object.hasOwn(body, 'azureAuth') ? { azureAuth: sanitizeAzureAuth(body.azureAuth) } : {}),
     ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
+    ...(Object.hasOwn(body, 'copilotQuota') ? {
+      copilotQuota: (node?.adapterType || adapterType) === 'copilot-cli' ? sanitizeCopilotQuota(body.copilotQuota) : null,
+    } : {}),
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
     startedAt,
@@ -771,7 +781,9 @@ async function handleAdminListAgents(request) {
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
   const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
   const allIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
-  const agents = allIds.map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+  const agents = allIds.map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig, {
+    includeCopilotQuota: true,
+  }));
 
   return {
     status: 200,

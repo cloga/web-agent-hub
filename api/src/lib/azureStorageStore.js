@@ -401,6 +401,7 @@ class AzureStorageStore {
         scheduledTasks,
         ...(azureAuth ? { azureAuth } : {}),
         ...(githubAuth ? { githubAuth } : {}),
+        copilotQuota: Object.hasOwn(host, 'copilotQuota') ? host.copilotQuota : parsed.copilotQuota,
         ...(controlPlane !== undefined ? { controlPlane } : {}),
         ...(capabilities !== undefined ? { capabilities } : {}),
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),

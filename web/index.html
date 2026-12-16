@@ -705,6 +705,16 @@
                       </div>
                     </div>
                   </div>
+                  <div id="copilot-quota-picker" class="composer-menu-picker hidden">
+                    <button id="copilot-quota-btn" type="button" class="composer-icon-btn copilot-quota-btn" aria-expanded="false" aria-controls="copilot-quota-panel" aria-label="Copilot 配额">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <circle class="copilot-quota-track" cx="12" cy="12" r="8" pathLength="100"/>
+                        <circle class="copilot-quota-arc" cx="12" cy="12" r="8" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 12 12)"/>
+                        <text class="copilot-quota-unlimited" x="12" y="12" text-anchor="middle" dominant-baseline="central">∞</text>
+                      </svg>
+                    </button>
+                    <div id="copilot-quota-panel" class="composer-menu composer-menu-end copilot-quota-panel hidden" role="region" aria-label="Copilot 配额详情"></div>
+                  </div>
                   <div class="composer-turn-actions">
                   <button id="steer-btn" type="button" class="composer-pill-btn hidden" title="立即插队转向当前任务 (Steer)">
                     插队
@@ -1396,6 +1406,7 @@
     <script src="/azure-auth.js" defer></script>
     <script src="/github-auth.js" defer></script>
     <script src="/copilot-auth.js" defer></script>
+    <script src="/copilot-quota.js" defer></script>
     <script src="/decision-inbox.js" defer></script>
     <script src="/ledger-issue.js" defer></script>
     <script src="/pr-metrics.js" defer></script>

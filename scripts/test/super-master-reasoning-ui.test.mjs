@@ -447,6 +447,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
             online: true,
             workspaceTree: [],
             models: ['ExampleProvider/legacy-model', 'ExampleProvider/A-very-long-model-name-for-testing-truncation'],
+            copilotQuota: { fetchedAt: new Date().toISOString(), quotaSnapshots: { chat: { isUnlimitedEntitlement: true } } },
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
@@ -477,6 +478,11 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
         await page.getByRole('button', { name: /Super Master 策略：极高/ }).waitFor();
+        const quota = page.locator('#copilot-quota-btn');
+        assert.equal(await quota.getAttribute('data-quota-state'), 'unlimited', 'Super Master falls back to Chat when Premium is absent');
+        await quota.click();
+        assert.match(await page.locator('#copilot-quota-panel').textContent(), /Chat · 不限量/);
+        await page.keyboard.press('Escape');
         assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
         const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
         assert.match(await model.getAttribute('aria-label'), /ExampleProvider\/legacy-model/);
@@ -1117,6 +1123,8 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
 
         const reasoning = page.locator('#sm-reasoning-btn');
         const reasoningMenu = page.locator('#sm-reasoning-menu');
+        const quota = page.locator('#copilot-quota-btn');
+        const quotaPanel = page.locator('#copilot-quota-panel');
 
         // 1) Readonly watch session stays unavailable
         assert.match(await reasoning.getAttribute('aria-label'), /不可调整/);
@@ -1133,6 +1141,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           target.click();
         });
         await page.getByRole('button', { name: /推理深度：模型默认 · 当前会话/ }).waitFor({ timeout: 6000 });
+        assert.equal(await quota.isVisible(), false);
 
         // 3) Switch to Copilot CLI direct chat via sidebar click
         const messagesResp = page.waitForResponse((res) => res.url().includes('/api/sessions/copilot-chat/messages'));
@@ -1144,6 +1153,74 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         });
         await messagesResp;
         await page.getByRole('button', { name: /推理深度：模型默认 · 当前会话/ }).waitFor({ timeout: 6000 });
+        const showQuota = (remaining, { online = true, unlimited = false, age = 0, missing = false } = {}) => page.evaluate(
+          ({ remaining, online, unlimited, age, missing }) => {
+            const { state, renderHosts } = window.uxFixture;
+            const host = state.hosts.find((h) => h.hostId === 'host-1');
+            host.online = online;
+            host.copilotQuota = missing ? null : {
+              fetchedAt: new Date(Date.now() - age).toISOString(),
+              quotaSnapshots: {
+                premium_interactions: {
+                  remainingPercentage: remaining, isUnlimitedEntitlement: unlimited,
+                  usedRequests: 80, entitlementRequests: 100, resetDate: '2027-01-01T00:00:00.000Z',
+                },
+                chat: { remainingPercentage: 70 },
+              },
+            };
+            renderHosts();
+          }, { remaining, online, unlimited, age, missing },
+        );
+        for (const [remaining, options, status, arc, details] of [
+          [21, {}, 'normal', 79, /剩余 21%/],
+          [20, {}, 'warning', 80, /剩余 20%/],
+          [5, {}, 'critical', 95, /剩余 5%/],
+          [100, { unlimited: true }, 'unlimited', 100, /不限量/],
+          [90, { missing: true }, 'unknown', 0, /暂无配额数据/],
+          [90, { online: false }, 'offline', 0, /宿主离线/],
+          [90, { age: 660_000 }, 'stale', 0, /配额数据已过期/],
+        ]) {
+          await showQuota(remaining, options);
+          assert.equal(await quota.getAttribute('data-quota-state'), status, `at ${width}px`);
+          assert.equal(await quota.locator('.copilot-quota-arc').getAttribute('stroke-dasharray'), `${arc} 100`);
+          await quota.click();
+          assert.match(await quotaPanel.textContent(), details);
+          await page.keyboard.press('Escape');
+        }
+        await showQuota(20);
+        await quota.focus();
+        await page.keyboard.press('Enter');
+        await quotaPanel.waitFor({ state: 'visible' });
+        assert.equal(await quota.getAttribute('aria-expanded'), 'true');
+        assert.match(await quotaPanel.textContent(), /20%.*80\s*\/\s*100.*剩余 20.*重置.*Chat.*70%.*更新/);
+        await page.evaluate(() => {
+          window.uxFixture.handleHubEvent({
+            type: 'turn.done', sessionId: 'copilot-chat', hostId: 'host-1', turnId: 'quota-fixture-turn',
+            ts: new Date().toISOString(), payload: { length: 0, copilotUsage: { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 } },
+          });
+        });
+        assert.match(await quotaPanel.textContent(), /当前会话上下文 · 25 \/ 100 tokens.*输入 \/ 输出 12 \/ 0 tokens/);
+        const panel = await quotaPanel.boundingBox();
+        assert.ok(panel && panel.x >= 0 && panel.x + panel.width <= width + 1, `quota panel fits ${width}px`);
+        await page.keyboard.press('Escape');
+        assert.equal(await quotaPanel.isVisible(), false);
+        assert.equal(await page.locator(':focus').getAttribute('id'), 'copilot-quota-btn');
+        await quota.click();
+        await page.locator('#chat-title').click();
+        assert.equal(await quotaPanel.isVisible(), false);
+        await quota.click();
+        await page.evaluate(() => {
+          const { state, renderHosts } = window.uxFixture;
+          state.activeSessionId = 'dsh-chat';
+          renderHosts();
+        });
+        assert.equal(await quotaPanel.isVisible(), false);
+        assert.equal(await quota.isVisible(), false);
+        await page.evaluate(() => {
+          const { state, renderHosts } = window.uxFixture;
+          state.activeSessionId = 'copilot-chat';
+          renderHosts();
+        });
         await assertComposerBounds(page, width, { oneRow: true });
 
         // Assistant message reasoning badge renders in direct chat when effectiveEffort != 'auto'

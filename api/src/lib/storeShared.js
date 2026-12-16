@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
+const { sanitizeCopilotQuota } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
@@ -67,6 +68,7 @@ function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxCo
 
 function readPersistedHost(host) {
   const record = omitLegacyHostLimits(host);
+  normalizeHostCopilotQuota(record);
   // Old rows could synthesize one for busy-only work or zero for drain-only work.
   if (Object.hasOwn(host, 'loadState') && (
     (host.busy === true && host.activeTurnsCount === 1)
@@ -95,6 +97,13 @@ function updateHostLag(record, previous, isUpdateAvailable) {
   if (!isUpdateAvailable) return;
   record.updateAvailableSince = isUpdateAvailable(record)
     ? previous.updateAvailableSince || record.lastSeenAt : null;
+}
+
+function normalizeHostCopilotQuota(record) {
+  if (!Object.hasOwn(record, 'copilotQuota')) return;
+  const quota = record.adapterType === 'copilot-cli' && sanitizeCopilotQuota(record.copilotQuota);
+  if (quota) record.copilotQuota = quota;
+  else delete record.copilotQuota;
 }
 
 function sanitizeHostCapabilities(raw) {
@@ -621,6 +630,7 @@ function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS)
 }
 
 function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  normalizeHostCopilotQuota(record);
   if (record.controlPlane && Object.hasOwn(record.controlPlane, 'probes')) {
     const { probes: raw, ...controlPlane } = record.controlPlane;
     const probes = sanitizeHostProbes(raw);
@@ -645,6 +655,11 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
     }
   }
   if (JSON.stringify(record).length <= maxChars) return record;
+  if (record.copilotQuota) {
+    const { copilotQuota, ...withoutQuota } = record;
+    if (JSON.stringify(withoutQuota).length <= maxChars) return withoutQuota;
+    record = withoutQuota;
+  }
 
   let next = {
     ...record,

@@ -235,6 +235,8 @@ export const transportMethods = {
           profiles: [...profileMetadata.values()] },
         displayName: this.displayName,
         adapterType: this.adapterType,
+        ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'
+          ? { copilotQuota: this.runner.getCopilotQuota() } : {}),
         status: busy ? 'busy' : 'online',
         busy,
         activeTurnsCount,
