@@ -172,11 +172,24 @@ function buildRecoveredQueueItem(userMsg, {
 }
 
 class QueueError extends Error {
-  constructor(status, message, code) {
+  constructor(status, message, code, { axis, reason } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.axis = axis;
+    this.reason = reason;
   }
+}
+
+function scopedTurnConflict() {
+  return new QueueError(409, 'Scoped compute requires a new turn in a Hub-managed Copilot conversation.',
+    'COPILOT_COMPUTE_CONFLICT', { axis: 'account', reason: 'unsupported_turn' });
+}
+
+function assertUnscopedSteer(item, session) {
+  const compute = mergeComputeSelection(item, session.chatPreferences, session.preferredModel);
+  if (compute.selection) throw scopedTurnConflict();
+  if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
 }
 
 function liveEditLock(session, now = Date.now()) {
@@ -194,7 +207,7 @@ function queueSnapshot(session) {
     editLock: liveEditLock(session),
     queueVersion: Number(session.queueVersion || 0),
     queueCollapsed: Boolean(session.queueCollapsed),
-    queueError: session.queueError || '',
+    queueError: session.queueError || session.queuedTurns?.find((item) => item.computeBlocked)?.computeBlocked || '',
     queuePaused: session.queuePaused || null,
     recoveredTurnIds: Array.isArray(session.queueRecoveredTurns) ? session.queueRecoveredTurns : [],
     recoveryResolutions: session.queueRecoveryResolutions || [],
@@ -220,17 +233,22 @@ function recoveryResolutionPatch(session, resolution) {
 }
 
 function queuePressureSnapshot(session) {
-  return { queuedTurns: (session.queuedTurns || []).length, queueVersion: Number(session.queueVersion || 0) };
+  return { queuedTurns: (session.queuedTurns || []).filter((item) => !item.computeBlocked).length,
+    queueVersion: Number(session.queueVersion || 0) };
+}
+
+function queuedInputSize(queue = []) {
+  // The bounded, server-generated rejection notice must not prevent releasing a full queue.
+  return JSON.stringify(queue.map(({ computeBlocked, ...item }) => item)).length;
 }
 
 function queuePatch(session, patch) {
   const result = { ...patch, queueVersion: Number(session.queueVersion || 0) + 1 };
-  const prevQueuedLen = JSON.stringify(session.queuedTurns || []).length;
-  const nextQueuedLen = JSON.stringify(
-    Object.prototype.hasOwnProperty.call(result, 'queuedTurns') ? (result.queuedTurns || []) : (session.queuedTurns || []),
-  ).length;
-  if (nextQueuedLen > prevQueuedLen && nextQueuedLen > MAX_QUEUE_CHARS) {
-    throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
+  if (result.queuedTurns) {
+    const nextQueuedLen = queuedInputSize(result.queuedTurns);
+    if (nextQueuedLen > MAX_QUEUE_CHARS && nextQueuedLen > queuedInputSize(session.queuedTurns || [])) {
+      throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
+    }
   }
   const prevSessionLen = JSON.stringify(session).length;
   const nextSessionLen = JSON.stringify({ ...session, ...result }).length;
@@ -350,7 +368,7 @@ function createQueueService({
     }
   }
 
-  async function mutate(sessionId, member, method, itemId, body = {}) {
+  async function mutate(sessionId, member, method, itemId, body = {}, { steer = false } = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
       if (isOrdinarySuperMaster(latest)) {
@@ -395,9 +413,9 @@ function createQueueService({
         }
         let reasoningEffort = '';
         const compute = mergeComputeSelection(body, latest.chatPreferences, latest.preferredModel);
-        if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code);
-        if (compute.selection && (latest.kind === 'room' || latest.dshSessionId || body.deliveryMode === 'steer')) {
-          throw new QueueError(409, 'Scoped compute requires a new turn in a Hub-managed Copilot conversation.', 'COPILOT_COMPUTE_CONFLICT');
+        if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
+        if (compute.selection && (latest.kind === 'room' || latest.dshSessionId || steer || body.deliveryMode === 'steer')) {
+          throw scopedTurnConflict();
         }
         if (interactiveSuperMaster && !compute.selection) {
           reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
@@ -490,6 +508,7 @@ function createQueueService({
               throw new QueueError(409, 'Editing lease expired; acquire it again before saving.');
             }
             queue[index] = { ...queue[index], prompt: body.prompt, updatedAt: now };
+            delete queue[index].computeBlocked;
             patch.queuedTurns = queue;
           }
           if (body.targetIndex !== undefined) {
@@ -518,7 +537,8 @@ function createQueueService({
       }
       return {
         patch: queuePatch(latest, patch),
-        result: { pressureChanged: patch.queuedTurns && patch.queuedTurns.length !== (latest.queuedTurns || []).length },
+        result: { pressureChanged: patch.queuedTurns
+          && queuePressureSnapshot(patch).queuedTurns !== queuePressureSnapshot(latest).queuedTurns },
       };
     });
     if (!session) throw new QueueError(404, 'Session not found.');
@@ -774,7 +794,7 @@ function createQueueService({
       const item = previous?.inputOutboxId
         ? { ...(await store.getQueueOutbox(sessionId, previous.inputOutboxId)).body, id: previous.itemId }
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
-        || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
+        || (!steerItemId && !previous ? (latest.queuedTurns || []).find((q) => !q.computeBlocked) : null);
       if (!item) {
         if (steerSuperMaster) return { abort: true };
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
@@ -788,6 +808,7 @@ function createQueueService({
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
       }
+      if (steerItemId) assertUnscopedSteer(item, latest);
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
         // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
@@ -832,7 +853,8 @@ function createQueueService({
     const snapshot = await store.getSession(sessionId);
     if (!snapshot) throw new QueueError(404, 'Session not found.');
     const compute = mergeComputeSelection(body, snapshot.chatPreferences, snapshot.preferredModel);
-    if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code);
+    if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
+    if (compute.selection && body.deliveryMode === 'steer') throw scopedTurnConflict();
     if (compute.selection) body = { ...body, computeSelection: compute.selection };
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -876,6 +898,7 @@ function createQueueService({
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
       prepared ||= await store.getQueueOutbox(sessionId, claim.reservation.outboxId);
       if (!prepared) {
+        if (claim.reservation.deliveryMode === 'steer') assertUnscopedSteer(claim.item, session);
         const envelopes = [];
         let completedDuringSubmit = false;
         const response = await submit(store, session, initiator, {
@@ -918,8 +941,10 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
-        if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
-          throw new QueueError(409, response.jsonBody.error);
+        const { code, axis, reason } = response.jsonBody || {};
+        if (response.status >= 400 && (code === 'COPILOT_COMPUTE_CONFLICT' || code === 'INVALID_COMPUTE_SELECTION'
+          || (claim.recoveredInput && session.isSuperMaster && response.status === 409))) {
+          throw new QueueError(response.status, response.jsonBody.error, code, { axis, reason });
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
@@ -1020,6 +1045,9 @@ function createQueueService({
       const immediate = session.isSuperMaster && inputOutboxId;
       const inputConflict = immediate && error instanceof QueueError && error.status === 409;
       const denied = error instanceof QueueError && error.status === 403;
+      const computeRejected = error instanceof QueueError
+        && ['COPILOT_COMPUTE_CONFLICT', 'INVALID_COMPUTE_SELECTION'].includes(error.code);
+      const keepDraft = computeRejected && !inputOutboxId && !claim.item.nativeReplayMessageId;
       // The insert may commit before updating session counters fails. Read its exact row, not the transcript.
       const message = immediate && !denied ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
       const saved = message?.role === 'user' && message.turnId === turnId && message.messageId === `m_${turnId}`;
@@ -1029,18 +1057,24 @@ function createQueueService({
         return acceptedInput(turnId, message);
       }
       // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
-      const release = denied || (immediate && !saved && !claim.recoveredInput);
+      const release = computeRejected || denied || (immediate && !saved && !claim.recoveredInput);
+      const errorText = String(error.message).slice(0, 300);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
-        if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
+        if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
+          return { abort: true };
+        }
+        const parkDraft = keepDraft && claim.reservation.deliveryMode !== 'steer';
         return {
           patch: queuePatch(latest, {
             queueDispatch: release ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
             ...(release ? {
-              queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
+              queuedTurns: parkDraft
+                ? (latest.queuedTurns || []).map((item) => item.id === claim.item.id ? { ...item, computeBlocked: errorText } : item)
+                : keepDraft ? latest.queuedTurns : (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
             } : {}),
-            queueError: saved ? '' : String(error.message).slice(0, 300),
+            queueError: parkDraft || (saved && !computeRejected) ? '' : errorText,
           }),
           result: true,
         };
@@ -1052,13 +1086,19 @@ function createQueueService({
             completedOutboxIds: [claim.reservation.outboxId, claim.reservation.inputOutboxId],
           });
         }
+        if (keepDraft && claim.reservation.deliveryMode !== 'steer' && isInteractiveSuperMasterSession(failed)) {
+          await publishPressure?.(failed);
+        }
       }
       // A 409 restores the client's draft. A retained or already claimed input must not be resubmitted.
-      if (saved && ((failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
+      if (saved && ((changed && computeRejected)
+        || (failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
         || failed?.queueActiveTurns?.[turnId] || failed?.superMasterCompletedTurns?.[turnId]?.sourceMessageId === message.messageId)) {
         if (!inputConflict) console.error('[session.queue] Saved input retained after preparation failed.', sessionId, turnId, error.message);
         return acceptedInput(turnId, message);
       }
+      // The queued input already exists. Park deterministic conflicts without asking the client to resubmit it.
+      if (changed && computeRejected && !inputOutboxId) return null;
       throw error;
     }
   }

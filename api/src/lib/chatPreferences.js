@@ -10,6 +10,12 @@ const ACCOUNT_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const isModelId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 256
   && id.trim() === id && !/[\u0000-\u001f\u007f]/.test(id);
 
+function normalizeComputeEffort(effort) {
+  if (typeof effort !== 'string') return effort ?? undefined;
+  const normalized = effort.trim().toLowerCase();
+  return normalized === 'adaptive' || normalized === 'model-default' ? 'auto' : normalized || undefined;
+}
+
 function hasKeys(value, ...keys) {
   return isPlainObject(value) && Object.keys(value).length === keys.length
     && keys.every((key) => Object.hasOwn(value, key));
@@ -58,10 +64,10 @@ function mergeComputeSelection(body = {}, preferences, preferredModel = '') {
   };
   const selection = {};
   for (const axis of COMPUTE_AXES) {
-    const top = Object.hasOwn(body, axis) && body[axis] !== '' && body[axis] !== undefined;
-    const inner = Object.hasOwn(nested || {}, axis);
-    if (top && inner && body[axis] !== nested[axis]) return invalid(axis);
-    const value = inner ? nested[axis] : top ? body[axis] : defaults[axis];
+    const top = axis === 'reasoningEffort' ? normalizeComputeEffort(body[axis]) : body[axis] === '' ? undefined : body[axis];
+    const inner = axis === 'reasoningEffort' ? normalizeComputeEffort(nested?.[axis]) : nested?.[axis];
+    if (top !== undefined && inner !== undefined && top !== inner) return invalid(axis);
+    const value = inner !== undefined ? inner : top !== undefined ? top : defaults[axis];
     if (value !== 'auto' && !(typeof value === 'string' && (axis === 'account' ? ACCOUNT_ID.test(value)
       : axis === 'model' ? isModelId(value) : CONCRETE_REASONING_EFFORTS.includes(value)))) return invalid(axis);
     selection[axis] = value;

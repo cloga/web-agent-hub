@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { classifyComputeFailure, createComputeCatalog, parseComputeProfiles } from '../src/computeCatalog.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
@@ -89,12 +91,16 @@ function fixture(t, { alternateGrant = true, protocolVersion = 4, onSend, onOpen
         };
       }
       calls.push(['open', { sid, account, resuming, client: this.id, opts, env: this.options.env }]);
-      await onOpen?.(opts);
+      await onOpen?.(opts, { account, resuming });
       let listener;
       const emit = (type, data) => listener?.({ type, data });
       return {
         sessionId: sid, on: (fn) => { listener = fn; return () => { listener = null; }; },
         abort: async () => {}, disconnect: async () => {},
+        rpc: {
+          metadata: { contextInfo: async () => ({ contextInfo: { compactionThreshold: 81_000, promptTokenLimit: 100_000 } }) },
+          eventLog: { read: async () => ({ cursorStatus: 'ok', events: [] }) },
+        },
         async sendAndWait() {
           calls.push(['send', { sid, account, opts }]);
           if (await onSend?.({ account, emit, opts }) === false) return;
@@ -277,6 +283,137 @@ test('a structured session.error survives the SDK event-only completion path', a
   await runner.startComputeCatalog();
   assert.equal((await turn(choice())).text, 'ok');
   assert.deepEqual(events('send').map(({ account }) => account), ['a', 'b']);
+});
+
+test('warm Turn and fresh Ask callbacks fence retry even before SDK tool events', async (t) => {
+  for (const [label, invoke] of Object.entries({
+    tool: (opts) => opts.tools[0].handler({}),
+    permission: (opts) => opts.onPermissionRequest({ kind: 'read' }),
+    hook: (opts) => opts.hooks.onPreToolUse({ toolName: 'view' }),
+    question: (opts) => opts.onUserInputRequest({ question: 'Continue?' }),
+    ask: (opts) => opts.hooks.onPreToolUse({ toolName: 'view' }),
+  })) {
+    await t.test(label, async (sub) => {
+      let warmed = label === 'ask';
+      const { runner, turn, events } = fixture(sub, {
+        onSend: async ({ account, opts }) => {
+          if (!warmed || account !== 'a') return;
+          await invoke(opts);
+          throw providerError(429, 'rate_limit');
+        },
+      });
+      await runner.startComputeCatalog();
+      const options = label === 'ask' ? { isSuperMasterAsk: true, disableMcp: true } : {
+        hubTools: [{ name: 'fixture_tool', execute: async () => 'ok' }],
+        onQuestion: async () => ({ answer: 'yes' }),
+      };
+      if (label !== 'ask') await turn(choice(), options);
+      warmed = true;
+      await assert.rejects(turn(choice(), options), { computeFailure: 429 });
+      assert.deepEqual(events('open').map(({ account }) => account), ['a']);
+    });
+  }
+});
+
+test('scoped Ask reports only attested terminal evidence for the entire retry', async (t) => {
+  for (const [label, settings] of Object.entries({
+    nonCompute: { terminal: 'failed' },
+    abortedAfterError: { terminal: 'failed', abort: true },
+    rateLimited: { terminal: 'failed', statusCode: 429, locked: true },
+    alternateSuccess: { terminal: 'completed', statusCode: 429 },
+    alternateCreateFailed: { terminal: 'failed', statusCode: 429, alternateOpenFails: true },
+    alternateUnproven: { terminal: '', statusCode: 429, alternateSendFails: true },
+    thrownWithoutEvidence: { terminal: '', statusCode: 429, locked: true, throws: true },
+  })) {
+    await t.test(label, async (sub) => {
+      const controller = new AbortController();
+      const evidence = [];
+      const { runner, turn } = fixture(sub, {
+        onOpen: (_opts, { account }) => {
+          if (account === 'b' && settings.alternateOpenFails) throw new Error('SDK unavailable before send');
+        },
+        onSend: ({ account, emit }) => {
+          emit('assistant.turn_start');
+          if (account === 'b') {
+            if (settings.alternateSendFails) throw new Error('Lost SDK connection during send');
+            return;
+          }
+          if (settings.throws) throw providerError(settings.statusCode, 'rate_limit');
+          emit('session.error', settings.statusCode
+            ? { statusCode: settings.statusCode, errorType: 'rate_limit' } : { errorType: 'runtime' });
+          if (settings.abort) controller.abort(new Error('Ask deadline'));
+          return false;
+        },
+      });
+      await runner.startComputeCatalog();
+      const pending = turn(choice(settings.locked ? { account: 'a' } : {}), {
+        isSuperMasterAsk: true, disableMcp: true, signal: controller.signal, onTool() {},
+        askLifecycle: { submitted() {}, terminal: (value) => evidence.push(value) },
+      });
+      if (settings.terminal === 'completed') await pending;
+      else {
+        const keepAlive = settings.abort ? setTimeout(() => {}, 2000) : null;
+        try { await assert.rejects(pending); } finally { clearTimeout(keepAlive); }
+      }
+      assert.deepEqual(evidence, settings.terminal ? [settings.terminal] : []);
+    });
+  }
+});
+
+test('a bounded scoped Ask posts the SDK failure witness to the Hub', async (t) => {
+  const { ctx, runner } = fixture(t, {
+    onSend: ({ emit }) => {
+      emit('assistant.turn_start');
+      emit('session.error', { errorType: 'runtime', message: 'Synthetic runtime error' });
+      return false;
+    },
+  });
+  await runner.startComputeCatalog();
+  const requests = [];
+  const askRuntimeId = randomUUID();
+  const claimId = randomUUID();
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    hostId: 'target', askRuntimeId, runner, logger,
+    getWorkspaceTree: () => [{ workspaceId: 'ws', path: ctx.workspaceDir, git: { repo: ctx.computeRepo } }],
+    _githubContextForTurn: async () => null,
+    _computeContext: async ({ computeSelection }) => ({ computeSelection, computeRepo: ctx.computeRepo }),
+    _hubApiRequest: async (_method, _url, body) => {
+      requests.push(body);
+      return { ok: true, httpStatus: 200, data: { ok: true, claimId } };
+    },
+  });
+  await bridge._handleSuperMasterAsk({
+    hostId: 'target', payload: {
+      runId: 'run', question: 'Synthetic Ask', member, boundedAsk: true, computeSelection: choice(),
+      projectRepo: ctx.computeRepo, workspaceId: 'ws', workspacePath: ctx.workspaceDir, requiredMcp: '', timeoutMs: 2000,
+      attempt: { hostId: 'target', runtimeId: askRuntimeId, id: randomUUID(), workspaceId: 'ws', repo: ctx.computeRepo,
+        pathHash: createHash('sha256').update(ctx.workspaceDir).digest('hex'), toolScope: 'adapter-readonly-v1', requiredMcp: '' },
+    },
+  });
+  assert.equal(requests.find(({ status }) => status === 'error')?.attempt.claimId, claimId);
+  assert.deepEqual(requests.filter(({ kind }) => kind === 'attempt.terminal').map(({ attempt, outcome }) => [attempt.claimId, outcome]),
+    [[claimId, 'failed']]);
+});
+
+test('scoped native resume requires a checkpoint for permanent SDK failures, not transient or account conflicts', async (t) => {
+  let failure;
+  const { runner, turn, events } = fixture(t, {
+    onOpen: (_opts, { resuming }) => { if (resuming && failure) throw failure; },
+  });
+  const opts = { nativeContextEligible: true };
+  const locked = choice({ account: 'a', model: 'shared', reasoningEffort: 'medium' });
+  await runner.startComputeCatalog();
+  const initial = await turn(locked, opts);
+  assert.equal(initial.nativeContext, true);
+  const resume = { ...opts, nativeContextSessionId: initial.externalSessionId, systemPrompt: 'Use a different warm session scope.' };
+  await assert.rejects(turn({ ...locked, account: 'b' }, resume), { code: 'COPILOT_COMPUTE_CONFLICT' });
+  failure = new Error('ECONNRESET');
+  await assert.rejects(turn(locked, resume), { failurePhase: 'pre_start', zeroSideEffect: true, message: 'ECONNRESET' });
+  failure = new Error('Session not found');
+  await assert.rejects(turn(locked, resume), { failurePhase: 'native_context', zeroSideEffect: true });
+  failure = null;
+  await assert.rejects(turn(locked, resume), /needs a context checkpoint/);
+  assert.equal(events('send').length, 1);
 });
 
 test('never retries locked, incompatible, unauthorized, MCP, or side-effecting attempts; stops at one retry', async (t) => {

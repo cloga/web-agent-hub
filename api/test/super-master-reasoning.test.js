@@ -61,6 +61,16 @@ test('three chat preference axes merge independently; legacy overrides alone do 
   assert.equal(mergeComputeSelection({ account: 'b', computeSelection: { account: 'a' } }, prefs).code, 'INVALID_COMPUTE_SELECTION');
   assert.equal(mergeComputeSelection({ computeSelection: { minimumReasoningEffort: 'low' } }, prefs).ok, false);
   assert.deepEqual(mergeComputeSelection({ model: 'auto', reasoningEffort: 'auto' }), { ok: true });
+  for (const [effort, expected] of [['adaptive', 'auto'], ['model-default', 'auto'], [null, 'high'], ['  ', 'high'], [' MeDIUM ', 'medium']]) {
+    assert.deepEqual(mergeComputeSelection({ reasoningEffort: effort }, prefs),
+      { ok: true, selection: { account: 'a', model: 'provider/exact-model', reasoningEffort: expected } });
+  }
+  assert.deepEqual(mergeComputeSelection({ reasoningEffort: ' HIGH ', computeSelection: { reasoningEffort: 'high' } }, prefs),
+    { ok: true, selection: { account: 'a', model: 'provider/exact-model', reasoningEffort: 'high' } });
+  assert.deepEqual(mergeComputeSelection({ reasoningEffort: 'adaptive', computeSelection: { reasoningEffort: 'auto' } }, prefs),
+    { ok: true, selection: { account: 'a', model: 'provider/exact-model', reasoningEffort: 'auto' } });
+  assert.equal(mergeComputeSelection({ reasoningEffort: 'high', computeSelection: { reasoningEffort: 'low' } }, prefs).ok, false);
+  assert.equal(mergeComputeSelection({ reasoningEffort: 'unrecognized' }, prefs).ok, false);
   assert.equal(applyChatPreferenceEdits(prefs, parseChatPreferenceEdits({
     account: { expectedRevision: 0, value: { mode: 'automatic' } },
   })), null);

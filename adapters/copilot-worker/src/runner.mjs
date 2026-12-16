@@ -2165,8 +2165,8 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
-    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
-    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(compute || ctx.restartReplayEligible);
+    const hasPostToolHooks = Boolean(compute || runawayGuard || interactiveWrap || superMasterMain);
+    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2249,6 +2249,8 @@ export function createCopilotRunner({
     let observingComputeAttempt = false;
     let computeAttemptUsed = false;
     let computeFailure = null;
+    let sdkWaitFulfilled = false;
+    let sdkAttemptEnded = false;
     let clientStartMs = 0;
     let sessionOpenMs = 0;
     const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
@@ -2363,6 +2365,7 @@ export function createCopilotRunner({
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
       const wrapAtToolBoundary = (req = {}, failed = false) => {
+        computeAttemptUsed = true;
         const { toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
         if (toolCallId && outcome.outcomeHash) {
@@ -2378,10 +2381,13 @@ export function createCopilotRunner({
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
           ctx.signal?.throwIfAborted();
+          computeAttemptUsed = true;
           ctx.onToolInvocation?.();
           return spec.execute(args);
         }])),
         onUserInputRequest: hasUserInputHandler ? async (request) => {
+          ctx.signal?.throwIfAborted();
+          computeAttemptUsed = true;
           awaitingQuestionCount += 1;
           ctx.onToolInvocation?.();
           activity.touch();
@@ -2397,6 +2403,7 @@ export function createCopilotRunner({
           if (ctx.signal?.aborted) {
             return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
           }
+          computeAttemptUsed = true;
           ctx.onToolInvocation?.();
           activity.touch();
           const rawToolName = String(toolName || '').trim();
@@ -2470,6 +2477,7 @@ export function createCopilotRunner({
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
+          computeAttemptUsed = true;
           activity.touch();
           const reqToolName = String((req && req.toolName) || '').trim();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
@@ -2654,7 +2662,6 @@ export function createCopilotRunner({
           skipPermission: true,
           defer: 'never',
           handler: async (args) => {
-            computeAttemptUsed = true;
             const execute = (turnRef ? turnRef.current : turnBindings)?.toolHandlers.get(spec.name);
             if (typeof execute !== 'function') {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is no longer active.' });
@@ -2700,7 +2707,6 @@ export function createCopilotRunner({
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
-                  computeAttemptUsed = true;
                   if (!turnRef.current) {
                     return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
                   }
@@ -2733,14 +2739,10 @@ export function createCopilotRunner({
           } : {}),
           onPermissionRequest: turnRef
             ? async (req) => {
-              computeAttemptUsed = true;
               if (!turnRef.current) return denyTool('Copilot turn is no longer active.');
               return turnRef.current.onPermissionRequest(req);
             }
-            : async (req) => {
-              computeAttemptUsed = true;
-              return turnBindings.onPermissionRequest(req);
-            },
+            : turnBindings.onPermissionRequest,
         };
         const isAutopilotExecutionUnsupportedError = (err) => {
           const msg = String((err && err.message) || err || '');
@@ -3122,8 +3124,16 @@ export function createCopilotRunner({
       let assistantUsage = null;
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
-      let confirmAskAbort;
-      const askAborted = askLifecycle ? new Promise((resolve) => { confirmAskAbort = resolve; }) : null;
+      let askOutcome;
+      let observeAskTerminal = Boolean(askLifecycle);
+      let confirmAskTerminal;
+      const askTerminal = askLifecycle ? new Promise((resolve) => { confirmAskTerminal = resolve; }) : null;
+      const recordAskTerminal = (outcome) => {
+        if (!observeAskTerminal || askOutcome) return;
+        askOutcome = outcome;
+        askLifecycle.terminal(outcome);
+        confirmAskTerminal();
+      };
       const trackedCtx = {
         ...ctx,
         onDelta: (chunk) => {
@@ -3154,9 +3164,9 @@ export function createCopilotRunner({
               askTurnStarted = true;
               askLifecycle.started?.();
             }
-            if (askTurnStarted && evType === 'session.idle' && evData.aborted === true) {
-              askLifecycle.terminal('cancelled');
-              confirmAskAbort();
+            if (askTurnStarted && evType === 'session.idle') {
+              if (evData.aborted === true) recordAskTerminal('cancelled');
+              else if (state.errors.length) recordAskTerminal('failed');
             }
             if (evType === 'session.compaction_start') pendingCompactions.set(evData.compactionAttemptId || '', ev);
             if (evType === 'session.compaction_complete') {
@@ -3208,11 +3218,15 @@ export function createCopilotRunner({
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
         onSoftWrapUp: interactiveWrap || nativeAutopilotActive
-          ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
+          ? undefined : (prompt) => {
+            computeAttemptUsed = true;
+            return session.send({ prompt, mode: 'immediate' });
+          },
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
+      let sdkWaitSettled = false;
       try {
         if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
@@ -3249,13 +3263,19 @@ export function createCopilotRunner({
             // The supported SDK chunks long timers; Infinity leaves the activity lease in charge.
             leaseBudgets.maxTurnTimeoutMs || Infinity,
           ),
-        );
+        ).then(() => {
+          sdkWaitSettled = true;
+          sdkWaitFulfilled = true;
+          recordAskTerminal(state.errors.length ? 'failed' : 'completed');
+        }, (error) => {
+          sdkWaitSettled = true;
+          throw error;
+        });
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
         stopLease();
         interactiveWrap?.stop();
-        if (!compute || !state.errors.length) askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
@@ -3281,6 +3301,7 @@ export function createCopilotRunner({
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
+        sdkAttemptEnded = !aborted && sdkWaitSettled;
         if (!enteredSendAndWait && (error?.failurePhase === 'native_context' || error?.computeConflict)) throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         turnAuthFailed = !compute && isCopilotAuthError(err.message);
@@ -3302,12 +3323,13 @@ export function createCopilotRunner({
           if (!compute && !turnAuthFailed) quota.afterTurn();
         }
         stopLease();
-        if (askAborted && askTurnStarted && aborted) {
+        if (askTerminal && askTurnStarted && aborted && !askOutcome) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
-          await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
+          await withAbortSignal(() => askTerminal, AbortSignal.timeout(1200)).catch((error) => {
             if (error.name !== 'TimeoutError') throw error;
           });
         }
+        observeAskTerminal = false;
         activeSuperMasterAutopilot.delete(session);
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
@@ -3325,8 +3347,8 @@ export function createCopilotRunner({
           computeCatalog.failure(compute, computeFailure);
           error.computeFailure = computeFailure.status;
           error.computeCanFailOver = !computeAttemptUsed && !error.partialText && !ctx.signal?.aborted
-            && !error.authRequired?.kind && !ctx.nativeContextSessionId
-            && (!enteredSendAndWait || observingComputeAttempt);
+            && !error.authRequired?.kind && !ctx.nativeContextSessionId && !error.timedOut
+            && (!enteredSendAndWait || (observingComputeAttempt && sdkAttemptEnded && (Boolean(terminal) || sdkWaitFulfilled)));
           error.message = {
             401: 'Copilot rejected the selected compute credential (401).',
             402: 'The selected Copilot account cannot fund this request (402).',
@@ -3356,6 +3378,7 @@ export function createCopilotRunner({
           }
           const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
           const isPreStartZeroSideEffect = !enteredSendAndWait
+            && !computeAttemptUsed
             && (!snap || Number(snap.toolCalls || 0) === 0)
             && !hasPartial
             && !abortedNow
@@ -3567,6 +3590,30 @@ export function createCopilotRunner({
         }
       };
       const needsNativeResume = nativeEligible && Boolean(effectiveCtx.nativeContextSessionId);
+      const runSdkWithNativeContext = async (sdkCtx) => {
+        try {
+          const { nativeContextCheckpointRequired, ...result } = await runViaSdk(sdkCtx);
+          if (nativeEligible && result.nativeContext) {
+            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
+          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
+          return attachModel(result);
+        } catch (error) {
+          if (sdkCtx.signal?.aborted || error?.computeConflict || error?.computeFailure) throw error;
+          const message = error?.message || String(error || '');
+          const transientPreStart = error?.failurePhase === 'pre_start' && error.zeroSideEffect === true
+            && (SDK_DISCONNECT_RE.test(message) || message.startsWith('Copilot SDK 恢复会话超时'));
+          if (needsNativeResume && !transientPreStart) {
+            writeNativeBinding(bindingKey, '!checkpoint');
+            if (error?.zeroSideEffect === true && error.failurePhase !== 'mid_turn') {
+              throw nativeFailure(formatCopilotError(message, copilotBin));
+            }
+          }
+          if (nativeEligible && restricted && error?.isSdkUnavailable && error.zeroSideEffect === true) {
+            throw nativeFailure(formatCopilotError(message, copilotBin));
+          }
+          throw error;
+        }
+      };
       if (effectiveCtx.computeSelection) {
         if (engine !== 'sdk' || !computeProfiles.length) {
           throw computeConflict('unsupported_runtime', 'account', 'This host does not support scoped Copilot compute routing.');
@@ -3574,15 +3621,25 @@ export function createCopilotRunner({
         if (effectiveCtx.externalSessionId) {
           throw computeConflict('external_session', 'account', 'An existing external Copilot session cannot change compute accounts.');
         }
-        const runCompute = async (computeRoute) => {
+        const askLifecycle = effectiveCtx.isSuperMasterAsk ? effectiveCtx.askLifecycle : null;
+        let askSubmitted = false;
+        let askOutcome;
+        // Stages describe the whole Ask, not each account attempt. A later submission supersedes
+        // earlier terminal evidence, while a pre-submission failure cannot erase it.
+        const deferredAskLifecycle = askLifecycle && {
+          submitted() {
+            askSubmitted = true;
+            askOutcome = undefined;
+            askLifecycle.submitted();
+          },
+          started: () => askLifecycle.started?.(),
+          terminal: (outcome) => { askOutcome = outcome; },
+        };
+        const runCompute = (computeRoute) => {
           if (needsNativeResume && readComputeBinding(computeBindingName(bindingKey, computeRoute.key)) !== effectiveCtx.nativeContextSessionId) {
             throw computeConflict('native_context_account', 'account', 'The native Copilot context belongs to a different compute credential; checkpoint before switching.');
           }
-          const { nativeContextCheckpointRequired, ...result } = await runViaSdk({ ...effectiveCtx, computeRoute });
-          if (nativeEligible && result.nativeContext) {
-            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
-          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
-          return attachModel(result);
+          return runSdkWithNativeContext({ ...effectiveCtx, computeRoute, askLifecycle: deferredAskLifecycle });
         };
         const selection = effectiveCtx.computeSelection;
         let boundKey = '';
@@ -3596,26 +3653,23 @@ export function createCopilotRunner({
         }
         const primary = computeCatalog.select(selection, effectiveCtx, '', boundKey);
         try {
-          return await runCompute(primary);
-        } catch (error) {
-          if (selection.account === 'auto' && error.computeCanFailOver === true) {
-            let alternate;
-            try {
-              alternate = computeCatalog.select(selection, effectiveCtx, primary.profile);
-            } catch (conflict) {
-              if (!conflict.computeConflict) throw conflict;
-            }
-            if (alternate) {
+          try {
+            return await runCompute(primary);
+          } catch (error) {
+            if (selection.account === 'auto' && error.computeCanFailOver === true && !effectiveCtx.signal?.aborted
+              && (!askSubmitted || askOutcome === 'failed')) {
+              let alternate;
               try {
-                return await runCompute(alternate);
-              } catch (finalError) {
-                if (finalError.computeFailure && !effectiveCtx.signal?.aborted) effectiveCtx.askLifecycle?.terminal('failed');
-                throw finalError;
+                alternate = computeCatalog.select(selection, effectiveCtx, primary.profile);
+              } catch (conflict) {
+                if (!conflict.computeConflict) throw conflict;
               }
+              if (alternate) return await runCompute(alternate);
             }
+            throw error;
           }
-          if (error.computeFailure && !effectiveCtx.signal?.aborted) effectiveCtx.askLifecycle?.terminal('failed');
-          throw error;
+        } finally {
+          if (askOutcome) askLifecycle.terminal(askOutcome);
         }
       }
       if (computeSessionOwner(effectiveCtx.nativeContextSessionId) || computeSessionOwner(effectiveCtx.externalSessionId)) {
@@ -3627,27 +3681,13 @@ export function createCopilotRunner({
       }
       if (engine === 'sdk' || restricted) {
         try {
-          const { nativeContextCheckpointRequired, ...result } = await runViaSdk(effectiveCtx);
-          if (nativeEligible && result.nativeContext) {
-            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
-          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
-          return attachModel(result);
+          return await runSdkWithNativeContext(effectiveCtx);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
-          const transientPreStart = err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
-            && (SDK_DISCONNECT_RE.test(msg) || msg.startsWith('Copilot SDK 恢复会话超时'));
-          if (needsNativeResume && !transientPreStart) {
-            writeNativeBinding(bindingKey, '!checkpoint');
-            if (err?.zeroSideEffect === true && err.failurePhase !== 'mid_turn') {
-              throw nativeFailure(formatCopilotError(msg, copilotBin));
-            }
-          }
-          if (nativeEligible && restricted && err?.isSdkUnavailable && err.zeroSideEffect === true) {
-            throw nativeFailure(formatCopilotError(msg, copilotBin));
-          }
+          if (err?.failurePhase === 'native_context') throw err;
           if (isCopilotAuthError(msg)) {
             void askPool.invalidateIdle().catch(() => {});
             void turnPool.invalidateIdle().catch(() => {});

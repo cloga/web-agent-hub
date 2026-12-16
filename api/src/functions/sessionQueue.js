@@ -1201,6 +1201,8 @@ function errorResponse(error) {
     jsonBody: {
       error: error instanceof QueueError ? error.message : 'Queue operation could not complete; refresh and retry with the same clientItemId.',
       ...(error instanceof QueueError && error.code ? { code: error.code } : {}),
+      ...(error instanceof QueueError && error.axis ? { axis: error.axis } : {}),
+      ...(error instanceof QueueError && error.reason ? { reason: error.reason } : {}),
     },
   };
 }
@@ -1264,7 +1266,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       };
     }
     const body = suppliedBody || await readBody(request, method === 'DELETE');
-    await service.mutate(sessionId, member, method, itemId, body);
+    await service.mutate(sessionId, member, method, itemId, body, { steer: steerOnEnqueue });
     if (method === 'POST' && steerOnEnqueue) {
       const current = await store.getSession(sessionId);
       const item = current.queuedTurns?.find((row) => row.clientItemId === body.clientItemId && row.createdBy === member.memberId);

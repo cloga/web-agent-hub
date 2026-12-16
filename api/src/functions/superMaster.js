@@ -1902,12 +1902,13 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
 
-  const validated = validateSuperMasterAskPayload(body);
+  const compute = mergeComputeSelection(body);
+  if (!compute.ok) return { status: compute.status, jsonBody: { code: compute.code, error: compute.error, axis: compute.axis } };
+  const validated = validateSuperMasterAskPayload(compute.selection
+    ? { ...body, reasoningEffort: compute.selection.reasoningEffort } : body);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
-  const compute = mergeComputeSelection(body);
-  if (!compute.ok) return { status: compute.status, jsonBody: { code: compute.code, error: compute.error, axis: compute.axis } };
   const askReasoningContext = { question: validated.question, purpose: validated.purpose };
   const boundedCompute = compute.selection && applyComputeReasoningFloor(compute.selection,
     resolveDerivedRoleReasoningEffort('ask_agents', askReasoningContext));

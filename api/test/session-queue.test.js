@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/store');
-const { createQueueService, queueSnapshot, QueueError } = require('../src/lib/sessionQueue');
+const { createQueueService, queueSnapshot, QueueError, MAX_QUEUE_CHARS } = require('../src/lib/sessionQueue');
 
 async function fixture() {
   const store = new MemoryStore();
@@ -20,6 +20,7 @@ async function fixture() {
     publish: async (snapshot) => events.push(snapshot),
     submit: async (_store, session, _member, body, options) => {
       preparations++;
+      if (typeof prepareFailure === 'function') return prepareFailure(body);
       if (prepareFailure) throw new Error('Storage unavailable');
       const envelope = { type: 'turn.start', sessionId: session.sessionId, turnId: options.turnId, payload: body };
       await options.dispatch(store, session.hostId, envelope);
@@ -206,6 +207,80 @@ test('steer consumption is atomic across windows and reuses the steer dispatch p
   assert.equal(f.sent[0].envelope.payload.deliveryMode, 'steer');
   assert.equal((await f.store.getSession('s')).queuedTurns.length, 0);
   assert.equal(outcomes.filter((r) => r.status === 'fulfilled' && r.value).length, 1);
+});
+
+test('scoped steering is rejected before enqueue or a preparation lease, including account preferences added later', async () => {
+  const f = await fixture();
+  const computeSelection = { account: 'auto', model: 'auto', reasoningEffort: 'auto' };
+  await assert.rejects(f.service.mutate('s', f.member, 'POST', '', {
+    prompt: 'steer', clientItemId: 'steer', computeSelection,
+  }, { steer: true }), { code: 'COPILOT_COMPUTE_CONFLICT' });
+  assert.equal((await f.store.getSession('s')).queuedTurns.length, 0);
+  const item = (await f.add('queued')).queuedTurns[0];
+  await f.store.updateSession('s', { chatPreferences: { account: { revision: 1, value: { mode: 'automatic' } } } });
+  await assert.rejects(f.service.drain('s', { steerItemId: item.id, member: f.member }), { code: 'COPILOT_COMPUTE_CONFLICT' });
+  assert.ok(!(await f.store.getSession('s')).queueDispatch);
+  assert.equal(f.preparations(), 0);
+});
+
+test('deterministic scoped preparation conflicts release leases without retrying or dropping the queued draft', async () => {
+  const f = await fixture();
+  const item = (await f.add('conflict', {
+    computeSelection: { account: 'a', model: 'auto', reasoningEffort: 'low' },
+  })).queuedTurns[0];
+  await f.add('next');
+  const { queuedTurns } = await f.store.getSession('s');
+  // Simulate a full queue without coupling this case to the prompt-size validation.
+  queuedTurns[0].prompt += 'x'.repeat(MAX_QUEUE_CHARS - JSON.stringify(queuedTurns).length);
+  await f.store.updateSession('s', { queuedTurns });
+  f.failPreparation(() => ({ status: 409, jsonBody: {
+    code: 'COPILOT_COMPUTE_CONFLICT', axis: 'reasoningEffort', reason: 'role_reasoning_floor', error: 'Below the role requirement.',
+  } }));
+  assert.equal(await f.service.drain('s'), null);
+  let session = await f.store.getSession('s');
+  assert.equal(session.queueDispatch, null);
+  assert.deepEqual(session.queuedTurns.map(({ prompt }) => prompt), queuedTurns.map(({ prompt }) => prompt));
+  assert.match(queueSnapshot(session).queueError, /Below the role requirement/);
+  f.failPreparation(false);
+  await f.restart().drain('s');
+  assert.deepEqual(f.sent.map(({ envelope }) => envelope.payload.prompt), ['next']);
+  session = await f.store.getSession('s');
+  assert.match(queueSnapshot(session).queueError, /Below the role requirement/);
+  await f.service.mutate('s', f.member, 'DELETE', item.id);
+  assert.equal(queueSnapshot(await f.store.getSession('s')).queueError, '');
+});
+
+test('heartbeat releases a recovered scoped steer reservation without losing the normal queued input', async () => {
+  const f = await fixture();
+  const item = (await f.add('pending', { computeSelection: { account: 'a' } })).queuedTurns[0];
+  await f.store.updateSession('s', { queueDispatch: {
+    itemId: item.id, turnId: `t_${item.id}`, outboxId: 'stale-outbox', memberId: 'owner',
+    steeredBy: 'owner', deliveryMode: 'steer', leaseOwner: 'expired', leaseExpiresAt: new Date(0).toISOString(),
+  } });
+  assert.equal(await f.service.drain('s'), null);
+  assert.equal((await f.store.getSession('s')).queueDispatch, null);
+  assert.equal(f.preparations(), 0);
+  await f.service.drain('s');
+  assert.deepEqual(f.sent.map(({ envelope }) => envelope.payload.deliveryMode), ['normal']);
+});
+
+test('reclaiming a scoped immediate input preserves structured rejection and releases its detached outbox', async () => {
+  const f = await fixture();
+  const inputOutboxId = 'input-expired';
+  const createdAt = new Date().toISOString();
+  await f.store.putQueueOutbox('s', inputOutboxId, {
+    createdAt, memberId: 'owner', body: { prompt: 'pending', computeSelection: { account: 'a' } },
+  });
+  await f.store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master', queueDispatch: {
+    itemId: 't_pending', turnId: 't_pending', outboxId: 'outbox-expired', inputOutboxId, createdAt, memberId: 'owner',
+    deliveryMode: 'normal', leaseOwner: 'expired', leaseExpiresAt: new Date(0).toISOString(),
+  } });
+  f.failPreparation(() => ({ status: 409, jsonBody: {
+    code: 'COPILOT_COMPUTE_CONFLICT', axis: 'account', reason: 'unsupported_runtime', error: 'Scoped runtime unavailable.',
+  } }));
+  await assert.rejects(f.service.drain('s'), { code: 'COPILOT_COMPUTE_CONFLICT', axis: 'account', reason: 'unsupported_runtime' });
+  assert.equal((await f.store.getSession('s')).queueDispatch, null);
+  assert.equal(await f.store.getQueueOutbox('s', inputOutboxId), null);
 });
 
 test('preparation failure keeps the head and retry preserves the reserved turn identity', async () => {
