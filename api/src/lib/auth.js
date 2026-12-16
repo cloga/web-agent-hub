@@ -185,6 +185,19 @@ function canMemberAccessAgentNode(member, hostId, agentNode = null) {
   return canMemberAccessHost(member, hostId);
 }
 
+function canMemberDispatchHost(member, hostId, hostInfo, nodeMap) {
+  if (!member || !hostId) return { allowed: false, reason: '缺少发起人身份' };
+  const node = nodeMap?.get(hostId);
+  if (!canMemberAccessAgentNode(member, hostId, node)) {
+    return { allowed: false, reason: '无权访问该节点' };
+  }
+  const hidden = member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : null;
+  if (hostInfo?.workspaceId && Array.isArray(hidden) && hidden.includes(hostInfo.workspaceId)) {
+    return { allowed: false, reason: '无权访问该节点配置的工作目录' };
+  }
+  return { allowed: true, reason: '' };
+}
+
 function canMemberAccessSession(member, session, agentNode = null, nodeMap = null) {
   if (!member || !session) return false;
   if (member.role === ROLES.OWNER) return true;
@@ -449,6 +462,7 @@ module.exports = {
   toPublicMember,
   canMemberAccessHost,
   canMemberAccessAgentNode,
+  canMemberDispatchHost,
   canMemberAccessSession,
   signSessionToken,
   verifySessionToken,

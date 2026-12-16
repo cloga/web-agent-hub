@@ -85,11 +85,42 @@ test('heartbeat probes are bounded and the bound HTTPS profile clears only the g
     assert.equal(response.status, 200);
     const hb = await store.getHost('pc');
     assert.deepEqual(hb.controlPlane.probes, probes);
-    const { git } = mergeAgentWithHeartbeat(null, hb, Date.now(), { role: 'owner' }, githubConfig).workspaceTree[0];
-    assert.equal(git.pushHealth, extraGit?.pushHealth || (expected ? 'warning' : 'ok'));
-    assert.equal(git.canGitPush, !expected);
-    assert.equal(git.pushHealthReason, expected);
-    if (!extraGit) assert.equal(git.canCreatePr, !expected);
+    for (const preserveReportedGitCapabilities of [false, true]) {
+      const { git } = mergeAgentWithHeartbeat(null, hb, Date.now(), { role: 'owner' }, githubConfig, {
+        preserveReportedGitCapabilities,
+      }).workspaceTree[0];
+      assert.equal(git.pushHealth, extraGit?.pushHealth || (expected ? 'warning' : 'ok'));
+      assert.equal(git.canGitPush, !expected);
+      assert.equal(git.pushHealthReason, expected);
+      if (!extraGit) assert.equal(git.canCreatePr, !expected);
+    }
+  }
+});
+
+test('dequeue readiness preserves derived success and explicit failures, not display defaults', async (t) => {
+  const { store } = setup(t);
+  for (const [label, controlPlane, reported, expected] of [
+    ['legacy', { probes: { githubApi: { ok: true } } }, {}, [undefined, undefined]],
+    ['verified', { ghPrOwners: ['octocat'], canCreatePr: true }, { pushHealth: 'ok' }, [true, true]],
+    ['default unauthenticated', { toolchains: { gh: 'unauth' } }, { canCreatePr: true }, [undefined, false]],
+    ['missing gh', { toolchains: { gh: null } }, {}, [undefined, false]],
+    ['isolated PR denial', { canCreatePr: false }, {}, [undefined, false]],
+    ['workspace denial', { ghPrOwners: ['octocat'], canCreatePr: true }, {
+      pushHealth: 'ok', canGitPush: false, canCreatePr: false,
+    }, [false, false]],
+    ['unverified SSH', {}, { pushHealth: 'ok', pushTransport: 'ssh' }, [false, undefined]],
+  ]) {
+    const response = await handleHostHeartbeat(hostRequest({
+      controlPlane,
+      workspaceTree: [{ workspaceId: 'repo', path: '/work/repo', git: {
+        repo: 'octocat/repo', remoteHost: 'github.com', ...reported,
+      } }],
+    }));
+    assert.equal(response.status, 200);
+    const { git } = mergeAgentWithHeartbeat(null, await store.getHost('pc'), Date.now(), { role: 'owner' }, null, {
+      preserveReportedGitCapabilities: true,
+    }).workspaceTree[0];
+    assert.deepEqual([git.canGitPush, git.canCreatePr], expected, label);
   }
 });
 

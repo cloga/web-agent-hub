@@ -215,9 +215,9 @@ test('aborted pending Blob cannot create an ObjectURL or revive a stopped genera
 });
 
 function controller(f, name, endName, api) {
-  const source = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = source.indexOf(`  async function ${name}(`);
-  const end = source.indexOf(`\n  ${endName}`, start);
+  const source = fs.readFileSync(new URL('./game-room.js', import.meta.url), 'utf8');
+  const start = source.indexOf(`    async function ${name}(`);
+  const end = source.indexOf(`\n    ${endName}`, start);
   const sandbox = { state: { gameRoom: f.gr }, api, AbortController, console,
     window: { WerewolfAudio: f.api }, werewolfAudioHooks: () => f.hooks,
     clearGameAutoPlayTimer() {}, renderGameRoom() {}, renderSessions() {},
@@ -398,9 +398,9 @@ test('text realtime updates ignore audio pause while voice still waits for expli
     f.gr.autoPlay = false;
     f.gr.activeGame = { ...f.game, isHumanTurn: true };
     const projection = { ...f.game, revision: 2, isHumanTurn: false };
-    const source = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-    const start = source.indexOf('  function queueGameViewRefresh(payload)');
-    const end = source.indexOf('\n  function clearGameAutoPlayTimer()', start);
+    const source = fs.readFileSync(new URL('./game-room.js', import.meta.url), 'utf8');
+    const start = source.indexOf('    function queueGameViewRefresh(payload)');
+    const end = source.indexOf('\n    function clearGameAutoPlayTimer()', start);
     const timers = [], requests = [];
     const sandbox = { state: { gameRoom: f.gr },
       window: { WerewolfAudio: f.api }, werewolfAudioHooks: () => f.hooks,
@@ -439,9 +439,9 @@ test('switching to text during a human action schedules required GET despite aud
     requests.push({ path, options });
     return { game: committed };
   });
-  const source = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = source.indexOf('  function scheduleGameAutoPlay()');
-  const end = source.indexOf("\n  document.addEventListener('visibilitychange'", start);
+  const source = fs.readFileSync(new URL('./game-room.js', import.meta.url), 'utf8');
+  const start = source.indexOf('    function scheduleGameAutoPlay()');
+  const end = source.indexOf('\n    function bindEvents()', start);
   const timers = [];
   const sandbox = { state: { gameRoom: f.gr }, document: { visibilityState: 'visible' },
     clearGameAutoPlayTimer() {}, triggerGameAiStep: step,

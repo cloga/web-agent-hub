@@ -18,7 +18,7 @@ class Element {
   addEventListener(name, callback) { this.events[name] = callback; }
 }
 const all = (root) => [root, ...root.children.flatMap(all)];
-const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const app = fs.readFileSync(new URL('../../web/game-room.js', import.meta.url), 'utf8');
 const controls = () => fs.readFileSync(new URL('../../web/game-audio-controls.js', import.meta.url), 'utf8');
 
 test('shared stop assets retain CSP-safe loading and idle, hover and keyboard-focus affordances', () => {
@@ -53,8 +53,8 @@ test('shared stop button stays visible idle and highlights playing or queued aud
 });
 
 test('Undercover header keeps the shared emergency stop in play, spectate and finished views', () => {
-  const start = app.indexOf('  function renderGameMatchInto(shell, g)');
-  const end = app.indexOf('\n    // Prominent audio unlock banner', start);
+  const start = app.indexOf('    function renderGameMatchInto(shell, g)');
+  const end = app.indexOf('\n      // Prominent audio unlock banner', start);
   assert.ok(start > 0 && end > start);
   let paused = 0;
   let stopped = 0;
@@ -84,10 +84,10 @@ test('Undercover header keeps the shared emergency stop in play, spectate and fi
 });
 
 test('Undercover emergency stop invalidates synthesis in flight and settles active audio immediately', async () => {
-  const stopStart = app.indexOf('  function stopGameTts(');
-  const stopEnd = app.indexOf('\n  function ensureGameAudioEl()', stopStart);
-  const playStart = app.indexOf('  async function playSingleGameTtsItem(item)');
-  const playEnd = app.indexOf('\n  async function drainGameTtsQueue()', playStart);
+  const stopStart = app.indexOf('    function stopGameTts(');
+  const stopEnd = app.indexOf('\n    function ensureGameAudioEl()', stopStart);
+  const playStart = app.indexOf('    async function playSingleGameTtsItem(item)');
+  const playEnd = app.indexOf('\n    async function drainGameTtsQueue()', playStart);
   for (const pendingFetch of [true, false]) {
     let respond;
     let plays = 0;
