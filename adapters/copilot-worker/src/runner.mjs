@@ -92,7 +92,7 @@ function configuredTurnTimeoutMs() {
   return value;
 }
 
-const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized|(?:^|[:\n(]\s*)(?:(?:this |the |copilot )?session is )?not (?:signed|logged) in[.!?]?\)?\s*$/i;
+const COPILOT_AUTH_ERROR_RE = /authentication required|not authenticated|no authentication|please run [`'"]?copilot login|unauthorized|(?:^|[:\n(]\s*)(?:(?:(?:this |the |copilot )?session is )?not (?:signed|logged) in|user is not logged in)[.!?]?\)?\s*$/i;
 const GITHUB_AUTH_ERROR_RE = /bad credentials|http 401\b|401 unauthorized|gh auth login|refresh_expired/i;
 const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|disconnected|EPIPE|ECONNRESET/i;
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
