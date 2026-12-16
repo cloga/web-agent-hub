@@ -343,7 +343,7 @@ test('Append #3 receipt & unresolved boundaries: chat text never creates registe
   assert.equal(failedReg.receipt.registered, false);
 
   // 2. Missing trusted PR evidence + retry exhaustion -> clearly stays unresolved (BLOCKED) without advancing
-  const t0 = 1_797_400_500_000;
+  const t0 = Date.now();
   const unresolvedOrder = await store.createWorkOrder(sm.sessionId, {
     workOrderId: 'wo_unmerged_exhaust',
     roomId: sm.sessionId,
