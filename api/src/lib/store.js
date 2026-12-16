@@ -2832,18 +2832,16 @@ class AzureStorageStore {
     this._ledgerRevision += 1;
   }
 
-  async _ensureInit() {
-    if (this._initialized) return;
+  async _ensureInit({ tableOnly = false } = {}) {
+    if (this._initialized || (tableOnly && this._tablesInitialized)) return;
     const abortSignal = roomSweepSignal();
-    await Promise.all([
-      this.hostsTable.createTable().catch(() => {}),
-      this.sessionsTable.createTable().catch(() => {}),
-      this.messagesTable.createTable().catch(() => {}),
-      this.authTable.createTable().catch(() => {}),
-      this.blobContainer.createIfNotExists({ abortSignal }).catch(() => {}),
-    ]);
+    const pending = this._tablesInitialized ? [] : [this.hostsTable, this.sessionsTable, this.messagesTable, this.authTable]
+      .map((table) => table.createTable().catch(() => {}));
+    if (!tableOnly) pending.push(this.blobContainer.createIfNotExists({ abortSignal }).catch(() => {}));
+    await Promise.all(pending);
     abortSignal?.throwIfAborted();
-    this._initialized = true;
+    this._tablesInitialized = true;
+    if (!tableOnly) this._initialized = true;
   }
 
   async upsertHost(host, { maxRetries = 8 } = {}) {
@@ -2994,8 +2992,8 @@ class AzureStorageStore {
     }
   }
 
-  async listHosts() {
-    await this._ensureInit();
+  async listHosts({ tableOnly = false } = {}) {
+    await this._ensureInit({ tableOnly });
     const out = [];
     for await (const entity of this.hostsTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'host'" },
@@ -3610,8 +3608,8 @@ class AzureStorageStore {
     }
   }
 
-  async listSessionsForMember(memberId, includeAll = false, { sweepAfterId, limit, abortSignal } = {}) {
-    await this._ensureInit();
+  async listSessionsForMember(memberId, includeAll = false, { sweepAfterId, limit, abortSignal, tableOnly = false } = {}) {
+    await this._ensureInit({ tableOnly });
     const sessionsOnly = `PartitionKey eq 'session' and RowKey lt '${githubOperations.statusRowPrefix}'`;
     const filter = includeAll
       ? sessionsOnly
@@ -3844,7 +3842,7 @@ class AzureStorageStore {
   async listWorkOrders(roomId, limit = 50, {
     includeAll = false, sweepAfterId, abortSignal, projection = 'full', allowBlobRead = true,
   } = {}) {
-    await this._ensureInit();
+    await this._ensureInit({ tableOnly: !allowBlobRead });
     const rid = sanitizeId(roomId);
     const filter = `PartitionKey eq 'wo_${escapeOdata(rid)}' and RowKey ge '-'`;
     const paged = sweepAfterId !== undefined;
@@ -5260,8 +5258,8 @@ class AzureStorageStore {
     }
   }
 
-  async listAgentNodes() {
-    await this._ensureInit();
+  async listAgentNodes({ tableOnly = false } = {}) {
+    await this._ensureInit({ tableOnly });
     const out = [];
     for await (const entity of this.authTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'agent'" },

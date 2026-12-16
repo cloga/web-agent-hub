@@ -5,8 +5,9 @@
 
 | Official reference | Takeaway |
 | --- | --- |
-| [GitHub Copilot: Managing agent sessions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/manage-and-track-agents) | Cross-repository session monitoring with progress, duration and a jump into the session log. Show elapsed time for the current attempt, not the age of the order. |
+| [GitHub Copilot Mission Control: Managing agent sessions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/manage-and-track-agents) | Cross-repository session monitoring with progress, duration and a jump into the session log. Show elapsed time for the current attempt, not the age of the order. |
 | [Linear: Developing the Agent Interaction](https://linear.app/developers/agent-interaction) | Explicit pending, active, attention and completion states; link to the originating session/PR rather than duplicating its details. |
+| [OpenAI Codex Cloud](https://openai.com/codex/) | Monitor parallel tasks and review results together, including on mobile. Show current work first, with queue and recent results collapsed. |
 
 **Adopted.** The Agent Dashboard answers “which node is doing what?”; Decision Inbox remains the decision surface, and the #202 goal board remains the repo-level delivery view.
 

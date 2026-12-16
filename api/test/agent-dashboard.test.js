@@ -116,20 +116,27 @@ test('applies node, room, work-order and session ACL before projecting roles and
   assert.doesNotMatch(JSON.stringify(snapshot), /private-hostname|private-user|foreign|too-old/);
 });
 
-test('Azure dashboard reads inline summaries but never downloads Blob-only legacy rows', async () => {
+test('Azure dashboard on a cold store reads inline summaries without initializing or downloading Blobs', async () => {
   const store = Object.create(AzureStorageStore.prototype);
-  store._ensureInit = async () => {};
+  const createTable = async () => {};
+  let blobInitializations = 0;
+  store.blobContainer = { createIfNotExists: async () => { blobInitializations++; } };
   store._downloadJsonBlob = () => assert.fail('must never download a Blob');
-  store.listHosts = async () => [];
-  store.listAgentNodes = async () => [node('worker')];
-  store.listSessionsForMember = async () => [room('room-a', ['worker'])];
-  store.sessionsTable = {
-    async *listEntities() {
+  store.hostsTable = { createTable, async *listEntities() {} };
+  store.messagesTable = { createTable };
+  store.authTable = { createTable, async *listEntities() { yield { payloadJson: JSON.stringify(node('worker')) }; } };
+  store.sessionsTable = { createTable, async *listEntities({ queryOptions }) {
+    if (queryOptions.filter.startsWith("PartitionKey eq 'session'")) {
+      yield { payloadJson: JSON.stringify(room('room-a', ['worker'])) };
+    } else {
       yield { listSummaryJson: JSON.stringify(order('inline')) };
       yield { payloadBlobKey: 'legacy-order.json' };
-    },
-  };
+    }
+  } };
   assert.deepEqual((await buildAgentDashboard(store, member, now)).agents[0].activeWork.map((item) => item.workOrderId), ['inline']);
+  assert.equal(blobInitializations, 0);
+  await store.listHosts();
+  assert.equal(blobInitializations, 1, 'regular store calls must still initialize Blob storage');
 });
 
 test('excludes hidden workspace work and respects queued and relocated append attempts', async () => {

@@ -185,7 +185,9 @@ function fitDashboard(generatedAt, summary, visible) {
 
 async function buildAgentDashboard(store, member, isUpdateAvailable, clock = Date.now) {
   const [nodeList, heartbeatList, sessionList] = await Promise.all([
-    store.listAgentNodes(), store.listHosts(), store.listSessionsForMember(member.memberId, member.role === 'owner'),
+    store.listAgentNodes({ tableOnly: true }),
+    store.listHosts({ tableOnly: true }),
+    store.listSessionsForMember(member.memberId, member.role === 'owner', { tableOnly: true }),
   ]);
   const now = clock();
   const nodes = new Map(nodeList.map((node) => [node.agentId, node]));
