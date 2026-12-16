@@ -100,23 +100,37 @@ function canActorUpdateParticipantCursor(auth, session, participantId) {
   return resolveParticipantHostId(cleanPid, session.participantConfigs) === auth.hostId;
 }
 
-async function readPreviousPhase(request, store, session, nodeMap) {
-  const forbidden = { status: 403, jsonBody: { error: 'Previous phase not accessible.', code: 'FORBIDDEN_REFERENCE_ACL' } };
+const forbiddenSuperMasterReference = {
+  status: 403, jsonBody: { error: 'Reference session not accessible.', code: 'FORBIDDEN_REFERENCE_ACL' },
+};
+
+async function readSuperMasterReference(request, store, session, nodeMap) {
+  const forbidden = forbiddenSuperMasterReference;
+  const scope = getQueryParam(request, 'superMasterSessionId');
+  if (scope && scope !== session.sessionId) return forbidden;
   const host = await authenticateHostRequestAsync(request, store);
   let member = authenticateMemberRequest(request);
   if (!member && host) {
     const sourceMessageId = getQueryParam(request, 'sourceMessageId');
     if (host.hostId !== session.hostId || host.agentNode?.enabled === false || session.archivedAt || session.rolloverTargetId
-      || getQueryParam(request, 'superMasterSessionId') !== session.sessionId || !sourceMessageId
+      || scope !== session.sessionId || !sourceMessageId
       || !Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.hostId === host.hostId
         && turn.sourceMessageId === sourceMessageId && turn.runnerEpoch === (session.runnerEpoch || 1))) return forbidden;
     member = loadMembers().find((entry) => entry.memberId === session.memberId);
   }
   if (!member) return host ? forbidden : { status: 401, jsonBody: { error: 'Unauthorized' } };
-  const refSessionId = getQueryParam(request, 'refSessionId') || session.previousSessionId;
+  const canRead = (candidate) => candidate && !candidate.hidden && candidate.memberId === member.memberId
+    && candidate.sessionRole !== ROUTED_FOLLOWUP_ROLE
+    && canMemberAccessSession(member, candidate, nodeMap.get(candidate.hostId), nodeMap);
+  if (!canRead(session)) return forbidden;
+  const explicitRefId = getQueryParam(request, 'refSessionId');
+  const refSessionId = explicitRefId || session.previousSessionId;
   if (!refSessionId || sanitizeId(refSessionId) !== refSessionId) return forbidden;
-  const refSession = await resolvePreviousPhase(store, session, refSessionId, member, nodeMap);
-  if (!refSession) return forbidden;
+  if (explicitRefId) {
+    const refSession = await store.getSession(refSessionId);
+    if (!canRead(refSession)) return forbidden;
+    if (refSession.isSuperMaster && !await resolvePreviousPhase(store, session, refSessionId, member, nodeMap)) return forbidden;
+  } else if (!await resolvePreviousPhase(store, session, refSessionId, member, nodeMap)) return forbidden;
 
   const messageId = getQueryParam(request, 'messageId');
   const before = getQueryParam(request, 'before');
@@ -127,18 +141,18 @@ async function readPreviousPhase(request, store, session, nodeMap) {
   if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0
     || (messageId && (before || sanitizeId(messageId) !== messageId))
     || (!messageId && (offset || (before && sanitizeId(before) !== before)))) {
-    return { status: 400, jsonBody: { error: 'Invalid previous phase cursor or page size.' } };
+    return { status: 400, jsonBody: { error: 'Invalid reference cursor or page size.' } };
   }
   const headers = { 'Cache-Control': 'no-store' };
   if (messageId) {
     const message = await store.getMessage(refSessionId, messageId);
-    if (!message || message.hidden) return { status: 404, jsonBody: { error: 'Message not found in previous phase.' } };
+    if (!message || message.hidden) return { status: 404, jsonBody: { error: 'Message not found in reference session.' } };
     return { status: 200, headers, jsonBody: { mode: 'message_page', refSessionId, messageId, role: message.role,
       createdAt: message.createdAt, ...(offset === 0 && message.attachments?.length ? { attachments: message.attachments } : {}),
       ...sliceUtf8Page(message.content, offset, Math.min(8192, Math.max(256, limit))) } };
   }
   if (before && !await store.getMessage(refSessionId, before)) {
-    return { status: 400, jsonBody: { error: 'Cursor not found in previous phase.' } };
+    return { status: 400, jsonBody: { error: 'Cursor not found in reference session.' } };
   }
   const page = await store.listMessagePage(refSessionId, { limit: Math.min(12, limit), before });
   const messages = page.messages.filter((message) => !message.hidden).map((message) => {
@@ -167,8 +181,10 @@ function createRoomCollaborationHandlers({
     const session = await store.getSession(sessionId);
     if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
 
+    const primaryPhase = isPrimaryPhase(session);
+    if (!primaryPhase && getQueryParam(request, 'superMasterSessionId')) return forbiddenSuperMasterReference;
     const { nodeMap } = await loadNodeAndHostMaps(store);
-    if (isPrimaryPhase(session)) return readPreviousPhase(request, store, session, nodeMap);
+    if (primaryPhase) return readSuperMasterReference(request, store, session, nodeMap);
     const auth = await authorizeRoomReadAccess(request, store, session);
     if (!auth.authorized) {
       return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };

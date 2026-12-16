@@ -59,7 +59,7 @@ function summarizeAskTelemetry(runs) {
       count(clientReceipt, source.answerDelivery?.result);
       count(terminal, attempt?.terminal?.outcome);
       for (const key of ['dispatchMs', 'firstReplyMs', 'storedMs']) duration(key, source.stages?.[key]);
-      for (const key of ['receivedMs', 'startedMs']) duration(key, attempt?.[key]);
+      for (const key of ['receivedMs', 'startedMs']) duration(key, (attempt || source.stages)?.[key]);
       if (attempt?.terminal) duration('terminalMs', askElapsed(run, Date.parse(attempt.terminal.observedAt)));
       for (const key of CLIENT_TIMINGS) duration(key, source.answerDelivery?.[key]);
     }

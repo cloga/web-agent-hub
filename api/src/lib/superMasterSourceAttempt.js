@@ -39,6 +39,23 @@ function acceptsSourceReply(run, hostId, witness, status) {
   return attempt ? matchAttempt(attempt, witness) && Boolean(attempt.claimId && attempt.claimId === witness.claimId) : !witness;
 }
 
+async function recordUnboundAskStage(store, runId, hostId, kind) {
+  const key = kind === 'ask.received' ? 'receivedMs' : 'startedMs';
+  const eligibleTarget = (run) => run.askWaitMode && !findSourceAttempt(run, hostId)
+    && run.results.find((r) => r.hostId === hostId && r.stages?.dispatch !== 'not_sent'
+      && (r.status === 'pending' || r.receiptId));
+  const updated = await store.mutateSuperMasterRun(runId, (run) => {
+    const now = Date.now();
+    const target = eligibleTarget(run);
+    if (!target || !(now < Date.parse(run.deadlineAt)) || target.stages?.[key] !== undefined) return null;
+    return { ...run, results: run.results.map((r) => r === target
+      ? { ...r, stages: { ...r.stages, [key]: askElapsed(run, now) } } : r) };
+  });
+  return updated && Date.now() < Date.parse(updated.deadlineAt) && eligibleTarget(updated)?.stages?.[key] !== undefined
+    ? { status: 200, jsonBody: { ok: true } }
+    : { status: 409, jsonBody: { code: 'ASK_STAGE_CONFLICT', error: 'The source is no longer accepting this stage.' } };
+}
+
 async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeClaim) {
   const claim = body.kind === 'attempt.claim';
   const started = body.kind === 'attempt.started';
@@ -82,4 +99,5 @@ async function recordSourceAttemptEvent(store, runId, hostId, body, authorizeCla
     : { status: 409, jsonBody: { code: 'ASK_ATTEMPT_CONFLICT', error: 'The source attempt is no longer accepting this event.' } };
 }
 
-module.exports = { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed, TERMINAL_WINDOW_MS, isAskRuntimeId: uuid };
+module.exports = { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage,
+  hashSourceValue, askElapsed, TERMINAL_WINDOW_MS, isAskRuntimeId: uuid };

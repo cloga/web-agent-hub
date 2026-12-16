@@ -181,7 +181,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.116',
+    version = '0.2.117',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -3522,10 +3522,13 @@ export class WebAgentHubBridge {
       if (remaining <= 0) return finishPending();
       const scoped = Number.isFinite(res.data?.run?.elapsedMs);
       const cadence = scoped ? 2000 : 1000;
-      const delay = Math.min(cadence, remaining);
+      // Leave time for one last scoped read rather than sleeping across the foreground deadline.
+      const finalReadBudget = 750;
+      const finalFastPoll = scoped && waitMode !== 'background' && remaining <= cadence + finalReadBudget;
+      const delay = finalFastPoll ? Math.max(0, remaining - finalReadBudget) : Math.min(cadence, remaining);
       if (scoped && waitMode === 'background' && remaining <= cadence) {
         if (remaining <= 1) return finishPending();
-      } else {
+      } else if (delay > 0) {
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
       if (Date.now() >= deadline) continue;
@@ -3546,6 +3549,11 @@ export class WebAgentHubBridge {
         ...poll,
         data: poll.ok ? { ...poll.data, runId } : { ...res.data, ...poll.data },
       };
+      if (finalFastPoll && isPending()) {
+        const timeLeft = deadline - Date.now();
+        if (timeLeft > 0) await new Promise((resolve) => setTimeout(resolve, timeLeft));
+        return finishPending();
+      }
       if (waitMode === 'background' && scoped && delay === remaining && isPending()) return finishPending();
     }
     return {
@@ -3982,24 +3990,23 @@ export class WebAgentHubBridge {
       },
       {
         name: 'read_session_reference',
-        description: '只读查询 Group 关联参考会话；回查 Super Master 旧阶段时，roomId 填当前阶段、refSessionId 填上一阶段，使用 before 翻页。',
+        description: '只读查询同一所有者的会话或 Super Master 旧阶段。roomId 填当前 Super Master 阶段；链接 /?session=...&msg=... 中的 session 填 refSessionId，msg 填 messageId。',
         parameters: {
           type: 'object',
           properties: {
-            roomId: { type: 'string', description: '目标 Group 或当前 Super Master 阶段的 sessionId' },
+            roomId: { type: 'string', description: '可选：当前 Super Master 阶段的 sessionId，默认当前阶段' },
             refSessionId: { type: 'string', description: '可选：参考会话 ID' },
             messageId: { type: 'string', description: '可选：消息 ID' },
             offset: { type: 'number', description: '可选：分页偏移量' },
             limit: { type: 'number', description: '可选：分页大小' },
-            before: { type: 'string', description: '旧阶段消息目录翻页：上页返回的 nextBeforeCursor' },
+            before: { type: 'string', description: '会话消息目录翻页：上页返回的 nextBeforeCursor' },
           },
-          required: ['roomId'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
           notify('正在读取参考会话内容…');
           return this.readSessionReference({
-            sessionId: args.roomId,
+            sessionId: args.roomId || smSid,
             refSessionId: args.refSessionId || '',
             messageId: args.messageId || '',
             offset: args.offset !== undefined ? args.offset : 0,
@@ -4219,6 +4226,19 @@ export class WebAgentHubBridge {
       this._seenBoundedAsks.set(runId, expires);
     }
     const replyPath = `/api/super-master/runs/${encodeURIComponent(runId)}/reply`;
+    const reportUnboundStages = !attempt && payload.boundedAsk === true && payload.askLifecycleAcks === true;
+    const reportStage = async (body) => {
+      const post = () => this._hubApiRequest('POST', replyPath, body, { timeoutMs: 2000 });
+      let report = await post();
+      if (!report.ok && (report.httpStatus === 0 || report.httpStatus >= 500)) report = await post();
+      if (!report.ok && (!body.attempt || report.httpStatus !== 409)) {
+        this.logger.warn('[web-agent-hub] Super Master source stage not confirmed by Hub.', body.kind, report.httpStatus);
+      }
+    };
+    const sendStage = (body) => {
+      void reportStage(body).catch(() => this.logger.warn('[web-agent-hub] Super Master source stage request failed.', body.kind));
+    };
+    if (reportUnboundStages) sendStage({ kind: 'ask.received' });
     const reportAnswerReceipt = async (observation, witness) => {
       if (!observation || payload.boundedAsk !== true || payload.answerReceiptTelemetry !== true) return;
       const report = await this._hubApiRequest('POST', replyPath, {
@@ -4411,16 +4431,13 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
-        ...(witness ? {
+        ...(witness || reportUnboundStages ? {
           askLifecycle: {
             submitted: () => { submitted = true; },
             started: () => {
               if (!submitted || startReported || payload.boundedAsk !== true || isExpired()) return;
               startReported = true;
-              this._hubApiRequest('POST', replyPath, { kind: 'attempt.started', attempt: witness }, { timeoutMs: 2000 })
-                .then((report) => {
-                  if (!report.ok && report.httpStatus !== 409) this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.');
-                }, () => this.logger.warn('[web-agent-hub] Super Master source start not confirmed by Hub.'));
+              sendStage(witness ? { kind: 'attempt.started', attempt: witness } : { kind: 'ask.started' });
             },
             terminal: (value) => { if (submitted && !outcome) outcome = value; },
           },

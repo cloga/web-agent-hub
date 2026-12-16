@@ -62,7 +62,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
-const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
+const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, isActiveLeadTriageRun,
@@ -1974,6 +1974,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       timeoutMs: validated.timeoutMs,
       deadlineAt,
       ...(waitMode ? { boundedAsk: true, answerReceiptTelemetry: true } : {}),
+      ...(waitMode && !target.attempt ? { askLifecycleAcks: true } : {}),
       reasoningEffort: resolvedAskEffort,
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
@@ -2258,6 +2259,12 @@ async function handleSuperMasterRunReply(request) {
   if (['attempt.claim', 'attempt.started', 'attempt.terminal'].includes(body.kind)) {
     return recordSourceAttemptEvent(store, runId, hostId, body,
       (latest, attempt) => authorizeSourceClaim(store, latest, attempt));
+  }
+  if (['ask.received', 'ask.started'].includes(body.kind)) {
+    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), hostId)) {
+      return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    }
+    return recordUnboundAskStage(store, runId, hostId, body.kind);
   }
   if (body.kind === 'answer.receipt') {
     if (!run.askWaitMode || run.answerReceiptTelemetry !== true) {
