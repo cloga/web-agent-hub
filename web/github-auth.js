@@ -9,6 +9,26 @@
   const LABELS = { auth_required: '需要登录 GitHub', error: 'GitHub 状态检查失败', pending: '等待宿主机响应…',
     code_ready: '输入设备码完成授权', succeeded: '操作成功', failed: '操作失败',
     cancel_pending: '正在取消，等待送达…', cancelled: '已取消', timed_out: '操作超时，请重试' };
+  const AUTH_EVENTS = {
+    login_started: '开始登录', login_succeeded: '已保存登录凭据', login_failed: '登录失败',
+    refresh_succeeded: '已刷新令牌', refresh_failed: '令牌刷新失败', refresh_skipped_reused: '复用同机已更新的令牌',
+    probe_transition: '状态变化', probe_error: '探测异常', logout: '退出登录',
+  };
+  const AUTH_STATES = { authenticated: '已登录', auth_required: '未登录', error: '异常' };
+  const AUTH_REASONS = {
+    github_auth_required: '无有效登录', github_unauthorized: '凭据被拒绝', github_etimedout: '请求超时',
+    github_dns_failed: 'DNS 解析失败', github_connection_refused: '连接被拒绝', github_tls_failed: 'TLS 校验失败',
+    github_api_failed: 'GitHub 探测失败', github_token_expired: '令牌已过期', github_refresh_expired: '刷新令牌已过期',
+    github_refresh_rejected: '刷新被拒绝', github_refresh_unavailable: '刷新服务暂不可用',
+    cli_unavailable: 'gh 不可用', cli_upgrade_required: '需升级 gh', device_login_unconfigured: '设备登录未配置',
+    login_failed: '登录失败', cancelled: '已取消', invalid_refresh_configuration: '刷新配置无效',
+    bad_refresh_token: '刷新令牌无效', incorrect_client_credentials: 'OAuth 客户端无效',
+    invalid_grant: '授权已失效', access_denied: '授权被拒绝', expired_token: '授权已过期',
+  };
+  const labelFor = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : '';
+  const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{8}$/.test(value) ? `fp:${value}` : '';
+  const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? `HTTP ${value}` : '';
+  const displayTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
   const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
@@ -88,6 +108,48 @@
     const el = node('span', text, 'auth-status');
     if (positive) el.dataset.state = 'positive';
     return el;
+  }
+  function appendDiagnostics(row, info, item, hostId, openTimelines) {
+    const expires = Date.parse(item.tokenExpiresAt);
+    if (Number.isFinite(expires)) {
+      const minutes = Math.ceil((expires - Date.now()) / 60000);
+      const expiry = badge(minutes <= 0 ? '令牌已过期' : minutes < 60 ? `${minutes} 分钟后过期`
+        : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟后过期`, minutes > 0);
+      expiry.title = displayTime(item.tokenExpiresAt);
+      info.append(expiry);
+    }
+    const refreshed = displayTime(item.lastRefreshedAt);
+    if (refreshed) info.append(badge(`刷新于 ${refreshed}`));
+    const failure = labelFor(AUTH_REASONS, item.lastFailureReason
+      || (item.status !== 'authenticated' && item.lastReason !== 'github_auth_required' && item.lastReason));
+    if (failure) info.append(badge(`最近异常：${failure}`));
+    const http = httpStatus(item.lastHttpStatus);
+    if (http) info.append(badge(http));
+    const fp = fingerprint(item.tokenFingerprint);
+    if (fp) info.append(badge(fp));
+    if (item.status !== 'authenticated' && Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures > 0) {
+      info.append(badge(`连续异常 ${item.consecutiveFailures} 次`));
+    }
+    if (!Array.isArray(item.recentEvents) || !item.recentEvents.length) return;
+    const timeline = node('details', '', 'github-auth-timeline');
+    timeline.dataset.profileKey = JSON.stringify([hostId, item.profileId]);
+    timeline.open = openTimelines.has(timeline.dataset.profileKey);
+    const list = node('ol');
+    for (const event of item.recentEvents.slice(-10).reverse()) {
+      const name = labelFor(AUTH_EVENTS, event?.event), at = displayTime(event?.ts);
+      if (!name || !at) continue;
+      const reason = labelFor(AUTH_REASONS, event.reason);
+      const entry = node('li');
+      const time = node('time', at);
+      time.dateTime = event.ts;
+      entry.append(time, node('span', [name, labelFor(AUTH_STATES, event.status), reason, httpStatus(event.httpStatus),
+        fingerprint(event.tokenFingerprint), event.hostId].filter(Boolean).join(' · ')));
+      list.append(entry);
+    }
+    if (list.childElementCount) {
+      timeline.append(node('summary', `状态日志（${list.childElementCount}）`), list);
+      row.append(timeline);
+    }
   }
   function input(form, title, maxLength, pattern = '') {
     const label = node('label', title), element = node('input', '', 'text-input');
@@ -950,6 +1012,8 @@
       this.changed();
     }
     renderHosts() {
+      const openTimelines = new Set([...this.hostList.querySelectorAll('.github-auth-timeline[open]')]
+        .map((timeline) => timeline.dataset.profileKey));
       this.hostList.textContent = '';
       this.hostAddButtons = new Map();
       const profiles = new Set(), signedIn = new Map();
@@ -989,6 +1053,7 @@
                 : 'GitHub CLI 可用';
         head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
           node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
+        if (host.machineGroupId) head.append(node('p', `机器组 ${host.machineGroupId}`, 'settings-hint'));
         if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
         if (host.online && host.githubAuth?.cliUpgradeRequired) head.append(node('p', CLI_UPGRADE_HINT, 'settings-hint'));
         if (host.online && host.githubAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
@@ -1031,6 +1096,7 @@
             actions.append(control);
           }
           row.append(actions);
+          appendDiagnostics(row, info, item, host.hostId, openTimelines);
           section.append(row);
         }
         this.hostList.append(section);

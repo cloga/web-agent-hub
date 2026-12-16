@@ -387,6 +387,8 @@ export class WebAgentHubBridge {
     this.githubAuth = githubAuthController || createGitHubAuthController({
       logger: this.logger,
       ...githubAuthOptions,
+      hostId: this.hostId,
+      getMachineGroupId: () => this.hostTelemetry.snapshot().machineGroupId,
       onProfileChanged: () => {
         if (this.stopped) return;
         this._readToolchainReadiness(this.githubAuth.getCached(), true);

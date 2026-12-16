@@ -8,6 +8,7 @@ import {
   HOSTS_FILE, OAUTH_FILE, profileFileStat, profileFileIdentity, readOAuthProfile, canRefreshOAuthProfile,
   oauthProfileSummary, writeOAuthProfile, invalidateOAuthProfile, removeProfileFile, profileLockOwner, withOAuthProfileLock,
 } from './githubOAuthProfile.mjs';
+import { AUTH_EVENTS_FILE, authReason, createGitHubAuthEvents, githubTokenMetadata, looksLikeGitHubSecret } from './githubAuthEvents.mjs';
 import { resolveGhExecutable } from './gitExec.mjs';
 import { normalizeGitRepoInput } from './gitRepo.mjs';
 
@@ -23,6 +24,7 @@ const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const CLI_VERSION = /^gh version (\d{1,3}\.\d{1,3}\.\d{1,3})(?:[-+\s]|$)/m;
 const AUTH_UNAUTHORIZED_RE = /\b(?:HTTP 401|401 unauthorized|Bad credentials|refresh_expired)\b/i;
+const httpStatusFrom = (text) => Number(/\bHTTP\s+([1-5]\d{2})\b/i.exec(text || '')?.[1]) || undefined;
 const GO_TIMEOUT_RE = /\b(?:timed out|i\/o timeout|context deadline exceeded|Client\.Timeout|TLS handshake timeout)\b/i;
 const caches = new Map();
 export const isGitHubCliUnsupportedFlagError = (text) =>
@@ -36,10 +38,10 @@ export function classifyGitHubProbeError(state, errorText = '') {
   return 'github_api_failed';
 }
 const safeLogin = (value) => typeof value === 'string' && LOGIN.test(value)
-  && !/^(?:gh[pousr]_|github_pat_)/i.test(value) ? value : '';
+  && !looksLikeGitHubSecret(value) ? value : '';
 export const validateGitHubProfileId = (id) => typeof id === 'string' && PROFILE_ID.test(id)
   && id !== '.' && id !== '..' && !/[. ]$/.test(id)
-  && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(id);
+  && !looksLikeGitHubSecret(id) && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(id);
 
 export function resolveGitHubProfile(profileId, { homeDir = os.homedir(), fsImpl = fs, create = false, env = process.env } = {}) {
   if (!validateGitHubProfileId(profileId)) throw new Error('Invalid GitHub profile ID.');
@@ -76,7 +78,7 @@ export function resolveGitHubProfile(profileId, { homeDir = os.homedir(), fsImpl
     }
   }
   // Never let gh follow a credential/config file link outside the isolated directory.
-  for (const name of [HOSTS_FILE, 'config.yml', OAUTH_FILE]) profileFileStat(fsImpl, path.join(current, name));
+  for (const name of [HOSTS_FILE, 'config.yml', OAUTH_FILE, AUTH_EVENTS_FILE]) profileFileStat(fsImpl, path.join(current, name));
   profileLockOwner(fsImpl, current);
   return { profileId, configDir: current };
 }
@@ -166,15 +168,17 @@ export function parseGitHubAuthStatusJson(raw) {
   }
   const unauthorized = activeEntry.state === 'refresh_expired'
     || (activeEntry.state === 'error' && AUTH_UNAUTHORIZED_RE.test(activeEntry.error || ''));
+  const httpStatus = httpStatusFrom(activeEntry.error);
   if (unauthorized || (activeEntry.state === 'error' && /\bno token available\b/i.test(activeEntry.error || ''))) {
     return {
-      active: { status: 'auth_required', login, reason: unauthorized ? 'github_unauthorized' : 'github_auth_required', timedOut: false },
+      active: { status: 'auth_required', login, reason: unauthorized ? 'github_unauthorized' : 'github_auth_required', timedOut: false,
+        ...(httpStatus ? { httpStatus } : {}) },
       authenticatedLogins,
     };
   }
   const reason = classifyGitHubProbeError(activeEntry.state, activeEntry.error);
   return {
-    active: { status: 'error', login, reason, timedOut: reason === 'github_etimedout' },
+    active: { status: 'error', login, reason, timedOut: reason === 'github_etimedout', ...(httpStatus ? { httpStatus } : {}) },
     authenticatedLogins,
   };
 }
@@ -185,7 +189,7 @@ function profileSummary(active, profileId, checkedAt) {
     ...(active.timedOut ? { probeTimedOut: true } : {}) };
 }
 
-async function probeGitHubProfile(profile, checkedAt, options) {
+async function probeGitHubProfile(profile, checkedAt, options, events) {
   const { profileId, configDir } = profile;
   const disk = options.fsImpl || fs;
   const read = () => readOAuthProfile(disk, configDir, safeLogin);
@@ -197,10 +201,26 @@ async function probeGitHubProfile(profile, checkedAt, options) {
   if (profileId === 'default') return options.cliUpgradeRequired
     ? { profileId, status: 'error', host: 'github.com', checkedAt } : profileSummary(await status(), profileId, checkedAt);
   let observed = read();
-  const signedOut = (login) => ({ profileId, status: 'auth_required', host: 'github.com', checkedAt,
-    ...(login ? { login } : {}), ...oauthProfileSummary(observed.state) });
-  if (options.cliUpgradeRequired && observed.signedIn) return { profileId, status: 'error', host: 'github.com', checkedAt };
-  const refresh = async () => {
+  const started = Date.now();
+  const metadata = () => events ? tokenMetadata(disk, profile, observed.state, options) : {};
+  const checkedStatus = async () => {
+    const version = events && profileFileIdentity(profileFileStat(disk, path.join(configDir, HOSTS_FILE)));
+    const token = metadata();
+    const active = await status();
+    const unchanged = version && version === profileFileIdentity(profileFileStat(disk, path.join(configDir, HOSTS_FILE)));
+    return { active, token: unchanged ? token : {} };
+  };
+  const observe = (active, probeError = active.status === 'error', token = metadata()) => {
+    const sameLogin = !active.login || !token.login || active.login.toLowerCase() === token.login.toLowerCase();
+    return events?.probe({ ...(sameLogin ? token : {}), ...active, durationMs: Date.now() - started }, { probeError });
+  };
+  const summarize = async (active, state = observed.state, probeError, token) => ({
+    ...profileSummary(active, profileId, checkedAt), ...oauthProfileSummary(state), ...await observe(active, probeError, token),
+  });
+  const signedOut = (reason) => summarize({ status: 'auth_required', login: observed.state?.login, reason });
+  if (options.cliUpgradeRequired && observed.signedIn) return summarize({ status: 'error', reason: 'cli_upgrade_required' }, null);
+  let rejected;
+  const refresh = async (began) => {
     const signal = options.signal;
     await withOAuthProfileLock(disk, configDir, signal, async () => {
       checkWritableProfile(profile, options);
@@ -210,7 +230,13 @@ async function probeGitHubProfile(profile, checkedAt, options) {
         || current.state?.refreshedAt !== observed.state?.refreshedAt);
       observed = current;
       const { state } = current;
-      if (updated || !canRefreshOAuthProfile(state)) return;
+      if (updated) {
+        if (current.signedIn && !state?.refreshRejected) await events?.record('refresh_skipped_reused', {
+          ...metadata(), durationMs: Date.now() - began,
+        }, true);
+        return;
+      }
+      if (!canRefreshOAuthProfile(state)) return;
       let credentials;
       try {
         // Once the exchange starts, finish saving its bounded result even if the operation is cancelled.
@@ -221,20 +247,28 @@ async function probeGitHubProfile(profile, checkedAt, options) {
         if (!error.permanent) throw error;
         invalidateOAuthProfile(disk, configDir, state);
         observed = read();
+        rejected = error;
+        await events?.record('refresh_failed', { ...metadata(), status: 'auth_required',
+          reason: authReason(error.code, 'github_refresh_rejected'), httpStatus: error.httpStatus,
+          durationMs: Date.now() - began }, true);
         return;
       }
       writeOAuthProfile(disk, configDir, { ...credentials, clientId: state.clientId, login: state.login }, state);
       observed = read();
+      await events?.record('refresh_succeeded', { ...metadata(), httpStatus: credentials.httpStatus, durationMs: Date.now() - began }, true);
     });
   };
   let attempted = false;
   const attemptRefresh = async () => {
     attempted = true;
-    try { await refresh(); } catch (error) {
+    const began = Date.now();
+    try { await refresh(began); } catch (error) {
       if (options.signal?.aborted) throw error;
-      return { profileId, status: 'error', host: 'github.com', checkedAt,
-        ...(error.code === 'GITHUB_TIMEOUT' ? { probeTimedOut: true } : {}),
-        ...oauthProfileSummary(observed.state) };
+      const timedOut = error.code === 'GITHUB_TIMEOUT';
+      const failure = { status: 'error', timedOut, reason: authReason(error.code,
+        timedOut ? 'github_etimedout' : 'github_refresh_unavailable'), httpStatus: error.httpStatus };
+      await events?.record('refresh_failed', { ...metadata(), ...failure, durationMs: Date.now() - began });
+      return summarize(failure, observed.state, false);
     }
   };
   const now = Date.now();
@@ -244,20 +278,29 @@ async function probeGitHubProfile(profile, checkedAt, options) {
     const failure = await attemptRefresh();
     if (failure) return failure;
   }
-  if (!observed.signedIn || (writable && (observed.state?.refreshRejected
-    || (observed.state?.refreshToken && !canRefreshOAuthProfile(observed.state) && expiry <= now)))) {
-    return signedOut(observed.state?.login);
-  }
-  let active = await status();
+  const unavailable = () => observed.state?.refreshRejected
+    ? 'github_refresh_rejected' : observed.state?.refreshToken && !canRefreshOAuthProfile(observed.state)
+      && Date.parse(observed.state.accessTokenExpiresAt) <= now ? 'github_refresh_expired' : '';
+  if (rejected) return summarize({ status: 'auth_required', login: observed.state?.login,
+    reason: 'github_refresh_rejected', httpStatus: rejected.httpStatus });
+  if (!observed.signedIn || (writable && unavailable())) return signedOut(unavailable() || 'github_auth_required');
+  let { active, token } = await checkedStatus();
   if (!attempted && writable && active.reason === 'github_unauthorized' && canRefreshOAuthProfile(observed.state)
     && (!active.login || active.login.toLowerCase() === observed.state.login.toLowerCase())) {
+    await observe(active, false, token);
     const failure = await attemptRefresh();
     if (failure) return failure;
-    if (!observed.signedIn || observed.state?.refreshRejected) return signedOut(observed.state?.login);
-    active = await status();
+    if (rejected || !observed.signedIn || observed.state?.refreshRejected) {
+      return summarize({ status: 'auth_required', login: observed.state?.login,
+        reason: unavailable() || 'github_auth_required', httpStatus: rejected?.httpStatus });
+    }
+    ({ active, token } = await checkedStatus());
   }
   const sameLogin = !active.login || active.login.toLowerCase() === observed.state?.login.toLowerCase();
-  return { ...profileSummary(active, profileId, checkedAt), ...oauthProfileSummary(sameLogin ? observed.state : null) };
+  if (sameLogin && active.status === 'auth_required' && Date.parse(observed.state?.accessTokenExpiresAt) <= now) {
+    active = { ...active, reason: 'github_token_expired' };
+  }
+  return summarize(active, sameLogin ? observed.state : null, undefined, token);
 }
 
 async function executeGitHub(args, configDir, options) {
@@ -285,7 +328,9 @@ async function executeGitHub(args, configDir, options) {
   if (isGitHubCliUnsupportedFlagError(cleanDiagnostics)) {
     throw Object.assign(new Error('GitHub CLI upgrade required.'), { code: 'GITHUB_CLI_UPGRADE_REQUIRED' });
   }
-  throw new Error('Missing GitHub auth summary.');
+  throw Object.assign(new Error('Missing GitHub auth summary.'), {
+    code: classifyGitHubProbeError('', cleanDiagnostics), httpStatus: httpStatusFrom(cleanDiagnostics),
+  });
 }
 
 async function probeGitHubCliVersion(options) {
@@ -433,19 +478,31 @@ export async function probeGitHubAuth(options = {}) {
     const profiles = [];
     for (const profileId of ids) {
       if (options.shouldCancel?.()) throw new Error('GitHub probe cancelled.');
+      let profile, events;
+      const started = Date.now();
       try {
-        const profile = resolveGitHubProfile(profileId, { ...options, homeDir, fsImpl });
-        const summary = await probeGitHubProfile(profile, checkedAt, { ...options, cliUpgradeRequired });
+        profile = resolveGitHubProfile(profileId, { ...options, homeDir, fsImpl });
+        events = profileEvents(profile, options);
+        const summary = await probeGitHubProfile(profile, checkedAt, { ...options, cliUpgradeRequired }, events);
         probeTimedOut ||= summary.probeTimedOut === true;
         profiles.push(summary);
       } catch (error) {
-        if (error.terminationUnconfirmed) throw error;
+        if (error.terminationUnconfirmed) {
+          throw Object.assign(new Error('GitHub process termination unconfirmed.'), { terminationUnconfirmed: true });
+        }
+        if (options.shouldCancel?.() || options.signal?.aborted) throw new Error('GitHub probe cancelled.');
         if (error.code === 'GITHUB_CLI_UNAVAILABLE') cliAvailable = false;
         if (error.code === 'GITHUB_CLI_UPGRADE_REQUIRED') cliUpgradeRequired = true;
-        const timedOut = ['GITHUB_TIMEOUT', 'ETIMEDOUT'].includes(error.code);
+        const timedOut = ['GITHUB_TIMEOUT', 'ETIMEDOUT', 'github_etimedout'].includes(error.code);
+        const reason = error.code === 'GITHUB_CLI_UNAVAILABLE' ? 'cli_unavailable'
+          : error.code === 'GITHUB_CLI_UPGRADE_REQUIRED' ? 'cli_upgrade_required'
+            : timedOut ? 'github_etimedout' : authReason(error.code, 'github_api_failed');
+        const diagnostics = events && await events.probe({ ...tokenMetadata(fsImpl, profile, null, options), status: 'error',
+          reason, httpStatus: Number.isInteger(error.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599
+            ? error.httpStatus : undefined, durationMs: Date.now() - started }, { probeError: true });
         probeTimedOut ||= timedOut;
         profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt,
-          ...(timedOut ? { probeTimedOut: true } : {}) });
+          ...(timedOut ? { probeTimedOut: true } : {}), ...diagnostics });
       }
     }
     if (cliUpgradeRequired && (!options.execute || options.launch) && !options.shouldCancel?.()) {
@@ -490,6 +547,22 @@ function checkWritableProfile(profile, options, create = false) {
   const checked = resolveGitHubProfile(profile.profileId, { ...options, create });
   if (checked.configDir !== profile.configDir) throw new Error('GitHub profile directory changed.');
   if (isNativeGitHubProfile(checked, options)) throw new Error('Default GitHub profile is read-only.');
+}
+
+function profileEvents(profile, options) {
+  if (['default', 'native'].includes(profile.profileId.toLowerCase()) || isNativeGitHubProfile(profile, options)) return;
+  return createGitHubAuthEvents(profile, {
+    disk: options.fsImpl || fs, hostId: options.hostId, getMachineGroupId: options.getMachineGroupId,
+    signal: options.signal, logger: options.logger || console, checkWritable: () => checkWritableProfile(profile, options),
+  });
+}
+
+function tokenMetadata(disk, profile, state, options) {
+  try { return githubTokenMetadata(disk, profile.configDir, state); }
+  catch {
+    (options.logger || console).warn('[web-agent-hub] GitHub auth token metadata unavailable.');
+    return {};
+  }
 }
 
 function localRepoBindings(env) {
@@ -581,10 +654,13 @@ export function createGitHubAuthController(options = {}) {
           || (previous && (previous.cliAvailable !== snapshot.cliAvailable
             || Boolean(previous.cliUpgradeRequired) !== Boolean(snapshot.cliUpgradeRequired)
             || Boolean(previous.probeTimedOut) !== Boolean(snapshot.probeTimedOut)
-            || snapshot.profiles.some(({ profileId, status, login, probeTimedOut, refreshable, tokenExpiresAt, lastRefreshedAt }) => {
+            || snapshot.profiles.some(({ profileId, status, login, probeTimedOut, refreshable, tokenExpiresAt, lastRefreshedAt,
+              lastReason, lastHttpStatus, tokenFingerprint, recentEvents }) => {
               const old = oldProfiles.get(profileId);
               return old ? old.status !== status || old.login !== login || old.probeTimedOut !== probeTimedOut
                 || old.refreshable !== refreshable || old.tokenExpiresAt !== tokenExpiresAt || old.lastRefreshedAt !== lastRefreshedAt
+                || old.lastReason !== lastReason || old.lastHttpStatus !== lastHttpStatus || old.tokenFingerprint !== tokenFingerprint
+                || JSON.stringify(old.recentEvents) !== JSON.stringify(recentEvents)
                 : status === 'authenticated';
             })
             || previous.profiles.some(({ profileId, status }) => status === 'authenticated'
@@ -646,7 +722,11 @@ export function createGitHubAuthController(options = {}) {
     seen.add(operation.operationId);
     if (seen.size > 256) seen.delete(seen.values().next().value);
     let delivery = Promise.resolve();
+    let loginStarted, recheckDiagnostics = false;
+    const disk = options.fsImpl || fs;
+    let events;
     try {
+      if (action !== 'refresh') events = profileEvents(profile, { ...options, signal: lifetime.signal });
       await report(operation, 'pending');
       if (cache.pending) await cache.pending;
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
@@ -665,13 +745,16 @@ export function createGitHubAuthController(options = {}) {
         }
       }
       if (action === 'login' && !snapshot) {
+        checkWritableProfile(profile, options, true);
+        loginStarted = Date.now();
+        await events?.record('login_started', { login: expectedLogin });
         const clientId = request.clientId === undefined ? localClientId : request.clientId;
         if (!isGitHubDeviceLoginConfigured(clientId)) {
           throw Object.assign(new Error('GitHub device login is not configured.'), { code: 'device_login_unconfigured' });
         }
         if (cache.value?.cliUpgradeRequired) {
           const precheck = await probe({ profileIds: ['default'], explicitOnly: true, force: true, operation, cache: {} });
-          if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
+          operation.abort.signal.throwIfAborted();
           if (precheck.cliUpgradeRequired) {
             const previous = cache.value;
             cache.value = {
@@ -684,8 +767,7 @@ export function createGitHubAuthController(options = {}) {
             cache.at = Date.now();
             observedSnapshot = cache.value;
             options.onProfileChanged?.();
-            await report(operation, 'cli_upgrade_required');
-            return;
+            throw Object.assign(new Error('GitHub CLI upgrade required.'), { code: 'cli_upgrade_required' });
           }
           if (precheck.cliAvailable && precheck.profiles.every((item) => item.status !== 'error')) {
             const { cliUpgradeRequired: _u, cliVersion: _v, ...rest } = cache.value;
@@ -704,25 +786,28 @@ export function createGitHubAuthController(options = {}) {
           if (timeout.aborted || Date.now() >= expiresAt) throw Object.assign(new Error('GitHub login expired.'), { code: 'timeout' });
           throw error;
         });
-        if (operation.cancelled || disposed) { await delivery; await report(operation, 'cancelled'); return; }
+        operation.abort.signal.throwIfAborted();
         if (timeout.aborted) throw Object.assign(new Error('GitHub login expired.'), { code: 'timeout' });
         if (!safeLogin(credentials.login) || (expectedLogin && credentials.login.toLowerCase() !== expectedLogin)) {
           throw new Error('Unexpected GitHub login.');
         }
-        const disk = options.fsImpl || fs;
-        checkWritableProfile(profile, options, true);
-        await withOAuthProfileLock(disk, profile.configDir, signal, () => {
+        await withOAuthProfileLock(disk, profile.configDir, signal, async () => {
           checkWritableProfile(profile, options);
           signal.throwIfAborted();
           writeOAuthProfile(disk, profile.configDir, credentials);
+          await events?.record('login_succeeded', { ...tokenMetadata(disk, profile, readOAuthProfile(disk, profile.configDir, safeLogin).state, options),
+            status: 'authenticated', httpStatus: credentials.httpStatus, durationMs: Date.now() - loginStarted }, true);
+          loginStarted = undefined;
         });
       } else if (action === 'logout') {
         // gh logout can delete a shared OS-keyring credential. Remove only this profile's file.
-        const disk = options.fsImpl || fs;
-        if (disk.existsSync(profile.configDir)) await withOAuthProfileLock(disk, profile.configDir, operation.abort.signal, () => {
+        const began = Date.now();
+        if (disk.existsSync(profile.configDir)) await withOAuthProfileLock(disk, profile.configDir, operation.abort.signal, async () => {
           checkWritableProfile(profile, options);
+          const previousToken = tokenMetadata(disk, profile, null, options);
           removeProfileFile(disk, profile.configDir, OAUTH_FILE);
           removeProfileFile(disk, profile.configDir, HOSTS_FILE);
+          await events?.record('logout', { ...previousToken, status: 'auth_required', durationMs: Date.now() - began }, true);
         });
       }
       if (operation.cancelled || disposed) { await report(operation, 'cancelled'); return; }
@@ -773,10 +858,19 @@ export function createGitHubAuthController(options = {}) {
       const status = operation.cancelled || disposed ? 'cancelled'
         : error.code === 'GITHUB_TIMEOUT' ? 'timeout'
         : ['timeout', 'cancelled', 'device_login_unconfigured', 'cli_upgrade_required'].includes(error.code) ? error.code : 'login_failed';
+      if (loginStarted !== undefined) {
+        const reason = status === 'timeout' ? 'github_etimedout' : status;
+        await events?.record('login_failed', { login: expectedLogin, status: 'error', reason, httpStatus: error.httpStatus,
+          durationMs: Date.now() - loginStarted });
+        recheckDiagnostics = !disposed;
+      }
       await report(operation, status);
     } finally {
       if (!unsafeDirs.has(operation.configDir)) active.delete(operation.operationId);
       flushWatchProbe();
+      if (recheckDiagnostics && !unsafeDirs.has(operation.configDir)) {
+        void refreshSnapshot({ force: true });
+      }
     }
   };
   return {

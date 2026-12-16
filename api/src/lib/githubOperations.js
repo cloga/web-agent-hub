@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { uuid, TERMINAL, OPERATION_TTL_MS } = require('./githubAuth');
+const { MAX_HOST_PAYLOAD_CHARS, trimGithubEventsToHostBudget } = require('./storeShared');
 const partitionKey = 'github_operations';
 const statusRowPrefix = '~github-status-';
 const hash = (parts) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
@@ -174,19 +175,22 @@ async function updateGithubProfile(store, hostId, rawProfile, { githubStatusLeas
     const existing = previous?.profiles.find((p) => p.profileId === profile.profileId);
     if (Date.parse(existing?.checkedAt) > Date.parse(profile.checkedAt)
       || Date.parse(previous?.checkedAt) > Date.parse(profile.checkedAt)) return null;
-    const profiles = [...(previous?.profiles || []).filter((p) => p.profileId !== profile.profileId), profile].slice(-16);
+    const updated = profile.recentEvents ? { ...profile, recentEvents: [...profile.recentEvents] } : profile;
+    const profiles = [...(previous?.profiles || []).filter((p) => p.profileId !== profile.profileId), updated].slice(-16);
     const base = previous && profile.status === 'authenticated'
       ? Object.fromEntries(Object.entries(previous).filter(([k]) => !['cliUpgradeRequired', 'cliVersion', 'probeTimedOut'].includes(k)))
       : previous;
-    return { ...host, githubAuth: { ...base, cliAvailable: true,
+    const next = { ...host, githubAuth: { ...base, cliAvailable: true,
       checkedAt: timestamp(profile.checkedAt), profiles } };
+    trimGithubEventsToHostBudget(next);
+    return next;
   };
   if (!store.hostsTable) {
     if (githubStatusLease && !ownsStatusLease(store.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) return null;
     const host = store.hosts.get(hostId);
     if (!host) return false;
     const next = merge(host);
-    if (!next || JSON.stringify(next).length > 28000) return false;
+    if (!next || JSON.stringify(next).length > MAX_HOST_PAYLOAD_CHARS) return false;
     store.hosts.set(hostId, next);
     return true;
   }
@@ -197,7 +201,7 @@ async function updateGithubProfile(store, hostId, rawProfile, { githubStatusLeas
     catch (error) { if (error.statusCode === 404) return false; throw error; }
     if (githubStatusLease && !ownsStatusLease(await readStatusLease(store, githubStatusLease), githubStatusLease)) return null;
     const next = merge(JSON.parse(row.payloadJson));
-    if (!next || JSON.stringify(next).length > 28000) return false;
+    if (!next || JSON.stringify(next).length > MAX_HOST_PAYLOAD_CHARS) return false;
     try {
       await store.hostsTable.updateEntity({ ...row, payloadJson: JSON.stringify(next) }, 'Replace', { etag: row.etag });
       return true;

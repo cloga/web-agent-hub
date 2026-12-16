@@ -25,10 +25,10 @@ export function profileFileStat(disk, file) {
   return stat?.nlink ? stat : undefined;
 }
 
-function readProfileFile(disk, file) {
+export function readProfileFile(disk, file, maxBytes) {
   const before = profileFileStat(disk, file);
   if (!before) return;
-  const fd = ifPresent(() => disk.openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)));
+  const fd = ifPresent(() => disk.openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0)));
   if (fd === undefined) return;
   try {
     const stat = disk.fstatSync(fd);
@@ -36,7 +36,17 @@ function readProfileFile(disk, file) {
     if (stat.nlink === 0) return;
     // An atomic replacement can happen between lstat and open; verify the descriptor is still in the profile.
     if (stat.ino !== before.ino && stat.ino !== profileFileStat(disk, file)?.ino) throw unsafeFile();
-    return disk.readFileSync(fd);
+    if (maxBytes === undefined) return disk.readFileSync(fd);
+    if (stat.size > maxBytes) throw new Error('GitHub profile file exceeds its size limit.');
+    const data = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    while (length < data.length) {
+      const read = disk.readSync(fd, data, length, data.length - length, null);
+      if (!read) break;
+      length += read;
+    }
+    if (length > maxBytes) throw new Error('GitHub profile file exceeds its size limit.');
+    return data.subarray(0, length);
   } finally { disk.closeSync(fd); }
 }
 
@@ -79,7 +89,7 @@ export function oauthProfileSummary(state) {
   };
 }
 
-function writeProfileFile(disk, dir, name, content) {
+export function writeProfileFile(disk, dir, name, content) {
   const temp = path.join(dir, `.${name}-${randomUUID()}.tmp`);
   try {
     disk.writeFileSync(temp, content, { flag: 'wx', mode: 0o600, flush: true });

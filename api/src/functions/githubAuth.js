@@ -7,6 +7,7 @@ const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccess
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
 const { sendToGroup } = require('../lib/webPubSub');
+const { opaqueMachineGroupId } = require('../lib/hostCapacity');
 const {
   isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
   MAX_GITHUB_BINDINGS, personalGithubBindings,
@@ -112,8 +113,10 @@ async function handleGetGithubConfig(request) {
     const node = nodeMap.get(hostId), hb = hbMap.get(hostId);
     if (node && (node.enabled === false || node.disabled === true)) continue;
     if (!canMemberAccessAgentNode(caller.member, hostId, node)) continue;
+    const machineGroupId = opaqueMachineGroupId(hb?.machineGroupId);
     hosts.push({
       hostId, displayName: display(node?.displayName || hb?.displayName || hostId, 80),
+      ...(machineGroupId ? { machineGroupId } : {}),
       online: online(hb), githubAuth: sanitizeGithubAuth(hb?.githubAuth),
       personalBindings: online(hb) ? personalGithubBindings(hb.githubAuth) : [],
     });

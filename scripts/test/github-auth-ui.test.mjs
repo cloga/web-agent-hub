@@ -140,6 +140,7 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   await page.evaluate(renderLocalState, 'idle');
   await page.evaluate(() => { window.uxFixture.state.member.role = 'owner'; });
   return { page, calls, errors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
+    setProfile: (value) => { profiles.set('host-0', { [profileId]: { profileId, host: 'github.com', ...value } }); },
     setDeviceLoginConfigured: (value) => { deviceLoginConfigured = value; },
     setOauthClientId: (value) => { oauthClientId = value; },
     setUri: (value) => { verificationUri = value; }, setExpiry: (value) => { expiryMs = value; },
@@ -150,6 +151,40 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     fail: () => { failure = true; },
     close: async () => { await context.close(); assert.deepEqual(errors, []); } };
 }
+
+test('GitHub settings show per-profile lifecycle pills and an expandable 401 timeline without overflow', async () => {
+  await Promise.all([360, 390, 1280].map(async (width) => {
+    const f = await fixture(width, PROFILE_ID, true), { page } = f;
+    try {
+      const now = await page.evaluate(() => Date.now());
+      const ts = new Date(now - 1000).toISOString();
+      f.setProfile({ status: 'auth_required', tokenExpiresAt: new Date(now + 25 * 60000).toISOString(),
+        lastRefreshedAt: ts, lastFailureReason: 'github_unauthorized', lastHttpStatus: 401,
+        tokenFingerprint: 'abc123ab', consecutiveFailures: 2,
+        recentEvents: [
+          { ts, event: 'refresh_succeeded', tokenFingerprint: 'abc123ab', hostId: 'host-0' },
+          { ts, event: 'probe_transition', status: 'auth_required', reason: 'github_unauthorized',
+            httpStatus: 401, tokenFingerprint: 'abc123ab', hostId: 'sibling-host-with-a-long-label' },
+        ] });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const row = page.locator('#github-auth-panel .azure-profile');
+      await row.getByText('25 分钟后过期', { exact: true }).waitFor();
+      await row.getByText(/刷新于/).waitFor();
+      await row.getByText('最近异常：凭据被拒绝', { exact: true }).waitFor();
+      await row.getByText('连续异常 2 次', { exact: true }).waitFor();
+      const timeline = row.locator('details');
+      assert.equal(await timeline.locator('ol').isVisible(), false);
+      await timeline.locator('summary').click();
+      const latest = timeline.locator('li').first();
+      assert.match(await latest.innerText(), /状态变化.*未登录.*凭据被拒绝.*HTTP 401.*fp:abc123ab.*sibling-host/);
+      assert.equal(await latest.locator('time').getAttribute('datetime'), ts);
+      assert.match(await timeline.locator('li').last().innerText(), /已刷新令牌/);
+      assert.equal(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), true, `${width}px auth diagnostics overflow`);
+      assert.ok(await timeline.locator('summary').evaluate((el) => el.getBoundingClientRect().height >= 36));
+    } finally { await f.close(); }
+  }));
+});
 
 test('global Client ID settings refresh both login surfaces and keep legacy/offline nodes disabled', async () => {
   await Promise.all([360, 390, 1280].map(async (width) => {

@@ -219,6 +219,16 @@ body:not(.embed-mode) .embed-only {
 .github-auth-actions > *,
 .github-auth-card .github-auth-actions .btn-primary,
 .github-auth-card .github-auth-actions .btn-secondary { min-width: 0; max-width: 100%; min-height: 36px; box-sizing: border-box; }
+.github-auth-timeline {
+  flex: 1 1 100%;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.github-auth-timeline summary { align-content: center; min-height: 36px; cursor: pointer; }
+.github-auth-timeline ol { margin: 0 0 6px; padding-inline-start: 20px; }
+.github-auth-timeline li + li { margin-top: 6px; }
+.github-auth-timeline time { display: block; color: var(--text-muted); }
 @media (max-width: 768px) {
   .azure-form .text-input, .azure-actions .host-select { font-size: 16px; }
 }

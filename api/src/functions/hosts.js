@@ -400,7 +400,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
-      ? { githubAuth: sanitizeGithubAuth(hb.githubAuth) } : {}),
+      ? { githubAuth: sanitizeGithubAuth(hb.githubAuth, { includeEvents: false }) } : {}),
     version,
     recommendedVersion: recommended.version,
     ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
