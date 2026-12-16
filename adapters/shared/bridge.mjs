@@ -9,7 +9,7 @@ import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile,
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
-import { createHostTelemetry, hasWorkspaceGitMarker } from './hostTelemetry.mjs';
+import { createHostTelemetry } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {

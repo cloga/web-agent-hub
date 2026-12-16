@@ -170,12 +170,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       logger: { info() {}, warn() {}, error() {} },
     });
     t.after(() => bridge.stop());
+    const watchPaths = t.mock.method(bridge.hostTelemetry, 'setWorkspacePaths');
     await bridge.sendHeartbeat();
     assert.equal(failedStarts, 3);
     assert.equal(heartbeat.controlPlane.toolchains.git, null);
     assert.ok(heartbeat.workspaceTree.every((workspace) => !Object.hasOwn(workspace, 'git')));
     assert.deepEqual(heartbeat.workspaceTree.filter((workspace) => workspace.gitWorkspace)
       .map((workspace) => workspace.workspaceId), ['repo', 'nested-worktree']);
+    assert.deepEqual(watchPaths.mock.calls.map(({ arguments: [paths] }) => paths),
+      [[repo, path.join(worktree, 'nested'), plain, path.join(repo, 'deleted')]]);
   });
 
   test(`${adapterType} heartbeats carry cached load, opaque grouping and current queue depth`, async (t) => {

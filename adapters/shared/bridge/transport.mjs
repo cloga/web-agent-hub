@@ -227,6 +227,7 @@ export const transportMethods = {
           profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
         }
       }
+      if (Array.isArray(treeResult)) this.hostTelemetry.setWorkspacePaths(treeResult.map((workspace) => workspace?.path));
       const payload = {
         azureAuth: this.azureAuth.getCached(),
         githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
