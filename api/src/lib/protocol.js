@@ -4,6 +4,7 @@ const PROTOCOL_VERSION = '1.0';
 const DEFAULT_PUBSUB_HUB = 'agenthub';
 const EXECUTION_MODES = Object.freeze(['autopilot', 'hitl', 'readonly', 'no_tools']);
 const DEFAULT_EXECUTION_MODE = 'autopilot';
+const ROUTED_FOLLOWUP_ROLE = 'super_master_routed_followup';
 
 function resolveDefaultExecutionMode(env = process.env) {
   const raw = String((env && env.HUB_DEFAULT_EXECUTION_MODE) || '').trim().toLowerCase();
@@ -109,6 +110,7 @@ module.exports = {
   DEFAULT_PUBSUB_HUB,
   EXECUTION_MODES,
   DEFAULT_EXECUTION_MODE,
+  ROUTED_FOLLOWUP_ROLE,
   resolveDefaultExecutionMode,
   EVENT_TYPES,
   ROLES,

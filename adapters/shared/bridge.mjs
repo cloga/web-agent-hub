@@ -112,6 +112,11 @@ function isHiddenInternalStreamTurn(payload, sessionId = '') {
   return payload?.isSuperMaster === true && /^(?:sm_verify_|sm_triage_)/.test(String(sessionId || ''));
 }
 
+function mutesFollowupEvents(payload) {
+  return payload?.watchBatchReport === true || payload?.scopedFollowupRunner === true
+    || payload?.quietPolicy?.hidden === true || payload?.quietPolicy?.redDotAllowed === false;
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -149,7 +154,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.113',
+    version = '0.2.115',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
@@ -1293,7 +1298,7 @@ export class WebAgentHubBridge {
     const { sessionId, turnId, payload = {} } = env;
     const { participantId } = payload;
     const failure = { failurePhase: 'pre_start', zeroSideEffect: true };
-    this.publishToSession(sessionId, 'turn.error', turnId, {
+    if (!mutesFollowupEvents(payload)) this.publishToSession(sessionId, 'turn.error', turnId, {
       message, ...failure, ...metadata, ...(participantId ? { participantId } : {}),
     });
     if (payload.reportFailureToHub) {
@@ -1316,7 +1321,7 @@ export class WebAgentHubBridge {
     }
     const queuePosition = this._enqueueTurn(env);
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
+    if (!mutesFollowupEvents(env.payload)) this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
       queued: true, queuePosition,
       ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
     });
@@ -1405,7 +1410,7 @@ export class WebAgentHubBridge {
         const externalSessionId = typeof entry.getExternalSessionId === 'function' ? entry.getExternalSessionId() : '';
         const durationMs = Math.max(0, now - (entry.startedAt || now));
         try {
-          this.publishToSession(sid, 'turn.error', turnId, {
+          if (!entry.activityState?.muteFollowupEvents) this.publishToSession(sid, 'turn.error', turnId, {
             message: msg,
             timedOut: true,
             durationMs,
@@ -1905,6 +1910,8 @@ export class WebAgentHubBridge {
   }
 
   publishToSession(sessionId, type, turnId, payload) {
+    const activity = this._preparingTurns.get(turnId) || this.activeTurns.get(turnId)?.activityState;
+    if (activity?.muteFollowupEvents && type.startsWith('turn.')) return false;
     return this._sendWs({
       type: 'sendToGroup',
       group: `session:${sessionId}`,
@@ -2388,7 +2395,7 @@ export class WebAgentHubBridge {
             const removedPid = removed && removed.payload && removed.payload.participantId
               ? String(removed.payload.participantId)
               : '';
-            this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
+            if (!mutesFollowupEvents(removed?.payload)) this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
               message: '已取消排队中的任务',
               ...(removedPid ? { participantId: removedPid } : {}),
             });
@@ -2570,6 +2577,7 @@ export class WebAgentHubBridge {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this._publishToolProgress(sid, env.turnId, '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…', {
@@ -2597,6 +2605,7 @@ export class WebAgentHubBridge {
         // Queue behind running turn in FIFO order
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId && env.turnId !== running.turnId) {
           this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${queuePosition} 条任务）…`, {
@@ -2613,6 +2622,7 @@ export class WebAgentHubBridge {
       if (sid && this._reapingSessionLocks.has(queueKey)) {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
+        if (mutesFollowupEvents(env.payload)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this.publishToSession(sid, 'turn.tool', env.turnId, {
@@ -3208,8 +3218,9 @@ export class WebAgentHubBridge {
     };
   }
 
-  buildSuperMasterToolSpecs({ sessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
+  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
     const smSid = String(sessionId || '').trim();
+    const defaultRoomId = ownerSessionId || smSid;
     const srcMsgId = String(sourceMessageId || '').trim();
     const notify = (label) => {
       if (typeof onTool === 'function') onTool(label);
@@ -3408,7 +3419,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(args.roomId
             ? `正在向群 ${args.roomId} 发起派单（${args.targetHostId || ''}）…`
             : args.targetHostId ? `正在直派任务给节点 ${args.targetHostId}…` : '正在从合格候选节点中按负载直派任务…');
@@ -3487,8 +3498,8 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
-          const isDirect = args.roomId === undefined || (smSid !== '' && String(args.roomId ?? '').trim() === smSid);
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
+          const isDirect = targetSid === defaultRoomId;
           notify(isDirect ? '正在查询直派工单状态…' : '正在查询工单状态…');
           const workOrderId = String(args.workOrderId || '').trim();
           return this.getWorkOrderStatus({
@@ -3606,7 +3617,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(`正在记录工单 ${args.workOrderId || ''} 验收结论（${args.verdict || ''}）…`);
           return this.verifyWorkOrder({
             sessionId: targetSid,
@@ -3661,6 +3672,46 @@ export class WebAgentHubBridge {
         },
       },
       {
+        name: 'manage_watch_batch',
+        description: 'Create, list, get, cancel or dispose a durable WatchBatch. It watches only the authorized work orders and reports blockers or final completion without polling by LLM.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['create', 'list', 'get', 'cancel', 'dispose'] },
+            batchId: { type: 'string' },
+            title: { type: 'string' },
+            targetState: { type: 'string', enum: ['verified', 'pr_merged', 'terminal'] },
+            quietMode: { type: 'boolean' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: { roomId: { type: 'string' }, workOrderId: { type: 'string' }, prNumber: { type: 'integer' } },
+                required: ['roomId', 'workOrderId'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['action'],
+          additionalProperties: false,
+        },
+        execute: async ({ action, batchId, title, targetState, quietMode, items } = {}) => {
+          const individual = ['get', 'cancel', 'dispose'].includes(action);
+          if (!['create', 'list', 'get', 'cancel', 'dispose'].includes(action) || !smSid || (individual && !batchId)) {
+            return { ok: false, httpStatus: 400, error: 'A valid action and session are required; item actions also require batchId.' };
+          }
+          const base = `/api/sessions/${encodeURIComponent(smSid)}/watch-batches`;
+          const path = individual ? `${base}/${encodeURIComponent(batchId)}` : base;
+          const query = new URLSearchParams({ sourceMessageId: srcMsgId || '' });
+          const res = action === 'create'
+            ? await this._hubApiRequest('POST', path, { title, targetState, quietMode, items, sourceMessageId: srcMsgId })
+            : action === 'dispose'
+              ? await this._hubApiRequest('PATCH', path, { action, sourceMessageId: srcMsgId })
+              : await this._hubApiRequest(action === 'cancel' ? 'DELETE' : 'GET', `${path}?${query}`);
+          return { ok: res.ok, httpStatus: res.httpStatus, ...res.data, ...(res.error ? { error: res.error } : {}) };
+        },
+      },
+      {
         name: 'manage_task_followup',
         description: '登记、查询、取消或清账单个重点工单的持久跟进钩子（前置完成/验收后真实唤醒 Super Master，与 append_task 语义分离）。',
         parameters: {
@@ -3697,7 +3748,7 @@ export class WebAgentHubBridge {
           additionalProperties: false,
         },
         execute: async (args = {}) => {
-          const targetSid = String(args.roomId || smSid || '').trim();
+          const targetSid = String(args.roomId || defaultRoomId || '').trim();
           notify(`正在处理工单 ${args.workOrderId || ''} 重点跟进（${args.action || 'get'}）…`);
           return this.manageWorkOrderFollowup({
             sessionId: targetSid,
@@ -5070,7 +5121,8 @@ export class WebAgentHubBridge {
       signal: abortController.signal,
       text: '',
       tool: '',
-      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId),
+      muteFollowupEvents: mutesFollowupEvents(env.payload),
+      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId) || mutesFollowupEvents(env.payload),
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true
@@ -5136,6 +5188,7 @@ export class WebAgentHubBridge {
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
       : baseExecMode !== 'no_tools' && isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+    const watchBatchReport = isSuperMasterTurn && payload.watchBatchReport === true && executionMode === 'no_tools';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
@@ -5246,7 +5299,7 @@ export class WebAgentHubBridge {
       { intervalMs: this.deltaIntervalMs },
     );
 
-    let dshSessionId = payload.dshSessionId ? String(payload.dshSessionId) : '';
+    let dshSessionId = !watchBatchReport && payload.dshSessionId ? String(payload.dshSessionId) : '';
     const cancelTurn = activeState.cancel;
     const startedAt = activeState.startedAt;
     activeState.workspaceDir = workspaceDir;
@@ -5362,6 +5415,7 @@ export class WebAgentHubBridge {
       }
       let recordedTriageDecision = null;
       const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
+      const scopedFollowupRunner = isSuperMasterTurn && payload.scopedFollowupRunner === true;
       const effortRank = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
       let delegatedMaxEffort = '';
       let firstDeltaAt = null;
@@ -5381,11 +5435,13 @@ export class WebAgentHubBridge {
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
+            ...(scopedFollowupRunner ? { ownerSessionId: payload.routedOwnerSessionId } : {}),
             submitDispatch: interactiveWrap?.submitDispatch,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,
-          }).filter(({ name }) => !isLeadTriageTurn || ['get_global_directory', 'get_task_status', 'append_task'].includes(name)),
+          }).filter(({ name }) => isLeadTriageTurn ? ['get_global_directory', 'get_task_status', 'append_task'].includes(name)
+            : !scopedFollowupRunner || ['dispatch_task', 'get_task_status', 'manage_task_followup', 'verify_task'].includes(name)),
           ...(isLeadTriageTurn
             ? this.buildLeadTriageToolSpecs({
               onDecision: (decision) => { recordedTriageDecision = decision; },
@@ -5469,6 +5525,7 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
+        ...(watchBatchReport ? { watchBatchReport: true } : {}),
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
         ...(isReadonlySuperMasterContext(payload) ? { readonlySuperMaster: true } : {}),
         ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),

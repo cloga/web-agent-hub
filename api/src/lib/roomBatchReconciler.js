@@ -29,6 +29,7 @@ const {
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
+const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
 const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
 const { evaluateAuthoritativeTrigger, isOrderStoppedOrSuperseded, shouldDeferFollowup } = require('./workOrderFollowup');
@@ -1785,16 +1786,28 @@ function createRoomBatchReconciler({
     try {
       const claim = await withRoomSweepDeadline(scanDeadline, () => store.claimRoomBatchSweep(nowMs, leaseUntil));
       if (!claim) return;
-      let cursor = claim.cursor;
+      const { watchBatchAfter: priorWatchBatchAfter, ...roomCursor } = claim.cursor || {};
+      let cursor = claim.cursor ? roomCursor : null;
+      let watchBatchAfter = priorWatchBatchAfter || '';
       state.nextAt = nowMs + ROOM_SWEEP_INTERVAL_MS;
       try {
+        if (typeof store.listActiveWatchBatchSessions === 'function') {
+          const watchDeadline = Math.min(scanDeadline, Date.now() + 1200);
+          try {
+            watchBatchAfter = await withRoomSweepDeadline(watchDeadline, () => sweepWatchBatches(store, {
+              afterId: watchBatchAfter, nowMs, loadNodeAndHostMaps, dispatch: dispatchTurnStartReliably,
+            }));
+          } catch (error) {
+            if (Date.now() < watchDeadline) console.warn('[watch-batch] sweep failed:', error.message);
+          }
+        }
         const sweep = await reconcileAllExpiredRoomBatches(store, nowMs, { deadlineAtMs: scanDeadline, cursor });
         cursor = sweep.cursor;
         if (sweep.interrupted) state.nextAt = Date.now();
       } finally {
         const checkpointDeadline = Math.min(scanDeadline + ROOM_SWEEP_CHECKPOINT_MS, leaseUntil);
         const saved = await withRoomSweepDeadline(checkpointDeadline,
-          () => store.finishRoomBatchSweep(leaseUntil, state.nextAt, cursor));
+          () => store.finishRoomBatchSweep(leaseUntil, state.nextAt, watchBatchAfter ? { ...cursor, watchBatchAfter } : cursor));
         if (!saved) console.warn('[room.reconciler] Sweep lease lost before saving checkpoint.');
       }
     } finally {

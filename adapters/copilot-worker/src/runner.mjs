@@ -1740,10 +1740,11 @@ export function createCopilotRunner({
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
+    const isolatedReport = ctx.watchBatchReport === true && ctx.executionMode === 'no_tools';
     const scoped = isAsk || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
     const persistentScope = scoped && !isAsk;
     const askSignal = scoped ? ctx.signal : undefined;
-    if (!isAsk) await mcpController.disposeIdleSession(ctx.hubSessionId || ctx.sessionId).catch(() => {});
+    if (!isAsk && !isolatedReport) await mcpController.disposeIdleSession(ctx.hubSessionId || ctx.sessionId).catch(() => {});
     let mod;
     try {
       mod = await withAbortSignal(
@@ -1798,7 +1799,7 @@ export function createCopilotRunner({
       : 'default';
     const safeModel = normalizeModelId(ctx.model || defaultModel);
     const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
-    const nativeModeManaged = !isAsk && !scoped && !ctx.externalSessionId;
+    const nativeModeManaged = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;
     const execMode = superMasterMain && policyExecMode === 'readonly' && ctx.superMasterNativeAutopilot === true
       ? 'autopilot' : policyExecMode;
@@ -1855,7 +1856,7 @@ export function createCopilotRunner({
     ].filter(Boolean).join('\n\n');
     const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
     const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
-    const existingSid = isAsk ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+    const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const interactiveWrap = ctx.interactiveWrap;
@@ -1877,7 +1878,7 @@ export function createCopilotRunner({
     const desiredNativeMode = nativeModeManaged
       ? (superMasterAutopilot || (execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
       : '';
-    const warmSessionEligible = !isAsk && !scoped && !ctx.externalSessionId;
+    const warmSessionEligible = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
       execMode: isNoTools ? 'no_tools' : readonly ? 'readonly' : superMasterMain ? 'super_master' : policyExecMode,
@@ -1903,7 +1904,7 @@ export function createCopilotRunner({
       })),
     })).digest('hex') : '';
     const lease = poolKey ? await askPool.acquire(poolKey, createClient, askSignal) : null;
-    const turnLease = !isAsk ? await turnPool.acquire({
+    const turnLease = !isAsk && !isolatedReport ? await turnPool.acquire({
       poolKey: turnPoolKey,
       sessionId: existingSid || '',
       sessionKey: warmSessionEligible ? sessionKey : '',
@@ -2661,7 +2662,7 @@ export function createCopilotRunner({
           }
         }
       }
-      if (!isAsk && session && session.sessionId) {
+      if (!isAsk && !isolatedReport && session && session.sessionId) {
         persistSessionId(ctx.sessionId, String(session.sessionId));
       }
 
@@ -3096,7 +3097,8 @@ export function createCopilotRunner({
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
       }
       const leaseBudgets = leaseBudgetsFor(turnCtx);
-      if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk) {
+      const isolatedReport = turnCtx.watchBatchReport === true && turnCtx.executionMode === 'no_tools';
+      if (turnCtx.externalSessionId && !turnCtx.isSuperMasterAsk && !isolatedReport) {
         const safeSid = String(turnCtx.externalSessionId).replace(/[^a-zA-Z0-9._-]/g, '');
         if (safeSid && turnPool.hasWarmSession(safeSid)) {
           await turnPool.detachSession(safeSid).catch(() => {});
@@ -3113,8 +3115,9 @@ export function createCopilotRunner({
         ...turnCtx,
         leaseBudgets,
         ...(turnCtx.isSuperMasterAsk ? { executionMode: 'readonly', autoApprove: false } : {}),
+        ...(isolatedReport ? { externalSessionId: '', nativeContextEligible: false } : {}),
         turnQueueKey: turnCtx.sessionId,
-        ...(epochNum > 0 && !turnCtx.externalSessionId
+        ...(epochNum > 0 && (!turnCtx.externalSessionId || isolatedReport)
           ? { sessionId: `${turnCtx.sessionId}#e${Math.floor(epochNum)}` }
           : {}),
       };

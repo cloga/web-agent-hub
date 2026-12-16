@@ -1141,6 +1141,41 @@ for (const mode of [
   }
 }
 
+test('DSH: no-tools WatchBatch reporting never opens an interactive Desktop session', async (t) => {
+  const ctx = createFakeCordisContext();
+  const interactiveId = toDshSessionId('super-master');
+  const opened = [];
+  ctx.agents = {
+    get(id) {
+      assert.notEqual(id, interactiveId);
+    },
+    async create(opts) {
+      opened.push(opts.sessionId);
+      const agent = {
+        session: { id: opts.sessionId },
+        ctx: { tools: { schemas: () => [], restrict: () => () => {}, guard: () => () => {}, presentAs: () => () => {} } },
+        followup() {
+          ctx.emit('agent/assistant-stream', {
+            agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Report' } },
+          });
+        },
+        async whenIdle() {},
+      };
+      return { agent, async dispose() {} };
+    },
+  };
+  const runner = createCordisRunner(ctx);
+  t.after(() => runner.dispose());
+  for (const turnId of ['watch-one', 'watch-two']) {
+    await runner.runTurn({
+      sessionId: 'super-master', turnId, externalSessionId: interactiveId,
+      executionMode: 'no_tools', watchBatchReport: true, prompt: 'Report',
+      signal: new AbortController().signal, onDelta() {}, onTool() {},
+    });
+  }
+  assert.equal(new Set(opened).size, 2);
+});
+
 for (const reason of ['aborted', 'blocked', 'error']) {
   test(`DSH: partial output followed by terminal ${reason} is not successful`, async () => {
     const ctx = createFakeCordisContext();
@@ -3848,17 +3883,21 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
       on() { return () => {}; },
       agents: {
         async create(opts) {
+          const tools = {
+            get: (name) => registeredTools.get(name),
+            register: (def) => { registeredTools.set(def.name, def); },
+            schemas: () => [...registeredTools.values()],
+            restrict: () => () => {},
+            guard: () => () => {},
+            presentAs: () => () => {},
+          };
           if (opts && typeof opts.setup === 'function') {
-            await opts.setup({
-              tools: {
-                get: (name) => registeredTools.get(name),
-                register: (def) => { registeredTools.set(def.name, def); },
-              },
-            });
+            await opts.setup({ tools });
           }
           let pendingWork = Promise.resolve();
           return {
             agent: {
+              tools,
               session: { id: opts.sessionId },
               send() {
                 pendingWork = (async () => {
@@ -3869,7 +3908,10 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
                   const appendTool = registeredTools.get('append_task');
                   const stopTool = registeredTools.get('stop_task');
                   const verifyTool = registeredTools.get('verify_task');
+                  const watchTool = registeredTools.get('manage_watch_batch');
                   assert.ok(dirTool && askTool && dispatchTool && statusTool && appendTool && stopTool && verifyTool);
+                  assert.ok(watchTool);
+                  await watchTool.execute({ action: 'list' });
                   await dirTool.execute({});
                   await askTool.execute({ targets: ['node-a'], question: '查今天会议', requiredMcp: ['workiq'] });
                   await dispatchTool.execute({ roomId: 'room_proj', title: '查进度', prompt: '核查 PR', targetHostId: 'node-a' });
@@ -3904,6 +3946,8 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
       payload: {
         prompt: '我今天有什么紧急工作？',
         isSuperMaster: true,
+        executionMode: 'readonly',
+        localEditPolicy: 'orchestrate_only',
         sourceMessageId: 'msg_sm_human_1',
         superMasterSystemPrompt: '你是 Super Master。',
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
@@ -3920,12 +3964,14 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'get_task_status',
         'list_repo_pull_requests',
         'manage_task_followup',
+        'manage_watch_batch',
         'read_session_reference',
         'stop_task',
         'verify_task',
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_super_master_1/watch-batches?sourceMessageId=msg_sm_human_1')));
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
     assert.ok(askCall, 'ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_super_master_1');
