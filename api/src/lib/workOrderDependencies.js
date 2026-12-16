@@ -452,7 +452,7 @@ function queuedDependencyBasis(order) {
   return [
     dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery, queuedDispatchSpec, targetHostIds,
     configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
-    order.roomId, order.projectRepo, order.createdBy?.memberId,
+    order.roomId, order.projectRepo, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
   ];
 }
 

@@ -1574,6 +1574,129 @@ test('one lossless same-design bounded pivot stays automatic; its failure enters
   }
 });
 
+async function stoppedContinuationFixture(t) {
+  const f = await fixture(t);
+  const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
+  const deliveryContract = { state: 'issue_created', title: 'Track the regression' };
+  const acceptanceCriteria = [...f.workOrder.acceptanceCriteria, `deliveryContract: issue_created ${deliveryContract.title}`];
+  await f.store.upsertHost({ hostId: 'reviewer', workspaceTree: [{
+    workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' },
+  }] });
+  await f.store.mutateWorkOrder(source.roomId, source.workOrderId, () => ({
+    patch: { boundedPivot: { count: 1 }, acceptanceCriteria, createdBy: { memberId: 'reader' },
+      configSnapshot: { ...f.workOrder.configSnapshot, deliveryContract } },
+  }));
+  for (const hostId of ['sm-host', 'worker', 'reviewer']) {
+    const node = (await f.store.listAgentNodes()).find((entry) => entry.agentId === hostId);
+    await f.store.saveAgentNode({ ...node, allowedMembers: ['owner', 'reader'] });
+  }
+  const stop = (workOrderId) => sessions.handleStopWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: source.roomId, workOrderId },
+  }));
+  assert.equal((await stop(source.workOrderId)).status, 200);
+  const body = {
+    continuationOf: source, dispatchKey: 'stopped-source', prompt: 'Continue the original repository task.',
+    projectRepo: 'example/project', targetHostId: 'reviewer', executionMode: 'autopilot',
+    taskType: 'implementation', acceptanceCriteria,
+  };
+  const dispatch = (extra = {}) => sessions.handleCreateWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: source.roomId }, body: { ...body, ...extra },
+  }));
+  return { ...f, source, body, stop, dispatch, deliveryContract };
+}
+
+for (const queued of [false, true]) {
+  test(`stopped source permits one explicit continuation (${queued ? 'queued with dependencies' : 'immediate'})`, async (t) => {
+    const f = await stoppedContinuationFixture(t);
+    let extra = {};
+    if (queued) {
+      await f.store.createWorkOrder(f.source.roomId, {
+        workOrderId: 'prerequisite', status: 'running', configSnapshot: { projectRepo: { repo: 'example/project' } },
+      });
+      extra = { dependsOn: ['prerequisite'], conflictPaths: ['api/src/lib/workOrderContinuation.js'] };
+    }
+    const keys = ['first', 'second'];
+    const results = await Promise.all(keys.map((dispatchKey) => f.dispatch({ ...extra, dispatchKey })));
+    const winner = results.findIndex((result) => result.status === 201);
+    const success = results[winner];
+    assert.ok(success, JSON.stringify(results.map((result) => result.jsonBody)));
+    const conflict = results.find((result) => result.status === 409);
+    assert.match(conflict?.jsonBody.code || '', /^CONTINUATION_(IN_PROGRESS|SUPERSEDED)$/);
+    const child = success.jsonBody.workOrder;
+    assert.deepEqual(child.continuationOf, f.source);
+    assert.deepEqual(child.pivotRoot, f.source);
+    assert.equal(child.boundedPivot.count, 1);
+    assert.deepEqual(child.acceptanceCriteria, f.body.acceptanceCriteria);
+    assert.equal(child.configSnapshot.projectRepo.repo, f.body.projectRepo);
+    assert.deepEqual(child.configSnapshot.deliveryContract, f.deliveryContract);
+    if (queued) {
+      assert.equal(child.status, 'queued_blocked');
+      assert.equal((await f.store.listPendingTurns('reviewer')).length, 0);
+      await f.store.mutateWorkOrder(f.source.roomId, 'prerequisite', () => ({
+        patch: { status: 'completed', verificationStatus: 'verified' },
+      }));
+      const reviewer = (await f.store.listAgentNodes()).find((entry) => entry.agentId === 'reviewer');
+      await f.store.saveAgentNode({ ...reviewer, allowedMembers: ['owner'] });
+      await sessions.promoteQueuedBlockedWorkOrder(f.store, child.roomId, child.workOrderId);
+      assert.equal((await f.store.listPendingTurns('reviewer')).length, 0, 'Dequeue must recheck the original creator');
+      await f.store.saveAgentNode(reviewer);
+      const promoted = await sessions.promoteQueuedBlockedWorkOrder(f.store, child.roomId, child.workOrderId);
+      assert.equal(promoted.state, 'dispatched');
+    }
+    const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    assert.ok(source.stoppedAt);
+    assert.deepEqual(source.supersededBy, { roomId: child.roomId, workOrderId: child.workOrderId });
+    const pending = await f.store.listPendingTurns('reviewer');
+    assert.equal(pending.length, 1);
+    assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, pending)).length, 1, 'Host can claim the authorized replacement');
+    assert.equal((await f.dispatch({ ...extra, dispatchKey: keys[winner] })).jsonBody.code, 'CONTINUATION_SUPERSEDED');
+  });
+}
+
+test('stopped source rejects every automatic continuation with a lifecycle conflict', async (t) => {
+  const f = await stoppedContinuationFixture(t);
+  for (const kind of ['host_restart_continuation', 'lead_triage_continuation', 'timeout_continuation']) {
+    const response = await sessions.dispatchAutomaticWorkOrder({
+      store: f.store, ownerSession: f.smSession, member: auth.findMemberById('owner'),
+      body: { ...f.body, automationMeta: { kind, source: f.source } },
+    });
+    assert.equal(response.status, 409);
+    assert.equal(response.jsonBody.code, 'CONTINUATION_SOURCE_STOPPED', kind);
+  }
+  assert.equal((await f.store.listPendingTurns('reviewer')).length, 0);
+});
+
+test('stopped source does not mask revoked original-creator access', async (t) => {
+  const f = await stoppedContinuationFixture(t);
+  const reviewer = (await f.store.listAgentNodes()).find((entry) => entry.agentId === 'reviewer');
+  await f.store.saveAgentNode({ ...reviewer, allowedMembers: ['owner'] });
+  for (const dependsOn of [[], ['prerequisite']]) {
+    if (dependsOn.length) await f.store.createWorkOrder(f.source.roomId, {
+      workOrderId: 'prerequisite', status: 'running', configSnapshot: { projectRepo: { repo: 'example/project' } },
+    });
+    const response = await f.dispatch({ dependsOn });
+    assert.equal(response.status, 403);
+    assert.equal(response.jsonBody.code, 'FORBIDDEN');
+    assert.match(response.jsonBody.error, /retain access to both execution routes/);
+  }
+});
+
+for (const stopReplacement of [false, true]) {
+  test(`stopped source continuation retry ${stopReplacement ? 'rejects a stopped replacement' : 'resumes only the reserved replacement'}`, async (t) => {
+    const f = await stoppedContinuationFixture(t);
+    const mock = t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('Injected enqueue failure'); });
+    await assert.rejects(f.dispatch(), /Injected enqueue failure/);
+    const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+    const child = source.continuationReservation.replacement;
+    if (stopReplacement) assert.equal((await f.stop(child.workOrderId)).status, 200);
+    mock.mock.restore();
+    const result = await f.dispatch();
+    assert.equal(result.status, stopReplacement ? 409 : 200);
+    if (!stopReplacement) assert.equal(result.jsonBody.workOrder.workOrderId, child.workOrderId);
+    assert.equal((await f.store.listPendingTurns('reviewer')).length, stopReplacement ? 0 : 1);
+  });
+}
+
 test('actual continuation creation inherits the consumed root pivot and refuses unknown or widened lineage', async (t) => {
   const f = await fixture(t);
   f.store.hosts.get('worker').workspaceTree = [{
