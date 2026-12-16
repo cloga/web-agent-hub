@@ -133,8 +133,7 @@ export function annotateAzurePrompt(prompt, context, options = {}) {
   if (context.tenantId !== undefined && !validUuid(context.tenantId)) throw new Error('Invalid Azure tenant ID.');
   return `${prompt}\n\n[Host Azure task context - explicit command scoping required; not a security sandbox]
 Profile: ${context.profileId}
-${options.environmentScoped ? `Inherit the scoped AZURE_CONFIG_DIR; do not override it.${options.nativeShellOnly ? ' Use the local bash or pwsh tool, not a persistent terminal or remote shell.' : ''}`
-    : `Set AZURE_CONFIG_DIR=${JSON.stringify(configDir)}, AZURE_CORE_ENABLE_BROKER_ON_WINDOWS=false and AZURE_CORE_LOGIN_EXPERIENCE_V2=off on EACH Azure CLI child command; never change the parent process environment.`}
+${options.environmentScoped ? 'Inherit the scoped AZURE_CONFIG_DIR; do not override it.' : `Set AZURE_CONFIG_DIR=${JSON.stringify(configDir)} on EACH Azure CLI child command; never change the parent process environment.`}
 ${context.subscriptionId ? `Target subscription: ${context.subscriptionId}. Pass --subscription ${context.subscriptionId} on every supported command.` : 'No target subscription supplied; do not assume or change the global default.'}
 ${context.tenantId ? `Target tenant: ${context.tenantId}.` : ''}
 NEVER run az account set or change global/default Azure credentials. Do not print or transmit tokens, CLI credential files, raw authentication output, or AZURE_CONFIG_DIR contents.

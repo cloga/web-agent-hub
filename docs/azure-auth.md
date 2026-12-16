@@ -97,5 +97,7 @@ isolates the environment at `ShellExecutor.resolve`, after associating a tool ca
 with the admitted Hub prompt. Persistent terminals, delegated remote shells, and
 older DSH compositions without `ctx.shell.resolve` are not covered by that seam.
 Use local shell tools; older compositions receive explicit per-command scoping
-instructions. Neither approach is a security sandbox. Both adapters instruct the
-agent never to use `az account set` or print credential material.
+instructions. When scoping a command manually, also set
+`AZURE_CORE_ENABLE_BROKER_ON_WINDOWS=false` and `AZURE_CORE_LOGIN_EXPERIENCE_V2=off`
+in that child only. Neither approach is a security sandbox. Both adapters instruct
+the agent never to use `az account set` or print credential material.

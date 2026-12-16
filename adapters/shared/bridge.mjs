@@ -1493,9 +1493,7 @@ export class WebAgentHubBridge {
     if (!context) return { prompt };
     const environmentScoped = this.adapterType === 'copilot-cli' || this.runner?.azureEnvironmentScoped === true;
     return {
-      prompt: annotateAzurePrompt(prompt, context, {
-        ...this.azurePromptOptions, environmentScoped, nativeShellOnly: this.adapterType === 'dsh',
-      }),
+      prompt: annotateAzurePrompt(prompt, context, { ...this.azurePromptOptions, environmentScoped }),
       azureConfigDir: resolveAzureProfile(context.profileId, this.azurePromptOptions).configDir,
       azureSubscriptionId: context.subscriptionId,
     };
