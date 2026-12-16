@@ -352,7 +352,8 @@ test('scoped Ask reports only attested terminal evidence for the entire retry', 
       });
       if (settings.terminal === 'completed') await pending;
       else {
-        const keepAlive = settings.abort ? setTimeout(() => {}, 2000) : null;
+        // The SDK doubles have no live connection to keep the unref'd evidence deadline alive.
+        const keepAlive = setTimeout(() => {}, 3000);
         try { await assert.rejects(pending); } finally { clearTimeout(keepAlive); }
       }
       assert.deepEqual(evidence, settings.terminal ? [settings.terminal] : []);
