@@ -1,0 +1,121 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost,
+} = require('../src/lib/workOrderDequeueRouting');
+
+const nowMs = Date.parse('2026-12-16T00:00:00Z');
+const repo = 'example/project';
+const ready = { pushHealth: 'ok', canGitPush: true, canCreatePr: true };
+const workspace = (workspaceId, git = {}) => ({ workspaceId, path: `/work/${workspaceId}`, git: { repo, ...git } });
+const host = (overrides = {}) => ({
+  lastSeenAt: new Date(nowMs).toISOString(),
+  adapterType: 'copilot-cli',
+  workspaceTree: [workspace(repo)],
+  ...overrides,
+});
+const inputs = {
+  nodeMap: new Map(),
+  roomSession: { isSuperMaster: true },
+  member: { memberId: 'owner', role: 'owner' },
+  targetRepo: { repo },
+  isWriteTask: true,
+  nowMs,
+  mergeHost: (_, heartbeat) => heartbeat,
+};
+
+test('execution health gates apply in both modes; GitHub probe and Git capability gates only apply to repo writes', () => {
+  const evaluate = (heartbeat, options) => evaluateDequeueHostCandidate('candidate', {
+    ...inputs, hostMap: new Map([['candidate', heartbeat]]), ...options,
+  });
+  for (const [overrides, reason] of [
+    [{ lastSeenAt: new Date(nowMs - 90_000).toISOString() }, 'host_offline'],
+    [{ status: 'offline' }, 'host_offline'],
+    [{ health: 'failed' }, 'host_unhealthy'],
+    [{ drainingSessionIds: ['session'] }, 'host_draining'],
+    [{ controlPlane: { probes: { spawnPipe: { ok: false } } } }, 'spawn_pipe_unhealthy'],
+  ]) {
+    assert.deepEqual(evaluate(host(overrides), { isWriteTask: false }), { candidate: null, reason });
+  }
+  const unhealthyGitHub = host({ controlPlane: { probes: { githubApi: { ok: false } } } });
+  assert.equal(evaluate(unhealthyGitHub).reason, 'github_api_unhealthy');
+  assert.ok(evaluate(unhealthyGitHub, { isWriteTask: false }).candidate);
+  assert.ok(evaluate(unhealthyGitHub, { targetRepo: null }).candidate);
+
+  for (const [git, reason] of [
+    [{ pushHealth: 'blocked' }, 'push_health_blocked'],
+    [{ pushHealth: 'warning', pushHealthReason: 'github_auth_required' }, 'push_health_warning:github_auth_required'],
+    [{ canGitPush: false }, 'cannot_git_push'],
+    [{ canCreatePr: false }, 'cannot_create_pr'],
+  ]) {
+    const heartbeat = host({ workspaceTree: [workspace(repo, git)] });
+    assert.equal(evaluate(heartbeat).reason, reason);
+    assert.ok(evaluate(heartbeat, { isWriteTask: false }).candidate);
+  }
+  assert.ok(evaluate(host()).candidate);
+  assert.ok(evaluate(host({ workspaceTree: [{ workspaceId: repo, path: '/legacy' }] })).candidate);
+  assert.equal(evaluate(host({ workspaceTree: [] })).reason, 'workspace_not_found');
+});
+
+test('ambiguous matches prefer verified, then managed, then lexical workspace IDs, after removing ineligible matches', () => {
+  const tree = [
+    workspace('z-verified', ready),
+    workspace('managed:bad', { ...ready, canCreatePr: false }),
+    workspace('managed:legacy'),
+    workspace('a-verified', ready),
+  ];
+  const choose = (workspaceTree) => selectWorkspaceForDequeueHost(workspaceTree, repo, { isWriteTask: true });
+  assert.equal(choose(tree).workspace.workspaceId, 'a-verified');
+  assert.equal(choose([...tree].reverse()).workspace.workspaceId, 'a-verified');
+  assert.equal(choose([...tree, workspace('managed:verified', ready)]).workspace.workspaceId, 'managed:verified');
+});
+
+test('retain an eligible preferred host; otherwise rank by write readiness, adapter, capacity and host ID', () => {
+  const hosts = [
+    ['explicit', host({ adapterType: 'dsh', activeTurnsCount: 6 })],
+    ['legacy-idle', host({ adapterType: 'dsh' })],
+    ['copilot-idle', host({ workspaceTree: [workspace('verified', ready)] })],
+    ...[['dsh-busy', 4], ['dsh-z', 2], ['dsh-a', 2]].map(([id, activeTurnsCount]) => [
+      id, host({ adapterType: 'dsh', activeTurnsCount, workspaceTree: [workspace('verified', ready)] }),
+    ]),
+  ];
+  const route = (entries, preferredHostId) => selectDequeueHost({
+    ...inputs, hostMap: new Map(entries), preferredHostId,
+  });
+  const kept = route(hosts, 'explicit');
+  assert.equal(kept.chosen.hostId, 'explicit');
+  assert.equal(kept.rerouted, false);
+  assert.equal(kept.evaluatedCount, 1);
+
+  const drained = [['explicit', host({ adapterType: 'dsh', draining: true })], ...hosts.slice(1)];
+  for (const entries of [drained, [...drained].reverse()]) {
+    const rerouted = route(entries, 'explicit');
+    assert.equal(rerouted.chosen.hostId, 'dsh-a');
+    assert.equal(rerouted.rerouted, true);
+    assert.equal(rerouted.preferredRejectionReason, 'host_draining');
+    assert.equal(rerouted.evaluatedCount, entries.length);
+  }
+  assert.equal(route(drained, 'missing-original').chosen.hostId, 'copilot-idle');
+});
+
+test('room scope applies even to the preferred host and unbound work cannot keep a hidden workspace override', () => {
+  const options = {
+    ...inputs,
+    hostMap: new Map([['outside', host()], ['inside', host()]]),
+    nodeMap: new Map([['inside', { hiddenWorkspaces: { guest: ['private'] } }]]),
+    roomSession: { participants: ['inside'] },
+    member: { role: 'family', memberId: 'guest', allowedHosts: ['*'] },
+    targetRepo: null,
+    preferredWorkspaceId: 'private',
+  };
+  const rerouted = selectDequeueHost({ ...options, preferredHostId: 'outside' });
+  assert.equal(rerouted.preferredRejectionReason, 'outside_room_scope');
+  assert.equal(rerouted.chosen.hostId, 'inside');
+  assert.equal(rerouted.chosen.workspaceId, '');
+
+  const denied = selectDequeueHost({ ...options, preferredHostId: 'inside' });
+  assert.equal(denied.preferredRejectionReason, 'acl_denied');
+  assert.equal(denied.chosen, null);
+});

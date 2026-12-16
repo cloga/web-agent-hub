@@ -2,6 +2,12 @@
 
 const HOST_ONLINE_TTL_MS = 90_000;
 
+function isHostOnline(host, nowMs = Date.now()) {
+  if (!host?.lastSeenAt) return false;
+  const ts = Date.parse(host.lastSeenAt);
+  return Number.isFinite(ts) && (nowMs - ts) < HOST_ONLINE_TTL_MS;
+}
+
 function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
   const count = (value, fallback = 0) => (
     value !== null && value !== '' && Number.isFinite(Number(value))
@@ -40,4 +46,4 @@ function compareHostCapacity(a, b) {
   return (left.activeTurnsCount ?? Number(left.busy)) - (right.activeTurnsCount ?? Number(right.busy));
 }
 
-module.exports = { HOST_ONLINE_TTL_MS, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy };
+module.exports = { HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy };

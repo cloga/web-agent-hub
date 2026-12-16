@@ -272,7 +272,9 @@ function loadGithubReadinessBindings(store, member) {
   return member?.role === ROLES.OWNER ? store.getGithubConfig(member.memberId) : null;
 }
 
-function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = null) {
+function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = null, {
+  preserveReportedGitCapabilities = false,
+} = {}) {
   const lastSeenAt = (hb && hb.lastSeenAt) || null;
   const lastSeenMs = Date.parse(lastSeenAt || '') || 0;
   const online = lastSeenMs > 0 && now - lastSeenMs <= ONLINE_TTL_MS;
@@ -324,6 +326,18 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       if (githubSsh && git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
       if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
       else delete git.pushHealthReason;
+      if (preserveReportedGitCapabilities) {
+        // Dequeue distinguishes explicit capability failures from display defaults for legacy hosts.
+        if (ws.git.canGitPush === false) git.canGitPush = false;
+        if (ws.git.canGitPush === undefined && !(git.pushTransport === 'ssh' && git.sshIdentityVerified !== true)) {
+          delete git.canGitPush;
+        }
+        if (ws.git.canCreatePr === false || failed || !profileReady) git.canCreatePr = false;
+        else if (controlPlane?.canCreatePr === undefined) {
+          if (ws.git.canCreatePr === true) git.canCreatePr = true;
+          else delete git.canCreatePr;
+        }
+      }
       return { ...ws, git };
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';

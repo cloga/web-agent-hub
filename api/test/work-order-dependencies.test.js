@@ -377,3 +377,115 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
   assert.equal((await store.listPendingTurns('worker-c')).length, 1);
   assert.equal((await store.listPendingTurns('worker-a')).length, 0);
 });
+
+test('dequeue reroutes GitHub-auth warnings to a capable workspace without carrying an adapter-specific model', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const projectRepo = { repo: 'example/project' };
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_reroute', status: 'queued_blocked', createdBy: { memberId: 'owner' },
+    queuedDispatchSpec: {
+      targetHostId: 'worker-a', projectRepo, workspaceId: 'ws_repo', modelOverride: 'model-a',
+    },
+    configSnapshot: { projectRepo },
+  });
+  const workspace = (workspaceId, git = {}) => ({
+    workspaceId, path: `/workspace/${workspaceId}`,
+    git: { repo: projectRepo.repo, ...git },
+  });
+  const readyGit = { remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true, canCreatePr: true };
+  await store.upsertHost({
+    hostId: 'worker-a',
+    workspaceTree: [workspace('ws_repo', {
+      pushHealth: 'warning', pushHealthReason: 'github_auth_required', canCreatePr: false,
+    })],
+  });
+  await store.upsertHost({
+    hostId: 'worker-legacy', adapterType: 'copilot-cli',
+    workspaceTree: [workspace('legacy')],
+  });
+  await store.upsertHost({
+    hostId: 'worker-b', adapterType: 'dsh', models: ['model-a'], activeTurnsCount: 2,
+    controlPlane: { canCreatePr: true, ghPrOwners: ['example'] },
+    workspaceTree: [
+      workspace('ws_repo'),
+      workspace('plain', readyGit),
+      workspace('managed:example/project', readyGit),
+    ],
+  });
+
+  const nowMs = Date.now();
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_reroute', { nowMs });
+  assert.equal(promoted.state, 'dispatched');
+  assert.equal(promoted.hostId, 'worker-b');
+  const order = await store.getWorkOrder(roomId, 'wo_reroute');
+  assert.deepEqual(order.configSnapshot.dequeueRouting, {
+    preferredHostId: 'worker-a', chosenHostId: 'worker-b', rerouted: true,
+    reason: 'push_health_warning:github_auth_required', chosenWorkspaceId: 'managed:example/project',
+    evaluatedAt: new Date(nowMs).toISOString(),
+  });
+  assert.equal(order.configSnapshot.nodes['worker-b'].model, '');
+  const [pending] = await store.listPendingTurns('worker-b');
+  assert.equal(pending.envelope.payload.model, undefined);
+  assert.equal(pending.envelope.payload.workspacePath, '/workspace/managed:example/project');
+  assert.equal(pending.envelope.payload.requireWorkspacePath, true);
+  assert.equal((await store.listPendingTurns('worker-a')).length, 0);
+  assert.equal((await store.listPendingTurns('worker-legacy')).length, 0);
+});
+
+test('Group dequeue waits rather than using a hidden, forbidden, or out-of-room route and retries on recovery', async (t) => {
+  const { store } = await createDependencyFixture(t);
+  const previousMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    ...JSON.parse(previousMembers), { memberId: 'guest', role: 'family', allowedHosts: ['*'] },
+  ]);
+  t.after(() => { process.env.HUB_MEMBERS_JSON = previousMembers; });
+  const roomId = 'group_dequeue_acl';
+  const projectRepo = { repo: 'example/project' };
+  await store.createSession({
+    sessionId: roomId, memberId: 'guest', kind: 'room',
+    participants: ['preferred-role', 'hidden', 'denied', 'unhealthy', 'no-push', 'no-pr', 'github-unhealthy'],
+    participantConfigs: { 'preferred-role': { hostId: 'worker-a' } },
+  });
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'wo_group_route', status: 'queued_blocked', createdBy: { memberId: 'guest' },
+    queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo, modelOverride: 'model-a' },
+  });
+  const workspaceTree = [{ workspaceId: 'repo', path: '/workspace/project', git: projectRepo }];
+  for (const [hostId, node, heartbeat] of [
+    ['worker-a', {}, { draining: true }],
+    ['hidden', { hiddenWorkspaces: { guest: ['repo'] } }, {}],
+    ['denied', { allowedMembers: ['owner'] }, {}],
+    ['unhealthy', {}, { health: 'unhealthy' }],
+    ['no-push', {}, { workspaceTree: [{ ...workspaceTree[0], git: { ...projectRepo, canGitPush: false } }] }],
+    ['no-pr', {}, {
+      controlPlane: { canCreatePr: true, ghPrOwners: ['example'] },
+      workspaceTree: [{ ...workspaceTree[0], git: { ...projectRepo, remoteHost: 'github.com', canCreatePr: false } }],
+    }],
+    ['github-unhealthy', {}, { controlPlane: { probes: { githubApi: { ok: false, reason: 'github_auth_required' } } } }],
+    ['outside', {}, {}],
+  ]) {
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['guest'], ...node });
+    await store.upsertHost({ hostId, models: ['model-a'], workspaceTree, ...heartbeat });
+  }
+  const waiting = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_group_route');
+  assert.equal(waiting.state, 'no_healthy_host');
+  const blocked = await store.getWorkOrder(roomId, 'wo_group_route');
+  assert.equal(blocked.status, 'queued_blocked');
+  assert.equal(blocked.dequeueLease, null);
+  assert.match(blocked.dependencyState.reason, /preferred worker-a ineligible: host_draining/);
+  for (const hostId of ['worker-a', 'hidden', 'denied', 'unhealthy', 'no-push', 'no-pr', 'github-unhealthy', 'outside']) {
+    assert.equal((await store.listPendingTurns(hostId)).length, 0, hostId);
+  }
+
+  await store.upsertHost({
+    hostId: 'hidden',
+    workspaceTree: [...workspaceTree, { workspaceId: 'visible', path: '/workspace/visible', git: projectRepo }],
+  });
+  const recovered = await sessions.promoteQueuedBlockedWorkOrder(store, roomId, 'wo_group_route');
+  assert.equal(recovered.hostId, 'hidden');
+  assert.equal(recovered.workOrder.nodes.hidden.workspaceId, 'visible');
+  const [pending] = await store.listPendingTurns('hidden');
+  assert.equal(pending.envelope.payload.workspacePath, '/workspace/visible');
+  assert.equal(pending.envelope.payload.model, 'model-a');
+});

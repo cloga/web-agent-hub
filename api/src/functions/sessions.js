@@ -8,7 +8,8 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { compareHostCapacity, isHostExecutionHealthy, HOST_ONLINE_TTL_MS } = require('../lib/hostCapacity');
+const { compareHostCapacity, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -31,6 +32,7 @@ const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
   canMemberAccessAgentNode,
+  canMemberDispatchHost,
   canMemberAccessSession,
   loadMembers,
 } = require('../lib/auth');
@@ -277,27 +279,6 @@ function buildGroupTimelinePayload(ctx, participantId) {
     unreadRange: ctx.unreadRange || null,
     pageSizeBytes: ctx.pageSizeBytes || resolveTimelinePageBytes(),
   };
-}
-
-function isHostOnline(host, nowMs = Date.now()) {
-  if (!host || !host.lastSeenAt) return false;
-  const ts = Date.parse(host.lastSeenAt);
-  return Number.isFinite(ts) && (nowMs - ts) < HOST_ONLINE_TTL_MS;
-}
-
-function canMemberDispatchHost(member, hostId, hostInfo, nodeMap) {
-  if (!member || !hostId) return { allowed: false, reason: '缺少发起人身份' };
-  const node = nodeMap ? (nodeMap.get(hostId) || null) : null;
-  if (!canMemberAccessAgentNode(member, hostId, node)) {
-    return { allowed: false, reason: '无权访问该节点' };
-  }
-  if (member.role !== ROLES.OWNER && hostInfo && hostInfo.workspaceId && node && node.hiddenWorkspaces) {
-    const hidden = Array.isArray(node.hiddenWorkspaces[member.memberId]) ? node.hiddenWorkspaces[member.memberId] : [];
-    if (hidden.includes(hostInfo.workspaceId)) {
-      return { allowed: false, reason: '无权访问该节点配置的工作目录' };
-    }
-  }
-  return { allowed: true, reason: '' };
 }
 
 async function loadNodeAndHostMaps(store) {
@@ -7453,40 +7434,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     }
     const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
     const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
-    const isWriteTask = (spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot') !== 'readonly';
-
-    const hostEligible = (hid) => {
-      const host = maps.hostMap.get(hid);
-      const node = maps.nodeMap.get(hid) || null;
-      if (!host || !isHostOnline(host, nowMs)) return null;
-      if (!canMemberAccessAgentNode(member, hid, node)) return null;
-      const merged = mergeAgentWithHeartbeat(node, host, nowMs, member);
-      let matchedWs = null;
-      if (targetRepo?.repo) {
-        const wsResult = matchWorkspaceForRepo(merged.workspaceTree, targetRepo.repo, {
-          preferredWorkspaceId: spec.workspaceId || '',
-        });
-        if (wsResult.status !== 'ready' || !wsResult.matched) return null;
-        matchedWs = wsResult.matched;
-        if (isWriteTask && matchedWs.git?.pushHealth === 'blocked') return null;
-      }
-      return { hostId: hid, host: merged, workspace: matchedWs };
-    };
-
-    let chosen = preferredHostId ? hostEligible(preferredHostId) : null;
-    if (!chosen) {
-      const candidates = [];
-      for (const hid of maps.hostMap.keys()) {
-        if (hid === preferredHostId) continue;
-        const c = hostEligible(hid);
-        if (c) candidates.push(c);
-      }
-      candidates.sort((a, b) => compareHostCapacity(a.host, b.host));
-      chosen = candidates[0] || null;
-    }
+    const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
+    const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
+      ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.workspaceId || '',
+      targetRepo, isWriteTask: execMode !== 'readonly', nowMs,
+      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, null, {
+        preserveReportedGitCapabilities: true,
+      }),
+    });
 
     if (!chosen) {
-      await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+      const waiting = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
         if (!latest || latest.dequeueLease?.token !== leaseToken) return { abort: true };
         return {
           patch: {
@@ -7494,13 +7452,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
             dependencyState: {
               status: 'waiting',
               blockers: [],
-              reason: 'Dependencies satisfied; waiting for a healthy online host.',
+              reason: preferredRejectionReason
+                ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
+                : 'Dependencies satisfied; waiting for a healthy host.',
               checkedAt: nowIso,
             },
             updatedAt: nowIso,
           },
+          result: true,
         };
       });
+      if (!waiting.result) return { changed: false, state: 'lease_lost' };
       committed = true;
       return { changed: true, state: 'no_healthy_host' };
     }
@@ -7508,7 +7470,6 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const chosenHostId = chosen.hostId;
     const execSessionId = `exec_${crypto.randomUUID().slice(0, 12)}`;
     const turnId = `t_wo_${workOrderId}_${chosenHostId}`.slice(0, 80);
-    const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
     const taskType = spec.taskType || wo.taskType || 'implementation';
     const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
     const verification = smOrder ? explainVerificationStrategy({
@@ -7521,9 +7482,12 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       requestedEffort: spec.reasoningEffort, taskType, title: wo.title, prompt: wo.prompt,
       acceptanceCriteria: wo.acceptanceCriteria,
     }) : spec.reasoningEffort;
-    const wsId = chosen.workspace?.workspaceId || spec.workspaceId || '';
+    const wsId = chosen.workspaceId;
     const wsPath = chosen.workspace?.path || '';
     const wsTitle = chosen.workspace?.title || chosen.workspace?.name || '';
+    const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
+    const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
+      && Array.isArray(chosen.host.models) && chosen.host.models.includes(spec.modelOverride));
 
     await store.createSession({
       sessionId: execSessionId,
@@ -7547,7 +7511,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       displayName: chosen.host.displayName || chosenHostId,
       adapterType: chosen.host.adapterType || 'copilot-cli',
       machine: chosen.host.machine || '',
-      model: spec.modelOverride || '',
+      model: (keepModel && spec.modelOverride) || '',
       workspaceId: wsId,
       workspaceTitle: wsTitle,
       workspacePath: wsPath,
@@ -7579,6 +7543,10 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
           configSnapshot: {
             ...(latest.configSnapshot || {}),
             nodes: { [chosenHostId]: nodeSnap },
+            dequeueRouting: {
+              preferredHostId, chosenHostId, rerouted, chosenWorkspaceId: wsId, evaluatedAt: nowIso,
+              reason: preferredRejectionReason || (rerouted ? 'no_preferred_host' : 'preferred_host_eligible'),
+            },
           },
           dequeuedAt: nowIso,
           dequeueLease: null,
