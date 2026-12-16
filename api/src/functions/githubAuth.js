@@ -418,8 +418,11 @@ async function handleGithubStatus(request) {
   const member = session && findMemberById(session.memberId);
   if (!member || member.role !== 'owner' || !await sessionForOwner(store, member, body.sessionId, auth.hostId)
     || !await hostForOwner(store, member, auth.hostId)) return response(404, { error: 'session_not_found' });
-  const login = body.status === 'authenticated' ? safeLogin(body.login) : '';
-  const payload = { sessionId: body.sessionId, hostId: auth.hostId, profileId: body.profileId, repo, status: body.status,
+  const probeTimedOut = body.probeTimedOut === true;
+  const status = probeTimedOut ? 'error' : body.status;
+  const login = status === 'authenticated' ? safeLogin(body.login) : '';
+  const payload = { sessionId: body.sessionId, hostId: auth.hostId, profileId: body.profileId, repo, status,
+    ...(probeTimedOut ? { probeTimedOut } : {}),
     ...(login ? { login } : {}) };
   const lease = await store.claimGithubStatus(payload);
   if (!lease) return response(200, { ok: true, deduped: true });

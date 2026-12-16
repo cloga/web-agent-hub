@@ -94,7 +94,7 @@ async function getGithubStatusRevision(store, target) {
 async function claimGithubStatus(store, target, { projection } = {}) {
   // The lease and session snapshot must share a partition for an ETag-guarded batch.
   const rowKey = statusKey(target);
-  const fingerprint = hash([target.status, target.login || '']);
+  const fingerprint = hash([target.status, target.login || '', ...(target.probeTimedOut ? ['probe_timeout'] : [])]);
   const leaseId = crypto.randomUUID();
   const newLease = (previous) => {
     const now = Date.now();

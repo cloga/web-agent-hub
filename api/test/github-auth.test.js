@@ -334,6 +334,33 @@ test('one-click personal bindings fail closed on other repos, changed identities
   assert.deepEqual(await prepare(own), { repo: 'octocat/repo', profileId: 'work' }, 'manual cross-account routing remains explicit');
 });
 
+test('unbound Super Master does not inherit the first workspace GitHub profile', async (t) => {
+  const { store } = setup(t);
+  const hostId = 'pc', memberId = 'owner';
+  await store.upsertHost({ hostId, workspaceTree: [
+    { workspaceId: 'first', path: '/first', git: { repo: 'cloga/trinity-alpha', remoteHost: 'github.com' } },
+    { workspaceId: 'selected', path: '/selected', git: { repo: 'octocat/repo', remoteHost: 'github.com' } },
+  ] });
+  await store.saveGithubConfig(memberId, { bindings: {
+    'cloga/trinity-alpha': { profileId: 'first' }, 'octocat/repo': { profileId: 'work' },
+  } });
+  const router = async (target, payload = {}) => {
+    const { sessionId } = await store.createSession({ hostId, memberId, ...target });
+    const env = await prepareHostEnvelope(store, hostId, { type: EVENT_TYPES.TURN_START, hostId, sessionId, payload });
+    return env.payload.githubContext;
+  };
+  const master = { sessionRole: 'super_master' };
+  assert.equal(await router(master), undefined);
+  const explicit = { repo: 'octocat/repo', profileId: 'work' };
+  assert.deepEqual(await router(master, { workspaceId: 'selected' }), explicit);
+  assert.deepEqual(await router(master, { workspacePath: '/selected' }), explicit);
+  assert.deepEqual(await router({}), { repo: 'cloga/trinity-alpha', profileId: 'first' });
+  store.sessions.set('bound-master', { sessionId: 'bound-master', hostId, memberId, isSuperMaster: true,
+    projectRepo: { repo: 'octocat/repo' } });
+  const bound = await prepareHostEnvelope(store, hostId, { type: EVENT_TYPES.TURN_START, hostId, sessionId: 'bound-master' });
+  assert.deepEqual(bound.payload.githubContext, explicit);
+});
+
 test('delegated verifier personal bindings retain their identity guard with or without a checkout', async (t) => {
   const { store } = setup(t);
   const hostId = 'pc', roomId = 'room', workOrderId = 'order', sessionId = 'verifier', verificationRunId = 'review';
@@ -728,6 +755,23 @@ test('status delivery is session/owner/host checked, durable-deduped, bounded TT
   assert.equal((await store.getSession('mine')).githubAuthStatuses.length, 2);
   globalThis.fetch = async () => ({ ok: true, status: 202 });
   assert.equal((await handlers.handleGithubStatus(hostRequest(retryBody))).jsonBody.deduped, false);
+});
+
+test('conversation status relays timeout separately from other errors and actual sign-out', async (t) => {
+  const { store, messages } = setup(t);
+  await store.upsertHost({ hostId: 'pc' });
+  await store.createSession({ sessionId: 'mine', hostId: 'pc', memberId: 'owner' });
+  const report = async (status, probeTimedOut) => handlers.handleGithubStatus(hostRequest({
+    sessionId: 'mine', profileId: 'work', repo: 'acme/repo', status, probeTimedOut,
+  }));
+  assert.deepEqual((await report('error')).jsonBody, { ok: true, deduped: false });
+  assert.deepEqual((await report('auth_required', true)).jsonBody, { ok: true, deduped: false });
+  assert.deepEqual((await report('error', true)).jsonBody, { ok: true, deduped: true });
+  assert.deepEqual((await report('auth_required', 'true')).jsonBody, { ok: true, deduped: false });
+  assert.deepEqual(messages.map(({ body: { payload } }) => [payload.status, payload.probeTimedOut]), [
+    ['error', undefined], ['error', true], ['auth_required', undefined],
+  ]);
+  assert.deepEqual((await store.getSession('mine')).githubAuthStatuses, [messages.at(-1).body]);
 });
 
 function tableMock() {

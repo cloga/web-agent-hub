@@ -9,7 +9,10 @@ import { resolveGhExecutable } from './gitExec.mjs';
 import { normalizeGitRepoInput } from './gitRepo.mjs';
 
 export { resolveGhExecutable, safeLogin as sanitizeGitHubLogin };
+export const GITHUB_AUTH_TIMEOUT_MS = 8000;
 
+const AUTH_CACHE_TTL_MS = 120000;
+const AUTH_PROBE_RETRY_MS = 30000;
 const PROFILE_ID = /^[a-zA-Z0-9._-]{1,48}$/;
 const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -125,6 +128,9 @@ function profileSummary(raw, profileId, checkedAt) {
   const hosts = map['github.com'] || [];
   const active = hosts.find((item) => item?.active === true);
   const login = safeLogin(active?.login);
+  if (active?.state === 'timeout') {
+    throw Object.assign(new Error('GitHub account probe timed out.'), { code: 'GITHUB_TIMEOUT' });
+  }
   if (active && !['success', 'refresh_expired'].includes(active.state)
     && !(active.state === 'error' && /(?:^HTTP 401\b|\bBad credentials\b|\bno token available\b)/i.test(active.error || ''))) {
     throw new Error('GitHub account probe did not complete successfully.');
@@ -137,7 +143,7 @@ async function executeGitHub(args, configDir, options) {
   let diagnostics = '';
   const proc = (options.launch || launchGitHubProcess)(args, {
     ...(options.executable ? { executable: options.executable } : {}),
-    env: githubChildEnvironment(configDir, options.env), timeoutMs: 8000,
+    env: githubChildEnvironment(configDir, options.env), timeoutMs: GITHUB_AUTH_TIMEOUT_MS,
     ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
     ...(options.platform ? { platform: options.platform } : {}),
     onData: (chunk) => { diagnostics = (diagnostics + chunk).slice(-4096); },
@@ -180,8 +186,13 @@ async function probeGitHubCliVersion(options) {
   }
 }
 
+function authSnapshotTtl(snapshot, ttl = AUTH_CACHE_TTL_MS) {
+  return snapshot?.probeTimedOut || snapshot?.profiles.some((profile) => profile.status === 'error')
+    ? Math.min(ttl, AUTH_PROBE_RETRY_MS) : ttl;
+}
+
 export async function probeGitHubAuth(options = {}) {
-  const { homeDir = os.homedir(), fsImpl = fs, profileIds = [], ttlMs = 120000, force = false } = options;
+  const { homeDir = os.homedir(), fsImpl = fs, profileIds = [], ttlMs, force = false } = options;
   if (!Array.isArray(profileIds) || profileIds.length > 32 || !profileIds.every(validateGitHubProfileId)) {
     throw new Error('Invalid GitHub profile IDs.');
   }
@@ -195,7 +206,7 @@ export async function probeGitHubAuth(options = {}) {
   if (caches.size > 64) caches.delete(caches.keys().next().value);
   const cache = options.cache || caches.get(key);
   const coversIds = [...ids].every((id) => cache.value?.profiles.some((profile) => profile.profileId === id));
-  if (!force && coversIds && cache.value && Date.now() - cache.at < ttlMs) return cache.value;
+  if (!force && coversIds && cache.value && Date.now() - cache.at < authSnapshotTtl(cache.value, ttlMs)) return cache.value;
   if (cache.pending) {
     await cache.pending;
     return probeGitHubAuth({ ...options, cache });
@@ -226,8 +237,10 @@ export async function probeGitHubAuth(options = {}) {
         if (error.terminationUnconfirmed) throw error;
         if (error.code === 'GITHUB_CLI_UNAVAILABLE') cliAvailable = false;
         if (error.code === 'GITHUB_CLI_UPGRADE_REQUIRED') cliUpgradeRequired = true;
-        if (error.code === 'GITHUB_TIMEOUT') probeTimedOut = true;
-        profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt });
+        const timedOut = ['GITHUB_TIMEOUT', 'ETIMEDOUT'].includes(error.code);
+        probeTimedOut ||= timedOut;
+        profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt,
+          ...(timedOut ? { probeTimedOut: true } : {}) });
       }
     }
     if (cliUpgradeRequired && (!options.execute || options.launch) && !options.shouldCancel?.()) {
@@ -528,7 +541,8 @@ export function createGitHubAuthController(options = {}) {
       return probe(settings);
     },
     getCached() {
-      if (!disposed && !active.size && !scheduled && !cache.pending && (!cache.at || Date.now() - cache.at >= (options.ttlMs ?? 120000))) {
+      if (!disposed && !active.size && !scheduled && !cache.pending
+        && (!cache.at || Date.now() - cache.at >= authSnapshotTtl(cache.value, options.ttlMs))) {
         scheduled = true;
         setImmediate(() => {
           scheduled = false;
@@ -539,8 +553,7 @@ export function createGitHubAuthController(options = {}) {
             cache.value = previous
               ? { ...previous, probeTimedOut: true, checkedAt: new Date().toISOString() }
               : { cliAvailable: false, probeTimedOut: true, checkedAt: new Date().toISOString(), profiles: [] };
-            const ttl = options.ttlMs ?? 120000;
-            cache.at = Date.now() - Math.max(0, ttl - Math.min(ttl, 30000));
+            cache.at = Date.now();
             observedSnapshot = cache.value;
             if (previous && !previous.probeTimedOut) options.onProfileChanged?.();
             (options.logger || console).warn('[web-agent-hub] GitHub authentication snapshot failed.');
