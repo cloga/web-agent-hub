@@ -506,11 +506,16 @@ and `freshness` of `"fresh"` when at least one metric is valid, otherwise
 load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
 origin; it neither grants host access nor reports other members of the group.
 
-Super Master uses this data only after capability checks. It ranks online
-directory cards by physical-machine pressure, counting active and queued work
-across visible sibling nodes but taking the maximum fresh CPU and memory sample
-per machine. Missing load is treated as uncertain, not zero. For heavy parallel
-orders, choose different known machine groups or stagger the work. A timeout
+For new direct implementation/refactor orders, Super Master can pass
+`projectRepo` and up to eight `candidateHostIds` with the task-specific tools
+already checked. The Hub filters by host/workspace ACLs, toolchain and
+execution readiness, same-repo verified push and PR capability, then ranks by
+physical-machine pressure. It counts active and queued work across visible
+sibling nodes but takes the maximum fresh CPU and memory sample per machine
+instead of adding them. Missing/stale load and missing queue depth are not
+idle observations. Placement uses the latest heartbeat; it does not promise
+atomic coordination between concurrent dispatches. On one machine, stagger
+heavy work. Explicit host targets still use `targetHostId`. A timeout
 continuation may keep its original host for a host-recorded, unpushed
 checkpoint only when capability checks and readiness ranking still permit it.
 

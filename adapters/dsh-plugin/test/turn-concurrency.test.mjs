@@ -134,6 +134,26 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual(started, ['a', 'b']);
   });
 
+  test(`${adapterType}: stalled workspace discovery cannot hold a slot indefinitely`, async (t) => {
+    const discovery = Promise.withResolvers();
+    t.after(() => discovery.resolve([]));
+    let probing = false;
+    const h = harness(t, adapterType, { maxConcurrentTurns: 1, heartbeatCollectTimeoutMs: 100,
+      getWorkspaceTree: () => {
+        probing = true;
+        return discovery.promise;
+      } });
+    const preparing = h.start('discovery', '', { workspacePath: path.join(os.tmpdir(), 'unapproved-workspace') });
+    await until(() => probing);
+    await h.start('next', '', {}, undefined, 'other');
+    assert.equal(h.calls.length, 0);
+    await preparing;
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].turnId, 'next');
+    assert.ok(h.warnings.some((message) => message.includes('workspace discovery timed out')));
+    assert.ok(h.events.some((event) => event.turnId === 'discovery' && event.type === 'turn.error'));
+  });
+
   test(`${adapterType}: distinct participants run concurrently and sync/shutdown preserve room identity`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'host');

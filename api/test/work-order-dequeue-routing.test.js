@@ -136,3 +136,21 @@ test('load can spread eligible fallbacks without promoting a low-load host missi
   assert.equal(result.chosen.hostId, 'b-idle');
   assert.equal(result.preferredRejectionReason, 'push_health_blocked');
 });
+
+test('load-ranked dequeue honors the saved shortlist and reranks a healthy former preference without bypassing ACLs', () => {
+  const workspaceTree = [workspace('repo', ready)];
+  const controlPlane = { toolchains: { node: '22.14', git: '2.47' } };
+  const entry = (hostId, activeTurnsCount) => [hostId, host({ activeTurnsCount, workspaceTree, controlPlane })];
+  const result = selectDequeueHost({
+    ...inputs, preferredHostId: 'former', candidateHostIds: ['former', 'second', 'private-host', 'hidden-workspace'],
+    member: { role: 'family', memberId: 'guest', allowedHosts: ['*'] },
+    hostMap: new Map([entry('former', 2), entry('second', 1), entry('outside-shortlist', 0),
+      entry('private-host', 0), entry('hidden-workspace', 0)]),
+    nodeMap: new Map([
+      ['private-host', { allowedMembers: ['owner'] }],
+      ['hidden-workspace', { hiddenWorkspaces: { guest: ['repo'] } }],
+    ]),
+  });
+  assert.equal(result.chosen.hostId, 'second');
+  assert.equal(result.rerouted, true);
+});

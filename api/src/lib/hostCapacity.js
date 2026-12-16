@@ -99,6 +99,13 @@ function compareHostCapacity(a, b) {
   return (left.activeTurnsCount ?? Number(left.busy)) - (right.activeTurnsCount ?? Number(right.busy));
 }
 
+function hasRepoWriteToolchains(host, { requireVerified = false } = {}) {
+  const tools = host.controlPlane?.toolchains;
+  // Old heartbeats can omit these probes; explicit probe failures still fail closed.
+  return [tools?.node, tools?.git].every((tool) => (tool === undefined && !requireVerified)
+    || (typeof tool === 'string' && /^\d{1,3}\.\d{1,3}$/.test(tool)));
+}
+
 function createHostLoadComparator(hosts, nowMs = Date.now()) {
   const machines = new Map();
   const nodes = new Map();
@@ -108,7 +115,7 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
     const machine = machines.get(groupKey) || { demand: 0, cpu: null, memory: null, unknownQueues: 0 };
     const { activeTurnsCount, busy } = normalizeHostCapacity(host);
     const queue = measuredQueue(telemetry.queuedTurnsCount);
-    const demand = (activeTurnsCount ?? Number(busy)) + (queue ?? 0);
+    const demand = (activeTurnsCount || Number(busy)) + (queue ?? 1);
     const load = telemetry.loadSummary;
     // Work belongs to individual nodes; CPU and memory samples describe the same machine.
     machine.demand += demand;
@@ -139,4 +146,5 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 module.exports = {
   HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
+  hasRepoWriteToolchains,
 };

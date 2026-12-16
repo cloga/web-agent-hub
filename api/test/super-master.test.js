@@ -254,6 +254,54 @@ test('strict verification pure gate requires completed status and substantive an
   assert.match(prompt, /strict · 严格证据验收 · API 硬门禁已生效/);
 });
 
+test('Super Master direct dispatch ranks only authorized repo-ready candidates and keeps a stable replay identity', async (t) => {
+  const { store, session } = await createAskFixture(t, ['sm', 'a-busy', 'a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo']);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const [source] = await store.listMessages(session.sessionId, 10);
+  const now = Date.now();
+  for (const [hostId, group, cp, activeTurnsCount] of [
+    ['a-busy', 'a', { canCreatePr: true }, 1],
+    ['a-idle', 'a', { canCreatePr: true }, 0],
+    ['b-idle', 'b', { canCreatePr: true }, 0],
+    ['no-git', 'c', { canCreatePr: true, git: null }, 0],
+    ['no-pr', 'd', { canCreatePr: false }, 0],
+    ['wrong-repo', 'e', { canCreatePr: true }, 0],
+  ]) {
+    const ready = hostId === 'a-idle' || hostId === 'b-idle';
+    await store.upsertHost({
+      hostId, lastSeenAt: new Date(now).toISOString(),
+      machineGroupId: `mg_${group.repeat(32)}`, activeTurnsCount, queuedTurnsCount: 0,
+      loadSummary: { cpuPct: ready ? 30 : 0, memoryPct: 10, sampledAtMs: now },
+      controlPlane: { canCreatePr: cp.canCreatePr, ghPrOwners: ['alice'],
+        toolchains: { node: '22.14', git: Object.hasOwn(cp, 'git') ? cp.git : '2.47', gh: 'auth:alice' } },
+      workspaceTree: [{ workspaceId: 'workspace', path: 'C:\\work\\repo', git: {
+        repo: hostId === 'wrong-repo' ? 'alice/different' : 'alice/project',
+        remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true, canCreatePr: cp.canCreatePr,
+      } }],
+    });
+  }
+  const dispatch = (candidateHostIds) => handleCreateWorkOrder(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' },
+    params: { sessionId: session.sessionId },
+    body: {
+      candidateHostIds, projectRepo: 'alice/project', taskType: 'implementation', executionMode: 'autopilot',
+      prompt: 'Implement the change', acceptanceCriteria: ['Regression tests pass'],
+      superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
+    },
+  }));
+  const deficient = await dispatch(['no-pr', 'wrong-repo', 'no-git']);
+  assert.equal(deficient.status, 409);
+  assert.equal(deficient.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
+  const candidates = ['a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo'];
+  const first = await dispatch(candidates);
+  assert.equal(first.status, 201, JSON.stringify(first.jsonBody));
+  assert.deepEqual(first.jsonBody.workOrder.targetHostIds, ['b-idle']);
+  await store.upsertHost({ hostId: 'b-idle', activeTurnsCount: 2 });
+  const replay = await dispatch([...candidates].reverse());
+  assert.equal(replay.status, 200, JSON.stringify(replay.jsonBody));
+  assert.equal(replay.jsonBody.workOrder.workOrderId, first.jsonBody.workOrder.workOrderId);
+});
+
 test('strict API gates and explicit workspace selection apply equally to both adapter types', async (t) => {
   for (const adapterType of ['dsh', 'copilot-cli']) {
     await t.test(adapterType, async (t) => {

@@ -206,6 +206,9 @@ test('load routing keeps fresh low load ahead of unknown, respects backlog and a
   const compare = createHostLoadComparator(hosts, now);
   assert.deepEqual(hosts.sort((a, b) => compare(a, b) || a.hostId.localeCompare(b.hostId)).map((h) => h.hostId),
     ['fresh', 'missing', 'stale', 'active', 'backlog', 'saturated']);
+  const unknownQueue = node('unknown-queue', 0, { queuedTurnsCount: null });
+  const knownIdle = node('known-idle', 20);
+  assert.ok(createHostLoadComparator([unknownQueue, knownIdle], now)(knownIdle, unknownQueue) < 0);
 });
 
 test('synthetic heavy jobs reduce same-machine overlap and waiting without double-counting machine samples', () => {

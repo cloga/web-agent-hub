@@ -86,12 +86,12 @@ test('one automatic continuation retains scope and criteria, selects fewer activ
   assert.equal(f.calls.length, 1);
 });
 
-test('timeout continuation uses active counts, not drain status or legacy limits', async () => {
+test('timeout continuation excludes draining hosts and uses active counts rather than legacy limits', async () => {
   for (const [smaller, larger] of [
     [{ hostId: 'four', activeTurnsCount: 4, maxRecommendedConcurrency: 4 },
       { hostId: 'eight', activeTurnsCount: 8, maxRecommendedConcurrency: 32 }],
-    [{ hostId: 'z-draining', activeTurnsCount: 0, busy: true, draining: true },
-      { hostId: 'a-active', activeTurnsCount: 1 }],
+    [{ hostId: 'a-active', activeTurnsCount: 1 },
+      { hostId: 'z-draining', activeTurnsCount: 0, busy: true, draining: true }],
   ]) {
     const f = await fixture();
     const result = await f.run({ hosts: [
@@ -117,6 +117,8 @@ test('only an eligible, equally capable host retains unpublished checkpoint affi
     [{ verifiedRemoteSha: 'a'.repeat(40) }, {}, 'healthy', 'eligible_host_load'],
     [{}, { matchedWorkspacePushHealth: 'blocked' }, 'healthy', 'eligible_host_load'],
     [{}, { matchedWorkspaceCanCreatePr: false }, 'healthy', 'eligible_host_load'],
+    [{}, { controlPlane: { toolchains: { node: '22.14', git: null } } }, 'healthy', 'eligible_host_load'],
+    [{}, { draining: true }, 'healthy', 'eligible_host_load'],
   ]) {
     const f = await fixture();
     await f.store.mutateWorkOrder('sm', 'original', () => ({ patch: {
@@ -128,6 +130,20 @@ test('only an eligible, equally capable host retains unpublished checkpoint affi
     assert.equal((await f.store.getWorkOrder('sm', 'original')).timeoutContinuation.routingReason, reason);
     assert.equal(f.calls[0].prompt.includes('断点未确认推送'), chosen === 'old');
   }
+});
+
+test('an expired checkpoint reservation does not dispatch to a host that has lost write readiness', async () => {
+  const f = await fixture();
+  await f.store.mutateWorkOrder('sm', 'original', () => ({ patch: {
+    timeoutContinuation: {
+      count: 1, source: f.workOrder.pivotRoot, state: 'preparing', leaseUntil: 1,
+      targetHostId: 'old', routingReason: 'unpublished_checkpoint',
+    },
+  } }));
+  f.hosts[0].matchedWorkspaceCanCreatePr = false;
+  assert.equal((await f.run()).handled, true);
+  assert.equal(f.calls[0].targetHostId, 'healthy');
+  assert.equal((await f.store.getWorkOrder('sm', 'original')).timeoutContinuation.routingReason, 'eligible_host_load');
 });
 
 test('descendant timeout cannot reset the root continuation or bounded pivot budget', async () => {
@@ -315,7 +331,7 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
   });
   assert.equal(pushTie.calls[0].targetHostId, 'pr-and-push');
 
-  // 3. Safe degradation when all online hosts have canCreatePr=false
+  // 3. No verified replacement when every online host is known to lack PR capability.
   const allFalse = await fixture();
   const degraded = await allFalse.run({
     hosts: [
@@ -323,8 +339,9 @@ test('continuation prioritizes canCreatePr=true over idle canCreatePr=false on b
       { hostId: 'idle-false', online: true, activeTurnsCount: 0, matchedWorkspaceCanCreatePr: false },
     ],
   });
-  assert.equal(degraded.handled, true);
-  assert.equal(allFalse.calls[0].targetHostId, 'idle-false');
+  assert.equal(degraded.handled, false);
+  assert.match(degraded.reason, /No healthy authorized project host/);
+  assert.equal(allFalse.calls.length, 0);
 
   // 4. Lead triage path: busy canCreatePr=true beats idle canCreatePr=false
   const triage = await fixture();

@@ -149,7 +149,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.114',
+    version = '0.2.113',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
@@ -2752,6 +2752,7 @@ export class WebAgentHubBridge {
   async dispatchWorkOrder({
     sessionId,
     targetHostId,
+    candidateHostIds,
     title = '',
     prompt = '',
     projectRepo = '',
@@ -2785,6 +2786,7 @@ export class WebAgentHubBridge {
     const cleanWorkspaceId = String(workspaceId || '').trim();
     const body = {
       targetHostId: String(targetHostId || '').trim(),
+      ...(candidateHostIds !== undefined ? { candidateHostIds } : {}),
       title: String(title || '').trim(),
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
@@ -3300,7 +3302,9 @@ export class WebAgentHubBridge {
           type: 'object',
           properties: {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；仅在用户明确指定发到某项目群时填写，省略则由 Super Master 直接派单' },
-            targetHostId: { type: 'string', description: '目标执行节点 ID' },
+            targetHostId: { type: 'string', description: '固定执行节点 ID，与 candidateHostIds 二选一' },
+            candidateHostIds: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' },
+              description: '新建仓库实现/重构直派的合格候选节点，由 Hub 选择 1 个；须传 projectRepo，不与 roomId 或宿主覆盖项同用' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
             title: { type: 'string', description: '简洁工单标题' },
@@ -3387,17 +3391,18 @@ export class WebAgentHubBridge {
             },
             explicitApproval: { type: 'boolean', description: '仅在 Opt-in 权限护栏设为 confirm 且用户已在本轮明确同意时传 true' },
           },
-          required: ['targetHostId', 'prompt'],
+          required: ['prompt'],
           additionalProperties: false,
         },
         execute: async (args = {}) => {
           const targetSid = String(args.roomId || smSid || '').trim();
           notify(args.roomId
             ? `正在向群 ${args.roomId} 发起派单（${args.targetHostId || ''}）…`
-            : `正在直派任务给节点 ${args.targetHostId || ''}…`);
+            : args.targetHostId ? `正在直派任务给节点 ${args.targetHostId}…` : '正在从合格候选节点中按负载直派任务…');
           const res = await this.dispatchWorkOrder({
             sessionId: targetSid,
             targetHostId: args.targetHostId,
+            candidateHostIds: args.candidateHostIds,
             projectRepo: args.projectRepo || '',
             workspaceId: args.workspaceId || '',
             title: args.title,
@@ -5106,7 +5111,10 @@ export class WebAgentHubBridge {
             } catch {}
             if (this.getWorkspaceTree) {
               try {
-                const tree = await this._getCachedWorkspaceTree({ forceFresh });
+                const tree = await this._withTimeout(
+                  this._getCachedWorkspaceTree({ forceFresh }), this.heartbeatCollectTimeoutMs, null,
+                );
+                if (tree === null) this.logger.warn('[web-agent-hub] workspace discovery timed out during turn preparation');
                 for (const ws of (Array.isArray(tree) ? tree : [])) {
                   if (ws && typeof ws.path === 'string' && ws.path.trim()) paths.push(ws.path);
                 }
