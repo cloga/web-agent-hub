@@ -2477,6 +2477,26 @@ test('Ask canonicalizes scoped legacy effort inputs and still enforces the class
   assert.equal(deliveries.length, 2);
 });
 
+test('POST /super-master/ask treats null axes as omitted without weakening concrete locks', async (t) => {
+  const { store, ask } = await createAskFixture(t, ['sm', 'worker']);
+  await store.upsertHost({ hostId: 'worker', adapterType: 'copilot-cli', lastSeen: new Date().toISOString(),
+    controlPlane: { copilotComputeRouting: true } });
+  const deliveries = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const event = JSON.parse(init.body);
+    if (event.type === 'super_master.ask') deliveries.push(event);
+    return { ok: true, status: 202 };
+  });
+  const nullAxes = { account: null, model: null, reasoningEffort: null };
+  const options = { targets: ['worker'], async: true, overallTimeoutMs: 75000 };
+  assert.equal((await ask({ ...options, ...nullAxes, question: 'Legacy status' })).status, 200);
+  assert.equal(deliveries.at(-1)?.payload.computeSelection, undefined);
+  assert.equal((await ask({ ...options, ...nullAxes, question: 'Scoped status',
+    computeSelection: { ...nullAxes, model: 'shared' } })).status, 200);
+  assert.deepEqual(deliveries.at(-1)?.payload.computeSelection,
+    { account: 'auto', model: 'shared', reasoningEffort: 'auto', minimumReasoningEffort: 'low' });
+});
+
 test('source attempts bind the exact target and accept only claimed, host-confirmed terminal evidence', async (t) => {
   const { store, cookie, session, ask, reply } = await createAskFixture(t, ['sm', 'worker', 'legacy']);
   const runtimeId = 'c41b5dd6-70b1-42ba-8e88-9abc5b334591';

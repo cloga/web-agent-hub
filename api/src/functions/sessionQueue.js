@@ -1203,6 +1203,7 @@ function errorResponse(error) {
       ...(error instanceof QueueError && error.code ? { code: error.code } : {}),
       ...(error instanceof QueueError && error.axis ? { axis: error.axis } : {}),
       ...(error instanceof QueueError && error.reason ? { reason: error.reason } : {}),
+      ...(error instanceof QueueError && error.minimumReasoningEffort ? { minimumReasoningEffort: error.minimumReasoningEffort } : {}),
     },
   };
 }

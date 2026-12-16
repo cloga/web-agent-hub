@@ -2809,11 +2809,11 @@ async function submitDirectTurn({
       axis: 'account', reason: 'unsupported_runtime', error: 'This turn requires a host with scoped Copilot compute routing.' } };
   }
   let directChatReasoningEffort = '';
-  const rawSuperMasterTurnReasoningOverride = isSuperMasterTurn && body.reasoningEffort !== undefined && body.reasoningEffort !== null
-    ? String(body.reasoningEffort).trim().toLowerCase()
+  const superMasterTurnReasoningOverride = isSuperMasterTurn
+    ? (computeSelection?.reasoningEffort ?? String(body.reasoningEffort ?? '').trim().toLowerCase())
     : '';
-  if (isSuperMasterTurn && rawSuperMasterTurnReasoningOverride
-    && !SUPER_MASTER_REASONING_EFFORTS.includes(rawSuperMasterTurnReasoningOverride)) {
+  if (!computeSelection && superMasterTurnReasoningOverride
+    && !SUPER_MASTER_REASONING_EFFORTS.includes(superMasterTurnReasoningOverride)) {
     return {
       status: 400,
       jsonBody: {
@@ -2868,7 +2868,7 @@ async function submitDirectTurn({
     ));
     superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
       policyEffort: normPolicy.reasoningEffort,
-      turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
+      turnOverrideEffort: superMasterTurnReasoningOverride,
       prompt,
       attachments,
       historyCount: Array.isArray(history) ? history.length : 0,

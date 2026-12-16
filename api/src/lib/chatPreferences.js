@@ -47,7 +47,8 @@ function parseChatPreferenceEdits(input) {
 function mergeComputeSelection(body = {}, preferences, preferredModel = '') {
   const nested = body.computeSelection;
   const accountPref = preferences?.account?.value;
-  if (!Object.hasOwn(body, 'account') && !Object.hasOwn(body, 'computeSelection') && !accountPref) return { ok: true };
+  if ((!Object.hasOwn(body, 'account') || body.account == null)
+    && !Object.hasOwn(body, 'computeSelection') && !accountPref) return { ok: true };
   const invalid = (axis) => ({
     ok: false, status: 400, code: 'INVALID_COMPUTE_SELECTION', axis,
     error: 'Invalid or conflicting Account / Model / Reasoning selection.',
@@ -64,8 +65,8 @@ function mergeComputeSelection(body = {}, preferences, preferredModel = '') {
   };
   const selection = {};
   for (const axis of COMPUTE_AXES) {
-    const top = axis === 'reasoningEffort' ? normalizeComputeEffort(body[axis]) : body[axis] === '' ? undefined : body[axis];
-    const inner = axis === 'reasoningEffort' ? normalizeComputeEffort(nested?.[axis]) : nested?.[axis];
+    const top = axis === 'reasoningEffort' ? normalizeComputeEffort(body[axis]) : body[axis] === '' ? undefined : body[axis] ?? undefined;
+    const inner = axis === 'reasoningEffort' ? normalizeComputeEffort(nested?.[axis]) : nested?.[axis] ?? undefined;
     if (top !== undefined && inner !== undefined && top !== inner) return invalid(axis);
     const value = inner !== undefined ? inner : top !== undefined ? top : defaults[axis];
     if (value !== 'auto' && !(typeof value === 'string' && (axis === 'account' ? ACCOUNT_ID.test(value)

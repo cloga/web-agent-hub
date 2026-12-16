@@ -172,12 +172,13 @@ function buildRecoveredQueueItem(userMsg, {
 }
 
 class QueueError extends Error {
-  constructor(status, message, code, { axis, reason } = {}) {
+  constructor(status, message, code, { axis, reason, minimumReasoningEffort } = {}) {
     super(message);
     this.status = status;
     this.code = code;
     this.axis = axis;
     this.reason = reason;
+    this.minimumReasoningEffort = minimumReasoningEffort;
   }
 }
 
@@ -941,10 +942,10 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
-        const { code, axis, reason } = response.jsonBody || {};
+        const { code } = response.jsonBody || {};
         if (response.status >= 400 && (code === 'COPILOT_COMPUTE_CONFLICT' || code === 'INVALID_COMPUTE_SELECTION'
           || (claim.recoveredInput && session.isSuperMaster && response.status === 409))) {
-          throw new QueueError(response.status, response.jsonBody.error, code, { axis, reason });
+          throw new QueueError(response.status, response.jsonBody.error, code, response.jsonBody);
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
