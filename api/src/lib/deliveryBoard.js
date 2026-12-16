@@ -52,25 +52,33 @@ function identify(order, sessionRepo, linksByOrder) {
   const ambiguous = refs.includes(-1) || prs.length > 1 || repos.size > 1;
   const key = orderKey(order);
   const namespace = repo || order.roomId;
-  const goal = order.goal.id ? JSON.stringify([repo ? 'repo' : 'room', namespace, 'goal', order.goal.id])
-    : issue ? JSON.stringify(['repo', repo, 'issue', issue]) : '';
+  const goal = order.goal.id ? JSON.stringify([repo ? 'repo' : 'room', namespace, 'goal', order.goal.id]) : '';
+  const issueKey = issue ? JSON.stringify(['repo', repo, 'issue', issue]) : '';
   const number = !ambiguous && prs.length === 1 ? prs[0] : 0;
-  return { order, key, repo, issue, goal, prs, ambiguous, number, prKey: number ? JSON.stringify(['repo', repo, 'pr', number]) : '' };
+  return { order, key, repo, issue, issueKey, goal, prs, ambiguous, number, prKey: number ? JSON.stringify(['repo', repo, 'pr', number]) : '' };
 }
 
-// Attach unlabeled siblings to an Issue/goal only when that PR has one explicit
-// owner. Lineage then joins unanchored components without overriding a stronger key.
+// Lower-priority anchors can join a single explicit target, never bridge two.
 function targetGroups(items) {
   const byId = new Map(items.map((item) => [item.key, item]));
+  const goalsByIssue = new Map();
   const goalsByPr = new Map();
-  for (const { goal, prKey } of items) {
-    if (!goal || !prKey) continue;
-    if (!goalsByPr.has(prKey)) goalsByPr.set(prKey, new Set());
-    goalsByPr.get(prKey).add(goal);
+  function alias(index, key, target) {
+    if (!key || !target) return;
+    if (!index.has(key)) index.set(key, new Set());
+    index.get(key).add(target);
+  }
+  function unique(index, key) {
+    const targets = index.get(key);
+    return targets?.size === 1 ? targets.values().next().value : '';
+  }
+  for (const { issueKey, goal } of items) alias(goalsByIssue, issueKey, goal);
+  for (const item of items) {
+    item.explicitTarget = item.goal || unique(goalsByIssue, item.issueKey) || item.issueKey;
+    alias(goalsByPr, item.prKey, item.explicitTarget);
   }
   for (const item of items) {
-    const goals = goalsByPr.get(item.prKey);
-    item.anchor = item.goal || (goals?.size === 1 ? goals.values().next().value : item.prKey);
+    item.anchor = item.explicitTarget || unique(goalsByPr, item.prKey) || item.prKey;
     item.edges = [];
   }
   for (const item of items) {

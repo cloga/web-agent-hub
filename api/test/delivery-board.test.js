@@ -53,7 +53,7 @@ function setup(t) {
 
 test('26 same-repo PRs coalesce by identity, with explicit goals, lineage and ambiguity scoped independently', () => {
   const orders = Array.from({ length: 26 }, (_, i) => [
-    step(`dev_${i}`, { ...pr(i + 1), ...(i === 0 ? { issueNumber: 202 } : {}) }),
+    step(`dev_${i}`, { ...pr(i + 1), ...(i === 0 ? { issueNumber: 202, deliveryGoal: { id: 'delivery_202' } } : {}) }),
     step(`review_${i}`, { ...pr(i + 1), taskType: 'review', updatedAt: at(-i) }),
   ]).flat().concat([
     step('other_repo', { ...pr(1, 'other/project'), projectRepo: 'other/project',
@@ -61,6 +61,7 @@ test('26 same-repo PRs coalesce by identity, with explicit goals, lineage and am
     step('ambiguous', { ...pr(2), deliveryEvidence: pr(3), continuationOf: { workOrderId: 'dev_1' } }),
     step('other_goal', { ...pr(2), issueNumber: 302, deliveryGoal: { id: 'milestone' } }),
     step('other_goal_sibling', { ...pr(2), deliveryGoal: { id: 'milestone' } }),
+    step('issue_only_sibling', { issueNumber: 202 }),
     step('lineage_root', { ...pr(5), issueNumber: 205 }),
     step('lineage_a', { continuationOf: { workOrderId: 'lineage_root' } }),
     step('lineage_b', { pivotRoot: { workOrderId: 'lineage_root' }, continuationOf: { workOrderId: 'lineage_a' } }),
@@ -70,7 +71,7 @@ test('26 same-repo PRs coalesce by identity, with explicit goals, lineage and am
   const cards = aggregate(orders).in_progress;
   assert.equal(cards.length, 29);
   const issue = cards.find((card) => card.issueNumber === 202);
-  assert.equal(issue.workOrderCount, 2);
+  assert.equal(issue.workOrderCount, 3);
   assert.equal(issue.pullRequests[0].url, `https://github.com/${REPO}/pull/1`);
   assert.equal(cards.find((card) => card.issueNumber === 205).workOrderCount, 5);
   assert.equal(cards.find((card) => card.repo === 'other/project').workOrderCount, 1);
@@ -260,7 +261,7 @@ test('660 mixed-ACL/Blob orders: one HTTP call, bounded UTF-8, zero downstream c
   const { store, sessions, blobs } = fixture;
   resetStoreForTest(store);
   await configure(store);
-  const multilingual = '发布目标🚀\\新版本\u0000'.repeat(40);
+  const multilingual = '发布目标🚀"新版本\u0000'.repeat(40);
   for (let i = 0; i < 660; i++) {
     const visible = i < 540;
     const group = Math.floor(i / 6);
