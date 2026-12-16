@@ -8,13 +8,14 @@ const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { escapeXmlText } = require('./superMaster');
 const { redact } = require('./anomalyInbox');
-const { sanitizeId } = require('./protocol');
+const { EVENT_TYPES, sanitizeId } = require('./protocol');
 const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
   canMemberAccessSession,
+  findMemberById,
 } = require('./auth');
-const { canAccessWorkOrderTargets, sameOrder } = require('./workOrderContinuation');
+const { canAccessWorkOrderTargets, evaluateContinuationAccess, explicitContinuationAccess, sameOrder } = require('./workOrderContinuation');
 
 const HANDOVER_SNAPSHOT_MAX_BYTES = 4096;
 const HANDOVER_INJECTION_MAX_BYTES = 4096;
@@ -138,7 +139,9 @@ const ABSOLUTE_PATH_PATTERNS = [
   /(?:^|[\s"'`(=,;])\/\/[a-z0-9_.-]+\/[a-z0-9_.$ -]+/i,
   /\bfile:\/\/[^\s"'`<>]*/i,
   /(?:^|[\s"'`(=:,;[\]])\/(?:Users|home|root|etc|var|tmp|opt|usr|srv|mnt|Volumes|private|proc|sys|dev|Library|Applications|Windows|ProgramData)(?:\/|\b)/i,
-  /(?:^|[\s"'`(=:,;[\]])\/[\p{L}\p{N}_.-]+[\\/]/u,
+  // A trailing slash can delimit a regex, and /api/ is reserved for Hub routes.
+  /(?:^|[\s"'`(=:,;[\]])\/(?!api\/)[\p{L}\p{N}_.-]+\/[\p{L}\p{N}_.-]/u,
+  /(?:^|[\s"'`(=:,;[\]])\/api\/(?:[^/\s"'`<>]+\/)*\.{1,2}(?=[/\\\s"'`<>]|$)/u,
   /(?:^|[\s"'`(=:,;[\]])~(?:[a-z0-9._-]+)?\/[^\s"'`<>]*/i,
 ];
 
@@ -1425,47 +1428,39 @@ async function saveWorkOrderHandoverSnapshot({
   };
 }
 
-async function resolveContinuationHandoverContext({
-  store,
-  workOrder,
-  member = null,
-  hostId = '',
-  nodeMap = null,
-} = {}) {
-  const sourceRef = workOrder?.continuationOf;
-  if (!sourceRef?.roomId || !sourceRef?.workOrderId) {
-    return { authorized: true, sourceOrder: null, handoverSnapshot: null, verificationHistory: workOrder?.verificationHistory || [] };
-  }
-  if (!member && !hostId) {
-    return { authorized: false, reason: 'missing_actor' };
-  }
-  const [sourceRoom, sourceOrder] = await Promise.all([
-    store.getSession(sourceRef.roomId),
-    store.getWorkOrder(sourceRef.roomId, sourceRef.workOrderId),
+async function authorizeContinuationHostRead(store, env, source, childRef, hostId) {
+  const child = await store.getWorkOrder(childRef.roomId, childRef.workOrderId);
+  if (!sameOrder(child, childRef) || !sameOrder(child.continuationOf, source) || isWorkOrderClosedForHandoverWrite(child)
+    || child.status === 'queued_blocked' || child.continuationDispatchPending
+    || (child.automationMeta && child.automationDispatchComplete !== true)
+    || !isHostAssignedToWorkOrder(child, hostId)) return null;
+  const node = child.nodes?.[hostId];
+  const snapshot = child.configSnapshot?.nodes?.[hostId];
+  if (!snapshot || !node?.execSessionId || !node.turnId || node.stoppedAt) return null;
+  const [execution, childRoom, nodes] = await Promise.all([
+    store.getSession(node.execSessionId), store.getSession(child.roomId), store.listAgentNodes(),
   ]);
-  if (!sourceRoom || !sourceOrder || !sameOrder(sourceOrder, sourceRef)) {
-    return { authorized: false, reason: 'missing_predecessor' };
+  if (!childRoom || childRoom.archivedAt || !execution || execution.archivedAt || execution.hostId !== hostId
+    || execution.workOrderRoomId !== child.roomId || execution.workOrderId !== child.workOrderId
+    || (execution.workspaceId || '') !== (snapshot.workspaceId || '')
+    || (execution.workspacePath || '') !== (snapshot.workspacePath || '')) return null;
+  const active = execution.queueActiveTurns?.[node.turnId];
+  if (active?.cancelRequestedAt) return null;
+  if (active?.hostId !== hostId || !active.deliveredAt) {
+    const pending = active?.hostId === hostId && await store.getPendingTurn(hostId, node.turnId);
+    const envelope = pending?.envelope;
+    const queued = envelope?.type === EVENT_TYPES.TURN_START && envelope.hostId === hostId && envelope.turnId === node.turnId
+      && envelope.sessionId === execution.sessionId && sameOrder({
+        roomId: envelope.payload?.workOrderRoomId, workOrderId: envelope.payload?.workOrderId,
+      }, child) && !envelope.payload?.workOrderAppendId;
+    if (!queued && !await require('./workOrderAppendLifecycle').getMainReceipt(store, execution.sessionId, node.turnId)) return null;
   }
-  if (member) {
-    const resolvedNodes = nodeMap || new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-    if (!canMemberAccessSession(member, sourceRoom, resolvedNodes.get(sourceRoom.hostId), resolvedNodes)
-      || !await canAccessWorkOrderTargets(store, member, sourceOrder, resolvedNodes)) {
-      return { authorized: false, reason: 'forbidden_predecessor' };
-    }
-  } else {
-    const allowed = isHostAssignedToWorkOrder(workOrder, hostId)
-      || isHostAssignedToWorkOrder(sourceOrder, hostId)
-      || (sourceRoom.isSuperMaster && sourceRoom.hostId === hostId);
-    if (!allowed) return { authorized: false, reason: 'forbidden_predecessor' };
-  }
-  return {
-    authorized: true,
-    sourceOrder,
-    handoverSnapshot: sourceOrder.handoverSnapshot || null,
-    verificationHistory: Array.isArray(sourceOrder.verificationHistory) && sourceOrder.verificationHistory.length
-      ? sourceOrder.verificationHistory
-      : (workOrder.verificationHistory || []),
-  };
+  const member = findMemberById(Object.hasOwn(child, 'createdBy') ? child.createdBy?.memberId : childRoom.memberId, env);
+  const nodeMap = new Map(nodes.map((entry) => [entry.agentId, entry]));
+  const access = await evaluateContinuationAccess(store, member, child.continuationOf, child.pivotRoot,
+    { ...snapshot, kind: 'direct', hostId }, nodeMap, child,
+    { ...explicitContinuationAccess(child), targetRoomId: child.roomId, env });
+  return access.ok ? access.sourceOrder : null;
 }
 
 function validateCheckpointEnvelope(rawCheckpoint) {
@@ -1551,22 +1546,20 @@ async function authorizeHandoverHttpActor(req, { store, env, room, order, write 
     }
     const assigned = isHostAssignedToWorkOrder(order, hostAuth.hostId);
     let readAllowed = assigned || (room.isSuperMaster && room.hostId === hostAuth.hostId);
+    let authorizedSource = order;
     if (!readAllowed && !write) {
       const url = typeof req.url === 'string' ? new URL(req.url, 'http://localhost') : null;
       const childId = sanitizeId(req.query?.get?.('forWorkOrderId') || url?.searchParams?.get('forWorkOrderId') || '');
       const childRoomId = sanitizeId(req.query?.get?.('forRoomId') || url?.searchParams?.get('forRoomId') || '') || room.sessionId;
       if (childId && childRoomId) {
-        const child = await store.getWorkOrder(childRoomId, childId);
-        if (child && !isWorkOrderClosedForHandoverWrite(child)
-          && sameOrder(child.continuationOf, order) && isHostAssignedToWorkOrder(child, hostAuth.hostId)) {
-          readAllowed = true;
-        }
+        authorizedSource = await authorizeContinuationHostRead(store, env, order, { roomId: childRoomId, workOrderId: childId }, hostAuth.hostId);
+        readAllowed = Boolean(authorizedSource);
       }
     }
     if ((write && !assigned) || (!write && !readAllowed)) {
       return { ok: false, response: jsonReply(403, { ok: false, code: 'forbidden', error: 'Host is not authorized for this work order handover.' }) };
     }
-    return { ok: true, actorHostId: hostAuth.hostId, actorMemberId: '' };
+    return { ok: true, actorHostId: hostAuth.hostId, actorMemberId: '', authorizedSource };
   }
 
   const member = authenticatedMember !== undefined
@@ -1599,15 +1592,16 @@ async function handleGetWorkOrderHandover(req, {
   if (!roomId || !workOrderId || roomId !== String(req.params?.sessionId || '') || workOrderId !== String(req.params?.workOrderId || '')) {
     return jsonReply(400, { ok: false, code: 'invalid_id', error: 'Invalid sessionId or workOrderId.' });
   }
-  const [room, order] = await Promise.all([
+  const [room, candidate] = await Promise.all([
     store.getSession(roomId),
     store.getWorkOrder(roomId, workOrderId),
   ]);
   const auth = await authorizeHandoverHttpActor(req, {
-    store, env, room, order, write: false, authenticatedHost, authenticatedMember,
+    store, env, room, order: candidate, write: false, authenticatedHost, authenticatedMember,
   });
   if (!auth.ok) return auth.response;
 
+  const order = auth.authorizedSource || candidate;
   const injectionBlock = buildHandoverInjectionBlock({ sourceOrder: order, includeMissingNotice: true });
   return jsonReply(200, {
     ok: true,
@@ -1825,7 +1819,7 @@ function pushMilestoneWipCheckpoint({
   if (!COMMIT_SHA_RE.test(headSha)) {
     return { ok: false, code: 'invalid_commit_sha', reason: 'Could not resolve a valid HEAD commit SHA.' };
   }
-  if (headSha !== reviewedHeadSha) {
+  if (typeof reviewedHeadSha !== 'string' || headSha !== reviewedHeadSha.trim().toLowerCase()) {
     return { ok: false, code: 'unreviewed_head', reason: 'HEAD must match the full SHA explicitly reviewed for publication.' };
   }
 
@@ -2001,7 +1995,6 @@ module.exports = {
   buildHandoverInjectionBlock,
   verifyGitHubRemoteBranchSha,
   saveWorkOrderHandoverSnapshot,
-  resolveContinuationHandoverContext,
   handleGetWorkOrderHandover,
   handleUpsertWorkOrderHandover,
   milestoneWipBranch,

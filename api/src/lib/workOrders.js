@@ -877,6 +877,9 @@ function buildWorkOrderAppendPrompt({ workOrder, append, appendIndex = 1, nodeSn
   if (append?.orphanRecoveryAttempts) {
     lines.push('上一回合未返回完成回执。继续前先只读检查原工作区、分支、提交、PR 与测试结果；已有成果直接报告，只补齐本次追加尚未完成的部分。');
   }
+  if (append?.hostRestartResume === true) {
+    lines.push('', buildHandoverInjectionBlock({ sourceOrder: workOrder }));
+  }
   lines.push('', '<append_instruction>', String((append && append.content) || '').trim(), '</append_instruction>');
   return lines.join('\n');
 }

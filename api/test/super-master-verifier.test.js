@@ -507,6 +507,82 @@ async function hostRestartPathB(t, adapterType, { withFollowup = false } = {}) {
   };
 }
 
+test('host restart resumes the original execution without scanning handover evidence as a requested action', async (t) => {
+  const f = await fixture(t);
+  const { recordLeadTriage } = require('../src/lib/leadTriage');
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.upsertHost({
+    hostId: 'worker',
+    workspaceTree: [{ workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' } }],
+  });
+  await f.store.updateSession('exec_delivery', {
+    workOrderId, workOrderRoomId: roomId, workspaceId: 'repo', workspacePath: 'C:\\work\\repo',
+  });
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, (latest) => ({ patch: {
+    status: 'failed',
+    configSnapshot: { ...latest.configSnapshot, nodes: { worker: {
+      hostId: 'worker', workspaceId: 'repo', workspacePath: 'C:\\work\\repo',
+    } } },
+    nodes: { worker: { ...latest.nodes.worker, status: 'failed', interruptionKind: 'host_restart' } },
+    handoverSnapshot: { failedApproaches: ['Avoided git reset --hard'], nextStep: 'Inspect the existing worktree' },
+    verificationHistory: [{ verdict: 'rejected', evidence: 'Exercise GET /api/sessions/{id}' }],
+  } }));
+  const { workOrder: triaged } = await recordLeadTriage(f.store, workOrder, {
+    failureKey: 'worker:host-restart:path-a', reason: 'Execution interrupted by host restart',
+    hostRestartInterrupted: true, now: new Date().toISOString(),
+  });
+  const { workOrder: resumed } = await sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, triaged);
+  assert.equal(resumed.triageHistory.at(-1).deterministicRecovery?.kind, 'same_host_resume');
+  assert.doesNotMatch(resumed.appends.at(-1).content, /git reset|untrusted_handover_snapshot/);
+  const { envelope } = f.network.find(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'worker');
+  assert.equal(envelope.sessionId, 'exec_delivery');
+  assert.match(envelope.payload.prompt, /failedApproaches:.*Avoided git reset --hard/);
+  assert.match(envelope.payload.prompt, /latestVerificationEvidence: Exercise GET \/api\/sessions\/\{id\}/);
+});
+
+test('room continuation retry requires current creator ACL and dispatches the predecessor handover', async (t) => {
+  const f = await fixture(t);
+  const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
+  const roomId = 'retry_room';
+  const workOrderId = 'retry_child';
+  await f.store.createSession({ sessionId: roomId, kind: 'room', hostId: 'worker', memberId: 'owner', participants: ['worker'] });
+  await f.store.mutateWorkOrder(source.roomId, source.workOrderId, () => ({ patch: {
+    createdBy: { memberId: 'reader' }, supersededBy: { roomId, workOrderId },
+    handoverSnapshot: { nextStep: 'Resume predecessor checkpoint' },
+    verificationHistory: [{ verdict: 'rejected', evidence: 'Add retry coverage' }],
+  } }));
+  await f.store.createWorkOrder(roomId, {
+    workOrderId, status: 'failed', prompt: 'Retry the continuation', continuationOf: source,
+    targetHostIds: ['worker'], nodes: { worker: { hostId: 'worker', status: 'failed' } },
+    configSnapshot: { executionMode: 'hitl', nodes: { worker: { hostId: 'worker' } } },
+  });
+  const retry = () => sessions.handleRetryWorkOrder(request({
+    headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId }, body: {},
+  }));
+  assert.equal((await retry()).status, 403);
+  assert.deepEqual(await f.store.listPendingTurns('worker'), []);
+  for (const hostId of ['sm-host', 'worker']) {
+    await f.store.saveAgentNode({ ...await f.store.getAgentNode(hostId), allowedMembers: ['owner', 'reader'] });
+  }
+  const worker = await f.store.getAgentNode('worker');
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  const revokeDuringDispatch = t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    const pending = await enqueue(...args);
+    await f.store.saveAgentNode({ ...worker, allowedMembers: ['owner'] });
+    return pending;
+  });
+  assert.equal((await retry()).status, 403);
+  assert.deepEqual(await f.store.listPendingTurns('worker'), []);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).nodes.worker.status, 'failed');
+  assert.ok(!f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'worker'));
+  revokeDuringDispatch.mock.restore();
+  await f.store.saveAgentNode(worker);
+  assert.equal((await retry()).status, 202);
+  const { envelope } = f.network.find(({ envelope }) => envelope.type === 'turn.start' && envelope.hostId === 'worker');
+  assert.match(envelope.payload.prompt, /nextStep: Resume predecessor checkpoint/);
+  assert.match(envelope.payload.prompt, /latestVerificationEvidence: Add retry coverage/);
+});
+
 test('Path B reassigns through real creation and inherits lineage, criteria and the active follow-up', async (t) => {
   const f = await hostRestartPathB(t, 'copilot-cli', { withFollowup: true });
   const { workOrder: retired } = await f.recover();

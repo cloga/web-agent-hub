@@ -26,7 +26,7 @@ When a long-running work order is interrupted by a host restart or reassigned ac
 ## Authenticated HTTP Endpoint
 
 - `GET /api/sessions/{sessionId}/work-orders/{workOrderId}/handover`
-  - Accessible to authorized members (passing `canMemberAccessSession` + `canAccessWorkOrderTargets`), assigned execution hosts, the Super Master host for that room, or an execution host assigned to a non-stopped direct `continuationOf` child work order (`?forWorkOrderId=<childId>`).
+  - Accessible to authorized members, assigned execution hosts, and the Super Master host for that room. A different host can read the immediate predecessor via `?forWorkOrderId=<childId>` only with a bound, dispatched child turn and current creator, lineage and workspace access. Queued or pending-dispatch replacements cannot authorize reads.
   - Returns `hasSnapshot`, `handoverSnapshot`, `lastRejection`, `latestVerification`, and the bounded `injectionBlock` (`<= 4,096` UTF-8 bytes).
 - `PUT` / `POST /api/sessions/{sessionId}/work-orders/{workOrderId}/handover`
   - Writable only by authorized members or hosts assigned to the target work order.
@@ -54,8 +54,8 @@ At `implementation_complete`, `local_tests_passed`, or `critic_returned`, use th
 - **Hard context budget**: The entire rendered block including opening and closing tags is strictly `<= 4,096` UTF-8 bytes, sliced cleanly at Unicode code-point boundaries.
 - **Missing or unsafe snapshots**: When no snapshot exists, the block explicitly reports `snapshotStatus: missing` and supplies only the bounded latest `verificationHistory` summary. If a stored snapshot fails safety validation on read, injection fails closed (`snapshotStatus: omitted`).
 - **Entry points wired in Phase 1**:
-  - `api/src/lib/hostRestartRecovery.js` builds the same-host resume block after recovery and execution route authorization.
-  - `api/src/functions/sessions.js` passes the immediate, ACL-checked predecessor to the shared dispatch prompt for manual, dependency-queued and automatic `continuationOf` orders, including cross-host restart recovery. The block is generated at dispatch, not copied into the replacement ledger prompt. Handover tags in task prose are escaped and cannot substitute for the real block. Unsafe verification evidence is withheld while safe fields such as the verdict are retained.
+  - Same-host restart gates the resume instruction alone. The shared append builder adds the order's handover as untrusted evidence only after the execution route is authorized.
+  - `api/src/functions/sessions.js` passes the immediate, ACL-checked predecessor to the shared dispatch prompt for manual, dependency-queued and automatic `continuationOf` orders, including room retries and cross-host restart recovery. The block is generated at dispatch, not copied into the replacement ledger prompt. Handover tags in task prose are escaped and cannot substitute for the real block. Unsafe verification evidence is withheld while safe fields such as the verdict are retained.
 - Phase 2 shutdown and crash-time extraction is not part of milestone publication.
 
 ## Running append recovery

@@ -27,11 +27,10 @@ const { recordLeadTriage } = require('../src/lib/leadTriage');
 const { reserveWorkOrderContinuation } = require('../src/lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION,
-  buildHostRestartResumePrompt,
   buildHostRestartReassignPrompt,
   tryDeterministicHostRestartRecovery,
 } = require('../src/lib/hostRestartRecovery');
-const { buildWorkOrderPrompt } = require('../src/lib/workOrders');
+const { buildWorkOrderAppendPrompt, buildWorkOrderPrompt } = require('../src/lib/workOrders');
 const {
   HANDOVER_SNAPSHOT_MAX_BYTES,
   HANDOVER_INJECTION_MAX_BYTES,
@@ -43,7 +42,6 @@ const {
   buildHandoverInjectionBlock,
   verifyGitHubRemoteBranchSha,
   saveWorkOrderHandoverSnapshot,
-  resolveContinuationHandoverContext,
   handleGetWorkOrderHandover,
   handleUpsertWorkOrderHandover,
   pushMilestoneWipCheckpoint,
@@ -546,6 +544,13 @@ for (const { name, create } of STORE_FACTORIES) test(`[${name}] Strict whitelist
   const escapedBlock = buildHandoverInjectionBlock({ sourceOrder: restored });
   assert.equal(escapedBlock.split(closingTag).length - 1, 1);
   assert.match(escapedBlock, /\\u003c\/untrusted_handover_snapshot\\u003e/);
+  const routeAndPattern = String.raw`Check /api/sessions/{id} against /sessions/ and /\/sessions\/[^/]+/i`;
+  const routeSnapshot = validateHandoverSnapshot({ nextStep: routeAndPattern });
+  assert.equal(routeSnapshot.ok, true);
+  assert.ok(buildHandoverInjectionBlock({
+    handoverSnapshot: routeSnapshot.snapshot,
+    verificationHistory: [{ verdict: 'rejected', evidence: routeAndPattern }],
+  }).includes(`latestVerificationEvidence: ${routeAndPattern}`));
 
   // Build synthetic sensitive values dynamically so static source scanners do not flag test literals.
   const winAbsPath = ['C:', 'Users', 'sampleuser', 'secret-work', 'file.js'].join('\\');
@@ -561,6 +566,7 @@ for (const { name, create } of STORE_FACTORIES) test(`[${name}] Strict whitelist
     ['windows absolute path', { nextStep: `Read ${winAbsPath}` }, 'forbidden_absolute_path', winAbsPath],
     ['unix absolute path', { nextStep: 'Read /Users/sampleuser/work/file.js' }, 'forbidden_absolute_path', '/Users/sampleuser'],
     ['custom absolute path', { nextStep: 'Read /custom/work/file.js' }, 'forbidden_absolute_path', '/custom/work'],
+    ['route-shaped traversal', { nextStep: 'Read /api/sessions/../../work/file.js' }, 'forbidden_absolute_path', '/api/sessions/..'],
     ['domain username', { nextStep: `Ran as ${domainUser}` }, 'forbidden_system_username', domainUser],
     ['email address', { nextStep: `Contact ${emailAddr}` }, 'forbidden_system_username', emailAddr],
     ['internal hostname', { nextStep: `Proxy via ${corpHost}` }, 'forbidden_internal_hostname', corpHost],
@@ -858,13 +864,51 @@ test('Authenticated HTTP handover endpoint enforces ACL, closed-order guard, rea
     continuationOf: { roomId: room.sessionId, workOrderId: 'wo_167' },
     nodes: { 'host-b': { hostId: 'host-b', status: 'running' } },
   });
-  const childGet = await handleGetWorkOrderHandover(makeReq({
+  const readFromChild = () => handleGetWorkOrderHandover(makeReq({
     query: '?forWorkOrderId=wo_167_child',
     headers: { 'x-hub-host-id': 'host-b', 'x-hub-host-token': 'token-host-b' },
   }), { store, env });
+  assert.equal((await readFromChild()).status, 403, 'An assigned child without dispatch evidence must not authorize reads');
+  const mutateChild = (patch) => store.mutateWorkOrder(room.sessionId, 'wo_167_child', () => ({ patch }));
+  await mutateChild({
+    createdBy: { memberId: 'wife' },
+    configSnapshot: { nodes: { 'host-b': { workspaceId: 'repo-b' } } },
+    nodes: { 'host-b': { hostId: 'host-b', status: 'running', execSessionId: 'exec_handover_b', turnId: 't_child' } },
+  });
+  await store.createSession({
+    sessionId: 'exec_handover_b', hostId: 'host-b', memberId: 'wife', workspaceId: 'repo-b',
+    workOrderId: 'wo_167_child', workOrderRoomId: room.sessionId,
+  });
+  const hostA = await store.getAgentNode('host-a');
+  const hostB = await store.getAgentNode('host-b');
+  await store.saveAgentNode({ ...hostA, allowedMembers: ['owner', 'wife'] });
+  await store.saveAgentNode({ ...hostB, allowedMembers: ['owner', 'wife'] });
+  const hostSm = await store.getAgentNode('host-sm');
+  await store.saveAgentNode({ ...hostSm, allowedMembers: ['owner', 'wife'] });
+  for (const patch of [{ status: 'queued_blocked' }, { status: 'running', continuationDispatchPending: true }]) {
+    await mutateChild(patch);
+    assert.equal((await readFromChild()).status, 403);
+  }
+  await mutateChild({ continuationDispatchPending: false });
+  assert.equal((await readFromChild()).status, 403, 'A bound execution session alone does not prove dispatch');
+  await store.mutateSession('exec_handover_b', () => ({ patch: {
+    queueActiveTurns: { t_child: { hostId: 'host-b', deliveredAt: new Date(T0).toISOString() } },
+  } }));
+  await store.saveAgentNode({ ...hostB, allowedMembers: ['owner', 'wife'], hiddenWorkspaces: { wife: ['repo-b'] } });
+  assert.equal((await readFromChild()).status, 403, 'Creator workspace ACL was revoked');
+  await store.saveAgentNode({ ...hostB, allowedMembers: ['owner', 'wife'] });
+  await mutateChild({ pivotRoot: { roomId: room.sessionId, workOrderId: 'missing_root' } });
+  assert.equal((await readFromChild()).status, 403, 'A dispatched child cannot authorize broken lineage');
+  await mutateChild({ pivotRoot: null });
+  const mutateSource = (patch) => store.mutateWorkOrder(room.sessionId, 'wo_167', () => ({ patch }));
+  await mutateSource({ supersededBy: { roomId: room.sessionId, workOrderId: 'other_replacement' } });
+  assert.equal((await readFromChild()).status, 403, 'Another child has superseded the source');
+  await mutateSource({ supersededBy: { roomId: room.sessionId, workOrderId: 'wo_167_child' } });
+  const childGet = await readFromChild();
   assert.equal(childGet.status, 200);
   assert.equal(childGet.jsonBody.handoverSnapshot.headSha, SHA_1);
   assert.match(childGet.jsonBody.injectionBlock, /<untrusted_handover_snapshot/);
+  await mutateSource({ supersededBy: null });
 
   const childPut = await handleUpsertWorkOrderHandover(makeReq({
     method: 'PUT',
@@ -873,17 +917,11 @@ test('Authenticated HTTP handover endpoint enforces ACL, closed-order guard, rea
   }), { store, env });
   assert.equal(childPut.status, 403);
 
-  // 6. Owner member GET succeeds; resolveContinuationHandoverContext enforces ACL.
+  // 6. Owner member GET succeeds.
   const ownerCookie = buildSessionCookie(signSessionToken('owner', env), { secure: false });
   const ownerGet = await handleGetWorkOrderHandover(makeReq({ headers: { cookie: ownerCookie } }), { store, env });
   assert.equal(ownerGet.status, 200);
   assert.equal(ownerGet.jsonBody.hasSnapshot, true);
-  const childOrder = await store.getWorkOrder(room.sessionId, 'wo_167_child');
-  const ctxOk = await resolveContinuationHandoverContext({ store, workOrder: childOrder, hostId: 'host-b' });
-  assert.equal(ctxOk.authorized, true);
-  assert.equal(ctxOk.handoverSnapshot.headSha, SHA_1);
-  const ctxDenied = await resolveContinuationHandoverContext({ store, workOrder: childOrder, hostId: 'host-other' });
-  assert.equal(ctxDenied.authorized, false);
 
   // 7. Read-only work order cannot publish Git branch/headSha checkpoint.
   await store.createWorkOrder(room.sessionId, {
@@ -997,7 +1035,7 @@ test('Real two-worktree Git exercise: milestone WIP checkpoint push, same-host h
   // Milestone 1 WIP push + Hub handover checkpoint save.
   const wip1 = JSON.parse(execFileSync(process.execPath, [
     path.join(__dirname, '..', '..', 'scripts', 'push-work-order-checkpoint.mjs'),
-    primaryCheckout, worktreeA, roomId, workOrderId, runGit(worktreeA, ['rev-parse', 'HEAD']),
+    primaryCheckout, worktreeA, roomId, workOrderId, ` ${runGit(worktreeA, ['rev-parse', 'HEAD']).toUpperCase()} `,
   ], { encoding: 'utf8' }));
   assert.equal(wip1.ok, true);
   assert.equal(wip1.headSha, wip1.verifiedRemoteSha);
@@ -1125,8 +1163,9 @@ test('Real two-worktree Git exercise: milestone WIP checkpoint push, same-host h
     nowMs: T0 + 5000,
     authorizeRunner: async () => true,
     inspectOriginalTarget: async () => ({ resumable: true, online: true }),
-    resumeSameHost: async ({ content }) => {
-      sameHostResumePrompt = content;
+    resumeSameHost: async ({ content, order: workOrder }) => {
+      assert.doesNotMatch(content, /<untrusted_handover_snapshot/);
+      sameHostResumePrompt = buildWorkOrderAppendPrompt({ workOrder, append: { hostRestartResume: true, content } });
       return { ok: true, status: 200, appendId: 'app_same_host_1' };
     },
   });
@@ -1467,18 +1506,6 @@ test('Critic regression coverage: env-token disabled host, concurrent verifyRemo
   });
   assert.match(prosePrompt, /branch: cloga-wo-167-ev/);
   assert.equal(prosePrompt.split(HANDOVER_OPEN_TAG).length - 1, 1);
-
-  // 7. resolveContinuationHandoverContext fails closed when neither member nor hostId is passed.
-  const noActor = await resolveContinuationHandoverContext({
-    store,
-    workOrder: {
-      workOrderId: 'wo_prose',
-      roomId: room.sessionId,
-      continuationOf: { roomId: room.sessionId, workOrderId: 'wo_167' },
-    },
-  });
-  assert.equal(noActor.authorized, false);
-  assert.equal(noActor.reason, 'missing_actor');
 
   // 8. pushMilestoneWipCheckpoint rejects missing worktreePath, normalized refs/remotes baseline, multi-commit earlier .env, and supports non-ASCII paths.
   assert.equal(pushMilestoneWipCheckpoint({ branch: 'wip/test' }).code, 'worktree_unavailable');

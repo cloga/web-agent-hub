@@ -6737,6 +6737,15 @@ async function handleRetryWorkOrder(request) {
 
   const retryPlan = {};
   const plannedDispatches = [];
+  const checkContinuationRetry = async (order, target, currentNodes) => {
+    if (order.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
+      && !await leadContinuationAuthorized(store, order.automationMeta, target.hostId, order)) {
+      return { ok: false, reason: 'forbidden' };
+    }
+    return evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
+      { ...target, kind: 'direct' }, currentNodes, order,
+      { ...explicitContinuationAccess(order), targetRoomId: order.roomId });
+  };
   const latestPInfos = buildParticipantInfos(retryHostIds, hostMap, nodeMap, session.participantConfigs, {
     projectRepo: frozenProjectRepo,
     toolkits: session.toolkits || [],
@@ -6801,6 +6810,11 @@ async function handleRetryWorkOrder(request) {
       workspacePath: frozenNode.workspacePath || wsCheck.workspacePath,
       matchedGit: frozenNode.matchedGit || wsCheck.matchedGit,
     };
+
+    if (existing.continuationOf) {
+      const access = await checkContinuationRetry(existing, { ...effectiveSnap, hostId: hid }, nodeMap);
+      if (!access.ok) return continuationFailure(access.reason);
+    }
 
     let execSessionId = (existing.nodes && existing.nodes[hid] && existing.nodes[hid].execSessionId) || '';
     if (!execSessionId) {
@@ -6904,10 +6918,38 @@ async function handleRetryWorkOrder(request) {
   }).catch(() => {});
 
   for (const item of plannedDispatches) {
+    let access;
+    const authorizeDispatch = updatedWo.continuationOf ? async () => {
+      access = null;
+      const [latest, { nodeMap: currentNodes }] = await Promise.all([
+        store.getWorkOrder(sessionId, workOrderId), loadNodeAndHostMaps(store),
+      ]);
+      if (!sameOrder(latest?.continuationOf, updatedWo.continuationOf) || isWorkOrderStopped(latest)
+        || latest.supersededBy || latest.nodes?.[item.hostId]?.turnId !== item.turnId) return false;
+      access = await checkContinuationRetry(latest, { ...item.nodeSnap, hostId: item.hostId }, currentNodes);
+      return access.ok;
+    } : undefined;
+    const rejectRetry = async () => {
+      if (!access) return { status: 409, jsonBody: { code: 'WORK_ORDER_RETRY_CHANGED', error: 'The retry route changed before dispatch.' } };
+      const failure = continuationFailure(access.reason);
+      await store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+        const node = latest.nodes?.[item.hostId];
+        if (node?.turnId !== item.turnId || node.status !== WORK_ORDER_NODE_STATUSES.RUNNING || isWorkOrderStopped(latest)) {
+          return { abort: true };
+        }
+        const nodes = { ...latest.nodes, [item.hostId]: {
+          ...node, status: WORK_ORDER_NODE_STATUSES.FAILED, completedAt: new Date().toISOString(), error: failure.jsonBody.error,
+        } };
+        return { patch: { nodes, status: deriveWorkOrderStatus(nodes, targetIds) } };
+      });
+      return failure;
+    };
+    if (authorizeDispatch && !await authorizeDispatch()) return rejectRetry();
     const execPrompt = buildWorkOrderPrompt({
       workOrder: updatedWo,
       nodeSnapshot: item.nodeSnap,
       roomTitle: session.isSuperMaster ? (session.title || 'Super Master') : (session.title || 'Group Chat'),
+      continuationSource: access?.sourceOrder,
     });
     await store.appendMessage(item.execSessionId, {
       turnId: item.turnId,
@@ -6942,7 +6984,13 @@ async function handleRetryWorkOrder(request) {
         sessionGroup: sessionGroup(item.execSessionId),
       },
     );
-    await dispatchTurnStartReliably(store, item.hostId, env);
+    await dispatchTurnStartReliably(store, item.hostId, env, {
+      authorizeDispatch, authorizeTransport: authorizeDispatch, requireDurability: Boolean(authorizeDispatch),
+    });
+    if (authorizeDispatch && !access?.ok) {
+      await clearWorkOrderTurnDispatch(store, item);
+      return rejectRetry();
+    }
   }
 
   if (mutResult && mutResult.allTerminal) {
@@ -7305,6 +7353,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     targetHostId,
     execSessionId: node.execSessionId,
     ...(reworkActor || actor.verifierSession || serialTrigger ? { rework: true } : {}),
+    ...(allowHostRestartResume ? { hostRestartResume: true } : {}),
     content,
     sourceMessageId,
     idempotencyKey: appendKeyInfo.key,

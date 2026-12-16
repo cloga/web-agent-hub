@@ -4,7 +4,6 @@ const { createHash, randomUUID } = require('node:crypto');
 const { compareHostCapacity, HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
-const { buildHandoverInjectionBlock } = require('./workOrderHandover');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const {
   LEAD_TRIAGE,
@@ -114,7 +113,7 @@ function isHostRestartContinuationAuthorized(order, meta, lease, replacement) {
       && sameOrder(order.continuationReservation.replacement, replacement)));
 }
 
-function buildHostRestartResumePrompt(order) {
+function buildHostRestartResumeInstruction() {
   return [
     '[宿主重启确定性热续跑 · host_restart]',
     '上一回合因宿主机进程重启或更新中断，云端已确定性恢复原执行会话（零额外分诊开销）。',
@@ -122,7 +121,6 @@ function buildHostRestartResumePrompt(order) {
     '1. 先只读检查既有 git worktree / 分支 / 远端提交 / PR / 本地测试状态，避免重复已完成的工作。',
     '2. 仅补齐原任务与验收标准（DoD）中尚未完成的剩余缺口，并跑完必要验证。',
     '3. 严格保留原仓库、权限边界与 L3 人工审批门禁；不得扩大授权、重启宿主机或伪造验证结果。',
-    buildHandoverInjectionBlock({ sourceOrder: order }),
   ].filter(Boolean).join('\n');
 }
 
@@ -260,7 +258,6 @@ async function tryDeterministicHostRestartRecovery({
         return { handled: false, fallback: 'close_only', reason: '当前 Super Master 无权访问分诊节点或绑定工单。' };
       }
       const idempotencyKey = `host_restart_resume_${current.workOrderId}_${attempt}`;
-      const resumePrompt = buildHostRestartResumePrompt(current);
       const resumed = await resumeSameHost({
         store,
         order: current,
@@ -268,7 +265,7 @@ async function tryDeterministicHostRestartRecovery({
         targetHostId,
         attempt,
         idempotencyKey,
-        content: resumePrompt,
+        content: buildHostRestartResumeInstruction(),
         nowMs,
       });
       if (resumed && resumed.ok !== false && !(resumed.status >= 400)) {
@@ -302,7 +299,9 @@ async function tryDeterministicHostRestartRecovery({
         };
       }
       if (resumed?.status === 403 || resumed?.code === 'FORBIDDEN') {
-        return { handled: false, fallback: 'close_only', reason: '原执行节点权限校验未通过，已拒绝自动续跑。' };
+        const code = resumed.jsonBody?.code || resumed.code;
+        const detail = code && /^[A-Z_]{1,60}$/.test(code) ? `（${code}）` : '';
+        return { handled: false, fallback: 'close_only', reason: `原执行节点续跑被门禁拒绝${detail}。` };
       }
     }
 
@@ -439,7 +438,6 @@ module.exports = {
   hasHostRestartBoundary,
   isEligibleForHostRestartRecovery,
   isHostRestartContinuationAuthorized,
-  buildHostRestartResumePrompt,
   buildHostRestartReassignPrompt,
   pickBestAlternateHost,
   tryDeterministicHostRestartRecovery,
