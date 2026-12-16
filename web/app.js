@@ -80,9 +80,14 @@
       ? stream.totalCount : (Array.isArray(stream?.tools) ? stream.tools.length : 0);
   }
 
+  function hasExecutionEvidence(trace) {
+    return Boolean(trace?.tools?.length || traceCount(trace) > 0 || trace?.timelineNotes?.length);
+  }
+
   function appendExecutionStep(stream, label, payload = {}) {
     const cleanLabel = String(label || '').trim();
-    const notePatch = payload?.step ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
+    const notePatch = payload?.step || payload?.queued
+      ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
     if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
       return { ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
     }
@@ -333,7 +338,7 @@
       }
       return Boolean(String(message.content || '').trim() || hasAtt);
     };
-    const traces = new Map(completedTraces.map((trace) => [trace.turnId, trace]));
+    const traces = new Map(completedTraces.filter(hasExecutionEvidence).map((trace) => [trace.turnId, trace]));
     const visibleAssistantTurns = new Set();
     const silentAssistantTurns = new Set();
     const traceOrder = new Map();
@@ -398,7 +403,10 @@
         || (traceOrder.get(a.turnId) ?? -1) - (traceOrder.get(b.turnId) ?? -1));
       if (msg._liveTurnAnchor) return [{ _liveTurnAnchor: { ...msg._liveTurnAnchor, traceFragments: parts } }];
       const trace = combineExecutionTraces(parts, (parts.length > 1 || msg.role === 'user') && key ? key : parts[0].turnId);
-      return [msg, { _completedExecutionTrace: trace, _traceAnchorMessage: msg }];
+      // Native fragments can be the only evidence for a direct turn; keep its live card key.
+      const completed = msg.role === 'assistant' && msg.turnId && !msg._nativeHistory
+        ? { ...trace, processTurnId: msg.turnId } : trace;
+      return [msg, { _completedExecutionTrace: completed, _traceAnchorMessage: msg }];
     });
   }
 
@@ -14825,7 +14833,7 @@
     const previous = state.completedExecutionTraces.get(key);
     const source = { tools: [], ...previous, ...stream };
     const trace = terminal ? { ...source, ...restoreExecutionTrace(source, terminal) } : source;
-    if (!trace.tools.length && !trace.totalCount && !trace.timelineNotes?.length && !stream?.text?.trim() && !previous) return;
+    if (!hasExecutionEvidence(trace)) return;
     state.completedExecutionTraces.set(key, {
       sessionId, turnId,
       tools: trace.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),

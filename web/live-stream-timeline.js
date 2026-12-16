@@ -3,6 +3,7 @@
 
   const limit = 100;
   const genericHint = /^(?:正在思考(?:并规划下一步)?…|正在处理…|正在深度思考…|正在连接 Copilot 引擎…|正在加载会话上下文…|正在创建 Copilot 会话…|宿主机已收到，正在准备执行…|工具执行(?:结束|完成)，正在分析结果…|.+ 完成，正在分析结果…)$/;
+  const lifecycleHint = /^(?:正在启动 Copilot CLI…|Copilot 引擎启动重试中…|原会话已失效，正在创建新 Copilot 会话…|已排队（当前队列 \d+ 条），将在本轮结束后自动执行…)$/;
   let panelId = 0;
 
   const clean = (text) => typeof text === 'string' ? text.trim() : '';
@@ -56,7 +57,7 @@
 
   function noteFromHint(stream, label, after) {
     const last = stream.timelineNotes?.at(-1);
-    if (genericHint.test(label) || isEcho(label, stream.text)
+    if (genericHint.test(label) || lifecycleHint.test(label) || isEcho(label, stream.text)
       || (last?.archiveEpoch != null && isEcho(label, last.text))) return {};
     return appendNote(stream, label, after);
   }

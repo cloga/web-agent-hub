@@ -48,6 +48,21 @@ test('authoritative reset recovers buffered prose and enriches a racing snapshot
   assert.equal(archive({ text: '', textEpoch: 1 }, complete, 2, 0).timelineNotes[0].text, 'Partial `#334`');
 });
 
+test('host startup and queue hints are live status, not completed narration', () => {
+  let stream = { tools: [] };
+  for (const payload of [
+    { label: '宿主机已收到，正在准备执行…', traceRevision: 0 },
+    { label: '正在启动 Copilot CLI…', traceRevision: 0 },
+    { label: 'Copilot 引擎启动重试中…', traceRevision: 0 },
+    { label: '原会话已失效，正在创建新 Copilot 会话…', traceRevision: 0 },
+    { label: '排队中（等待宿主机空余执行名额）…', queued: true, traceRevision: 0 },
+    { label: '已排队（当前队列 1 条），将在本轮结束后自动执行…', traceRevision: 0 },
+  ]) {
+    stream = { ...stream, ...scope.appendExecutionStep(stream, payload.label, payload) };
+    assert.equal(entries(stream, 0).rows.length, 0, payload.label);
+  }
+});
+
 test('distinct notes with the same prefix survive until the visible bounded window is exhausted', () => {
   let stream = {};
   for (let index = 0; index < 106; index++) {

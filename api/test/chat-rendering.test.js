@@ -9,10 +9,13 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
 
-const attachCompletedTraces = vm.runInNewContext(`const EXECUTION_TRACE_LIMIT = 80;${source.slice(
+const traceHelpers = `const EXECUTION_TRACE_LIMIT = 80;${source.slice(
   source.indexOf('  function executionStepLabel('),
   source.indexOf('  function startFrontendVersionChecks('),
-)}\nattachCompletedExecutionTraces`);
+)}`;
+const attachCompletedTraces = vm.runInNewContext(`${traceHelpers}\nattachCompletedExecutionTraces`);
+const rememberTraceSource = source.slice(source.indexOf('  function rememberCompletedTrace('),
+  source.indexOf('  function isDesktopMirrorTurn('));
 
 test('completed traces stay with their assistants when later user turn IDs are missing', () => {
   const first = { messageId: 'assistant-one', role: 'assistant', content: 'First answer', turnId: 'one', toolCallCount: 2 };
@@ -40,13 +43,64 @@ test('completed traces honor non-empty reply and steered turn IDs on non-optimis
   const steer = { messageId: 'steer', role: 'user', content: 'Steered prompt', turnId: 'steer-id' };
   const optimistic = { ...steer, messageId: 'opt', _optimistic: true };
   const entries = attachCompletedTraces([reply, steer, optimistic], [
-    { turnId: 'reply-trace', replyToTurnId: reply.turnId },
-    { turnId: 'steer-trace', steeredTurnIds: [steer.turnId] },
+    { turnId: 'reply-trace', replyToTurnId: reply.turnId, totalCount: 1 },
+    { turnId: 'steer-trace', steeredTurnIds: [steer.turnId], tools: [{ label: 'Read' }] },
   ]);
   assert.deepEqual(Array.from(entries, (entry) => entry._completedExecutionTrace?.turnId ?? entry.messageId),
     ['reply', 'reply-trace', 'steer', 'steer-trace', 'opt']);
   assert.equal(entries[1]._traceAnchorMessage, reply);
   assert.equal(entries[3]._traceAnchorMessage, steer);
+});
+
+test('text-only completions have no process card before or after history reload', () => {
+  const prompt = { role: 'user', turnId: 'plain', content: 'Please answer' };
+  const answer = { role: 'assistant', turnId: 'plain', content: 'An answer' };
+  const stream = { tools: [], text: answer.content };
+  const completedExecutionTraces = new Map();
+  const remember = vm.runInNewContext(`${traceHelpers}${rememberTraceSource}\nrememberCompletedTrace`,
+    { state: { completedExecutionTraces } });
+  for (const [label, terminal, stored] of [
+    ['explicit zero', { traceRevision: 0, totalCount: 0 }, { ...answer, toolCallCount: 0 }],
+    ['legacy or history first', null, answer],
+    ['incomplete with no steps', { traceRevision: 1, totalCount: 0, traceIncomplete: true }, answer],
+  ]) {
+    completedExecutionTraces.clear();
+    remember('chat', prompt.turnId, stream, terminal);
+    const history = [prompt, stored];
+    const warm = attachCompletedTraces(history, [...completedExecutionTraces.values()], { directHistory: true });
+    const cold = attachCompletedTraces(history, [], { directHistory: true });
+    assert.deepEqual(Array.from(warm), Array.from(cold), label);
+    assert.equal(completedExecutionTraces.size, 0, label);
+  }
+  const history = [prompt, answer];
+  assert.equal(attachCompletedTraces(history, [
+    { turnId: prompt.turnId, tools: [], totalCount: 0, timelineNotes: [], traceRevision: 1, traceIncomplete: true },
+  ], { directHistory: true }), history, 'an evidence-free cached entry is not rendered');
+});
+
+test('completed process evidence does not require final text or a complete tool list', () => {
+  const turnId = 'evidenced';
+  const prompt = { role: 'user', turnId, content: 'Please check' };
+  const answer = { role: 'assistant', turnId, content: 'Done' };
+  const notes = [{ id: 1, text: 'Checking first', after: 0 }];
+  const tools = [{ label: 'Read' }];
+  const completedExecutionTraces = new Map();
+  const remember = vm.runInNewContext(`${traceHelpers}${rememberTraceSource}\nrememberCompletedTrace`,
+    { state: { completedExecutionTraces } });
+  for (const [stream, terminal, expected] of [
+    [{ tools, text: '' }, null, [1, ['Read'], []]],
+    [{ tools: [], text: '', timelineNotes: notes }, { traceRevision: 0, totalCount: 0 }, [0, [], ['Checking first']]],
+    [null, { traceRevision: 3, totalCount: 2, traceIncomplete: true }, [2, [], []]],
+  ]) {
+    completedExecutionTraces.clear();
+    remember('chat', turnId, stream, terminal);
+    remember('chat', turnId, null, null);
+    const entries = attachCompletedTraces([prompt, answer], [...completedExecutionTraces.values()], { directHistory: true });
+    const { _completedExecutionTrace: trace, _traceAnchorMessage: anchor } = entries.at(-1);
+    assert.equal(anchor, answer);
+    assert.deepEqual([trace.totalCount, Array.from(trace.tools, (step) => step.label),
+      Array.from(trace.timelineNotes || [], (note) => note.text)], expected);
+  }
 });
 
 // 2026-12-16: Both host directive forms must reconcile with the API's original prompt.
@@ -633,7 +687,7 @@ test('real browser: direct chat replay stays before the live turn and groups too
   try {
     const site = await serveLocalSite();
     try {
-      for (const [width, hostId] of [[360, 'host-1'], [1280, 'host-0']]) {
+      for (const [width, hostId, liveToolCount] of [[360, 'host-1', 0], [1280, 'host-0', 1]]) {
         const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
         try {
           const at = (offset) => new Date(Date.UTC(2026, 0, 1, 0, 0, offset)).toISOString();
@@ -651,7 +705,7 @@ test('real browser: direct chat replay stays before the live turn and groups too
           const olderFragment = { ...fragments[0], messageId: 'different-fragment', turnId: 'different-turn',
             toolCallCount: 7, createdAt: at(4) };
           const finish = { role: 'assistant', messageId: 'final', turnId: 'live', content: 'The trade is active.',
-            seq: 3, toolCallCount: 1, createdAt: at(30) };
+            seq: 3, toolCallCount: liveToolCount, createdAt: at(30) };
           let stored = [prior, prompt];
           await page.route('**/api/**', (route) => route.fulfill({
             json: new URL(route.request().url()).pathname.endsWith('/messages') ? { messages: stored } : {},
@@ -675,8 +729,8 @@ test('real browser: direct chat replay stays before the live turn and groups too
           await emit('session.message', { message: nativeUser });
           await load();
           assert.deepEqual(await rows(), ['prior', 'hub-prompt', 'pending'], 'WS mirror and API refresh converge on one user row');
-          const snapshot = { active: true, traceRevision: 1, totalCount: 1,
-            traceStartedAt: Date.parse(at(28)), tools: [step('live step')] };
+          const snapshot = { active: true, traceRevision: liveToolCount, totalCount: liveToolCount,
+            traceStartedAt: Date.parse(at(28)), tools: liveToolCount ? [step('live step')] : [] };
           await emit('turn.state', snapshot, 'live', at(28));
           const live = page.locator('[data-live-single-stream]');
           const liveRow = await live.elementHandle();
@@ -686,22 +740,26 @@ test('real browser: direct chat replay stays before the live turn and groups too
               tools: [step(fragment.turnId)] }, fragment.turnId, fragment.createdAt);
           }
           const replay = [olderPrompt, olderFragment, nativeUser, ...fragments, progress];
+          const expectedTitles = ['执行轨迹（累计 7 次）', `执行轨迹（累计 ${22 + liveToolCount} 次）`];
           await emit('session.message', { message: progress });
           for (let i = 0; i < 2; i++) {
             await emit('session.history', { messages: replay });
             assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'live']);
             assert.ok(await liveRow.evaluate((el) => el.isConnected && el.querySelector('details').open));
-            assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), ['执行轨迹（累计 7 次）', '执行轨迹（累计 23 次）']);
+            assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), expectedTitles);
             assert.deepEqual(await live.locator('.trace-step-text').allTextContents(),
-              [...fragments.map((fragment) => fragment.turnId), 'live step'].map((label) => `${label} · 成功`));
+              [...fragments.map((fragment) => fragment.turnId), ...(liveToolCount ? ['live step'] : [])]
+                .map((label) => `${label} · 成功`));
           }
+          if (!liveToolCount) await emit('turn.delta', { delta: finish.content }, 'live', at(29));
           stored = [prior, prompt, finish];
           await load();
           await emit('session.history', { messages: [...replay, { role: 'assistant', messageId: 'native-final',
             content: finish.content, createdAt: at(29) }] });
           assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'trace', 'final']);
-          assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), ['执行轨迹（累计 7 次）', '执行轨迹（累计 23 次）']);
-          assert.equal(await trace.last().locator('..').locator('li').count(), 12);
+          assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), expectedTitles);
+          assert.equal(await trace.last().locator('..').locator('li').count(), fragments.length + liveToolCount);
+          assert.ok(await liveRow.evaluate((el) => el.isConnected), 'evidenced native fragments retain the live process row');
           assert.ok(await trace.last().evaluate((el) => el.open), 'the completed trace retains the live disclosure');
           assert.ok((await page.locator('#messages').textContent()).includes(prompt.content));
           assert.doesNotMatch(await page.locator('#messages').textContent(), /HOST (?:AZURE|GITHUB) task context|CONFIG_DIR/i);
@@ -979,8 +1037,11 @@ test('real browser: completed replies stay visible while persisted history is de
   t.after(() => browser.close());
   const site = await serveLocalSite();
   t.after(() => site.close());
-  for (const [mode, width] of [['direct', 360], ['super-master', 1280], ['room', 390]]) {
-    await t.test(mode, async () => {
+  for (const [mode, width, withTools] of [
+    ['direct', 360, true], ['super-master', 1280, true], ['room', 390, true],
+    ['direct', 360, false], ['room', 390, false],
+  ]) {
+    await t.test(`${mode} ${withTools ? 'with tools' : 'without tools'}`, async () => {
       const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
       try {
         const reply = 'Answer that must stay visible';
@@ -990,6 +1051,7 @@ test('real browser: completed replies stay visible while persisted history is de
         const participantId = mode === 'room' ? 'room-participant' : undefined;
         const prompt = { role: 'user', turnId: root, messageId: 'prompt', content: 'Please answer', seq: 1 };
         const saved = { role: 'assistant', turnId, messageId: 'stored-reply', content: reply, seq: 2,
+          toolCallCount: Number(withTools),
           ...(participantId ? { senderId: participantId, replyToTurnId: root } : {}) };
         let requestStarted;
         const requested = new Promise((resolve) => { requestStarted = resolve; });
@@ -1002,7 +1064,7 @@ test('real browser: completed replies stay visible while persisted history is de
         });
         await page.goto(site.url);
         await page.evaluate(renderLocalState, 'idle');
-        await page.evaluate(({ mode, reply, turnId, root, prompt, hostId, participantId }) => {
+        await page.evaluate(({ mode, reply, turnId, root, prompt, hostId, participantId, withTools }) => {
           const { state, handleHubEvent, renderMessages } = window.uxFixture;
           Object.assign(state.sessions[0], { kind: mode === 'room' ? 'room' : 'direct',
             isSuperMaster: mode === 'super-master', hostId, participants: [participantId || hostId],
@@ -1013,10 +1075,12 @@ test('real browser: completed replies stay visible while persisted history is de
             type, sessionId: 'chat', turnId, hostId, ts: new Date().toISOString(), payload: { participantId, ...payload },
           });
           event('turn.delta', { delta: reply });
-          event('turn.tool', { label: 'Reading evidence', traceRevision: 1, totalCount: 1,
-            step: { ordinal: 1, revision: 1, label: 'Reading evidence' } });
+          if (withTools) {
+            event('turn.tool', { label: 'Reading evidence', traceRevision: 1, totalCount: 1,
+              step: { ordinal: 1, revision: 1, label: 'Reading evidence' } });
+          }
           renderMessages();
-          document.querySelector('.activity-trace').open = true;
+          if (withTools) document.querySelector('.activity-trace').open = true;
           const check = () => [...document.querySelectorAll('.msg-row.assistant .msg-bubble')].filter((bubble) =>
             bubble.textContent.trim() === reply && bubble.checkVisibility()).length === 1;
           window.replyHandoffGaps = [];
@@ -1024,12 +1088,14 @@ test('real browser: completed replies stay visible while persisted history is de
           const observer = new MutationObserver(() => observe('DOM update'));
           observer.observe(document.getElementById('messages'), { childList: true, subtree: true, characterData: true });
           observe('streaming');
-          event('turn.done', { length: reply.length, traceRevision: 1, totalCount: 1 });
+          event('turn.done', { length: reply.length, traceRevision: Number(withTools), totalCount: Number(withTools) });
           observe('turn.done');
           window.stopReplyHandoffObservation = () => observer.disconnect();
-        }, { mode, reply, turnId, root, prompt, hostId, participantId });
+        }, { mode, reply, turnId, root, prompt, hostId, participantId, withTools });
         await requested;
         assert.deepEqual(await page.evaluate(() => window.replyHandoffGaps), [], 'reply is present before history returns');
+        const card = page.locator('#messages .live-process-card');
+        assert.equal(await card.count(), Number(withTools), 'completed card requires execution evidence');
         assert.equal(await page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]').count(), 0);
         assert.ok(await page.locator('#stop-btn').isHidden(), 'stop control clears before history returns');
         assert.ok(await page.getByRole('button', { name: '发送', exact: true }).isVisible(),
@@ -1037,11 +1103,14 @@ test('real browser: completed replies stay visible while persisted history is de
         persisted.resolve();
         await page.locator('[data-message-id="stored-reply"]').waitFor({ state: 'visible' });
         assert.equal(await page.locator('.msg-row.assistant .msg-bubble').getByText(reply, { exact: true }).count(), 1);
-        assert.equal(await page.locator(`[data-message-id="stored-reply"]`).evaluate((row) =>
-          row.previousElementSibling?.dataset.completedTraceTurnId), turnId);
-        const trace = page.locator(`[data-completed-trace-turn-id="${turnId}"] details`);
-        assert.ok(await trace.evaluate((details) => details.open), 'execution trace stays expanded');
-        assert.match(await trace.locator('..').innerText(), /Reading evidence/);
+        assert.equal(await card.count(), Number(withTools), 'persisted handoff keeps the same card eligibility');
+        if (withTools) {
+          assert.equal(await page.locator('[data-message-id="stored-reply"]').evaluate((row) =>
+            row.previousElementSibling?.dataset.completedTraceTurnId), turnId);
+          const trace = card.locator('details');
+          assert.ok(await trace.evaluate((details) => details.open), 'execution trace stays expanded');
+          assert.match(await card.innerText(), /Reading evidence/);
+        }
         assert.deepEqual(await page.evaluate(() => {
           window.stopReplyHandoffObservation();
           return window.replyHandoffGaps;

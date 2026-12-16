@@ -13,4 +13,4 @@ We rejected a full content-block protocol migration, a rich per-tool component l
 1. **Order:** at 360, 390, and 1280 px the same process card precedes the live bubble and completed reply. Check DOM order and rendered bounds.
 2. **Retention:** two tool rounds retain narration and tools in order; old echoes and replayed epochs do not add copies. The expanded list keeps the latest 100 observed rows and signals missing or evicted rows.
 3. **Safety:** progress notes may render inline code, emphasis, and safe web links; raw HTML and unsafe link targets never become executable DOM.
-4. **Handoff:** `turn.done` keeps the card in place while the final reply is reconciled. The default preview transitions away; explicitly open disclosures, active selections, and reduced-motion preferences are respected.
+4. **Handoff:** `turn.done` keeps the card in place when there are tool steps, a positive tool count, or archived narration. Final answer text alone never creates a completed card, including after reload. The default preview transitions away; explicitly open disclosures, active selections, and reduced-motion preferences are respected.
