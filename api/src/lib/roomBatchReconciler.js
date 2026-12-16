@@ -28,7 +28,7 @@ const {
 } = require('./dueWorkOrderSweep');
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
-const { hasPendingVerificationBaseRetry } = require('./workOrderSerialVerification');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
@@ -1605,8 +1605,10 @@ function createRoomBatchReconciler({
           checkDeadline();
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
-          if (!allDueIds.has(order.workOrderId) && !hasPendingVerificationBaseRetry(order)) {
-            if (isPausedByInconclusive(order) || isHandledBySlaRecovery(order)) {
+          if (!allDueIds.has(order.workOrderId)) {
+            const baseRetry = hasPendingVerificationBaseRetry(order);
+            if (baseRetry && !isVerificationBaseRetryDue(order, nowMs)) continue;
+            if (!baseRetry && (isPausedByInconclusive(order) || isHandledBySlaRecovery(order))) {
               if (canRecoverRunningAppend(order)) {
                 await reconcileOrder(room, order, { appendOnly: true });
               } else if (order.mergeState) {
