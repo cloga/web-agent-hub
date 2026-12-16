@@ -4978,7 +4978,8 @@ body.msg-sheet-open {
 .activity-status {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   max-width: 100%;
   margin-top: 6px;
   padding: 6px 11px;
@@ -5009,6 +5010,18 @@ body.msg-sheet-open {
 [data-live-stream-status] > .activity-text[role="status"] {
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.live-turn-prompt-ref {
+  margin-top: 4px;
+  max-width: 100%;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .live-progress-feed {
@@ -5070,7 +5083,8 @@ body.msg-sheet-open {
 }
 
 .turn-elapsed,
-.turn-wait-duration {
+.turn-wait-duration,
+.turn-freshness-meta {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
@@ -5078,6 +5092,10 @@ body.msg-sheet-open {
   color: var(--text-muted);
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.turn-freshness-meta {
+  opacity: 0.85;
 }
 
 .turn-elapsed.is-live {

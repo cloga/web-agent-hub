@@ -8990,6 +8990,16 @@
     const duration = status.querySelector('[data-live-wait-duration]');
     if (duration.textContent !== elapsed) duration.textContent = elapsed;
     duration.hidden = !elapsed;
+    const freshness = status.querySelector('[data-live-freshness]');
+    if (freshness) {
+      const tools = stream.tools || [];
+      const silentTool = !waiting && !stream.queued && phase !== '等待审批' && phase !== '等待回答'
+        && tools.some((step) => step.status === 'running')
+        && since > 0 && now - since >= 60000;
+      const silentText = silentTool ? `静默 ${formatTurnDuration(now - since)}` : '';
+      if (freshness.textContent !== silentText) freshness.textContent = silentText;
+      freshness.hidden = !silentText;
+    }
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
@@ -9024,7 +9034,12 @@
       duration.className = 'turn-wait-duration';
       duration.dataset.liveWaitDuration = '1';
       duration.title = '距上次观察到进展的时长';
-      status.append(pulse, label, duration);
+      const freshness = document.createElement('span');
+      freshness.className = 'turn-freshness-meta';
+      freshness.dataset.liveFreshness = '1';
+      freshness.title = '当前运行中的工具距上次收到进展事件的时长';
+      freshness.hidden = true;
+      status.append(pulse, label, duration, freshness);
       row.appendChild(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
@@ -9032,9 +9047,30 @@
     status.toggleAttribute('data-live-wait-clock', !stream.queued);
     updateLiveTurnStatus(status);
     const timer = status.querySelector('.turn-elapsed.is-live');
+    const durationEl = status.querySelector('[data-live-wait-duration]');
     if (waiting) timer?.remove();
     else if (timer) timer.dataset.turnStartedAt = String(stream.startedAt || timer.dataset.turnStartedAt);
+    else if (durationEl) durationEl.after(createLiveTurnTimerEl(stream.startedAt));
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
+
+    const promptContext = row._liveTurn.promptContext || '';
+    let promptRef = row.querySelector('[data-live-prompt-context]');
+    if (!promptContext) {
+      promptRef?.remove();
+      promptRef = null;
+    } else {
+      if (!promptRef) {
+        promptRef = document.createElement('div');
+        promptRef.className = 'live-turn-prompt-ref';
+        promptRef.dataset.livePromptContext = '1';
+        status.after(promptRef);
+      }
+      const refText = `正在回应：${promptContext}`;
+      if (promptRef.textContent !== refText) {
+        promptRef.textContent = refText;
+        promptRef.title = refText;
+      }
+    }
 
     const hint = stream.tool || '';
     const notes = Array.isArray(stream.liveProgress) ? stream.liveProgress : [];
@@ -9051,7 +9087,7 @@
         progressFeed = document.createElement('div');
         progressFeed.className = 'live-progress-feed';
         progressFeed.dataset.liveProgressFeed = '1';
-        status.after(progressFeed);
+        (promptRef || status).after(progressFeed);
       }
       const feedSig = JSON.stringify([priorNotes, currentHint]);
       if (progressFeed._sig !== feedSig) {
@@ -9079,7 +9115,7 @@
     let trace = row.querySelector('details.activity-trace');
     if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
       trace = createExecutionTrace({ ...displayedTrace, tools });
-      (progressFeed || status).after(trace);
+      (progressFeed || promptRef || status).after(trace);
       restoreMessageDetails(row, row.dataset.renderKey);
     }
     if (trace) {
@@ -9213,7 +9249,25 @@
       if (!after.has(anchor)) after.set(anchor, []);
       const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
         ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
-      after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel } });
+      const formatPromptContext = (msg) => {
+        if (!msg || msg.role !== 'user') return '';
+        const cleaned = typeof stripSystemInjections === 'function'
+          ? stripSystemInjections(msg.content || '')
+          : String(msg.content || '');
+        const text = String(cleaned || '')
+          .replace(/[#*`>_~[\]()]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (text) return text.length > 32 ? `${text.slice(0, 32)}…` : text;
+        if (Array.isArray(msg.attachments) && msg.attachments.length > 0) return `[${msg.attachments.length} 个附件]`;
+        return '';
+      };
+      const promptIdx = promptAnchor ? ordered.indexOf(promptAnchor) : -1;
+      const anchorIdx = anchor ? ordered.indexOf(anchor) : -1;
+      const separatedFromPrompt = promptIdx >= 0 && anchorIdx > promptIdx
+        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && msg.hidden !== true);
+      const promptContext = separatedFromPrompt ? formatPromptContext(promptAnchor) : '';
+      after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel, promptContext } });
     }
     return {
       entries: [...ordered.flatMap((msg) => [

@@ -366,3 +366,18 @@ advertised as push-ready. See [GitHub's SSH handshake contract](https://docs.git
 and [Windows registry read syntax](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/reg-query).
 `default` remains host-local read-only discovery and is omitted by the cloud
 profile allowlist. A merged commit is not proof that a live host has upgraded.
+
+## Subagent live progress & adapter parity
+
+- **Copilot CLI / SDK (`adapters/copilot-worker/src/runner.mjs`)**: Streams nested
+  subagent events (`subagent.started`/`completed`/`failed` and `agentId`-scoped
+  `tool.execution_start` / `assistant.intent`). The runner counts non-lifecycle
+  subagent tool starts per `agentId` across throttle windows and includes
+  `（第 N 步）` immediately after the subagent label (and `（共 N 步）` on
+  completion/failure) so step counts survive the 160-character wire summary limit
+  without inflating root `ToolTrace` step counts.
+- **DSH Desktop**: Upstream DSH Cordis isolates subagents into separate
+  `origin: 'subagent'` sessions and does not stream nested subagent tool events
+  into the parent turn. Both adapters share the Web UI running-tool silence
+  duration (`静默 <duration>` after 60s without progress events) and interleaved
+  prompt context (`正在回应：…`) as the uniform fallback.
