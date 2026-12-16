@@ -487,8 +487,9 @@ health does not suppress work-order timeouts, stalled verification, decision
 signals, or runtime anomaly evidence. Heartbeat labels cannot override owner
 configuration; clearing `mutedDefects` restores matching health findings.
 
-`GET /api/super-master/directory` remains backward compatible. Under its strict
-25,000-byte UTF-8 budget it trims terminal history (15 → 5 → 0), work-order
+`GET /api/super-master/directory` stays below the 25,000-byte UTF-8 ceiling by
+enforcing the stricter tool limit (under 16,000 bytes including the adapter
+envelope). It trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before
 compacting agent cards. Every online ACL-visible node retains its core readiness,
 toolchains, load, labels, workspace Git/PR health and MCP counts. Compact cards
@@ -496,3 +497,15 @@ preserve `controlPlane` and `workspaces[].git` routing paths and set
 `agentCapabilitiesCompacted`. Legacy `view=ledger` / `compact=1` intentionally
 omit discovery. If all online capability cards plus live order pointers cannot
 fit, the API returns `413 DIRECTORY_BUDGET_EXCEEDED`, never an incomplete success.
+
+Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
+is a non-negative integer or `null` for missing, invalid or offline readings.
+`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`)
+and `freshness` of `"fresh"` when at least one metric is valid, otherwise
+`"unknown"`. Offline hosts and samples older than 60 seconds have unknown
+load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
+origin; it neither grants host access nor reports other members of the group.
+
+Freshness guardrail (2026-12-16): The directory checks freshness after reading
+the heartbeats and tolerates a writer clock up to 5 seconds ahead without
+reducing the sample's age at write.

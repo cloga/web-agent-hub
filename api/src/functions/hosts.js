@@ -18,7 +18,7 @@ const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = requir
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { getProductionRelease } = require('../lib/postDeployCanary');
@@ -505,7 +505,7 @@ async function handleHostHeartbeat(request) {
   const hasWorkspaceTree = Object.prototype.hasOwnProperty.call(body, 'workspaceTree') && Array.isArray(body.workspaceTree);
   const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
-  const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
+  const capacity = normalizeHostCapacity({ ...body, queuedTurnsCount: body.queuedTurnsCount ?? null, draining: body.draining === true });
   const activeSessionIds = Array.isArray(body.activeSessionIds)
     ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
@@ -532,6 +532,7 @@ async function handleHostHeartbeat(request) {
     adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
+    ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),

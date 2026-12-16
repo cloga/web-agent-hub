@@ -106,7 +106,7 @@ test('host heartbeat and host list expose turn counts but ignore legacy limits o
         const heartbeat = await handleHostHeartbeat(makeReq({
           headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' },
           body: { adapterType, activeTurnsCount, drainingSessionIds, draining: reportedDrain,
-            queuedTurnsCount: 2.8, maxRecommendedConcurrency: 8, busy: reportedBusy },
+            queuedTurnsCount: 2, maxRecommendedConcurrency: 8, busy: reportedBusy },
         }));
         assert.equal(heartbeat.status, 200);
         for (const field of ['maxRecommendedConcurrency', 'maxConcurrency', 'loadState']) {

@@ -19,6 +19,7 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
@@ -1287,14 +1288,15 @@ async function handleSuperMasterDirectory(request) {
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
   const member = auth.member;
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
   const [{ hbMap, nodeMap }, allSessions, githubConfig, factoryHeartbeat] = await Promise.all([
     loadHostAndNodeMaps(store),
     store.listSessionsForMember(member.memberId, member.role === 'owner'),
     loadGithubReadinessBindings(store, member),
-    readFactoryMetamonitorHeartbeat({ store, nowMs: now }),
+    readFactoryMetamonitorHeartbeat({ store, nowMs: Date.now() }),
   ]);
+  // A heartbeat committed during the reads can be newer than the request.
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId, allSessions);
 
   // 1. Agent capability cards (strictly ACL-filtered)
@@ -1325,6 +1327,7 @@ async function handleSuperMasterDirectory(request) {
       online: merged.online,
       busy: merged.busy,
       activeTurnsCount: merged.activeTurnsCount,
+      ...projectHostTelemetry(heartbeat, now),
       lastSeenAt: merged.lastSeenAt,
       version: merged.version,
       recommendedVersion: merged.recommendedVersion,

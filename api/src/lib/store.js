@@ -8,7 +8,7 @@ const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
@@ -1218,6 +1218,7 @@ class MemoryStore {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
@@ -2746,6 +2747,8 @@ class AzureStorageStore {
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        ...normalizeStoredHostTelemetry(parsed),
+        ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
@@ -2786,6 +2789,8 @@ class AzureStorageStore {
         || !Object.hasOwn(host, 'githubAuth')
         || !Object.hasOwn(host, 'controlPlane')
         || !Object.hasOwn(host, 'capabilities')
+        || !Object.hasOwn(host, 'machineGroupId')
+        || !Object.hasOwn(host, 'loadSummary')
         || Object.hasOwn(host, 'askRuntimeId');
       if (needsMerge) {
         try {

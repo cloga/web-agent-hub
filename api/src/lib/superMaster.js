@@ -1033,7 +1033,8 @@ function compactSuperMasterDirectory(directory, terminalStatuses) {
       ]);
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',
-          'updateAvailable', 'sdkAvailable', 'readonlyCapable', 'busy', 'activeTurnsCount', 'roles', 'mutedDefects']),
+          'updateAvailable', 'sdkAvailable', 'readonlyCapable', 'busy', 'activeTurnsCount',
+          'queuedTurnsCount', 'machineGroupId', 'loadSummary', 'roles', 'mutedDefects']),
         displayName: Array.from(agent.displayName || agent.hostId).slice(0, 60).join(''),
         controlPlane,
         workspaces: agent.workspaces.map(({ workspaceId, git }) => ({

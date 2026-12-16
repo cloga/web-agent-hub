@@ -9,6 +9,7 @@ import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile,
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { applyGitHubHttpsReadiness, clearGitInspectCache, cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
+import { createHostTelemetry } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -215,6 +216,7 @@ export class WebAgentHubBridge {
     this.fetchImpl = fetchImpl;
     this.WebSocketImpl = WebSocketImpl;
     this.logger = logger;
+    this.hostTelemetry = createHostTelemetry({ hubUrl: this.hubUrl, logger });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
@@ -609,6 +611,7 @@ export class WebAgentHubBridge {
         busy,
         activeTurnsCount,
         queuedTurnsCount: diag.queuedTurns,
+        ...this.hostTelemetry.snapshot(),
         activeSessionIds,
         drainingSessionIds,
         activeTurnIds,
@@ -758,6 +761,7 @@ export class WebAgentHubBridge {
 
   async start() {
     this.stopped = false;
+    this.hostTelemetry.start();
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat().catch(() => {});
     }, this.heartbeatIntervalMs);
@@ -1429,6 +1433,7 @@ export class WebAgentHubBridge {
 
   stop() {
     this.stopped = true;
+    this.hostTelemetry.stop();
     this._prestartQueuePressure.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
