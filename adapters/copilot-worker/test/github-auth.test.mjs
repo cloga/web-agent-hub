@@ -428,6 +428,93 @@ test('bridge retries transient device-code delivery in order and does not retry 
   assert.deepEqual(updates, ['pending', 'awaiting_device_login', 'awaiting_device_login', 'awaiting_device_login', 'succeeded']);
 });
 
+test('heartbeat preserves a known login on auth probe timeout without enabling GitHub writes', async (t) => {
+  const profileId = 'release';
+  const profile = { profileId, login: 'example-owner', status: 'authenticated', host: 'github.com' };
+  const payloads = [];
+  let timedOut = true;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    githubBindings: { 'example-owner/*': profileId },
+    githubAuthController: { getCached: () => ({ cliAvailable: true, profiles: [profile] }), dispose() {} },
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    getToolchains() {
+      const failure = { ok: false, reason: timedOut ? 'github_etimedout' : 'github_auth_required' };
+      return { ghPrOwners: [], ghActiveProfiles: timedOut ? {} : { [profileId]: null },
+        probes: { githubApi: { ...failure, profiles: { [profileId]: failure } } } };
+    },
+    getWorkspaceTree: () => [{ workspaceId: 'repo', git: { repo: 'example-owner/project', remoteHost: 'github.com',
+      pushTransport: 'https', canGitPush: true } }],
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+  await bridge.sendHeartbeat();
+  const heartbeat = payloads.at(-1);
+  assert.deepEqual(heartbeat.githubAuth.profiles, [profile]);
+  assert.equal(heartbeat.githubAuth.probeTimedOut, true);
+  const { git } = heartbeat.workspaceTree[0];
+  assert.equal(git.canGitPush, false);
+  assert.equal(git.canCreatePr, false);
+  assert.equal(git.pushHealthReason, 'github_etimedout');
+
+  timedOut = false;
+  await bridge.sendHeartbeat();
+  assert.equal(payloads.at(-1).githubAuth.probeTimedOut, undefined);
+  assert.deepEqual(payloads.at(-1).githubAuth.profiles, [{ profileId, status: 'auth_required', host: 'github.com' }]);
+});
+
+test('turn notifications distinguish per-profile timeouts and retry inconclusive auth sooner', async (t) => {
+  const homeDir = fixture(t), profileId = 'example-owner', repo = `${profileId}/project`;
+  const { configDir } = resolveGitHubProfile(profileId, { homeDir, create: true });
+  fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
+  let now = Date.now(), mode = 'timeout', attempts = 0;
+  t.mock.method(Date, 'now', () => now);
+  const posts = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    githubAuthOptions: { homeDir, async execute(_args, dir) {
+      if (dir !== configDir || mode === 'timeout') throw Object.assign(new Error('slow probe'), { code: 'ETIMEDOUT' });
+      if (mode === 'error') throw new Error('inconclusive probe');
+      return summary(mode === 'signed-in' ? profileId : '');
+    } },
+    getToolchains: () => null,
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/status')) posts.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+  const notify = async () => {
+    await bridge._githubContextForTurn({ projectRepo: repo }, undefined, 'session', `turn-${++attempts}`);
+    await nextTick();
+  };
+  await notify();
+  assert.equal(posts.at(-1)?.status, 'error');
+  assert.equal(posts.at(-1).probeTimedOut, true);
+  mode = 'error';
+  await notify();
+  assert.equal(posts.length, 1, 'cached timeout is not sent again');
+  now += 31000;
+  await notify();
+  assert.equal(posts.length, 2, 'changed error detail is not deduped');
+  assert.equal(posts.at(-1).status, 'error');
+  assert.equal(posts.at(-1).probeTimedOut, undefined, 'a default-profile timeout must not be attributed to this profile');
+  mode = 'signed-in';
+  now += 31000;
+  await notify();
+  assert.equal(posts.at(-1).status, 'authenticated');
+  assert.equal(posts.at(-1).probeTimedOut, undefined);
+  mode = 'signed-out';
+  now += 31000;
+  await notify();
+  assert.equal(posts.at(-1).status, 'auth_required');
+  assert.equal(posts.at(-1).probeTimedOut, undefined);
+});
+
 test('profile login, refresh, switch and logout replace cached API evidence and publish fresh readiness', async (t) => {
   const homeDir = fixture(t);
   const workers = [];

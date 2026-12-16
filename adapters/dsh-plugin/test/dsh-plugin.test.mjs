@@ -1033,7 +1033,8 @@ for (const mode of [
   for (const lifecycle of ['create', 'resume', 'live']) {
     test(`DSH: scoped tool hiding, denial and continuation (${JSON.stringify(mode)}, ${lifecycle})`, async () => {
       const ctx = createFakeCordisContext();
-      const inherited = ['view', 'grep', 'glob', 'web_fetch', 'github-mcp-server-get_file_contents', 'powershell', 'write_file', 'run_code'];
+      const denied = ['powershell', 'write_file', 'run_code', 'task_complete', 'report_intent'];
+      const inherited = ['view', 'grep', 'glob', 'web_fetch', 'github-mcp-server-get_file_contents', ...denied];
       const local = new Map();
       let allow;
       let guard;
@@ -1067,7 +1068,7 @@ for (const mode of [
         followup(msg) {
           capturedPrompt = msg.content[0].text;
           const names = scopedTools.schemas().map((spec) => spec.name);
-          for (const name of ['powershell', 'write_file', 'run_code']) {
+          for (const name of denied) {
             assert.ok(!names.includes(name), `${name} must be hidden before the model runs`);
             assert.match(guard({ name }), /Read-only/);
           }
@@ -5487,6 +5488,7 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-hidden-stream-'));
   const published = [];
   const persisted = [];
+  let triageTools;
   try {
     const bridge = new WebAgentHubBridge({
       hubUrl: 'https://hub.example.test',
@@ -5503,7 +5505,10 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
         return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
       },
       runner: {
-        async runTurn({ onDelta, onTool, onReset }) {
+        async runTurn({ hubTools, onDelta, onTool, onReset }) {
+          if (hubTools?.some(({ name }) => name === 'triage_reassign')) {
+            triageTools = hubTools.map(({ name }) => name).sort();
+          }
           onTool('Inspecting PR', { id: 'tc_1', name: 'read_file', phase: 'start', at: Date.now() });
           onDelta('part 1 ');
           onReset();
@@ -5556,6 +5561,7 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
       },
     });
     const triageEvents = published.filter((e) => e.sid === 'sm_triage_run_2');
+    assert.deepEqual(triageTools, ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);

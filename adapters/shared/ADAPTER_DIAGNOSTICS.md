@@ -154,6 +154,30 @@ of creating an unrelated idle SDK session; steering remains participant-exact.
 roles, same-role preparation races, steering/cancellation, recovery, draining,
 sync, shutdown attribution and heartbeat counts.
 
+### Host load and topology (2026-12-16, #162)
+
+DSH 0.2.111 and Copilot 0.2.115 use a background worker every 15 seconds.
+It reads [Node OS counters](https://nodejs.org/docs/latest-v22.x/api/os.html):
+aggregate CPU time deltas and system memory used (`totalmem - freemem`),
+rounded to 10% buckets. The heartbeat reads the cached summary without waiting
+for sampling or disk I/O. CPU has no value before a valid interval; either
+metric can be `unknown` independently. Samples expire after 60 seconds,
+including on the server. `os.loadavg()` is not used (it returns zero on Windows).
+
+Following the [machine ID privacy guidance](https://www.freedesktop.org/software/systemd/man/latest/machine-id.html),
+the bridge uses no hostname, MAC, username, hardware ID or path as an ID input.
+Adapters in the same OS account share a random seed in
+`~/.web-agent-hub/machine-group.seed`; different OS accounts on the same host
+can point `WEB_AGENT_HUB_MACHINE_GROUP_FILE` at one locally protected seed that
+both can read. Do not copy the seed between machines. Only an opaque,
+Hub-origin-scoped `machineGroupId` is sent. If the seed cannot be loaded or
+created, grouping is omitted; the heartbeat still runs.
+
+Recheck if the [Node worker](https://nodejs.org/docs/latest-v22.x/api/worker_threads.html)
+packaging, freshness window or machine grouping scope changes. The host
+telemetry tests cover counter resets/expiry and seed races; the API tests
+enforce directory compaction, ACL and byte-budget behavior.
+
 ## Bounded execution traces and private capability packs
 
 Copilot worker 0.2.54 and DSH plugin 0.2.44 retain the latest 80 tool/progress

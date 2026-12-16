@@ -8,7 +8,7 @@ const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { HOST_ONLINE_TTL_MS, normalizeHostCapacity } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
@@ -968,6 +968,7 @@ function normalizeReplyToMeta(raw) {
 }
 
 async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
+  const { boundHandoverText, HANDOVER_BYTES } = require('./superMasterHandover');
   const force = Boolean(options && options.force === true);
   const carryQueue = options?.carryQueue === true;
   const sanitizeCarriedTurns = typeof options?.sanitizeCarriedTurns === 'function' ? options.sanitizeCarriedTurns : null;
@@ -996,7 +997,8 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
     return {
       patch: {
         rolloverTargetId: targetId,
-        rolloverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        rolloverSummary: boundHandoverText(handoverSummary, HANDOVER_BYTES),
+        rolloverRecentOffset: options.handoverRecentOffset ?? null,
         ...(force ? {
           rolloverForce: true,
           rolloverCarriedTurns: boundCarried,
@@ -1031,6 +1033,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
     session = await store.createSession({
       ...config, sessionId: targetId, isSuperMaster: true, sessionRole: 'super_master',
       previousSessionId: previous.sessionId, handoverSummary: previous.rolloverSummary || handoverSummary,
+      handoverRecentOffset: previous.rolloverRecentOffset,
       ...(effectiveCarried.length > 0 ? { queuedTurns: effectiveCarried } : {}),
       ifNotExists: true,
     });
@@ -1043,9 +1046,19 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
   }
   const archived = await store.updateSession(sessionId, {
     archivedAt: previous.archivedAt || new Date().toISOString(), nextSessionId: targetId,
-    rolloverSummary: '', rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
+    rolloverSummary: '', rolloverRecentOffset: null, rolloverCarriedTurns: [], rolloverForce: false, superMasterActiveTurns: {},
   });
   return { session, previousSession: archived, ...(retiredState ? { retiredState } : {}) };
+}
+
+function buildStoredHandover(previousSessionId, summary, recentOffset) {
+  const { boundHandoverText, HANDOVER_BYTES, pendingBrief } = require('./superMasterHandover');
+  const handoverSummary = boundHandoverText(summary, HANDOVER_BYTES);
+  return {
+    handoverSummary,
+    ...(sanitizeId(previousSessionId) && Number.isSafeInteger(recentOffset) && recentOffset > 0 && recentOffset < handoverSummary.length
+      ? { handoverRecentOffset: recentOffset, handoverBrief: pendingBrief(sanitizeId(previousSessionId)) } : {}),
+  };
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
@@ -1140,6 +1153,7 @@ class MemoryStore {
     this.anomalies ||= new Map();
     const record = anomalyInbox.normalizeAnomaly(input, now);
     const old = this.anomalies.get(record.anomalyId);
+    if (old && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return structuredClone(old);
     if (old) { record.occurrences += old.occurrences; record.firstSeenAt = old.firstSeenAt; }
     this.anomalies.set(record.anomalyId, record);
     const sorted = [...this.anomalies.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
@@ -1218,6 +1232,7 @@ class MemoryStore {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
+      ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
@@ -1435,6 +1450,7 @@ class MemoryStore {
     preferredModel = '',
     previousSessionId = '',
     handoverSummary = '',
+    handoverRecentOffset = null,
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
@@ -1472,7 +1488,7 @@ class MemoryStore {
         activeRunner: { hostId, runnerEpoch: 1 },
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
-        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
         sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
         ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
@@ -1659,6 +1675,21 @@ class MemoryStore {
 
   listWorkOrderIssueLinks(issue) {
     return issueLinks.listMemoryLinks(this.workOrderIssueLinks, issue);
+  }
+
+  nextIssuePatrolIssue(repo, after) {
+    return issueLinks.nextMemoryPatrolIssue(this.workOrderIssueLinks, repo, after);
+  }
+
+  async getIssuePatrolCheckpoint(repo) {
+    return structuredClone(this.issuePatrolCheckpoints?.get(repo) || { cursor: null, version: null });
+  }
+
+  async saveIssuePatrolCheckpoint(repo, version, cursor) {
+    this.issuePatrolCheckpoints ||= new Map();
+    if ((this.issuePatrolCheckpoints.get(repo)?.version ?? null) !== version) return false;
+    this.issuePatrolCheckpoints.set(repo, { cursor: structuredClone(cursor), version: (version ?? 0) + 1 });
+    return true;
   }
 
   saveWorkOrderIssueLink(input, authorize) {
@@ -2609,6 +2640,7 @@ class AzureStorageStore {
       try { old = await this.sessionsTable.getEntity('anomaly', record.anomalyId); }
       catch (error) { if (error.statusCode !== 404) throw error; }
       const previous = old ? JSON.parse(old.payloadJson) : null;
+      if (previous && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return previous;
       const next = { ...record, occurrences: (previous?.occurrences || 0) + 1, firstSeenAt: previous?.firstSeenAt || record.firstSeenAt };
       const entity = { partitionKey: 'anomaly', rowKey: record.anomalyId, payloadJson: JSON.stringify(next) };
       try {
@@ -2746,6 +2778,8 @@ class AzureStorageStore {
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        ...normalizeStoredHostTelemetry(parsed),
+        ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
@@ -2786,6 +2820,8 @@ class AzureStorageStore {
         || !Object.hasOwn(host, 'githubAuth')
         || !Object.hasOwn(host, 'controlPlane')
         || !Object.hasOwn(host, 'capabilities')
+        || !Object.hasOwn(host, 'machineGroupId')
+        || !Object.hasOwn(host, 'loadSummary')
         || Object.hasOwn(host, 'askRuntimeId');
       if (needsMerge) {
         try {
@@ -3343,6 +3379,7 @@ class AzureStorageStore {
     preferredModel = '',
     previousSessionId = '',
     handoverSummary = '',
+    handoverRecentOffset = null,
     allowPeerMessages = false,
     blockedPeerSessionIds = [],
     azureContext = null,
@@ -3380,7 +3417,7 @@ class AzureStorageStore {
         activeRunner: { hostId, runnerEpoch: 1 },
         hostWatermarks: {},
         previousSessionId: sanitizeId(previousSessionId),
-        handoverSummary: require('./superMaster').boundHandoverText(handoverSummary, 6000),
+        ...buildStoredHandover(previousSessionId, handoverSummary, handoverRecentOffset),
         sessionRole: ['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? sessionRole : 'super_master',
         ...(['super_master_verifier', 'super_master_lead_triage'].includes(sessionRole) ? {
           hidden: true, localEditPolicy: 'orchestrate_only',
@@ -3448,10 +3485,10 @@ class AzureStorageStore {
     return session;
   }
 
-  async getSession(sessionId, { readOnly = false } = {}) {
+  async getSession(sessionId, { readOnly = false, abortSignal } = {}) {
     if (!readOnly) await this._ensureInit();
     try {
-      const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId));
+      const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId), { abortSignal });
       return JSON.parse(unpackMessagePayloadFromTable(entity).json);
     } catch (error) {
       if (error.statusCode === 404) return null;
@@ -3676,12 +3713,12 @@ class AzureStorageStore {
     return record;
   }
 
-  async getWorkOrder(roomId, workOrderId) {
-    await this._ensureInit();
+  async getWorkOrder(roomId, workOrderId, { readOnly = false, abortSignal } = {}) {
+    if (!readOnly) await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrderId);
     try {
-      const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid);
+      const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid, { abortSignal });
       return await this._readWorkOrderPayload(entity);
     } catch (error) {
       if (error.statusCode === 404) return null;
@@ -3745,9 +3782,22 @@ class AzureStorageStore {
     return issueLinks.getAzureLink(this.sessionsTable, repo, roomId, workOrderId);
   }
 
-  async *listWorkOrderIssueLinks(issue) {
+  async *listWorkOrderIssueLinks(issue, options) {
+    if (!options?.strict) await this._ensureInit();
+    yield* issueLinks.listAzureLinks(this.sessionsTable, issue, options);
+  }
+
+  async nextIssuePatrolIssue(repo, after, signal) {
+    return issueLinks.nextAzurePatrolIssue(this.sessionsTable, repo, after, signal);
+  }
+
+  async getIssuePatrolCheckpoint(repo, signal) {
+    return issueLinks.getAzurePatrolCheckpoint(this.sessionsTable, repo, signal);
+  }
+
+  async saveIssuePatrolCheckpoint(repo, version, cursor) {
     await this._ensureInit();
-    yield* issueLinks.listAzureLinks(this.sessionsTable, issue);
+    return issueLinks.saveAzurePatrolCheckpoint(this.sessionsTable, repo, version, cursor);
   }
 
   async saveWorkOrderIssueLink(input, authorize) {

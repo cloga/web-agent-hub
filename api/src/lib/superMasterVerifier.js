@@ -2,9 +2,10 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, findMemberById } = require('./auth');
-const { compareHostCapacity, isHostExecutionHealthy, normalizeHostCapacity } = require('./hostCapacity');
+const { compareHostCapacity, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
+const { matchWorkspaceForRepo } = require('./groupChat');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { sanitizeId, buildEnvelope, EVENT_TYPES, sessionGroup, hostGroup } = require('./protocol');
+const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, sessionGroup, hostGroup } = require('./protocol');
 const {
   LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
@@ -53,6 +54,10 @@ const MERGE_LEASE_MS = 120 * 1000;
 const MAX_AUTO_SYNCS = 1;
 const MAX_BASE_RETRIES = 2;
 const SYNC_CI_WINDOW_MS = 30 * 60_000;
+const MAX_MERGE_HOSTS = 3;
+// These shared-adapter results are emitted only before invoking `gh pr merge`.
+const MERGE_HOST_PRECHECK_FAILURES = new Set(['GITHUB_PROFILE_ERROR', 'GH_VIEW_FAILED', 'PR_STATE_UNAVAILABLE']);
+const UNCONFIRMED_MERGE_CODES = new Set(['MERGE_UNCONFIRMED', 'MERGE_DISPATCH_UNCONFIRMED']);
 const verifierRoutingQueue = new WeakMap();
 
 function normalizeFullSha(value) {
@@ -1520,14 +1525,43 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
   return result.workOrder;
 }
 
-function selectMergeHost({ workOrder, hosts = [] }) {
-  const eligible = hosts.filter((h) => h && h.online === true && isHostUnifiedPremergeCapable(h, { minVersion: 2 })
-    && h.health !== 'unhealthy' && h.health !== 'failed');
+function selectMergeHost({ workOrder, hosts = [], nodeMap, member, excludeHostIds = [] }) {
+  const repo = normalizeRepo(workOrder.verificationPrecheck?.prReady?.repo || workOrder.prReady?.repo || workOrder.mergeState?.repo);
+  const excluded = new Set([...excludeHostIds, ...(workOrder.mergeState?.failedHostIds || [])]);
+  const eligible = hosts.filter((host) => {
+    if (!host?.hostId || excluded.has(host.hostId) || host.online !== true || host.status === 'offline'
+      || !isHostUnifiedPremergeCapable(host, { minVersion: 2 }) || !isHostExecutionHealthy(host)
+      || normalizeHostCapacity(host).draining) return false;
+    const node = nodeMap?.get(host.hostId);
+    if (node?.enabled === false || (member && nodeMap && !canMemberAccessAgentNode(member, host.hostId, node))) return false;
+    const hiddenWorkspaceIds = member && member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [];
+    const { candidates } = matchWorkspaceForRepo(host.workspaceTree, repo, { hiddenWorkspaceIds });
+    const { githubAuth } = host;
+    const probe = host.controlPlane?.probes?.githubApi;
+    const authFailed = (status) => status === 'auth_required' || status === 'error';
+    if (probe?.ok === false || githubAuth?.cliAvailable === false || authFailed(githubAuth?.status ?? githubAuth)) return false;
+    return candidates.some(({ git }) => {
+      if (normalizeRepo(git?.repo) !== repo || git.pushHealth !== 'ok' || git.canCreatePr !== true
+        || git.canGitPush === false || git.githubProfileReady === false) return false;
+      const profileId = git.githubProfileId || 'default';
+      return probe?.profiles?.[profileId]?.ok !== false
+        && !authFailed(githubAuth?.profiles?.find((profile) => profile.profileId === profileId)?.status);
+    });
+  });
   if (!eligible.length) return null;
   const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
   const preferred = eligible.filter((h) => executors.has(h.hostId));
   const pool = preferred.length ? preferred : eligible;
   return pool.sort((a, b) => compareHostCapacity(a, b) || a.hostId.localeCompare(b.hostId))[0];
+}
+
+function canRetryMergeOnAnotherHost(merge) {
+  return (merge?.status === 'dispatch_failed' && merge.code === 'MERGE_DISPATCH_REJECTED')
+    || (merge?.status === 'failed' && MERGE_HOST_PRECHECK_FAILURES.has(merge.code));
+}
+
+function trackMergeHost(hostIds, hostId) {
+  return [...new Set([...(hostIds || []), ...(hostId ? [hostId] : [])])];
 }
 
 function mergeRequestId(order, pr) {
@@ -1561,6 +1595,7 @@ function hasCurrentMergeBinding(order) {
   const pr = verifiedPremergePr(order);
   if (!samePrBinding(merge, pr) || merge.prUrl !== pr.prUrl || merge.riskTier !== pr.riskTier
     || !merge.hostId || merge.reviewerVerified !== true || merge.reviewedHeadSha !== pr.headSha
+    || (merge.expectedBaseSha && merge.expectedBaseSha !== order.verificationPrecheck.reviewBase?.sha)
     || normalizeFullSha(order.headSha) !== pr.headSha || !order.verificationRunId
     || (order.verificationDeliveryKey && order.verificationDeliveryKey !== order.verificationPrecheck.deliveryKey)
     || order.supersededByWorkOrderId || order.archivedAt || order.cancelledAt || order.revokedAt
@@ -1652,10 +1687,16 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
   if (existingMerge?.status === 'merged' && normalizeFullSha(existingMerge.headSha) === currentHeadSha) {
     return { eligible: false, reason: 'already_merged', duplicate: true };
   }
-  if (existingMerge?.status === 'inconclusive'
-    || (existingMerge?.status === 'dispatch_failed' && !existingMerge.code)
-    || (existingMerge?.status === 'failed' && existingMerge.code === 'MERGE_UNCONFIRMED')) {
+  if (existingMerge?.status === 'inconclusive' || UNCONFIRMED_MERGE_CODES.has(existingMerge?.code)
+    || (existingMerge?.status === 'dispatch_failed' && !existingMerge.code)) {
     return { eligible: false, reason: 'merge_unconfirmed', duplicate: true };
+  }
+  if (['dispatch_failed', 'failed'].includes(existingMerge?.status) && !canRetryMergeOnAnotherHost(existingMerge)) {
+    return { eligible: false, reason: 'merge_failed' };
+  }
+  if (canRetryMergeOnAnotherHost(existingMerge)
+    && trackMergeHost(existingMerge.attemptedHostIds, existingMerge.hostId).length >= MAX_MERGE_HOSTS) {
+    return { eligible: false, reason: 'merge_hosts_exhausted' };
   }
   if (existingMerge?.status === 'merging' && normalizeFullSha(existingMerge.headSha) === currentHeadSha
     && Date.parse(existingMerge.leaseUntil || '') > nowMs) {
@@ -1674,6 +1715,9 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
     }
   }
   const requestId = mergeRequestId(workOrder, prReady);
+  if (existingMerge?.status === 'merging' && existingMerge.requestId !== requestId) {
+    return { eligible: false, reason: 'merge_unconfirmed', duplicate: true };
+  }
   return {
     eligible: true,
     requestId,
@@ -1695,19 +1739,36 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
   };
 }
 
-async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, nowMs = Date.now() }) {
+async function dispatchHostPrMerge({
+  store, workOrder, hosts, nodeMap, member, excludeHostIds = [], sendToUser, nowMs = Date.now(),
+}) {
   const plan = planHostPrMerge(workOrder, { nowMs });
   if (!plan.eligible) {
     return { dispatched: false, ...plan, workOrder };
   }
+  if (!nodeMap && member) {
+    nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  }
+  // Route from the raw heartbeat: the directory projection hides per-profile auth from non-owners.
+  hosts ??= (await store.listHosts()).map((host) => ({
+    ...host, online: host.online !== false && isHostOnline(host, nowMs),
+  }));
+  const selectTarget = (order) => {
+    const merge = order.mergeState;
+    const reclaim = merge?.status === 'merging';
+    return selectMergeHost({
+      workOrder: order, hosts: reclaim ? hosts.filter((host) => host.hostId === merge.hostId) : hosts,
+      nodeMap, member, excludeHostIds: canRetryMergeOnAnotherHost(merge)
+        ? [...excludeHostIds, ...trackMergeHost(merge.attemptedHostIds, merge.hostId)] : excludeHostIds,
+    });
+  };
   const currentBaseReview = (order) => {
     const { reviewBase, headSha } = order.verificationPrecheck;
     return reviewBase?.repo === plan.payload.repo && reviewBase.prNumber === plan.payload.prNumber
       && headSha === plan.payload.expectedHeadSha && Boolean(currentIsolatedPass(order, headSha));
   };
   const baseReviewed = currentBaseReview(workOrder);
-  const targetHost = selectMergeHost({ workOrder, hosts });
-  if (!targetHost) {
+  if (!selectTarget(workOrder)) {
     return { dispatched: false, reason: 'no_capable_merge_host', workOrder };
   }
   const liveBase = baseReviewed ? await checkLiveReviewBase(workOrder, { allowTier1Reuse: true }) : { status: 'changed' };
@@ -1719,13 +1780,16 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
     if (!rechecked.eligible || rechecked.requestId !== plan.requestId) {
       return { abort: true, result: { ...rechecked, dispatched: false } };
     }
+    const targetHost = selectTarget(latest);
+    if (!targetHost) return { abort: true, result: { dispatched: false, reason: 'no_capable_merge_host' } };
     if (latest.mergeState?.status === 'sync_ready' && (workOrder.mergeState?.status !== 'sync_ready'
       || targetHost.hostId !== latest.mergeState.hostId || !await authorizedMergeOwner(store, latest))) return { abort: true };
     if (liveBase.status !== 'confirmed' || !currentBaseReview(latest)
       || !sameReviewBase(workOrder.verificationPrecheck?.reviewBase, latest.verificationPrecheck?.reviewBase)) {
       const result = { dispatched: false, reason: !baseReviewed ? 'missing_independent_review_for_base'
         : liveBase.status === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
-      return ['merge_eligible', 'awaiting_l3_approval', 'sync_ready'].includes(latest.mergeState?.status)
+      return (['merge_eligible', 'awaiting_l3_approval', 'sync_ready'].includes(latest.mergeState?.status)
+        || canRetryMergeOnAnotherHost(latest.mergeState))
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
     }
     const reviewBase = liveBase.reusedReviewBase || latest.verificationPrecheck.reviewBase;
@@ -1742,81 +1806,95 @@ async function dispatchHostPrMerge({ store, workOrder, hosts = [], sendToUser, n
       && reviewBase.tier1BaseDriftReused === true && reviewBase.branchSyncBaseSha === reviewBase.mergeBaseSha;
     const payload = { ...rechecked.payload, requestId, expectedBaseRef: ref, expectedBaseSha: sha,
       ...(allowTier1BranchSync ? { allowTier1BranchSync: true } : {}) };
-    return {
-      patch: {
-        ...(liveBase.reusedReviewBase ? { verificationPrecheck } : {}),
-        mergeState: {
-          status: 'merging',
-          requestId,
-          verificationRunId: rechecked.payload.verificationRunId,
-          deliveryKey: latest.verificationPrecheck.deliveryKey,
-          hostId: targetHost.hostId,
-          repo: rechecked.payload.repo,
-          prNumber: rechecked.payload.prNumber,
-          prUrl: rechecked.payload.prUrl,
-          expectedBaseRef: ref,
-          expectedBaseSha: sha,
-          ...(tier1Capable ? { tier1Capable: true } : {}),
-          ...(allowTier1BranchSync ? { allowTier1BranchSync: true } : {}),
-          ...(autoSyncCount ? { autoSyncCount } : {}),
-          ...(latest.mergeState?.baseRetryCount ? { baseRetryCount: latest.mergeState.baseRetryCount } : {}),
-          headSha: rechecked.payload.expectedHeadSha,
-          reviewedHeadSha: rechecked.payload.expectedHeadSha,
-          reviewerVerified: true,
-          riskTier: rechecked.payload.riskTier,
-          ...(rechecked.isL3 ? { approvedHeadSha: rechecked.payload.expectedHeadSha } : {}),
-          dispatchedAt: nowIso,
-          leaseUntil,
-          error: '',
-        },
-      },
-      result: { claimed: true, payload },
+    const prior = latest.mergeState?.requestId === plan.requestId ? latest.mergeState : null;
+    const mergeState = {
+      status: 'merging',
+      requestId,
+      verificationRunId: payload.verificationRunId,
+      deliveryKey: latest.verificationPrecheck.deliveryKey,
+      hostId: targetHost.hostId,
+      attemptedHostIds: trackMergeHost(prior?.attemptedHostIds || (prior?.hostId ? [prior.hostId] : []), targetHost.hostId),
+      failedHostIds: trackMergeHost(prior?.failedHostIds, canRetryMergeOnAnotherHost(prior) ? prior.hostId : ''),
+      // An expired lease does not prove that the earlier delivery failed.
+      ...(prior?.status === 'merging' ? { priorDispatchUnconfirmed: true } : {}),
+      repo: payload.repo,
+      prNumber: payload.prNumber,
+      prUrl: payload.prUrl,
+      expectedBaseRef: ref,
+      expectedBaseSha: sha,
+      ...(tier1Capable ? { tier1Capable: true } : {}),
+      ...(allowTier1BranchSync ? { allowTier1BranchSync: true } : {}),
+      ...(autoSyncCount ? { autoSyncCount } : {}),
+      ...(latest.mergeState?.baseRetryCount ? { baseRetryCount: latest.mergeState.baseRetryCount } : {}),
+      headSha: payload.expectedHeadSha,
+      reviewedHeadSha: payload.expectedHeadSha,
+      reviewerVerified: true,
+      riskTier: payload.riskTier,
+      ...(rechecked.isL3 ? { approvedHeadSha: payload.expectedHeadSha } : {}),
+      dispatchedAt: nowIso,
+      leaseUntil,
+      error: '',
     };
+    const patch = { ...(liveBase.reusedReviewBase ? { verificationPrecheck } : {}), mergeState };
+    if (canRetryMergeOnAnotherHost(latest.mergeState) && !await authorizedMergeOwner(store, { ...latest, ...patch })) {
+      return { abort: true, result: { dispatched: false, reason: 'merge_owner_unauthorized' } };
+    }
+    return { patch, result: { claimed: true, payload, hostId: targetHost.hostId } };
   });
   if (!claim.result?.claimed) {
     return { dispatched: false, ...(claim.result || {}), workOrder: claim.workOrder || workOrder };
   }
-  const envelope = buildEnvelope(EVENT_TYPES.WORK_ORDER_MERGE_PR, claim.result.payload, {
+  const { hostId, payload } = claim.result;
+  const envelope = buildEnvelope(EVENT_TYPES.WORK_ORDER_MERGE_PR, payload, {
     sessionId: workOrder.roomId,
-    hostId: targetHost.hostId,
+    hostId,
   });
   let sent;
   try {
-    sent = await sendToUser({ userId: hostGroup(targetHost.hostId), message: envelope });
+    sent = await sendToUser({ userId: hostGroup(hostId), message: envelope });
   } catch (err) {
     sent = { sent: false, error: err?.message || 'Host merge dispatch failed.' };
   }
   if (sent?.sent !== true) {
     // A timeout or 5xx can follow successful delivery. Keep the same intent open for a callback or read-back.
-    const rejected = sent?.reason === 'pubsub_not_configured'
+    const explicitlyRejected = sent?.reason === 'pubsub_not_configured'
       || (sent?.status >= 400 && sent.status < 500 && sent.status !== 408);
     const failed = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
       const state = latest.mergeState;
       // The request ID stays stable across retries; only the current lease can be cleared.
-      if (state?.requestId !== claim.result.payload.requestId || state.status !== 'merging' || state.leaseUntil !== leaseUntil) {
+      if (state?.requestId !== payload.requestId || state.hostId !== hostId
+        || state.status !== 'merging' || state.leaseUntil !== leaseUntil) {
         return { abort: true };
       }
+      const rejected = explicitlyRejected && !state.priorDispatchUnconfirmed;
       return {
         patch: {
           mergeState: {
             ...state,
             status: rejected ? 'dispatch_failed' : 'inconclusive',
             code: rejected ? 'MERGE_DISPATCH_REJECTED' : 'MERGE_DISPATCH_UNCONFIRMED',
+            failedHostIds: trackMergeHost(state.failedHostIds, rejected ? hostId : ''),
             leaseUntil: rejected ? '' : leaseUntil,
             error: String(sent?.error || sent?.reason || 'Host merge delivery was not confirmed.').slice(0, 400),
           },
         },
-        result: { unconfirmed: !rejected },
+        result: { rejected },
       };
     });
-    return { dispatched: false, reason: failed.result?.unconfirmed ? 'merge_unconfirmed' : 'dispatch_failed',
+    if (failed.result?.rejected) {
+      const retry = await dispatchHostPrMerge({
+        store, workOrder: failed.workOrder, hosts, nodeMap, member, excludeHostIds, sendToUser, nowMs,
+      });
+      return retry.reason === 'no_capable_merge_host' ? { ...retry, reason: 'dispatch_failed' } : retry;
+    }
+    return { dispatched: false, reason: failed.result?.rejected === false ? 'merge_unconfirmed' : 'dispatch_failed',
       workOrder: failed.workOrder || claim.workOrder };
   }
   return {
     dispatched: true,
-    requestId: claim.result.payload.requestId,
-    hostId: targetHost.hostId,
-    payload: claim.result.payload,
+    requestId: payload.requestId,
+    hostId,
+    payload,
     workOrder: claim.workOrder,
   };
 }
@@ -1866,6 +1944,7 @@ function matchesMergeReceipt(order, body, nowIso) {
     verificationRunId: order.verificationRunId, deliveryKey: order.verificationPrecheck.deliveryKey,
   };
   if (Object.entries(binding).some(([key, value]) => Object.hasOwn(body, key) && body[key] !== value)
+    || (Object.hasOwn(body, 'expectedBaseSha') && normalizeFullSha(body.expectedBaseSha) !== merge.expectedBaseSha)
     || (Object.hasOwn(body, 'repo') && normalizeRepo(body.repo) !== merge.repo)
     || (Object.hasOwn(body, 'prUrl') && String(body.prUrl).toLowerCase() !== merge.prUrl.toLowerCase())) return false;
   if (body.merged === true && (body.ok !== true || body.code || body.error || body.isDraft || body.draft
@@ -1884,7 +1963,9 @@ function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
   };
 }
 
-async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, body = {}, send, nowIso = new Date().toISOString() }) {
+async function recordHostPrMergeResult({
+  store, roomId, workOrderId, hostId, body = {}, send, sendToUser, nowIso = new Date().toISOString(),
+}) {
   const requestId = sanitizeId(body.requestId || '');
   const expectedHeadSha = normalizeFullSha(body.expectedHeadSha || body.headSha || '');
   const mergeCommitSha = normalizeFullSha(body.mergeCommitSha || '');
@@ -1902,7 +1983,8 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
     if (ms.status === 'merged') {
       return { abort: true, result: { ok: true, deduplicated: true } };
     }
-    if (!await authorizedMergeOwner(store, latest)) {
+    const parent = await authorizedMergeOwner(store, latest);
+    if (!parent) {
       return { abort: true, result: { ok: false, status: 409, code: 'STALE_MERGE_REQUEST', error: 'Merge delivery binding or access changed.' } };
     }
     if (!matchesMergeReceipt(latest, body, nowIso)) {
@@ -1952,10 +2034,15 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
       && latest.verificationPrecheck.reviewBase?.tier1BaseDriftReused === true)) {
       return { patch: branchSyncFallback(latest, code, nowMs), result: { ok: true, merged: false, code } };
     }
-    if (code === 'MERGE_UNCONFIRMED' && ms.status === 'inconclusive') {
-      return { abort: true, result: { ok: true, deduplicated: true, merged: false, code } };
-    }
     const isStale = code === 'STALE_HEAD';
+    if (!isStale && ms.status === 'inconclusive') {
+      return { abort: true, result: { ok: true, deduplicated: true, merged: false, code: ms.code } };
+    }
+    const precheckFailed = body.ok === false && body.merged !== true && MERGE_HOST_PRECHECK_FAILURES.has(code);
+    const unconfirmed = UNCONFIRMED_MERGE_CODES.has(code) || body.status === 'inconclusive'
+      || (precheckFailed && ms.priorDispatchUnconfirmed === true);
+    const failover = precheckFailed && !unconfirmed && ms.status === 'merging';
+    const failureCode = unconfirmed && !UNCONFIRMED_MERGE_CODES.has(code) ? 'MERGE_UNCONFIRMED' : code;
     return {
       patch: {
         ...(isStale ? {
@@ -1966,15 +2053,19 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
         } : {}),
         mergeState: {
           ...ms,
-          status: isStale ? 'stale_head' : code === 'MERGE_UNCONFIRMED' ? 'inconclusive' : 'failed',
+          status: isStale ? 'stale_head' : unconfirmed ? 'inconclusive' : 'failed',
           ...(isStale ? { reviewerVerified: false, reviewedHeadSha: '' } : {}),
-          leaseUntil: '',
+          ...(failover ? {
+            attemptedHostIds: trackMergeHost(ms.attemptedHostIds, hostId),
+            failedHostIds: trackMergeHost(ms.failedHostIds, hostId),
+          } : {}),
+          leaseUntil: failureCode === 'MERGE_DISPATCH_UNCONFIRMED' ? ms.leaseUntil : '',
           failedAt: nowIso,
-          code,
+          code: failureCode,
           error: String(body.error || 'Host PR merge failed.').slice(0, 600),
         },
       },
-      result: { ok: true, merged: false, code },
+      result: { ok: true, merged: false, code: failureCode, ...(failover ? { retryMemberId: parent.memberId } : {}) },
     };
   });
   if (!updated.workOrder) {
@@ -1983,8 +2074,17 @@ async function recordHostPrMergeResult({ store, roomId, workOrderId, hostId, bod
   if (updated.result?.status >= 400) {
     return updated.result;
   }
-  if (!updated.result?.deduplicated) await notifyMergeResult(updated.workOrder, send);
-  return { ok: true, status: 200, ...(updated.result || {}), workOrder: updated.workOrder };
+  const { retryMemberId, ...result } = updated.result || {};
+  let order = updated.workOrder;
+  const member = retryMemberId && findMemberById(retryMemberId);
+  if (member && typeof sendToUser === 'function') {
+    const retry = await dispatchHostPrMerge({
+      store, workOrder: order, member, excludeHostIds: order.mergeState.failedHostIds, sendToUser, nowMs: Date.parse(nowIso),
+    });
+    order = retry.workOrder;
+  }
+  if (!result.deduplicated) await notifyMergeResult(order, send);
+  return { ok: true, status: 200, ...result, workOrder: order };
 }
 
 async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {

@@ -358,6 +358,43 @@ test('a SHA-bound upload failure survives later skipped, unavailable and unrelat
   assert.equal((await tick(301)).status, 'confirmed');
 });
 
+test('production reconciliation reports a stalled deploy and then a stalled live probe without inventing evidence', async () => {
+  const store = new MemoryStore();
+  const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO, liveTrack: 'api_live' });
+  const { roomId, workOrderId } = order;
+  await store.createSession({ sessionId: roomId, memberId: 'owner', hostId: 'host' });
+  await store.createWorkOrder(roomId, order);
+  let live = null;
+  let probeTimedOut = false;
+  const reader = coordinatorReader({
+    liveDeployment: async () => {
+      if (probeTimedOut) throw new DOMException('External probe timed out', 'TimeoutError');
+      return live;
+    },
+    deployRun: async () => ({ status: 'in_progress' }),
+  });
+  const tick = async (seconds) => {
+    await runPostMergeDeployCoordinator({
+      store, orders: [await store.getWorkOrder(roomId, workOrderId)], reader, nowMs: Date.parse(isoAt(seconds)),
+    });
+    return (await store.getWorkOrder(roomId, workOrderId)).releaseStatus;
+  };
+  await tick(1);
+  assert.equal((await store.listAnomalies()).length, 0);
+  probeTimedOut = true;
+  await assert.rejects(tick(901), { name: 'TimeoutError' });
+  probeTimedOut = false;
+  assert.equal((await tick(902)).deployed.status, 'unconfirmed');
+  let anomalies = await store.listAnomalies();
+  assert.equal(anomalies.filter((row) => row.message.includes('DEPLOY_CONFIRMATION_STALLED')).length, 1);
+  live = productionManifest(MERGE_SHA);
+  assert.equal((await tick(903)).deployed.status, 'confirmed');
+  assert.equal((await tick(1804)).liveVerified, false);
+  anomalies = await store.listAnomalies();
+  assert.equal(anomalies.filter((row) => row.message.includes('LIVE_PROBE_STALLED')).length, 1);
+  assert.ok(anomalies.every((row) => row.memberId === 'owner' && row.workOrderId === workOrderId));
+});
+
 test('host reconciliation samples time after reading the directory and rejects timestamps still in the future', async () => {
   const store = new MemoryStore();
   const order = buildVerifiedMergedWorkOrder({ repo: SOURCE_REPO });

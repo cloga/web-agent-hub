@@ -45,7 +45,8 @@ test('toolchains probe publishes only compact versions and verified GitHub login
   assert.ok(Buffer.byteLength(JSON.stringify(result)) < 768);
   assert.equal(calls.some(({ binary }) => binary === 'node'), false);
   for (const { binary, args, options } of calls) {
-    assert.ok(options.timeout <= (binary === 'gh' ? 5000 : args[0] === '-e' ? 2500 : 800));
+    const maxTimeout = binary === 'gh' ? (args[0] === 'auth' ? 8000 : 5000) : args[0] === '-e' ? 2500 : 800;
+    assert.ok(options.timeout <= maxTimeout);
     assert.equal(options.windowsHide, true);
     if (!['api', '-e'].includes(args[0])) assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
     if (args[0] !== '-e') assert.equal(options.env.GH_PROMPT_DISABLED, '1');
@@ -402,27 +403,35 @@ test('isolated GitHub profiles contribute authenticated owners even if the defau
   assert.deepEqual(result.probes.githubApi, { ok: true, profiles: { 'example-owner': { ok: true } } });
 });
 
-test('timed-out secondary account enumeration does not overwrite verified default API health', (t) => {
+test('named profile auth timeout is inconclusive and does not overwrite verified default API health', (t) => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wah-profile-timeout-')));
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const configDir = path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'secondary');
   fs.mkdirSync(configDir, { recursive: true });
   fs.writeFileSync(path.join(configDir, 'hosts.yml'), 'fixture');
   const { exec } = fakeExec();
-  const result = probeHostToolchains({
+  let timedOut = true;
+  const options = {
     homeDir, cacheTtlMs: 0, playwrightSearchRoots: [],
     execFileSyncImpl(binary, args, options) {
       if (binary === 'gh' && args[0] === 'auth' && !args.includes('--active')) {
-        throw Object.assign(new Error('account enumeration timed out'), { code: 'ETIMEDOUT' });
+        assert.ok(options.timeout >= 8000, 'auth can tolerate slow startup');
+        if (timedOut) throw Object.assign(new Error('account enumeration timed out'), { code: 'ETIMEDOUT' });
+        return options.env.GH_CONFIG_DIR === configDir ? '' : 'example-owner';
       }
       return exec(binary, args, options);
     },
-  });
+  };
+  const result = probeHostToolchains(options);
   assert.equal(result.gh, 'auth:example-owner');
-  assert.deepEqual(result.ghActiveProfiles, { default: 'example-owner', secondary: null });
+  assert.deepEqual(result.ghActiveProfiles, { default: 'example-owner' });
   assert.deepEqual(result.probes.githubApi, { ok: true, profiles: {
     default: { ok: true }, secondary: { ok: false, reason: 'github_etimedout' },
   } });
+  timedOut = false;
+  const signedOut = probeHostToolchains(options);
+  assert.deepEqual(signedOut.ghActiveProfiles, { default: 'example-owner', secondary: null });
+  assert.equal(signedOut.probes.githubApi.profiles.secondary, undefined);
 });
 
 test('GitHub API failures are classified without copying credential-bearing diagnostics', () => {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { findWindowsPythonExecutables, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
-import { githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedFlagError, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+import { GITHUB_AUTH_TIMEOUT_MS, githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedFlagError, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
 import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
@@ -85,7 +85,7 @@ export function clearToolchainsCache() {
 export function probeHostToolchains({
   cacheTtlMs = CACHE_TTL_MS,
   timeoutMs = 800,
-  githubAuthTimeoutMs = 3000,
+  githubAuthTimeoutMs = GITHUB_AUTH_TIMEOUT_MS,
   execFileSyncImpl = execFileSync,
   playwrightSearchRoots,
   homeDir = os.homedir(),
@@ -157,7 +157,8 @@ export function probeHostToolchains({
   // A slow version check does not invalidate the resolved command. Recheck auth
   // with that command rather than reviving a cached login.
   if (ghAvailable || versionTimedOut) {
-    const authTimeout = Math.min(8000, Math.max(3000, Math.trunc(Number(githubAuthTimeoutMs) || 3000)));
+    const authTimeout = Math.min(GITHUB_AUTH_TIMEOUT_MS, Math.max(3000,
+      Math.trunc(Number(githubAuthTimeoutMs) || GITHUB_AUTH_TIMEOUT_MS)));
     const isLogin = (value) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/.test(value || '')
       && !/^(?:gh[pousr]_|github_pat_)/i.test(value);
     const owners = new Map();
@@ -170,11 +171,13 @@ export function probeHostToolchains({
     };
     const apiProfiles = new Map();
     const readAuth = (id, args, childEnv) => {
+      let timedOut = false;
       const output = run(ghBinary, args, authTimeout, childEnv, (error) => {
-        if (error.code === 'ETIMEDOUT' && !apiProfiles.has(id)) apiProfiles.set(id, { ok: false, reason: 'github_etimedout' });
+        timedOut = error.code === 'ETIMEDOUT';
+        if (id && timedOut) apiProfiles.set(id, { ok: false, reason: 'github_etimedout' });
       });
       ghAvailable ||= output !== null;
-      return output;
+      return timedOut ? undefined : output;
     };
     const login = readAuth('default', [
       'auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts',
@@ -184,13 +187,15 @@ export function probeHostToolchains({
       'auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts',
       '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
     ];
-    const activeProfiles = new Map([['default', isLogin(login) ? login : null]]);
+    // A missing active-profile result is inconclusive; null is the negative observation.
+    const activeProfiles = new Map();
+    if (login !== undefined) activeProfiles.set('default', isLogin(login) ? login : null);
     const checkApi = (id, configDir) => {
       apiProfiles.set(id, probeGitHubApi({ ghBinary, env, configDir, execFileSyncImpl }));
     };
     if (isLogin(login)) addOwners(login);
     if (isLogin(login)) checkApi('default');
-    addOwners(readAuth('default', accountsArgs));
+    addOwners(readAuth(null, accountsArgs));
     for (const profileId of listGitHubProfileIds({ homeDir })) {
       let configDir;
       try {
@@ -207,6 +212,7 @@ export function probeHostToolchains({
         ...accountsArgs.slice(0, -1),
         '.hosts["github.com"][] | select(.state == "success") | if .active then "active:" + .login else .login end',
       ], profileEnv);
+      if (accounts === undefined) continue;
       const active = accounts?.split(/\r?\n/).find((line) => line.startsWith('active:'))?.slice(7);
       activeProfiles.set(profileId, isLogin(active) ? active : null);
       if (isLogin(active)) checkApi(profileId, configDir);

@@ -33,6 +33,11 @@ test('real fallback on the first deployment handoff fails even with current host
   assert.equal(receipt.releaseSha, release.sha);
   assert.equal(receipt.actualStrategy, 'legacy_dual');
   assert.equal(receipt.fallbackReason, 'premerge_repo_unconfigured');
+  const anomalies = await store.listAnomalies();
+  assert.equal(anomalies.length, 1);
+  assert.match(anomalies[0].message, /POST_DEPLOY_CANARY_MISMATCH/);
+  assert.equal(anomalies[0].memberId, 'owner');
+  assert.doesNotMatch(JSON.stringify(anomalies), /premerge_repo_unconfigured/);
   assert.deepEqual(receipt.hosts.map((host) => [host.adapterType, host.expectedVersion, host.version]), [
     ['dsh', '0.2.100', '0.2.100'], ['copilot-cli', '0.2.104', '0.2.104'],
   ]);

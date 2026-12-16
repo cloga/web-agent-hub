@@ -6,7 +6,7 @@
   const ID = /^[a-zA-Z0-9._-]{1,64}$/;
   const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out']);
-  const LABELS = { auth_required: '需要登录 GitHub', pending: '等待宿主机响应…',
+  const LABELS = { auth_required: '需要登录 GitHub', error: 'GitHub 状态检查失败', pending: '等待宿主机响应…',
     code_ready: '输入设备码完成授权', succeeded: '操作成功', failed: '操作失败',
     cancel_pending: '正在取消，等待送达…', cancelled: '已取消', timed_out: '操作超时，请重试' };
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
@@ -15,6 +15,7 @@
   const CLI_UPGRADE_REQUIRED = '宿主机 GitHub CLI (gh) 版本过旧，不支持 --no-refresh / --json；请先在宿主机升级 gh（如 winget upgrade --id GitHub.cli -e）后再点「刷新」或重试。';
   const CLI_UPGRADE_HINT = '请先在宿主机升级 GitHub CLI（如 winget upgrade --id GitHub.cli -e），升级后点击「刷新」即可生效。';
   const PROBE_TIMEOUT_HINT = '宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失，稍后点击「刷新」或等待自动恢复。';
+  const PROBE_ERROR_HINT = '未能确认宿主机的 GitHub 登录状态。这不代表本地凭据丢失，无需重新登录。';
   const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
   const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
   const BINDING_ERRORS = {
@@ -155,9 +156,13 @@
       const evidenceAt = Date.parse(envelope.ts) || Date.now();
       const previousEvidenceAt = entry?.evidenceAt || 0;
       if (entry && evidenceAt < previousEvidenceAt) return false;
-      const authenticated = payload.status === 'authenticated';
+      const probeTimedOut = payload.probeTimedOut === true;
+      const status = probeTimedOut ? 'error' : payload.status;
+      const authenticated = status === 'authenticated';
+      if (status === 'auth_required' && entry?.authRecovered && evidenceAt <= previousEvidenceAt) return false;
       const interacting = entry?.active || entry?.submitting;
       if (interacting && (payload.repo !== entry.repo || (!authenticated && evidenceAt <= previousEvidenceAt))) return false;
+      if (interacting && status === 'error') return true;
       if (authenticated && (interacting || entry?.interactiveSuccess)) {
         if (payload.repo === entry.repo) entry.evidenceAt = evidenceAt;
         return true;
@@ -170,26 +175,36 @@
           if (!removable) return false;
           this.entries.delete(removable[0]);
         }
-        entry = { sessionId, hostId, profileId: payload.profileId, status: authenticated ? 'succeeded' : 'auth_required', dismissed: authenticated };
+        entry = { sessionId, hostId, profileId: payload.profileId };
         this.entries.set(key, entry);
       }
       entry.evidenceAt = evidenceAt;
       entry.displayName = typeof payload.displayName === 'string' ? payload.displayName.slice(0, 80) : this.hostName(hostId);
       if (typeof payload.repo === 'string') entry.repo = payload.repo.slice(0, 140);
-      if (!authenticated && entry.active && !entry.cancelPending) {
+      if (status === 'auth_required' && entry.active && !entry.cancelPending) {
         this.endOperation(entry, 'auth_required');
         entry.error = entry.notice = '';
       }
       if (!entry.active && !entry.submitting) {
+        entry.probeTimedOut = probeTimedOut;
         if (authenticated) {
           entry.status = 'succeeded';
           entry.login = typeof payload.login === 'string' ? payload.login.slice(0, 39) : '';
+          entry.authRecovered = true;
           entry.dismissed = true;
         } else {
-          entry.status = 'auth_required';
+          if (status === 'auth_required' && entry.authRecovered) {
+            entry.ignored = false;
+            entry.authRecovered = false;
+          }
+          if (status === 'error' && entry.status !== 'error') {
+            this.clearBusy(entry);
+            entry.error = entry.notice = '';
+          }
+          entry.status = status;
           entry.login = '';
           entry.interactiveSuccess = false;
-          if (!created && entry.dismissed && evidenceAt > previousEvidenceAt) entry.dismissed = false;
+          entry.dismissed = Boolean(entry.ignored);
         }
       }
       if (!entry.dismissed && entry.status === 'auth_required') this.loadCardHosts();
@@ -209,7 +224,8 @@
         const row = node('div', '', 'msg-row assistant mcp-auth-row');
         row.dataset.githubAuthKey = this.key(entry);
         const card = node('section', '', 'mcp-auth-card github-auth-card');
-        card.dataset.status = entry.status === 'succeeded' ? 'connected' : entry.active || entry.submitting ? 'connecting' : 'auth_required';
+        card.dataset.status = entry.status === 'succeeded' ? 'connected' : entry.active || entry.submitting ? 'connecting'
+          : entry.status === 'error' ? 'error' : 'auth_required';
         card.setAttribute('aria-label', `GitHub ${entry.profileId}`);
         const head = node('div', '', 'mcp-auth-card-head');
         const identity = node('div', '', 'mcp-auth-card-identity');
@@ -226,7 +242,8 @@
         icon.append(svg);
         const meta = node('div', '', 'mcp-auth-card-text');
         const title = node('div', entry.status === 'succeeded' && entry.login
-          ? `已登录 ${entry.login}` : LABELS[entry.status] || LABELS.auth_required, 'mcp-auth-card-title');
+          ? `已登录 ${entry.login}` : entry.probeTimedOut ? 'GitHub 状态探测超时'
+            : LABELS[entry.status] || LABELS.auth_required, 'mcp-auth-card-title');
         title.setAttribute('role', 'status');
         title.setAttribute('aria-live', 'polite');
         const displayName = entry.displayName || this.hostName(entry.hostId);
@@ -257,6 +274,9 @@
           const cancel = button('取消', () => this.cancel(entry));
           cancel.disabled = Boolean(entry.cancelling);
           actions.append(cancel);
+        } else if (entry.status === 'error') {
+          card.append(node('p', entry.probeTimedOut ? PROBE_TIMEOUT_HINT : PROBE_ERROR_HINT, 'settings-hint'));
+          actions.append(button('刷新宿主状态', () => this.loadCardHosts()));
         } else if (entry.status !== 'succeeded') {
           const login = button('登录 GitHub', () => this.begin(entry, 'login'), true);
           const host = this.hostFor(entry);
@@ -274,6 +294,8 @@
           actions.append(login);
         }
         if (!entry.active && !entry.submitting) actions.append(button('忽略', () => {
+          entry.ignored = true;
+          entry.authRecovered = entry.status === 'succeeded';
           entry.dismissed = true;
           entry.interactiveSuccess = false;
           this.changed();

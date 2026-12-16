@@ -6,9 +6,12 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
-import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
 export const RUNTIME_VERSION = '0.2.113';
+
+// DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
+const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
 
 export function toDshSessionId(hubSessionId) {
   const hash = crypto.createHash('sha256').update(String(hubSessionId || '')).digest('hex').slice(0, 32);
@@ -538,7 +541,7 @@ export function createCordisRunner(ctx) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
             }
             if (active && isRestrictedToolMode(active)
-              && (active.executionMode === 'no_tools' || !isToolAllowedUnderLocalEditPolicy(toolName, 'readonly'))) {
+              && (active.executionMode === 'no_tools' || !isDshReadonlyTool(toolName))) {
               return JSON.stringify({
                 ok: false,
                 code: 'READONLY_POLICY_DENIED',
@@ -870,7 +873,7 @@ export function createCordisRunner(ctx) {
       let appliedSettings = { effectiveReasoningEffort: '', permissionResult: null };
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
       const allowedTool = (name) => executionMode !== 'no_tools'
-        && (isSuperMasterAsk ? isBuiltinReadTool(name) : isToolAllowedUnderLocalEditPolicy(name, 'readonly'));
+        && (isSuperMasterAsk ? isBuiltinReadTool(name) : isDshReadonlyTool(name));
       const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
@@ -1338,6 +1341,8 @@ export function startRuntime(ctx, opts = {}) {
     machine,
     adapterType: 'dsh',
     version: effectiveVersion,
+    maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
+    maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,

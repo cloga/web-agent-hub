@@ -52,6 +52,9 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 - Only owner polling exposes `code_ready` with `https://github.com/login/device` and `ABCD-1234`
   shaped codes. Login success requires matching authenticated profile metadata and a valid login.
 - Host status requests require `{sessionId,profileId,repo,status}` (`authenticated|auth_required|error`).
+  An optional boolean `probeTimedOut: true` denotes an inconclusive check and is emitted as `error`,
+  never as a login requirement. Timeouts do not clear a known login from heartbeat inventory or
+  make a failed readiness probe eligible for GitHub writes.
   They emit `github.auth_status` to that session, with the same fields plus `hostId` in payload
   and host/session envelope metadata. Up to 16 safe envelopes persist in `session.githubAuthStatuses`,
   returned by the existing messages-polling API for HTTP fallback. No codes or credentials are broadcast.
@@ -59,8 +62,11 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   reversal is delivered even within the dedup window. Authenticated `login` is validated;
   `ts` increases strictly per host/profile/repo even if the clock rolls back.
   Background authentication clears guidance without rewriting an interactive success confirmation.
+  Chat dismissal is scoped to the current session, host and profile; newer probe events do not
+  reopen a dismissed card unless confirmed authentication is followed by a real login requirement.
+  A Super Master assistant without a workspace or project repository does not inherit the host's first workspace.
   Operations without `sessionId` update heartbeat only; clients still need heartbeat freshness guards.
-- Status dedup is persisted by host/session/profile/repo and compares the last status and safe login.
+- Status dedup is persisted by host/session/profile/repo and compares the last status, safe login and timeout flag.
   Identical evidence is suppressed for 60s after delivery or while its 10s lease is active;
   changed evidence replaces the lease. A superseded lease cannot write a snapshot or start a broadcast.
   A bound operation captures the status revision when it transitions to success; retries cannot

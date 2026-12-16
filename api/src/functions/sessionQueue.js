@@ -187,7 +187,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
     leadContinuationAuthorized, isLeadTriageHandbackMessage, isIncompleteForHandback,
     authorizeLeadTriageHandback } = require('../lib/leadTriage');
-  const { canAccessContinuation } = require('../lib/workOrderContinuation');
+  const { canAccessContinuation, explicitContinuationAccess } = require('../lib/workOrderContinuation');
   let triageOrder = null;
   let workOrder = null;
   const appendId = envelope?.payload?.workOrderAppendId;
@@ -250,7 +250,8 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     if (!snapshot || (session.workspaceId || '') !== (snapshot.workspaceId || '')
       || (session.workspacePath || '') !== (snapshot.workspacePath || '')
       || !await canAccessContinuation(store, member, workOrder.continuationOf, workOrder.pivotRoot,
-        { ...snapshot, kind: 'direct', hostId: targetHostId }, nodeMap, workOrder)) return null;
+        { ...snapshot, kind: 'direct', hostId: targetHostId }, nodeMap, workOrder,
+        { ...explicitContinuationAccess(workOrder), targetRoomId: workOrder.roomId })) return null;
   }
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },
@@ -1089,6 +1090,13 @@ async function recoverHostQueues(store, hostId, {
     } catch (error) {
       console.error('[session.queue] Host heartbeat recovery failed.', session.sessionId, error.message);
     }
+  }
+  const pendingBrief = sessions.find((session) => isInteractiveSuperMasterSession(session) && session.hostId === hostId
+    && session.handoverBrief?.status === 'pending' && (!session.handoverBrief.leaseId || session.handoverBrief.leaseUntil <= now));
+  if (pendingBrief) {
+    await require('../lib/superMasterHandover').dispatchHandoverBrief(store, pendingBrief).catch(() => {
+      console.warn('[super-master] Semantic Brief recovery deferred.');
+    });
   }
 }
 

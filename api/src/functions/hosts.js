@@ -18,14 +18,16 @@ const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = requir
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
-const { recordHostGhPushContradiction } = require('../lib/anomalyInbox');
+const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
+const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
 const { getProductionRelease } = require('../lib/postDeployCanary');
 const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
 const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
+const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
 // Both adapters abort heartbeat HTTP at 10s. Reserve checkpoint, pending-turn scan and response time.
 const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
@@ -37,7 +39,8 @@ function getHeartbeatRuntimeState(store) {
   let state = heartbeatRuntimeState.get(store);
   if (!state) {
     state = {
-      lastCadenceSuccessAt: new Map(),
+      cadenceNextAt: new Map(),
+      cadenceInFlight: new Set(),
       recoverInFlight: new Map(),
     };
     heartbeatRuntimeState.set(store, state);
@@ -505,7 +508,7 @@ async function handleHostHeartbeat(request) {
   const hasWorkspaceTree = Object.prototype.hasOwnProperty.call(body, 'workspaceTree') && Array.isArray(body.workspaceTree);
   const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
-  const capacity = normalizeHostCapacity({ ...body, draining: body.draining === true });
+  const capacity = normalizeHostCapacity({ ...body, queuedTurnsCount: body.queuedTurnsCount ?? null, draining: body.draining === true });
   const activeSessionIds = Array.isArray(body.activeSessionIds)
     ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
@@ -532,6 +535,7 @@ async function handleHostHeartbeat(request) {
     adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
+    ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
@@ -556,31 +560,39 @@ async function handleHostHeartbeat(request) {
   const hbState = getHeartbeatRuntimeState(store);
   const nowMs = Date.now();
   const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
-  const deadlineAtMs = Math.min(maintenanceDeadlineAt, nowMs + HEARTBEAT_SWEEP_MAX_MS);
-  // Managed SWA has no timer. Await the cooperative sweep and its durable checkpoint before replying.
-  const sweep = deadlineAtMs - nowMs >= HEARTBEAT_MAINTENANCE_MIN_MS
-    ? require('./sessions').runRoomBatchSweepTick(store, nowMs, { deadlineAtMs }).catch((error) => {
+  const { hostId } = hostAuth;
+  const cadenceDue = nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
+  const cadenceRunning = hbState.cadenceInFlight.has(hostId);
+  const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
+  let automationFailure;
+  // Give cadence first use of the shared budget; the cooperative room sweep can use what remains.
+  if (cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
+    hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_RETRY_MS);
+    hbState.cadenceInFlight.add(hostId);
+    const cadence = withRoomSweepDeadline(maintenanceDeadlineAt - HEARTBEAT_MAINTENANCE_MIN_MS,
+      () => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostId }))
+      .then(() => hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_INTERVAL_MS))
+      .finally(() => hbState.cadenceInFlight.delete(hostId));
+    try {
+      await runWithTimeout(cadence, maintenanceDeadlineAt - Date.now() - 250, 'super-master cadence');
+    } catch {
+      console.error('[super-master] CADENCE_FAILED: heartbeat cadence did not complete.');
+      automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
+      await withRoomSweepDeadline(maintenanceDeadlineAt, () => recordAnomaly(store, {
+        category: 'cadence_failure', source: 'host_heartbeat', hostId, message: 'CADENCE_FAILED',
+      }));
+    }
+  }
+  const sweepStartedAt = Date.now();
+  const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
+  const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
+  const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
+    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs }).catch((error) => {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
     : null;
-  const lastCadenceAt = hbState.lastCadenceSuccessAt.get(hostAuth.hostId) ?? -Infinity;
-  let automationFailure;
-  const cadenceBudgetMs = maintenanceDeadlineAt - Date.now();
-  if (cadenceBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && (nowMs - lastCadenceAt) >= HEARTBEAT_CADENCE_INTERVAL_MS) {
-    try {
-      await runWithTimeout(
-        Promise.resolve().then(() => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostAuth.hostId })),
-        cadenceBudgetMs,
-        'super-master cadence',
-      );
-      hbState.lastCadenceSuccessAt.set(hostAuth.hostId, nowMs);
-    } catch (error) {
-      console.error('[super-master] Heartbeat cadence failed; durable leases retain retry intent:', error.message);
-      automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
-    }
-  }
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
-  if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostAuth.hostId)) {
+  if (!hasCadenceInFlight && recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostId)) {
     const recoveryPromise = Promise.resolve()
       .then(() => require('./sessionQueue').recoverHostQueues(store, hostAuth.hostId, {
         // The per-session activity list includes turns owned by an older draining worker.

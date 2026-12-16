@@ -19,6 +19,7 @@ const {
   readFactoryMetamonitorHeartbeat,
 } = require('../src/lib/factoryMetamonitor');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
 const { confirmedMergePatch } = require('../src/lib/superMasterVerifier');
 const { setSuperMasterCadence, runSuperMasterCadence } = require('../src/lib/superMasterCadence');
 const { scanSuperMasterProactive } = require('../src/lib/superMasterProactive');
@@ -108,6 +109,227 @@ function makeHttpRequest({ cookie = '', url = 'https://hub.example.test/api/supe
   if (cookie) headers.set('cookie', cookie);
   return { url, headers };
 }
+
+test('dead prerequisite sweep reanchors, releases merged dependencies, and batches only broken lineages without dispatch', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const old = BASE_MS - 20 * MINUTE_MS;
+  const nowMs = BASE_MS + 30_000;
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    status: 'completed', createdAt: new Date(old).toISOString(), updatedAt: new Date(old).toISOString(),
+    ...patch,
+  });
+  const queued = (id, root) => add(id, { status: 'queued_blocked', dependsOn: [ref(root)],
+    dependencyState: { status: 'waiting', blockers: [ref(root)], checkedAt: new Date(nowMs - 1).toISOString() } });
+  await add('pivot-root', { status: 'superseded' });
+  await add('pivot-new', { status: 'running', continuationOf: ref('pivot-root') });
+  await add('merge-root', { status: 'superseded', mergeState: { status: 'merged', repo, prNumber: 54 } });
+  await add('broken', { verificationStatus: 'lead_triage_incomplete' });
+  await add('leased', { verificationStatus: 'lead_triage_incomplete', triageParentHandbackLeaseUntil: nowMs + MINUTE_MS });
+  await add('recent', { status: 'superseded', supersededAt: new Date(nowMs - 14 * MINUTE_MS).toISOString() });
+  for (const [id, root] of [['wait-pivot', 'pivot-root'], ['wait-merge', 'merge-root'], ['wait-broken', 'broken'],
+    ['wait-child', 'wait-broken'], ['wait-lease', 'leased'], ['wait-recent', 'recent']]) {
+    await queued(id, root);
+  }
+  const options = { store, nowMs, env: ENV, members: MEMBERS };
+  await evaluateFactoryHealth(options);
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'wait-pivot')).dependencyState.blockers[0].workOrderId, 'pivot-root');
+  const report = await runFactoryMetamonitor(options);
+  assert.equal(report.modelCalls, 0);
+  assert.equal(report.sideEffectsDispatched, 0);
+  assert.equal(report.readOnly, false);
+  const pivot = await store.getWorkOrder(sm.sessionId, 'wait-pivot');
+  assert.equal(pivot.dependencyState.blockers[0].workOrderId, 'pivot-new');
+  assert.equal(pivot.dependsOn[0].workOrderId, 'pivot-root');
+  assert.equal(pivot.dependencyRecovery.resolutions[0].replacementWorkOrderId, 'pivot-new');
+  const merged = await store.getWorkOrder(sm.sessionId, 'wait-merge');
+  assert.equal(merged.dependencyState.status, 'ready');
+  assert.equal(merged.dependencyRecovery.resolutions[0].outcome, 'pr_merged');
+  assert.equal(merged.status, 'queued_blocked');
+  assert.deepEqual(report.planes.schedulerFollowup.stalledQueuedBlocked
+    .filter((item) => item.reason === 'queued_blocked_dead_prereq').map((item) => item.workOrderId).sort(),
+  ['wait-broken', 'wait-child']);
+  assert.equal(report.openedAlerts.filter((item) => item.plane === 'schedulerFollowup').length, 1);
+  const second = await runFactoryMetamonitor({ ...options, nowMs: nowMs + 1 });
+  assert.equal(second.openedAlerts.filter((item) => item.plane === 'schedulerFollowup').length, 0);
+  assert.deepEqual((await store.getWorkOrder(sm.sessionId, 'wait-pivot')).dependencyRecovery, pivot.dependencyRecovery);
+});
+
+test('a stale prerequisite is not reported dead on a failed GitHub read and a confirmed PR releases it durably', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const aged = new Date(BASE_MS - 15 * MINUTE_MS).toISOString();
+  const scope = {
+    roomId: sm.sessionId, createdBy: { memberId: 'owner' }, projectRepo: { repo }, createdAt: aged, updatedAt: aged,
+  };
+  await seedWorkOrder(store, sm.sessionId, {
+    ...scope, workOrderId: 'root', status: 'superseded', deliveryEvidence: { repo, prNumber: 92 },
+  });
+  await seedWorkOrder(store, sm.sessionId, {
+    ...scope, workOrderId: 'waiter', status: 'queued_blocked',
+    dependsOn: [{ kind: 'verified', workOrderId: 'root', roomId: sm.sessionId, repo }],
+    dependencyState: { status: 'waiting', blockers: [], checkedAt: aged },
+  });
+  const url = `https://github.com/${repo}/pull/92`;
+  let merged = false;
+  const fetch = t.mock.method(globalThis, 'fetch', async (target) => {
+    assert.equal(target, `https://api.github.com/repos/${repo}/pulls/92`);
+    return merged ? Response.json({ number: 92, html_url: url, base: { repo: { full_name: repo } }, state: 'closed', merged: true })
+      : new Response(null, { status: 503 });
+  });
+  const options = { store, nowMs: BASE_MS - 1, env: ENV, members: MEMBERS };
+  await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 0);
+  options.nowMs++;
+  const unavailable = await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(unavailable.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'waiter')).dependencyRecovery, undefined);
+  merged = true;
+  const recovered = await runFactoryMetamonitor(options);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(recovered.planes.schedulerFollowup.dependencyRecoveries.length, 1);
+  const waiter = await store.getWorkOrder(sm.sessionId, 'waiter');
+  const roomOrders = await store.listWorkOrders(sm.sessionId);
+  const reevaluated = await evaluateWorkOrderDependencies(waiter, { roomOrders, prReader: () => ({ unavailable: true }) });
+  assert.equal(reevaluated.state, 'ready');
+  roomOrders.find((order) => order.workOrderId === 'root').deliveryEvidence.prNumber = 93;
+  assert.equal((await evaluateWorkOrderDependencies(waiter, { roomOrders, prReader: () => ({ unavailable: true }) })).state, 'waiting');
+});
+
+test('dead prerequisite timing follows transitive failures, recent lineage endings and expired recovery leases', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const old = new Date(BASE_MS - 60 * MINUTE_MS).toISOString();
+  const recent = new Date(BASE_MS - MINUTE_MS).toISOString();
+  const repo = 'org/repo';
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    status: 'completed', createdAt: old, updatedAt: old, ...patch,
+  });
+  const queue = (id, dep) => add(id, { status: 'queued_blocked', dependsOn: [ref(dep)],
+    dependencyState: { status: 'waiting', blockers: [ref(dep)], checkedAt: old } });
+  await add('triaged', { verificationStatus: 'lead_triage_incomplete', lastTriagedAt: old, updatedAt: recent });
+  await queue('middle', 'triaged');
+  await queue('leaf', 'middle');
+  await add('pivot-root', { status: 'superseded', supersededAt: old, supersededBy: ref('pivot-tail') });
+  await add('pivot-tail', { status: 'stopped', stoppedAt: recent });
+  await queue('by-pivot', 'pivot-root');
+  await add('lease-root', { verificationStatus: 'lead_triage_incomplete', triageParentHandbackLeaseUntil: BASE_MS + MINUTE_MS });
+  await queue('by-lease', 'lease-root');
+  await add('rework-root', {
+    verificationStatus: 'lead_triage_incomplete',
+    appends: [{ appendId: 'work', status: 'failed', rework: true, completedAt: recent }],
+  });
+  await queue('by-rework', 'rework-root');
+  const scan = async (nowMs) => {
+    store.roomBatchSweepNotBefore = nowMs + MINUTE_MS;
+    const report = await evaluateFactoryHealth({ store, nowMs, env: ENV, members: MEMBERS });
+    return report.planes.schedulerFollowup.stalledQueuedBlocked
+      .filter((item) => item.reason === 'queued_blocked_dead_prereq').map((item) => item.workOrderId).sort();
+  };
+  assert.deepEqual(await scan(BASE_MS), []);
+  assert.deepEqual(await scan(BASE_MS + 14 * MINUTE_MS - 1), []);
+  assert.deepEqual(await scan(BASE_MS + 14 * MINUTE_MS), ['by-pivot', 'by-rework', 'leaf', 'middle']);
+  assert.deepEqual(await scan(BASE_MS + 16 * MINUTE_MS), ['by-lease', 'by-pivot', 'by-rework', 'leaf', 'middle']);
+});
+
+test('a newly settled replacement gets a full 15 minutes before a stalled promotion alert', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const old = new Date(BASE_MS - 60 * MINUTE_MS).toISOString();
+  const finished = new Date(BASE_MS).toISOString();
+  const repo = 'org/repo';
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    status: 'completed', createdAt: old, updatedAt: old, ...patch,
+  });
+  await add('old-root', { status: 'superseded', supersededAt: old });
+  await add('new-attempt', { continuationOf: ref('old-root'), verificationStatus: 'verified', verifiedAt: finished });
+  await add('waiter', {
+    status: 'queued_blocked', dependsOn: [ref('old-root')],
+    dependencyState: { status: 'waiting', blockers: [ref('old-root')], checkedAt: old },
+  });
+  await add('remote-root', { status: 'superseded', supersededAt: old });
+  await add('remote-attempt', { continuationOf: ref('remote-root'), status: 'superseded', prNumber: 54 });
+  await add('remote-waiter', {
+    status: 'queued_blocked', dependsOn: [ref('remote-root')],
+    dependencyState: { status: 'waiting', blockers: [ref('remote-root')], checkedAt: old },
+  });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    number: 54, html_url: `https://github.com/${repo}/pull/54`, base: { repo: { full_name: repo } },
+    state: 'closed', merged: true, merged_at: finished,
+  }));
+  await add('old-verified', { verificationStatus: 'verified', verifiedAt: old });
+  await add('previous-blocker', { continuationOf: ref('old-verified'), verificationStatus: 'verified', verifiedAt: finished });
+  await add('persisted-anchor-waiter', {
+    status: 'queued_blocked', dependsOn: [ref('old-verified')],
+    dependencyState: { status: 'waiting', blockers: [ref('previous-blocker')], checkedAt: old },
+  });
+  const scan = async (nowMs) => {
+    const report = await evaluateFactoryHealth({ store, nowMs, env: ENV, members: MEMBERS });
+    return report.planes.schedulerFollowup.stalledQueuedBlocked
+      .filter((item) => item.reason === 'dependencies_ready_not_promoted')
+      .map((item) => [item.workOrderId, item.ageMs]).sort();
+  };
+  assert.deepEqual(await scan(BASE_MS), []);
+  assert.deepEqual(await scan(BASE_MS + 15 * MINUTE_MS - 1), []);
+  assert.deepEqual(await scan(BASE_MS + 15 * MINUTE_MS), [
+    ['persisted-anchor-waiter', 15 * MINUTE_MS], ['remote-waiter', 15 * MINUTE_MS], ['waiter', 15 * MINUTE_MS],
+  ]);
+});
+
+test('a failed replacement becomes a dead prerequisite after its own quiet window, not a rejected ancestor wait', async () => {
+  const { store, sm } = await seedHealthyFactory();
+  const old = new Date(BASE_MS - 60 * MINUTE_MS).toISOString();
+  const recent = new Date(BASE_MS).toISOString();
+  const repo = 'org/repo';
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    createdAt: old, updatedAt: old, ...patch,
+  });
+  await add('rejected', { status: 'completed', verificationStatus: 'rejected', pivotRoot: ref('rejected') });
+  await add('failed-replacement', { status: 'failed', pivotRoot: ref('rejected'), updatedAt: recent });
+  const queued = await add('waiter', {
+    status: 'queued_blocked', dependsOn: [ref('failed-replacement')],
+    dependencyState: { status: 'waiting', blockers: [ref('failed-replacement')], checkedAt: old },
+  });
+  const roomOrders = await store.listWorkOrders(sm.sessionId);
+  assert.equal((await evaluateWorkOrderDependencies(queued, { roomOrders })).state, 'permanently_blocked');
+  for (const [ageMs, expected] of [[15 * MINUTE_MS - 1, []], [15 * MINUTE_MS, ['failed-replacement']]]) {
+    const report = await evaluateFactoryHealth({ store, nowMs: BASE_MS + ageMs, env: ENV, members: MEMBERS });
+    const reports = report.planes.schedulerFollowup.stalledQueuedBlocked.filter((item) => item.workOrderId === 'waiter');
+    assert.deepEqual(reports.flatMap((item) => item.prerequisiteIds || []), expected);
+    assert.ok(reports.every((item) => item.reason === 'queued_blocked_dead_prereq'));
+  }
+});
+
+test('stale anchors do not trigger GitHub reads for running siblings, successors or active rework appends', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  const repo = 'org/repo';
+  const old = new Date(BASE_MS - 20 * MINUTE_MS).toISOString();
+  const ref = (workOrderId) => ({ kind: 'verified', workOrderId, roomId: sm.sessionId, repo });
+  const add = (workOrderId, patch) => seedWorkOrder(store, sm.sessionId, {
+    roomId: sm.sessionId, workOrderId, createdBy: { memberId: 'owner' }, projectRepo: { repo },
+    createdAt: old, updatedAt: old, ...patch,
+  });
+  await add('old-root', { status: 'superseded', supersededBy: ref('live'), prNumber: 90 });
+  await add('live', { status: 'running', prNumber: 90 });
+  await add('unrelated-running', { status: 'running', prNumber: 91 });
+  await add('rework', { status: 'completed', verificationStatus: 'lead_triage_incomplete', prNumber: 92,
+    appends: [{ appendId: 'automatic', status: 'queued', rework: true }] });
+  await add('waiter', { status: 'queued_blocked', dependsOn: [ref('old-root'), ref('unrelated-running'), ref('rework')],
+    dependencyState: { status: 'waiting', blockers: [ref('old-root')], checkedAt: old } });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const report = await runFactoryMetamonitor({ store, nowMs: BASE_MS, env: ENV, members: MEMBERS });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(report.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  const waiter = await store.getWorkOrder(sm.sessionId, 'waiter');
+  assert.deepEqual(waiter.dependencyState.blockers.map((b) => b.workOrderId), ['live', 'unrelated-running', 'rework']);
+});
 
 test('all four control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
   const { store } = await seedHealthyFactory(BASE_MS);
@@ -1237,16 +1459,17 @@ test('production state-machine fidelity: no false P0 alarms on normal verifying,
   );
   assert.equal(healthy.incompleteGoals.coveragePct, 100);
 
-  // Verify permanently_blocked queued_blocked dependency IS detected when not yet surfaced!
-  await store.createWorkOrder(sm.sessionId, {
+  // A confirmed dead dependency alerts only once the whole prerequisite has been quiet for 15 minutes.
+  await seedWorkOrder(store, sm.sessionId, {
     workOrderId: 'wo_stopped_prereq',
     roomId: sm.sessionId,
     status: 'stopped',
     stoppedAt: new Date(BASE_MS).toISOString(),
+    createdAt: new Date(BASE_MS).toISOString(), updatedAt: new Date(BASE_MS).toISOString(),
     targetHostIds: ['h1'],
     configSnapshot: { projectRepo: { repo: 'org/repo' } },
   });
-  await store.createWorkOrder(sm.sessionId, {
+  await seedWorkOrder(store, sm.sessionId, {
     workOrderId: 'wo_unsurfaced_perm_blocked',
     roomId: sm.sessionId,
     status: 'queued_blocked',
@@ -1254,11 +1477,15 @@ test('production state-machine fidelity: no false P0 alarms on normal verifying,
     dependencyState: { status: 'waiting', blockers: ['wo_stopped_prereq'], checkedAt: new Date(BASE_MS).toISOString() },
     targetHostIds: ['h1'],
     configSnapshot: { projectRepo: { repo: 'org/repo' } },
+    createdAt: new Date(BASE_MS).toISOString(),
     updatedAt: new Date(BASE_MS).toISOString(),
   });
-  const permBlocked = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  const recentTerminal = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: checkMs, env: ENV });
+  assert.equal(recentTerminal.planes.schedulerFollowup.stalledQueuedBlocked.length, 0);
+  const permBlocked = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 15 * MINUTE_MS, env: ENV });
   assert.equal(permBlocked.planes.schedulerFollowup.state, PLANE_STATES.MISSED_TRIGGER);
-  assert.equal(permBlocked.planes.schedulerFollowup.stalledQueuedBlocked[0]?.reason, 'dependencies_permanently_blocked_not_surfaced');
+  assert.equal(permBlocked.planes.schedulerFollowup.stalledQueuedBlocked
+    .find((item) => item.workOrderId === 'wo_unsurfaced_perm_blocked')?.reason, 'queued_blocked_dead_prereq');
 
   // Verify wakeOnTerminal received hook past authoritative redeliveryCooldownUntil is detected <=5m (not extended by receivedAt+30m)!
   const { store: s2, sm: sm2 } = await seedHealthyFactory(BASE_MS);

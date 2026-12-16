@@ -11,6 +11,7 @@ const {
   shouldDeferNativeBackgroundCheckpoint,
 } = require('./superMaster');
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
+const { deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
@@ -924,8 +925,11 @@ function createQueueService({
           ...(claim.reservation.deliveryMode === 'steer'
             ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
         };
+        const handoverPhase = envelopes[0]?.envelope.payload?.handoverPhase;
+        const handover = deliveryPatch(latest, claim.reservation.turnId, handoverPhase);
+        if (handover === null) return { abort: true };
         return {
-          patch: queuePatch(latest, {
+          patch: { ...queuePatch(latest, {
             queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
             queueDispatch: null,
             queueEditLock: !claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId ? liveEditLock(latest) : null,
@@ -937,7 +941,7 @@ function createQueueService({
               ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
               createdAt: prepared.createdAt, attempts: 0,
             }))],
-          }),
+          }), ...handover },
           result: true,
         };
       });

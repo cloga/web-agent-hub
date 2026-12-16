@@ -36,7 +36,7 @@ session ID. Participant-capable older bridges still isolate contexts even withou
 `sessionEpoch`. Pre-participant bridges can ignore these optional fields and
 continue returning messages to the same outer session, but cannot guarantee a
 fresh native context; upgrading such obsolete bridges is necessary for isolation.
-No adapter changes or version rollout are required for supported versions.
+In-place compaction does not require an adapter update on supported versions.
 
 Delivery watermarks retain at most 16 recently active hosts with message ID,
 sequence, timestamp and epoch. Same-epoch gaps of at most 20 messages / 24 KiB use
@@ -44,6 +44,27 @@ exact incremental context (including attachment references). Cold, expired,
 cross-epoch and larger gaps use a bounded checkpoint/recent-history/ledger package.
 Cloud L2 memory is independently included in the existing system prompt on every
 turn. Switching away from an unfinished delivery invalidates that host's watermark.
+
+## Reset and previous-phase handover
+
+`POST /api/super-master/session/reset` explicitly archives the old phase and
+returns its successor without waiting for a model. The successor keeps a
+bounded snapshot of live work orders, unresolved instructions and up to 16 recent
+messages. Queued orders have counts and a few examples; the ledger remains the
+source of truth. Messages and attachment records remain in the original phase.
+
+The assigned Copilot SDK host may claim one short, no-tools run to produce a
+four-section semantic Brief. On the first user turn a ready Brief replaces the
+recent-message excerpt; a late Brief is attached once to the next user turn.
+The durable turn commit records which turn carries it. A failed or unsupported
+host run leaves normal chat on the zero-model snapshot. In-place compaction
+does not open a new phase or start a Brief.
+
+Use `read_session_reference` with `roomId` set to the current Super Master phase
+and `refSessionId` to its `previousSessionId`. Follow `nextBeforeCursor` using
+`before` for older messages; use `messageId` with successive `nextOffset` values
+as `offset` to retrieve full text. Only same-member archived ancestors are
+readable; host requests also have to match the current turn and assigned host.
 
 ## History windows
 

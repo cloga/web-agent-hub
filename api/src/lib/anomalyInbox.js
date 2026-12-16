@@ -1,8 +1,10 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const ISSUE_PATROL_CATEGORY = 'delivery_ledger_omission';
 const CATEGORIES = [
   'api_5xx', 'work_order_failure', 'ask_agents_error', 'host_upgrade_issue', 'game_fallback', 'silent_degradation',
+  'cadence_failure', ISSUE_PATROL_CATEGORY,
 ];
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;
@@ -26,8 +28,9 @@ function normalizeAnomaly(input, now = Date.now()) {
   if (!CATEGORIES.includes(input.category)) throw new Error('Invalid anomaly category.');
   const message = redact(input.message);
   const source = redact(input.source, 120);
+  if (input.category === ISSUE_PATROL_CATEGORY && !input.signalKey) throw new Error('Issue patrol anomaly requires a signal key.');
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
-    input.category, source, message.replace(/\b\d+\b/g, '#'),
+    input.category, source, input.signalKey || message.replace(/\b\d+\b/g, '#'),
   ])).digest('hex').slice(0, 24);
   const scope = String(input.memberId || '');
   const hour = Math.floor(now / 3600000);
@@ -202,7 +205,7 @@ async function recordHostGhPushContradiction(store, host) {
 }
 
 module.exports = {
-  CATEGORIES, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
+  CATEGORIES, ISSUE_PATROL_CATEGORY, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
   redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder,
   recordUnifiedPremergeDegradation, recordHostGhPushContradiction,
 };

@@ -487,8 +487,9 @@ health does not suppress work-order timeouts, stalled verification, decision
 signals, or runtime anomaly evidence. Heartbeat labels cannot override owner
 configuration; clearing `mutedDefects` restores matching health findings.
 
-`GET /api/super-master/directory` remains backward compatible. Under its strict
-25,000-byte UTF-8 budget it trims terminal history (15 → 5 → 0), work-order
+`GET /api/super-master/directory` stays below the 25,000-byte UTF-8 ceiling by
+enforcing the stricter tool limit (under 16,000 bytes including the adapter
+envelope). It trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before
 compacting agent cards. Every online ACL-visible node retains its core readiness,
 toolchains, load, labels, workspace Git/PR health and MCP counts. Compact cards
@@ -496,3 +497,37 @@ preserve `controlPlane` and `workspaces[].git` routing paths and set
 `agentCapabilitiesCompacted`. Legacy `view=ledger` / `compact=1` intentionally
 omit discovery. If all online capability cards plus live order pointers cannot
 fit, the API returns `413 DIRECTORY_BUDGET_EXCEEDED`, never an incomplete success.
+
+Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
+is a non-negative integer or `null` for missing, invalid or offline readings.
+`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`)
+and `freshness` of `"fresh"` when at least one metric is valid, otherwise
+`"unknown"`. Offline hosts and samples older than 60 seconds have unknown
+load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
+origin; it neither grants host access nor reports other members of the group.
+
+For new direct implementation/refactor orders, Super Master can pass
+`projectRepo` and up to eight `candidateHostIds` with the task-specific tools
+already checked. The Hub filters by host/workspace ACLs, toolchain and
+execution readiness, same-repo verified push and PR capability, then ranks by
+physical-machine pressure. It counts active and queued work across visible
+sibling nodes but takes the maximum fresh CPU and memory sample per machine
+instead of adding them. Missing/stale load and missing queue depth are not
+idle observations. Placement uses the latest heartbeat; it does not promise
+atomic coordination between concurrent dispatches. On one machine, stagger
+heavy work. Explicit host targets still use `targetHostId`. A timeout
+continuation may keep its original host for a host-recorded, unpushed
+checkpoint only when capability checks and readiness ranking still permit it.
+
+DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
+including preparation. Set `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (default `4`,
+range `1`–`64`) and `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`, range
+`1`–`128`) in the adapter process environment. The queue preserves each
+session/participant's ordering and supports Stop while waiting. On overflow,
+the adapter reports `HOST_CAPACITY_EXCEEDED` before running the turn; retry
+after capacity frees up. In-place Steer does not need another slot. This is not
+a machine-wide lock across distinct adapters or overlapping update generations.
+
+Freshness guardrail (2026-12-16): The directory checks freshness after reading
+the heartbeats and tolerates a writer clock up to 5 seconds ahead without
+reducing the sample's age at write.

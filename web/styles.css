@@ -3173,12 +3173,22 @@ body.is-resizing-sidebar {
 @media (hover: none), (max-width: 768px) {
   .tree-session-row {
     grid-template-columns: 12px minmax(0, 1fr) 62px;
+    min-height: 42px;
   }
 
   .tree-session-actions {
-    width: 62px;
+    width: auto;
     opacity: 1;
     pointer-events: auto;
+  }
+
+  .tree-session-actions,
+  .tree-session-actions::before {
+    background: transparent;
+  }
+
+  .tree-session-actions::before {
+    width: 0;
   }
 
   .tree-session-actions > button {
@@ -3192,10 +3202,13 @@ body.is-resizing-sidebar {
 
   .has-favorite-star .tree-session-row {
     grid-template-rows: auto 32px;
+    padding: 5px 3px;
+    row-gap: 2px;
   }
 
   .has-favorite-star .favorite-star,
   .has-favorite-star .tree-session-actions {
+    bottom: 5px;
     height: 32px;
   }
 
@@ -3205,6 +3218,27 @@ body.is-resizing-sidebar {
 
   .has-favorite-star .tree-session-actions {
     right: 33px;
+  }
+
+  /* Leave 110px for the title after the leading icon and every touch target. */
+  @container (min-width: 224px) {
+    .has-favorite-star .tree-session-row {
+      grid-template-columns: 12px minmax(0, 1fr) 62px;
+      grid-template-rows: auto;
+      padding-right: 33px;
+    }
+
+    .has-favorite-star .tree-session-meta {
+      grid-column: 3;
+      margin-right: 0;
+    }
+
+    .has-favorite-star .favorite-star,
+    .has-favorite-star .tree-session-actions {
+      top: 50%;
+      bottom: auto;
+      transform: translateY(-50%);
+    }
   }
 }
 
@@ -6278,10 +6312,16 @@ body.msg-sheet-open {
 }
 
 /* Current location, not disclosure or activity, owns the single selection mark. */
-.session-list .sidebar-section button[aria-current="true"] {
+.session-list .sidebar-section button[aria-current="true"]:not(.tree-session-item > .tree-session-row) {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   box-shadow: inset 2.5px 0 0 var(--accent);
   border-radius: var(--radius-sm);
+}
+
+.tree-session-item:is(.active, :has(> button.tree-session-row[aria-current="true"])) {
+  --session-row-bg: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  background: var(--session-row-bg);
+  box-shadow: inset 2.5px 0 0 var(--accent);
 }
 
 .sidebar-section-header,
@@ -7865,8 +7905,7 @@ body.msg-sheet-open {
   }
 
   .agent-header,
-  .workspace-header,
-  .tree-session-row {
+  .workspace-header {
     min-height: 42px;
   }
 

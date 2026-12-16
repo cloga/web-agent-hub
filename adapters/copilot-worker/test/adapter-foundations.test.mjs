@@ -28,6 +28,34 @@ function temporary(t) {
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
 const execFileAsync = promisify(execFile);
 
+test('semantic Brief runner starts only under a host claim and runs with no tools or reuse', async () => {
+  const calls = [];
+  const runs = [];
+  const bridge = Object.create(WebAgentHubBridge.prototype);
+  bridge.hostId = 'host-a';
+  bridge._hubApiRequest = async (_method, _route, body) => {
+    calls.push(body);
+    return { ok: calls.length !== 3, data: { prompt: 'Bounded input', member: { memberId: 'owner' } } };
+  };
+  bridge.runner = { runTurn: async (args) => { runs.push(args); return { text: '{"result":"brief"}' }; } };
+  const event = { hostId: 'host-a', sessionId: 'successor', payload: {
+    leaseId: 'lease-1', deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+  } };
+  await bridge._handleHandoverBrief({ ...event, hostId: 'host-b' });
+  await bridge._handleHandoverBrief(event);
+  await bridge._handleHandoverBrief(event);
+  assert.deepEqual(calls.map((body) => body.kind), ['claim', 'ready', 'claim']);
+  assert.equal(runs.length, 1);
+  const [run] = runs;
+  assert.equal(run.executionMode, 'no_tools');
+  assert.equal(run.reasoningEffort, 'low');
+  assert.equal(run.disableMcp, true);
+  assert.equal(run.disableSkills, true);
+  assert.equal(run.autoApprove, false);
+  assert.deepEqual(run.hubTools, []);
+  assert.notEqual(run.sessionId, event.sessionId);
+});
+
 test('restricted tool policy admits code search and GitHub Actions queries only', () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
     for (const toolName of ['lexical_code_search', 'semantic_code_search']) {
@@ -52,6 +80,20 @@ test('restricted tool policy admits code search and GitHub Actions queries only'
     for (const toolName of ['powershell', 'edit', 'task', 'run_dynamic_workflow', 'sql']) {
       assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), false, toolName);
       assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName }, policy), false, toolName);
+    }
+  }
+});
+
+test('restricted policy admits only bare built-in lifecycle tools', () => {
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    for (const toolName of ['task_complete', 'report_intent']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), true, toolName);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName }, policy), true, toolName);
+      for (const source of [{ serverName: toolName }, { kind: 'mcp' }, { kind: 'custom-tool' }, { kind: 'read' }]) {
+        assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy, source), false, toolName);
+        assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName, readOnly: true, ...source }, policy),
+          false, JSON.stringify(source));
+      }
     }
   }
 });

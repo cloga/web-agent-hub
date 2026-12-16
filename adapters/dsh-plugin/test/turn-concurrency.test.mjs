@@ -49,9 +49,9 @@ function harness(t, adapterType, options = {}) {
   });
   bridge.publishToSession = (sessionId, type, turnId, payload) => events.push({ sessionId, type, turnId, payload });
   const pubsub = (data, from = 'server') => bridge._handlePubSubMessage({ type: 'message', from, data });
-  const start = (turnId, participantId = '', extra = {}, from) => {
+  const start = (turnId, participantId = '', extra = {}, from, sessionId = 'room') => {
     const envelope = {
-      type: 'turn.start', hostId: 'host', sessionId: 'room', turnId,
+      type: 'turn.start', hostId: 'host', sessionId, turnId,
       payload: { prompt: turnId, ...(participantId ? { participantId } : {}), ...extra },
     };
     const promise = from ? pubsub(envelope, from) : bridge.handleEnvelope(envelope);
@@ -68,6 +68,92 @@ function harness(t, adapterType, options = {}) {
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: bounded cross-session admission counts preparation and recovers after cancellation and failure`, async (t) => {
+    const preparation = Promise.withResolvers();
+    t.after(() => preparation.resolve({ ok: true }));
+    let preflights = 0;
+    const h = harness(t, adapterType, {
+      maxConcurrentTurns: 1, maxQueuedTurns: 2,
+      runTurnPreflightImpl: () => {
+        if (++preflights === 1) return preparation.promise;
+        throw new Error('preparation test failure');
+      },
+    });
+    const start = (id, extra = {}) => h.start(id, '', extra, undefined, id);
+    const job = (id) => ({ taskType: 'implementation', executionMode: 'autopilot',
+      workOrderId: id, workOrderRoomId: 'room', reportFailureToHub: true });
+    const preparing = start('preparing', job('preparing'));
+    await until(() => preflights === 1);
+    await start('cancel-queued');
+    await start('throws', job('throws'));
+    await start('overflow', job('overflow'));
+    assert.equal(h.calls.length, 0);
+    assert.equal(preflights, 1);
+    assert.ok(h.events.some((e) => e.turnId === 'throws' && e.payload.queued === true));
+    assert.ok(h.events.some((e) => e.turnId === 'overflow' && e.payload.code === 'HOST_CAPACITY_EXCEEDED'
+      && e.payload.retryable === true && e.payload.zeroSideEffect === true));
+    assert.ok(h.requests.some((r) => r.url.endsWith('/sessions/overflow/messages') && r.body?.failurePhase === 'pre_start'
+      && r.body?.deliveryBinding?.workOrderId === 'overflow'));
+    await h.bridge.sendHeartbeat();
+    const heartbeat = h.requests.find((r) => r.url.endsWith('/heartbeat')).body;
+    assert.deepEqual([heartbeat.activeTurnsCount, heartbeat.queuedTurnsCount], [1, 2]);
+
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'cancel-queued', turnId: 'cancel-queued' });
+    await start('next');
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'preparing', turnId: 'preparing' });
+    assert.equal(preflights, 1);
+    preparation.resolve({ ok: true });
+    await preparing;
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].turnId, 'next');
+    assert.ok(h.events.some((e) => e.turnId === 'throws' && e.payload.failurePhase === 'pre_start'));
+    await start('after-success');
+    assert.equal(h.calls.length, 1);
+    h.gates.get('next')();
+    await until(() => h.calls.length === 2);
+    assert.equal(h.calls[1].turnId, 'after-success');
+  });
+
+  test(`${adapterType}: stale cancellation holds the slot until the runner actually settles`, async (t) => {
+    const first = Promise.withResolvers();
+    t.after(() => first.resolve({ text: '' }));
+    const started = [];
+    const h = harness(t, adapterType, { maxConcurrentTurns: 1, staleTurnIdleMs: 100, staleTurnCancelGraceMs: 0,
+      runner: { runTurn: ({ turnId }) => {
+        started.push(turnId);
+        return turnId === 'a' ? first.promise : { text: 'done' };
+      } } });
+    const active = h.start('a');
+    await until(() => started.length === 1);
+    await h.start('b', '', {}, undefined, 'other');
+    assert.deepEqual(h.bridge.reapStaleTurns(Date.now() + 200), ['a']);
+    assert.deepEqual(started, ['a']);
+    first.resolve({ text: '' });
+    await active;
+    await until(() => started.length === 2);
+    assert.deepEqual(started, ['a', 'b']);
+  });
+
+  test(`${adapterType}: stalled workspace discovery cannot hold a slot indefinitely`, async (t) => {
+    const discovery = Promise.withResolvers();
+    t.after(() => discovery.resolve([]));
+    let probing = false;
+    const h = harness(t, adapterType, { maxConcurrentTurns: 1, heartbeatCollectTimeoutMs: 100,
+      getWorkspaceTree: () => {
+        probing = true;
+        return discovery.promise;
+      } });
+    const preparing = h.start('discovery', '', { workspacePath: path.join(os.tmpdir(), 'unapproved-workspace') });
+    await until(() => probing);
+    await h.start('next', '', {}, undefined, 'other');
+    assert.equal(h.calls.length, 0);
+    await preparing;
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].turnId, 'next');
+    assert.ok(h.warnings.some((message) => message.includes('workspace discovery timed out')));
+    assert.ok(h.events.some((event) => event.turnId === 'discovery' && event.type === 'turn.error'));
+  });
+
   test(`${adapterType}: distinct participants run concurrently and sync/shutdown preserve room identity`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'host');
@@ -125,12 +211,18 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   }
 
   test(`${adapterType}: cancel and native/fallback steer never affect a sibling participant`, async (t) => {
-    const h = harness(t, adapterType);
+    const h = harness(t, adapterType, { maxConcurrentTurns: 2, maxQueuedTurns: 2 });
     h.start('a', 'a');
     h.start('b', 'b');
     await until(() => h.calls.length === 2);
     await h.start('a-queued', 'a');
     await h.start('b-queued', 'b');
+    const steer = h.bridge.runner.steer;
+    h.bridge.runner.steer = async () => false;
+    await h.start('overflow-steer', 'a', { deliveryMode: 'steer' });
+    assert.equal(h.calls[0].signal.aborted, false);
+    assert.ok(h.events.some((e) => e.turnId === 'overflow-steer' && e.payload.code === 'HOST_CAPACITY_EXCEEDED'));
+    h.bridge.runner.steer = steer;
     await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: 'room', turnId: 'b-queued' });
     assert.equal(h.bridge.sessionQueues.get('room#p:a').length, 1);
     assert.equal(h.bridge.sessionQueues.has('room#p:b'), false);

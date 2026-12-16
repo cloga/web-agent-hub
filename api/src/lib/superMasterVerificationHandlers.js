@@ -444,6 +444,7 @@ function createSuperMasterVerificationHandlers({
         agentNode: node, member, projectRepo });
       return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
         ? [{
+          ...host,
           ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
           matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
           matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
@@ -1635,14 +1636,10 @@ function createSuperMasterVerificationHandlers({
     }
     let mergeDispatch = null;
     if (verifyResult.applied && verifyResult.unifiedMergeEligible && verifyResult.effectiveVerdict === 'verified') {
-      const { hostMap, nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
-      const accessibleHosts = Array.from(hostMap.values())
-        .filter((h) => canMemberAccessAgentNode(actor.member, h.hostId, currentNodes.get(h.hostId) || null))
-        .map((h) => mergeAgentWithHeartbeat(currentNodes.get(h.hostId) || null, h, Date.now(), actor.member));
       mergeDispatch = await dispatchHostPrMerge({
         store,
         workOrder: updatedWo,
-        hosts: accessibleHosts,
+        member: actor.member,
         sendToUser,
       });
       if (mergeDispatch?.workOrder) updatedWo = mergeDispatch.workOrder;
@@ -1768,6 +1765,7 @@ function createSuperMasterVerificationHandlers({
       hostId: hostAuth.hostId,
       body,
       send: sendToGroup,
+      sendToUser,
     });
     return {
       status: result.status || (result.ok ? 200 : 400),

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { SOURCE_REPO, PRODUCTION_ORIGIN, configuredOrigin, sha, version } = require('./postMergeDeployEvidence');
 const { isReadOnlyWorkOrder, VERIFICATION_STRATEGIES } = require('./workOrders');
+const { recordAnomaly } = require('./anomalyInbox');
 
 const EXPECTED_STRATEGY = VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE;
 const keyOf = (release) => `!post-deploy-canary:${release.sha}`;
@@ -56,6 +57,11 @@ async function observePostDeployCanary({ store, order, targetHosts, release = ge
       memberId: order.createdBy.memberId, roomId: order.roomId, workOrderId: order.workOrderId,
       expectedStrategy: EXPECTED_STRATEGY, actualStrategy, fallbackReason: order.verificationFallbackReason || null, hosts,
     })) return;
+    if (status === 'failed') await recordAnomaly(store, {
+      category: 'silent_degradation', severity: 'warning', source: 'post_deploy_canary',
+      message: 'POST_DEPLOY_CANARY_MISMATCH', signalKey: release.sha, sample: { releaseSha: release.sha },
+      memberId: order.createdBy.memberId, sessionId: order.roomId, workOrderId: order.workOrderId,
+    });
   }
   observedReleaseByStore.set(store, release.sha);
 }

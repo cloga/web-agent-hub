@@ -208,7 +208,7 @@ test('host_restart + original host offline past grace window deterministically r
       capturedReassign = payload;
       const reservation = await reserveWorkOrderContinuation(store, payload.source,
         `${HOST_RESTART_CONTINUATION}:${payload.dispatchKey}`, { roomId: 'sm_parent', workOrderId: 'wo_2' });
-      assert.ok(reservation);
+      assert.equal(reservation.ok, true);
       const replacement = await store.createWorkOrder('sm_parent', {
         workOrderId: 'wo_2',
         status: 'running',

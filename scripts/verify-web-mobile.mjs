@@ -618,6 +618,38 @@ if (!staticOnly) {
         assert.equal(interaction.starClear, true, `${label}: the star must not cover the title or existing actions.`);
       }
     }
+    for (const { label: rowLabel, state, count, star, mobile, idle, hover, focus } of layout.actionRows) {
+      const transparent = 'rgba(0, 0, 0, 0)';
+      const selected = state === 'current' || state === 'wrapper-active';
+      for (const [interaction, row] of Object.entries({ idle, hover, focus })) {
+        const context = `${rowLabel} ${interaction}`;
+        assert.equal(row.count, count, `${context}: exercise the expected action count.`);
+        assert.equal(row.marked, selected, `${context}: keep the selection stripe only on selected rows.`);
+        if (selected) assert.notEqual(row.itemBackground, transparent, `${context}: selected rows must retain their tint.`);
+        assert.equal(row.hasStar, star, `${context}: measure the actual star layout.`);
+        assert.equal(row.actionsVisible, mobile || interaction !== 'idle', `${context}: action visibility.`);
+        if (mobile) {
+          assert.deepEqual([row.actionBackground, row.fadeBackground, row.actionImage, row.fadeImage],
+            [transparent, transparent, 'none', 'none'], `${context}: touch actions and fade must not paint a backdrop.`);
+          assert.ok(row.fitsButtons, `${context}: action group must fit its buttons.`);
+          assert.deepEqual([row.clearOfTitle, row.starClear, row.starAlignedWithActions], [true, true, true],
+            `${context}: actions and star must sit clear of the title and align with each other.`);
+          if (state === 'narrow') {
+            assert.ok(!row.singleRow && row.fallbackSpaced, `${context}: narrow fallback must have breathing room above and below.`);
+          } else {
+            assert.ok(row.singleRow && row.rowHeight >= 42 && row.rowHeight <= 44 && row.titleWidth >= 110,
+              `${context}: expected a centered ~42px row and >=110px title, measured ${row.rowHeight}px / ${row.titleWidth}px.`);
+          }
+        } else if (row.actionsVisible) {
+          assert.equal(row.rowBackground, transparent, `${context}: the wrapper must own the painted backdrop.`);
+          assert.notEqual(row.itemBackground, transparent, `${context}: expected a painted hover/focus surface.`);
+          assert.equal(row.actionBackground, row.itemBackground, `${context}: action backdrop must match the painted row.`);
+          assert.equal(row.actionImage, 'none', `${context}: no second backdrop layer over the row color.`);
+          assert.equal(row.fadeImage, `linear-gradient(to right, ${transparent}, ${row.itemBackground})`,
+            `${context}: the fade must end at the painted row color.`);
+        }
+      }
+    }
     for (const target of layout.actionTargets) {
       assert.ok(target.width >= (layout.touch ? 30 : 24) && target.height >= (layout.touch ? 32 : 24), `${label}: action target too small.`);
     }

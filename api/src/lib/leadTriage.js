@@ -273,6 +273,21 @@ const handbackAttempt = (order) => triageWakeOrdinal(order) || 1;
 const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersededBy || order.humanResolvedAt
   || order.archivedAt || order.cancelledAt || order.revokedAt || ['cancelled', 'archived', 'superseded'].includes(order.status)
   || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
+
+function isActiveLeadTriageRun(session, order, nowMs = Date.now()) {
+  // The child stores its triage run ID in the existing isolated-session binding field.
+  const leadTriageRunId = session.verificationRunId;
+  const startedAt = Date.parse(order?.lastTriagedAt);
+  const attempt = order ? triageWakeOrdinal(order) || 1 : 0;
+  return Boolean(order && leadTriageRunId && leadTriageRunId === session.sessionId
+    && leadTriageRunId === order.triageWakeSessionId && !session.archivedAt
+    && session.targetWorkOrderRoomId === order.roomId && session.targetWorkOrderId === order.workOrderId
+    && order.triageState === LEAD_TRIAGE && order.verificationStatus === LEAD_TRIAGE && !hasHandbackBoundary(order)
+    && !order.humanApprovedAt && startedAt <= nowMs && nowMs < startedAt + TRIAGE_DEADLINE_MS
+    && (order.triageDeliveredAttempt === attempt
+      || (order.triageWakeLeaseToken && Number(order.triageWakeLeaseUntil) > nowMs)));
+}
+
 const isIncompleteForHandback = (order) => order?.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasHandbackBoundary(order);
 function handbackDelivery(order) {
   return createHash('sha256').update(JSON.stringify([order.roomId, order.workOrderId, order.batchAttempt,
@@ -737,6 +752,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
         '',
         '<triage_instructions>',
         '内部自治排障：不通知用户，不降低授权或验收门禁。结合原工单目标与授权，在以下三条中选择一条：',
+        '仅当需要核查备选节点时调用一次 `get_global_directory`。它只返回绑定工单和本成员可访问的健康候选节点；只用 `get_task_status` 读取绑定工单，勿调用其他 Super Master 工具。遇 403 不重试，按下方协议回交。',
         '1. 若可在同一工单内修补，调用 `append_task`；成功启动后不调用其他分诊结论工具也不输出协议标记。',
         '2. 仅当 `projectRepo` 非空且需要改派至同仓库健康备选节点时：优先调用原生工具 `triage_reassign`（无该工具时仅回复 `[LEAD_TRIAGE_REASSIGN]`），由 Hub 核验 ACL、仓库与权限后自动选点。',
         '3. 若命中子分诊受限边界（如无 `projectRepo`、无同仓健康备选节点、工具返回 403/范围受限、或需父主会话改写指令/重新编排）：立即输出独占一行的 `[LEAD_TRIAGE_HANDBACK]` 后紧接 JSON（含 `reason`、`boundary`、`checkedControlPlanes`、`evidence`、`suggestedAction`），或返回结构化 `{action:"handback", ...}` 立即回交父 Super Master 主会话，勿空耗轮次或仅回复自然语言。',
@@ -768,7 +784,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
   MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
-  isHostRestartInterruption, triageWakeOrdinal, handbackAttempt,
+  isHostRestartInterruption, triageWakeOrdinal, handbackAttempt, isActiveLeadTriageRun,
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, normalizeHandbackRecord, parseHandbackTriage,
   parseLeadTriageDecision, leadContinuationAuthorized,
   planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,

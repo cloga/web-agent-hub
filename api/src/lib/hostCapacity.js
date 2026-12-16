@@ -1,6 +1,59 @@
 'use strict';
 
 const HOST_ONLINE_TTL_MS = 90_000;
+const HOST_LOAD_TTL_MS = 60_000;
+const HOST_TELEMETRY_CLOCK_SKEW_MS = 5_000;
+const UNKNOWN_LOAD = Object.freeze({ cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' });
+
+function measuredQueue(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function opaqueMachineGroupId(value) {
+  return typeof value === 'string' && value.length === 35 && /^mg_[0-9a-f]{32}$/.test(value) ? value : null;
+}
+
+function measuredLoad(raw, sampledAtMs) {
+  if (!Number.isSafeInteger(sampledAtMs) || sampledAtMs <= 0) return null;
+  const bucket = (value) => Number.isInteger(value) && value >= 0 && value <= 100 && value % 10 === 0
+    ? value : 'unknown';
+  const cpuPct = bucket(raw?.cpuPct);
+  const memoryPct = bucket(raw?.memoryPct);
+  return cpuPct === 'unknown' && memoryPct === 'unknown' ? null : { cpuPct, memoryPct, sampledAtMs };
+}
+
+function normalizeHostHeartbeatTelemetry(body, receivedAtMs) {
+  const { ageMs, freshness } = body.loadSummary || {};
+  return {
+    machineGroupId: opaqueMachineGroupId(body.machineGroupId),
+    loadSummary: freshness === 'fresh' && Number.isSafeInteger(ageMs) && ageMs >= 0 && ageMs <= HOST_LOAD_TTL_MS
+      ? measuredLoad(body.loadSummary, receivedAtMs - ageMs) : null,
+  };
+}
+
+function normalizeStoredHostTelemetry(host) {
+  return {
+    ...(Object.hasOwn(host, 'machineGroupId') ? { machineGroupId: opaqueMachineGroupId(host.machineGroupId) } : {}),
+    ...(Object.hasOwn(host, 'loadSummary') ? { loadSummary: measuredLoad(host.loadSummary, host.loadSummary?.sampledAtMs) } : {}),
+  };
+}
+
+function projectHostTelemetry(heartbeat, nowMs) {
+  const lastSeenAtMs = Date.parse(heartbeat?.lastSeenAt);
+  const heartbeatAgeMs = nowMs - lastSeenAtMs;
+  const freshHeartbeat = heartbeatAgeMs >= -HOST_TELEMETRY_CLOCK_SKEW_MS && heartbeatAgeMs <= HOST_ONLINE_TTL_MS;
+  const machineGroupId = opaqueMachineGroupId(heartbeat?.machineGroupId);
+  const measured = freshHeartbeat && measuredLoad(heartbeat.loadSummary, heartbeat.loadSummary?.sampledAtMs);
+  // Never make a sample younger than it was when the writer stored the heartbeat.
+  const sampleAgeMs = measured ? Math.max(nowMs, lastSeenAtMs) - measured.sampledAtMs : Infinity;
+  return {
+    queuedTurnsCount: freshHeartbeat ? measuredQueue(heartbeat.queuedTurnsCount) : null,
+    ...(machineGroupId ? { machineGroupId } : {}),
+    loadSummary: sampleAgeMs >= 0 && sampleAgeMs <= HOST_LOAD_TTL_MS
+      ? { cpuPct: measured.cpuPct, memoryPct: measured.memoryPct, freshness: 'fresh' }
+      : UNKNOWN_LOAD,
+  };
+}
 
 function isHostOnline(host, nowMs = Date.now()) {
   if (!host?.lastSeenAt) return false;
@@ -28,7 +81,7 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
   return {
     activeTurnsCount,
     ...(typeof draining === 'boolean' ? { draining } : {}),
-    ...(host.queuedTurnsCount !== undefined ? { queuedTurnsCount: count(host.queuedTurnsCount) } : {}),
+    ...(host.queuedTurnsCount !== undefined ? { queuedTurnsCount: measuredQueue(host.queuedTurnsCount) } : {}),
     busy,
   };
 }
@@ -46,4 +99,52 @@ function compareHostCapacity(a, b) {
   return (left.activeTurnsCount ?? Number(left.busy)) - (right.activeTurnsCount ?? Number(right.busy));
 }
 
-module.exports = { HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy };
+function hasRepoWriteToolchains(host, { requireVerified = false } = {}) {
+  const tools = host.controlPlane?.toolchains;
+  // Old heartbeats can omit these probes; explicit probe failures still fail closed.
+  return [tools?.node, tools?.git].every((tool) => (tool === undefined && !requireVerified)
+    || (typeof tool === 'string' && /^\d{1,3}\.\d{1,3}$/.test(tool)));
+}
+
+function createHostLoadComparator(hosts, nowMs = Date.now()) {
+  const machines = new Map();
+  const nodes = new Map();
+  for (const host of hosts) {
+    const telemetry = host.loadSummary?.freshness === 'fresh' ? host : projectHostTelemetry(host, nowMs);
+    const groupKey = opaqueMachineGroupId(telemetry.machineGroupId) || host;
+    const machine = machines.get(groupKey) || { demand: 0, cpu: null, memory: null, unknownQueues: 0 };
+    const { activeTurnsCount, busy } = normalizeHostCapacity(host);
+    const queue = measuredQueue(telemetry.queuedTurnsCount);
+    const demand = (activeTurnsCount || Number(busy)) + (queue ?? 1);
+    const load = telemetry.loadSummary;
+    // Work belongs to individual nodes; CPU and memory samples describe the same machine.
+    machine.demand += demand;
+    machine.unknownQueues += Number(queue === null);
+    if (typeof load.cpuPct === 'number') machine.cpu = Math.max(machine.cpu ?? 0, load.cpuPct);
+    if (typeof load.memoryPct === 'number') machine.memory = Math.max(machine.memory ?? 0, load.memoryPct);
+    machines.set(groupKey, machine);
+    nodes.set(host, { machine, demand, queue });
+  }
+  const pressure = ({ cpu, memory }) => Math.max(cpu ?? 50, memory ?? 50);
+  const missingMetrics = ({ cpu, memory }) => Number(cpu === null) + Number(memory === null);
+  return (a, b) => {
+    const left = nodes.get(a);
+    const right = nodes.get(b);
+    const leftPressure = pressure(left.machine);
+    const rightPressure = pressure(right.machine);
+    return Number(leftPressure >= 90) - Number(rightPressure >= 90)
+      || left.machine.demand - right.machine.demand
+      || leftPressure - rightPressure
+      || missingMetrics(left.machine) - missingMetrics(right.machine)
+      || left.machine.unknownQueues - right.machine.unknownQueues
+      || left.demand - right.demand
+      || Number(left.queue === null) - Number(right.queue === null)
+      || compareHostCapacity(a, b);
+  };
+}
+
+module.exports = {
+  HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
+  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
+  hasRepoWriteToolchains,
+};

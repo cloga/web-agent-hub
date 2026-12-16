@@ -4,6 +4,7 @@ const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { isExemptFileChange } = require('./liveE2e');
 
 const MAX_EVIDENCE_PRS = 4;
+const ISSUE_PATROL_LABELS = Object.freeze(['p0', 'delivery-tracked']);
 const DEPLOYMENT_LIMIT = 4;
 const MAX_SNAPSHOT_PRS = 30;
 const MAX_SNAPSHOT_CHECKED_PRS = 15;
@@ -65,7 +66,7 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env } = {}) {
+function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env, fetchImpl } = {}) {
   const repo = normalizeRepo(rawRepo);
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const prefix = `${API}/${repo}`;
@@ -73,7 +74,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
   const repoReadToken = () => premergeReadTokenForRepo(repo, env);
   async function read(path, accessToken = '', requestSignal = signal) {
     try {
-      const response = await fetch(`${prefix}${path}`, {
+      const response = await (fetchImpl || globalThis.fetch)(`${prefix}${path}`, {
         method: 'GET', redirect: 'manual', signal: requestSignal,
         headers: {
           Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
@@ -108,17 +109,57 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     return { value, url };
   }
 
+  const labelNames = (value) => (Array.isArray(value.labels) ? value.labels : [])
+    .map((label) => typeof label === 'string' ? label : label?.name)
+    .map((name) => typeof name === 'string' ? name.trim().toLowerCase() : '');
+  const readableLabels = (value) => Array.isArray(value.labels) && labelNames(value).every(Boolean);
+
+  function projectIssue(issue, value, url) {
+    const priorities = new Set(labelNames(value).filter((name) => /^p[0-3]$/.test(name)));
+    return {
+      ...issue, url,
+      state: ['open', 'closed'].includes(value.state) ? value.state : 'unknown',
+      priority: { status: priorities.size === 1 ? [...priorities][0].toUpperCase() : 'unknown', source: 'github_issue_labels', url },
+    };
+  }
+
   async function getIssue(issue) {
     const { value, url, unavailable } = await getIssueRecord(issue.number);
     if (!value) return unavailable ? { unavailable: true } : { missing: true };
-    const priorities = new Set((Array.isArray(value.labels) ? value.labels : [])
-      .map((label) => typeof label?.name === 'string' ? label.name.trim().toUpperCase() : '')
-      .filter((name) => /^P[0-3]$/.test(name)));
-    return { issue: {
-      ...issue, url,
-      state: ['open', 'closed'].includes(value.state) ? value.state : 'unknown',
-      priority: { status: priorities.size === 1 ? [...priorities][0] : 'unknown', source: 'github_issue_labels', url },
-    } };
+    return { issue: projectIssue(issue, value, url) };
+  }
+
+  function patrolIssue(value, issue, url) {
+    const projected = projectIssue(issue, value, url);
+    const labels = labelNames(value);
+    return { ...projected, tracked: labels.includes('delivery-tracked') || projected.priority.status === 'P0',
+      ambiguousPriority: labels.includes('p0') && projected.priority.status === 'unknown' };
+  }
+
+  async function readPatrolIssue(number) {
+    const ref = parseIssueRef(`${repo}#${number}`);
+    const { value, url } = await getIssueRecord(number);
+    return ref && value && readableLabels(value) && ['open', 'closed'].includes(value.state)
+      ? patrolIssue(value, ref, url) : null;
+  }
+
+  async function listPatrolIssues(label, page) {
+    if (!ISSUE_PATROL_LABELS.includes(label) || !Number.isSafeInteger(page) || page < 1) {
+      throw new TypeError('Expected a patrol label and positive page.');
+    }
+    const pageSize = 10;
+    const result = await read(`/issues?state=open&labels=${label}&sort=created&direction=asc&per_page=${pageSize}&page=${page}`);
+    if (!Array.isArray(result.value) || result.value.length > pageSize) return null;
+    const issues = [];
+    for (const value of result.value) {
+      if (value && Object.hasOwn(value, 'pull_request')) continue;
+      const ref = Number.isSafeInteger(value?.number) && parseIssueRef(`${repo}#${value.number}`);
+      const url = ref && `${web}/issues/${ref.number}`;
+      if (!ref || value.state !== 'open' || !matchesUrl(value.html_url, url)
+        || !readableLabels(value) || !labelNames(value).includes(label)) return null;
+      issues.push(patrolIssue(value, ref, url));
+    }
+    return { issues, nextPage: result.hasNext ? page + 1 : 1 };
   }
 
   async function getPullRequest(number, accessToken = '') {
@@ -556,7 +597,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
   async function pullRequestEvidence(number) {
     const { value, url } = await getPullRequest(number);
     if (!value) return unknownPullRequest(number);
-    const merged = value.merged === true && commitSha(value.merge_commit_sha) && date(value.merged_at);
+    const merged = value.state === 'closed' && value.merged === true && hasCompleteMergeReceipt(value);
     const merge = {
       status: merged ? 'merged' : value.merged === false ? 'not_merged' : 'unknown',
       source: 'github_pull_request', url,
@@ -566,8 +607,8 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     return { number, url, ci, merge, deployments: deploy };
   }
 
-  return { getIssue, getPullRequest, readPullRequestState, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
+  return { getIssue, readPatrolIssue, listPatrolIssues, getPullRequest, readPullRequestState, readPullRequestBase, readMergeBase, checkCommitAncestry, readMergeReceipt,
     listPullRequests, pullRequestEvidence, verifyPremerge, verifyOperation, checkBaseDriftZeroOverlap, verifyBranchUpdate };
 }
 
-module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };
+module.exports = { parseIssueRef, createGitHubIssueReader, unknownPullRequest, ISSUE_PATROL_LABELS, MAX_EVIDENCE_PRS, PREMERGE_REQUIRED_CHECKS };

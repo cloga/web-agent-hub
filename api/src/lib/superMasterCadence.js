@@ -7,11 +7,18 @@ const { sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
 const { summarizeReasoningTelemetry, compactReasoningTelemetryForDreaming } = require('./superMasterReasoning');
+const { recordAnomaly } = require('./anomalyInbox');
+const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
 const LEASE_MS = 5 * 60000;
 const MAX_ACTIONS = 3;
+const MAX_ATTEMPTS = 2;
 const MAX_RECORDS = 8;
 const MAX_STATE_BYTES = 28000;
+const ACTION_ABANDONED = 'CADENCE_ACTION_ABANDONED';
+const actionTaskId = (record) => record.taskId || (record.finding?.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive');
+const actionAttempts = (record) => record.attempts || 1;
+const actionLeaseActive = (record, nowMs) => Date.parse(record.leaseUntil) > nowMs;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 40);
 const READONLY_BOUNDARY = 'READONLY L1. No external communications, mail or Teams. '
   + 'Do not modify files, profiles, configuration, skills, credentials or permissions; do not install, authenticate, restart or upgrade. '
@@ -59,6 +66,7 @@ function publicState(session) {
         readonly: def.taskId === 'weekly_dreaming', lastSuccessAt: task.lastSuccessAt || null,
         nextDueAt: task.lastSuccessAt
           ? new Date(Date.parse(task.lastSuccessAt) + def.intervalMs).toISOString() : null,
+        lastFailureAt: task.lastFailureAt || null, lastFailureCode: task.lastFailureCode || null,
       };
     }),
   };
@@ -102,6 +110,9 @@ async function claimTask(store, ownerSession, def, nowMs) {
     }
     task.claimToken = token;
     task.leaseUntil = new Date(nowMs + LEASE_MS).toISOString();
+    for (const [id, record] of Object.entries(state.actions)) {
+      if (record.doneAt && Date.parse(record.doneAt) <= nowMs - DAY_MS) delete state.actions[id];
+    }
     return { patch: patchFor(state), result: token };
   });
   if (!session) throw new Error('Cadence owner disappeared during task claim.');
@@ -113,6 +124,9 @@ async function completeTask(store, ownerSession, def, token, result, nowMs) {
     const state = stateOf(latest);
     const task = state.tasks[def.taskId];
     if (task.claimToken !== token) return { abort: true, result: false };
+    if (Object.values(state.actions).some((record) => !record.doneAt && actionTaskId(record) === def.taskId)) {
+      throw new Error('Cadence still has unresolved durable actions; task completion is deferred.');
+    }
     delete task.claimToken;
     delete task.leaseUntil;
     task.lastSuccessAt = new Date(nowMs).toISOString();
@@ -121,6 +135,19 @@ async function completeTask(store, ownerSession, def, token, result, nowMs) {
   });
   if (!updated.session) throw new Error('Cadence owner disappeared during task completion.');
   return updated.result;
+}
+
+function markFailure(task, code, nowMs) {
+  task.lastFailureAt = new Date(nowMs).toISOString();
+  task.lastFailureCode = code;
+}
+
+function reportTaskFailure(store, ownerSession, def, code) {
+  return recordAnomaly(store, {
+    category: 'cadence_failure', source: 'super_master_cadence',
+    severity: code === ACTION_ABANDONED ? 'warning' : 'error', message: `${code}: ${def.taskId}`,
+    memberId: ownerSession.memberId, sessionId: ownerSession.sessionId,
+  });
 }
 
 function routeReadonly(scope, project = '') {
@@ -192,8 +219,8 @@ function readonlyBody(scope, finding, dreaming = false, reasoningTelemetry = nul
   };
 }
 
-async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs) {
-  const key = hash(def.taskId === 'weekly_dreaming'
+async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs, pendingKey) {
+  const key = pendingKey ?? hash(def.taskId === 'weekly_dreaming'
     ? ['dreaming', ownerSession.sessionId] : [finding.targetHostId, finding.defect]);
   const token = randomUUID();
   const result = await store.mutateSession(ownerSession.sessionId, (latest) => {
@@ -201,14 +228,10 @@ async function reserveAction(store, ownerSession, def, taskToken, finding, body,
     if (state.tasks[def.taskId].claimToken !== taskToken || state.tasks[def.taskId].enabled === false) {
       return { abort: true, result: null };
     }
-    for (const [id, record] of Object.entries(state.actions)) {
-      if (record.doneAt && Date.parse(record.doneAt) <= nowMs - DAY_MS) delete state.actions[id];
-    }
     const old = state.actions[key];
-    if ((old?.doneAt && Date.parse(old.doneAt) > nowMs - DAY_MS)
-      || (old?.leaseUntil && Date.parse(old.leaseUntil) > nowMs)) return { abort: true, result: null };
+    if (old?.doneAt || (old && actionLeaseActive(old, nowMs)) || (pendingKey && !old)) return { abort: true, result: null };
     if (!old && Object.keys(state.actions).length >= MAX_RECORDS) {
-      throw new Error('Cadence action capacity reached; unresolved reservations cannot be discarded.');
+      return { abort: true, result: { capacityDeferred: true } };
     }
     const record = old || {
       dispatchKey: `sm_auto_${hash([ownerSession.sessionId, key, token])}`,
@@ -217,6 +240,7 @@ async function reserveAction(store, ownerSession, def, taskToken, finding, body,
     };
     record.token = token;
     record.leaseUntil = new Date(nowMs + LEASE_MS).toISOString();
+    record.attempts = old ? actionAttempts(old) + 1 : 1;
     if (record.body) record.body.dispatchKey = record.dispatchKey;
     state.actions[key] = record;
     return { patch: patchFor(state), result: { key, record } };
@@ -225,30 +249,37 @@ async function reserveAction(store, ownerSession, def, taskToken, finding, body,
   return result.result;
 }
 
-async function finishAction(store, ownerSession, reservation, nowMs) {
+function settleAction(state, key, record, nowMs, abandoned) {
+  state.actions[key] = {
+    dispatchKey: record.dispatchKey, dedupeKey: record.finding?.dedupeKey,
+    doneAt: new Date(nowMs).toISOString(), ...(abandoned ? { abandoned: true } : {}),
+  };
+}
+
+async function finishAction(store, ownerSession, def, taskToken, reservation, nowMs, abandoned = false) {
   const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
     const state = stateOf(latest);
     const record = state.actions[reservation.key];
-    if (record?.token !== reservation.record.token) return { abort: true, result: false };
-    state.actions[reservation.key] = {
-      dispatchKey: record.dispatchKey, dedupeKey: record.finding.dedupeKey,
-      doneAt: new Date(nowMs).toISOString(),
-    };
+    const task = state.tasks[def.taskId];
+    if (!record || record.doneAt || task.claimToken !== taskToken || record.token !== reservation.record.token
+      || record.dispatchKey !== reservation.record.dispatchKey) return { abort: true, result: false };
+    settleAction(state, reservation.key, record, nowMs, abandoned);
+    if (abandoned) markFailure(task, ACTION_ABANDONED, nowMs);
     return { patch: patchFor(state), result: true };
   });
   if (!session || !result) throw new Error('Cadence action completion lost its persistent CAS fence.');
 }
 
-async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry = null }) {
-  const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile', 'triage_handback_wake'].includes(finding.repairOperation);
-  const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming', reasoningTelemetry);
-  const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs);
-  if (!reservation) return null;
-  const planned = reservation.record;
+const repairTarget = (scope, finding) => scope.orders.find(({ order, session }) => session.sessionId === finding?.roomId
+  && order.workOrderId === finding.workOrderId);
+const hasPinnedRoute = (scope, body) => Boolean(body.projectRepo?.repo) && hasReadonlyRoute(
+  { hosts: scope.hosts.filter((host) => host.hostId === body.targetHostId) }, body.projectRepo?.repo,
+);
+
+async function runReservedAction({ store, ownerSession, member, scope, planned, dispatch, repair }) {
   if (planned.body) {
     if (typeof dispatch !== 'function') throw new Error('A gated dispatch callback is required for readonly cadence orders.');
-    const pinned = scope.hosts.find((h) => h.hostId === planned.body.targetHostId);
-    if (!pinned || routeReadonly({ hosts: [pinned] }, planned.body.projectRepo.repo).hostId !== pinned.hostId) {
+    if (!hasPinnedRoute(scope, planned.body)) {
       throw new Error('The durable readonly dispatch route is no longer healthy or authorized.');
     }
     const response = await dispatch({ store, ownerSession, member, body: planned.body });
@@ -262,8 +293,7 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
     }
   } else {
     if (typeof repair !== 'function') throw new Error('An idempotent backend repair callback is required for safe recovery.');
-    const current = scope.orders.find(({ order, session }) => session.sessionId === planned.finding.roomId
-      && order.workOrderId === planned.finding.workOrderId);
+    const current = repairTarget(scope, planned.finding);
     if (!current) throw new Error('The durable repair reference is no longer in the authorized work-order scope.');
     const response = await repair({
       finding: { ...planned.finding, dispatchKey: planned.dispatchKey },
@@ -277,8 +307,103 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
       throw new Error('Backend repair was blocked or did not confirm a durable repair/replacement.');
     }
   }
-  await finishAction(store, ownerSession, reservation, nowMs);
+}
+
+async function executeAction({ store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair,
+  reasoningTelemetry = null, pendingKey }) {
+  roomSweepSignal()?.throwIfAborted();
+  const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile', 'triage_handback_wake'].includes(finding.repairOperation);
+  const body = isRepair ? null : () => readonlyBody(scope, finding, def.taskId === 'weekly_dreaming', reasoningTelemetry);
+  const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs, pendingKey);
+  if (!reservation) return null;
+  if (reservation.capacityDeferred) return 'capacityDeferred';
+  const planned = reservation.record;
+  try {
+    await runReservedAction({ store, ownerSession, member, scope, planned, dispatch, repair });
+  } catch (error) {
+    roomSweepSignal()?.throwIfAborted();
+    if (actionAttempts(planned) < MAX_ATTEMPTS) throw error;
+    await finishAction(store, ownerSession, def, token, reservation, nowMs, true);
+    await reportTaskFailure(store, ownerSession, def, ACTION_ABANDONED);
+    return 'abandoned';
+  }
+  await finishAction(store, ownerSession, def, token, reservation, nowMs);
   return planned.body ? 'dispatched' : 'repaired';
+}
+
+async function collectPendingActions({ store, ownerSession, def, token, nowMs, scope }) {
+  const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const task = state.tasks[def.taskId];
+    if (task.claimToken !== token) return { abort: true };
+    const pending = [];
+    let abandoned = false;
+    for (const [key, record] of Object.entries(state.actions)) {
+      if (record.doneAt || actionTaskId(record) !== def.taskId || actionLeaseActive(record, nowMs)) continue;
+      const inScope = record.finding && (record.body ? hasPinnedRoute(scope, record.body) : repairTarget(scope, record.finding));
+      if (!inScope || actionAttempts(record) >= MAX_ATTEMPTS) {
+        settleAction(state, key, record, nowMs, true);
+        abandoned = true;
+      } else {
+        pending.push({ finding: record.finding, pendingKey: key });
+      }
+    }
+    if (abandoned) markFailure(task, ACTION_ABANDONED, nowMs);
+    const result = { pending, abandoned };
+    return abandoned ? { patch: patchFor(state), result } : { abort: true, result };
+  });
+  if (!session || !result) throw new Error('Cadence action reconciliation lost its persistent CAS fence.');
+  if (result.abandoned) await reportTaskFailure(store, ownerSession, def, ACTION_ABANDONED);
+  return result.pending;
+}
+
+async function runClaimedTask({ store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome }) {
+  const daily = def.taskId === 'daily_proactive';
+  const pending = await collectPendingActions({ store, ownerSession, def, token, nowMs, scope });
+  const deferredUnroutable = [];
+  const fresh = daily ? scan.findings.filter((f) => {
+    if (f.recentlyDispatched || !(f.autoFixable || f.investigation)) return false;
+    if (!f.autoFixable && !hasReadonlyRoute(scope, f.projectRepo)) {
+      deferredUnroutable.push({ targetHostId: f.targetHostId, defect: f.defect, projectRepo: f.projectRepo || '' });
+      return false;
+    }
+    return true;
+  }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable)
+    || Number(Boolean(b.investigation)) - Number(Boolean(a.investigation)) || a.dedupeKey.localeCompare(b.dedupeKey))
+    : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
+  const candidates = [...pending, ...fresh.map((finding) => ({ finding }))];
+  let reasoningTelemetry = null;
+  if (!daily) {
+    try {
+      const recentMessages = typeof store.listMessagePage === 'function'
+        ? ((await store.listMessagePage(ownerSession.sessionId, { limit: 100 }))?.messages || [])
+        : (typeof store.listMessages === 'function' ? await store.listMessages(ownerSession.sessionId, 100) : []);
+      reasoningTelemetry = compactReasoningTelemetryForDreaming(summarizeReasoningTelemetry(recentMessages));
+    } catch {
+      reasoningTelemetry = null;
+    }
+  }
+  let actions = 0;
+  let attempts = 0;
+  let capacityDeferred = 0;
+  for (const { finding, pendingKey } of candidates) {
+    if (attempts >= (daily ? MAX_ACTIONS : 1)) break;
+    const action = await executeAction({
+      store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry, pendingKey,
+    });
+    if (action === 'capacityDeferred') { capacityDeferred++; continue; }
+    if (action) attempts++;
+    if (action === 'dispatched' || action === 'repaired') { outcome[action]++; actions++; }
+  }
+  if (!daily && !actions) throw new Error('Weekly Dreaming did not dispatch a durable readonly work order.');
+  roomSweepSignal()?.throwIfAborted();
+  const result = {
+    generatedAt: scan.generatedAt, findings: scan.findings.slice(0, 8),
+    totalFindings: scan.findings.length, truncated: scan.findings.length > 8, actions,
+    ...(capacityDeferred ? { capacityDeferred } : {}),
+    ...(deferredUnroutable.length ? { deferredUnroutable: deferredUnroutable.slice(0, 8) } : {}),
+  };
+  if (await completeTask(store, ownerSession, def, token, result, nowMs)) outcome.completed++;
 }
 
 async function runSuperMasterCadence({
@@ -298,59 +423,29 @@ async function runSuperMasterCadence({
         && !s.hidden && !['super_master_verifier', 'super_master_lead_triage'].includes(s.sessionRole) && s.hostId === triggerHostId))) continue;
     const ownerSession = await authoritativeSession(store, member, sessions);
     if (!ownerSession) continue;
+    let scope;
+    let scan;
     for (const def of DEFINITIONS) {
+      roomSweepSignal()?.throwIfAborted();
       const token = await claimTask(store, ownerSession, def, nowMs);
       if (!token) continue;
-      const scope = await loadProactiveScope(store, member, nowMs, sessions);
-      const scan = await scanSuperMasterProactive({ store, member, nowMs, scope });
-      const daily = def.taskId === 'daily_proactive';
-      const current = await store.getSession(ownerSession.sessionId);
-      if (!current) throw new Error('Cadence owner disappeared during action reconciliation.');
-      const pending = Object.values(stateOf(current).actions).filter((record) => !record.doneAt
-        && (record.taskId || (record.finding.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId)
-        .map((record) => record.finding);
-      const deferredUnroutable = [];
-      const fresh = daily ? scan.findings.filter((f) => {
-        if (f.recentlyDispatched || !(f.autoFixable || f.investigation)) return false;
-        if (!f.autoFixable && !hasReadonlyRoute(scope, f.projectRepo)) {
-          deferredUnroutable.push({ targetHostId: f.targetHostId, defect: f.defect, projectRepo: f.projectRepo || '' });
-          return false;
-        }
-        return true;
-      }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable)
-        || Number(Boolean(b.investigation)) - Number(Boolean(a.investigation)) || a.dedupeKey.localeCompare(b.dedupeKey))
-        : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
-      const candidates = [...pending, ...fresh];
-      let reasoningTelemetry = null;
-      if (!daily) {
-        try {
-          const recentMessages = typeof store.listMessagePage === 'function'
-            ? ((await store.listMessagePage(ownerSession.sessionId, { limit: 100 }))?.messages || [])
-            : (typeof store.listMessages === 'function' ? await store.listMessages(ownerSession.sessionId, 100) : []);
-          reasoningTelemetry = compactReasoningTelemetryForDreaming(summarizeReasoningTelemetry(recentMessages));
-        } catch {
-          reasoningTelemetry = null;
-        }
+      try {
+        scope ||= await loadProactiveScope(store, member, nowMs, sessions);
+        scan ||= await scanSuperMasterProactive({ store, member, nowMs, scope });
+        await runClaimedTask({ store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome });
+      } catch (error) {
+        await withRoomSweepCleanup(() => Promise.all([
+          reportTaskFailure(store, ownerSession, def, 'CADENCE_FAILED'),
+          store.mutateSession(ownerSession.sessionId, (latest) => {
+            const state = stateOf(latest);
+            const task = state.tasks[def.taskId];
+            if (task.claimToken !== token) return { abort: true };
+            markFailure(task, 'CADENCE_FAILED', nowMs);
+            return { patch: patchFor(state) };
+          }),
+        ]), 250).catch(() => console.warn('[super-master] Could not persist cadence failure state.'));
+        throw error;
       }
-      let actions = 0;
-      for (const finding of candidates) {
-        if (actions >= (daily ? MAX_ACTIONS : 1)) break;
-        const action = await executeAction({
-          store, ownerSession, member, def, token, finding, scope, nowMs, dispatch, repair, reasoningTelemetry,
-        });
-        if (action) { outcome[action]++; actions++; }
-      }
-      const latest = await store.getSession(ownerSession.sessionId);
-      if (!latest || Object.values(stateOf(latest).actions).some((record) => !record.doneAt
-        && (record.taskId || (record.finding.defect === 'weekly_dreaming' ? 'weekly_dreaming' : 'daily_proactive')) === def.taskId)) {
-        throw new Error('Cadence still has unresolved durable actions; task completion is deferred.');
-      }
-      const result = {
-        generatedAt: scan.generatedAt, findings: scan.findings.slice(0, 8),
-        totalFindings: scan.findings.length, truncated: scan.findings.length > 8, actions,
-        ...(deferredUnroutable.length ? { deferredUnroutable: deferredUnroutable.slice(0, 8) } : {}),
-      };
-      if (await completeTask(store, ownerSession, def, token, result, nowMs)) outcome.completed++;
     }
   }
   return outcome;

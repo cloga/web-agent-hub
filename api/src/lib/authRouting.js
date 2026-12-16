@@ -19,9 +19,11 @@ async function githubRepoForSession(store, session, payload, host) {
   }
   const workspaceId = payload.workspaceId || session.workspaceId;
   const workspacePath = payload.workspacePath || session.workspacePath;
+  const superMaster = session.sessionRole === 'super_master' || (session.isSuperMaster && !session.sessionRole);
+  if (superMaster && !workspaceId && !workspacePath && !session.projectRepo) return null;
   const tree = Array.isArray(host?.workspaceTree) ? host.workspaceTree : [];
   const workspace = tree.find((ws) => (workspaceId && ws.workspaceId === workspaceId)
-    || (workspacePath && ws.path === workspacePath)) || (!workspaceId && !workspacePath ? tree[0] : null);
+    || (workspacePath && ws.path === workspacePath)) || (!superMaster && !workspaceId && !workspacePath ? tree[0] : null);
   let project = session.projectRepo;
   const parentId = session.workOrderRoomId || session.sourceSessionId;
   if (!project && parentId && parentId !== session.sessionId) {
