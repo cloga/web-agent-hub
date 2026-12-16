@@ -93,6 +93,32 @@ function needsFreshPageContext(session, receipt, active) {
       || receipt.failurePhase === 'pre_start' && active?.pageContextFree === false);
 }
 
+function sanitizeQueuedReplyTo(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.messageId !== 'string') return null;
+  const messageId = sanitizeId(raw.messageId);
+  if (!messageId) return null;
+  const role = ['user', 'assistant', 'system'].includes(raw.role) ? raw.role : '';
+  const senderName = typeof raw.senderName === 'string'
+    ? raw.senderName.slice(0, 400).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 80) : '';
+  const excerpt = [raw.excerpt, raw.preview, raw.snippet]
+    .filter((text) => typeof text === 'string')
+    .map((text) => text.slice(0, 4096)
+      .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, '')
+      .replace(/^[ \t]*(?:>[ \t]*)+/gm, '')
+      .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+[.)])[ \t]+/gm, '')
+      .replace(/!?\[([^\]\r\n]*)\]\([^\s)]*(?:\([^)]*\)[^\s)]*)?\)/g, '$1')
+      .replace(/<\/?[a-z][^<>]*>/gi, ' ')
+      .replace(/(`+|\*{1,3}|_{1,3}|~~)(\S(?:.*?\S)?)\1/g, '$2')
+      .replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim())
+    .find(Boolean) || '';
+  return {
+    messageId,
+    ...(role ? { role } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(excerpt ? { excerpt: excerpt.length > 200 ? `${excerpt.slice(0, 199).replace(/[\uD800-\uDBFF]$/, '')}…` : excerpt } : {}),
+  };
+}
+
 function buildRecoveredQueueItem(userMsg, {
   id,
   sessionId,
@@ -108,9 +134,10 @@ function buildRecoveredQueueItem(userMsg, {
     prompt = `${promptPrefix}${rawPrompt}`.slice(0, 8000);
   }
   const attachments = Array.isArray(userMsg.attachments) ? userMsg.attachments : [];
-  const replyTo = userMsg.replyToMeta && typeof userMsg.replyToMeta === 'object'
-    ? { messageId: userMsg.replyToMessageId || userMsg.replyToMeta.messageId || '', ...userMsg.replyToMeta }
-    : (userMsg.replyToMessageId ? { messageId: userMsg.replyToMessageId } : null);
+  const replyTo = sanitizeQueuedReplyTo({
+    ...userMsg.replyToMeta,
+    messageId: userMsg.replyToMessageId || userMsg.replyToMeta?.messageId,
+  });
   const model = String(userMsg.requestedModel || '').slice(0, 100);
   const executionMode = typeof userMsg.executionMode === 'string' && EXECUTION_MODES.includes(userMsg.executionMode)
     ? userMsg.executionMode : '';
@@ -390,7 +417,7 @@ function createQueueService({
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: body.replyTo || null, model: String(body.model || '').slice(0, 100),
+          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -1790,6 +1817,7 @@ function createQueueService({
 module.exports = {
   belongsToSuperMasterSteer,
   createQueueService,
+  sanitizeQueuedReplyTo,
   queueSnapshot,
   queuePressureSnapshot,
   liveEditLock,

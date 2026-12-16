@@ -45,6 +45,9 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
    protect young uploads, active reservations and durably referenced payloads.
 5. Broadcasts include full queue snapshots and revisions. Browser polling/load/
    reconnect reconcile authoritative state without overwriting an active editor.
+   Queued replies retain a plain-text excerpt of up to 200 UTF-16 code units.
+   Legacy replies can preview the source when it is loaded in the current timeline.
+   Carried items keep their excerpt, but do not fetch or quote another phase's transcript.
 6. Only existing send-authorized session members may mutate queues; queued sends
    revalidate the author's current membership and session ACL before dispatch.
    Verifier audit sessions reject queue writes and shared submission/recovery.

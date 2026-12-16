@@ -447,7 +447,7 @@ async function retireCheckpointWakes(store, hostId, pending) {
 
 function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
   if (!Array.isArray(items) || !items.length) return [];
-  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS } = require('./sessionQueue');
+  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, sanitizeQueuedReplyTo } = require('./sessionQueue');
   const safeTargetId = sanitizeId(targetSessionId);
   const nowIso = new Date().toISOString();
   const seenIds = new Set();
@@ -487,7 +487,7 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
       ...(safeTargetId ? { sessionId: safeTargetId } : {}),
       prompt,
       attachments,
-      replyTo: null,
+      replyTo: sanitizeQueuedReplyTo(raw.replyTo),
       model: String(raw.model || '').slice(0, 100),
       ...(pageContext ? { pageContext } : {}),
       ...(executionMode ? { executionMode } : {}),

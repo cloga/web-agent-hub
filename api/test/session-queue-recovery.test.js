@@ -111,7 +111,7 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
     content: 'original task',
     attachments,
     replyToMessageId: 'm_quote',
-    replyToMeta: { messageId: 'm_quote', senderName: 'Owner', preview: 'quoted' },
+    replyToMeta: { messageId: 'm_quote', senderName: 'Owner', snippet: 'quoted' },
     requestedModel: 'gpt-5',
     executionMode: 'autopilot',
     senderId: 'owner',
@@ -156,7 +156,7 @@ test('Tier 1 pre_start zeroSideEffect auto-retries up to 2 times at queue head, 
   assert.equal(after1.queuedTurns.length, 2);
   assert.equal(after1.queuedTurns[0].prompt, 'original task', 'must re-enqueue at index 0');
   assert.deepEqual(after1.queuedTurns[0].attachments, attachments);
-  assert.equal(after1.queuedTurns[0].replyTo.messageId, 'm_quote');
+  assert.deepEqual(after1.queuedTurns[0].replyTo, { messageId: 'm_quote', senderName: 'Owner', excerpt: 'quoted' });
   assert.equal(after1.queuedTurns[0].model, 'gpt-5');
   assert.equal(after1.queuedTurns[0].executionMode, 'autopilot');
   assert.equal(after1.queuedTurns[1].prompt, 'second task');
