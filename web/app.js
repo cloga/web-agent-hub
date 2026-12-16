@@ -2179,9 +2179,14 @@
   function sessionUpdatedTime(session) {
     return Date.parse(session?.updatedAt || session?.createdAt || '') || 0;
   }
+  function isWritableSuperMasterSession(session) {
+    return Boolean(session?.isSuperMaster && !session.archivedAt && !session.rolloverTargetId && !session.hidden
+      && !session.targetWorkOrderId && !session.workOrderId && !isRoomSession(session)
+      && (!session.sessionRole || session.sessionRole === 'super_master') && !isReadonlyWatchSession(session));
+  }
   function getCurrentSuperMasterSession() {
     return state.sessions
-      .filter((s) => s?.isSuperMaster && !s.archivedAt && s.kind !== 'room')
+      .filter(isWritableSuperMasterSession)
       .sort((a, b) => sessionUpdatedTime(b) - sessionUpdatedTime(a))[0] || null;
   }
   function isRoomSession(sess) { return Boolean(sess && sess.kind === 'room'); }
@@ -9732,6 +9737,7 @@
         copyText: (text) => copyRawText(text, { exact: true }),
         getMemberId: () => state.member && state.member.memberId,
         chatRetry: prepareSuperMasterDecisionRetry,
+        recheck: submitSuperMasterDecisionRecheck,
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         onBulkUpdate: (orders) => {
@@ -9769,19 +9775,65 @@
     }
   }
 
-  async function prepareSuperMasterDecisionRetry(order, prompt) {
-    const sessions = state.sessions.filter((session) => session.isSuperMaster && !session.targetWorkOrderId);
-    const target = sessions.find((session) => session.sessionId === (order.dispatchedBySuperMasterSessionId || order.roomId))
-      || sessions.find((session) => session.sessionId === state.activeSessionId) || sessions[0];
+  function getSuperMasterDecisionTarget(order) {
+    const sourceId = order.dispatchedBySuperMasterSessionId || order.roomId;
+    const source = state.sessions.find((session) => session.sessionId === sourceId);
+    if (isWritableSuperMasterSession(source)) return source;
+    const active = getActiveSession();
+    return isWritableSuperMasterSession(active) ? active : getCurrentSuperMasterSession();
+  }
+
+  async function selectSuperMasterDecisionChat(sessionId, failureTitle) {
+    closeSuperMasterLedgerModal({ restoreFocus: false });
+    try {
+      await selectSession(sessionId);
+    } catch (error) {
+      showTurnRailPreview(failureTitle, formatSyncNetworkError(error, '同步聊天失败，请重试。'), 4000, { tone: 'error' });
+    }
+  }
+
+  async function submitSuperMasterDecisionRecheck(order, prompt) {
+    const target = getSuperMasterDecisionTarget(order);
     if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
-    await selectSession(target.sessionId);
-    if (state.activeSessionId !== target.sessionId) throw new Error('切换 Super Master 失败，请重试。');
-    const existing = els.promptInput.value.trim();
-    els.promptInput.value = existing ? `${existing}\n\n${prompt}` : prompt;
+    const { sessionId } = target;
+    // Let the durable queue drain immediately when idle, without relying on the browser's busy state.
+    const snapshot = await serverQueue.append(sessionId, {
+      prompt, deliveryMode: 'queue',
+      executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
+    }, async (payload) => {
+      const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
+        method: 'POST', body: JSON.stringify(payload),
+      });
+      if (result?.queued !== true || !QueueManager.isQueueSnapshot(result, sessionId)) {
+        throw new Error('未收到有效的重检提交回执，请重试。');
+      }
+      return result;
+    });
+    serverQueue.accept(snapshot, sessionId);
+    const writableTarget = state.sessions.find((session) => session.sessionId === sessionId && isWritableSuperMasterSession(session))
+      || getSuperMasterDecisionTarget(order);
+    if (writableTarget) {
+      await selectSuperMasterDecisionChat(writableTarget.sessionId, '重检已提交');
+    } else {
+      closeSuperMasterLedgerModal();
+      showTurnRailPreview('重检已提交', '未找到可打开的 Super Master 会话。', 4000, { tone: 'error' });
+    }
+  }
+
+  async function prepareSuperMasterDecisionRetry(order, prompt) {
+    const target = getSuperMasterDecisionTarget(order);
+    if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
+    await selectSuperMasterDecisionChat(target.sessionId, '切换 Super Master 失败');
+    if (state.activeSessionId !== target.sessionId) return;
+    if (!isWritableSuperMasterSession(getActiveSession())) {
+      showTurnRailPreview('Super Master', '该阶段已不可写，请打开当前会话后重试。', 4000, { tone: 'error' });
+      return;
+    }
+    const existing = els.promptInput.value;
+    els.promptInput.value = existing.trim() ? `${existing}\n\n${prompt}` : prompt;
     saveDraft(target.sessionId, els.promptInput.value);
     autoResizePrompt();
     syncComposerActionButtons();
-    closeSuperMasterLedgerModal();
     els.promptInput.focus();
   }
 
@@ -9833,12 +9885,12 @@
     highlightFocus();
   }
 
-  function closeSuperMasterLedgerModal() {
+  function closeSuperMasterLedgerModal({ restoreFocus = true } = {}) {
     smPanelState.issueLedger?.reset();
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
-    const restoreFocus = smPanelState.restoreLedgerFocus;
+    const restore = smPanelState.restoreLedgerFocus;
     smPanelState.restoreLedgerFocus = null;
-    restoreFocus?.();
+    if (restoreFocus) restore?.();
   }
 
   function renderSuperMasterPolicyForm() {
@@ -10262,7 +10314,7 @@
     if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
     else loadSuperMasterPanelState();
   });
-  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', closeSuperMasterLedgerModal);
+  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', () => closeSuperMasterLedgerModal());
   if (els.smLedgerModal) {
     els.smLedgerModal.addEventListener('click', (e) => {
       if (e.target === els.smLedgerModal) closeSuperMasterLedgerModal();

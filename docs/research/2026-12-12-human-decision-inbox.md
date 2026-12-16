@@ -40,3 +40,9 @@ Request-level reservations also retain empty selections and already-resolved no-
 - The ledger returns an execution summary that may be a preview, a verifier note limited to 2,000 characters, and up to four stored verdicts with evidence previews of up to 600 characters. Show scope explicitly without deriving a verdict, root cause, or re-run promise from prose. Distinguish user decisions, system triage, acceptance, and release evidence.
 - Scope: `web/decision-inbox.js`, scoped CSS, cache stamps, and read-only options on the existing `web/app.js` Markdown renderer. Render heavy material only on open. Allow explicit HTTP(S) links but no inline media or host-file actions; provide exact per-field text separately. Keep requests, authorization, actions, and buckets untouched.
 - Red → green: `node --test web/markdown-table.test.mjs` and `node scripts/verify-web-mobile.mjs`, then `npm run verify:fast -- --browser=auto` on the final commit. Exercise long synthetic content, exact copy, spillover, focus, touch, and refresh at 360/390/1280px in all themes.
+
+## 2026-12-17 — Recheck after phase rollover (issue #442)
+
+- Use the source Super Master only while it is writable; otherwise prefer the selected writable Super Master, then the current phase. Never write into a historical or read-only composer.
+- The authentication recheck sends a standalone turn through the server queue, which drains immediately if idle and otherwise preserves order. It does not consume any composer draft. A failed submission stays visible and retryable on the card. Chat retry closes the inbox before switching, then appends to and focuses the restored draft.
+- Regression: `node --test --test-name-pattern "Decision Inbox recheck" scripts/test/decision-inbox-cleanup-ui.test.mjs`.

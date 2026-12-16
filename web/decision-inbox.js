@@ -314,10 +314,10 @@
   }
 
   class DecisionInbox {
-    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue,
+    constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue,
       onBulkUpdate = (orders) => orders.forEach((order) => onUpdate(order)), onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
-      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, openIssue, onBulkUpdate,
+      Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue, onBulkUpdate,
         onBulkSettled, confirm, getMemberId, renderMarkdown, copyText });
       this.selected = '';
       this.bulkSelected = new Set();
@@ -816,9 +816,10 @@
     async prepareRetry(order, recheck = false) {
       const key = `${order.roomId}:${order.workOrderId}`;
       if (this.pending.has(key)) return;
-      this.pending.add(key); this.render(this.orders);
+      this.pending.add(key);
+      this.messages.set(key, recheck ? '正在提交重检…' : '正在打开 Super Master…');
+      this.render(this.orders);
       try {
-        if (typeof this.chatRetry !== 'function') throw new Error('暂时无法打开 Super Master，请刷新页面后重试。');
         const title = String(order.title || '原任务').replace(/\s+/g, ' ');
         const prompt = [
           recheck ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
@@ -828,9 +829,11 @@
           `continuationOf: ${order.roomId}/${order.workOrderId}`,
           '沿用原任务验收标准与权限边界；先检查节点及当前状态，避免重复执行。',
         ].filter(Boolean).join('\n');
-        await this.chatRetry(order, prompt);
+        if (recheck) await this.recheck(order, prompt);
+        else await this.chatRetry(order, prompt);
+        this.messages.delete(key);
       } catch (error) {
-        this.messages.set(key, error.message || '打开聊天失败，请重试。');
+        this.messages.set(key, `${recheck ? '重检提交失败' : '打开聊天失败'}：${error.message || '请重试。'}`);
       } finally {
         this.pending.delete(key); this.render(this.orders);
       }
