@@ -1109,12 +1109,17 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
           ...curr.nodes,
           'node-off': {
             ...curr.nodes['node-off'],
-            startedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+            startedAt: new Date(Date.now() - 125 * 60 * 1000).toISOString(),
             deadlineAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
           },
         },
       },
     }));
+    await store.upsertHost({
+      hostId: 'node-off',
+      activeTurnIds: [woAfterRetry.nodes['node-off'].turnId],
+      turnActivity: [{ turnId: woAfterRetry.nodes['node-off'].turnId, lastActivityAt: Date.now() - 1000 }],
+    });
     const listWhileOnline = await handleListWorkOrders(
       makeReq({ headers: { cookie: ownerCookie }, params: { sessionId: roomId } }),
     );
@@ -1135,6 +1140,9 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
     assert.equal(woOffline.nodes['node-off'].status, 'offline');
     assert.match(woOffline.nodes['node-off'].error, /宿主机离线/);
     assert.equal(woOffline.status, 'offline');
+    const disconnected = woOffline.nodes['node-off'];
+    assert.equal((await store.getSession(disconnected.execSessionId)).queueActiveTurns?.[disconnected.turnId], undefined);
+    assert.equal(await store.getPendingTurn('node-off', disconnected.turnId), null);
 
     // 5c. If the host recovers and submits the same turnId result later, node self-heals to completed
     const lateReplyRes = await handleAppendMessage(

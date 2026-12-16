@@ -563,6 +563,25 @@ test('active or unobservable draining sessions are not orphaned after 12 hours',
   }
 }));
 
+test('a listed turn survives hours of progress but is recovered when reported progress stops', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store);
+  const later = now + 125 * 60_000;
+  const beat = (at, lastActivityAt, awaitingHuman = false) => recoverHostQueues(store, hostId, {
+    activeSessionIds: [sessionId], activeTurnIds: [turnId],
+    turnActivity: [{ turnId, lastActivityAt, awaitingHuman }], now: at,
+  });
+  await beat(later, later - 1_000);
+  assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId]);
+  await beat(later + 1_000, now, true);
+  assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId], 'human wait is not a zombie');
+  await beat(later + 2_000, now);
+  await beat(later + 28_000, now);
+  assert.equal((await store.getSession(sessionId)).queueActiveTurns[turnId], undefined);
+  assert.equal((await store.getMessage(sessionId, `m_orphan_${turnId}`)).failurePhase, 'orphan');
+}));
+
 test('Atomic settle: concurrent drain racing settleSessionQueue dispatches zero follow-up turns', withTestMembers(async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);

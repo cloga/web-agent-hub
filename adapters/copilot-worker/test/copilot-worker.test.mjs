@@ -2288,6 +2288,76 @@ test('supervisor (git mode): restarts idle worker on local HEAD/version drift ev
   }
 });
 
+test('runner (SDK): automated tool output renews liveness past two hours, but silence aborts the tool', { timeout: 10000 }, async (t) => {
+  const minute = 60_000;
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
+  let sent = Promise.withResolvers();
+  let emit;
+  let aborted = 0;
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot', engine: 'sdk', sessionMapPath: '',
+    logger: { warn() {}, info() {}, error() {} },
+    sdkLoader: async () => ({ CopilotClient: class {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        return {
+          sessionId: 'live-tool',
+          on(handler) { emit = handler; return () => {}; },
+          async sendAndWait(_options, timeout) {
+            sent.resolve(timeout);
+            return new Promise(() => {});
+          },
+          async abort() { aborted += 1; },
+        };
+      }
+    } }),
+  });
+  t.after(() => runner.stop());
+  const activity = [];
+  const result = runner.runTurn({
+    sessionId: 'automated-live-tool', prompt: 'build', automatedTurn: true,
+    deliveryBinding: { workOrderId: 'wo_live' },
+    member: { memberId: 'owner', role: 'owner' }, workspaceDir: os.tmpdir(),
+    onDelta() {}, onTool() {}, onActivity: (value) => activity.push(value),
+  });
+  result.catch(() => {});
+  assert.equal(await sent.promise, Infinity, 'ordinary automated work cannot get a wall deadline');
+  emit({ type: 'tool.execution_start', data: { toolCallId: 'build', toolName: 'powershell' } });
+  const outputs = [
+    { type: 'tool.shell_output', data: { toolCallId: 'build', sequence: 0, stream: 'stderr', text: 'build output' } },
+    { type: 'tool.execution_partial_result', data: { toolCallId: 'build', partialOutput: 'more output' } },
+    { type: 'assistant.server_tool_progress', data: { kind: 'web_search', outputIndex: 0, status: 'searching' } },
+  ];
+  for (let i = 1; i <= 25; i++) {
+    t.mock.timers.tick(5 * minute);
+    emit(outputs[i % outputs.length]);
+    assert.equal(activity.at(-1)?.lastActivityAt, start + i * 5 * minute);
+    assert.equal(aborted, 0);
+  }
+  const lastProgress = Date.now();
+  t.mock.timers.tick(19 * minute);
+  emit({ type: 'tool.shell_output', data: { toolCallId: 'build', sequence: 1, text: '' } });
+  assert.equal(activity.at(-1)?.lastActivityAt, lastProgress);
+  assert.equal(aborted, 0);
+  t.mock.timers.tick(minute);
+  await assert.rejects(result, { code: 'TURN_TOOL_STALL_TIMEOUT', timedOut: true });
+  assert.equal(aborted, 1);
+
+  sent = Promise.withResolvers();
+  const bounded = runner.runTurn({
+    sessionId: 'explicit-short-cap', prompt: 'build', automatedTurn: true, maxTurnTimeoutMs: 30_000,
+    member: { memberId: 'owner', role: 'owner' }, workspaceDir: os.tmpdir(),
+    onDelta() {}, onTool() {},
+  });
+  bounded.catch(() => {});
+  assert.equal(await sent.promise, 30_000, 'the base lease must not widen a shorter explicit wall cap');
+  emit({ type: 'tool.execution_start', data: { toolCallId: 'build', toolName: 'powershell' } });
+  t.mock.timers.tick(30_000);
+  await assert.rejects(bounded, { code: 'TURN_MAX_TIMEOUT', timedOut: true });
+});
+
 test('runner (SDK): enforces idleTimeoutMs and abort without falling back to ACP or hanging on client.stop()', { timeout: 10000 }, async (t) => {
   // The fake SDK has no child-process handles to keep unref'ed watchdogs alive.
   const sdkHandle = setInterval(() => {}, 1000);

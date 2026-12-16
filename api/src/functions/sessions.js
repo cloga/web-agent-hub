@@ -9,6 +9,7 @@ const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { compareHostCapacity, isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { reportedTurnState } = require('../lib/turnLiveness');
 const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
@@ -4387,6 +4388,29 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   const graceMs = resolveWorkOrderOfflineGraceMs();
   let hostMap = options.hostMap;
   if (!hostMap) ({ hostMap } = await loadNodeAndHostMaps(store));
+  const settleUnregisteredTurn = async (entry, hostId, sessionId, allowAbsent) => {
+    const { turnId, startedAt, backgroundWait } = entry;
+    if (!turnId || !sessionId || backgroundWait) return;
+    const lost = (host) => {
+      const state = reportedTurnState(host, turnId, nowMs);
+      return state === 'stalled' || (allowAbsent && state === 'absent'
+        && Date.parse(host.lastSeenAt) - Date.parse(startedAt || '') >= 90_000);
+    };
+    if (!lost(hostMap.get(hostId))) return;
+    const [session, host, pending] = await Promise.all([
+      store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, turnId),
+    ]);
+    // Queue registrations have their own confirmation and CAS before clearing an orphan.
+    if (!lost(host) || pending || !session || session.queueActiveTurns?.[turnId]
+      || session.superMasterActiveTurns?.[turnId]
+      || session.queueOutbox?.some((item) => item.hostId === hostId && item.turnId === turnId)) return;
+    const result = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      turnId, role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
+      content: '宿主机已不再运行此回合，或长时间没有执行进展，已回收孤儿回合。',
+    }) }, { authenticatedHost: { hostId }, orphanedAt: nowMs, store });
+    if (result.status >= 400) throw new Error(`Could not reconcile work-order turn ${turnId}: ${result.jsonBody.error}`);
+    return store.getWorkOrder(roomId, workOrder.workOrderId);
+  };
   for (const append of (workOrder.appends || []).filter(isActiveAppend)) {
     const { hostId, sessionId } = appendTarget(workOrder, append);
     if (!hostId || !sessionId || !append.turnId) continue;
@@ -4400,6 +4424,13 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
         if (!offline && !waitExpired) workOrder = await resumePendingAppendDispatch(store, workOrder, hostId, sessionId, nowMs);
       } else {
         workOrder = await reconcileOrphanedWorkOrderAppend(store, workOrder, append, hostMap.get(hostId), nowMs);
+      }
+    }
+    if (!receipt && append.status === 'running') {
+      const reconciled = await settleUnregisteredTurn(append, hostId, sessionId, false);
+      if (reconciled) {
+        workOrder = reconciled;
+        continue;
       }
     }
     if (options.appendOnly && !receipt) continue;
@@ -4421,6 +4452,9 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   const runningEntries = Object.entries(nodes).filter(([, n]) => n && n.status === WORK_ORDER_NODE_STATUSES.RUNNING);
   if (runningEntries.length === 0) return workOrder;
 
+  for (const [hostId, node] of runningEntries) {
+    workOrder = await settleUnregisteredTurn(node, hostId, node.execSessionId, true) || workOrder;
+  }
   const needsRecovery = runningEntries.some(([hid, n]) => {
     const waitExpired = Boolean(n.backgroundWait?.deadlineAt && nowMs >= Date.parse(n.backgroundWait.deadlineAt));
     const livenessAnchor = n.backgroundWait?.lastHeartbeatAt || n.backgroundWait?.startedAt || n.startedAt;
@@ -4469,6 +4503,9 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
 
   if (!result || !updated) return workOrder;
 
+  for (const target of result.markedOffline) {
+    if (target.turnId && target.execSessionId) await clearWorkOrderTurnDispatch(store, target);
+  }
   await sendToGroup({
     group: sessionGroup(roomId),
     message: buildEnvelope(

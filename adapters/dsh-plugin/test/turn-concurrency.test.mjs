@@ -285,6 +285,20 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
   });
 
+  if (adapterType === 'dsh') {
+    test('dsh: a running tool uses its own silence limit before reaping', async (t) => {
+      const minute = 60_000;
+      const h = harness(t, adapterType, { staleTurnIdleMs: 10 * minute, staleToolIdleMs: 20 * minute });
+      h.start('tool-a', 'a');
+      await until(() => h.calls.length === 1);
+      h.calls[0].onTool('running', { id: 'tool', phase: 'start', name: 'shell' });
+      const started = h.bridge.activeTurns.get('tool-a').lastActivityAt;
+      assert.deepEqual(h.bridge.reapStaleTurns(started + 10 * minute), []);
+      assert.deepEqual(h.bridge.reapStaleTurns(started + 20 * minute), ['tool-a']);
+      assert.equal(h.calls[0].signal.aborted, true);
+    });
+  }
+
   test(`${adapterType}: external drain releases all room queues and keeps diagnostic session IDs unqualified`, async (t) => {
     const h = harness(t, adapterType, { externalDrainingSessions: new Set(['room']) });
     await h.start('a', 'a');

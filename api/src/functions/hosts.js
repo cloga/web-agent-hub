@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeTurnActivity } = require('../lib/turnLiveness');
+
 const crypto = require('node:crypto');
 const { app } = require('@azure/functions');
 const {
@@ -527,6 +529,7 @@ async function handleHostHeartbeat(request) {
     || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
       || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))));
   const nowIso = new Date().toISOString();
+  const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
   const record = await store.upsertHost({
@@ -537,6 +540,7 @@ async function handleHostHeartbeat(request) {
     ...capacity,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
+    turnActivity,
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
@@ -599,6 +603,9 @@ async function handleHostHeartbeat(request) {
         idle: body.busy === false && !capacity.busy,
         activeSessionIds,
         activeTurnIds,
+        turnActivity,
+        drainingSessionIds: Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds : [],
+        heartbeatSeenAt: record.lastSeenAt,
         incompleteActivity,
         hostStartedAt: record.startedAt || '',
       }))

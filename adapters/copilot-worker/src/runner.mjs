@@ -25,7 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  DEFAULT_SOFT_WRAP_UP_MS, DEFAULT_AUTOMATED_MAX_TURN_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
+  DEFAULT_SOFT_WRAP_UP_MS, MAX_BOUNDED_ASK_TIMEOUT_MS, DEFAULT_TOOL_STALL_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
   DEFAULT_ACTIVE_GRACE_MS, validateTurnBudgets, retainTurnContext, startTurnLease, trackTurnActivity,
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
@@ -633,6 +633,14 @@ function getToolCallId(data) {
  * Parses one line from `copilot -p --output-format json --stream on` (JSONL)
  * and emits deltas/tools while isolating subagent events (`agentId`).
  */
+function hasCopilotProgress(type, data) {
+  if (type === 'tool.shell_output') return typeof data.text === 'string' && data.text.length > 0;
+  if (type === 'tool.execution_partial_result') return typeof data.partialOutput === 'string' && data.partialOutput.length > 0;
+  if (type === 'tool.execution_progress') return Boolean(data.progressMessage || data.structuredContent);
+  if (type === 'assistant.server_tool_progress') return Boolean(data.kind && data.status);
+  return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
+}
+
 export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
@@ -1021,7 +1029,7 @@ export function createCopilotRunner({
     ? undefined : Number(process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS),
   leaseExtendMs = DEFAULT_LEASE_EXTEND_MS,
   activeGraceMs = DEFAULT_ACTIVE_GRACE_MS,
-  toolStallTimeoutMs = Number(process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS ?? 0),
+  toolStallTimeoutMs = Number(process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS ?? DEFAULT_TOOL_STALL_TIMEOUT_MS),
   startupRetryDelayMs = 1500,
   startupMaxRetries = 1,
   startupTimeoutMs = 0,
@@ -1066,10 +1074,10 @@ export function createCopilotRunner({
   validateTurnBudgets({ turnTimeoutMs, idleTimeoutMs, softWrapUpMs, maxTurnTimeoutMs: maxTurnTimeoutMs ?? 0,
     leaseExtendMs, activeGraceMs, toolStallTimeoutMs });
   const leaseBudgetsFor = (ctx) => {
-    const automated = ctx.isSuperMasterAsk || ctx.automatedTurn || ctx.deliveryBinding?.workOrderId;
-    const cap = ctx.maxTurnTimeoutMs ?? maxTurnTimeoutMs ?? (automated ? DEFAULT_AUTOMATED_MAX_TURN_TIMEOUT_MS : 0);
-    validateTurnBudgets({ maxTurnTimeoutMs: cap });
-    return { turnTimeoutMs, maxTurnTimeoutMs: cap === 0 ? 0 : Math.max(turnTimeoutMs, cap),
+    validateTurnBudgets({ maxTurnTimeoutMs: ctx.maxTurnTimeoutMs ?? 0 });
+    const cap = Math.min(ctx.maxTurnTimeoutMs || Infinity, maxTurnTimeoutMs || Infinity,
+      ctx.isSuperMasterAsk ? MAX_BOUNDED_ASK_TIMEOUT_MS : Infinity);
+    return { turnTimeoutMs, maxTurnTimeoutMs: Number.isFinite(cap) ? cap : 0,
       leaseExtendMs, activeGraceMs, idleTimeoutMs, toolStallTimeoutMs };
   };
   const sessionMap = new Map(); // hubSessionId -> copilotSessionId
@@ -1294,7 +1302,8 @@ export function createCopilotRunner({
         recordModel(u);
         if (!acceptingPromptOutput) return;
         const kind = String(u.sessionUpdate || '');
-        if (['agent_message_chunk', 'agent_thought_chunk', 'plan'].includes(kind)) activity.touch();
+        if ((['agent_message_chunk', 'agent_thought_chunk'].includes(kind) && u.content?.text)
+          || (kind === 'plan' && u.entries?.length)) activity.touch();
         if (kind === 'agent_message_chunk' && u.content && u.content.type === 'text' && u.content.text) {
           const prefix = sawToolSinceLastText && fullText && !fullText.endsWith('\n\n') ? '\n\n' : '';
           sawToolSinceLastText = false;
@@ -1312,7 +1321,12 @@ export function createCopilotRunner({
           const status = String(u.status || '').toLowerCase();
           const terminal = ['completed', 'failed', 'cancelled'].includes(status);
           const id = getToolCallId({ toolCallId: u.toolCallId });
-          activity.tool(id, terminal ? 'finish' : status === 'in_progress' ? 'start' : 'progress');
+          if (terminal || kind === 'tool_call' || status === 'in_progress') {
+            activity.tool(id, terminal ? 'finish' : 'start');
+          }
+          const progressed = (Array.isArray(u.content) && u.content.length > 0)
+            || (typeof u.rawOutput === 'string' ? u.rawOutput.length > 0 : u.rawOutput != null);
+          if (progressed) activity.touch();
           if (title) {
             const candidate = u.kind === 'think' ? 'report_intent' : u.name || u.kind;
             const name = typeof candidate === 'string' && /^[\w.:-]{1,80}$/.test(candidate)
@@ -1558,11 +1572,13 @@ export function createCopilotRunner({
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      activity.touch();
       try {
         const ev = JSON.parse(trimmed);
-        if (ev?.type === 'tool.execution_start') activity.tool(getToolCallId(ev.data || {}), 'start');
-        if (ev?.type === 'tool.execution_complete') activity.tool(getToolCallId(ev.data || {}), 'finish');
+        if (!ev?.checkpoint) {
+          if (ev?.type === 'tool.execution_start') activity.tool(getToolCallId(ev.data || {}), 'start');
+          else if (ev?.type === 'tool.execution_complete') activity.tool(getToolCallId(ev.data || {}), 'finish');
+          else if (hasCopilotProgress(ev?.type, ev?.data || {})) activity.touch();
+        }
         if (ev && ev.sessionId) {
           cliSessionId = String(ev.sessionId);
           onRuntimeTurnStart?.({ externalSessionId: cliSessionId });
@@ -1582,6 +1598,7 @@ export function createCopilotRunner({
         });
       } catch {
         // Non-JSON line fallback
+        activity.touch();
         state.fullText += `${trimmed}\n`;
         cliTelemetry.recordDelta(`${trimmed}\n`);
         onDelta(`${trimmed}\n`);
@@ -2777,9 +2794,7 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
-          if (!ev?.checkpoint && (evType === 'tool.execution_progress'
-            || (/^assistant\.(?:message|reasoning)(?:_delta)?$/.test(evType)
-              && (evData.deltaContent || evData.content)))) activity.touch();
+          if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
             if (evType === 'assistant.turn_start') {
               const observedMode = normalizeNativeAgentMode(evData.agentMode);
