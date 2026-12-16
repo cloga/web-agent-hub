@@ -93,10 +93,15 @@ disappears; unresolved reservations prevent a successful task timestamp.
 Verifier reconciliation commits its keyed repair receipt atomically with restart
 completion, allowing cadence to acknowledge an already completed repair after a crash.
 Timeout reconciliation resolves the durable replacement reference on retries.
-Heartbeat failures are logged and exposed as `automation.status:"failed"` without
-blocking host liveness or pending-turn discovery. Repair callbacks must be backend-idempotent. Cadence state is
-limited to 8 action records and 28,000 UTF-8 bytes; unresolved reservations are never
-evicted to bypass capacity. Prompts are limited to 1,800 characters.
+Due cadence gets first use of the heartbeat maintenance budget; room sweeps use
+the remaining time. Failures are exposed as `automation.status:"failed"` without
+blocking liveness or pending-turn discovery, and the anomaly inbox stores fixed
+`cadence_failure` codes. Task status includes `lastFailureAt` and `lastFailureCode`.
+Repair callbacks must be backend-idempotent. A valid action reuses its dispatch
+key for at most two attempts; an expired, no-longer-authorized/routable or exhausted
+action becomes a compact 24-hour dedupe receipt, not a pending reservation.
+Cadence state is limited to 8 action records and 28,000 UTF-8 bytes. Prompts are
+limited to 1,800 characters.
 Scans report recentlyDispatched only for actual ACL-visible proactive repair orders
 with matching dedupeKey/project in `(now-24h,now]`; readonly diagnoses are explicitly
 marked `automationMeta.operation:"diagnosis"` and do not masquerade as repairs.
@@ -137,6 +142,10 @@ generic scans. This is a passive assertion, not a staged rollout or rollback gat
   `hub_unified_premerge`, and each participating adapter's heartbeat must match its
   exact release version. A missing receipt is unconfirmed. A passing receipt proves
   production routing to the durable pending-turn path, not host ACK, Critic or merge.
+- A recorded canary mismatch or failed production upload/live probe produces a
+  scoped inbox alert. A merge without deployment confirmation or a confirmed
+  deployment still waiting for its required live probe/canary after 15 minutes
+  also produces an alert. These alerts never substitute for release evidence.
 - Daily readonly investigations require a recent corroborated inbox anomaly (at least
   two occurrences within 24h in the same authorized scope, or one critical signal),
   a fresh, open, actionable owner-bound P0 factory patrol alert, a verified failed

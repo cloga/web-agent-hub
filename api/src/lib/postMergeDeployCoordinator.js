@@ -3,7 +3,8 @@
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
-const { mergedReleaseFields } = require('./liveE2e');
+const { mergedReleaseFields, projectLiveRelease } = require('./liveE2e');
+const { recordAnomaly } = require('./anomalyInbox');
 const { compareSemver } = require('./deliveryGoalGate');
 const { hostBundleSha, bundleShaMatches } = require('./adapterReleaseDigest');
 const { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE: SOURCE, createPostMergeDeployReader, sha } = require('./postMergeDeployEvidence');
@@ -11,6 +12,7 @@ const { SOURCE_REPO, PRODUCTION_TARGET, POST_MERGE_DEPLOY_SOURCE: SOURCE, create
 const BATCH_QUIET_MS = 120_000;
 const BATCH_MAX_WAIT_MS = 300_000;
 const BATCH_LIMIT = 24;
+const RELEASE_STALL_MS = 15 * 60_000;
 const key = (ref) => `${ref.roomId}:${ref.workOrderId}:${ref.mergeCommitSha}`;
 const covers = (status) => status === 'identical' || status === 'ahead';
 const refTime = (ref) => Date.parse(ref.mergedAt);
@@ -39,7 +41,44 @@ function needsPostMergeReconciliation(order) {
   const { deployed, hostUpdated } = order.releaseStatus;
   if (deployed?.mergeCommitSha === ref.mergeCommitSha && deployed.note === 'merge_not_on_production_main') return false;
   if (deployed?.status !== 'confirmed' || !hostFinal(hostUpdated, deployed)) return true;
+  return needsRolloutEvidence(order, deployed) || Boolean(pendingLiveProbe(order));
+}
+
+function needsRolloutEvidence(order, deployed) {
   return declaredAdapters(order).some((adapter) => !rolloutBinding(order.releaseStatus, deployed)?.targets?.[adapter]);
+}
+
+function pendingLiveProbe(order) {
+  if (order.goalGate?.dod?.notApplicableReasons?.deployment_probe) return null;
+  const live = projectLiveRelease(order.releaseStatus);
+  return live.probeTrack && live.probeTrack !== 'exempt' && !live.liveVerified ? live : null;
+}
+
+function releaseAlertCode(order, ref, nowMs) {
+  const { deployed } = order.releaseStatus;
+  const live = pendingLiveProbe(order);
+  if (deployed?.status !== 'confirmed') {
+    if (deployed?.status === 'failed') return 'DEPLOY_CONFIRMATION_FAILED';
+    if (nowMs - refTime(ref) >= RELEASE_STALL_MS) return 'DEPLOY_CONFIRMATION_STALLED';
+  } else if (live) {
+    const confirmedAt = Date.parse(deployed.verifiedAt || '') || refTime(ref);
+    if (live.stage === 'live_failed') return 'LIVE_PROBE_FAILED';
+    if (nowMs - confirmedAt >= RELEASE_STALL_MS) {
+      return live.probeTrack === 'canary_observation' ? 'POST_DEPLOY_CANARY_STALLED' : 'LIVE_PROBE_STALLED';
+    }
+  }
+  return null;
+}
+
+async function reportReleaseStall(store, ref, code) {
+  const room = await store.getSession(ref.roomId);
+  if (!room?.memberId) return;
+  await recordAnomaly(store, {
+    category: 'silent_degradation', source: SOURCE, message: code, severity: 'warning',
+    signalKey: `${code}:${ref.workOrderId}:${ref.mergeCommitSha}`,
+    memberId: room.memberId, sessionId: ref.roomId, workOrderId: ref.workOrderId,
+    sample: { mergeCommitSha: ref.mergeCommitSha },
+  });
 }
 
 function declaredAdapters(order) {
@@ -256,6 +295,8 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
   const ref = mergeRef(order);
   if (refTime(ref) > nowMs) return;
   const release = order.releaseStatus;
+  if (release.deployed?.status === 'confirmed' && hostFinal(release.hostUpdated, release.deployed)
+    && !needsRolloutEvidence(order, release.deployed)) return;
   const merge = await reader.merge(ref);
   let deployed;
   let hostUpdated;
@@ -282,7 +323,7 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
       note: merge.status === 'outside_main' ? 'merge_not_on_production_main' : 'github_merge_evidence_unavailable' };
   }
   signal?.throwIfAborted();
-  await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => {
+  const { workOrder } = await store.mutateWorkOrder(ref.roomId, ref.workOrderId, (latest) => {
     signal?.throwIfAborted();
     if (!isDeepStrictEqual(mergeRef(latest), ref) || !isDeepStrictEqual(latest.goalGate?.dod?.hostRollout, order.goalGate?.dod?.hostRollout)) {
       return { abort: true };
@@ -310,6 +351,10 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
     }
     return isDeepStrictEqual(current, next) ? { abort: true } : { patch: { releaseStatus: next } };
   });
+  if (release.deployed?.status !== 'failed' && workOrder?.releaseStatus?.deployed?.status === 'failed'
+    && isDeepStrictEqual(mergeRef(workOrder), ref)) {
+    await reportReleaseStall(store, ref, 'DEPLOY_CONFIRMATION_FAILED');
+  }
 }
 
 async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now(), clock = Date.now, signal, reader, hosts, nodes }) {
@@ -317,6 +362,18 @@ async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now()
   if (!reader.enabled) return;
   orders = orders.filter(needsPostMergeReconciliation);
   if (!orders.length) return;
+  // Report the unresolved ledger state before an external probe can consume the sweep budget.
+  const overdue = orders.filter((order) => releaseAlertCode(order, mergeRef(order), nowMs));
+  for (let i = 0; i < overdue.length; i += 6) {
+    signal?.throwIfAborted();
+    await Promise.all(overdue.slice(i, i + 6).map(async (order) => {
+      const ref = mergeRef(order);
+      const latest = await store.getWorkOrder(ref.roomId, ref.workOrderId);
+      if (!isDeepStrictEqual(mergeRef(latest), ref)) return;
+      const code = releaseAlertCode(latest, ref, nowMs);
+      if (code) await reportReleaseStall(store, ref, code);
+    }));
+  }
   const waiting = orders.filter((order) => {
     const ref = mergeRef(order);
     return order.releaseStatus.deployed?.status !== 'confirmed' && !currentBatch(order, ref);

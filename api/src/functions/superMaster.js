@@ -61,7 +61,7 @@ const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrM
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
-const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
+const { LEAD_TRIAGE_ROLE, isActiveLeadTriageRun, canAccessLeadTriage, resolveLeadTriageParent } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
   getSuperMasterCadence, setSuperMasterCadence,
@@ -199,7 +199,12 @@ function canMemberAccessSessionRecord(member, session, nodeMap) {
   return canMemberAccessAgentNode(member, session.hostId, nodeMap.get(session.hostId) || null);
 }
 
-async function resolveSuperMasterCaller(request, store, { body = null, requireSourceMessage = false, allowVerifier = false } = {}) {
+const TRIAGE_DIRECTORY_DENIED = {
+  ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Lead triage is limited to its active bound work order.',
+};
+
+async function resolveSuperMasterCaller(request, store, { body = null, requireSourceMessage = false, allowVerifier = false,
+  allowLeadTriageDirectory = false } = {}) {
   const member = authenticateMemberRequest(request);
   if (member) {
     const url = new URL(request.url || 'http://localhost/', 'http://localhost');
@@ -264,8 +269,14 @@ async function resolveSuperMasterCaller(request, store, { body = null, requireSo
   if (sanitizeId(smSession.hostId) !== sanitizeId(hostAuth.hostId)) {
     return { ok: false, status: 403, code: 'HOST_MISMATCH', error: '调用宿主机与 Super Master 会话承载宿主不一致。' };
   }
+  let triageOrder;
   if (smSession.sessionRole === LEAD_TRIAGE_ROLE) {
-    return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Lead triage is limited to its bound work order.' };
+    if (!allowLeadTriageDirectory || !smSession.targetWorkOrderId || !smSession.targetWorkOrderRoomId) return TRIAGE_DIRECTORY_DENIED;
+    triageOrder = await store.getWorkOrder(smSession.targetWorkOrderRoomId, smSession.targetWorkOrderId);
+    if (!isActiveLeadTriageRun(smSession, triageOrder)) return TRIAGE_DIRECTORY_DENIED;
+    const parent = await resolveLeadTriageParent(store, triageOrder);
+    if (parent?.sessionId !== smSession.parentSuperMasterSessionId || parent?.memberId !== smSession.memberId
+      || (triageOrder.createdBy?.memberId && triageOrder.createdBy.memberId !== smSession.memberId)) return TRIAGE_DIRECTORY_DENIED;
   }
   if (smSession.sessionRole === VERIFIER_ROLE) {
     const bound = await store.getWorkOrder(smSession.targetWorkOrderRoomId, smSession.targetWorkOrderId);
@@ -278,6 +289,8 @@ async function resolveSuperMasterCaller(request, store, { body = null, requireSo
     return { ok: false, status: 403, code: 'SUPER_MASTER_SOURCE_REQUIRED', error: '执行门禁拦截：Super Master 代调必须绑定本轮人类原始 sourceMessageId。' };
   }
   const srcMsg = await findHumanSourceMessage(store, superMasterSessionId, sourceMessageId);
+  if (triageOrder && (srcMsg?.superMasterVerificationMeta?.roomId !== triageOrder.roomId
+    || srcMsg?.superMasterVerificationMeta?.workOrderId !== triageOrder.workOrderId)) return TRIAGE_DIRECTORY_DENIED;
   if (!srcMsg) {
     return { ok: false, status: 403, code: 'SUPER_MASTER_SOURCE_INVALID', error: '执行门禁拦截：sourceMessageId 不存在或并非本会话人类成员发言。' };
   }
@@ -292,6 +305,7 @@ async function resolveSuperMasterCaller(request, store, { body = null, requireSo
     hostAuth,
     superMasterSession: smSession,
     sourceMessageId,
+    ...(triageOrder ? { triageOrder } : {}),
   };
 }
 
@@ -1281,12 +1295,56 @@ async function handleSuperMasterPullRequests(request) {
   return respond(snapshot.ok ? 200 : snapshot.status === 'not_found' ? 404 : 503, snapshot);
 }
 
+async function handleLeadTriageDirectory(store, { member, superMasterSession, triageOrder }) {
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  if (!await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
+    return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
+  }
+  const githubConfig = await loadGithubReadinessBindings(store, member);
+  const now = Date.now();
+  const project = triageOrder.configSnapshot?.projectRepo ?? triageOrder.projectRepo;
+  const repo = (typeof project === 'string' ? project : project?.repo)?.toLowerCase();
+  const agents = [];
+  for (const [id, heartbeat] of hbMap) {
+    const node = nodeMap.get(id);
+    if (node?.enabled === false || !canMemberAccessAgentNode(member, id, node)
+      || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
+      || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
+    const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
+    if (!host.online || host.draining) continue;
+    const workspaces = host.workspaceTree.filter((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
+      && (!repo || ws.git.repo.toLowerCase() === repo)).map((ws) => ({
+      ...(repo ? { workspaceId: ws.workspaceId } : {}),
+      git: { repo: ws.git.repo, pushHealth: ws.git.pushHealth, canGitPush: ws.git.canGitPush, canCreatePr: ws.git.canCreatePr },
+    }));
+    if (repo && !workspaces.length) continue;
+    const { toolchains, probes, canCreatePr } = host.controlPlane || {};
+    agents.push({
+      hostId: id, adapterType: host.adapterType, online: true, busy: host.busy,
+      controlPlane: { toolchains, probes: probes && {
+        spawnPipe: probes.spawnPipe && { ok: probes.spawnPipe.ok },
+        githubApi: probes.githubApi && { ok: probes.githubApi.ok },
+      }, canCreatePr: canCreatePr === true },
+      workspaces,
+    });
+  }
+  const jsonBody = { scope: 'lead_triage', agents, activeWorkOrders: [{
+    roomId: triageOrder.roomId, workOrderId: triageOrder.workOrderId, projectRepo: repo || null,
+    status: triageOrder.status, verificationStatus: triageOrder.verificationStatus,
+  }] };
+  if (Buffer.byteLength(JSON.stringify(jsonBody)) > 16 * 1024) {
+    return { status: 413, jsonBody: { code: 'DIRECTORY_TOO_LARGE', error: 'Scoped routing metadata exceeds the directory tool budget.' } };
+  }
+  return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody };
+}
+
 async function handleSuperMasterDirectory(request) {
   const store = getStore();
-  const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: false, allowVerifier: true });
+  const auth = await resolveSuperMasterCaller(request, store, { allowVerifier: true, allowLeadTriageDirectory: true });
   if (!auth.ok) {
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
+  if (auth.triageOrder) return handleLeadTriageDirectory(store, auth);
   const member = auth.member;
   const [{ hbMap, nodeMap }, allSessions, githubConfig, factoryHeartbeat] = await Promise.all([
     loadHostAndNodeMaps(store),

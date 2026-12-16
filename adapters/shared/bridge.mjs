@@ -5379,7 +5379,7 @@ export class WebAgentHubBridge {
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,
-          }),
+          }).filter(({ name }) => !isLeadTriageTurn || ['get_global_directory', 'get_task_status', 'append_task'].includes(name)),
           ...(isLeadTriageTurn
             ? this.buildLeadTriageToolSpecs({
               onDecision: (decision) => { recordedTriageDecision = decision; },
