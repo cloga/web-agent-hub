@@ -51,6 +51,26 @@ const failed = (extra = {}) => ({
   configSnapshot: { projectRepo: { repo: 'org/repo' } }, ...extra,
 });
 
+test('live probe failures produce a scoped read-only triage finding without exposing probe evidence', async () => {
+  const f = fixture();
+  const sha = 'a'.repeat(40);
+  const releaseStatus = { stage: 'live_failed', deployedCommit: sha, deployed: { status: 'confirmed', sha },
+    probeTrack: 'api_live', liveVerified: false, checkedAt: iso(-1000), probeEvidence: 'PRIVATE_BODY' };
+  f.orders.get('sm').push(failed({ workOrderId: 'live', releaseStatus }),
+    failed({ workOrderId: 'recovered', releaseStatus: { ...releaseStatus, stage: 'live_verified', liveVerified: true } }),
+    failed({ workOrderId: 'closed', releaseStatus, humanResolvedAt: iso() }));
+  f.orders.get('foreign').push(failed({ workOrderId: 'foreign', releaseStatus }));
+  const scan = await proactive.scanSuperMasterProactive({ store: f.store, member, nowMs: NOW });
+  const findings = scan.findings.filter((item) => item.defect === 'LIVE_PROBE_FAILED');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].autoFixable, false);
+  assert.equal(findings[0].investigation, undefined, 'the cadence must not dispatch an LLM investigation');
+  assert.equal(findings[0].roomId, 'sm');
+  assert.equal(findings[0].workOrderId, 'live');
+  assert.ok(findings[0].summary.includes(sha.slice(0, 12)));
+  assert.doesNotMatch(JSON.stringify(findings), /PRIVATE_BODY/);
+});
+
 test('only an overdue, current and owned incomplete triage is reported read-only', async () => {
   const f = fixture();
   f.store.getSession = async (id) => f.sessions.find((s) => s.sessionId === id);

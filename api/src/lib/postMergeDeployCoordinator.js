@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { mergedReleaseFields, projectLiveRelease } = require('./liveE2e');
+const { readCanaryReport, writeLiveE2eReport } = require('./liveE2eReport');
 const { recordAnomaly } = require('./anomalyInbox');
 const { compareSemver } = require('./deliveryGoalGate');
 const { hostBundleSha, bundleShaMatches } = require('./adapterReleaseDigest');
@@ -60,9 +61,8 @@ function releaseAlertCode(order, ref, nowMs) {
   if (deployed?.status !== 'confirmed') {
     if (deployed?.status === 'failed') return 'DEPLOY_CONFIRMATION_FAILED';
     if (nowMs - refTime(ref) >= RELEASE_STALL_MS) return 'DEPLOY_CONFIRMATION_STALLED';
-  } else if (live) {
+  } else if (live && live.stage !== 'live_failed') {
     const confirmedAt = Date.parse(deployed.verifiedAt || '') || refTime(ref);
-    if (live.stage === 'live_failed') return 'LIVE_PROBE_FAILED';
     if (nowMs - confirmedAt >= RELEASE_STALL_MS) {
       return live.probeTrack === 'canary_observation' ? 'POST_DEPLOY_CANARY_STALLED' : 'LIVE_PROBE_STALLED';
     }
@@ -289,12 +289,23 @@ function updateStage(previous, observed, nowMs) {
   return { ...observed, verifiedAt: new Date(nowMs).toISOString() };
 }
 
+async function reconcileCanary(store, order, ref, nowMs, signal) {
+  if (order.releaseStatus?.deployed?.status !== 'confirmed'
+    || pendingLiveProbe(order)?.probeTrack !== 'canary_observation') return;
+  const report = await readCanaryReport(store, order);
+  if (report) await writeLiveE2eReport(store, report, { signal, canary: true });
+  else if (releaseAlertCode(order, ref, nowMs) === 'POST_DEPLOY_CANARY_STALLED') {
+    await reportReleaseStall(store, ref, 'POST_DEPLOY_CANARY_STALLED');
+  }
+}
+
 async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal) {
   order = await store.getWorkOrder(order.roomId, order.workOrderId);
   if (!needsPostMergeReconciliation(order)) return;
   const ref = mergeRef(order);
   if (refTime(ref) > nowMs) return;
   const release = order.releaseStatus;
+  if (release.deployed?.status === 'confirmed') await reconcileCanary(store, order, ref, nowMs, signal);
   if (release.deployed?.status === 'confirmed' && hostFinal(release.hostUpdated, release.deployed)
     && !needsRolloutEvidence(order, release.deployed)) return;
   const merge = await reader.merge(ref);
@@ -355,6 +366,8 @@ async function reconcileOrder(store, order, reader, getDirectory, nowMs, signal)
     && isDeepStrictEqual(mergeRef(workOrder), ref)) {
     await reportReleaseStall(store, ref, 'DEPLOY_CONFIRMATION_FAILED');
   }
+  if (release.deployed?.status !== 'confirmed' && workOrder?.releaseStatus?.deployed?.status === 'confirmed'
+    && isDeepStrictEqual(mergeRef(workOrder), ref)) await reconcileCanary(store, workOrder, ref, nowMs, signal);
 }
 
 async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now(), clock = Date.now, signal, reader, hosts, nodes }) {
@@ -363,7 +376,10 @@ async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now()
   orders = orders.filter(needsPostMergeReconciliation);
   if (!orders.length) return;
   // Report the unresolved ledger state before an external probe can consume the sweep budget.
-  const overdue = orders.filter((order) => releaseAlertCode(order, mergeRef(order), nowMs));
+  const overdue = orders.filter((order) => {
+    const code = releaseAlertCode(order, mergeRef(order), nowMs);
+    return code && code !== 'POST_DEPLOY_CANARY_STALLED';
+  });
   for (let i = 0; i < overdue.length; i += 6) {
     signal?.throwIfAborted();
     await Promise.all(overdue.slice(i, i + 6).map(async (order) => {
@@ -371,7 +387,7 @@ async function runPostMergeDeployCoordinator({ store, orders, nowMs = Date.now()
       const latest = await store.getWorkOrder(ref.roomId, ref.workOrderId);
       if (!isDeepStrictEqual(mergeRef(latest), ref)) return;
       const code = releaseAlertCode(latest, ref, nowMs);
-      if (code) await reportReleaseStall(store, ref, code);
+      if (code && code !== 'POST_DEPLOY_CANARY_STALLED') await reportReleaseStall(store, ref, code);
     }));
   }
   const waiting = orders.filter((order) => {

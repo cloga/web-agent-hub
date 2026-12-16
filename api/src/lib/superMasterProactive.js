@@ -5,6 +5,8 @@ const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { readPostDeployCanary } = require('./postDeployCanary');
+const { LIVE_PROBE_FAILURE_CODE, isLiveProbeFailure } = require('./anomalyInbox');
+const { projectConfirmedLiveRelease } = require('./liveE2e');
 const { SOURCE_REPO, DEPLOY_REPO, POST_MERGE_DEPLOY_SOURCE, sha } = require('./postMergeDeployEvidence');
 const { CONTROL_PLANES, BOUNDED_NEXT_ACTIONS, readFactoryMetamonitorHeartbeat } = require('./factoryMetamonitor');
 const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, hasLeadTriageHandbackIntent,
@@ -184,6 +186,16 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   for (const { order, session, ids, project } of scope.orders) {
     if (internal(order) || superseded(order) || order.stoppedAt || order.verificationStatus === 'stopped') continue;
     const deployed = order.releaseStatus?.deployed;
+    const liveRelease = projectConfirmedLiveRelease(order.releaseStatus);
+    if (!order.humanResolvedAt && liveRelease?.stage === 'live_failed' && recent(time(liveRelease.checkedAt), nowMs)) {
+      // An investigation payload would have the cadence dispatch an LLM diagnosis.
+      add('runtime_anomaly', '', LIVE_PROBE_FAILURE_CODE,
+        `The ${liveRelease.probeTrack} probe failed for deployment ${liveRelease.deployedCommit.slice(0, 12)}.`,
+        'Inspect the recorded probe evidence before retrying or rolling back.',
+        { project, severity: 'error', scopeId: `${session.sessionId}:${order.workOrderId}:${liveRelease.deployedCommit}`, ref: {
+          roomId: session.sessionId, workOrderId: order.workOrderId,
+        } });
+    }
     if (project === SOURCE_REPO && !order.humanResolvedAt && deployed?.status === 'failed'
       && deployed.source === POST_MERGE_DEPLOY_SOURCE && deployed.note === 'production_upload_failed'
       && Number.isFinite(deployed.failedAt) && recent(deployed.failedAt, nowMs)
@@ -297,7 +309,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   };
   if (typeof store.listAnomalies === 'function') {
     for (const anomaly of await store.listAnomalies()) {
-      if (anomaly.category === 'cadence_failure') continue;
+      if (anomaly.category === 'cadence_failure' || isLiveProbeFailure(anomaly)) continue;
       const at = time(anomaly.lastSeenAt);
       if (!at || !recent(at, nowMs)) continue;
       if (anomaly.category === 'silent_degradation' && anomaly.source === 'heartbeat_gh_probe'

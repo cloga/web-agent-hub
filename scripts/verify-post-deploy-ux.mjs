@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { launchBrowser } from './ux-probe/browser.mjs';
 import { inspectPage } from './ux-probe/inspect-page.mjs';
 import { serveLocalSite, renderLocalState } from './ux-probe/local-site.mjs';
+import { fullCommit, verifyLiveDeployment } from './live-deployment.mjs';
 
 export { launchBrowser };
 const viewports = [{ width: 390, height: 844 }, { width: 1280, height: 800 }];
@@ -182,15 +183,18 @@ async function main() {
   const { values } = parseArgs({ options: {
     url: { type: 'string' }, 'json-out': { type: 'string' }, 'md-out': { type: 'string' },
     'screenshot-dir': { type: 'string' }, 'readiness-attempts': { type: 'string', default: '4' },
+    'deployed-commit': { type: 'string' },
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('Usage: node scripts/verify-post-deploy-ux.mjs [--url https://hub.example.com] [--json-out report.json] [--md-out report.md] [--screenshot-dir dir] [--readiness-attempts 4]');
+    console.log('Usage: node scripts/verify-post-deploy-ux.mjs [--url https://hub.example.com] [--deployed-commit sha] [--json-out report.json] [--md-out report.md] [--screenshot-dir dir] [--readiness-attempts 4]');
     return;
   }
   const attempts = Number(values['readiness-attempts']);
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 10) throw new Error('readiness-attempts must be between 1 and 10');
   if (values.url && !['http:', 'https:'].includes(new URL(values.url).protocol)) throw new Error('url must be HTTP(S)');
+  const commit = values['deployed-commit']?.toLowerCase();
+  if (commit !== undefined && (!values.url || !fullCommit(commit))) throw new Error('deployed-commit requires a live url and a full SHA.');
   const readiness = [];
   if (values.url) {
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -204,7 +208,12 @@ async function main() {
     }
   }
   // Retry readiness only, never discard browser findings to turn a bad deployment green.
+  if (commit) await verifyLiveDeployment(values.url, commit);
   const report = await runProbe({ url: values.url, screenshotDir: values['screenshot-dir'] });
+  if (commit) {
+    await verifyLiveDeployment(values.url, commit);
+    report.deployedCommit = commit;
+  }
   report.readiness = readiness;
   if (values.url && !readiness.some(({ status }) => status >= 200 && status < 300)) report.status = 'fail';
   if (values['json-out']) await writeReport(values['json-out'], `${JSON.stringify(report, null, 2)}\n`);

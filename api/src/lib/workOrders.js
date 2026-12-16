@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { configuredPremergeRepos, normalizeRepo } = require('./githubAuth');
 const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
+const { projectConfirmedLiveRelease } = require('./liveE2e');
 const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, hasHandoverInjectionBlock } = require('./workOrderHandover');
@@ -225,6 +226,7 @@ function summarizeWorkOrder(workOrder) {
     ...(workOrder.mergeState ? { mergeState: workOrder.mergeState } : {}),
     ...(workOrder.reviewMetrics ? { reviewMetrics: workOrder.reviewMetrics } : {}),
     ...(workOrder.releaseStatus ? { releaseStatus: normalizeReleaseStatus(workOrder) } : {}),
+    liveRelease: projectConfirmedLiveRelease(workOrder.releaseStatus),
     ...(workOrder.followupHook ? { followup: summarizeFollowupHook(workOrder.followupHook) } : {}),
     ...(Array.isArray(workOrder.dependsOn) && workOrder.dependsOn.length > 0 ? { dependsOn: workOrder.dependsOn } : {}),
     ...(workOrder.conflictScope ? { conflictScope: workOrder.conflictScope } : {}),
@@ -257,7 +259,7 @@ function appendResultOrdering(appends) {
 }
 
 function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
-  const { acceptanceCriteria, ...summary } = summarizeWorkOrder(wo);
+  const { acceptanceCriteria, liveRelease, ...summary } = summarizeWorkOrder(wo);
   const appends = Array.isArray(wo.appends) ? wo.appends.filter(Boolean) : [];
   const nodeEntries = Object.entries(wo.nodes || {}).filter(([, node]) => node);
   const clip = (value) => String(value || '').slice(0, 240);
@@ -292,6 +294,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     ...(wo.mergeState ? { mergeState: wo.mergeState } : {}),
     ...(wo.reviewMetrics ? { reviewMetrics: wo.reviewMetrics } : {}),
     ...(summary.releaseStatus ? { releaseStatus: summary.releaseStatus } : {}),
+    liveRelease,
     headSha: wo.headSha,
     targetHostIds: Array.isArray(wo.targetHostIds) ? wo.targetHostIds : nodeEntries.map(([id]) => id),
     createdAt: wo.createdAt,

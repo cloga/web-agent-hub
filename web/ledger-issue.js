@@ -44,6 +44,17 @@
     return row;
   }
 
+  function appendLiveRelease(parent, release, detailed = false) {
+    const presentation = root.DecisionInboxLiveRelease;
+    const status = presentation?.label(release);
+    if (!status) return;
+    const suffix = !detailed && release.deployedCommit ? ` · ${release.deployedCommit.slice(0, 12)}` : '';
+    const badge = element('p', `${status}${suffix}`, release.stage === 'live_failed' ? 'error-text' : '');
+    badge.dataset.liveReleaseStage = release.stage;
+    parent.append(badge);
+    if (detailed) for (const line of presentation.lines(release)) parent.append(element('p', line));
+  }
+
   function field(text, input) {
     const node = element('label', text);
     node.append(input);
@@ -138,6 +149,7 @@
         element('p', `工单：${order.workOrderId}${order.roomTitle ? ` · ${order.roomTitle}` : ''}`),
         stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
         stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
+      appendLiveRelease(this.panel, order.liveRelease, true);
     }
 
     renderOrder(path, { repo, link, workOrder: order }) {
@@ -233,6 +245,7 @@
         card.append(element('h4', order.title),
           stage('执行', label(execution, order.execution?.status), '来源工单', '', order.execution?.observedAt),
           stage('验收', label(acceptance, order.acceptance?.status), '工单验收记录', '', order.acceptance?.observedAt));
+        appendLiveRelease(card, order.liveRelease);
         if (order.prNumbers.length) card.append(element('p', order.prNumbers.map((number) => `PR #${number}`).join('、')));
         card.append(button('打开来源工单', () => this.openSource(order)));
         this.panel.append(card);

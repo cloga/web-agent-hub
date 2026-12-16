@@ -240,6 +240,29 @@ test('release status renders verified evidence per stage and leaves missing stag
   const cloudOnly = normalizeReleaseStatus({
     releaseEvidence: { hostUpdated: { status: 'not_applicable' } },
   });
+
+  test('the delivery digest distinguishes four live release stages and keeps probe details in the work order', () => {
+    const { list, inbox } = makeInbox();
+    const deployedCommit = 'a'.repeat(40);
+    const checkedAt = '2026-12-16T00:00:00.000Z';
+    for (const [stage, label] of [['merged', '已合并'], ['deployed', '已部署 · 待线上实测'],
+      ['live_verified', '线上实测通过'], ['live_failed', '线上实测失败 · 待排查']]) {
+      const terminal = stage.startsWith('live_');
+      const liveRelease = { stage, deployedCommit: stage === 'merged' ? '' : deployedCommit,
+        probeTrack: 'api_live', checkedAt: terminal ? checkedAt : '', probeEvidence: terminal ? 'HTTP receipt evidence' : '' };
+      const workOrderId = `order-${stage}`;
+      inbox.render([{ roomId: 'room', workOrderId, status: 'completed', verificationStatus: 'verified',
+        bucket: 'completed_digest', liveRelease }], { focusWorkOrderId: workOrderId });
+      const card = list.children.find((child) => child.dataset.ledgerWoId === workOrderId);
+      const badge = card.children.find((child) => child.dataset.liveReleaseStage === stage);
+      assert.equal(badge.textContent, stage === 'merged' ? label : `${label} · ${deployedCommit.slice(0, 12)}`);
+      assert.doesNotMatch(card.textContent, /HTTP receipt evidence/);
+      if (terminal) {
+        const detail = openSection(card, '查看验收详情');
+        for (const text of [deployedCommit, 'api_live', checkedAt, 'HTTP receipt evidence']) assert.ok(detail.textContent.includes(text));
+      }
+    }
+  });
   assert.equal(cloudOnly.hostUpdated.status, 'not_applicable');
   const cloudStages = context.DecisionInboxReleaseStages({ status: 'completed', releaseStatus: cloudOnly });
   assert.equal(cloudStages[2].label, '宿主更新：无需更新');

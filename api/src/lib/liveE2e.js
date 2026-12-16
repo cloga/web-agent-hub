@@ -1,6 +1,10 @@
 'use strict';
 
+const { redact } = require('./anomalyInbox');
+
 const LIVE_E2E_TRACKS = Object.freeze(['web_live', 'api_live', 'protocol_live', 'canary_observation', 'exempt']);
+const normalizeDeployedCommit = (sha) => typeof sha === 'string' && sha.length === 40
+  && /^(?!0{40}$)[a-f0-9]{40}$/i.test(sha) ? sha.toLowerCase() : '';
 
 // undefined = absent (v1 compatibility); null = explicitly present but invalid.
 function parseLiveE2e(evidence) {
@@ -52,4 +56,17 @@ function projectLiveRelease(ledger) {
   return ledger.stage === 'merged' || ledger.merged?.status === 'confirmed' ? result : {};
 }
 
-module.exports = { LIVE_E2E_TRACKS, parseLiveE2e, isExemptFileChange, mergedReleaseFields, projectLiveRelease };
+function projectConfirmedLiveRelease(ledger) {
+  const deployedCommit = normalizeDeployedCommit(ledger?.deployed?.sha);
+  if (ledger?.deployed?.status === 'confirmed' && deployedCommit) {
+    const observed = normalizeDeployedCommit(ledger.deployedCommit) === deployedCommit
+      && ['live_verified', 'live_failed'].includes(ledger.stage);
+    const projection = projectLiveRelease({ ...ledger, deployedCommit, stage: observed ? ledger.stage : 'deployed' });
+    return { ...projection, probeEvidence: redact(projection.probeEvidence, 1000) };
+  }
+  return ledger?.merged?.status === 'confirmed' || ledger?.stage === 'merged' ? mergedReleaseFields(ledger.probeTrack) : null;
+}
+
+module.exports = {
+  LIVE_E2E_TRACKS, parseLiveE2e, isExemptFileChange, mergedReleaseFields, projectLiveRelease, projectConfirmedLiveRelease, normalizeDeployedCommit,
+};

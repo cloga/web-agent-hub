@@ -1080,6 +1080,7 @@ const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-o
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 const WATCH_BATCH_PARTITION = 'watch-batch';
 const MAX_WATCH_BATCH_RECORDS = 8;
+const WORK_ORDER_DISPATCH_PARTITION = 'wo_dispatch';
 const INTERNAL_SUPER_MASTER_ROLES = ['super_master_verifier', 'super_master_lead_triage', ROUTED_FOLLOWUP_ROLE];
 
 function watchBatchProperties(batches) {
@@ -1095,7 +1096,7 @@ function dispatchAddress(roomId, dispatchKey, leaseId) {
   const rid = sanitizeId(roomId);
   const hash = crypto.createHash('sha256').update(JSON.stringify([rid, String(dispatchKey || '')])).digest('hex');
   // Only executor claims need to commit in the order's partition. "!" cannot start a sanitized order ID.
-  return leaseId ? { partitionKey: `wo_${rid}`, rowKey: `!${hash}` } : { partitionKey: 'wo_dispatch', rowKey: hash };
+  return leaseId ? { partitionKey: `wo_${rid}`, rowKey: `!${hash}` } : { partitionKey: WORK_ORDER_DISPATCH_PARTITION, rowKey: hash };
 }
 
 function currentExecutor(record, orderId, lease) {
@@ -1199,7 +1200,7 @@ class MemoryStore {
     this.anomalies ||= new Map();
     const record = anomalyInbox.normalizeAnomaly(input, now);
     const old = this.anomalies.get(record.anomalyId);
-    if (old && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return structuredClone(old);
+    if (old && (record.category === anomalyInbox.ISSUE_PATROL_CATEGORY || anomalyInbox.isLiveProbeFailure(record))) return structuredClone(old);
     if (old) { record.occurrences += old.occurrences; record.firstSeenAt = old.firstSeenAt; }
     this.anomalies.set(record.anomalyId, record);
     const sorted = [...this.anomalies.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
@@ -1715,6 +1716,18 @@ class MemoryStore {
       revision,
       load: () => Promise.all(roomIds.map((id) => this.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))),
     };
+  }
+
+  async listLiveE2eWorkOrderPage(after, limit, signal) {
+    const orders = [];
+    for (const roomId of [...this.workOrders.keys()].sort()) {
+      if (after && roomId < after.roomId) continue;
+      signal?.throwIfAborted();
+      orders.push(...sweepMemoryPage([...this.workOrders.get(roomId).values()], 'workOrderId',
+        after?.roomId === roomId ? after.workOrderId : '', limit - orders.length));
+      if (orders.length === limit) break;
+    }
+    return structuredClone(orders);
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
@@ -2748,7 +2761,7 @@ class AzureStorageStore {
       try { old = await this.sessionsTable.getEntity('anomaly', record.anomalyId); }
       catch (error) { if (error.statusCode !== 404) throw error; }
       const previous = old ? JSON.parse(old.payloadJson) : null;
-      if (previous && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return previous;
+      if (previous && (record.category === anomalyInbox.ISSUE_PATROL_CATEGORY || anomalyInbox.isLiveProbeFailure(record))) return previous;
       const next = { ...record, occurrences: (previous?.occurrences || 0) + 1, firstSeenAt: previous?.firstSeenAt || record.firstSeenAt };
       const entity = { partitionKey: 'anomaly', rowKey: record.anomalyId, payloadJson: JSON.stringify(next) };
       try {
@@ -3715,8 +3728,8 @@ class AzureStorageStore {
     return true;
   }
 
-  _downloadJsonBlob(blobKey) {
-    const abortSignal = roomSweepSignal();
+  _downloadJsonBlob(blobKey, signal) {
+    const abortSignal = roomSweepSignal(signal);
     abortSignal?.throwIfAborted();
     return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
   }
@@ -3738,7 +3751,8 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
@@ -3751,7 +3765,7 @@ class AzureStorageStore {
     const unpacked = unpackMessagePayloadFromTable(entity);
     if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
-      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey, abortSignal)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
@@ -3884,6 +3898,38 @@ class AzureStorageStore {
         return entries.every(Boolean) ? entries.map(({ records }) => Array.from(records.values(), ([, order]) => order)) : null;
       },
     };
+  }
+
+  async listLiveE2eWorkOrderPage(after, limit, signal) {
+    await this._ensureInit();
+    const rows = [];
+    const collect = async (filter, afterId = '') => {
+      if (rows.length === limit) return;
+      for await (const row of sweepTableRows(this.sessionsTable, `${filter} and RowKey ge '-'`, afterId, limit - rows.length, signal)) {
+        rows.push(row);
+        if (rows.length === limit) break;
+      }
+    };
+    const partition = after && `wo_${escapeOdata(after.roomId)}`;
+    const dispatch = WORK_ORDER_DISPATCH_PARTITION;
+    if (partition && partition !== dispatch) await collect(`PartitionKey eq '${partition}'`, after.workOrderId);
+    if (!partition || partition < dispatch) {
+      const lower = partition ? `PartitionKey gt '${partition}'` : "PartitionKey ge 'wo_'";
+      await collect(`${lower} and PartitionKey lt '${dispatch}'`);
+    }
+    if (!partition || partition <= dispatch) {
+      // Reservations have no Table roomId property; real rows in a room named "dispatch" do.
+      await collect(`PartitionKey eq '${dispatch}' and roomId eq 'dispatch'`, partition === dispatch ? after.workOrderId : '');
+    }
+    const lower = partition && partition > dispatch ? partition : dispatch;
+    await collect(`PartitionKey gt '${lower}' and PartitionKey lt 'wo\`'`);
+    return mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => {
+      const order = await this._readWorkOrderPayload(row, { projection: 'summary', abortSignal: signal });
+      if (!order || row.partitionKey !== `wo_${order.roomId}` || row.rowKey !== order.workOrderId) {
+        throw new Error('Invalid live E2E work-order row identity.');
+      }
+      return order;
+    });
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {

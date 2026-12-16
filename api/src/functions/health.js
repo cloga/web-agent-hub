@@ -5,6 +5,7 @@ const { getAuthConfig } = require('../lib/auth');
 const { isDeployed, allowDevDefaults } = require('../lib/deploymentEnvironment');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { hubPremergeReadiness } = require('../lib/githubAuth');
+const { getProductionRelease } = require('../lib/postDeployCanary');
 const pkg = require('../../package.json');
 
 async function handleHealth(request, context) {
@@ -28,6 +29,7 @@ async function handleHealth(request, context) {
   const ok = Boolean(auth && originConfigured
     && (!deployed || (storageConfigured && pubsubConfigured && sessionSecretConfigured)));
   if (!ok) context?.error('Hub readiness check failed.');
+  const release = getProductionRelease();
 
   return {
     status: ok ? 200 : 503,
@@ -36,6 +38,7 @@ async function handleHealth(request, context) {
       ok,
       service: 'web-agent-hub-api',
       version: String(pkg.version || '0.1.0'),
+      ...(release ? { deployedCommit: release.sha } : {}),
       storageConfigured,
       pubsubConfigured,
       sessionSecretConfigured: sessionSecretConfigured || dev,
