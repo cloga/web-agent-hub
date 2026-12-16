@@ -45,15 +45,28 @@ function openReviewedPull() {
   };
 }
 
-function driftGitHub(url, { pull, oldBaseSha = SHA_B, baseFiles = [{ filename: 'docs/base.md', status: 'added' }], compareLink } = {}) {
+function branchRef(sha, ref = 'main') {
+  return { ref: `refs/heads/${ref}`, object: { type: 'commit', sha } };
+}
+
+function openPullGitHub(url, pull = openReviewedPull()) {
+  return Response.json(new URL(url).pathname.endsWith(`/git/ref/heads/${pull.base.ref}`)
+    ? branchRef(pull.base.sha, pull.base.ref) : pull);
+}
+
+function driftGitHub(url, { pull, liveBaseSha = pull.base.sha, refSha = liveBaseSha, oldBaseSha = SHA_B,
+  baseFiles = [{ filename: 'docs/base.md', status: 'added' }], compareLink } = {}) {
   const path = new URL(url).pathname;
   const prFiles = [{ filename: 'api/pr.js', status: 'modified' }];
   if (path.endsWith('/pulls/145')) return Response.json({ ...pull, changed_files: prFiles.length });
   if (path.endsWith('/files')) return Response.json(prFiles);
-  if (path.endsWith(`${oldBaseSha}...${pull.base.sha}`) || path.endsWith(`${SHA_B}...${pull.base.sha}`)) {
+  if (path.endsWith(`/git/ref/heads/${pull.base.ref}`)) {
+    return Response.json(branchRef(refSha, pull.base.ref));
+  }
+  if (path.endsWith(`${oldBaseSha}...${liveBaseSha}`) || path.endsWith(`${SHA_B}...${liveBaseSha}`)) {
     const comparedBase = path.split('/').at(-1).split('...')[0];
     return Response.json({
-      status: 'ahead', behind_by: 0, total_commits: 1, commits: [{ sha: pull.base.sha }],
+      status: 'ahead', behind_by: 0, total_commits: 1, commits: [{ sha: liveBaseSha }],
       merge_base_commit: { sha: comparedBase }, files: baseFiles,
     }, compareLink ? { headers: { Link: compareLink } } : {});
   }
@@ -570,7 +583,7 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   assert.equal(fetch.mock.callCount(), 1);
 });
 
-test('a same-branch advance queues a full review without setting the target scope approval flag', async (t) => {
+test('overlapping live base drift queues a full review even when the PR base SHA has not refreshed', async (t) => {
   const store = new storeModule.MemoryStore();
   const workOrder = makeUnifiedOrder({
     verificationStatus: 'verified', verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
@@ -582,8 +595,9 @@ test('a same-branch advance queues a full review without setting the target scop
   });
   await store.createWorkOrder(workOrder.roomId, workOrder);
   const pull = openReviewedPull();
-  pull.base.sha = MERGE_SHA;
-  t.mock.method(globalThis, 'fetch', () => Response.json(pull));
+  t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, {
+    pull, liveBaseSha: MERGE_SHA, baseFiles: [{ filename: 'api/pr.js', status: 'modified' }],
+  }));
   const result = await verifier.dispatchHostPrMerge({
     store, workOrder, hosts: [makeCapableHost('host-a')],
     sendToUser: () => assert.fail('A stale review must not be used to merge'),
@@ -596,7 +610,7 @@ test('a same-branch advance queues a full review without setting the target scop
   assert.notEqual(result.workOrder.verificationScopeRequiresApproval, true);
 });
 
-test('disjoint base drift dispatches against the new base without rewriting the Critic verdict', async (t) => {
+test('disjoint live base drift supersedes a stale PR base SHA without rewriting the Critic verdict', async (t) => {
   const store = new storeModule.MemoryStore();
   const review = {
     verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A, reviewedBase: REVIEW_BASE,
@@ -608,8 +622,7 @@ test('disjoint base drift dispatches against the new base without rewriting the 
   });
   await store.createWorkOrder(workOrder.roomId, workOrder);
   const pull = openReviewedPull();
-  pull.base.sha = MERGE_SHA;
-  t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, { pull }));
+  t.mock.method(globalThis, 'fetch', (url) => driftGitHub(url, { pull, liveBaseSha: MERGE_SHA }));
   const result = await verifier.dispatchHostPrMerge({
     store, workOrder, hosts: [makeCapableHost('host-a')],
     sendToUser: async () => ({ sent: true }),
@@ -630,6 +643,7 @@ test('GitHub base drift proof fails closed on rename overlap and incomplete comp
   });
   for (const [label, args, expected] of [
     ['case-folded rename origin', { baseFiles: [{ filename: 'docs/moved.js', previous_filename: 'API/pr.js', status: 'renamed' }] }, 'overlap'],
+    ['live base advanced during proof', { refSha: MERGE_SHA }, 'unavailable'],
     ['pagination', { compareLink: '<https://api.github.com/next>; rel="next"' }, 'unavailable'],
     ['GitHub compare file cap', { baseFiles: Array.from({ length: 300 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'added' })) }, 'unavailable'],
   ]) await t.test(label, async (t) => {
@@ -642,7 +656,7 @@ test('merge lease expiry permits safe redispatch, preserving idempotency and L3 
   configureMergeOwner(t);
   const store = new storeModule.MemoryStore();
   const nowMs = Date.parse('2026-12-15T00:00:00Z');
-  t.mock.method(globalThis, 'fetch', () => Response.json(openReviewedPull()));
+  t.mock.method(globalThis, 'fetch', (url) => openPullGitHub(url));
   const baseOrder = makeUnifiedOrder({
     verificationStatus: 'verified',
     verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
@@ -807,8 +821,8 @@ async function dispatchedMerge(t, { adapterType = 'copilot-cli', riskTier = 'L2'
   const commands = [];
   let wire;
   const open = openReviewedPull();
-  if (advancedBase) open.base.sha = ADVANCED_BASE;
-  t.mock.method(globalThis, 'fetch', (url) => advancedBase ? driftGitHub(url, { pull: open }) : Response.json(open));
+  t.mock.method(globalThis, 'fetch', (url) => advancedBase
+    ? driftGitHub(url, { pull: open, liveBaseSha: ADVANCED_BASE }) : openPullGitHub(url, open));
   const sent = await verifier.dispatchHostPrMerge({
     store, workOrder: order, hosts: [host], nowMs: start,
     sendToUser: (args) => sendToUser({ ...args, fetchImpl: async (url, options) => {
@@ -860,6 +874,9 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       let head = SHA_A;
       const gh = async (args) => {
         calls.push(args);
+        if (args[0] === 'api' && args[1].includes('/git/ref/')) {
+          return { code: 0, stdout: JSON.stringify(branchRef(ADVANCED_BASE)) };
+        }
         if (args[0] === 'api') {
           if (scenario === 'conflict') return { code: 1, stderr: 'gh: Merge conflict (HTTP 422)' };
           head = SYNCED_HEAD;
@@ -869,7 +886,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
         const merged = calls.some((args) => args[1] === 'merge');
         return { code: 0, stdout: JSON.stringify({
           state: merged ? 'MERGED' : 'OPEN', isDraft: false, headRefOid: head,
-          baseRefName: 'main', baseRefOid: ADVANCED_BASE, mergeCommit: merged ? { oid: MERGE_SHA } : null,
+          baseRefName: 'main', baseRefOid: SHA_B, mergeCommit: merged ? { oid: MERGE_SHA } : null,
           mergeStateStatus: head === SHA_A ? 'BEHIND' : 'CLEAN',
           statusCheckRollup: PREMERGE_REQUIRED_CHECKS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
         }) };
@@ -879,7 +896,8 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
       if (scenario === 'L3' || scenario === 'conflict') {
         assert.equal(receipt.code, scenario === 'L3' ? 'POLICY_BLOCKED' : 'BRANCH_UPDATE_CONFLICT');
         assert.equal((await f.read()).verificationStatus, 'pending_verification');
-        assert.deepEqual(calls.map((args) => args[0]), scenario === 'L3' ? ['pr'] : ['pr', 'api']);
+        assert.deepEqual(calls.filter((args) => !args[1].includes('/git/ref/')).map((args) => args[0]),
+          scenario === 'L3' ? ['pr'] : ['pr', 'api']);
         return;
       }
       assert.equal(receipt.code, 'BRANCH_UPDATED_CLEAN');
@@ -915,7 +933,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
           const base = file('docs/base.md', 'e');
           return Response.json({ sha, truncated: false, tree: sha.startsWith('a') ? [pr] : sha.startsWith('b') ? [base] : [pr, base] });
         }
-        return driftGitHub(url, { pull });
+        return driftGitHub(url, { pull, liveBaseSha: ADVANCED_BASE });
       };
       await f.sweep(f.start);
       assert.equal(f.commands.filter((command) => command.type === 'work_order.merge_pr').length, 1);
@@ -950,7 +968,7 @@ test('BEHIND Tier-1 sync rebinds only after exact-head CI and merge proof; unsaf
         nowIso: new Date(f.start + 60_001).toISOString(),
       });
       assert.equal(result.workOrder.mergeState.status, 'merged');
-      assert.deepEqual(calls.filter((args) => args[0] === 'api' || args[1] === 'merge').map((args) => args[0]), ['api', 'pr']);
+      assert.deepEqual(calls.filter((args) => args[2] === 'PUT' || args[1] === 'merge').map((args) => args[0]), ['api', 'pr']);
       assert.ok(calls.find((args) => args[1] === 'merge').includes('--squash'));
       assert.equal(calls.flat().includes('--admin'), false);
     });
@@ -1123,7 +1141,7 @@ for (const transport of [202, 'timeout']) {
 
 test('a replacement review of the same head does not inherit a late merge callback', async (t) => {
   const f = await dispatchedMerge(t);
-  f.observe = () => Response.json(openReviewedPull());
+  f.observe = (_options, url) => openPullGitHub(url);
   const prior = await f.read();
   const { workOrder } = await f.store.mutateWorkOrder(f.roomId, f.workOrderId, () => ({ patch: {
     verificationRunId: 'replacement', mergeState: null,
@@ -1396,7 +1414,7 @@ test('L3 Decision Inbox approve requires exact SHA and sends the merge to the ho
   ]);
   const sends = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (new URL(url).origin === 'https://api.github.com') return Response.json(openReviewedPull());
+    if (new URL(url).origin === 'https://api.github.com') return openPullGitHub(url);
     assert.equal(new URL(url).origin, 'https://pubsub.example.test');
     const envelope = JSON.parse(options.body);
     if (envelope.type === 'work_order.merge_pr') sends.push({ url, envelope });

@@ -146,7 +146,14 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
       ? { repo, prNumber: pr.number, ref, sha: sha.toLowerCase() } : null;
   }
 
-  async function readPullRequestBase(prNumber, headSha, { allowMerged = false } = {}) {
+  async function readBaseBranchSha(ref, token) {
+    const encoded = ref.split('/').map(encodeURIComponent).join('/');
+    const { value } = await read(`/git/ref/heads/${encoded}`, token);
+    return value?.ref === `refs/heads/${ref}` && value.object?.type === 'commit' && commitSha(value.object.sha)
+      ? value.object.sha.toLowerCase() : null;
+  }
+
+  async function readPullRequestBase(prNumber, headSha, { allowMerged = false, liveBaseRef } = {}) {
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha)) return { status: 'unavailable' };
     const accessToken = repoReadToken();
     const { value: pr, httpStatus, rateLimited } = await getPullRequest(prNumber, accessToken);
@@ -159,6 +166,10 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     }
     const reviewable = (pr.state === 'open' || (allowMerged && pr.state === 'closed' && pr.merged === true)) && pr.draft === false;
     if (pr.head?.sha !== headSha || !reviewable) return { status: 'changed' };
+    if (pr.state === 'open' && base.ref === liveBaseRef) {
+      base.sha = await readBaseBranchSha(base.ref, accessToken);
+      if (!base.sha) return { status: 'unavailable' };
+    }
     const merged = pr.state === 'closed' && pr.merged === true
       && hasCompleteMergeReceipt(pr) && Date.parse(pr.merged_at) <= Date.now();
     return {
@@ -186,8 +197,7 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     if (![oldBaseSha, newBaseSha, headSha, reviewedHeadSha].every(commitSha)
       || !Number.isSafeInteger(prNumber) || prNumber < 1 || !baseRef) return unavailable;
     const token = repoReadToken();
-    const bound = (pr) => pr?.state === 'open' && pr.draft === false && pr.head?.sha === headSha
-      && pr.base?.sha === newBaseSha && pr.base.ref === baseRef;
+    const bound = (pr) => pr?.state === 'open' && pr.draft === false && pr.head?.sha === headSha && pr.base?.ref === baseRef;
     const { value: pr } = await getPullRequest(prNumber, token);
     if (!bound(pr) || !Number.isSafeInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > MAX_PR_FILES) {
       return unavailable;
@@ -212,8 +222,10 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
       || (oldBaseSha !== newBaseSha && (baseDiff.value.status !== 'ahead' || baseDiff.value.commits.at(-1)?.sha !== newBaseSha))) {
       return unavailable;
     }
-    const { value: current } = await getPullRequest(prNumber, token);
-    if (!bound(current) || current.changed_files !== pr.changed_files) return unavailable;
+    const [{ value: current }, liveBaseSha] = await Promise.all([
+      getPullRequest(prNumber, token), readBaseBranchSha(baseRef, token),
+    ]);
+    if (!bound(current) || current.changed_files !== pr.changed_files || liveBaseSha !== newBaseSha) return unavailable;
     // Include the immutable reviewed diff: the live diff alone can shrink when
     // the base takes a PR change. Include directory/file collisions as overlap.
     const candidatePaths = [...new Set([...reviewedFiles, ...prFiles].map(foldedPath))];
@@ -484,6 +496,11 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
       return blocked('GitHub PR diff changed while verifying live_e2e exempt.');
     }
     const base = pullRequestBase(current);
+    if (base) {
+      // GitHub may retain the PR's prior base SHA after its target branch advances.
+      base.sha = await readBaseBranchSha(base.ref, accessToken);
+      if (!base.sha) return blocked('The current PR base branch tip could not be verified.', { unavailable: true });
+    }
     return { ...binding, status: 'passed', runId: run.id, checkRuns: requiredRuns, ...(base ? { base } : {}),
       ...(exempt ? { docsTestsOnly: true } : {}) };
   }

@@ -532,10 +532,12 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
   const { reviewBase, headSha } = workOrder.verificationPrecheck || {};
   if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
   const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
-  const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, { allowMerged: !isUnifiedPremergeOrder(workOrder) });
+  const unified = isUnifiedPremergeOrder(workOrder);
+  const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, unified
+    ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
   if (observed.status !== 'confirmed' || samePrTarget(reviewBase, observed.base)) return observed;
   const scopeChanged = !samePrScope(reviewBase, observed.base);
-  const pr = allowTier1Reuse && !scopeChanged && isUnifiedPremergeOrder(workOrder) && verifiedPremergePr(workOrder);
+  const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
   if (pr && (!mergeNeedsApproval(workOrder, pr)
     || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
     const [drift, mergeBaseSha] = await Promise.all([
@@ -1997,7 +1999,7 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
   let ci;
   let code = 'CI_WAIT_EXHAUSTED';
   if (nowMs < update.deadlineAt) {
-    observed = await reader.readPullRequestBase(merge.prNumber, update.headSha);
+    observed = await reader.readPullRequestBase(merge.prNumber, update.headSha, { liveBaseRef: reviewBase.ref });
     code = 'BRANCH_UPDATE_BINDING_CHANGED';
     if (observed.status === 'confirmed' && samePrTarget(observed.base, reviewBase)) {
       ci = await reader.verifyPremerge({ prNumber: merge.prNumber, headSha: update.headSha,

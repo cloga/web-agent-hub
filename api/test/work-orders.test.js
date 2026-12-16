@@ -128,6 +128,9 @@ test('Stage-1 verifies the bound PR and all five GitHub Actions checks independe
         if (path === `/compare/${baseSha}...${sha}?per_page=1`) {
           return Response.json({ merge_base_commit: { sha: mergeBaseSha } });
         }
+        if (path === `/git/ref/heads/${retarget ? 'release' : 'main'}`) {
+          return Response.json({ ref: `refs/heads/${retarget ? 'release' : 'main'}`, object: { type: 'commit', sha: baseSha } });
+        }
         if (path === `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`) {
           return Response.json({ total_count: 1, workflow_runs: [{
             id: 11, check_suite_id: 12, path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success',

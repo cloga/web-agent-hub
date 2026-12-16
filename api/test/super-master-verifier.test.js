@@ -161,6 +161,9 @@ async function fixture(t, adapterType = 'copilot-cli') {
         head: { sha: githubHeadSha }, base: { ref: PR_BASE.ref, sha: PR_BASE.sha, repo: { full_name: PR_BASE.repo } },
         ...(githubMergeReceipt ? { state: 'closed', merged: true, ...githubMergeReceipt } : {}),
       });
+      if (requestUrl.pathname === `/repos/${PR_BASE.repo}/git/ref/heads/${PR_BASE.ref}`) {
+        return Response.json({ ref: `refs/heads/${PR_BASE.ref}`, object: { type: 'commit', sha: PR_BASE.sha } });
+      }
       if (requestUrl.pathname === `/repos/example/project/compare/${PR_BASE.sha}...${githubHeadSha}`) {
         return Response.json({ merge_base_commit: { sha: PR_BASE.mergeBaseSha } });
       }
@@ -5047,6 +5050,9 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
         number: base.prNumber, html_url: ready(base.prNumber, headSha).prUrl, state: 'open', draft: false,
         head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } },
       });
+      if (pathname === `/repos/${repo}/git/ref/heads/${base.ref}`) {
+        return Response.json({ ref: `refs/heads/${base.ref}`, object: { type: 'commit', sha: base.sha } });
+      }
       if (pathname === `/repos/${repo}/actions/workflows/ci.yml/runs`) {
         assert.equal(searchParams.get('head_sha'), headSha);
         const id = ++ciReads;
