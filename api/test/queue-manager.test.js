@@ -362,7 +362,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   };
   const els = { chatTitle: { textContent: '' } };
   let renderCount = 0;
-  const context = actualFunctions(['isWorkOrderExecutionSession', 'loadMessages'], {
+  const context = actualFunctions(['loadMessages'], {
     state,
     els,
     async refreshQueue() {},
@@ -378,7 +378,6 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     getGithubAuth: () => ({ restoreSession() {} }),
     markSessionRead() {},
     renderBackToSourceButton() {},
-    renderReadonlyWatchBanner() {},
     syncPeerControls() {},
     renderSessions() {},
     renderRoomBatchBanner() {},
@@ -404,25 +403,21 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   // Newer request resolves first
   resolvers[1]({
     messages: [{ messageId: 'm-new', role: 'assistant', content: 'newer' }],
-    session: { sessionId: 's1', title: 'Newer Title', workOrderId: 'order', workOrderRoomId: 'sm' },
-    workOrderExecutionState: 'active',
+    session: { sessionId: 's1', title: 'Newer Title' },
   });
   await p2;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
-  assert.equal(state.workOrderExecutionState, 'active');
 
   // Stale request resolves later and MUST be ignored
   const rendersAfterNew = renderCount;
   resolvers[0]({
     messages: [{ messageId: 'm-old', role: 'assistant', content: 'stale' }],
-    session: { sessionId: 's1', title: 'Stale Title', workOrderId: 'order', workOrderRoomId: 'sm' },
-    workOrderExecutionState: 'ended',
+    session: { sessionId: 's1', title: 'Stale Title' },
   });
   await p1;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
-  assert.equal(state.workOrderExecutionState, 'active', 'a stale response cannot change the execution badge');
   assert.equal(renderCount, rendersAfterNew);
 });
 
@@ -456,7 +451,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
     promptInput: { value: '' },
     chatTitle: { textContent: '新对话' },
   };
-  const context = actualFunctions(['isWorkOrderExecutionSession', 'getComposerReasoningOverride', 'dispatchTurn'], {
+  const context = actualFunctions(['getComposerReasoningOverride', 'dispatchTurn'], {
     state,
     els,
     canEditComposerReasoning: () => false,

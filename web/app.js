@@ -591,7 +591,6 @@
     hostRefreshTimer: null,
     sessions: [],
     activeSessionId: null,
-    workOrderExecutionState: '',
     loadingSession: false,
     loadingSessionTimer: null,
     syncingSessionState: false,
@@ -936,8 +935,6 @@
     approvalAllowBtn: document.getElementById('approval-allow-btn'),
     approvalRejectBtn: document.getElementById('approval-reject-btn'),
     readonlyWatchBanner: document.getElementById('readonly-watch-banner'),
-    workOrderExecutionBanner: document.getElementById('work-order-execution-banner'),
-    workOrderExecutionTitle: document.getElementById('work-order-execution-title'),
     readonlyWatchContent: document.getElementById('readonly-watch-content'),
     readonlyWatchTitle: document.getElementById('readonly-watch-title'),
     readonlyWatchShort: document.getElementById('readonly-watch-short'),
@@ -3610,7 +3607,8 @@
         els.roomRenameBtn.classList.add('hidden');
       }
     }
-    if (els.locateSessionBtn) els.locateSessionBtn.classList.toggle('hidden', !hasSessionId || isSmActive || isWorkOrderExecutionSession(activeSession));
+    if (els.locateSessionBtn) els.locateSessionBtn.classList.toggle('hidden',
+      !hasSessionId || isSmActive || isWorkOrderExecutionSession(activeSession));
     if (els.copySessionIdBtn) els.copySessionIdBtn.classList.toggle('hidden', !hasSessionId || isSmActive);
     if (els.roomMembersBtn) els.roomMembersBtn.classList.add('hidden');
     if (els.smLedgerBtn) els.smLedgerBtn.classList.toggle('hidden', !isSmActive);
@@ -12558,19 +12556,6 @@
 
   function renderReadonlyWatchBanner() {
     if (!els.readonlyWatchBanner) return;
-    const activeSession = getActiveSession();
-    const execution = isWorkOrderExecutionSession(activeSession);
-    const loadingSession = Boolean(state.activeSessionId && !activeSession);
-    const locked = execution || loadingSession;
-    els.workOrderExecutionBanner.classList.toggle('hidden', !execution || Boolean(state.gameRoom?.active));
-    if (execution) {
-      const title = state.workOrderExecutionState === 'ended' ? '派单执行 · 已结束只读' : '派单执行';
-      if (els.workOrderExecutionTitle.textContent !== title) els.workOrderExecutionTitle.textContent = title;
-    }
-    els.attachBtn.disabled = locked;
-    els.fileInput.disabled = locked;
-    if (els.folderInput) els.folderInput.disabled = locked;
-    if (els.steerBtn) els.steerBtn.disabled = locked || state.sendingTurn;
     if (state.gameRoom && state.gameRoom.active) {
       els.readonlyWatchBanner.classList.add('hidden');
       els.readonlyWatchBanner.classList.remove('expanded');
@@ -12578,16 +12563,17 @@
       if (els.composer) els.composer.classList.add('hidden');
       return;
     }
-    const archived = isArchivedSuperMaster(activeSession);
-    const meta = archived || locked ? null : getActiveDesktopWatchMeta();
+    const archived = isArchivedSuperMaster(getActiveSession());
+    const meta = archived ? null : getActiveDesktopWatchMeta();
     if (!meta) {
       els.readonlyWatchBanner.classList.add('hidden');
       els.readonlyWatchBanner.classList.remove('expanded');
-      if (els.composerWrap) els.composerWrap.classList.toggle('hidden', archived || locked);
-      els.sendBtn.disabled = archived || locked || state.sendingTurn;
-      els.promptInput.disabled = archived || locked;
+      if (els.composerWrap) els.composerWrap.classList.toggle('hidden', archived);
+      els.sendBtn.disabled = archived;
+      els.promptInput.disabled = archived;
       return;
     }
+    const activeSession = getActiveSession();
     if (meta.desktopSession && meta.desktopSession.title && !(activeSession && activeSession.titleCustom && activeSession.title)) {
       els.chatTitle.textContent = meta.desktopSession.title;
     }
@@ -12850,7 +12836,7 @@
   }
 
   function setPendingReplyTo(target) {
-    if (!target?.messageId || isWorkOrderExecutionSession(getActiveSession())) return;
+    if (!target || !target.messageId) return;
     state.pendingReplyTo = target;
     renderReplyQuoteBanner();
     if (els.promptInput && !els.promptInput.disabled) {
@@ -13055,7 +13041,7 @@
   }
 
   async function refreshQueue(sessionId, { resetRetry = false } = {}) {
-    if (!sessionId || isWorkOrderExecutionSession(state.sessions.find((session) => session.sessionId === sessionId))) return;
+    if (!sessionId) return;
     if (resetRetry || queueSyncRetry.sessionId !== sessionId) {
       if (queueSyncRetry.timer) {
         clearTimeout(queueSyncRetry.timer);
@@ -13165,10 +13151,6 @@
 
   function renderQueueBanner({ focusEditor = false } = {}) {
     if (!els.queueBanner) return;
-    if (isWorkOrderExecutionSession(getActiveSession())) {
-      els.queueBanner.classList.add('hidden');
-      return;
-    }
     if (draggedQueueItem?.sessionId === state.activeSessionId) return;
     draggedQueueItem = null;
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
@@ -13755,7 +13737,6 @@
       const awaitingReply = Boolean(state.streamingTurnId)
         || countLiveRoomStreams(state.activeSessionId) > 0
         || isRoomSessionBusyOnServer(activeSess)
-        || (isWorkOrderExecutionSession(activeSess) && state.workOrderExecutionState === 'active')
         || Date.now() < state.pendingReplyPollUntil;
       if (awaitingReply) {
         loadMessages(state.activeSessionId, { isPoll: true }).catch(() => {});
@@ -14434,7 +14415,6 @@
       const awaitingReply = Boolean(state.streamingTurnId)
         || countLiveRoomStreams(state.activeSessionId) > 0
         || isRoomSessionBusyOnServer(activeSess)
-        || (isWorkOrderExecutionSession(activeSess) && state.workOrderExecutionState === 'active')
         || Date.now() < state.pendingReplyPollUntil;
       // In polling mode (!wsConnected), still refresh the active session every 5s even when idle
       // so messages persisted slightly late or from other devices never stay blank.
@@ -15756,7 +15736,6 @@
     state.activeSessionId = sessionId;
     saveActiveSessionId(sessionId);
     if (changed) {
-      state.workOrderExecutionState = '';
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
@@ -16287,12 +16266,6 @@
         state.sessions.unshift(data.session);
         renderSessions();
       } else {
-        let metaChanged = false;
-        if (isWorkOrderExecutionSession(data.session) && !isWorkOrderExecutionSession(existing)) {
-          existing.workOrderId = data.session.workOrderId;
-          existing.workOrderRoomId = data.session.workOrderRoomId;
-          metaChanged = true;
-        }
         if (Array.isArray(data.session.blockedPeerSessionIds)) {
           existing.blockedPeerSessionIds = data.session.blockedPeerSessionIds;
         }
@@ -16301,6 +16274,7 @@
           existing.sourceSessionTitle = data.session.sourceSessionTitle || '';
           existing.sourceTurnId = data.session.sourceTurnId || '';
         }
+        let metaChanged = false;
         if (data.session.title && existing.title !== data.session.title) {
           existing.title = data.session.title;
           metaChanged = true;
@@ -16336,10 +16310,6 @@
         renderHosts();
       }
     }
-    if (isWorkOrderExecutionSession(active) && data.workOrderExecutionState) {
-      state.workOrderExecutionState = data.workOrderExecutionState;
-    }
-    renderReadonlyWatchBanner();
     if (state.messages.length > 0 || !data.syncRequested) {
       setSessionLoading(false);
     } else if (!state.wsConnected) {
@@ -16611,7 +16581,6 @@
   }
 
   async function handleSelectedFiles(rawFiles, { isFolder = false } = {}) {
-    if (els.promptInput.disabled) return;
     const filtered = isFolder
       ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f))
       : rawFiles.filter((f) => f && f.size > 0);
@@ -18997,7 +18966,7 @@
     replyTo = null,
     retrySteerBody = null,
   }) {
-    if (state.sendingTurn || isWorkOrderExecutionSession(getActiveSession())) return;
+    if (state.sendingTurn) return;
     state.sendingTurn = true;
     const replyToMessageId = (replyTo && replyTo.messageId) ? String(replyTo.messageId) : '';
     const replyToMeta = replyToMessageId
@@ -19327,7 +19296,7 @@
   }
 
   async function submitComposerDraft(deliveryMode) {
-    if (els.promptInput.disabled || isComposerPreferenceSavePending()) return;
+    if (isComposerPreferenceSavePending()) return;
     const session = getActiveSession();
     if (deliveryMode === 'steer' && session?.isSuperMaster && getComposerReasoningOverride(session)?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持插队，请先关闭覆写。');

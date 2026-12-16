@@ -79,6 +79,22 @@ test('independent clients share one order without losing updates or duplicating 
   assert.deepEqual(keys(await read()), [winner]);
 });
 
+test('work-order sessions and their native aliases cannot reappear as sidebar favorites', async (t) => {
+  const store = await fixture(t);
+  const executionKey = JSON.stringify(['execution']);
+  await store.createSession({
+    sessionId: 'execution', hostId: 'fixture-dsh', memberId: 'alpha', workspaceId: 'repo',
+    workOrderId: 'order', workOrderRoomId: 'super-master', dshSessionId: 'same-native-id',
+  });
+  const { sessions, favorites } = (await handleListSessions(request())).jsonBody;
+  assert.ok(sessions.some((session) => session.sessionId === 'execution'), 'the session record remains available for direct navigation');
+  for (const key of [executionKey, nativeKey]) {
+    assert.equal((await edit({ action: 'add', key, revision: favorites.revision })).status, 404);
+  }
+  assert.equal((await edit({ action: 'add', key: hubKey, revision: favorites.revision })).status, 200);
+  assert.deepEqual(keys(await read()), [hubKey]);
+});
+
 test('provenance is authorized, keeps raw native collisions separate, and survives truncation and offline hosts', async (t) => {
   const store = await fixture(t);
   for (const [revision, key] of [nativeKey, peerKey, hubKey].entries()) {

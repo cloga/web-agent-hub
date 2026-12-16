@@ -15,7 +15,6 @@ Module._load = function patchedLoad(request, parent, isMain) {
 
 const { AzureStorageStore, MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
-const { createFavoriteResolver } = require('../src/lib/sessionFavorites');
 const { startIsolatedVerification } = require('../src/lib/superMasterVerifier');
 const {
   computeDispatchKey,
@@ -617,59 +616,6 @@ async function compactHistoryFixture() {
   };
   return { store, order, originalAt };
 }
-
-test('execution history reports only the bound worker and append status, without offering execution sessions as favorites', async (t) => {
-  for (const [name, value] of Object.entries({ HUB_SESSION_SECRET: 'fixture-execution-history', HUB_OWNER_GITHUB_LOGIN: 'example-owner' })) {
-    const previous = process.env[name];
-    process.env[name] = value;
-    t.after(() => {
-      if (previous === undefined) delete process.env[name];
-      else process.env[name] = previous;
-    });
-  }
-  const store = new MemoryStore();
-  resetStoreForTest(store);
-  t.after(() => resetStoreForTest(null));
-  const memberId = 'owner';
-  const hostId = 'worker';
-  const { sessionId: roomId } = await store.createSession({ memberId, hostId, isSuperMaster: true });
-  const workOrderId = 'order';
-  const execution = await store.createSession({ memberId, hostId, workOrderId, workOrderRoomId: roomId });
-  const direct = await store.createSession({ memberId, hostId, title: '[派单] not an execution', sourceSessionId: roomId });
-  const room = await store.createSession({ memberId, kind: 'room' });
-  const headers = { cookie: buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] };
-  const history = (sessionId) => handleListMessages({ headers, params: { sessionId }, url: 'http://localhost/?limit=60' });
-  await store.appendMessage(execution.sessionId, { role: 'user', content: 'Dispatch instruction' });
-  await store.appendMessage(execution.sessionId, { role: 'assistant', content: 'Worker result' });
-  await store.createWorkOrder(roomId, {
-    workOrderId, status: 'running', targetHostIds: [hostId, 'other'],
-    nodes: { [hostId]: { execSessionId: execution.sessionId, status: 'running' }, other: { status: 'running' } },
-    appends: [],
-  });
-  const first = await history(execution.sessionId);
-  assert.equal(first.status, 200);
-  assert.equal(first.jsonBody.workOrderExecutionState, 'active');
-  assert.deepEqual(first.jsonBody.messages.map((message) => message.content), ['Dispatch instruction', 'Worker result']);
-  const updateExecution = (edit) => store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: edit(order) }));
-  await updateExecution((order) => ({
-    ...order, nodes: { ...order.nodes, [hostId]: { ...order.nodes[hostId], status: 'completed' } },
-  }));
-  assert.equal((await history(execution.sessionId)).jsonBody.workOrderExecutionState, 'ended', 'another worker is still running');
-  await updateExecution((order) => ({
-    ...order, appends: [{ status: 'queued', targetHostId: hostId, execSessionId: execution.sessionId }],
-  }));
-  assert.equal((await history(execution.sessionId)).jsonBody.workOrderExecutionState, 'active');
-  await updateExecution((order) => ({ ...order, status: 'stopped' }));
-  assert.equal((await history(execution.sessionId)).jsonBody.workOrderExecutionState, 'ended');
-  for (const id of [direct.sessionId, room.sessionId, roomId]) {
-    assert.equal((await history(id)).jsonBody.workOrderExecutionState, undefined);
-  }
-  const resolveFavorite = createFavoriteResolver({ role: 'owner', memberId }, [direct, execution], {
-    hostMap: new Map([[hostId, { hostId }]]), nodeMap: new Map(),
-  });
-  assert.equal(resolveFavorite({ key: JSON.stringify([execution.sessionId]) }), null);
-  assert.equal(resolveFavorite({ key: JSON.stringify([direct.sessionId]) }).sessionId, direct.sessionId);
-});
 
 test('workOrders status views filter before limiting and keep ledger text out of compact responses', async (t) => {
   const env = { HUB_SESSION_SECRET: 'fixture-work-order-status', HUB_OWNER_GITHUB_LOGIN: 'example-owner' };

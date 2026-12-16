@@ -28,6 +28,19 @@ test('sidebar mounts Favorites after Super Master without changing the order of 
     ['favoritesSection', 'empty', 'section', 'offlineSection']);
 });
 
+test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('  function isWorkOrderExecutionSession('),
+    app.indexOf('  function getCurrentSuperMasterSession(')), context);
+  const matches = context.isWorkOrderExecutionSession;
+  const binding = { workOrderId: 'order', workOrderRoomId: 'sm' };
+  assert.equal(matches({ kind: 'single', ...binding, title: 'Renamed child' }), true);
+  assert.equal(matches({ title: '[派单] Visible chat', sourceSessionId: 'sm' }), false);
+  assert.equal(matches({ workOrderId: 'order' }), false);
+  assert.equal(matches({ kind: 'room', ...binding }), false);
+  assert.equal(matches({ isSuperMaster: true, ...binding }), false);
+});
+
 test('host status shows only connectivity and the active turn count', () => {
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),
