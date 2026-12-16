@@ -5167,10 +5167,12 @@ test('unified premerge records the exact approval trigger or clears an ungrounde
   const policyPath = 'config/human-approval-paths.json';
   const policy = structuredClone(require('../../config/human-approval-paths.json'));
   policy.groups.owner_protected.prefixes.push('ops/deploy/');
-  const reason = 'Provision an additional paid Azure database for production.';
   const ordinary = [{ filename: 'api/src/lib/ordinary.js', status: 'modified' }];
-  for (const [label, files, claimed, approvalReason, source, paths] of [
+  for (const [label, files, claimed, approvalReason, source, paths, riskTier = 'L2'] of [
     ['ordinary L2', ordinary, true, '/spec approval required', null, []],
+    ['ordinary L1 with a generic reason', ordinary, true, 'Human approval is required before merging this PR.', null, [], 'L1'],
+    ['ordinary L2 with a blank reason', ordinary, true, ' \t ', null, []],
+    ['reason without an approval claim', ordinary, false, 'Disable production auth', null, []],
     ['protected rename origin', [{ filename: 'docs/old-policy.md', previous_filename: policyPath, status: 'renamed' }],
       false, '', 'protected_path', [policyPath]],
     ['owner-protected prefix', [{ filename: 'ops/deploy/task.yml', status: 'added' }],
@@ -5184,7 +5186,14 @@ test('unified premerge records the exact approval trigger or clears an ungrounde
       patch: '@@ -1,0 +1 @@\n+name: Test' }], false, '', 'verification_unavailable', []],
     ['unavailable files', null, false, '', 'verification_unavailable', []],
     ['unavailable policy', ordinary, false, '', 'verification_unavailable', []],
-    ['concrete worker reason', ordinary, true, reason, 'worker_explicit_reason', []],
+    ['concrete worker reason', ordinary, true, 'Provision an additional paid Azure database for production.', 'worker_explicit_reason', []],
+    ['concise Chinese cloud cost', ordinary, true, '开通付费云资源并产生额外费用', 'worker_explicit_reason', []],
+    ['concise Chinese security change', ordinary, true, '关闭生产接口认证', 'worker_explicit_reason', []],
+    ['concise English destructive action', ordinary, true, 'Drop customer database', 'worker_explicit_reason', []],
+    ['concise English product decision', ordinary, true, 'Decide product policy', 'worker_explicit_reason', []],
+    ['concise English interactive auth', ordinary, true, 'Complete 2FA', 'worker_explicit_reason', [], 'L1'],
+    ['Unicode reason at the 500-character limit', ordinary, true,
+      `${'🚦'.repeat(487)} Complete 2FA`, 'worker_explicit_reason', []],
   ]) await t.test(label, async (t) => {
     const f = await fixture(t);
     const { roomId, workOrderId } = f.workOrder;
@@ -5227,7 +5236,7 @@ test('unified premerge records the exact approval trigger or clears an ungrounde
       verificationStrategy: 'hub_unified_premerge',
       deliveryEvidence: extractWorkOrderDeliveryEvidence({
         turnId: 'delivery', role: 'assistant', status: 'completed',
-        deliveryEvidence: { state: 'pr_ready', repo, prNumber, prUrl, headSha: SHA, riskTier: 'L2',
+        deliveryEvidence: { state: 'pr_ready', repo, prNumber, prUrl, headSha: SHA, riskTier,
           requiresHumanApproval: claimed, approvalReason },
       }, order, { sessionId: f.execution.sessionId, turnId: 'delivery' }),
     } }));
@@ -5238,14 +5247,15 @@ test('unified premerge records the exact approval trigger or clears an ungrounde
     assert.equal(saved.pendingHumanApproval, Boolean(source));
     assert.equal(verifier.planHostPrMerge(saved).eligible, !source);
     if (!source) {
-      assert.equal(saved.ungroundedL2ApprovalCleared, true);
+      assert.equal(saved.ungroundedL2ApprovalCleared, claimed);
       assert.equal(saved.mergeState.status, 'merge_eligible');
       assert.equal(saved.approvalTrigger ?? null, null);
       return;
     }
+    assert.equal(saved.ungroundedL2ApprovalCleared, false);
     assert.deepEqual(saved.approvalTrigger, {
-      source, riskTier: source === 'protected_path' ? 'L3' : 'L2', matchedPaths: paths,
-      reason: source === 'worker_explicit_reason' ? reason : saved.approvalTrigger?.reason,
+      source, riskTier: source === 'protected_path' ? 'L3' : riskTier, matchedPaths: paths,
+      reason: source === 'worker_explicit_reason' ? approvalReason : saved.approvalTrigger?.reason,
     });
     assert.ok(saved.approvalTrigger.reason);
     assert.match(require('../src/lib/workOrderInbox').buildDecisionBrief(saved).whyNeedYou,

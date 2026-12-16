@@ -79,12 +79,14 @@ async function matchApprovalPolicy(files, policies, readBlob) {
 }
 
 function normalizeApprovalReason(value) {
-  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').slice(0, MAX_APPROVAL_REASON) : '';
+  if (typeof value !== 'string') return '';
+  const reason = value.trim().replace(/\s+/g, ' ');
+  return [...reason].slice(0, MAX_APPROVAL_REASON).join('');
 }
 
 function concreteApprovalReason(reason) {
   // A tier label, generic request for approval, or a /spec checkpoint is not a boundary.
-  return reason.length >= 24 && [
+  return [
     /\b(?:provision|purchase|allocate|increase|enable|create|add|pay|incur|new|paid)\w*\b.*\b(?:cloud|azure|aws|gcp|quota|billing|cost|budget|subscription|resource|database|vm)\b/i,
     /\b(?:disable|weaken|bypass|remove|grant|expose|publish|share)\w*\b.*\b(?:auth|authentication|acl|access|permission|privacy|security|encryption|private|customer data|personal data)\b/i,
     /\b(?:delete|drop|purge|destroy|overwrite|force.push|wipe)\w*\b.*\b(?:database|table|production|data|branch|bucket|volume|resource|backup|history)\b/i,

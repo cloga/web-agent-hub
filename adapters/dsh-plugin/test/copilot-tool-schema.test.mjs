@@ -105,8 +105,9 @@ test('submit_pr_ready requires and preserves a reason for an explicit approval c
   const tool = createPrReadyTool({ repo: 'cloga/web-agent-hub', workOrderId: 'wo', roomId: 'r', sessionId: 's', turnId: 't' });
   const candidate = { prNumber: 1, headSha: 'a'.repeat(40), riskTier: 'L2', passedChecks: ['CI'], requiresHumanApproval: true };
   assert.equal(tool.execute(candidate).code, 'INVALID_PR_READY');
-  assert.equal(tool.execute({ ...candidate, approvalReason: 'x'.repeat(501) }).code, 'INVALID_PR_READY');
-  const approvalReason = 'Provision another paid Azure database for production.';
+  assert.equal(tool.execute({ ...candidate, approvalReason: ' \t ' }).code, 'INVALID_PR_READY');
+  const approvalReason = `${'🚦'.repeat(487)} Complete 2FA`;
+  assert.equal(tool.execute({ ...candidate, approvalReason: `${approvalReason}!` }).code, 'INVALID_PR_READY');
   assert.equal(tool.execute({ ...candidate, approvalReason }).ok, true);
   assert.equal(tool.finish().approvalReason, approvalReason);
 });

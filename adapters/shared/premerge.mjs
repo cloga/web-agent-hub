@@ -48,7 +48,7 @@ export function createPrReadyTool(binding) {
     },
     approvalReason: {
       type: 'string', minLength: 1, maxLength: MAX_APPROVAL_REASON,
-      description: 'Required when requiresHumanApproval is true. Name the specific protected path, policy guard, or human-only action and affected resource or decision. A /spec or L2 label is not a reason. Do not include credentials.',
+      description: 'Required when requiresHumanApproval is true. Name the specific protected path, policy guard, or human-only action and affected resource or decision. A concise concrete reason is enough; a /spec or L2 label is not. Do not include credentials.',
     },
   };
   return {
@@ -73,7 +73,7 @@ export function createPrReadyTool(binding) {
         return { ok: false, code: 'INVALID_PR_READY', error: 'Provide the bound PR number, full head SHA, risk tier and distinct successful check names.' };
       }
       if ((approvalReason !== undefined && (typeof approvalReason !== 'string' || !approvalReason.trim()
-        || approvalReason.length > MAX_APPROVAL_REASON)) || (requiresHumanApproval === true && !approvalReason)) {
+        || [...approvalReason].length > MAX_APPROVAL_REASON)) || (requiresHumanApproval === true && !approvalReason)) {
         return { ok: false, code: 'INVALID_PR_READY', error: 'An explicit human approval claim requires a concrete approvalReason (1-500 characters).' };
       }
       const requiredChecks = passedChecks.map((name) => name.trim()).sort();

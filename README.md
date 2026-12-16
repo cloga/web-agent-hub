@@ -454,6 +454,7 @@ Set `requiresHumanApproval: false` for ordinary autopilot L1/L2 changes with no
 protected paths or rules and no human policy guard. A `true` claim must include
 an `approvalReason` of at most 500 characters that names the protected path,
 policy guard, or concrete human-only action and affected resource or decision.
+Concise reasons such as `Drop customer database` count; `/spec` alone does not.
 Use the same fields in the JSON fallback. The Hub independently checks the PR
 diff and base approval policy, ignores ungrounded L1/L2 claims, and records the
 trigger for any required human approval. Unverifiable files or policy cannot
