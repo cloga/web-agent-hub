@@ -178,7 +178,9 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, parseLeadTriage
   LEAD_TRIAGE_INCOMPLETE, leadContinuationAuthorized, isLeadTriageHandbackMessage,
   authorizeLeadTriageHandback, needsLeadTriageHandback, resolveLeadTriageParent,
   canAccessLeadTriage } = require('../lib/leadTriage');
-const { canAccessContinuation, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder } = require('../lib/workOrderContinuation');
+const {
+  evaluateContinuationAccess, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder, explicitContinuationAccess,
+} = require('../lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
 } = require('../lib/hostRestartRecovery');
@@ -4800,14 +4802,16 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (targetHostIds.length > 1) {
     return { status: 400, jsonBody: { error: '派单仅支持指定 1 位执行人。' } };
   }
+  let continuationOf;
+  try {
+    continuationOf = readWorkOrderContinuation(body, prompt);
+  } catch (error) {
+    return { status: 400, jsonBody: { code: 'INVALID_CONTINUATION', error: error.message } };
+  }
   const leadContinuation = automaticActor && body.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
     ? body.automationMeta : null;
   const restartContinuation = automaticActor && body.automationMeta?.kind === HOST_RESTART_CONTINUATION
     ? body.automationMeta : null;
-  if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
-    return continuationRevokedResponse(false);
-  }
-
   const roomHostIds = session.kind === 'room' ? getRoomHostIds(session) : [];
   const roomParticipants = session.kind === 'room' && Array.isArray(session.participants) ? session.participants : [];
   for (const hid of targetHostIds) {
@@ -4824,6 +4828,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       }
     }
     if (!canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null)) {
+      if (continuationOf) return continuationFailure('forbidden');
       return { status: 403, jsonBody: { error: `无权派单给节点 ${hid}。`, code: 'FORBIDDEN' } };
     }
   }
@@ -4840,25 +4845,20 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
   }
   const effectiveProjectRepo = bodyProjectRepo || session.projectRepo || null;
-  let continuationOf = null;
   let continuationRoot = null;
   let continuationSource = null;
-  try {
-    continuationOf = readWorkOrderContinuation(body, prompt);
-  } catch (error) {
-    return { status: 400, jsonBody: { code: 'INVALID_CONTINUATION', error: error.message } };
-  }
   if (restartContinuation && !sameOrder(continuationOf, restartContinuation.source)) return continuationRevokedResponse(true);
+  if (leadContinuation && !continuationOf) return continuationRevokedResponse(false);
   if (continuationOf) {
     const sourceSession = await store.getSession(continuationOf.roomId);
     if (!sourceSession || !canMemberAccessSession(member, sourceSession, nodeMap.get(sourceSession.hostId) || null, nodeMap)) {
-      return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Continuation source access is required.' } };
+      return continuationFailure('forbidden');
     }
     continuationSource = await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId);
-    if (!continuationSource) return { status: 409, jsonBody: { code: 'CONTINUATION_SOURCE_REQUIRED', error: 'The original task was not found; its pivot budget cannot be established.' } };
+    if (!continuationSource) return continuationFailure('not_found');
     const sourceTargets = continuationSource.targetHostIds || Object.keys(continuationSource.nodes || {});
     if (sourceTargets.some((id) => !canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))) {
-      return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Continuation source node access is required.' } };
+      return continuationFailure('forbidden');
     }
     if (String(continuationSource.configSnapshot?.projectRepo?.repo || '').toLowerCase()
       !== String(effectiveProjectRepo?.repo || '').toLowerCase()) {
@@ -4867,14 +4867,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     try { continuationRoot = await loadBoundedPivotRoot(store, continuationSource); } catch (error) {
       console.warn('[super-master] Continuation lineage unavailable', error.message);
       return { status: 409, jsonBody: { code: 'CONTINUATION_LINEAGE_UNAVAILABLE', error: 'Cannot verify the original pivot budget. Restore the source record before continuing.' } };
-    }
-    if (continuationSource.supersededBy && !continuationSource.continuationReservation) {
-      return { status: 409, jsonBody: { code: 'CONTINUATION_SUPERSEDED', error: 'Continue the replacement work order instead.' } };
-    }
-    if (!continuationSource.continuationReservation && continuationRoot.timeoutContinuation?.state === 'preparing'
-      && !(automaticActor && body.automationMeta?.kind === 'timeout_continuation'
-        && body.dispatchKey === continuationRoot.timeoutContinuation.dispatchKey)) {
-      return { status: 409, jsonBody: { code: 'CONTINUATION_IN_PROGRESS', error: 'An automatic timeout continuation is already being dispatched.' } };
     }
   }
 
@@ -5024,6 +5016,39 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
       && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
   };
+  const continuationFields = continuationOf ? {
+    continuationOf, boundedPivot: continuationRoot.boundedPivot || { count: 0 },
+    ...(!automaticActor ? { explicitContinuation: true } : {}),
+    ...(continuationRoot.timeoutContinuation ? { timeoutContinuation: continuationRoot.timeoutContinuation } : {}),
+    verificationAttempts: continuationSource.verificationAttempts || 0,
+    verificationHistory: continuationSource.verificationHistory || [],
+    ...((continuationSource.triageAttempts || continuationSource.hostRestartRecoveryAttempts) ? {
+      ...(continuationSource.triageAttempts ? {
+        triageAttempts: continuationSource.triageAttempts,
+        maxTriageAttempts: continuationSource.maxTriageAttempts,
+      } : {}),
+      ...(continuationSource.hostRestartRecoveryAttempts ? {
+        hostRestartRecoveryAttempts: continuationSource.hostRestartRecoveryAttempts,
+        maxHostRestartRecoveries: continuationSource.maxHostRestartRecoveries,
+      } : {}),
+      triageHistory: continuationSource.triageHistory || [],
+    } : {}),
+  } : {};
+  const pivotRoot = (workOrderId) => continuationRoot
+    ? { roomId: continuationRoot.roomId, workOrderId: continuationRoot.workOrderId }
+    : { roomId: sessionId, workOrderId };
+  const deliveryFields = (at) => deliveryContract ? {
+    deliveryContract,
+    deliveryContractAt: continuationSource?.configSnapshot?.deliveryContractAt || continuationSource?.createdAt || at,
+  } : {};
+  const memberPayload = {
+    memberId: member.memberId,
+    displayName: member.displayName,
+    role: member.role,
+    workspaceKey: member.workspaceKey,
+    approvalPolicy: member.approvalPolicy,
+    systemPromptHint: member.systemPromptHint,
+  };
   const verificationTargets = (at) => targetHostIds.map((hid) => (
     mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, at, member)
   ));
@@ -5077,11 +5102,15 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     };
     if (depEval.state !== 'ready') {
       // Enforce target-host ACL, strict delegation gate, and idempotency deduplication before persisting queued_blocked.
-      const queuedParticipantInfos = buildParticipantInfos(session, hostMap, nodeMap, Date.now(), member);
+      const queuedParticipantInfos = buildParticipantInfos(targetHostIds, hostMap, nodeMap, session.participantConfigs, {
+        projectRepo: effectiveProjectRepo, member,
+      });
+      let queuedTarget;
       for (const hid of targetHostIds) {
         const pInfo = queuedParticipantInfos.find((p) => p.hostId === hid) || { hostId: hid, displayName: hid, adapterType: 'dsh' };
         const perm = canMemberDispatchHost(member, hid, pInfo, nodeMap);
         if (!perm.allowed) {
+          if (continuationOf) return continuationFailure('forbidden');
           return { status: 403, jsonBody: { error: perm.reason || '无权派单给目标节点。', code: 'FORBIDDEN' } };
         }
         const hostRecord = hostMap.get(hid) || null;
@@ -5090,6 +5119,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           hostId: hid, hostInfo: pInfo, hostRecord, agentNode, member,
           projectRepo: effectiveProjectRepo, overrideWorkspaceId: workspaceOverrides[hid] || '',
         });
+        queuedTarget = { hostId: hid, workspaceId: wsCheck.workspaceId || workspaceOverrides[hid], workspacePath: wsCheck.workspacePath };
         const strictGate = evaluateStrictDelegationGate({
           policy: superMasterPolicy,
           taskType,
@@ -5102,12 +5132,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           return { status, jsonBody: details };
         }
       }
-      if (deliveryContract?.state === 'pr_merged') {
+      if (!continuationOf && deliveryContract?.state === 'pr_merged') {
         const owner = roomOrders.find((order) => ownsMerge(order, effectiveProjectRepo.repo, deliveryContract));
         if (owner) return existingDelivery(store, member, nodeMap, owner);
       }
       const queuedDispatchKeyInfo = computeDispatchKey({ ...dispatchIdentity, idempotencyKey: body.idempotencyKey });
-      if (queuedDispatchKeyInfo.key) {
+      if (!continuationOf && queuedDispatchKeyInfo.key) {
         const existingDup = findDuplicateWorkOrder(roomOrders, queuedDispatchKeyInfo);
         if (existingDup) {
           return {
@@ -5123,14 +5153,20 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         }
       }
 
+      let queuedWorkOrderId = candidateWoId;
+      if (continuationOf) {
+        const reservation = await reserveChild(queuedDispatchKeyInfo, queuedTarget, candidateWoId);
+        if (reservation.response) return reservation.response;
+        queuedWorkOrderId = reservation.workOrderId;
+      }
       const queuedTitle = String(body.title || '').trim().slice(0, 120) || prompt.split(/\r?\n/)[0].slice(0, 80);
       const queuedWo = {
-        workOrderId: candidateWoId,
+        workOrderId: queuedWorkOrderId,
         roomId: sessionId,
         sourceMessageId,
         sourceTurnId,
         ...(body.independentTask === true ? { independentTask: true } : {}),
-        pivotRoot: { roomId: sessionId, workOrderId: candidateWoId },
+        pivotRoot: pivotRoot(queuedWorkOrderId),
         ownerKind: session.isSuperMaster ? 'super_master' : 'room',
         ...(queuedDispatchKeyInfo.key ? { dispatchKey: queuedDispatchKeyInfo.key } : {}),
         taskType,
@@ -5147,6 +5183,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           verificationNotifiedAttempt: 0,
           verifiedAt: '',
         } : {}),
+        ...continuationFields,
+        ...(continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {}),
         createdBy: {
           memberId: member.memberId,
           displayName: member.displayName || member.memberId,
@@ -5177,7 +5215,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           executionMode,
           taskType,
           ...(effectiveProjectRepo ? { projectRepo: effectiveProjectRepo } : {}),
-          ...(deliveryContract ? { deliveryContract } : {}),
+          ...deliveryFields(nowIsoQueued),
         },
         targetHostIds,
         nodes: {},
@@ -5199,7 +5237,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           nowIso: nowIsoQueued,
         });
       }
-      const savedQueued = await store.createWorkOrder(sessionId, queuedWo);
+      if (continuationOf) {
+        const access = await authorizeContinuation(queuedTarget, queuedWo, explicitContinuationAccess(queuedWo));
+        if (!access.ok) return continuationFailure(access.reason);
+      }
+      const savedQueued = await store.createWorkOrder(sessionId, queuedWo, continuationOf ? { ifAbsent: true } : undefined);
+      if (!savedQueued) return continuationFailure('in_progress');
+      if (continuationOf) await linkManualContinuation(store, savedQueued, nowIsoQueued);
       const queuedSummary = summarizeWorkOrder(savedQueued);
       await sendToGroup({
         group: sessionGroup(sessionId),
@@ -5314,55 +5358,59 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   });
 
   let workOrderId = `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const continuationConflict = { status: 409, jsonBody: {
-    code: 'CONTINUATION_IN_PROGRESS', error: 'This source already has a reserved continuation. Continue from its replacement instead.',
-  } };
-  const continuationForbidden = { status: 403, jsonBody: {
-    code: 'FORBIDDEN', error: 'The caller and original work order must retain access to both execution routes.',
-  } };
-  const authorizeContinuation = async (target, replacement) => {
+  async function authorizeContinuation(target, replacement, options) {
     const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
-    return canAccessContinuation(store, member, continuationOf, continuationRoot,
-      { ...target, kind: 'direct' }, currentNodes, replacement);
-  };
-  const reserveChild = async () => {
+    return evaluateContinuationAccess(store, member, continuationOf, continuationRoot,
+      { ...target, kind: 'direct' }, currentNodes, replacement, { ...options, targetRoomId: sessionId });
+  }
+  async function reserveChild(keyInfo, target, candidateId) {
     const automationKind = automaticActor ? body.automationMeta?.kind : undefined;
     const key = automationKind ? `${automationKind}:${body.dispatchKey}`
       : `manual:${crypto.createHash('sha256').update(JSON.stringify([
-        sessionId, member.memberId, dispatchKeyInfo.key, targetHostIds, effectiveProjectRepo,
+        sessionId, member.memberId, keyInfo.key, targetHostIds, effectiveProjectRepo,
         executionMode, prompt, acceptanceCriteria, workspaceOverrides, modelOverrides,
       ])).digest('hex')}`;
-    const legacy = !continuationSource.continuationReservation
+    const options = { allowStoppedSource: !automaticActor, reservationKey: key };
+    const access = await authorizeContinuation(target, null, options);
+    if (!access.ok) return { response: continuationFailure(access.reason) };
+    if (!continuationSource.continuationReservation && continuationRoot.timeoutContinuation?.state === 'preparing'
+      && !(automationKind === 'timeout_continuation' && body.dispatchKey === continuationRoot.timeoutContinuation.dispatchKey)) {
+      return { response: continuationFailure('in_progress') };
+    }
+    if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
+      return { response: continuationRevokedResponse(false) };
+    }
+    const legacy = !continuationSource.stoppedAt && !continuationSource.continuationReservation
       ? findDuplicateWorkOrder(
         (await store.listWorkOrders(sessionId, 200, { includeAll: true }))
           .filter((order) => sameOrder(order.continuationOf, continuationOf)
             && order.automationMeta?.kind === automationKind
-            && (automaticActor || order.createdBy?.memberId === member.memberId)), dispatchKeyInfo,
+            && (automaticActor || order.createdBy?.memberId === member.memberId)), keyInfo,
       ) : null;
-    if (legacy && !await authorizeContinuation(legacy.configSnapshot?.nodes?.[targetHostIds[0]] || {})) {
-      return continuationForbidden;
+    if (legacy) {
+      const legacyAccess = await authorizeContinuation(legacy.configSnapshot?.nodes?.[targetHostIds[0]] || {}, legacy, options);
+      if (!legacyAccess.ok) return { response: continuationFailure(legacyAccess.reason) };
     }
-    if (legacy) workOrderId = legacy.workOrderId;
     const authorizeReservation = restartContinuation
       ? (latest) => isHostRestartContinuationAuthorized(latest, restartContinuation, recoveryLease) : undefined;
-    const replacement = await reserveWorkOrderContinuation(
-      store, continuationOf, key, { roomId: sessionId, workOrderId }, authorizeReservation,
+    const reservation = await reserveWorkOrderContinuation(
+      store, continuationOf, key, { roomId: sessionId, workOrderId: legacy?.workOrderId || candidateId }, authorizeReservation, options,
     );
-    if (!replacement || replacement.roomId !== sessionId) {
-      if (authorizeReservation && !authorizeReservation(await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId))) {
-        return continuationRevokedResponse(true);
-      }
-      return continuationConflict;
+    if (!reservation.ok) return { response: reservation.reason === 'revoked'
+      ? continuationRevokedResponse(true) : continuationFailure(reservation.reason) };
+    if (reservation.replacement.roomId !== sessionId) {
+      return { response: continuationFailure('in_progress') };
     }
-    workOrderId = replacement.workOrderId;
-    let existing = await store.getWorkOrder(sessionId, workOrderId);
+    const { workOrderId: reservedId } = reservation.replacement;
+    let existing = await store.getWorkOrder(sessionId, reservedId);
     if (existing && !automaticActor) {
-      const resumed = await resumeManualContinuation(existing);
-      if (resumed.error) return resumed.error;
+      const resumed = await resumeManualContinuation(existing, target);
+      if (resumed.error) return { response: resumed.error };
       existing = resumed.workOrder;
     }
-    return existing ? { status: 200, jsonBody: { workOrder: existing, deduplicated: true } } : null;
-  };
+    return existing ? { response: { status: 200, jsonBody: { workOrder: existing, deduplicated: true } } }
+      : { workOrderId: reservedId };
+  }
   let continuationReserved = false;
   let followupReserved = false;
   let dispatchReserved = false;
@@ -5377,20 +5425,19 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let inferredCommit = String(body.baselineCommit || '').trim().slice(0, 64);
   const baselineRef = String(body.baselineRef || (effectiveProjectRepo && effectiveProjectRepo.ref) || '').trim().slice(0, 80);
 
-  const memberPayload = {
-    memberId: member.memberId,
-    displayName: member.displayName,
-    role: member.role,
-    workspaceKey: member.workspaceKey,
-    approvalPolicy: member.approvalPolicy,
-    systemPromptHint: member.systemPromptHint,
-  };
-
-  async function resumeManualContinuation(order) {
+  async function resumeManualContinuation(order, queuedTarget) {
     const hostId = targetHostIds[0];
-    const snapshot = order.configSnapshot?.nodes?.[hostId];
-    if (!snapshot || !await authorizeContinuation(snapshot, order)) return { error: continuationForbidden };
-    if (order.continuationDispatchPending !== true) return { workOrder: order };
+    const snapshot = order.status === 'queued_blocked' ? queuedTarget : order.configSnapshot?.nodes?.[hostId];
+    if (!snapshot) return { error: continuationFailure('forbidden') };
+    const checkAccess = (replacement) => authorizeContinuation(snapshot, replacement, explicitContinuationAccess(replacement));
+    const access = await checkAccess(order);
+    if (!access.ok) return { error: continuationFailure(access.reason) };
+    if (order.stoppedAt || order.supersededBy) return { error: continuationFailure('in_progress') };
+    const link = (replacement) => linkManualContinuation(store, replacement, new Date().toISOString());
+    if (order.continuationDispatchPending !== true) {
+      await link(order);
+      return { workOrder: order };
+    }
     const leaseId = crypto.randomUUID();
     const now = Date.now();
     const update = (mutator) => store.mutateWorkOrder(order.roomId, order.workOrderId, mutator);
@@ -5399,8 +5446,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         || latest.continuationDispatchLease?.until > now) return { abort: true };
       return { patch: { continuationDispatchLease: { id: leaseId, until: now + 120000 } }, result: true };
     });
-    if (!claim.result) return claim.workOrder?.continuationDispatchPending === false
-      ? { workOrder: claim.workOrder } : { error: continuationConflict };
+    if (!claim.result) return { error: continuationFailure('in_progress') };
     let delivered = false;
     let saved;
     try {
@@ -5409,16 +5455,19 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       if (!node?.turnId || !execution || execution.archivedAt || execution.hostId !== hostId
         || execution.workOrderId !== order.workOrderId || execution.workOrderRoomId !== order.roomId
         || (execution.workspaceId || '') !== (snapshot.workspaceId || '')
-        || (execution.workspacePath || '') !== (snapshot.workspacePath || '')) return { error: continuationForbidden };
+        || (execution.workspacePath || '') !== (snapshot.workspacePath || '')) return { error: continuationFailure('forbidden') };
       // Acknowledgement is persisted on the session before the pending turn is deleted.
       if (node.status !== 'running' || await store.getPendingTurn(hostId, node.turnId)
         || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) {
         delivered = true;
       } else {
+        let failure = 'in_progress';
         const authorizeDispatch = async () => {
           const latest = await store.getWorkOrder(order.roomId, order.workOrderId);
-          return latest?.continuationDispatchLease?.id === leaseId && !latest.stoppedAt && !latest.supersededBy
-            && await authorizeContinuation(snapshot, latest);
+          if (latest?.continuationDispatchLease?.id !== leaseId || latest.stoppedAt || latest.supersededBy) return false;
+          const currentAccess = await checkAccess(latest);
+          if (!currentAccess.ok) failure = currentAccess.reason;
+          return currentAccess.ok;
         };
         const execPrompt = buildWorkOrderPrompt({
           workOrder: claim.workOrder, nodeSnapshot: snapshot,
@@ -5442,7 +5491,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         }, { sessionId: node.execSessionId, turnId: node.turnId, hostId, sessionGroup: sessionGroup(node.execSessionId) }),
         { authorizeDispatch, requireDurability: true });
         delivered = result.reason !== 'already_delivered';
-        if (!delivered) return { error: continuationForbidden };
+        if (!delivered) return { error: continuationFailure(failure) };
       }
     } finally {
       saved = await update((latest) => latest.continuationDispatchLease?.id === leaseId ? {
@@ -5450,17 +5499,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         result: true,
       } : { abort: true });
     }
-    if (!saved.result) return { error: continuationConflict };
-    if (saved.workOrder.status === 'running' || saved.workOrder.verificationStatus === 'verified') {
-      await store.mutateWorkOrder(continuationOf.roomId, continuationOf.workOrderId, (latest) => {
-        if (latest.triageState !== LEAD_TRIAGE || latest.stoppedAt || latest.humanResolvedAt || latest.supersededBy
-          || latest.pendingHumanApproval || latest.pendingApproval
-          || !sameOrder(latest.continuationReservation?.replacement, order)) return { abort: true };
-        const replacement = { roomId: order.roomId, workOrderId: order.workOrderId };
-        return { patch: { supersededBy: replacement, supersededAt: nowIso, archivedAt: nowIso,
-          verificationStatus: 'superseded', verificationAlertPending: false, verificationReworkPending: false, triageState: '' } };
-      });
-    }
+    if (!saved.result) return { error: continuationFailure('in_progress') };
+    await link(saved.workOrder);
     return { workOrder: saved.workOrder };
   }
 
@@ -5482,6 +5522,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       projectRepo: effectiveProjectRepo,
       overrideWorkspaceId: workspaceOverrides[hid] || '',
     });
+    if (continuationOf && (!perm.allowed || !canMemberAccessSession(member, {
+      kind: 'direct', hostId: hid, workspaceId: wsCheck.workspaceId || workspaceOverrides[hid],
+    }, agentNode, nodeMap))) return continuationFailure('forbidden');
 
     if (!inferredCommit && wsCheck.matchedGit && wsCheck.matchedGit.commit) {
       inferredCommit = String(wsCheck.matchedGit.commit).slice(0, 64);
@@ -5550,10 +5593,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           },
         };
       }
-    }
-    if (continuationOf) {
-      if (!await canAccessContinuation(store, member, continuationOf, continuationRoot,
-        { ...nodeSnap, kind: 'direct' }, nodeMap)) return continuationForbidden;
     }
     resolvedTargets.push({ hid, online, perm, wsCheck, nodeSnap });
   }
@@ -5664,8 +5703,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
-      const conflict = await reserveChild();
-      if (conflict) return conflict;
+      const reservation = await reserveChild(dispatchKeyInfo, nodeSnap, workOrderId);
+      if (reservation.response) return reservation.response;
+      workOrderId = reservation.workOrderId;
       continuationReserved = true;
     }
 
@@ -5807,10 +5847,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
-    ...(deliveryContract ? {
-      deliveryContract,
-      deliveryContractAt: continuationSource?.configSnapshot?.deliveryContractAt || continuationSource?.createdAt || nowIso,
-    } : {}),
+    ...deliveryFields(nowIso),
     dispatchSource,
     reasoningEffort: workOrderReasoningEffort,
     explicitApproval: body.explicitApproval === true,
@@ -5846,26 +5883,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   workOrder = {
     workOrderId,
     roomId: sessionId,
-    pivotRoot: continuationRoot
-      ? { roomId: continuationRoot.roomId, workOrderId: continuationRoot.workOrderId }
-      : { roomId: sessionId, workOrderId },
-    ...(continuationOf ? {
-      continuationOf, boundedPivot: continuationRoot.boundedPivot || { count: 0 },
-      ...(continuationRoot.timeoutContinuation ? { timeoutContinuation: continuationRoot.timeoutContinuation } : {}),
-      verificationAttempts: continuationSource.verificationAttempts || 0,
-      verificationHistory: continuationSource.verificationHistory || [],
-      ...((continuationSource.triageAttempts || continuationSource.hostRestartRecoveryAttempts) ? {
-        ...(continuationSource.triageAttempts ? {
-          triageAttempts: continuationSource.triageAttempts,
-          maxTriageAttempts: continuationSource.maxTriageAttempts,
-        } : {}),
-        ...(continuationSource.hostRestartRecoveryAttempts ? {
-          hostRestartRecoveryAttempts: continuationSource.hostRestartRecoveryAttempts,
-          maxHostRestartRecoveries: continuationSource.maxHostRestartRecoveries,
-        } : {}),
-        triageHistory: continuationSource.triageHistory || [],
-      } : {}),
-    } : {}),
+    pivotRoot: pivotRoot(workOrderId),
+    ...continuationFields,
     ownerKind,
     ...(directRepo && body.independentTask === true ? { independentTask: true } : {}),
     ...(automaticActor && body.automationMeta ? { automationMeta: body.automationMeta } : {}),
@@ -5935,9 +5954,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         await releaseFollowupSuccessorReservation(store, followupSourceRef.roomId, followupSourceRef.workOrderId, { roomId: sessionId, workOrderId }).catch(() => {});
       }
     };
-    if (!await authorizeContinuation(snapshotNodes[targetHostIds[0]], workOrder)) {
+    const access = await authorizeContinuation(snapshotNodes[targetHostIds[0]], workOrder, explicitContinuationAccess(workOrder));
+    if (!access.ok) {
       await discardExecutionSessions();
-      return continuationForbidden;
+      return continuationFailure(access.reason);
     }
     if (leadContinuation && !await leadContinuationAuthorized(store, leadContinuation, targetHostIds[0])) {
       await discardExecutionSessions();
@@ -5952,7 +5972,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     const saved = await store.createWorkOrder(sessionId, workOrder, { ifAbsent: true });
     if (!saved) {
       await discardExecutionSessions();
-      return continuationConflict;
+      return continuationFailure('in_progress');
     }
     workOrder = saved;
     workOrderPersisted = true;
@@ -6124,6 +6144,34 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   };
 }
 
+function continuationFailure(reason) {
+  const [status, code, error] = {
+    forbidden: [403, 'FORBIDDEN', 'The caller and original work order must retain access to both execution routes.'],
+    stopped: [409, 'CONTINUATION_SOURCE_STOPPED', 'The source work order was stopped and cannot be automatically continued.'],
+    in_progress: [409, 'CONTINUATION_IN_PROGRESS', 'This source already has a reserved continuation. Continue from its replacement instead.'],
+    superseded: [409, 'CONTINUATION_SUPERSEDED', 'Continue the replacement work order instead.'],
+    not_found: [409, 'CONTINUATION_SOURCE_REQUIRED', 'The original task was not found; its pivot budget cannot be established.'],
+  }[reason];
+  return { status, jsonBody: { code, error } };
+}
+
+async function linkManualContinuation(store, order, nowIso) {
+  const source = order.continuationOf;
+  if (!source || order.stoppedAt || (order.status !== 'queued_blocked' && order.status !== 'running'
+    && order.verificationStatus !== 'verified')) return;
+  await store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => {
+    if (latest.supersededBy || !sameOrder(latest.continuationReservation?.replacement, order)) return { abort: true };
+    if (!latest.stoppedAt && (order.status === 'queued_blocked' || latest.triageState !== LEAD_TRIAGE
+      || latest.humanResolvedAt || latest.pendingHumanApproval || latest.pendingApproval)) return { abort: true };
+    return { patch: {
+      supersededBy: { roomId: order.roomId, workOrderId: order.workOrderId }, supersededAt: nowIso, archivedAt: nowIso,
+      ...(!latest.stoppedAt ? {
+        verificationStatus: 'superseded', verificationAlertPending: false, verificationReworkPending: false, triageState: '',
+      } : {}),
+    } };
+  });
+}
+
 function continuationRevokedResponse(hostRestart) {
   return { status: 409, jsonBody: {
     code: hostRestart ? 'HOST_RESTART_CONTINUATION_REVOKED' : 'LEAD_TRIAGE_CONTINUATION_REVOKED',
@@ -6199,10 +6247,15 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       }
       return true;
     };
+    let accessFailure;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
       const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
-      if (!await canAccessContinuation(store, member, order.continuationOf, order.pivotRoot,
-        { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order)) return false;
+      const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
+        { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order, { targetRoomId: order.roomId });
+      if (!access.ok) {
+        accessFailure = access.reason;
+        return false;
+      }
       if (hostRestart) {
         const { roomId, workOrderId } = order.continuationOf;
         const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
@@ -6217,7 +6270,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     } : undefined;
     if (authorizeDispatch && !await authorizeDispatch()) {
       if (hostRestart) await reconcileStoppedRestart(false);
-      return continuationRevokedResponse(hostRestart);
+      return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
     }
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
@@ -6252,7 +6305,9 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     } finally {
       if (hostRestart) stopped = await reconcileStoppedRestart(delivered?.reason !== 'already_delivered');
     }
-    if (stopped || (authorizeDispatch && delivered.reason === 'already_delivered')) return continuationRevokedResponse(hostRestart);
+    if (stopped || (authorizeDispatch && delivered.reason === 'already_delivered')) {
+      return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
+    }
   }
   const marked = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) =>
     hostRestart && isWorkOrderStopped(latest) ? { abort: true } : { patch: { automationDispatchComplete: true } });
@@ -7482,6 +7537,15 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const wsId = chosen.workspaceId;
     const wsPath = chosen.workspace?.path || '';
     const wsTitle = chosen.workspace?.title || chosen.workspace?.name || '';
+    const checkContinuation = (order, currentNodes) => evaluateContinuationAccess(
+      store, member, order.continuationOf, order.pivotRoot,
+      { kind: 'direct', hostId: chosenHostId, workspaceId: wsId, workspacePath: wsPath },
+      currentNodes, order, { ...explicitContinuationAccess(order), targetRoomId: order.roomId },
+    );
+    if (wo.continuationOf) {
+      const access = await checkContinuation(wo, maps.nodeMap);
+      if (!access.ok) return { changed: false, state: `continuation_${access.reason}` };
+    }
     const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
       && Array.isArray(chosen.host.models) && chosen.host.models.includes(spec.modelOverride));
@@ -7593,9 +7657,20 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       sessionGroup: sessionGroup(execSessionId),
     });
 
-    await dispatchTurnStartReliably(store, chosenHostId, envelope, { requireDurability: true }).catch((err) => {
+    let accessFailure;
+    const authorizeDispatch = wo.continuationOf ? async () => {
+      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      const access = await checkContinuation(promoted.workOrder, currentNodes);
+      if (!access.ok) accessFailure = access.reason;
+      return access.ok;
+    } : undefined;
+    const delivery = await dispatchTurnStartReliably(store, chosenHostId, envelope, { requireDurability: true, authorizeDispatch }).catch((err) => {
       console.error('[work-order.dequeue] Turn dispatch failed; pending turn / liveness will recover.', workOrderId, err?.message);
     });
+    if (wo.continuationOf && delivery && delivery.reason !== 'already_delivered') {
+      await linkManualContinuation(store, promoted.workOrder, nowIso);
+    }
+    if (accessFailure) return { changed: true, state: `continuation_${accessFailure}` };
 
     await sendToGroup({
       group: sessionGroup(roomId),
@@ -7911,7 +7986,8 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
         triageParentHandbackLeaseUntil: 0,
         ...revokedContinuations,
         ...(replacement ? { hostRestartReplacement: replacement } : {}),
-        continuationReservation: null,
+        // An explicit replacement is not stopped by stopping its predecessor.
+        continuationReservation: reservation?.key?.startsWith('manual:') ? reservation : null,
         continuationDispatchPending: false,
         continuationDispatchLease: null,
         verificationStatus: 'stopped',

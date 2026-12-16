@@ -4,15 +4,37 @@ const { canMemberAccessSession, findMemberById } = require('./auth');
 
 const sameOrder = (a, b) => Boolean(a && b && a.roomId === b.roomId && a.workOrderId === b.workOrderId);
 
-async function reserveWorkOrderContinuation(store, source, key, replacement, authorize = () => true) {
+const denied = (reason) => ({ ok: false, reason });
+
+function continuationSourceState(source, replacement, {
+  allowStoppedSource = false, reservationKey, requireReservation = false,
+} = {}) {
+  if (source.stoppedAt && !allowStoppedSource) return denied('stopped');
+  if (source.supersededBy && !sameOrder(source.supersededBy, replacement)) return denied('superseded');
+  const reservation = source.continuationReservation;
+  if ((reservation && (!reservationKey || reservation.key !== reservationKey) && !sameOrder(reservation.replacement, replacement))
+    || (requireReservation && !sameOrder(reservation?.replacement, replacement) && !sameOrder(source.supersededBy, replacement))) {
+    return denied('in_progress');
+  }
+  return { ok: true };
+}
+
+async function reserveWorkOrderContinuation(store, source, key, replacement, authorize = () => true, options) {
   const { result } = await store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => {
-    if (latest.stoppedAt || !authorize(latest)) return { abort: true };
+    const state = continuationSourceState(latest, null, { ...options, reservationKey: key });
+    if (!state.ok) return { abort: true, result: state };
+    if (!authorize(latest)) return { abort: true, result: denied('revoked') };
     const existing = latest.continuationReservation;
-    if (existing) return { abort: true, result: existing.key === key ? existing.replacement : null };
-    if (latest.supersededBy) return { abort: true };
-    return { patch: { continuationReservation: { key, replacement } }, result: replacement };
+    if (existing) return { abort: true, result: { ok: true, replacement: existing.replacement } };
+    return { patch: { continuationReservation: { key, replacement } }, result: { ok: true, replacement } };
   });
-  return result || null;
+  return result || denied('not_found');
+}
+
+function explicitContinuationAccess(order) {
+  return order.explicitContinuation === true && !order.automationMeta
+    ? { allowStoppedSource: true, requireReservation: true }
+    : {};
 }
 
 async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
@@ -33,29 +55,41 @@ async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
   return true;
 }
 
-async function canAccessContinuation(store, member, sourceRef, rootRef, target, nodeMap, replacement = null) {
-  if (!sourceRef?.roomId || !sourceRef.workOrderId || !target.hostId
-    || (target.workspacePath && !target.workspaceId)) return false;
+async function evaluateContinuationAccess(store, member, sourceRef, rootRef, target, nodeMap, replacement = null, options) {
+  if (!sourceRef?.roomId || !sourceRef.workOrderId) return denied('not_found');
+  if (!member || !target.hostId || (target.workspacePath && !target.workspaceId)) return denied('forbidden');
   const access = (actor, session) => canMemberAccessSession(actor, session, nodeMap.get(session.hostId), nodeMap);
   const targetNode = nodeMap.get(target.hostId);
-  if (targetNode?.enabled === false || !access(member, target)) return false;
+  if (targetNode?.enabled === false || !access(member, target)) return denied('forbidden');
+  const targetRoomId = options?.targetRoomId;
+  const targetRoom = targetRoomId && await store.getSession(targetRoomId);
+  if (targetRoomId && (!targetRoom || !access(member, targetRoom))) return denied('forbidden');
   const seen = new Set();
+  let source;
   for (let ref = sourceRef; ref;) {
     const key = `${ref.roomId}/${ref.workOrderId}`;
-    if (seen.has(key) || seen.size >= 32) return false;
+    if (seen.has(key) || seen.size >= 32) return denied('not_found');
     seen.add(key);
     const [order, room] = await Promise.all([store.getWorkOrder(ref.roomId, ref.workOrderId), store.getSession(ref.roomId)]);
-    if (!sameOrder(order, ref) || !room) return false;
-    if (sameOrder(ref, sourceRef) && (order.stoppedAt || (replacement && order.continuationReservation
-      && !sameOrder(order.continuationReservation.replacement, replacement)))) return false;
+    if (!room || !access(member, room)) return denied('forbidden');
+    if (!sameOrder(order, ref)) return denied('not_found');
+    if (sameOrder(ref, sourceRef)) source = order;
     const creatorId = Object.hasOwn(order, 'createdBy') ? order.createdBy?.memberId : room.memberId;
     const creator = creatorId === member.memberId ? member : findMemberById(creatorId);
-    if (!creator || !access(member, room) || !access(creator, room) || !access(creator, target)) return false;
+    if (!creator || !access(creator, room) || !access(creator, target)
+      || (targetRoom && !access(creator, targetRoom))) return denied('forbidden');
     if (!await canAccessWorkOrderTargets(store, member, order, nodeMap)
-      || (creator !== member && !await canAccessWorkOrderTargets(store, creator, order, nodeMap))) return false;
+      || (creator !== member && !await canAccessWorkOrderTargets(store, creator, order, nodeMap))) return denied('forbidden');
     ref = order.continuationOf || (rootRef && !seen.has(`${rootRef.roomId}/${rootRef.workOrderId}`) ? rootRef : null);
   }
-  return true;
+  return continuationSourceState(source, replacement, options);
 }
 
-module.exports = { sameOrder, reserveWorkOrderContinuation, canAccessContinuation, canAccessWorkOrderTargets };
+async function canAccessContinuation(...args) {
+  return (await evaluateContinuationAccess(...args)).ok;
+}
+
+module.exports = {
+  sameOrder, reserveWorkOrderContinuation, evaluateContinuationAccess, canAccessContinuation,
+  canAccessWorkOrderTargets, explicitContinuationAccess,
+};

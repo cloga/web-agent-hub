@@ -34,6 +34,12 @@ When a long-running work order is interrupted by a host restart or reassigned ac
   - Rejects Git branch/commit checkpoints on read-only work orders (`400 readonly_order_cannot_publish_git_checkpoint`).
   - Supports optional remote GitHub ref verification (`verifyGitHubRemoteBranchSha` when `HUB_HANDOVER_VERIFY_GITHUB_REMOTE=1` or an injected `verifyRemoteCommit` verifier).
 
+## Explicit continuation after `stop_task` (2026-12-16)
+
+An authorized `dispatch_task` with `continuationOf` can replace a stopped work order without restarting it. The caller and original creator must still have access to the source and replacement routes. The replacement retains the original repository, acceptance criteria, delivery contract, execution-mode ceiling, and pivot lineage, including when it queues behind dependencies. Host delivery rechecks the route, and stopping the replacement fences its own pending delivery.
+
+Automatic host-restart, lead-triage, and timeout continuation still reject a stopped source with `409 CONTINUATION_SOURCE_STOPPED`. A competing replacement returns `409 CONTINUATION_IN_PROGRESS` or `CONTINUATION_SUPERSEDED`; revoked route access returns `403 FORBIDDEN`.
+
 ## Milestone WIP Push Gate (`pushMilestoneWipCheckpoint`)
 
 Before advancing `branch` / `headSha` at milestones (`implementation_complete`, `local_tests_passed`, `critic_returned`, `wip_checkpoint`):
