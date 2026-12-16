@@ -2054,6 +2054,7 @@
     for (const [id, key] of [
       ['sidebar-language-btn', 'switchLanguage'], ['sidebar-close-btn', 'closeSidebar'],
       ['menu-btn', 'toggleSidebar'], ['logout-btn', 'logout'],
+      ['tool-telemetry-open', 'toolTelemetry'],
     ]) {
       const control = document.getElementById(id);
       control.title = nav(key);

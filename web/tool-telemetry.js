@@ -48,6 +48,7 @@
   if (!opener) return;
 
   const panel = make('dialog', '', 'tool-telemetry-panel');
+  panel.lang = 'zh-CN';
   const title = make('h2', '工具遥测');
   title.id = 'tool-telemetry-title';
   panel.setAttribute('aria-labelledby', title.id);
@@ -85,6 +86,8 @@
   };
   opener.addEventListener('click', () => {
     if (panel.open) return;
+    title.textContent = opener.title;
+    title.lang = document.documentElement.lang;
     panel.showModal();
     void load(24);
   });

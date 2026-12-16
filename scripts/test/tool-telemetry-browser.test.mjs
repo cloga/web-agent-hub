@@ -20,6 +20,7 @@ test('tool telemetry distinguishes benign steps, renders both windows on three t
       await t.test(`${width}px ${theme}`, async () => {
         const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width < 768, serviceWorkers: 'block' });
         try {
+          await page.addInitScript(() => localStorage.setItem('hub_sidebar_language_v1', 'zh-CN'));
           const windows = [];
           let reply = 200;
           await page.route('**/api/tool-telemetry?*', (route) => {
