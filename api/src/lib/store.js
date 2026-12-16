@@ -1140,6 +1140,7 @@ class MemoryStore {
     this.anomalies ||= new Map();
     const record = anomalyInbox.normalizeAnomaly(input, now);
     const old = this.anomalies.get(record.anomalyId);
+    if (old && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return structuredClone(old);
     if (old) { record.occurrences += old.occurrences; record.firstSeenAt = old.firstSeenAt; }
     this.anomalies.set(record.anomalyId, record);
     const sorted = [...this.anomalies.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
@@ -1660,6 +1661,21 @@ class MemoryStore {
 
   listWorkOrderIssueLinks(issue) {
     return issueLinks.listMemoryLinks(this.workOrderIssueLinks, issue);
+  }
+
+  nextIssuePatrolIssue(repo, after) {
+    return issueLinks.nextMemoryPatrolIssue(this.workOrderIssueLinks, repo, after);
+  }
+
+  async getIssuePatrolCheckpoint(repo) {
+    return structuredClone(this.issuePatrolCheckpoints?.get(repo) || { cursor: null, version: null });
+  }
+
+  async saveIssuePatrolCheckpoint(repo, version, cursor) {
+    this.issuePatrolCheckpoints ||= new Map();
+    if ((this.issuePatrolCheckpoints.get(repo)?.version ?? null) !== version) return false;
+    this.issuePatrolCheckpoints.set(repo, { cursor: structuredClone(cursor), version: (version ?? 0) + 1 });
+    return true;
   }
 
   saveWorkOrderIssueLink(input, authorize) {
@@ -2610,6 +2626,7 @@ class AzureStorageStore {
       try { old = await this.sessionsTable.getEntity('anomaly', record.anomalyId); }
       catch (error) { if (error.statusCode !== 404) throw error; }
       const previous = old ? JSON.parse(old.payloadJson) : null;
+      if (previous && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return previous;
       const next = { ...record, occurrences: (previous?.occurrences || 0) + 1, firstSeenAt: previous?.firstSeenAt || record.firstSeenAt };
       const entity = { partitionKey: 'anomaly', rowKey: record.anomalyId, payloadJson: JSON.stringify(next) };
       try {
@@ -3453,10 +3470,10 @@ class AzureStorageStore {
     return session;
   }
 
-  async getSession(sessionId, { readOnly = false } = {}) {
+  async getSession(sessionId, { readOnly = false, abortSignal } = {}) {
     if (!readOnly) await this._ensureInit();
     try {
-      const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId));
+      const entity = await this.sessionsTable.getEntity('session', sanitizeId(sessionId), { abortSignal });
       return JSON.parse(unpackMessagePayloadFromTable(entity).json);
     } catch (error) {
       if (error.statusCode === 404) return null;
@@ -3681,12 +3698,12 @@ class AzureStorageStore {
     return record;
   }
 
-  async getWorkOrder(roomId, workOrderId) {
-    await this._ensureInit();
+  async getWorkOrder(roomId, workOrderId, { readOnly = false, abortSignal } = {}) {
+    if (!readOnly) await this._ensureInit();
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrderId);
     try {
-      const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid);
+      const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid, { abortSignal });
       return await this._readWorkOrderPayload(entity);
     } catch (error) {
       if (error.statusCode === 404) return null;
@@ -3750,9 +3767,22 @@ class AzureStorageStore {
     return issueLinks.getAzureLink(this.sessionsTable, repo, roomId, workOrderId);
   }
 
-  async *listWorkOrderIssueLinks(issue) {
+  async *listWorkOrderIssueLinks(issue, options) {
+    if (!options?.strict) await this._ensureInit();
+    yield* issueLinks.listAzureLinks(this.sessionsTable, issue, options);
+  }
+
+  async nextIssuePatrolIssue(repo, after, signal) {
+    return issueLinks.nextAzurePatrolIssue(this.sessionsTable, repo, after, signal);
+  }
+
+  async getIssuePatrolCheckpoint(repo, signal) {
+    return issueLinks.getAzurePatrolCheckpoint(this.sessionsTable, repo, signal);
+  }
+
+  async saveIssuePatrolCheckpoint(repo, version, cursor) {
     await this._ensureInit();
-    yield* issueLinks.listAzureLinks(this.sessionsTable, issue);
+    return issueLinks.saveAzurePatrolCheckpoint(this.sessionsTable, repo, version, cursor);
   }
 
   async saveWorkOrderIssueLink(input, authorize) {
