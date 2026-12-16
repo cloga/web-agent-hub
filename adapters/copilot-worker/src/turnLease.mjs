@@ -1,5 +1,6 @@
 export const DEFAULT_SOFT_WRAP_UP_MS = 0;
-export const DEFAULT_AUTOMATED_MAX_TURN_TIMEOUT_MS = 3600 * 1000;
+export const MAX_BOUNDED_ASK_TIMEOUT_MS = 120_000;
+export const DEFAULT_TOOL_STALL_TIMEOUT_MS = 20 * 60_000;
 export const DEFAULT_LEASE_EXTEND_MS = 900 * 1000;
 export const DEFAULT_ACTIVE_GRACE_MS = 180 * 1000;
 
@@ -27,8 +28,12 @@ export function trackTurnActivity(onActivity) {
     onActivity?.({ lastActivityAt: lastActivity, inFlightToolCount: activeToolCalls.size });
   };
   const tool = (id, phase) => {
-    if (phase === 'start') activeToolCalls.add(id || '');
-    if (phase === 'finish') activeToolCalls.delete(id || '');
+    const key = id || '';
+    if (phase === 'start') {
+      if (activeToolCalls.has(key)) return;
+      activeToolCalls.add(key);
+    }
+    if (phase === 'finish') activeToolCalls.delete(key);
     touch();
   };
   return {
@@ -41,7 +46,7 @@ export function trackTurnActivity(onActivity) {
 export function startTurnLease({
   turnTimeoutMs, maxTurnTimeoutMs, leaseExtendMs, activeGraceMs,
   idleTimeoutMs, softWrapUpMs = 0, getLastActivity, isAwaitingApproval = () => false,
-  isToolInFlight = () => false, toolStallTimeoutMs = 0,
+  isToolInFlight = () => false, toolStallTimeoutMs = DEFAULT_TOOL_STALL_TIMEOUT_MS,
   onTimeout, onSoftWrapUp, logger, label,
 }) {
   const maxDeadline = maxTurnTimeoutMs > 0 ? Date.now() + maxTurnTimeoutMs : Infinity;
@@ -60,26 +65,27 @@ export function startTurnLease({
     stop();
     onTimeout(Object.assign(new Error(message), { code, timedOut: true }));
   };
-  const activeTool = (idleMs) => isToolInFlight() && (!toolStallTimeoutMs || idleMs < toolStallTimeoutMs);
   const idleError = () => timeout('TURN_IDLE_TIMEOUT', `${label} 空闲超时（无近期执行进展）`);
+  const toolStallError = () => timeout('TURN_TOOL_STALL_TIMEOUT', `${label} 工具停滞超时（无输出或进展）`);
   const expireLease = () => {
     if (stopped) return;
     const now = Date.now();
     const remaining = maxDeadline - now;
     const idleMs = now - getLastActivity();
+    const tooling = isToolInFlight();
     if (remaining <= 0) {
       timeout('TURN_MAX_TIMEOUT', `${label} 执行超时（达到 ${Math.round(maxTurnTimeoutMs / 1000)}s 硬顶）`);
-    } else if (isAwaitingApproval() || activeTool(idleMs) || idleMs <= activeGraceMs) {
+    } else if (isAwaitingApproval() || (tooling && (!toolStallTimeoutMs || idleMs < toolStallTimeoutMs))
+      || (!tooling && (!idleTimeoutMs || idleMs <= activeGraceMs))) {
       const extension = Math.min(leaseExtendMs, remaining);
       logger.info(`[copilot-worker] ${label} activity lease renewed +${extension}ms${Number.isFinite(remaining) ? ` (remaining ${remaining}ms)` : ''}`);
       leaseTimer = setTimeout(expireLease, extension);
-    } else if (maxTurnTimeoutMs === 0 && idleTimeoutMs > idleMs) {
-      // Silence outside the renewal window is not yet a full idle timeout.
-      leaseTimer = setTimeout(expireLease, idleTimeoutMs - idleMs);
-    } else if (maxTurnTimeoutMs === 0) {
-      idleError();
+    } else if (tooling) {
+      toolStallError();
+    } else if (idleTimeoutMs > idleMs) {
+      leaseTimer = setTimeout(expireLease, Math.min(idleTimeoutMs - idleMs, remaining));
     } else {
-      timeout('TURN_MAX_TIMEOUT', `${label} 执行超时（${Math.round(turnTimeoutMs / 1000)}s 基础活性租约到期，无近期活动）`);
+      idleError();
     }
   };
   const initialLeaseMs = maxTurnTimeoutMs > 0
@@ -91,8 +97,9 @@ export function startTurnLease({
     idleTimer = setInterval(() => {
       if (isAwaitingApproval()) return;
       const idleMs = Date.now() - getLastActivity();
-      const limit = isToolInFlight() ? toolStallTimeoutMs : idleTimeoutMs;
-      if (limit > 0 && idleMs >= limit) idleError();
+      const tooling = isToolInFlight();
+      const limit = tooling ? toolStallTimeoutMs : idleTimeoutMs;
+      if (limit > 0 && idleMs >= limit) (tooling ? toolStallError : idleError)();
     }, Math.min(5000, Math.max(1, Math.floor(pollBudget / 2))));
   }
   if (softWrapUpMs > 0 && onSoftWrapUp) {

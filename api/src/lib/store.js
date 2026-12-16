@@ -673,6 +673,10 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
       next.mcpServers.pop();
     }
   }
+  if (Array.isArray(next.turnActivity) && JSON.stringify(next).length > maxChars) {
+    next.turnActivity = [...next.turnActivity];
+    while (next.turnActivity.length && JSON.stringify(next).length > maxChars) next.turnActivity.pop();
+  }
 
   return next;
 }
@@ -1265,6 +1269,7 @@ class MemoryStore {
       ...normalizeHostCapacity(host),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
+      turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
         ? host.workspaceTree
@@ -2853,6 +2858,7 @@ class AzureStorageStore {
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
+        turnActivity: host.turnActivity ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),

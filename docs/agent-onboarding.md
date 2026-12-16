@@ -489,7 +489,20 @@ configuration; clearing `mutedDefects` restores matching health findings.
 
 `GET /api/super-master/directory` stays below the 25,000-byte UTF-8 ceiling by
 enforcing the stricter tool limit (under 16,000 bytes including the adapter
-envelope). It trims terminal history (15 → 5 → 0), work-order
+envelope). When over budget, it rolls up `queued_blocked` pointers before
+trimming host metadata: archived phases first, then other sessions before the
+requesting Super Master session, oldest entries first within each tier.
+`queuedWorkOrdersCompacted` marks the roll-up; `queuedBlockedSummary.total`
+counts visible blocked-queue entries before compaction, `omitted` counts the
+rolled-up pointers, and `byRoom` breaks down the total for up to eight rooms
+with the remainder in `otherRoomOrders`. Running, verification and human
+decision pointers are not rolled up. `queuedBlockedReconciled` counts separately
+the closed, replaced or confirmed-merged queue entries excluded from the
+directory. A session archive alone does not close its queue. Scoped lists and
+task status continue to expose stored records; the directory does not write
+to the ledger or query GitHub for missing PR evidence.
+
+If still over budget, the directory trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before
 compacting agent cards. Every online ACL-visible node retains its core readiness,
 toolchains, load, labels, workspace Git/PR health and MCP counts. Compact cards

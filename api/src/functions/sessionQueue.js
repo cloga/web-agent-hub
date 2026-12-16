@@ -1,5 +1,7 @@
 'use strict';
 
+const { isStalledTurnActivity, reportedTurnState } = require('../lib/turnLiveness');
+
 const { isDeepStrictEqual } = require('node:util');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
@@ -11,7 +13,7 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
 const { getStore } = require('../lib/store');
-const { EVENT_TYPES, buildEnvelope, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
+const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
   createQueueService,
@@ -29,7 +31,6 @@ const {
   ORPHAN_IDLE_GRACE_MS,
   ORPHAN_IDLE_CONFIRM_MS,
   DRAIN_RECOVERY_GRACE_MS,
-  STALE_ACTIVE_TURN_TTL_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
@@ -746,6 +747,9 @@ async function recoverHostQueues(store, hostId, {
   idle = false,
   activeSessionIds = null,
   activeTurnIds = null,
+  turnActivity = null,
+  drainingSessionIds = [],
+  heartbeatSeenAt = '',
   incompleteActivity = false,
   hostStartedAt = '',
   now = Date.now(),
@@ -761,6 +765,10 @@ async function recoverHostQueues(store, hostId, {
   const activeTurnSet = activeTurnIds instanceof Set
     ? activeTurnIds
     : (Array.isArray(activeTurnIds) ? new Set(activeTurnIds.filter(Boolean).map(String)) : null);
+  const stalledTurns = new Set((turnActivity || [])
+    .filter((sample) => activeTurnSet?.has(sample.turnId) && isStalledTurnActivity(sample, now))
+    .map((sample) => sample.turnId));
+  const drainingSessions = new Set(drainingSessionIds);
   const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
@@ -837,9 +845,12 @@ async function recoverHostQueues(store, hostId, {
         const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
         const unknownActivity = interactive && incompleteActivity;
         const sessionIdle = !unknownActivity && (activeSessionSet !== null ? !sessionListedActive : Boolean(idle));
+        const canConfirmAbsence = sessionIdle || (turnActivity !== null && activeTurnSet && !drainingSessions.has(session.sessionId));
+        const turnUnavailable = (id) => !incompleteActivity && (stalledTurns.has(id)
+          || (canConfirmAbsence && !activeTurnSet?.has(id)));
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
         for (const [turnId, turn] of activeForHost) {
-          if (turn.idleObservedAt && (!sessionIdle || activeTurnSet?.has(turnId))) {
+          if (turn.idleObservedAt && !turnUnavailable(turnId)) {
             await store.mutateSession(session.sessionId, (latest) => {
               const current = latest.queueActiveTurns?.[turnId];
               if (current?.hostId !== hostId || !current.idleObservedAt) return { abort: true };
@@ -950,27 +961,23 @@ async function recoverHostQueues(store, hostId, {
         }
         for (const [turnId, turn] of activeForHost) {
           if (wakes.has(turnId) || receipts.has(turnId) || turn.cancelRequestedAt || turn.parentTurnIds?.length) continue;
-          if (unknownActivity || (interactive && sessionListedActive)) continue;
-          if (outboxTurnIds.has(turnId)) continue;
-          if (activeTurnSet && activeTurnSet.has(turnId)) continue;
-          if (await store.getPendingTurn(hostId, turnId)) continue;
+          const stalled = stalledTurns.has(turnId);
           const turnTs = resolveActiveTurnTimestampMs(turnId, turn);
           // A complete restart heartbeat includes draining workers. Still require the second idle observation.
-          const restartObservedIdle = !turn.followupWakeTurnId && !incompleteActivity && activeSessionSet !== null && activeTurnSet !== null
+          const restartObservedIdle = sessionIdle && !turn.followupWakeTurnId && activeSessionSet !== null && activeTurnSet !== null
             && hostStartedMs > turnTs && hostStartedMs <= now;
-          const idleConfirmed = sessionIdle && (
+          const idleConfirmed = stalled || (
             restartObservedIdle || !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
-          const hostRestartedPastDrain = !incompleteActivity && !(turn.followupWakeTurnId && turn.idleObservedAt)
+          const hostRestartedPastDrain = !incompleteActivity && !activeTurnSet?.has(turnId)
+            && !(turn.followupWakeTurnId && turn.idleObservedAt)
             && Number.isFinite(hostStartedMs)
             && Number.isFinite(turnTs)
             && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
             && !sessionListedActive;
-          // A replacement heartbeat can know the old worker's session without its turn IDs.
-          const stalePastHardLimit = sessionIdle && !incompleteActivity && !turn.followupWakeTurnId && Number.isFinite(turnTs)
-            && (now - turnTs) >= STALE_ACTIVE_TURN_TTL_MS;
-          if (workOrderExecution && (idleConfirmed || hostRestartedPastDrain || stalePastHardLimit
-            || (activeTurnSet && !incompleteActivity))) {
+          if (!turnUnavailable(turnId) && !hostRestartedPastDrain) continue;
+          if (outboxTurnIds.has(turnId) || await store.getPendingTurn(hostId, turnId)) continue;
+          if (workOrderExecution && !stalled && (idleConfirmed || hostRestartedPastDrain || activeTurnSet)) {
             const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
             const append = findBoundAppend(order, hostId, session.sessionId, turnId);
             if (isActiveAppend(append) && !append.backgroundWait) {
@@ -989,8 +996,8 @@ async function recoverHostQueues(store, hostId, {
               continue;
             }
           }
-          if (!idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) continue;
-          if (idleConfirmed && !hostRestartedPastDrain && !stalePastHardLimit) {
+          if (!idleConfirmed && !hostRestartedPastDrain) continue;
+          if (!hostRestartedPastDrain) {
             const observedMs = Date.parse(turn.idleObservedAt || '');
             if (!Number.isFinite(observedMs)) {
               await store.mutateSession(session.sessionId, (latest) => {
@@ -1013,6 +1020,11 @@ async function recoverHostQueues(store, hostId, {
               || current.idleObservedAt !== turn.idleObservedAt
               || await store.getPendingTurn(hostId, turnId)) continue;
           }
+          if (heartbeatSeenAt) {
+            const latestHost = await store.getHost(hostId);
+            if (latestHost?.lastSeenAt !== heartbeatSeenAt
+              && reportedTurnState(latestHost, turnId, Date.now()) !== (stalled ? 'stalled' : 'absent')) continue;
+          }
           if (isInternalHandbackTurn(turnId)) {
             console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
             await settleSilentHandbackTurn(store, session.sessionId, hostId, turnId);
@@ -1031,7 +1043,7 @@ async function recoverHostQueues(store, hostId, {
               interruption: { reason: 'worker_restart', interruptedTurnId: turnId,
                 hadToolExecution: null, recoverable: false },
             } : {}),
-            content: pauseInteractiveQueue
+            content: stalled ? '宿主机仍报告此回合，但长时间没有执行进展，已回收停滞回合。' : pauseInteractiveQueue
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),
@@ -1044,6 +1056,15 @@ async function recoverHostQueues(store, hostId, {
           const saved = result.jsonBody?.message;
           if (saved?.failurePhase === 'orphan') {
             console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
+            if (stalled) {
+              const cancelled = await sendToGroup({
+                group: hostGroup(hostId),
+                message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, { reason: 'turn_stalled' }, {
+                  sessionId: session.sessionId, turnId, hostId,
+                }),
+              });
+              if (!cancelled.sent) console.warn('[session.queue] Could not signal stalled turn cancellation.', hostId, turnId, cancelled.reason);
+            }
           }
         }
         if (interactive && (steers || activeForHost.some(([, turn]) => turn.parentTurnIds?.length))) {

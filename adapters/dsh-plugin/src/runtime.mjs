@@ -1341,6 +1341,8 @@ export function startRuntime(ctx, opts = {}) {
     displayName,
     machine,
     adapterType: 'dsh',
+    staleTurnIdleMs: 10 * 60_000,
+    staleToolIdleMs: 20 * 60_000,
     version: effectiveVersion,
     maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxQueuedTurns: env.WEB_AGENT_HUB_MAX_QUEUED_TURNS,

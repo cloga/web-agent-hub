@@ -192,6 +192,7 @@ export class WebAgentHubBridge {
     httpTimeoutMs = 15000,
     ackTimeoutMs = 8000,
     staleTurnIdleMs = 45 * 60 * 1000,
+    staleToolIdleMs = 0,
     staleTurnCheckIntervalMs = 60 * 1000,
     staleTurnCancelGraceMs = undefined,
     fallbackPollIntervalMs = 5000,
@@ -262,6 +263,7 @@ export class WebAgentHubBridge {
     }
     this.ackTimeoutMs = Math.max(50, Number(ackTimeoutMs) || 8000);
     this.staleTurnIdleMs = staleTurnIdleMs === 0 ? 0 : Math.max(100, Number(staleTurnIdleMs) || 45 * 60 * 1000);
+    this.staleToolIdleMs = staleToolIdleMs;
     this.staleTurnCheckIntervalMs = Math.max(100, Number(staleTurnCheckIntervalMs) || 60 * 1000);
     const defaultCancelGraceMs = this.staleTurnIdleMs > 0
       ? Math.min(5000, Math.floor(this.staleTurnIdleMs / 6))
@@ -652,6 +654,9 @@ export class WebAgentHubBridge {
         activeSessionIds,
         drainingSessionIds,
         activeTurnIds,
+        turnActivity: diag.turns.map(({ turnId, lastActivityAt, awaitingApprovalCount }) => ({
+          turnId, lastActivityAt, ...(awaitingApprovalCount > 0 ? { awaitingHuman: true } : {}),
+        })),
         version: this.version,
         machine: this.machine,
         startedAt: this.startedAt,
@@ -802,7 +807,7 @@ export class WebAgentHubBridge {
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat().catch(() => {});
     }, this.heartbeatIntervalMs);
-    if (this.staleTurnIdleMs > 0) {
+    if (this.staleTurnIdleMs > 0 || this.staleToolIdleMs > 0) {
       this.staleTurnTimer = setInterval(() => {
         this.reapStaleTurns();
       }, this.staleTurnCheckIntervalMs);
@@ -1377,7 +1382,7 @@ export class WebAgentHubBridge {
   }
 
   reapStaleTurns(now = Date.now()) {
-    if (this.shuttingDown || !this.staleTurnIdleMs || this.staleTurnIdleMs <= 0 || this.activeTurns.size === 0) {
+    if (this.shuttingDown || this.activeTurns.size === 0) {
       return [];
     }
     const reaped = [];
@@ -1385,8 +1390,9 @@ export class WebAgentHubBridge {
     for (const [turnId, entry] of Array.from(this.activeTurns.entries())) {
       const lastActivityAt = entry.lastActivityAt ?? entry.startedAt ?? now;
       const idleMs = Math.max(0, now - lastActivityAt);
-      if (idleMs < this.staleTurnIdleMs || approvals.has(turnId)
-        || entry.activityState?.toolCalls?.size || entry.activityState?.runnerToolCount) continue;
+      const tooling = Boolean(entry.activityState?.toolCalls?.size || entry.activityState?.runnerToolCount);
+      const limit = tooling ? this.staleToolIdleMs : this.staleTurnIdleMs;
+      if (!(limit > 0) || idleMs < limit || approvals.has(turnId)) continue;
       entry.reaped = true;
       reaped.push(turnId);
       this.activeTurns.delete(turnId);
@@ -1397,7 +1403,9 @@ export class WebAgentHubBridge {
         this.activeSessionTurns.delete(queueKey);
       }
       const idleMins = Math.max(1, Math.round(idleMs / 60000));
-      const msg = `任务长时间无活动（>${idleMins} 分钟无输出），宿主机已自动回收卡死回合以恢复响应。`;
+      const msg = tooling
+        ? `工具停滞超时（${idleMins} 分钟无输出或进展），宿主机已自动回收卡死回合。`
+        : `任务长时间无活动（>${idleMins} 分钟无输出），宿主机已自动回收卡死回合以恢复响应。`;
       this.logger.warn(
         `[web-agent-hub] reaping stale turn ${turnId} (session=${entry.sessionId || '?'}, idleMs=${idleMs}, elapsedMs=${Math.max(0, now - (entry.startedAt || now))})`,
       );
@@ -1412,6 +1420,7 @@ export class WebAgentHubBridge {
         try {
           if (!entry.activityState?.muteFollowupEvents) this.publishToSession(sid, 'turn.error', turnId, {
             message: msg,
+            ...(tooling ? { code: 'TURN_TOOL_STALL_TIMEOUT' } : {}),
             timedOut: true,
             durationMs,
             ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),

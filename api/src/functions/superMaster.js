@@ -31,6 +31,9 @@ const { githubDirectorySummary, hubPremergeReadiness, normalizeRepo } = require(
 const { readFactoryMetamonitorHeartbeat } = require('../lib/factoryMetamonitor');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
 const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
+const { sameOrder } = require('../lib/workOrderContinuation');
+const { boundWorkOrderPr } = require('../lib/workOrderDeliveryEvidence');
+const { hasActiveDeliveryAppend, hasMergedDependencyPr, isClosed, orderRepo, orderTime } = require('../lib/workOrderLineage');
 const {
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
@@ -62,7 +65,8 @@ const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrM
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
-const { LEAD_TRIAGE_ROLE, isActiveLeadTriageRun, canAccessLeadTriage, resolveLeadTriageParent } = require('../lib/leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, isActiveLeadTriageRun,
+  canAccessLeadTriage, resolveLeadTriageParent } = require('../lib/leadTriage');
 const { scanSuperMasterProactive } = require('../lib/superMasterProactive');
 const {
   getSuperMasterCadence, setSuperMasterCadence,
@@ -1340,6 +1344,14 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody };
 }
 
+function directoryQueueOrderProtected(order) {
+  const live = (item) => ['running', 'retrying', 'verifying', 'pending_verification', 'needs_human_decision'].includes(item?.status);
+  return PENDING_WORK_ORDER_VERIFICATIONS.has(order.verificationStatus) || order.verificationStatus === 'needs_human_decision'
+    || order.verificationReworkPending || order.pendingApproval || hasHumanBoundary(order)
+    || order.humanDecisions?.some((decision) => decision.status === 'pending')
+    || hasActiveDeliveryAppend(order) || Object.values(order.nodes || {}).some(live) || order.targets?.some(live);
+}
+
 async function handleSuperMasterDirectory(request) {
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, { allowVerifier: true, allowLeadTriageDirectory: true });
@@ -1440,6 +1452,22 @@ async function handleSuperMasterDirectory(request) {
   const groups = [];
   const activeWorkOrders = [];
   const referenceableSessions = [];
+  const queuePriorities = new Map();
+  const searchParams = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
+  const requestedSessionId = auth.superMasterSession?.sessionId || sanitizeId(searchParams.get('superMasterSessionId'));
+  const sessionsById = new Map(accessibleSessions.map((session) => [session.sessionId, session]));
+  const currentSessionId = sessionsById.get(requestedSessionId)?.isSuperMaster ? requestedSessionId : '';
+  const archived = (session) => session?.archivedAt || session?.rolloverTargetId;
+  const queueReplacements = new Map();
+  for (const { ownerSession, list } of workOrdersByOwner) {
+    for (const order of list) {
+      if (order?.continuationOf && order.workOrderId && !isClosed(order)
+        && (['running', 'retrying', 'completed', 'done'].includes(order.status) || order.verificationStatus === 'verified')) {
+        queueReplacements.set(`${ownerSession.sessionId}/${order.workOrderId}`, order.continuationOf);
+      }
+    }
+  }
+  let queuedBlockedReconciled = 0;
 
   const seenWorkOrderIds = new Set();
   for (const { ownerSession, list } of workOrdersByOwner) {
@@ -1463,6 +1491,22 @@ async function handleSuperMasterDirectory(request) {
       if (!wo || !wo.workOrderId) continue;
       if (seenWorkOrderIds.has(wo.workOrderId)) continue;
       seenWorkOrderIds.add(wo.workOrderId);
+      if (wo.status === 'queued_blocked' && !directoryQueueOrderProtected(wo)) {
+        const replacement = wo.continuationReservation?.replacement;
+        const source = { roomId: ownerSession.sessionId, workOrderId: wo.workOrderId };
+        const replaced = wo.triageState === LEAD_TRIAGE && replacement && !sameOrder(source, replacement)
+          && sameOrder(source, queueReplacements.get(`${replacement.roomId}/${replacement.workOrderId}`));
+        const binding = wo.mergeState?.status === 'merged' && boundWorkOrderPr(wo);
+        if (isClosed(wo) || replaced || (binding && binding.repo === orderRepo(wo) && hasMergedDependencyPr(wo, binding))) {
+          queuedBlockedReconciled++;
+          continue;
+        }
+        // Archived phases may still have runnable orders; archive status only changes eviction priority.
+        const sourceId = wo.dispatchedBySuperMasterSessionId || ownerSession.sessionId;
+        const tier = (archived(ownerSession) || archived(sessionsById.get(sourceId))) ? 0
+          : currentSessionId && sourceId !== currentSessionId ? 1 : 2;
+        queuePriorities.set(wo.workOrderId, { tier, createdAt: orderTime(wo.createdAt || wo.updatedAt) });
+      }
       const summary = summarizeWorkOrder(ownerSession, wo);
       const pointerKeys = [
         'workOrderId', 'roomId', 'title', 'status', 'ownerKind', 'origin', 'projectRepo',
@@ -1505,7 +1549,6 @@ async function handleSuperMasterDirectory(request) {
   const activeGuardCount = countActiveSuperMasterGuards(policy);
 
   // Build metadata-only referenceable sessions index (explicitly excluding lastMessagePreview / private bodies)
-  const searchParams = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
   const ledgerView = searchParams.get('view') === 'ledger' || searchParams.get('compact') === '1';
   const includeDispatchSessions = searchParams.get('includeDispatchSessions') === '1';
   const recentSessions = accessibleSessions
@@ -1546,9 +1589,10 @@ async function handleSuperMasterDirectory(request) {
     pendingVerifications,
     referenceableSessions,
     workOrderSummariesCompacted: true,
+    ...(queuedBlockedReconciled ? { queuedBlockedReconciled } : {}),
     ...(directoryWorkOrders.length < activeWorkOrders.length ? { workOrderHistoryTruncated: true } : {}),
   };
-  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses)) {
+  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities)) {
     return {
       status: 413,
       headers: { 'Cache-Control': 'no-store' },

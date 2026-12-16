@@ -921,6 +921,46 @@ test('AzureStore message payload chunking and blob overflow avoid 64 KiB Table l
   );
 });
 
+test('room sweep reclaims a disconnected task without timing out a sibling still making progress after two hours', async () => {
+  const { reconcileRoomBatchTimeout } = require('../src/functions/sessions');
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-16T03:00:00Z');
+  const started = now - 125 * 60_000;
+  await store.createSession({
+    sessionId: 'live-room-batch', kind: 'room', memberId: 'owner', title: 'Live room',
+    participants: ['live-host', 'dead-host'],
+  });
+  await store.mutateSession('live-room-batch', () => ({ patch: {
+    activeHopChain: {
+      phase: 'all_discussion', activeTurns: { t_live: 'live-host', t_dead: 'dead-host' },
+      activeBatch: {
+        batchId: 'old-batch', kind: 'all_discussion',
+        deadlineAt: new Date(started + 10 * 60_000).toISOString(),
+        tasks: {
+          t_live: { hostId: 'live-host', status: 'pending' },
+          t_dead: { hostId: 'dead-host', status: 'pending' },
+        },
+      },
+    },
+  } }));
+  const heartbeat = {
+    hostId: 'live-host', lastSeenAt: new Date(now - 1_000).toISOString(),
+    activeTurnIds: ['t_live'], turnActivity: [{ turnId: 't_live', lastActivityAt: now - 2_000 }],
+  };
+  store.hosts.set('live-host', heartbeat);
+  store.hosts.set('dead-host', { hostId: 'dead-host', lastSeenAt: new Date(started).toISOString(), activeTurnIds: ['t_dead'] });
+  const sweep = async () => reconcileRoomBatchTimeout(store, await store.getSession('live-room-batch'), { nowMs: now });
+  const partial = (await sweep()).activeHopChain;
+  assert.equal(partial.activeBatch.tasks.t_dead.status, 'timed_out');
+  assert.deepEqual(partial.activeTurns, { t_live: 'live-host' });
+  assert.equal(partial.activeBatch.tasks.t_live.status, 'pending');
+  assert.notEqual(partial.phase, 'done');
+  heartbeat.turnActivity[0].lastActivityAt = started;
+  const finished = (await sweep()).activeHopChain;
+  assert.equal(finished.activeBatch.tasks.t_live.status, 'timed_out');
+  assert.equal(finished.phase, 'done');
+});
+
 test('reconcileRoomBatchTimeout self-heals stuck lead_summary rooms after timeout', async () => {
   const prevEnv = { ...process.env };
   process.env.HUB_SESSION_SECRET = 'test-lead-summary-timeout-secret';
