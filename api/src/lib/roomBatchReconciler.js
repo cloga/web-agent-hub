@@ -34,6 +34,7 @@ const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require(
 const { batchScopeKeyOf, isUrgentFollowupTrigger } = require('./workOrderFollowupBatch');
 const { evaluateAuthoritativeTrigger, isOrderStoppedOrSuperseded, shouldDeferFollowup } = require('./workOrderFollowup');
 const { compareHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { reportedTurnState } = require('./turnLiveness');
 const { loadMembers } = require('./auth');
 const {
   EVENT_TYPES,
@@ -525,6 +526,11 @@ function createRoomBatchReconciler({
       if (!hostMap || !nodeMap) ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
       return { hostMap, nodeMap };
     };
+    const turnStillRunning = (hosts, hostId, turnId) => {
+      const host = hosts.get(hostId);
+      const state = reportedTurnState(host, turnId, nowMs);
+      return state === 'active' || (state === 'unknown' && host?.draining && isHostOnline(host, nowMs));
+    };
     const dispatchPendingSummary = async (target) => {
       roomSweepSignal()?.throwIfAborted();
       const c = target.activeHopChain;
@@ -549,6 +555,11 @@ function createRoomBatchReconciler({
       if (!Number.isFinite(summaryDeadlineMs) || nowMs < summaryDeadlineMs) return null;
 
       const maps = await getMaps();
+      const summaryTurnId = batch.summaryTurnId || Object.keys(chain.summaryTurnIds || {})[0] || '';
+      const summaryHostId = resolveParticipantHostId(
+        chain.activeTurns?.[summaryTurnId] || chain.leadHostId || session.leadHostId, session.participantConfigs,
+      );
+      if (turnStillRunning(maps.hostMap, summaryHostId, summaryTurnId)) return null;
       const participants = Array.isArray(session.participants) ? session.participants : [];
       const initiator = chain && chain.member ? chain.member : null;
       const participantInfos = buildParticipantInfos(participants, maps.hostMap, maps.nodeMap, session.participantConfigs, {
@@ -721,10 +732,12 @@ function createRoomBatchReconciler({
     // Branch B: Parallel worker / @all batch timed out before summary was triggered
     const deadlineMs = batch.deadlineAt ? Date.parse(batch.deadlineAt) : NaN;
     if (!Number.isFinite(deadlineMs) || nowMs < deadlineMs) return null;
+    const maps = await getMaps();
 
     const { session: updated, result } = await store.mutateSession(session.sessionId, (latest) => {
       const c = latest.activeHopChain;
-      if (!c || c.stopped || !c.activeBatch || c.activeBatch.summaryTriggered) {
+      if (!c || c.stopped || !c.activeBatch || c.activeBatch.summaryTriggered
+        || c.activeBatch.batchId !== batch.batchId) {
         return { abort: true };
       }
       const b = c.activeBatch;
@@ -736,7 +749,7 @@ function createRoomBatchReconciler({
       const nextActiveTurns = { ...(c.activeTurns || {}) };
       const timedOutTurns = [];
       for (const [tid, task] of Object.entries(nextTasks)) {
-        if (task && task.status === 'pending') {
+        if (task?.status === 'pending' && !turnStillRunning(maps.hostMap, task.hostId, tid)) {
           nextTasks[tid] = {
             ...task,
             status: 'timed_out',
@@ -746,6 +759,15 @@ function createRoomBatchReconciler({
           delete nextActiveTurns[tid];
           timedOutTurns.push({ turnId: tid, hostId: task.hostId });
         }
+      }
+      const stillPending = Object.values(nextTasks).some((task) => task?.status === 'pending');
+      if (stillPending) {
+        if (!timedOutTurns.length) return { abort: true };
+        const batchSnapshot = { ...b, tasks: nextTasks };
+        return {
+          patch: { activeHopChain: { ...c, activeTurns: nextActiveTurns, activeBatch: batchSnapshot } },
+          result: { timedOutTurns, batchSnapshot, stillPending },
+        };
       }
 
       const leadId = sanitizeId(c.leadHostId || latest.leadHostId);
@@ -810,7 +832,7 @@ function createRoomBatchReconciler({
         group: sessionGroup(session.sessionId),
         message: buildEnvelope(
           EVENT_TYPES.ROOM_BATCH,
-          { batch: summarizeBatchState(result.batchSnapshot), phase: 'done' },
+          { batch: summarizeBatchState(result.batchSnapshot), phase: result.stillPending ? 'progress' : 'done' },
           { sessionId: session.sessionId },
         ),
       }).catch(() => {});

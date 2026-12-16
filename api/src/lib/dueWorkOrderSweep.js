@@ -7,6 +7,7 @@ const { canMemberAccessSession, loadMembers } = require('./auth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { appendOrphanReason } = require('./hostRestartRecovery');
+const { reportedTurnState } = require('./turnLiveness');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
 const { isMissedHandoffDue } = require('./missedHandoffs');
 const { roomSweepSignal } = require('./roomSweepDeadline');
@@ -1541,19 +1542,23 @@ async function defaultReadHostEvidence({ store, room, order, generation, hostMap
   }
 
   const turnId = runningAppend?.turnId || generation.activeTurnIds[0] || '';
+  const reported = reportedTurnState(host, turnId, nowMs);
+  if (reported === 'stalled') {
+    return { status: 'ok', signal: 'unknown', detail: `host_turn_stalled:${adapterType}`, hostId, adapterType };
+  }
+  if (reported === 'active') {
+    return { status: 'ok', signal: 'in_flight', detail: `host_heartbeat_turn_active:${adapterType}`, hostId, adapterType };
+  }
   if (execSessionId && turnId && typeof store.getSession === 'function') {
     const execSession = await store.getSession(execSessionId);
-    if (execSession && (execSession.queueActiveTurns?.[turnId] || execSession.superMasterActiveTurns?.[turnId])) {
-      return { status: 'ok', signal: 'in_flight', detail: `host_turn_active:${adapterType}`, hostId, adapterType };
-    }
     if (execSession && runningAppend) {
       const reason = appendOrphanReason(runningAppend, host, nowMs);
       // A lost turn may already have produced side effects; this is not proof of non-execution.
       if (reason) return { status: 'ok', signal: 'unknown', detail: `append_orphaned:${reason}`, hostId, adapterType };
     }
-  }
-  if (Array.isArray(host.activeTurnIds) && turnId && host.activeTurnIds.includes(turnId)) {
-    return { status: 'ok', signal: 'in_flight', detail: `host_heartbeat_turn_active:${adapterType}`, hostId, adapterType };
+    if (reported === 'unknown' && (execSession?.queueActiveTurns?.[turnId] || execSession?.superMasterActiveTurns?.[turnId])) {
+      return { status: 'ok', signal: 'in_flight', detail: `host_turn_active:${adapterType}`, hostId, adapterType };
+    }
   }
   return { status: 'ok', signal: 'unknown', detail: `host_online_turn_absent:${adapterType}`, hostId, adapterType };
 }

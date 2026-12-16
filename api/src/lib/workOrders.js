@@ -8,9 +8,6 @@ const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrd
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, hasHandoverInjectionBlock } = require('./workOrderHandover');
 
-const DEFAULT_WORK_ORDER_TIMEOUT_MS = 10 * 60 * 1000;
-const MIN_WORK_ORDER_TIMEOUT_MS = 30 * 1000;
-const MAX_WORK_ORDER_TIMEOUT_MS = 60 * 60 * 1000;
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
 const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
@@ -124,12 +121,6 @@ const RETRYABLE_NODE_STATUSES = new Set([
   WORK_ORDER_NODE_STATUSES.TIMED_OUT,
   WORK_ORDER_NODE_STATUSES.FAILED,
 ]);
-
-function resolveWorkOrderTimeoutMs(env = process.env) {
-  const raw = Number(env && env.HUB_WORK_ORDER_TIMEOUT_MS);
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_WORK_ORDER_TIMEOUT_MS;
-  return Math.max(MIN_WORK_ORDER_TIMEOUT_MS, Math.min(MAX_WORK_ORDER_TIMEOUT_MS, Math.floor(raw)));
-}
 
 function resolveWorkOrderOfflineGraceMs(env = process.env) {
   const raw = Number(env && env.HUB_WORK_ORDER_OFFLINE_GRACE_MS);
@@ -923,7 +914,6 @@ function formatWorkOrderAppendSummary(workOrder, append, appendIndex = 1) {
 }
 
 module.exports = {
-  DEFAULT_WORK_ORDER_TIMEOUT_MS,
   DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,
   VERIFICATION_STRATEGIES,
   UNIFIED_PREMERGE_CONTRACT_VERSION,
@@ -945,7 +935,6 @@ module.exports = {
   evaluateDispatchGate,
   findDuplicateWorkOrder,
   findDuplicateAppend,
-  resolveWorkOrderTimeoutMs,
   resolveWorkOrderOfflineGraceMs,
   formatOfflineGraceDuration,
   deriveWorkOrderStatus,
