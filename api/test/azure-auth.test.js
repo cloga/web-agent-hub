@@ -123,9 +123,10 @@ test('Phase 2 rejects offline hosts, invalid IDs and every native-profile mutati
 });
 
 test('Azure changes notify only fresh same-machine siblings, which authenticate the re-probe', async (t) => {
-  const store = setup(), deliveries = [];
-  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+  const store = setup(), deliveries = [], recipients = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
     deliveries.push(JSON.parse(init.body));
+    recipients.push(new URL(url).pathname);
     return { ok: true, status: 202 };
   });
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
@@ -159,6 +160,7 @@ test('Azure changes notify only fresh same-machine siblings, which authenticate 
     assert.deepEqual(deliveries.at(-1).payload, { operationId, profileId });
     assert.equal(deliveries.at(-1).hostId, 'other');
     assert.equal(deliveries.at(-1).type, 'azure.auth_refresh');
+    assert.match(recipients.at(-1), /\/users\/host%3Aother\/:send$/);
     assert.equal((await claim('pc', 'azure.auth_refresh')).status, 404);
     assert.equal((await claim('other', 'azure.auth_refresh')).status, 200);
   }

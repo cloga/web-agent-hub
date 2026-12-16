@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, canMemberAccessSession, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup } = require('../lib/protocol');
-const { sendToGroup } = require('../lib/webPubSub');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { authorizeStoredAzureEnvelope } = require('../lib/azureRouting');
 const { isHostOnline, projectHostTelemetry } = require('../lib/hostCapacity');
 const { isInteractiveHumanSession } = require('../lib/sessionQueue');
@@ -138,11 +138,10 @@ async function siblingRefreshTargets(store, member, sourceHostId) {
       && node?.enabled !== false && node?.disabled !== true && canMemberAccessAgentNode(member, host.hostId, node);
   }).map((host) => host.hostId);
 }
-async function dispatch(record, type, payload, signal) {
+async function dispatch(record, type, payload) {
   const result = await sendToGroup({
     group: hostGroup(record.hostId),
     message: buildEnvelope(type, payload, { hostId: record.hostId }),
-    signal,
   });
   return result.sent === true;
 }
@@ -239,7 +238,7 @@ async function hostOperation(request, operationId, profileId) {
   }
   return { store, record, auth };
 }
-async function authorizeSiblingRefresh(request, operationId, profileId) {
+async function authorizeSiblingRefresh(request, type, operationId, profileId) {
   const store = getStore(), auth = await authenticateHostRequestAsync(request, store);
   if (!auth) return response(401, { error: 'Unauthorized' });
   const record = uuid(operationId) ? await store.getAzureOperation(operationId) : null;
@@ -250,13 +249,13 @@ async function authorizeSiblingRefresh(request, operationId, profileId) {
     || !(await siblingRefreshTargets(store, member, record.hostId)).includes(auth.hostId)) {
     return response(404, { error: 'command_unavailable' });
   }
-  return response(200, { command: { type: EVENT_TYPES.AZURE_AUTH_REFRESH, payload: { operationId, profileId } } });
+  return response(200, { command: { type, payload: { operationId, profileId } } });
 }
 async function handleValidateAzureCommand(request) {
   let query;
   try { query = new URL(request.url).searchParams; } catch { return response(400, { error: 'invalid_request' }); }
   const type = query.get('type');
-  if (type === EVENT_TYPES.AZURE_AUTH_REFRESH) return authorizeSiblingRefresh(request, query.get('operationId'), query.get('profileId'));
+  if (type === EVENT_TYPES.AZURE_AUTH_REFRESH) return authorizeSiblingRefresh(request, type, query.get('operationId'), query.get('profileId'));
   const result = await hostOperation(request, query.get('operationId'), query.get('profileId'));
   if (result.error) return result.error;
   const { store, record } = result;
@@ -296,9 +295,12 @@ async function handleAzureAuthStatus(request) {
       const { operationId, profileId } = next;
       const targets = await siblingRefreshTargets(store, findMemberById(record.memberId), record.hostId);
       const signal = AbortSignal.timeout(2500);
-      const deliveries = await Promise.allSettled(targets.map((hostId) =>
-        dispatch({ hostId }, EVENT_TYPES.AZURE_AUTH_REFRESH, { operationId, profileId }, signal)));
-      if (deliveries.some((item) => item.status !== 'fulfilled' || item.value !== true)) throw new Error('Refresh delivery failed.');
+      const deliveries = await Promise.allSettled(targets.map((hostId) => sendToUser({
+        userId: hostGroup(hostId),
+        message: buildEnvelope(EVENT_TYPES.AZURE_AUTH_REFRESH, { operationId, profileId }, { hostId }),
+        signal,
+      })));
+      if (deliveries.some((item) => item.status !== 'fulfilled' || item.value.sent !== true)) throw new Error('Refresh delivery failed.');
     } catch {
       console.warn('[azure.auth] Sibling refresh could not be dispatched to all hosts; hosts will reconcile on heartbeat.');
       return response(200, { ok: true, warning: 'sibling_refresh_dispatch_failed' });
