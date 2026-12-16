@@ -267,9 +267,9 @@ test('witch controls hide exhausted antidote victim, prevent self-save, and subm
 });
 
 test('Werewolf pacing honors pause and human turns without changing Undercover auto-advance', () => {
-  const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
-  const start = app.indexOf('  function scheduleGameAutoPlay()');
-  const end = app.indexOf("\n  document.addEventListener('visibilitychange'", start);
+  const app = fs.readFileSync(new URL('../../web/game-room.js', import.meta.url), 'utf8');
+  const start = app.indexOf('    function scheduleGameAutoPlay()');
+  const end = app.indexOf('\n    function bindEvents()', start);
   assert.ok(start > 0 && end > start);
   const scheduled = [];
   const gr = {
@@ -302,9 +302,9 @@ test('Werewolf pacing honors pause and human turns without changing Undercover a
 });
 
 test('human controller posts the exact revisioned contract and applies only projected responses', async () => {
-  const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
-  const start = app.indexOf('  async function submitWerewolfHumanAction(payload)');
-  const end = app.indexOf('\n  const GAME_CUSTOM_WORD_PRESETS', start);
+  const app = fs.readFileSync(new URL('../../web/game-room.js', import.meta.url), 'utf8');
+  const start = app.indexOf('    async function submitWerewolfHumanAction(payload)');
+  const end = app.indexOf('\n    const GAME_CUSTOM_WORD_PRESETS', start);
   assert.ok(start > 0 && end > start);
   const requests = [];
   const projected = game({ revision: 13, isHumanTurn: false });
@@ -331,9 +331,9 @@ test('human controller posts the exact revisioned contract and applies only proj
 });
 
 test('game.changed refreshes the active projection, coalesces revisions, and waits for pending actions', async () => {
-  const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
-  const start = app.indexOf('  function queueGameViewRefresh(payload)');
-  const end = app.indexOf('\n  function clearGameAutoPlayTimer()', start);
+  const app = fs.readFileSync(new URL('../../web/game-room.js', import.meta.url), 'utf8');
+  const start = app.indexOf('    function queueGameViewRefresh(payload)');
+  const end = app.indexOf('\n    function clearGameAutoPlayTimer()', start);
   assert.ok(start > 0 && end > start);
   const timers = [];
   const requests = [];

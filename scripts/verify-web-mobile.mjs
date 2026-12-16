@@ -24,15 +24,21 @@ const staticOnly = process.argv.includes('--static-only');
 const htmlPath = path.join(root, 'web', 'index.html');
 const cssPath = path.join(root, 'web', 'styles.css');
 const appJsPath = path.join(root, 'web', 'app.js');
+const gameRoomJsPath = path.join(root, 'web', 'game-room.js');
+const mcpSettingsJsPath = path.join(root, 'web', 'mcp-settings.js');
 const i18nJsPath = path.join(root, 'web', 'i18n.js');
 const qrJsPath = path.join(root, 'web', 'qr.js');
 const queueJsPath = path.join(root, 'web', 'queue-manager.js');
 const azureJsPath = path.join(root, 'web', 'azure-auth.js');
 const embedJsPath = path.join(root, 'web', 'embed.js');
 
+const MAX_APP_JS_LINES = 19700;
+
 const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
+const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
+const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
 const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
 const qrJs = fs.readFileSync(qrJsPath, 'utf8');
 const queueJs = fs.readFileSync(queueJsPath, 'utf8');
@@ -44,6 +50,13 @@ const sourceFailureJsPath = path.join(root, 'web', 'super-master-source-failure.
 const sourceFailureJs = fs.readFileSync(sourceFailureJsPath, 'utf8');
 
 const errors = [];
+
+const appJsLineCount = appJs.split(/\r?\n/).length;
+if (appJsLineCount > MAX_APP_JS_LINES) {
+  errors.push(`web/app.js line-count ratchet exceeded: ${appJsLineCount} lines > MAX_APP_JS_LINES (${MAX_APP_JS_LINES}). Extract new features into standalone web/*.js modules instead of growing web/app.js.`);
+}
+if (gameRoomJs === null) errors.push('web/game-room.js: required extracted module is missing.');
+if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted module is missing.');
 
 {
   const start = appJs.indexOf('  function mergeStreamText(');
@@ -99,6 +112,8 @@ const errors = [];
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
+  ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
@@ -113,8 +128,8 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + inboxJs)) {
-  errors.push('web/azure-auth.js: inline styles and event attributes are forbidden.');
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + inboxJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+  errors.push('web/azure-auth.js, decision-inbox.js, game-room.js, mcp-settings.js: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
   errors.push('web/index.html: inline scripts, event handlers and style attributes are forbidden by CSP.');
@@ -209,7 +224,8 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
   }
 }
 
-// 6. Undefined bare helper call check in web/app.js (catches ReferenceError typos like buildSingleStreamRow / refreshHosts)
+// 6. Undefined bare helper call check in web/app.js, web/game-room.js, web/mcp-settings.js
+// (catches ReferenceError typos like buildSingleStreamRow / refreshHosts / missed cross-module refs)
 {
   const stripJsLiteralsAndComments = (src) => {
     let out = '';
@@ -253,50 +269,57 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
     }
     return out;
   };
-  const stripped = stripJsLiteralsAndComments(appJs);
-  const declared = new Set([
+  const builtinDeclared = [
     'if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'void', 'delete', 'new', 'super', 'import', 'await',
     'function', 'async', 'class', 'throw', 'case', 'in', 'of',
     'Array', 'Boolean', 'Date', 'Error', 'Map', 'Math', 'Number', 'Object', 'Promise', 'RegExp', 'Set', 'String', 'Symbol', 'URL', 'URLSearchParams', 'Uint8Array', 'Int32Array', 'Float64Array', 'JSON', 'Intl', 'WeakMap', 'WeakSet', 'AbortController', 'Blob', 'File', 'FileReader', 'FormData', 'Headers', 'Request', 'Response', 'Event', 'CustomEvent', 'WebSocket', 'Worker', 'Audio', 'Image', 'Option', 'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'DOMParser', 'TextEncoder', 'TextDecoder',
     'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask',
     'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'atob', 'btoa',
     'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'focus', 'blur', 'scrollTo', 'scrollBy', 'getComputedStyle', 'matchMedia', 'structuredClone',
-    'window', 'document', 'navigator', 'location', 'history', 'localStorage', 'sessionStorage', 'console', 'crypto', 'performance', 'screen',
-  ]);
-  for (const src of [appJs, stripped]) {
-    for (const m of src.matchAll(/(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g)) declared.add(m[1]);
-    for (const m of src.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/g)) declared.add(m[1]);
-    for (const m of src.matchAll(/(?:const|let|var)\s+\{([^}]+)\}\s*=/g)) {
-      for (const part of m[1].split(',')) {
-        const id = part.split(':').pop().split('=')[0].trim().replace(/^\.\.\./, '');
-        if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+    'window', 'document', 'navigator', 'location', 'history', 'localStorage', 'sessionStorage', 'console', 'crypto', 'performance', 'screen', 'SpeechSynthesisUtterance',
+  ];
+  for (const [fileName, fileSrc] of [
+    ['web/app.js', appJs],
+    ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
+    ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
+  ]) {
+    const stripped = stripJsLiteralsAndComments(fileSrc);
+    const declared = new Set(builtinDeclared);
+    for (const src of [fileSrc, stripped]) {
+      for (const m of src.matchAll(/(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g)) declared.add(m[1]);
+      for (const m of src.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/g)) declared.add(m[1]);
+      for (const m of src.matchAll(/(?:const|let|var)\s+\{([^}]+)\}\s*=/g)) {
+        for (const part of m[1].split(',')) {
+          const id = part.split(':').pop().split('=')[0].trim().replace(/^\.\.\./, '');
+          if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+        }
       }
-    }
-    for (const m of src.matchAll(/(?:const|let|var)\s+\[([^\]]+)\]\s*=/g)) {
-      for (const part of m[1].split(',')) {
-        const id = part.split('=')[0].trim().replace(/^\.\.\./, '');
-        if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+      for (const m of src.matchAll(/(?:const|let|var)\s+\[([^\]]+)\]\s*=/g)) {
+        for (const part of m[1].split(',')) {
+          const id = part.split('=')[0].trim().replace(/^\.\.\./, '');
+          if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+        }
       }
-    }
-    for (const m of src.matchAll(/\(([^()]{1,120})\)\s*(?:=>|\{)/g)) {
-      for (const part of m[1].split(',')) {
-        const id = part.replace(/[\{\}\[\]]/g, '').split(':').pop().split('=')[0].trim().replace(/^\.\.\./, '');
-        if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+      for (const m of src.matchAll(/\(([^()]{1,120})\)\s*(?:=>|\{)/g)) {
+        for (const part of m[1].split(',')) {
+          const id = part.replace(/[\{\}\[\]]/g, '').split(':').pop().split('=')[0].trim().replace(/^\.\.\./, '');
+          if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+        }
       }
+      for (const m of src.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>/g)) declared.add(m[1]);
     }
-    for (const m of src.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>/g)) declared.add(m[1]);
-  }
 
-  const missingCalls = new Set();
-  for (const m of stripped.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
-    const name = m[1];
-    if (declared.has(name)) continue;
-    const before = stripped.slice(Math.max(0, m.index - 24), m.index);
-    if (/(?:function|class|new|get|set)\s+$/.test(before)) continue;
-    missingCalls.add(name);
-  }
-  for (const name of missingCalls) {
-    errors.push(`web/app.js: call to undefined identifier ${name}() (possible ReferenceError typo).`);
+    const missingCalls = new Set();
+    for (const m of stripped.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+      const name = m[1];
+      if (declared.has(name)) continue;
+      const before = stripped.slice(Math.max(0, m.index - 24), m.index);
+      if (/(?:function|class|new|get|set)\s+$/.test(before)) continue;
+      missingCalls.add(name);
+    }
+    for (const name of missingCalls) {
+      errors.push(`${fileName}: call to undefined identifier ${name}() (possible ReferenceError typo).`);
+    }
   }
 }
 
@@ -364,7 +387,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
