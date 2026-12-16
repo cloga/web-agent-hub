@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { test } from 'node:test';
 
-const source = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const source = fs.readFileSync(new URL('../../web/game-room.js', import.meta.url), 'utf8');
 function declaration(name) {
-  const start = source.search(new RegExp(`  (?:async )?function ${name}\\(`));
+  const start = source.search(new RegExp(`    (?:async )?function ${name}\\(`));
   assert.notEqual(start, -1, `${name} exists`);
-  const end = source.indexOf('\n  }', start) + 4;
+  const end = source.indexOf('\n    }', start) + 6;
   return source.slice(start, end);
 }
 function fixture() {
@@ -144,4 +144,45 @@ test('creation routes sandbox template data without touching Undercover configur
   assert.equal(gr.autoPlay, false);
   assert.equal(gr.activeGame, game);
   assert.deepEqual(gr.setupCustomSeats, ['unchanged']);
+});
+
+test('GameRoomController instantiates cleanly as a standalone global controller and handles sandbox actions', async () => {
+  const requests = [];
+  const gr = {
+    active: true, view: 'match', activeGameType: 'sandbox_rpg',
+    activeGame: { gameId: 'rpg-ctl', gameType: 'sandbox_rpg', revision: 1, phase: 'playing', paused: true },
+    stepping: false, autoPlay: false, ttsQueue: [], ttsSpokenKeys: new Set(), ttsAudioCache: new Map(),
+  };
+  const sandbox = {
+    window: {
+      SandboxRpg: { captureFocus: () => null, restoreFocus() {}, renderMatch() {} },
+      WerewolfStage: { cleanup() {} },
+      WerewolfAudio: { stop() {}, enqueue() {}, accept() {} },
+    },
+    document: { visibilityState: 'visible', addEventListener() {}, createElement: () => ({ className: '', appendChild() {}, replaceChildren() {} }) },
+    AbortController, setTimeout, clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  assert.equal(typeof sandbox.GameRoomController, 'function');
+  const initialState = sandbox.GameRoomController.createInitialState();
+  assert.equal(initialState.active, false);
+  assert.equal(initialState.activeGameType, 'undercover');
+  assert.equal(initialState.catalog.length, 3);
+  const ctl = new sandbox.GameRoomController({
+    state: { gameRoom: gr },
+    els: { gameRoomView: { textContent: '', appendChild() {} } },
+    api: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      return { game: { ...gr.activeGame, revision: 2, sceneState: 'updated' } };
+    },
+    clearPendingReplyTo() {}, currentFavorites: () => ({}),
+    embedMode: false, renderSessions() {}, syncGameQuery() {},
+  });
+  const ok = await ctl.submitSandboxAction({ type: 'event', text: 'Direct controller test' });
+  assert.equal(ok, true, gr.error || 'submitSandboxAction returned false');
+  assert.equal(requests.length, 1);
+  assert.equal(gr.activeGame.revision, 2);
+  assert.equal(gr.activeGame.sceneState, 'updated');
 });

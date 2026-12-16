@@ -65,10 +65,16 @@ const webAndGuardrailPaths = new Set([
   'scripts/verify-ci-local.mjs',
   ...webProbeScripts,
 ]);
-const browserAuthPaths = new Set(['web/github-auth.js', 'scripts/test/github-auth-ui.test.mjs']);
+const browserAuthPaths = new Set([
+  'web/github-auth.js',
+  'web/mcp-settings.js',
+  'scripts/test/github-auth-ui.test.mjs',
+]);
 const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
 const browserSuitePaths = new Set([
   'web/decision-inbox.js',
+  'web/game-room.js',
+  'web/mcp-settings.js',
   'web/pr-metrics.js',
   'web/pr-metrics.css',
   'scripts/test/decision-inbox-cleanup-ui.test.mjs',
@@ -107,10 +113,11 @@ function selectBrowserShards(normalizedNames, { fallback, browser }) {
   if (fallback) return ['browser'];
   const shards = new Set();
   for (const name of normalizedNames) {
-    if (browserAuthPaths.has(name)) shards.add('browser-auth');
-    else if (browserProbePaths.has(name) || name.startsWith('scripts/ux-probe/')) shards.add('browser-probes');
-    else if (browserSuitePaths.has(name)) shards.add('browser-suites');
-    else if (name.startsWith('web/') && !name.endsWith('.md')) shards.add('browser-probes');
+    let matched = false;
+    if (browserAuthPaths.has(name)) { shards.add('browser-auth'); matched = true; }
+    if (browserProbePaths.has(name) || name.startsWith('scripts/ux-probe/')) { shards.add('browser-probes'); matched = true; }
+    if (browserSuitePaths.has(name)) { shards.add('browser-suites'); matched = true; }
+    if (!matched && name.startsWith('web/') && !name.endsWith('.md')) shards.add('browser-probes');
   }
   return browserShards.filter((shard) => shards.has(shard));
 }

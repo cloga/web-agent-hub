@@ -80,6 +80,8 @@ test('selectChecks routes targeted browser shards and auto mode accurately', () 
     [['scripts/verify-dispatch-ownership-ui.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['scripts/ux-probe/browser.mjs'], ['web', 'browser-probes', 'guardrails']],
     [['web/decision-inbox.js'], ['web', 'browser-suites']],
+    [['web/game-room.js'], ['web', 'browser-suites']],
+    [['web/mcp-settings.js'], ['web', 'browser-auth', 'browser-suites']],
     [['scripts/test/decision-inbox-cleanup-ui.test.mjs'], ['browser-suites', 'guardrails']],
     [['scripts/test/super-master-memory-ui.test.mjs'], ['browser-suites', 'guardrails']],
     [['scripts/test/sandbox-rpg-browser.test.mjs'], ['browser-suites', 'guardrails']],
