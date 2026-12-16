@@ -4244,4 +4244,132 @@ test('runner (CLI): passes --autopilot flags only for unrestricted Hub-owned aut
   assert.equal(captured[2].includes('--allow-all-tools'), false);
 });
 
+test('runner (SDK): enables streaming:true for interactive/Super Master turns with fallback, and omits streaming on isAsk', async (t) => {
+  const seenOpts = [];
+  let rejectFirstStreaming = true;
+  class StreamingClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession(opts) {
+      seenOpts.push({ ...opts });
+      if (rejectFirstStreaming && opts.streaming) {
+        rejectFirstStreaming = false;
+        throw new Error('Unknown option: streaming is not supported');
+      }
+      let emit = null;
+      return {
+        sessionId: `sdk-stream-${seenOpts.length}`,
+        on(fn) { emit = fn; return () => {}; },
+        async disconnect() {},
+        async sendAndWait() {
+          emit?.({ type: 'assistant.message_delta', data: { messageId: 'm1', deltaContent: 'streamed' } });
+          emit?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+  }
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: StreamingClient }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => runner.stop());
+
+  // 1. Direct chat requests streaming:true and retries cleanly if an older SDK rejects it
+  const direct = await runner.runTurn({
+    sessionId: 'direct-stream-1',
+    prompt: 'hello',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(direct.text, 'streamed');
+  assert.equal(seenOpts[0].streaming, true);
+  assert.equal('streaming' in seenOpts[1], false);
+
+  // 2. Super Master main turn enables streaming:true
+  await runner.runTurn({
+    sessionId: 'sm-stream-1',
+    prompt: 'status',
+    executionMode: 'readonly',
+    localEditPolicy: 'orchestrate_only',
+    isSuperMasterMain: true,
+    superMasterNativeAutopilot: true,
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(seenOpts[2].streaming, true);
+
+  // 3. Background isAsk probe does not enable streaming
+  await runner.runTurn({
+    sessionId: 'ask-stream-1',
+    prompt: 'check',
+    isSuperMasterAsk: true,
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal('streaming' in seenOpts[3], false);
+});
+
+test('processCopilotJsonlEvent surfaces sanitized tool progress, shell output, and subagent hints without leaking text or lifecycle counts', () => {
+  const state = { fullText: '', streamedMsgIds: new Set(), taskCompleteSummary: '', errors: [] };
+  const deltas = [];
+  const tools = [];
+  const cb = {
+    onDelta: (chunk) => deltas.push(chunk),
+    onReset: () => {},
+    onTool: (label, lifecycle) => tools.push({ label, lifecycle }),
+  };
+
+  processCopilotJsonlEvent({
+    type: 'tool.execution_start',
+    data: { toolCallId: 'sh-1', toolName: 'powershell', arguments: { command: 'npm test' } },
+  }, state, cb);
+  processCopilotJsonlEvent({
+    type: 'tool.execution_progress',
+    data: { toolCallId: 'sh-1', progressMessage: 'Running 12/40 suites' },
+  }, state, cb);
+  const fakeTok = ['ghp', '1234567890'.repeat(4)].join('_');
+  processCopilotJsonlEvent({
+    type: 'tool.shell_output',
+    data: { toolCallId: 'sh-1', text: `\n  \n✔ pass 12 ${fakeTok}\n   ` },
+  }, state, cb);
+  processCopilotJsonlEvent({
+    type: 'subagent.started',
+    data: { agentId: 'sub-1', agentDisplayName: 'explore' },
+  }, state, cb);
+  processCopilotJsonlEvent({
+    type: 'assistant.message_delta',
+    agentId: 'sub-1',
+    data: { deltaContent: 'SUBAGENT_SECRET_TEXT' },
+  }, state, cb);
+  processCopilotJsonlEvent({
+    type: 'tool.execution_start',
+    agentId: 'sub-1',
+    data: { toolCallId: 'sub-t1', toolName: 'grep', arguments: { pattern: 'streaming' } },
+  }, state, cb);
+
+  assert.equal(deltas.length, 0, 'subagent text must never leak into main assistant deltas');
+  assert.equal(state.fullText, '');
+  const progressEntry = tools.find((e) => e.label.includes('Running 12/40 suites'));
+  assert.ok(progressEntry, 'tool.execution_progress must surface live progress');
+  assert.equal(progressEntry.lifecycle, undefined, 'progress updates must not emit ToolTrace lifecycle steps');
+  const shellEntry = tools.find((e) => e.label.startsWith('powershell：'));
+  assert.ok(shellEntry, 'tool.shell_output must surface last printable line');
+  assert.equal(shellEntry.lifecycle, undefined);
+  assert.doesNotMatch(shellEntry.label, /ghp_1234567890/, 'shell output progress must redact secrets');
+  const subToolEntry = tools.find((e) => e.label.includes('子代理 explore：正在调用 grep'));
+  assert.ok(subToolEntry, 'subagent tool_start must surface throttled display-only hint');
+  assert.equal(subToolEntry.lifecycle, undefined, 'subagent hints must not inflate root ToolTrace counts');
+});
+
 
