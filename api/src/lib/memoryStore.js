@@ -14,7 +14,7 @@ const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, superMasterMemoryPartition,
+  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, superMasterMemoryPartition,
   MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
@@ -181,7 +181,7 @@ class MemoryStore {
     const existing = this.hosts.get(host.hostId) || {};
     const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
     if (askRuntimeFenceAt === null) return null;
-    const merged = {
+    const { cordoned, cordonedAt, cordonedReason, ...merged } = {
       ...existing,
       ...host,
       ...normalizeHostCapacity(host),
@@ -201,13 +201,22 @@ class MemoryStore {
       updatedAt: now,
       lastSeenAt: now,
     };
-    const record = fitHostRecordToBudget(omitLegacyHostLimits(merged));
+    const record = { ...fitHostRecordToBudget(omitLegacyHostLimits(merged)), ...readHostCordon(existing) };
     this.hosts.set(host.hostId, record);
     return record;
   }
 
   async getHost(hostId) {
     return this.hosts.get(sanitizeId(hostId)) || null;
+  }
+
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now() } = {}) {
+    const id = sanitizeId(hostId);
+    const host = this.hosts.get(id);
+    if (!host) return null;
+    const state = nextHostCordon(host, cordoned, reason, nowMs);
+    this.hosts.set(id, { ...host, ...state });
+    return state;
   }
 
   async listHosts() {
