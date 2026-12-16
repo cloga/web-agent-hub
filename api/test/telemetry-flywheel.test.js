@@ -124,6 +124,31 @@ test('flywheel reuses stored telemetry under strict member, workspace and reposi
   assert.doesNotMatch(JSON.stringify(data), /PRIVATE_|visible-work|different_tool|visibility/);
 });
 
+test('review rounds distinguish unreviewed orders from legacy rejection and acceptance counters', async () => {
+  const store = await fixture();
+  for (const [workOrderId, verificationStatus, verificationAttempts, reviewMetrics] of [
+    ['new-pending', 'pending_delivery', 0],
+    ['verifier-preparing', 'verifying', 0, { reviewRounds: 0 }],
+    ['explicit-zero', 'rejected', 4, { reviewRounds: 0 }],
+    ['legacy-rejected', 'rejected', 1],
+    ['legacy-escalated', 'escalated', 2],
+    ['legacy-no-review-escalated', 'escalated', 0],
+    ['legacy-passed', 'verified', 1],
+    ['legacy-first-pass', 'verified', 0],
+    ['legacy-overflow', 'verified', Number.MAX_SAFE_INTEGER],
+  ]) {
+    await store.createWorkOrder('sm', {
+      workOrderId, verificationStatus, verificationAttempts, reviewMetrics, targetHostId: 'shared',
+      targetWorkspaceId: 'visible', projectRepo: { repo: REPO },
+    });
+  }
+  const { report: { reviewFriction } } = await loadTelemetryFlywheel({ store, member, repoFilter: REPO, nowMs: NOW });
+  assert.equal(reviewFriction.workOrderCount, 10);
+  assert.equal(reviewFriction.reviewedCount, 5);
+  assert.equal(reviewFriction.avgReviewRounds, 1.8);
+  assert.equal(reviewFriction.reworkRate, 0.3);
+});
+
 test('snapshot writes require an owner and baseline deltas do not survive a revoked data scope', async () => {
   const store = await fixture();
   const post = (actor) => handleTelemetryFlywheel(request('', actor), { store, env, nowMs: NOW, snapshot: true });

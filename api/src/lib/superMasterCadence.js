@@ -7,7 +7,9 @@ const { sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
 const { compactReasoningTelemetryForDreaming } = require('./superMasterReasoning');
-const { loadTelemetryFlywheel, captureTelemetryBaseline, compactFlywheelForDreaming } = require('./telemetryFlywheel');
+const {
+  loadTelemetryFlywheel, prepareTelemetryBaseline, persistTelemetryBaseline, compactFlywheelForDreaming,
+} = require('./telemetryFlywheel');
 const { recordAnomaly } = require('./anomalyInbox');
 const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
@@ -115,7 +117,7 @@ async function claimTask(store, ownerSession, def, nowMs) {
     for (const [id, record] of Object.entries(state.actions)) {
       if (record.doneAt && Date.parse(record.doneAt) <= nowMs - DAY_MS) delete state.actions[id];
     }
-    return { patch: patchFor(state), result: token };
+    return { patch: patchFor(state), result: { token, pendingTelemetryBaseline: task.pendingTelemetryBaseline } };
   });
   if (!session) throw new Error('Cadence owner disappeared during task claim.');
   return result;
@@ -131,6 +133,7 @@ async function completeTask(store, ownerSession, def, token, result, nowMs) {
     }
     delete task.claimToken;
     delete task.leaseUntil;
+    delete task.pendingTelemetryBaseline;
     task.lastSuccessAt = new Date(nowMs).toISOString();
     task.result = result;
     return { patch: patchFor(state), result: true };
@@ -246,7 +249,7 @@ function readonlyBody(scope, finding, flywheel = null) {
   };
 }
 
-async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs, pendingKey, telemetryFence) {
+async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs, pendingKey, telemetryBaseline) {
   const key = pendingKey ?? hash(def.taskId === 'weekly_dreaming'
     ? ['dreaming', ownerSession.sessionId] : [finding.targetHostId, finding.defect]);
   const token = randomUUID();
@@ -264,7 +267,7 @@ async function reserveAction(store, ownerSession, def, taskToken, finding, body,
       dispatchKey: `sm_auto_${hash([ownerSession.sessionId, key, token])}`,
       taskId: def.taskId, finding, body: typeof body === 'function' ? body() : body || null,
       startedAt: new Date(nowMs).toISOString(),
-      ...(telemetryFence ? { telemetryFence } : {}),
+      ...(telemetryBaseline ? { telemetryBaseline } : {}),
     };
     record.token = token;
     record.leaseUntil = new Date(nowMs + LEASE_MS).toISOString();
@@ -284,7 +287,7 @@ function settleAction(state, key, record, nowMs, abandoned) {
   };
 }
 
-async function finishAction(store, ownerSession, def, taskToken, reservation, nowMs, abandoned = false) {
+async function finishAction(store, ownerSession, def, taskToken, reservation, nowMs, { abandoned = false, baseline } = {}) {
   const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
     const state = stateOf(latest);
     const record = state.actions[reservation.key];
@@ -293,6 +296,7 @@ async function finishAction(store, ownerSession, def, taskToken, reservation, no
       || record.dispatchKey !== reservation.record.dispatchKey) return { abort: true, result: false };
     settleAction(state, reservation.key, record, nowMs, abandoned);
     if (abandoned) markFailure(task, ACTION_ABANDONED, nowMs);
+    if (baseline) task.pendingTelemetryBaseline = baseline;
     return { patch: patchFor(state), result: true };
   });
   if (!session || !result) throw new Error('Cadence action completion lost its persistent CAS fence.');
@@ -342,8 +346,8 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
   roomSweepSignal()?.throwIfAborted();
   const isRepair = finding.autoFixable && ['timeout_recovery', 'verification_reconcile', 'triage_handback_wake'].includes(finding.repairOperation);
   const body = isRepair ? null : () => readonlyBody(scope, finding, flywheel);
-  const telemetryFence = flywheel && flywheel.baselineScope.visibilityAt(flywheel.report.until);
-  const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs, pendingKey, telemetryFence);
+  const baseline = flywheel && prepareTelemetryBaseline(flywheel, 'weekly_dreaming');
+  const reservation = await reserveAction(store, ownerSession, def, token, finding, body, nowMs, pendingKey, baseline);
   if (!reservation) return null;
   if (reservation.capacityDeferred) return 'capacityDeferred';
   const planned = reservation.record;
@@ -352,11 +356,14 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
   } catch (error) {
     roomSweepSignal()?.throwIfAborted();
     if (actionAttempts(planned) < MAX_ATTEMPTS) throw error;
-    await finishAction(store, ownerSession, def, token, reservation, nowMs, true);
+    await finishAction(store, ownerSession, def, token, reservation, nowMs, { abandoned: true });
     await reportTaskFailure(store, ownerSession, def, ACTION_ABANDONED);
     return 'abandoned';
   }
-  await finishAction(store, ownerSession, def, token, reservation, nowMs);
+  const confirmedBaseline = planned.telemetryBaseline || baseline;
+  // Save the confirmed dispatch and pending capture together; a storage retry must not redispatch.
+  await finishAction(store, ownerSession, def, token, reservation, nowMs, { baseline: confirmedBaseline });
+  if (confirmedBaseline) await persistTelemetryBaseline(store, flywheel.baselineScope, confirmedBaseline);
   return planned.body ? 'dispatched' : 'repaired';
 }
 
@@ -370,8 +377,8 @@ async function collectPendingActions({ store, ownerSession, def, token, nowMs, s
     for (const [key, record] of Object.entries(state.actions)) {
       if (record.doneAt || actionTaskId(record) !== def.taskId || actionLeaseActive(record, nowMs)) continue;
       const inScope = record.finding && (record.body ? hasPinnedRoute(scope, record.body) : repairTarget(scope, record.finding));
-      const telemetryInScope = !record.telemetryFence
-        || record.telemetryFence === flywheel?.baselineScope.visibilityAt(record.startedAt);
+      const visibility = record.telemetryBaseline?.visibility || record.telemetryFence;
+      const telemetryInScope = !visibility || visibility === flywheel?.baselineScope.visibilityAt(record.startedAt);
       if (!inScope || !telemetryInScope || actionAttempts(record) >= MAX_ATTEMPTS) {
         settleAction(state, key, record, nowMs, true);
         abandoned = true;
@@ -388,10 +395,13 @@ async function collectPendingActions({ store, ownerSession, def, token, nowMs, s
   return result.pending;
 }
 
-async function runClaimedTask({ store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome }) {
+async function runClaimedTask({
+  store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome, pendingTelemetryBaseline,
+}) {
   const daily = def.taskId === 'daily_proactive';
   const flywheel = daily ? null : await loadTelemetryFlywheel({ store, member, nowMs });
-  const pending = await collectPendingActions({ store, ownerSession, def, token, nowMs, scope, flywheel });
+  const pending = pendingTelemetryBaseline ? []
+    : await collectPendingActions({ store, ownerSession, def, token, nowMs, scope, flywheel });
   const deferredUnroutable = [];
   const fresh = daily ? scan.findings.filter((f) => {
     if (f.recentlyDispatched || !(f.autoFixable || f.investigation)) return false;
@@ -403,9 +413,12 @@ async function runClaimedTask({ store, ownerSession, member, def, token, nowMs, 
   }).sort((a, b) => Number(b.autoFixable) - Number(a.autoFixable)
     || Number(Boolean(b.investigation)) - Number(Boolean(a.investigation)) || a.dedupeKey.localeCompare(b.dedupeKey))
     : [{ targetHostId: ownerSession.hostId, defect: 'weekly_dreaming', dedupeKey: `dreaming_${hash(member.memberId)}` }];
-  const candidates = [...pending, ...fresh.map((finding) => ({ finding }))];
-  if (flywheel) await captureTelemetryBaseline(store, flywheel, 'weekly_dreaming');
+  const candidates = pendingTelemetryBaseline ? [] : [...pending, ...fresh.map((finding) => ({ finding }))];
   let actions = 0;
+  if (pendingTelemetryBaseline) {
+    await persistTelemetryBaseline(store, flywheel.baselineScope, pendingTelemetryBaseline);
+    actions++;
+  }
   let attempts = 0;
   let capacityDeferred = 0;
   for (const { finding, pendingKey } of candidates) {
@@ -449,12 +462,15 @@ async function runSuperMasterCadence({
     let scan;
     for (const def of DEFINITIONS) {
       roomSweepSignal()?.throwIfAborted();
-      const token = await claimTask(store, ownerSession, def, nowMs);
-      if (!token) continue;
+      const claim = await claimTask(store, ownerSession, def, nowMs);
+      if (!claim) continue;
+      const { token, pendingTelemetryBaseline } = claim;
       try {
         scope ||= await loadProactiveScope(store, member, nowMs, sessions);
         scan ||= await scanSuperMasterProactive({ store, member, nowMs, scope });
-        await runClaimedTask({ store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome });
+        await runClaimedTask({
+          store, ownerSession, member, def, token, nowMs, dispatch, repair, scope, scan, outcome, pendingTelemetryBaseline,
+        });
       } catch (error) {
         await withRoomSweepCleanup(() => Promise.all([
           reportTaskFailure(store, ownerSession, def, 'CADENCE_FAILED'),

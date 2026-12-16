@@ -74,6 +74,16 @@ function recent(value, sinceMs, nowMs) {
   return time >= sinceMs && time <= nowMs;
 }
 
+function reviewRounds(order) {
+  const recorded = count(order.reviewMetrics?.reviewRounds);
+  if (recorded !== null) return recorded;
+  // Legacy verificationAttempts counts rejections, not a pending or accepted round.
+  const attempts = count(order.verificationAttempts);
+  if (attempts === null) return 0;
+  const rounds = attempts + Number(order.verificationStatus === 'verified');
+  return count(rounds) ?? 0;
+}
+
 function summarizeReviewFriction(orders, messages, sinceMs, nowMs) {
   const sample = orders.filter((order) => recent(order.updatedAt || order.createdAt, sinceMs, nowMs));
   const rounds = [];
@@ -83,8 +93,7 @@ function summarizeReviewFriction(orders, messages, sinceMs, nowMs) {
   let totalRepeatCategoryBlocks = 0;
   for (const order of sample) {
     const metrics = order.reviewMetrics;
-    const attempts = count(order.verificationAttempts);
-    const reviewed = count(metrics?.reviewRounds) || (attempts === null ? 0 : attempts + 1);
+    const reviewed = reviewRounds(order);
     if (reviewed) rounds.push(reviewed);
     const repeatCount = count(metrics?.repeatCategoryBlockCount) || 0;
     totalRepeatCategoryBlocks += repeatCount;
@@ -277,25 +286,40 @@ async function loadTelemetryFlywheel({ store, member, nowMs = Date.now(), window
   return { report, baselineScope, dreamingSessions };
 }
 
-async function captureTelemetryBaseline(store, { report, baselineScope }, source) {
+function prepareTelemetryBaseline({ report, baselineScope }, source) {
   const capturedAt = report.until;
-  const capturedMs = Date.parse(capturedAt);
   const snapshot = { capturedAt, source, metrics: baselineMetrics(report), visibility: baselineScope.visibilityAt(capturedAt) };
   // Also keep twelve snapshots well below one Azure Table string property's UTF-16 limit.
   if (Buffer.byteLength(JSON.stringify(snapshot)) >= 2400) throw new RangeError('Flywheel snapshot exceeds its byte budget.');
+  return snapshot;
+}
+
+async function persistTelemetryBaseline(store, baselineScope, snapshot) {
+  const { capturedAt, source } = snapshot;
+  if (snapshot.visibility !== baselineScope.visibilityAt(capturedAt)) return { created: false, snapshot: null };
+  const capturedMs = Date.parse(capturedAt);
   for (let attempt = 0; attempt < 6; attempt++) {
     roomSweepSignal()?.throwIfAborted();
     const slot = await store.getProtocolProbe(baselineScope.key);
-    const history = visibleHistory(slot, baselineScope, capturedMs);
-    const prior = source === 'weekly_dreaming' ? history.find((row) => row.source === source) : history[0];
-    if (prior && capturedMs - Date.parse(prior.capturedAt) < SNAPSHOT_COOLDOWN_MS) {
-      return { created: false, snapshot: publicSnapshot(prior) };
+    const history = visibleHistory(slot, baselineScope, Infinity);
+    const latest = slot?.value?.history?.[0];
+    if (Date.parse(latest?.capturedAt) > capturedMs && (source === 'manual' || history[0] !== latest)) {
+      return { created: false, snapshot: null };
     }
-    if (Date.parse(slot?.value?.history?.[0]?.capturedAt) > capturedMs) return { created: false, snapshot: null };
-    const value = { version: 1, history: [snapshot, ...history].slice(0, HISTORY_LIMIT) };
+    const prior = history.find((row) => (source !== 'weekly_dreaming' || row.source === source)
+      && Math.abs(capturedMs - Date.parse(row.capturedAt)) < SNAPSHOT_COOLDOWN_MS);
+    if (prior) return { created: false, snapshot: publicSnapshot(prior) };
+    // A confirmed weekly dispatch may finish after a newer manual capture. Keep both in sample-time order.
+    const entries = [snapshot, ...history].sort((a, b) => ordinal(b.capturedAt, a.capturedAt)).slice(0, HISTORY_LIMIT);
+    if (!entries.includes(snapshot)) return { created: false, snapshot: null };
+    const value = { version: 1, history: entries };
     if (await store.saveProtocolProbe(baselineScope.key, slot?.etag, value)) return { created: true, snapshot: publicSnapshot(snapshot) };
   }
   throw new Error('Concurrent flywheel baseline capture exceeded storage retries.');
+}
+
+function captureTelemetryBaseline(store, flywheel, source) {
+  return persistTelemetryBaseline(store, flywheel.baselineScope, prepareTelemetryBaseline(flywheel, source));
 }
 
 function compactFlywheelForDreaming(report) {
@@ -317,5 +341,6 @@ function compactFlywheelForDreaming(report) {
 }
 
 module.exports = {
-  DEFAULT_WINDOW_HOURS, SNAPSHOT_COOLDOWN_MS, loadTelemetryFlywheel, captureTelemetryBaseline, compactFlywheelForDreaming,
+  DEFAULT_WINDOW_HOURS, SNAPSHOT_COOLDOWN_MS, loadTelemetryFlywheel, compactFlywheelForDreaming,
+  captureTelemetryBaseline, prepareTelemetryBaseline, persistTelemetryBaseline,
 };

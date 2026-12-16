@@ -394,37 +394,94 @@ test('ordinary room timeout cannot reserve an unsupported repair or block daily 
 
 test('failed dispatch is explicit and resumes the same durable key after a crash without duplicate children', async () => {
   const store = await fixture();
-  const keys = [], children = new Set();
+  const nowMs = Date.now() + 1000;
+  const previous = nowMs - 7 * 86400000;
+  const previousIso = new Date(previous).toISOString();
+  for (const session of store.sessions.values()) session.createdAt = new Date(previous - 1000).toISOString();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  const load = (at) => loadTelemetryFlywheel({ store, member, nowMs: at });
+  await captureTelemetryBaseline(store, await load(previous), 'weekly_dreaming');
+  const keys = [], prompts = [], children = new Set();
   let crash = true;
   const dispatch = async ({ body }) => {
     keys.push(body.dispatchKey);
+    prompts.push(body.prompt);
     children.add(body.dispatchKey);
     if (crash) throw new Error('connection lost after durable child creation');
     return successfulDispatch();
   };
-  await assert.rejects(tick({ store, nowMs: NOW, members: [member], dispatch }), /connection lost/);
+  await assert.rejects(tick({ store, nowMs, members: [member], dispatch }), /connection lost/);
   const state = await getSuperMasterCadence({ store, member });
   assert.equal(state.tasks.find((t) => t.taskId === 'weekly_dreaming').lastSuccessAt, null);
+  assert.deepEqual((await load(nowMs)).report.baselineHistory.map((row) => row.capturedAt), [previousIso]);
   crash = false;
-  const later = NOW + 5 * 60000 + 1;
+  const later = nowMs + 5 * 60000 + 1;
   store.hosts.get('h1').lastSeenAt = new Date(later).toISOString();
   await tick({ store, nowMs: later, members: [member], dispatch });
   assert.equal(children.size, 1);
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
+  assert.equal(prompts[0], prompts[1]);
+  assert.equal(JSON.parse(prompts[1].split('\n')[1]).flywheelDigest.deltaVsLastBaseline.capturedAt, previousIso);
+  assert.deepEqual((await load(later)).report.baselineHistory.map((row) => row.capturedAt), [
+    new Date(nowMs).toISOString(), previousIso,
+  ]);
 });
 
-test('policy rejection and missing callbacks or healthy routes never become successful task completion', async () => {
-  for (const mode of ['policy', 'missing', 'offline']) {
+test('unconfirmed and deferred weekly dispatches do not write snapshots or complete cadence', async () => {
+  for (const mode of ['policy', 'missing', 'offline', 'capacity', 'invalid-receipt']) {
     const store = await fixture();
     if (mode === 'offline') store.hosts.get('h1').lastSeenAt = new Date(NOW - 91000).toISOString();
-    const dispatch = mode === 'missing' ? undefined
-      : async () => ({ status: 403, jsonBody: { error: 'Denied' } });
+    if (mode === 'capacity') {
+      await store.updateSession('sm_a', {
+        superMasterCadence: { actions: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`busy_${i}`, {
+          taskId: 'daily_proactive', leaseUntil: new Date(NOW + 60000).toISOString(),
+        }])) },
+      });
+      await setSuperMasterCadence({ store, member, settings: { daily_proactive: false } });
+    }
+    const dispatch = mode === 'missing' ? undefined : async () => {
+      assert.notEqual(mode, 'capacity', 'a deferred order must not dispatch');
+      if (mode === 'invalid-receipt') return { status: 201, jsonBody: {} };
+      return { status: 403, jsonBody: { error: 'Denied' } };
+    };
     await assert.rejects(runSuperMasterCadence({ store, nowMs: NOW, members: [member], dispatch }),
       /dispatch|healthy|403/i);
     const state = await getSuperMasterCadence({ store, member });
     assert.equal(state.tasks.find((t) => t.taskId === 'weekly_dreaming').lastSuccessAt, null);
+    const { report } = await loadTelemetryFlywheel({ store, member, nowMs: NOW });
+    assert.deepEqual(report.baselineHistory, [], mode);
   }
+});
+
+test('a failed baseline write after confirmed dispatch retries capture without dispatching again', async (t) => {
+  const store = await fixture();
+  await setSuperMasterCadence({ store, member, settings: { daily_proactive: false } });
+  const save = store.saveProtocolProbe.bind(store);
+  let dispatches = 0;
+  let fail = true;
+  t.mock.method(store, 'saveProtocolProbe', (key, ...args) => {
+    if (key.startsWith('!telemetry-flywheel:')) {
+      assert.equal(dispatches, 1, 'no baseline writes before confirmed dispatch');
+      if (fail) throw new Error('baseline storage unavailable');
+    }
+    return save(key, ...args);
+  });
+  const dispatch = async () => { dispatches++; return successfulDispatch(); };
+  await assert.rejects(tick({ store, nowMs: NOW, members: [member], dispatch }), /baseline storage unavailable/);
+  assert.equal((await getSuperMasterCadence({ store, member })).tasks[1].lastSuccessAt, null);
+  fail = false;
+  const later = NOW + 5 * 60000 + 1;
+  store.hosts.get('h1').lastSeenAt = new Date(later).toISOString();
+  const manual = await loadTelemetryFlywheel({ store, member, nowMs: later - 1 });
+  assert.equal((await captureTelemetryBaseline(store, manual, 'manual')).created, true);
+  assert.equal((await tick({ store, nowMs: later, members: [member], dispatch })).completed, 1);
+  assert.equal(dispatches, 1);
+  const { report } = await loadTelemetryFlywheel({ store, member, nowMs: later });
+  assert.deepEqual(report.baselineHistory.map(({ capturedAt, source }) => [capturedAt, source]), [
+    [new Date(later - 1).toISOString(), 'manual'],
+    [new Date(NOW).toISOString(), 'weekly_dreaming'],
+  ]);
 });
 
 test('one host/defect circuit spans projects and sessions with a strict 24h boundary', async () => {
