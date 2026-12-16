@@ -431,6 +431,9 @@ or Actions capabilities are missing or an unapproved tool is present.
 
 ### Super Master work-order delivery evidence
 
+Work-order execution sessions are omitted from the main sidebar. Open them from
+their work-order cards or from direct session links.
+
 For a single-repository feature, Super Master prefers one qualified Copilot
 executor. A direct request defaults to one unified delivery per source message
 and repository. Use `append_task` on the original order for corrections and
