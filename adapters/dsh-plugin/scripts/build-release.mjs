@@ -23,6 +23,14 @@ function getGitCommit(repoRoot) {
   }
 }
 
+export function listDshSharedModules(sharedDir) {
+  const listModules = (dir) => fs.readdirSync(dir).filter((file) => file.endsWith('.mjs')).sort();
+  return [
+    ...listModules(sharedDir),
+    ...listModules(path.join(sharedDir, 'bridge')).map((file) => `bridge/${file}`),
+  ];
+}
+
 function collectDshReleaseFiles(repoRoot) {
   const srcDir = path.join(repoRoot, 'adapters', 'dsh-plugin', 'src');
   if (!fs.existsSync(srcDir)) {
@@ -36,9 +44,7 @@ function collectDshReleaseFiles(repoRoot) {
     .filter((f) => f.endsWith('.mjs'))
     .sort()
     .map((f) => `adapters/dsh-plugin/src/${f}`);
-  const sharedFiles = fs.readdirSync(sharedDir)
-    .filter((f) => f.endsWith('.mjs'))
-    .sort()
+  const sharedFiles = listDshSharedModules(sharedDir)
     .map((f) => `adapters/shared/${f}`);
   return [
     'adapters/dsh-plugin/package.json',

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDshPluginBundle } from './build-release.mjs';
+import { buildDshPluginBundle, listDshSharedModules } from './build-release.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sharedDir = path.resolve(root, '..', 'shared');
@@ -16,9 +16,10 @@ for (const file of requiredSharedFiles) {
 fs.rmSync(libDir, { recursive: true, force: true });
 fs.mkdirSync(libDir, { recursive: true });
 
-for (const file of fs.readdirSync(sharedDir)) {
-  if (!file.endsWith('.mjs')) continue;
-  fs.copyFileSync(path.join(sharedDir, file), path.join(libDir, file));
+for (const file of listDshSharedModules(sharedDir)) {
+  const dest = path.join(libDir, file);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(path.join(sharedDir, file), dest);
 }
 
 for (const file of fs.readdirSync(srcDir)) {
