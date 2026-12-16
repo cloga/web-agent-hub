@@ -203,6 +203,7 @@ function sanitizeWorkspaceTree(raw) {
       title,
       path: wsPath,
       ...(ws.managed ? { managed: true } : {}),
+      ...(ws.gitWorkspace === true ? { gitWorkspace: true } : {}),
       ...(git ? { git } : {}),
       sessions,
     });

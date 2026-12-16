@@ -186,7 +186,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
     }
     for (const ws of host.workspaceTree || []) {
       const project = repoOf(ws.git?.repo);
-      if (ws.git && host.controlPlane?.toolchains?.git === null) {
+      if (host.controlPlane?.toolchains?.git === null && (ws.git || ws.managed === true || ws.gitWorkspace === true)) {
         add('unhealthy_host', id, 'git_unavailable', 'The Git toolchain probe failed on a host with a visible Git workspace.',
           'Check Git discovery and PATH in the adapter runtime; do not install or change configuration automatically.',
           { project });

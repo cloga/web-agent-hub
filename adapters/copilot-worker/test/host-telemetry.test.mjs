@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
+import { inspectGitWorkspace } from '../../shared/gitRepo.mjs';
 import { countOrphanWorktrees, createHostLoadSampler, createHostTelemetry, loadMachineGroupId, readWorkspaceDisk,
   snapshotHostLoad } from '../../shared/hostTelemetry.mjs';
 
@@ -56,8 +57,8 @@ test('workspace free space uses available blocks and preserves percent and GiB t
     assert.equal(dir, 'workspace');
     return { bsize: 1024 ** 2, blocks: 40_960, bavail: 2048, bfree: 4096 };
   };
-  assert.deepEqual(await readWorkspaceDisk('workspace', statfs), { diskFreePct: 5, diskFreeGb: 2 });
-  assert.deepEqual(await readWorkspaceDisk('workspace', async () => ({ bsize: 0, blocks: 0, bavail: 0 })),
+  assert.deepEqual(await readWorkspaceDisk(['workspace', 'home'], statfs), { diskFreePct: 5, diskFreeGb: 2 });
+  assert.deepEqual(await readWorkspaceDisk(['workspace'], async () => ({ bsize: 0, blocks: 0, bavail: 0 })),
     { diskFreePct: null, diskFreeGb: null });
 });
 
@@ -82,7 +83,8 @@ test('orphan probe counts only Git-prunable entries within its bounded worktree 
     if (state === 'locked') run(repo, 'worktree', 'lock', dir);
     if (state !== 'active') await rm(dir, { recursive: true });
   }
-  assert.equal(await countOrphanWorktrees({ roots: [managed, copilot], git }), 1);
+  const missing = path.join(root, 'missing');
+  assert.equal(await countOrphanWorktrees({ workspaces: [missing, repo], roots: [missing, managed, copilot], git }), 1);
   const signal = AbortSignal.abort(new Error('deadline'));
   await assert.rejects(countOrphanWorktrees({ roots: [managed], git, signal }), /deadline/);
 });
@@ -101,34 +103,81 @@ test('machine grouping is stable across concurrent starts and isolated by instal
   assert.ok(!(await readFile(file, 'hex')).includes(first.slice(3)), 'the persisted seed is not the public ID');
 });
 
-test('host telemetry starts with an immediate unknown snapshot and publishes a real background sample', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'wah-telemetry-worker-'));
-  const telemetry = createHostTelemetry({
-    hubUrl: 'https://hub.example', seedFile: path.join(root, 'machine.seed'), workspaceBase: root, home: root, logger: console,
-  });
-  try {
-    telemetry.start();
+for (const fallback of ['workspace', 'home']) {
+  test(`host telemetry publishes disk load from ${fallback} when the first workspace is missing`, async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wah-telemetry-worker-'));
+    const telemetry = createHostTelemetry({
+      hubUrl: 'https://hub.example', seedFile: path.join(root, 'machine.seed'),
+      workspaces: [path.join(root, 'deleted', 'worktree'), path.join(root, fallback === 'workspace' ? 'existing' : 'missing')],
+      workspaceBase: path.join(root, 'uncreated'), home: path.join(root, 'home'), logger: console,
+    });
+    try {
+      await mkdir(path.join(root, fallback === 'workspace' ? 'existing' : 'home'));
+      telemetry.start();
+      assert.equal(telemetry.snapshot().loadSummary.freshness, 'unknown');
+      const deadline = Date.now() + 5_000;
+      let result;
+      do {
+        await delay(25);
+        result = telemetry.snapshot();
+      } while (Date.now() < deadline && (!result.machineGroupId || result.loadSummary.freshness !== 'fresh'));
+      assert.match(result.machineGroupId, /^mg_[0-9a-f]{32}$/);
+      assert.equal(result.loadSummary.freshness, 'fresh');
+      assert.ok(Number.isInteger(result.loadSummary.memoryPct));
+      assert.ok(Number.isFinite(result.loadSummary.diskFreePct));
+      assert.ok(result.loadSummary.diskFreePct >= 0 && result.loadSummary.diskFreePct <= 100);
+      assert.ok(Number.isFinite(result.loadSummary.diskFreeGb));
+      assert.ok(!JSON.stringify(result).includes(root));
+    } finally {
+      await telemetry.stop();
+      await rm(root, { force: true, recursive: true });
+    }
     assert.equal(telemetry.snapshot().loadSummary.freshness, 'unknown');
-    const deadline = Date.now() + 5_000;
-    let result;
-    do {
-      await delay(25);
-      result = telemetry.snapshot();
-    } while (Date.now() < deadline && (!result.machineGroupId || result.loadSummary.freshness !== 'fresh'));
-    assert.match(result.machineGroupId, /^mg_[0-9a-f]{32}$/);
-    assert.equal(result.loadSummary.freshness, 'fresh');
-    assert.ok(Number.isInteger(result.loadSummary.memoryPct));
-    assert.ok(result.loadSummary.diskFreePct >= 0 && result.loadSummary.diskFreePct <= 100);
-    assert.equal(typeof result.loadSummary.diskFreeGb, 'number');
-    assert.ok(!JSON.stringify(result).includes(root));
-  } finally {
-    await telemetry.stop();
-    await rm(root, { force: true, recursive: true });
-  }
-  assert.equal(telemetry.snapshot().loadSummary.freshness, 'unknown');
-});
+  });
+}
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType} heartbeats distinguish Git workspaces when Git cannot start`, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'wah-missing-git-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const repo = path.join(root, 'repo');
+    const worktree = path.join(root, 'worktree');
+    const plain = path.join(root, 'plain');
+    await mkdir(path.join(repo, '.git'), { recursive: true });
+    await mkdir(path.join(worktree, 'nested'), { recursive: true });
+    await writeFile(path.join(worktree, '.git'), 'gitdir: ../repo/.git/worktrees/worktree\n');
+    await mkdir(plain);
+    let failedStarts = 0;
+    let heartbeat;
+    const bridge = new WebAgentHubBridge({
+      adapterType, hubUrl: 'https://hub.example', hostToken: 'fixture',
+      getToolchains: () => ({ git: null }),
+      getWorkspaceTree: () => Promise.all([
+        ['repo', repo], ['nested-worktree', path.join(worktree, 'nested')], ['plain', plain],
+        ['deleted-dir', path.join(repo, 'deleted')],
+      ].map(async ([workspaceId, dir]) => {
+        const git = await inspectGitWorkspace(dir, {
+          execFileSyncImpl() {
+            failedStarts++;
+            throw Object.assign(new Error('Git executable missing'), { code: 'ENOENT' });
+          },
+        });
+        return { workspaceId, path: dir, ...(git ? { git } : {}) };
+      })),
+      githubAuthController: { getCached: () => ({ profiles: [] }), dispose() {} },
+      azureAuthController: { getCached: () => ({}), dispose() {} },
+      fetchImpl: async (_url, init) => { heartbeat = JSON.parse(init.body); return { ok: true }; },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    assert.equal(failedStarts, 3);
+    assert.equal(heartbeat.controlPlane.toolchains.git, null);
+    assert.ok(heartbeat.workspaceTree.every((workspace) => !Object.hasOwn(workspace, 'git')));
+    assert.deepEqual(heartbeat.workspaceTree.filter((workspace) => workspace.gitWorkspace)
+      .map((workspace) => workspace.workspaceId), ['repo', 'nested-worktree']);
+  });
+
   test(`${adapterType} heartbeats carry cached load, opaque grouping and current queue depth`, async (t) => {
     const heartbeats = [];
     const machineGroupId = 'mg_' + 'e9'.repeat(16);

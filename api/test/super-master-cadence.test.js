@@ -114,7 +114,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   const nowMs = Date.now();
   Object.assign(store.hosts.get('h1'), {
     lastSeenAt: new Date(nowMs).toISOString(), mcpServers: [{ status: 'error' }],
-    version: '0.1.0', updateAvailableSince: new Date(nowMs - 86_400_000).toISOString(),
+    version: '0.1.0', updateAvailableSince: new Date(nowMs - 90_000_000).toISOString(),
   });
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   await store.recordAnomaly({
@@ -127,7 +127,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   assert.deepEqual(outcome, { completed: 1, dispatched: 0, repaired: 0, mode: 'active' });
   const daily = (await store.getSession('sm_a')).superMasterCadence.tasks.daily_proactive;
   assert.equal(daily.lastSuccessAt, new Date(nowMs).toISOString());
-  assert.equal(daily.result.findings.find((finding) => finding.defect === 'host_update_stale').hostHealth.updateLagHours, 24);
+  assert.equal(daily.result.findings.find((finding) => finding.defect === 'host_update_stale').hostHealth.updateLagHours, 25);
 });
 
 test('daily cadence targets corroborated inbox and failed deployment evidence without leaking samples', async () => {

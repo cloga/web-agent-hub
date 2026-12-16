@@ -9,7 +9,7 @@ import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile,
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
-import { createHostTelemetry } from './hostTelemetry.mjs';
+import { createHostTelemetry, hasWorkspaceGitMarker } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -173,7 +173,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.117',
+    version = '0.2.118',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,

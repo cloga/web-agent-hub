@@ -162,6 +162,37 @@ test('patrol reports actionable auth, Git, resource and stale-update warnings wi
     .includes(f.defect)));
 });
 
+test('patrol warns on visible managed or marked Git workspaces without Git inspection metadata', async () => {
+  const { store } = fixture();
+  const [host] = await store.listHosts();
+  const nodes = await store.listAgentNodes();
+  nodes[0].hiddenWorkspaces = { reader: ['hidden'] };
+  store.listHosts = async () => [host];
+  store.listAgentNodes = async () => nodes;
+  const plain = { workspaceId: 'plain', path: 'PRIVATE' };
+  const hidden = { workspaceId: 'hidden', gitWorkspace: true, path: 'PRIVATE' };
+  const scan = async () => (await proactive.scanSuperMasterProactive({ store, member, nowMs: NOW }))
+    .findings.filter((finding) => finding.defect === 'git_unavailable');
+  for (const workspace of [
+    { workspaceId: 'managed:org/project', managed: true },
+    { workspaceId: 'worktree', gitWorkspace: true, path: 'PRIVATE' },
+  ]) {
+    host.workspaceTree = [plain, hidden, workspace];
+    host.controlPlane = { toolchains: { git: null } };
+    const findings = await scan();
+    assert.equal(findings.length, 1, workspace.workspaceId);
+    assert.equal(findings[0].projectRepo, undefined);
+    assert.equal(findings[0].severity, 'warning');
+    assert.equal(findings[0].autoFixable, false);
+    assert.doesNotMatch(JSON.stringify(findings), /PRIVATE/);
+    host.controlPlane = { toolchains: {} };
+    assert.deepEqual(await scan(), [], 'an unreported Git probe is not a failure');
+  }
+  host.workspaceTree = [plain, hidden];
+  host.controlPlane = { toolchains: { git: null } };
+  assert.deepEqual(await scan(), [], 'plain workspaces and hidden markers do not trigger warnings');
+});
+
 test('ordinary room timeouts and unavailable Super Master owners remain scan-only findings', async () => {
   const f = fixture();
   f.sessions.push({

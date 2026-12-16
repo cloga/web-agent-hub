@@ -526,9 +526,10 @@ Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
 is a non-negative integer or `null` for missing, invalid or offline readings.
 `loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`).
 It also reports `diskFreePct` and `diskFreeGb` (GiB available to the adapter on
-its primary workspace volume), and `orphanWorktreesCount`, a bounded count of
-Git-prunable entries in the managed and Copilot worktree roots. The worktree
-probe is read-only and does not report local paths. These three measurements
+the first measurable workspace volume, falling back to the home volume), and
+`orphanWorktreesCount`, a bounded count of Git-prunable entries in the managed
+and Copilot worktree roots. The worktree probe is read-only and does not
+report local paths. These three measurements
 are `null` when unavailable. `freshness` is `"fresh"` when at least one
 measurement is valid; offline hosts and samples older than 60 seconds have
 unknown load. The optional `machineGroupId` is an opaque identifier scoped to
@@ -554,10 +555,11 @@ checkpoint only when capability checks and readiness ranking still permit it.
 The Hub records `updateAvailableSince` on the first heartbeat below the
 recommended release and clears it on convergence (including the bundle digest
 when reported). The directory and Daily Proactive show `updateLagHours` and
-flag `updateStale` after more than 24 hours. Daily Proactive also reports sustained update
+flag `updateStale` after 24 hours. Daily Proactive also reports sustained update
 lag, resource pressure, five or more detected orphan worktrees, failed Git
-discovery on visible Git workspaces (including local-only repositories), and
-push warnings from GitHub auth.
+discovery on visible Git workspaces, and push warnings from GitHub auth. Managed
+checkouts and local `.git` directory or worktree-file markers can establish
+Git presence even when the binary cannot provide repository metadata.
 These warnings do not authorize login, cleanup, upgrades, or restarts.
 
 DSH and Copilot each limit Hub session/work-order turns per bridge runtime,

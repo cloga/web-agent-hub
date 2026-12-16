@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, opendir, readFile, rm, statfs, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, opendir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -35,12 +35,19 @@ function boundedProbe(read) {
   };
 }
 
-export async function readWorkspaceDisk(workspace, readStats = statfs) {
-  const { bsize, blocks, bavail } = await readStats(workspace);
-  if (![bsize, blocks, bavail].every(Number.isFinite) || bsize <= 0 || blocks <= 0 || bavail < 0 || bavail > blocks) {
-    return NO_DISK;
+export async function readWorkspaceDisk(candidates, readStats = statfs, signal) {
+  for (const workspace of new Set(candidates)) {
+    signal?.throwIfAborted();
+    try {
+      const { bsize, blocks, bavail } = await readStats(workspace);
+      if ([bsize, blocks, bavail].every(Number.isFinite) && bsize > 0 && blocks > 0 && bavail >= 0 && bavail <= blocks) {
+        return { diskFreePct: 100 * bavail / blocks, diskFreeGb: bavail * bsize / (1024 ** 3) };
+      }
+    } catch (error) {
+      if (!isMissing(error) && !['EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
   }
-  return { diskFreePct: 100 * bavail / blocks, diskFreeGb: bavail * bsize / (1024 ** 3) };
+  return NO_DISK;
 }
 
 const isMissing = (error) => ['ENOENT', 'ENOTDIR'].includes(error.code);
@@ -56,6 +63,22 @@ async function hasGitMarker(dir) {
   } catch (error) {
     if (isMissing(error)) return false;
     throw error;
+  }
+}
+
+export async function hasWorkspaceGitMarker(workspace) {
+  let dir = path.resolve(workspace);
+  try {
+    if (!(await stat(dir)).isDirectory()) return false;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
+  }
+  for (;;) {
+    if (await hasGitMarker(dir)) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
   }
 }
 
@@ -221,7 +244,7 @@ if (workerData?.kind === WORKER_KIND && parentPort) {
     worktrees = undefined;
   });
   const paths = () => localPaths([...configuredPaths, ...discoveredPaths, workspaceBase]);
-  const disk = boundedProbe(() => readWorkspaceDisk(paths()[0] || home));
+  const disk = boundedProbe((signal) => readWorkspaceDisk([...paths(), home], statfs, signal));
   const orphans = boundedProbe((signal) => countOrphanWorktrees({
     workspaces: paths(), roots, git: resolveGitExecutable({ env }), signal,
     gitEnv: Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() === 'systemroot')),

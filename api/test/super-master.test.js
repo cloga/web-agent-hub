@@ -972,6 +972,25 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
   assert.equal(final.jsonBody.agents.find((agent) => agent.hostId === 'legacy').controlPlane.canDispatchSelfHeal, true);
 });
 
+test('heartbeat preserves only a boolean Git workspace marker when inspection metadata is absent', async (t) => {
+  const { store } = await createAskFixture(t, ['worker']);
+  const response = await handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+    body: {
+      controlPlane: { toolchains: { git: null } },
+      workspaceTree: [
+        { workspaceId: 'local-worktree', gitWorkspace: true },
+        { workspaceId: 'plain', gitWorkspace: 'true' },
+      ],
+    },
+  }));
+  assert.equal(response.status, 200);
+  const host = await store.getHost('worker');
+  assert.equal(host.controlPlane.toolchains.git, null);
+  assert.deepEqual(host.workspaceTree.map(({ workspaceId, git, gitWorkspace }) => [workspaceId, git, gitWorkspace]),
+    [['local-worktree', undefined, true], ['plain', undefined, undefined]]);
+});
+
 test('heartbeat tracks update lag until version convergence on both adapters', async (t) => {
   const { store, cookie } = await createAskFixture(t, ['dsh-node', 'copilot-node']);
   const started = Date.now();
