@@ -19,6 +19,7 @@ const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
   VERIFICATION_STRATEGIES,
   isHostUnifiedPremergeCapable,
+  isReadOnlyWorkOrder,
   isReviewWorkOrder,
   isUnifiedPremergeOrder,
   isDeterministicDeliveryOrder,
@@ -287,13 +288,19 @@ function anchoredReviewVerdict(workOrder, text, blockers) {
 }
 
 function operationalDeliveryAnchors(order, text) {
-  if (isUnifiedPremergeOrder(order) || isDeterministicDeliveryOrder(order)) return [];
+  if (isUnifiedPremergeOrder(order) || isDeterministicDeliveryOrder(order) || isReviewWorkOrder(order)) return [];
   const scope = [order.prompt, ...(order.acceptanceCriteria || [])].join('\n');
-  const operationalScope = /\b(?:host[- ]ops|hosts?|workers?|process(?:es)?|heartbeats?|diagnos\w*)\b|宿主|进程|运维|诊断/i.test(scope);
-  const explicitlyNoCode = operationalScope && /\b(?:no[- ]code(?: changes)?|(?:do not|must not|never)\s+(?:modify|edit|change)\s+(?:git|code|files))\b|(?:禁止|不得|不要)修改(?:代码|Git)/i.test(scope);
+  const hostSubject = /\b(?:host[- ]ops|hosts?|workers?|process(?:es)?|heartbeats?)\b|宿主|进程|运维/i.test(scope);
+  const noCode = /\b(?:no[- ]code(?: changes)?|(?:do not|must not|never)\s+(?:modify|edit|change)\s+(?:git|code|files))\b|(?:禁止|不得|不要)修改(?:代码|Git)/gi;
+  const explicitlyNoCode = hostSubject && Boolean(scope.match(noCode));
+  const writeScope = /\b(?:implement|refactor|patch|fix)\b|\b(?:add|update|change|modify)\s+(?:the\s+)?(?:worker|adapter|host|code|source|repo|files?|tests?)\b|(?:实现|重构|修复|修改)(?:代码|适配器|源码)/i;
+  if (writeScope.test(scope.replace(noCode, ''))) return [];
+  const diagnostics = hostSubject
+    && /\b(?:host[- ]ops|diagnos\w*|inspect\w*|measure\w*|monitor\w*|metrics?|telemetry|health check)\b|运维|诊断|巡检|采样|指标/i.test(scope);
+  const explicitlyNoPr = /\b(?:no[- ](?:PRs?|pull requests?)|(?:do not|must not|never)\s+(?:open|create|submit)\s+(?:a\s+)?(?:PRs?|pull requests?))\b|(?:禁止|不得|不要)(?:创建|提交|开)\s*PR/i.test(scope);
   const unboundOps = order.verificationFallbackReason === 'repo_out_of_scope' && !boundReviewRepo(order);
-  if (!explicitlyNoCode && !unboundOps) return [];
-  return text.match(/\b(?:PID\s*[:=#]?\s*[1-9]\d*\b|(?:CPU|RAM|memory)\s*[:=]?\s*\d+(?:\.\d+)?\s*%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b)/gi) || [];
+  if (!unboundOps && !explicitlyNoCode && !(diagnostics && (isReadOnlyWorkOrder(order) || explicitlyNoPr))) return [];
+  return deliveryProse(text).match(/\b(?:PID\s*[:=#]?\s*[1-9]\d*\b|(?:CPU|RAM|memory)\s*[:=]?\s*\d+(?:\.\d+)?\s*%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b)/gi) || [];
 }
 
 function runStage1DeterministicPrecheck(workOrder, {
@@ -1318,7 +1325,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verifierHostName: recovering ? latest.verifierHostName : (routeHost?.displayName || routeHost?.hostId || ''),
         verificationStartedAt: recovering ? latest.verificationStartedAt : now,
         verificationLeaseUntil: new Date(Date.now() + 120000).toISOString(),
-        verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
+        verificationDeadlineAt: recovering && latest.verificationDeadlineAt
+          ? latest.verificationDeadlineAt : new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: scopedPrecheck,
         ...(reviewBaseDelegated ? { verificationBaseRetry: null } : {}),
         ...(scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {}),

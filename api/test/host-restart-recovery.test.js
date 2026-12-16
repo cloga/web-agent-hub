@@ -247,7 +247,7 @@ test('single-host preflight, auth and crash failures fail over once and share th
       const { order } = await seedOrder(store, {
         maxHostRestartRecoveries: 8,
         hostRestartRecoveryAttempts: 1,
-        triageHistory: [{ recoveryKind: 'host_infra', hostIds: ['earlier-host'] }],
+        triageHistory: [{ recoveryKind: 'host_infra', executionHostIds: ['earlier-host'], hostIds: ['earlier-host', 'healthy'] }],
         nodes: { 'host-a': { status: 'failed', error } },
       });
       const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'execution:1', reason: 'Execution failed' });

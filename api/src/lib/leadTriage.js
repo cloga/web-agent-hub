@@ -186,6 +186,7 @@ function planLeadTriage(order, {
   const hostIds = [...new Set([
     ...(order.targetHostIds || Object.keys(order.nodes || {})), order.targetHostId, order.verifierHostId, ...attemptedHostIds,
   ].filter(Boolean))];
+  const executionHostIds = [...new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean))];
   const completed = completedSessionId && order.triageState === LEAD_TRIAGE
     && order.triageWakeSessionId === completedSessionId && checkedControlPlanes.length > 0;
   if (order.triageState === LEAD_TRIAGE && !completed) return null;
@@ -216,7 +217,7 @@ function planLeadTriage(order, {
     lastTriagedAt: now, triageWakeLeaseUntil: 0, triageWakeSessionId: '', triageRecoverySessionId: '', triageHistory: [...completedHistory, {
       roomId: order.roomId, workOrderId: order.workOrderId,
       failureKey, reason, evidence: String(evidence).slice(0, 600), hostIds, checkedControlPlanes, at: now,
-      ...(recoveryKind ? { recoveryKind } : {}),
+      ...(recoveryKind ? { recoveryKind, executionHostIds } : {}),
     }],
     ...(downgradedFromEscalated ? { downgradedFromEscalated: true } : {}),
     escalationTier: '', escalationMeta: null, verificationStatus: LEAD_TRIAGE, verificationAlertPending: false,

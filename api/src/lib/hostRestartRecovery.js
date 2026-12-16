@@ -1,7 +1,8 @@
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
-const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy, normalizeHostCapacity } = require('./hostCapacity');
+const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy, hasRepoWriteToolchains, normalizeHostCapacity,
+  projectHostTelemetry } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -146,21 +147,42 @@ function buildHostRestartReassignPrompt(order, originalHostId = '', restart = tr
   ].filter(Boolean).join('\n');
 }
 
-function pickBestAlternateHost(candidates = [], originalHostIds = new Set()) {
-  const eligible = (Array.isArray(candidates) ? candidates : []).filter((host) => (
-    host
-    && host.hostId
-    && !originalHostIds.has(host.hostId)
-    && host.online === true
-    && host.status !== 'offline'
-    && host.health !== 'degraded'
+function projectHostRecoveryRoute(heartbeat, merged, git, nowMs) {
+  return {
+    ...merged,
+    ...projectHostTelemetry(heartbeat, nowMs),
+    online: merged.online && heartbeat.online !== false,
+    status: heartbeat.status,
+    health: heartbeat.health,
+    sdkAvailable: heartbeat.sdkAvailable,
+    matchedWorkspaceCanCreatePr: git?.canCreatePr,
+    matchedWorkspaceCanGitPush: git?.canGitPush,
+    matchedWorkspacePushHealth: git?.pushHealth,
+  };
+}
+
+function isHealthyHostRecoveryRoute(host) {
+  const unavailable = ['offline', 'unreachable', 'error', 'degraded', 'failed', 'unhealthy'];
+  return host?.online === true
+    && !unavailable.includes(host.status)
+    && !unavailable.includes(host.health)
     && isHostExecutionHealthy(host, { requireSdk: true })
     && !normalizeHostCapacity(host).draining
-    && !(host.loadSummary?.freshness === 'fresh' && host.loadSummary.memoryPct >= 90)
-    && capabilityRank(host) < 2
+    && host.controlPlane?.probes?.spawnPipe?.ok !== false
+    && !(host.loadSummary?.freshness === 'fresh' && host.loadSummary.memoryPct >= 90);
+}
+
+function isWritableHostRecoveryRoute(host) {
+  return capabilityRank(host) < 2
     && gitPushRank(host) < 2
+    && hasRepoWriteToolchains(host)
     && host.pushHealth !== 'blocked'
-    && host.matchedWorkspacePushHealth !== 'blocked'
+    && host.matchedWorkspacePushHealth !== 'blocked';
+}
+
+function pickBestAlternateHost(candidates = [], originalHostIds = new Set()) {
+  const eligible = (Array.isArray(candidates) ? candidates : []).filter((host) => (
+    host?.hostId && !originalHostIds.has(host.hostId) && isHealthyHostRecoveryRoute(host) && isWritableHostRecoveryRoute(host)
   ));
   if (!eligible.length) return null;
   return eligible.sort((a, b) => (
@@ -333,8 +355,11 @@ async function tryDeterministicHostRestartRecovery({
 
     if (isReassignableTask && typeof listReassignCandidates === 'function' && typeof reassignOrder === 'function') {
       const candidates = await listReassignCandidates({ store, order: current, parent, nowMs });
+      // Older investigation entries mix execution and verifier hosts; only a recorded recovery identifies the former.
       const failedHosts = (current.triageHistory || []).filter(({ recoveryKind }) => ['host_restart', HOST_INFRA_RECOVERY].includes(recoveryKind))
-        .flatMap(({ hostIds }) => hostIds || []);
+        .flatMap(({ executionHostIds, deterministicRecovery }) => executionHostIds
+          || [deterministicRecovery?.fromHostId, deterministicRecovery?.kind === 'same_host_resume' ? deterministicRecovery.hostId : ''])
+        .filter(Boolean);
       const chosen = pickBestAlternateHost(candidates, new Set([...targetIds, ...failedHosts]));
       if (chosen) {
         if (typeof authorizeRunner === 'function' && !await authorizeRunner(parent, current)) {
@@ -434,6 +459,9 @@ async function tryDeterministicHostRestartRecovery({
 }
 
 module.exports = {
+  projectHostRecoveryRoute,
+  isHealthyHostRecoveryRoute,
+  isWritableHostRecoveryRoute,
   MAX_APPEND_ORPHAN_RECOVERIES, appendOrphanReason,
   HOST_RESTART_CONTINUATION,
   DEFAULT_HOST_RESTART_GRACE_MS,

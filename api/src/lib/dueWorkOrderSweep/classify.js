@@ -855,7 +855,7 @@ function classifyDueWorkOrder(order, nowMs, hostMap = null, isHostOnline = null,
 
   const highPrio = priority.explicit && priority.rank <= 1;
   if (highPrio) {
-    if (isMissedHandoffDue(order, nowMs)) {
+    if (isMissedHandoffDue(order, nowMs, room)) {
       reasons.push('priority_missed_handoff');
       dueTimes.push(parseTimeMs(order.verificationLeaseUntil || order.triageParentHandbackLeaseUntil) || nowMs);
     }

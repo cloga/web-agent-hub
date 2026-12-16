@@ -64,7 +64,7 @@ const {
   updateReviewMetrics,
 } = require('./superMasterVerifier');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
-const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
+const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence, isReadOnlyWorkOrder } = require('./workOrders');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
@@ -75,6 +75,9 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExha
   handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, HOST_INFRA_RECOVERY } = require('./leadTriage');
 const {
   isEligibleForHostRestartRecovery,
+  isHealthyHostRecoveryRoute,
+  isWritableHostRecoveryRoute,
+  projectHostRecoveryRoute,
   tryDeterministicHostRestartRecovery,
 } = require('./hostRestartRecovery');
 const {
@@ -136,6 +139,7 @@ function createSuperMasterVerificationHandlers({
   sendToUser,
   loadNodeAndHostMaps,
   mergeAgentWithHeartbeat,
+  loadGithubReadinessBindings,
   isWorkOrderOwnerSession,
   authenticateWorkOrderActor,
   buildParticipantInfos,
@@ -215,19 +219,20 @@ function createSuperMasterVerificationHandlers({
           if (!targetHostId) return { resumable: false, online: false, reason: 'missing_target_host' };
           const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
           if (!member) return { resumable: false, online: false, aclDenied: true, reason: 'member_unavailable' };
-          const [ownerSession, { hostMap, nodeMap }] = await Promise.all([
+          const [ownerSession, { hostMap, nodeMap }, githubConfig] = await Promise.all([
             s.getSession(current.roomId),
             loadNodeAndHostMaps(s),
+            loadGithubReadinessBindings(s, member),
           ]);
           const node = nodeMap.get(targetHostId) || null;
           const host = hostMap.get(targetHostId) || null;
           if (!canMemberAccessAgentNode(member, targetHostId, node)) {
             return { resumable: false, online: false, aclDenied: true, reason: 'acl_denied' };
           }
-          const merged = host ? mergeAgentWithHeartbeat(node, host, ts, member) : { online: false };
-          if (!merged.online) return { resumable: false, online: false, reason: 'host_offline' };
-          if (['failed', 'unhealthy'].includes(merged.health) || merged.sdkAvailable === false
-            || merged.controlPlane?.sdkAvailable === false || merged.capabilities?.sdkAvailable === false) {
+          const merged = host && mergeAgentWithHeartbeat(node, host, ts, member, githubConfig, { preserveReportedGitCapabilities: true });
+          const route = host && projectHostRecoveryRoute(host, merged, null, ts);
+          if (!route?.online || route.status === 'offline') return { resumable: false, online: false, reason: 'host_offline' };
+          if (!isHealthyHostRecoveryRoute(route)) {
             return { resumable: false, online: true, reason: 'host_unhealthy' };
           }
           const orderNode = current.nodes?.[targetHostId];
@@ -239,22 +244,27 @@ function createSuperMasterVerificationHandlers({
             return { resumable: false, online: true, reason: 'exec_session_unavailable' };
           }
           const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
-          const infos = buildParticipantInfos([targetHostId], hostMap, nodeMap, ownerSession?.participantConfigs, {
+          const infos = buildParticipantInfos([targetHostId], new Map([[targetHostId, merged]]), nodeMap, ownerSession?.participantConfigs, {
             projectRepo, toolkits: ownerSession?.toolkits || [], member,
           });
           const hostInfo = infos.find((item) => item.hostId === targetHostId) || null;
-          if (!hostInfo || !canMemberDispatchHost(member, targetHostId, hostInfo, nodeMap).allowed) {
+          if (!hostInfo) {
             return { resumable: false, online: true, aclDenied: true, reason: 'dispatch_acl_denied' };
           }
           if (projectRepo?.repo) {
             const snapshotNode = current.configSnapshot?.nodes?.[targetHostId];
             const workspace = resolveWorkOrderNodeWorkspace({
-              hostId: targetHostId, hostInfo, hostRecord: host, agentNode: node, member, projectRepo,
+              hostId: targetHostId, hostInfo, hostRecord: merged, agentNode: node, member, projectRepo,
               overrideWorkspaceId: snapshotNode?.workspaceId,
             });
-            const isWriteOrder = current.configSnapshot?.executionMode !== 'readonly';
-            if (!workspace?.ready || (isWriteOrder && workspace.matchedGit?.pushHealth === 'blocked')) {
+            if (!canMemberDispatchHost(member, targetHostId, workspace, nodeMap).allowed) {
+              return { resumable: false, online: true, aclDenied: true, reason: 'dispatch_acl_denied' };
+            }
+            if (!workspace?.ready || (!isReadOnlyWorkOrder(current)
+              && !isWritableHostRecoveryRoute(projectHostRecoveryRoute(host, merged, workspace.matchedGit, ts)))) {
               return { resumable: false, online: true, reason: workspace?.ready ? 'push_blocked' : 'workspace_not_ready' };
+            } else if (!canMemberDispatchHost(member, targetHostId, hostInfo, nodeMap).allowed) {
+              return { resumable: false, online: true, aclDenied: true, reason: 'dispatch_acl_denied' };
             }
           }
           return { resumable: true, online: true };
@@ -276,28 +286,27 @@ function createSuperMasterVerificationHandlers({
           const ownerSession = await s.getSession(current.roomId);
           const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
           if (!member || !ownerSession || !projectRepo?.repo) return [];
-          const { hostMap, nodeMap } = await loadNodeAndHostMaps(s);
+          const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
+            loadNodeAndHostMaps(s), loadGithubReadinessBindings(s, member),
+          ]);
           const priorHosts = new Set(current.targetHostIds || Object.keys(current.nodes || {}));
           const roomScope = ownerSession.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
-          const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession.participantConfigs, {
+          const mergedHosts = new Map([...hostMap].filter(([hostId]) => !priorHosts.has(hostId)
+            && (!roomScope || roomScope.has(hostId)) && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))
+            .map(([hostId, host]) => [hostId, mergeAgentWithHeartbeat(nodeMap.get(hostId), host, ts, member, githubConfig,
+              { preserveReportedGitCapabilities: true })]));
+          const infos = buildParticipantInfos([...mergedHosts.keys()], mergedHosts, nodeMap, ownerSession.participantConfigs, {
             projectRepo, toolkits: ownerSession.toolkits || [], member,
           });
-          return infos.filter((info) => !priorHosts.has(info.hostId)
-            && (!roomScope || roomScope.has(info.hostId))
-            && canMemberAccessAgentNode(member, info.hostId, nodeMap.get(info.hostId) || null)
-            && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed).flatMap((info) => {
-            const host = hostMap.get(info.hostId);
-            const node = nodeMap.get(info.hostId);
+          return infos.flatMap((info) => {
+            const merged = mergedHosts.get(info.hostId);
+            if (!merged) return [];
             const workspace = resolveWorkOrderNodeWorkspace({
-              hostId: info.hostId, hostInfo: info, hostRecord: host, agentNode: node, member, projectRepo,
+              hostId: info.hostId, hostInfo: info, hostRecord: merged, agentNode: nodeMap.get(info.hostId), member, projectRepo,
             });
-            return workspace?.ready && workspace.matchedGit?.pushHealth !== 'blocked'
-              ? [{
-                ...mergeAgentWithHeartbeat(node, host, ts, member),
-                matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
-                matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
-                matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
-              }] : [];
+            return workspace?.ready && canMemberDispatchHost(member, info.hostId, workspace, nodeMap).allowed
+              ? [{ ...projectHostRecoveryRoute(hostMap.get(info.hostId), merged, workspace.matchedGit, ts), workspaceId: workspace.workspaceId }]
+              : [];
           });
         },
         reassignOrder: async ({ store: s, order: current, parent, targetHost, source, dispatchKey, prompt, automationMeta, recoveryLease }) => {
@@ -321,6 +330,7 @@ function createSuperMasterVerificationHandlers({
               title: `[${current.triageHistory?.at(-1)?.recoveryKind === HOST_INFRA_RECOVERY ? '故障改派' : '重启改派'}] ${current.title || current.workOrderId}`,
               prompt,
               targetHostId: targetHost.hostId,
+              workspaceId: targetHost.workspaceId,
               projectRepo: current.configSnapshot?.projectRepo || current.projectRepo || null,
               executionMode: current.configSnapshot?.executionMode || 'hitl',
               taskType: current.taskType || current.configSnapshot?.taskType || 'implementation',

@@ -1062,7 +1062,7 @@ function createRoomBatchReconciler({
           await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
         } else {
           let handledTimeout = false;
-          if (next.dispatchedBySuperMasterSessionId || (hasPendingVerificationBaseRetry(next) && next.ownerKind === 'super_master')) {
+          if (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master') {
             if (isWorkOrderTimeout(next) && !next.supersededBy
               && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
@@ -1327,7 +1327,7 @@ function createRoomBatchReconciler({
           const initialGenKey = workOrderGeneration(candidate).key;
           let handoffReadFailed = false;
           const retryHandoffRead = isHandoffReadInconclusive(current) && isInconclusiveDue(current, nowMs);
-          if ((!currentInconclusiveState(current) || retryHandoffRead) && isMissedHandoffDue(current, nowMs)) {
+          if ((!currentInconclusiveState(current) || retryHandoffRead) && isMissedHandoffDue(current, nowMs, room)) {
             let reservedRetry = null;
             let allowHandoffTry = true;
             if (retryHandoffRead) {
@@ -1417,7 +1417,7 @@ function createRoomBatchReconciler({
               });
               checkDeadline();
               current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
-              if (!handoffReadFailed && reservedRetry && !room.archivedAt) {
+              if (!handoffReadFailed && reservedRetry) {
                 const at = new Date(nowMs).toISOString();
                 const cleared = await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
                   const inc = latest.inconclusiveState;
@@ -1431,7 +1431,7 @@ function createRoomBatchReconciler({
                   const genChanged = workOrderGeneration(latest).key !== reservedRetry.generationKey;
                   return {
                     patch: {
-                      inconclusiveState: (genChanged && !isMissedHandoffDue(latest, nowMs)) ? {
+                      inconclusiveState: (genChanged && !isMissedHandoffDue(latest, nowMs, room)) ? {
                         ...inc,
                         status: INCONCLUSIVE_STATUSES.RESOLVED_COMPLETED,
                         evidenceGaps: [],
@@ -1467,7 +1467,7 @@ function createRoomBatchReconciler({
           // Let deterministic verifier deadline timeout run when verifier host is online before SLA backstop probes.
           if (!isPausedByInconclusive(current)
             && current.verificationStatus === 'verifying'
-            && current.dispatchedBySuperMasterSessionId
+            && (current.dispatchedBySuperMasterSessionId || current.ownerKind === 'super_master')
             && Date.parse(current.verificationDeadlineAt) <= nowMs
             && isHostOnline(hostMap.get(current.verifierHostId), nowMs)) {
             await reconcileVerificationRun({
@@ -1489,7 +1489,7 @@ function createRoomBatchReconciler({
           // Let deterministic serial verification timeout run before SLA backstop probes.
           if (!isPausedByInconclusive(current)
             && hasActiveSerialVerification(current)
-            && current.dispatchedBySuperMasterSessionId
+            && (current.dispatchedBySuperMasterSessionId || current.ownerKind === 'super_master')
             && Date.parse(current.verificationSerial.deadlineAt) <= nowMs
             && typeof triggerSuperMasterWorkOrderVerification === 'function') {
             await triggerSuperMasterWorkOrderVerification(store, room.sessionId, current);
@@ -1504,7 +1504,7 @@ function createRoomBatchReconciler({
           // Avoid trapping active deferred dueHandback orders in SLA probing while parent Super Master is busy.
           const deferredHandbackDue = current.verificationStatus === LEAD_TRIAGE_INCOMPLETE
             && !currentSlaRecovery(current)
-            && (isMissedHandoffDue(current, nowMs) || isLeadTriageHandbackRetryDue(current, nowMs));
+            && (isMissedHandoffDue(current, nowMs, room) || isLeadTriageHandbackRetryDue(current, nowMs));
           let handledBySla = false;
           if (!deferredHandbackDue && (effectiveMeta.slaBreached || Boolean(currentSlaRecovery(current)))) {
             const slaRes = await reconcileSlaOverdueWorkOrder({
@@ -1529,7 +1529,7 @@ function createRoomBatchReconciler({
             if (slaRes.compensated) compensationsExecuted += 1;
             if (current.updatedAt !== initialUpdatedAt) workOrdersReconciled += 1;
           } else if (effectiveMeta.hasActiveInconclusive || effectiveMeta.hostDisconnected
-            || (effectiveMeta.missingCallback && !isMissedHandoffDue(current, nowMs))) {
+            || (effectiveMeta.missingCallback && !isMissedHandoffDue(current, nowMs, room))) {
             const incRes = await reconcileInconclusiveWorkOrder({
               store,
               room,

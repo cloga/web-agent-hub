@@ -10,14 +10,18 @@ const { roomSweepSignal } = require('./roomSweepDeadline');
 const INTERVAL = 15 * 60000;
 const PAGE_SIZE = 32;
 
+function canSweepHandoffs(room) {
+  return !room.archivedAt || (room.isSuperMaster && Boolean(room.nextSessionId));
+}
+
 function beginHandoffPage(room, nowMs) {
-  if (room.archivedAt || room.handoffSweep?.nextAt > nowMs) return null;
+  if (!canSweepHandoffs(room) || room.handoffSweep?.nextAt > nowMs) return null;
   return { afterOrderId: room.handoffSweep?.afterOrderId || '', remaining: PAGE_SIZE };
 }
 
 async function finishHandoffPage(store, room, nowMs, afterOrderId) {
   await store.mutateSession(room.sessionId, (current) => {
-    if (current.archivedAt || current.handoffSweep?.nextAt > nowMs) return { abort: true };
+    if (!canSweepHandoffs(current) || current.handoffSweep?.nextAt > nowMs) return { abort: true };
     return { patch: { handoffSweep: { nextAt: nowMs + INTERVAL, afterOrderId } } };
   }, { preserveUpdatedAt: true });
 }
@@ -80,19 +84,22 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
     const { child, ended } = exit;
     if (child && (child.memberId !== member.memberId || !await authorized(child))) return;
     if (!await authorized(parent)) return;
-    if (!ended && order.verificationStatus === 'preparing') {
+    const preparationExpired = order.verificationStatus === 'preparing' && Date.parse(order.verificationDeadlineAt) <= nowMs;
+    if (!ended && !preparationExpired && order.verificationStatus === 'preparing') {
       const preparationGuard = (current, lease = order.verificationLeaseUntil) =>
         eligible(current) && current.verificationStatus === 'preparing' && current.verificationLeaseUntil === lease
+        && current.verificationRunId === order.verificationRunId
         && current.verifierSessionId === order.verifierSessionId && current.verifierHostId === order.verifierHostId
         && handbackDelivery(current) === handbackDelivery(order)
         && !current.verificationHistory?.some(h => h.verificationRunId === order.verificationRunId && h.verdict);
       await resumePreparation(store, order.roomId, order, { preparationGuard });
       return;
     }
-    if (!ended) return;
-    await reconcileVerificationRun({ store, workOrder: order, hosts: [], nowMs, send, endedWithoutVerdict: true,
+    if (!ended && !preparationExpired) return;
+    await reconcileVerificationRun({ store, workOrder: order, hosts: [], nowMs, send, endedWithoutVerdict: ended,
       guard: latest => missedExit(latest, nowMs) && handbackDelivery(latest) === handbackDelivery(order)
-        && latest.verifierSessionId === child.sessionId && latest.verifierHostId === child.hostId,
+        && latest.verificationLeaseUntil === order.verificationLeaseUntil
+        && latest.verifierSessionId === order.verifierSessionId && latest.verifierHostId === order.verifierHostId,
       wakeTriage: updated => wakeTriage(store, updated) });
     return;
   }
@@ -141,12 +148,13 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
   if (claim.result) await wakeTriage(store, claim.workOrder);
 }
 
-function isMissedHandoffDue(order, nowMs) {
+function isMissedHandoffDue(order, nowMs, room) {
+  if (room?.archivedAt) return Boolean(canSweepHandoffs(room) && missedExit(order, nowMs));
   return Boolean(missedExit(order, nowMs) || dueHandback(order, nowMs));
 }
 
 async function reconcileMissedHandoff({ store, room, order, nowMs, onReadError, ...deps }) {
-  if (room.archivedAt || !isMissedHandoffDue(order, nowMs)) return;
+  if (!isMissedHandoffDue(order, nowMs, room)) return;
   try {
     await recover({ store, order, nowMs, ...deps });
   } catch (error) {
