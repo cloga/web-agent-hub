@@ -29,6 +29,7 @@ export function formatHubToolError(err, fallbackCode = 'TOOL_EXECUTION_ERROR') {
 }
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
+const DETERMINISTIC_HANDOFF_REJECTIONS = new Set([400, 403, 404, 409, 422]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
 const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'read_a2a_payload', 'read_memory_entries', 'get_host_telemetry', 'cloud_cost_get', 'list_devices', 'device_get_diagnostics', 'device_take_photo', 'device_show_image', 'device_move_head', 'device_set_led', 'device_set_volume', 'werewolf_start_game', 'werewolf_get_status', 'werewolf_stop_game', 'smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control', 'request_human_decision', 'read_chief_handoff_result', 'ask_host_readonly', 'read_host_action_result', 'ask_agents', 'manage_task_followup']);
 // DSH's HOST_UNSUPPORTED can reject a remote route without identifying it; local execution may still work.
@@ -120,8 +121,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
   let probeNoticed = false;
   let inFlight = 0;
   let pendingHandoffs = 0;
-  let unconfirmedHandoff = false;
-  let finalStatus;
+  const unconfirmedHandoffs = new Map();
   const receipts = new Map();
   const closedReceipts = new Map();
   let receiptSeq = 0;
@@ -143,14 +143,24 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
     probeCircuitBroken = true;
   };
 
-  const summarizeHandoffs = () => [
-    ...Array.from(receipts.keys(), (id) => `持久跟进${closedReceipts.get(id) || '已登记'}（回执：${id}）。`),
-    (pendingHandoffs || unconfirmedHandoff) ? UNCONFIRMED_HANDOFF : '',
-  ].filter(Boolean).join('\n\n');
+  const hasUnconfirmedHandoffs = () => pendingHandoffs > 0 || unconfirmedHandoffs.size > 0;
+  const summarizeHandoffs = (replyText = '') => {
+    const byLabel = new Map();
+    for (const id of receipts.keys()) {
+      if (replyText) {
+        const exactId = new RegExp(`(?<![a-zA-Z0-9_-])${id.replaceAll('.', '\\.')}(?![a-zA-Z0-9_-])`);
+        if (exactId.test(replyText)) continue;
+      }
+      const label = closedReceipts.get(id) || '已登记';
+      if (!byLabel.has(label)) byLabel.set(label, []);
+      byLabel.get(label).push(id);
+    }
+    const line = [...byLabel].map(([label, ids]) => `持久跟进${label}（回执：${ids.join('、')}）`).join('；');
+    return [line && `${line}。`, hasUnconfirmedHandoffs() ? UNCONFIRMED_HANDOFF : ''].filter(Boolean).join('\n\n');
+  };
 
   const stop = () => {
     if (stopped) return;
-    finalStatus = summarizeHandoffs();
     stopped = true;
     clearTimeout(timer);
     clearTimeout(pressureTimer);
@@ -238,13 +248,13 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       if (!inactive() && UNAVAILABLE_CODES.has(code)) markUnavailable(probeKey(name, args, false));
     },
     get requested() { return requested; },
-    get handoffStatus() { return finalStatus ?? summarizeHandoffs(); },
+    get handoffStatus() { return summarizeHandoffs(); },
+    formatHandoffStatus: summarizeHandoffs,
     get telemetry() {
       const live = [...receipts.keys()].some((id) => !closedReceipts.has(id));
-      const unconfirmed = pendingHandoffs > 0 || unconfirmedHandoff;
       return {
         softWrap: requested, queuePressure: pressureCount, probeCircuitBroken,
-        handoff: unconfirmed ? (live ? 'partial' : 'unconfirmed')
+        handoff: hasUnconfirmedHandoffs() ? (live ? 'partial' : 'unconfirmed')
           : live ? 'registered' : receipts.size ? 'closed' : 'none',
       };
     },
@@ -265,6 +275,12 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
           const expectedWorkOrderId = canonicalHubId(args.workOrderId);
           const probe = probeKey(name, args, true);
           if (unavailable.has(probe)) throw codedError('PROBE_UNAVAILABLE', PROBE_INSTRUCTION);
+          const roomId = canonicalHubId(args.roomId || sessionId);
+          const dispatchKey = dispatch && handoffWrite ? String(args.idempotencyKey || '').trim().slice(0, 120) : '';
+          // A failed dispatch may not return a work-order ID. Only correlate an explicit key or the same request.
+          const handoffKey = !handoffWrite ? null : dispatch
+            ? JSON.stringify(dispatchKey ? ['dispatch-key', roomId, dispatchKey] : ['dispatch', stableHash({ ...args, roomId })])
+            : followupTarget(roomId, args.workOrderId);
           inFlight++;
           if (handoffWrite) pendingHandoffs++;
           let result;
@@ -327,8 +343,12 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
                   receipts.set(id, target);
                   receiptRevision.set(id, commitSeq);
                   targetRevision.set(target, commitSeq);
-                } else {
-                  unconfirmedHandoff = true;
+                  // Only a retry started after the ambiguity can resolve it.
+                  if ((dispatch || target === handoffKey) && startSeq > (unconfirmedHandoffs.get(handoffKey) ?? Infinity)) {
+                    unconfirmedHandoffs.delete(handoffKey);
+                  }
+                } else if (result?.ok !== false || !DETERMINISTIC_HANDOFF_REJECTIONS.has(result.httpStatus)) {
+                  unconfirmedHandoffs.set(handoffKey, ++receiptSeq);
                 }
               }
             }
