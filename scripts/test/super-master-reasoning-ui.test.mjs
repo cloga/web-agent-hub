@@ -189,6 +189,12 @@ test('Super Master timeline handoff and archived phases work on desktop and mobi
       await page.waitForURL('**/?session=handoff');
       await bar.waitFor({ state: 'hidden' });
       await revisit.waitFor();
+      if (width === 1440) {
+        await revisit.click();
+        await bar.waitFor();
+        await page.locator('.game-room-nav-section .game-entity-main').first().click();
+        await bar.waitFor({ state: 'hidden' });
+      }
       assert.deepEqual(runtimeErrors, []);
       console.log(`[sm-phases] ${width}×${height}: confirm/cancel, handoff, archive navigation, search/pagination and 3-theme containment`);
     } finally {

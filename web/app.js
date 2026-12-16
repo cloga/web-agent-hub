@@ -5194,6 +5194,7 @@
   }
 
   function renderSessions() {
+    renderArchivedSuperMasterPhaseBar(getActiveSession());
     if (state.activeSidebarDrag) {
       state.pendingSessionRender = true;
       return;
@@ -11511,7 +11512,7 @@
   });
 
   function renderArchivedSuperMasterPhaseBar(session) {
-    const archived = isArchivedSuperMaster(session);
+    const archived = isArchivedSuperMaster(session) && !state.gameRoom?.active;
     els.smArchivedPhase.classList.toggle('hidden', !archived);
     const sessionId = archived ? session.sessionId : '';
     if (els.smArchivedPhase.dataset.sessionId !== sessionId) {
