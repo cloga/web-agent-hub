@@ -842,3 +842,83 @@ test('issue-171: formatLocalDateTime converts UTC ISO to local time and isSuperM
   assert.equal(c.isSuperMasterBatchSuperseded([failedBatch], 0), false);
 });
 
+test('compacted room.work_order broadcasts preserve hydrated detail fields in mergeWorkOrderSnapshot and trigger REST hydration when opening detail', () => {
+  const { context: c } = fixture();
+  const loadedRooms = [];
+  const scheduled = [];
+  c.loadRoomWorkOrders = async (roomId) => { loadedRooms.push(roomId); };
+  c.setRoomActiveTab = (tab, opts = {}) => {
+    c.state.roomActiveTab = tab;
+    c.state.activeWorkOrderId = opts.workOrderId || '';
+  };
+  c.getActiveSession = () => ({ sessionId: 'room1', kind: 'room' });
+  c.isRoomSession = (s) => Boolean(s && s.kind === 'room');
+  c.findRoomWorkOrder = (roomId, id) => (c.state.roomWorkOrders.get(roomId) || []).find((w) => w.workOrderId === id) || null;
+  c.clearTimeout = () => {};
+  c.setTimeout = (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; };
+  load(c, 'mergeWorkOrderSnapshot', 'scheduleRoomWorkOrdersRefresh', 'openWorkOrderDetail');
+
+  // 1. Newer broadcastCompact snapshot merged over full REST snapshot retains prompt, configSnapshot.nodes, and full append fields
+  const fullRest = {
+    workOrderId: 'wo_detail',
+    roomId: 'room1',
+    status: 'running',
+    updatedAt: '2026-12-16T00:01:00.000Z',
+    prompt: 'Full detailed task prompt that must not be lost',
+    configSnapshot: {
+      executionMode: 'autopilot',
+      projectRepo: { repo: 'example/demo' },
+      nodes: { worker: { workspacePath: '/workspace/demo', model: 'gpt-6.3-astra' } },
+    },
+    nodes: {
+      worker: { hostId: 'worker', status: 'completed', completedAt: '2026-12-16T00:01:00.000Z', resultPreview: 'R'.repeat(600) },
+    },
+    appends: [
+      { appendId: 'app_1', status: 'completed', content: 'A'.repeat(400), resultPreview: 'Full append result preview' },
+    ],
+  };
+  const newerCompact = {
+    workOrderId: 'wo_detail',
+    roomId: 'room1',
+    status: 'completed',
+    verificationStatus: 'verified',
+    updatedAt: '2026-12-16T00:02:00.000Z',
+    broadcastCompact: true,
+    configSnapshot: { executionMode: 'autopilot', projectRepo: { repo: 'example/demo' } },
+    nodes: {
+      worker: { hostId: 'worker', status: 'completed', completedAt: '2026-12-16T00:01:00.000Z', resultPreview: 'R'.repeat(300) },
+    },
+    appends: [
+      { appendId: 'app_1', status: 'completed', content: 'A'.repeat(160) },
+    ],
+  };
+  const merged = c.mergeWorkOrderSnapshot(fullRest, newerCompact);
+  assert.equal(merged.status, 'completed');
+  assert.equal(merged.verificationStatus, 'verified');
+  assert.equal(merged.prompt, fullRest.prompt);
+  assert.deepEqual(merged.configSnapshot.nodes, fullRest.configSnapshot.nodes);
+  assert.equal(merged.nodes.worker.resultPreview.length, 600);
+  assert.equal(merged.appends[0].content.length, 400);
+  assert.equal(merged.appends[0].resultPreview, 'Full append result preview');
+  assert.equal(merged.broadcastCompact, undefined);
+
+  // 2. Opening detail when only compacted broadcast is cached triggers REST hydration via loadRoomWorkOrders
+  c.state.roomWorkOrders.set('room1', [newerCompact]);
+  c.openWorkOrderDetail('wo_detail');
+  assert.deepEqual(loadedRooms, ['room1']);
+
+  // 3. Opening detail when full REST order is already cached does NOT refetch needlessly
+  c.state.roomWorkOrders.set('room1', [fullRest]);
+  c.openWorkOrderDetail('wo_detail');
+  assert.deepEqual(loadedRooms, ['room1']);
+
+  // 4. scheduleRoomWorkOrdersRefresh debounces active detail refreshes
+  c.state.activeSessionId = 'room1';
+  c.state.roomActiveTab = 'workorders';
+  c.scheduleRoomWorkOrdersRefresh('room1');
+  c.scheduleRoomWorkOrdersRefresh('room1');
+  assert.equal(scheduled.length, 1);
+  scheduled[0].fn();
+  assert.deepEqual(loadedRooms, ['room1', 'room1']);
+});
+

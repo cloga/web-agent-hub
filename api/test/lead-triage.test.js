@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
   wakeLeadTriage, canAccessLeadTriage } = require('../src/lib/leadTriage');
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
@@ -649,4 +649,172 @@ test('AzureStorageStore.enqueuePendingTurn: delayed stale write cannot recreate 
   assert.equal(resA, null, 'delayed stale write must be rejected after replacement is acknowledged');
   assert.equal(await store.getPendingTurn('host-a', 't_ack_fence'), null, 'delayed write must NOT recreate pending row');
   assert.deepEqual(await store.listPendingTurns('host-a'), [], 'listPendingTurns must remain empty after delayed write');
+});
+
+test('LEAD_TRIAGE_ROLE completion clears queueActiveTurns across all paths and heals archived zombie sessions in one heartbeat', async () => {
+  const { handleAppendMessage } = require('../src/functions/sessions');
+  const { recoverHostQueues } = require('../src/functions/sessionQueue');
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 'sm_parent', hostId: 'host-a', memberId: 'owner', isSuperMaster: true });
+  const now = new Date().toISOString();
+
+  // Case 1: Fresh triage turn ending with unresolved decision settles queueActiveTurns immediately
+  const order1 = await store.createWorkOrder('sm_parent', {
+    workOrderId: 'wo_triage_settle_1',
+    roomId: 'sm_parent',
+    title: 'Triage Settle Unresolved',
+    status: 'failed',
+    triageState: LEAD_TRIAGE,
+    verificationStatus: LEAD_TRIAGE,
+    triageWakeSessionId: 'sm_triage_settle_1',
+    triageAttempts: 1,
+    maxTriageAttempts: 2,
+    triageHistory: [{ roomId: 'sm_parent', workOrderId: 'wo_triage_settle_1', failureKey: 'fk1', reason: 'r1', at: now }],
+  });
+  await store.createSession({
+    sessionId: 'sm_triage_settle_1',
+    hostId: 'host-a',
+    memberId: 'owner',
+    isSuperMaster: true,
+    sessionRole: LEAD_TRIAGE_ROLE,
+    hidden: true,
+    targetWorkOrderRoomId: order1.roomId,
+    targetWorkOrderId: order1.workOrderId,
+  });
+  await store.updateSession('sm_triage_settle_1', {
+    queueActiveTurns: { t_sm_triage_settle_1: { hostId: 'host-a', createdAt: now, deliveredAt: now } },
+  });
+  const res1 = await handleAppendMessage({
+    params: { sessionId: 'sm_triage_settle_1' },
+    json: async () => ({
+      turnId: 't_sm_triage_settle_1',
+      role: 'assistant',
+      content: '排查完成，无法自动恢复。',
+      triageDecision: {
+        action: 'unresolved',
+        attemptedHostIds: ['host-a'],
+        checkedControlPlanes: ['directory'],
+        whyNotSelfHealable: '已核查全部候选节点与目录，唯一执行节点需交互式登录，授权范围内无法自动恢复。',
+      },
+    }),
+  }, { authenticatedHost: { hostId: 'host-a' }, store });
+  assert.equal(res1.status, 201);
+  const s1After = await store.getSession('sm_triage_settle_1');
+  assert.deepEqual(s1After.queueActiveTurns, {}, 'unresolved triage return must clear queueActiveTurns');
+  assert.ok(s1After.archivedAt, 'unresolved triage session is archived');
+
+  // Case 2: Reassign early-return path ALSO clears queueActiveTurns
+  const order2 = await store.createWorkOrder('sm_parent', {
+    workOrderId: 'wo_triage_settle_2',
+    roomId: 'sm_parent',
+    title: 'Triage Settle Reassign',
+    status: 'failed',
+    triageState: LEAD_TRIAGE,
+    verificationStatus: LEAD_TRIAGE,
+    triageWakeSessionId: 'sm_triage_settle_2',
+    triageAttempts: 1,
+    maxTriageAttempts: 2,
+    triageHistory: [{ roomId: 'sm_parent', workOrderId: 'wo_triage_settle_2', failureKey: 'fk2', reason: 'r2', at: now }],
+  });
+  await store.createSession({
+    sessionId: 'sm_triage_settle_2',
+    hostId: 'host-a',
+    memberId: 'owner',
+    isSuperMaster: true,
+    sessionRole: LEAD_TRIAGE_ROLE,
+    hidden: true,
+    targetWorkOrderRoomId: order2.roomId,
+    targetWorkOrderId: order2.workOrderId,
+  });
+  await store.updateSession('sm_triage_settle_2', {
+    queueActiveTurns: { t_sm_triage_settle_2: { hostId: 'host-a', createdAt: now, deliveredAt: now } },
+  });
+  const res2 = await handleAppendMessage({
+    params: { sessionId: 'sm_triage_settle_2' },
+    json: async () => ({
+      turnId: 't_sm_triage_settle_2',
+      role: 'assistant',
+      content: '改派健康节点。',
+      triageDecision: { action: 'reassign', reason: 'worker degraded' },
+    }),
+  }, { authenticatedHost: { hostId: 'host-a' }, store });
+  assert.equal(res2.status, 201);
+  assert.deepEqual((await store.getSession('sm_triage_settle_2')).queueActiveTurns, {}, 'reassign early return must clear queueActiveTurns');
+
+  // Case 2b: triageRecoverySessionId early-return path ALSO clears queueActiveTurns
+  const order2b = await store.createWorkOrder('sm_parent', {
+    workOrderId: 'wo_triage_settle_2b',
+    roomId: 'sm_parent',
+    title: 'Triage Settle Recovery Session',
+    status: 'failed',
+    triageState: LEAD_TRIAGE,
+    verificationStatus: LEAD_TRIAGE,
+    triageWakeSessionId: 'sm_triage_settle_2b',
+    triageRecoverySessionId: 'sm_triage_settle_2b',
+    triageAttempts: 1,
+    maxTriageAttempts: 2,
+    triageHistory: [{ roomId: 'sm_parent', workOrderId: 'wo_triage_settle_2b', failureKey: 'fk2b', reason: 'r2b', at: now }],
+  });
+  await store.createSession({
+    sessionId: 'sm_triage_settle_2b',
+    hostId: 'host-a',
+    memberId: 'owner',
+    isSuperMaster: true,
+    sessionRole: LEAD_TRIAGE_ROLE,
+    hidden: true,
+    targetWorkOrderRoomId: order2b.roomId,
+    targetWorkOrderId: order2b.workOrderId,
+  });
+  await store.updateSession('sm_triage_settle_2b', {
+    queueActiveTurns: { t_sm_triage_settle_2b: { hostId: 'host-a', createdAt: now, deliveredAt: now } },
+  });
+  const res2b = await handleAppendMessage({
+    params: { sessionId: 'sm_triage_settle_2b' },
+    json: async () => ({
+      turnId: 't_sm_triage_settle_2b',
+      role: 'assistant',
+      content: '已改派并等待续跑。',
+    }),
+  }, { authenticatedHost: { hostId: 'host-a' }, store });
+  assert.equal(res2b.status, 201);
+  assert.deepEqual((await store.getSession('sm_triage_settle_2b')).queueActiveTurns, {}, 'triageRecoverySessionId early return must clear queueActiveTurns');
+
+  // Case 3: Pre-existing archived zombie sm_triage_* session with persisted receipt drains in ONE heartbeat and stays quiet
+  const archivedAt = '2026-12-14T02:49:18.067Z';
+  await store.createSession({
+    sessionId: 'sm_triage_zombie_legacy',
+    hostId: 'host-a',
+    memberId: 'owner',
+    isSuperMaster: true,
+    sessionRole: LEAD_TRIAGE_ROLE,
+    hidden: true,
+    targetWorkOrderRoomId: 'sm_parent',
+    targetWorkOrderId: 'wo_deleted_old',
+  });
+  await store.appendMessage('sm_triage_zombie_legacy', {
+    messageId: 'm_zombie_done',
+    turnId: 't_sm_triage_zombie_legacy',
+    role: 'assistant',
+    content: '(已完成)',
+    createdAt: archivedAt,
+  });
+  await store.updateSession('sm_triage_zombie_legacy', {
+    archivedAt,
+    queueActiveTurns: { t_sm_triage_zombie_legacy: { hostId: 'host-a', createdAt: archivedAt, deliveredAt: archivedAt } },
+  });
+
+  await recoverHostQueues(store, 'host-a', { idle: true });
+  const healed = await store.getSession('sm_triage_zombie_legacy');
+  assert.deepEqual(healed.queueActiveTurns, {}, 'one heartbeat must clear legacy archived zombie queueActiveTurns');
+  assert.equal(healed.archivedAt, archivedAt, 'must preserve original archivedAt without redundant overwrite');
+
+  // Second heartbeat must NOT touch the healed zombie session at all
+  let zombieMessageScans = 0;
+  const origListMessages = store.listMessages.bind(store);
+  store.listMessages = async (sid, ...args) => {
+    if (sid === 'sm_triage_zombie_legacy') zombieMessageScans += 1;
+    return origListMessages(sid, ...args);
+  };
+  await recoverHostQueues(store, 'host-a', { idle: true });
+  assert.equal(zombieMessageScans, 0, 'subsequent heartbeats must skip healed zombie triage session');
 });

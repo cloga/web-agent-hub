@@ -103,17 +103,135 @@ async function sendMessage({
   return { sent: true, status: res.status };
 }
 
+const WORK_ORDER_BROADCAST_OMIT_KEYS = Object.freeze([
+  'prompt',
+  'acceptanceCriteria',
+  'verificationHistory',
+  'triageHistory',
+  'verificationPrecheck',
+  'verificationReworkEvidence',
+  'acceptedDelivery',
+  'followupHook',
+  'blockedAsWork',
+  'verificationHostSnapshot',
+  'reviewMetrics',
+  'deliveryEvidence',
+  'releaseEvidence',
+]);
+
+function clipBroadcastText(value, maxChars) {
+  if (typeof value !== 'string' || value.length <= maxChars) return value;
+  return value.slice(0, maxChars);
+}
+
+function compactWorkOrderForBroadcast(workOrder, inboxState = null) {
+  if (!workOrder || typeof workOrder !== 'object') return workOrder;
+  const compact = { ...workOrder };
+  for (const key of WORK_ORDER_BROADCAST_OMIT_KEYS) delete compact[key];
+  if (typeof compact.verificationEvidence === 'string') {
+    compact.verificationEvidence = clipBroadcastText(compact.verificationEvidence, 400);
+  }
+  if (typeof compact.resultPreview === 'string') {
+    compact.resultPreview = clipBroadcastText(compact.resultPreview, 300);
+  }
+  if (typeof compact.summary === 'string') {
+    compact.summary = clipBroadcastText(compact.summary, 300);
+  }
+  if (typeof compact.error === 'string') {
+    compact.error = clipBroadcastText(compact.error, 240);
+  }
+  if (typeof compact.triageReason === 'string') {
+    compact.triageReason = clipBroadcastText(compact.triageReason, 240);
+  }
+  if (compact.configSnapshot && typeof compact.configSnapshot === 'object') {
+    const snap = compact.configSnapshot;
+    const nextSnap = {};
+    if (snap.executionMode !== undefined) nextSnap.executionMode = snap.executionMode;
+    if (snap.projectRepo !== undefined) nextSnap.projectRepo = snap.projectRepo;
+    if (snap.baselineRef !== undefined) nextSnap.baselineRef = snap.baselineRef;
+    if (snap.baselineCommit !== undefined) nextSnap.baselineCommit = snap.baselineCommit;
+    if (snap.frozenAt !== undefined) nextSnap.frozenAt = snap.frozenAt;
+    if (snap.taskType !== undefined) nextSnap.taskType = snap.taskType;
+    compact.configSnapshot = nextSnap;
+  }
+  if (compact.nodes && typeof compact.nodes === 'object') {
+    const nextNodes = {};
+    for (const [hid, node] of Object.entries(compact.nodes)) {
+      if (!node || typeof node !== 'object') continue;
+      nextNodes[hid] = {
+        ...(node.hostId !== undefined ? { hostId: node.hostId } : {}),
+        ...(node.displayName !== undefined ? { displayName: clipBroadcastText(node.displayName, 120) } : {}),
+        ...(node.adapterType !== undefined ? { adapterType: node.adapterType } : {}),
+        ...(node.status !== undefined ? { status: node.status } : {}),
+        ...(node.attempt !== undefined ? { attempt: node.attempt } : {}),
+        ...(node.execSessionId !== undefined ? { execSessionId: node.execSessionId } : {}),
+        ...(node.effectiveModel !== undefined ? { effectiveModel: node.effectiveModel } : {}),
+        ...(node.startedAt !== undefined ? { startedAt: node.startedAt } : {}),
+        ...(node.completedAt !== undefined ? { completedAt: node.completedAt } : {}),
+        ...(node.finishedAt !== undefined ? { finishedAt: node.finishedAt } : {}),
+        ...(node.error !== undefined ? { error: clipBroadcastText(node.error, 240) } : {}),
+        ...(node.resultPreview !== undefined ? { resultPreview: clipBroadcastText(node.resultPreview, 300) } : {}),
+        ...(node.latestAppendPreview !== undefined ? { latestAppendPreview: clipBroadcastText(node.latestAppendPreview, 240) } : {}),
+      };
+    }
+    compact.nodes = nextNodes;
+  }
+  if (Array.isArray(compact.appends)) {
+    compact.appends = compact.appends.filter(Boolean).map((append) => ({
+      ...(append.appendId !== undefined ? { appendId: append.appendId } : {}),
+      ...(append.status !== undefined ? { status: append.status } : {}),
+      ...(append.turnId !== undefined ? { turnId: append.turnId } : {}),
+      ...(append.createdAt !== undefined ? { createdAt: append.createdAt } : {}),
+      ...(append.startedAt !== undefined ? { startedAt: append.startedAt } : {}),
+      ...(append.completedAt !== undefined ? { completedAt: append.completedAt } : {}),
+      ...(append.finishedAt !== undefined ? { finishedAt: append.finishedAt } : {}),
+      ...(append.error !== undefined ? { error: clipBroadcastText(append.error, 160) } : {}),
+      ...(append.content !== undefined ? { content: clipBroadcastText(append.content, 160) } : {}),
+    }));
+  }
+  if (compact.escalationMeta && typeof compact.escalationMeta === 'object') {
+    const meta = compact.escalationMeta;
+    compact.escalationMeta = {
+      ...(meta.blockerCategory !== undefined ? { blockerCategory: meta.blockerCategory } : {}),
+      ...(meta.reworkFailed !== undefined ? { reworkFailed: meta.reworkFailed } : {}),
+      ...(Array.isArray(meta.checkedControlPlanes) ? { checkedControlPlanes: meta.checkedControlPlanes.slice(0, 12) } : {}),
+      ...(typeof meta.whyNotSelfHealable === 'string'
+        ? { whyNotSelfHealable: clipBroadcastText(meta.whyNotSelfHealable, 240) } : {}),
+    };
+  }
+  const merged = inboxState ? { ...compact, ...inboxState } : compact;
+  if (typeof merged.triageReason === 'string') {
+    merged.triageReason = clipBroadcastText(merged.triageReason, 240);
+  }
+  merged.broadcastCompact = true;
+  return merged;
+}
+
+function compactSummaryForBroadcast(summary) {
+  if (!summary || typeof summary !== 'object' || !Array.isArray(summary.acceptanceCriteria)) return summary;
+  const { acceptanceCriteria, ...rest } = summary;
+  return { ...rest, acceptanceCriteriaCount: acceptanceCriteria.length };
+}
+
 async function sendToGroup({ group, message, ...options }) {
   if (message && ['room.work_order', 'turn.start'].includes(message.type)) {
-    if (message.type === 'room.work_order' && message.payload?.workOrder) {
-      const { workOrderInboxState } = require('./workOrderInbox');
-      message = { ...message, payload: { ...message.payload, workOrder: {
-        ...message.payload.workOrder, ...workOrderInboxState(message.payload.workOrder),
-      } } };
-    }
     const { prepareHostEnvelope } = require('./authRouting');
     const targetHostId = typeof group === 'string' && group.startsWith('host:') ? group.slice(5) : message.hostId;
     message = await prepareHostEnvelope(require('./store').getStore(), targetHostId, message);
+    if (message.type === 'room.work_order' && message.payload?.workOrder) {
+      const { workOrderInboxState } = require('./workOrderInbox');
+      const inboxState = workOrderInboxState(message.payload.workOrder);
+      const compactOrder = compactWorkOrderForBroadcast(message.payload.workOrder, inboxState);
+      const compactSummary = compactSummaryForBroadcast(message.payload.summary);
+      message = {
+        ...message,
+        payload: {
+          ...message.payload,
+          workOrder: compactOrder,
+          ...(compactSummary !== undefined ? { summary: compactSummary } : {}),
+        },
+      };
+    }
   }
   return sendMessage({ ...options, recipient: `groups/${encodeURIComponent(group)}`, message });
 }
@@ -126,6 +244,7 @@ module.exports = {
   parseConnectionString,
   signHs256Jwt,
   createClientAccessUrl,
+  compactWorkOrderForBroadcast,
   sendToGroup,
   sendToUser,
 };

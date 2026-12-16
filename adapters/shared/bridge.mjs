@@ -86,6 +86,14 @@ function isSuperMasterMain(payload) {
     && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId;
 }
 
+function isReadonlySuperMasterContext(payload) {
+  return Boolean(
+    isSuperMasterMain(payload)
+    || (payload?.isSuperMaster === true && payload.sessionRole === 'super_master_verifier'
+      && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId),
+  );
+}
+
 function isInteractiveSuperMaster(payload) {
   return payload?.turnProfile === 'super_master_interactive' && payload.sourceMessageId && isSuperMasterMain(payload);
 }
@@ -93,6 +101,14 @@ function isInteractiveSuperMaster(payload) {
 function isBackgroundSuperMaster(payload) {
   return payload?.turnProfile === 'super_master_background' && payload.sourceMessageId
     && isSuperMasterMain(payload) && payload.executionMode === 'readonly';
+}
+
+const HIDDEN_INTERNAL_STREAM_ROLES = new Set(['super_master_verifier', 'super_master_lead_triage']);
+
+function isHiddenInternalStreamTurn(payload, sessionId = '') {
+  const role = String(payload?.sessionRole || '').trim();
+  if (HIDDEN_INTERNAL_STREAM_ROLES.has(role)) return true;
+  return payload?.isSuperMaster === true && /^(?:sm_verify_|sm_triage_)/.test(String(sessionId || ''));
 }
 
 export function resolveTurnQueueKey(sessionId, participantId) {
@@ -109,7 +125,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.112',
+    version = '0.2.113',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     machine = '',
     startedAt = '',
@@ -4866,6 +4882,7 @@ export class WebAgentHubBridge {
       const step = running.trace.record(lifecycle);
       trace = { ...running.trace.summary(), traceStartedAt: running.startedAt, ...(step ? { step } : {}) };
     }
+    if (running?.suppressStreamPublish) return;
     this.publishToSession(sessionId, 'turn.tool', turnId, { ...metadata, label: text, ...trace });
   }
 
@@ -4904,6 +4921,7 @@ export class WebAgentHubBridge {
       signal: abortController.signal,
       text: '',
       tool: '',
+      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId),
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true
@@ -5068,12 +5086,15 @@ export class WebAgentHubBridge {
     let textEpoch = 0;
     let fullText = '';
     const batcher = new DeltaBatcher(
-      (delta) => this.publishToSession(sessionId, 'turn.delta', turnId, {
-        delta,
-        textEpoch,
-        textEnd: fullText.length,
-        ...(participantId ? { participantId } : {}),
-      }),
+      (delta) => {
+        if (activeState.suppressStreamPublish) return;
+        this.publishToSession(sessionId, 'turn.delta', turnId, {
+          delta,
+          textEpoch,
+          textEnd: fullText.length,
+          ...(participantId ? { participantId } : {}),
+        });
+      },
       { intervalMs: this.deltaIntervalMs },
     );
 
@@ -5301,6 +5322,7 @@ export class WebAgentHubBridge {
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
+        ...(isReadonlySuperMasterContext(payload) ? { readonlySuperMaster: true } : {}),
         ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -5347,12 +5369,14 @@ export class WebAgentHubBridge {
           fullText = '';
           activeState.text = '';
           activeState.textEpoch = ++textEpoch;
-          this.publishToSession(sessionId, 'turn.delta', turnId, {
-            delta: '',
-            textEpoch,
-            textEnd: 0,
-            ...(participantId ? { participantId } : {}),
-          });
+          if (!activeState.suppressStreamPublish) {
+            this.publishToSession(sessionId, 'turn.delta', turnId, {
+              delta: '',
+              textEpoch,
+              textEnd: 0,
+              ...(participantId ? { participantId } : {}),
+            });
+          }
         },
         onTool: emitTool,
         ...(copilotDirectChat && executionMode !== 'no_tools' ? {

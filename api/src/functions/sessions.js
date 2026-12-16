@@ -1682,9 +1682,14 @@ async function handleAppendMessage(request, {
         wakeTriage: (order) => wakeTriage(store, order),
       });
     }
-    await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+    if (!session.archivedAt || !session.hidden) {
+      await store.updateSession(sessionId, { hidden: true, archivedAt: session.archivedAt || new Date().toISOString() });
+    }
   }
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
+    const settleTriageTurn = () => require('./sessionQueue').settleSessionQueue(
+      store, sessionId, [body.turnId], hostAuth.hostId, { receipt: message, sourceMessage },
+    );
     await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     const triageDecision = parseLeadTriageDecision(body.triageDecision, message.content);
@@ -1692,6 +1697,7 @@ async function handleAppendMessage(request, {
       const assistantCompleted = message.role === 'assistant' && !['failed', 'cancelled', 'stopped'].includes(message.status);
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
+        await settleTriageTurn();
         return { status: 201, jsonBody: { message } };
       }
       if (assistantCompleted && triageDecision?.kind === 'unresolved') {
@@ -1713,6 +1719,7 @@ async function handleAppendMessage(request, {
             : { abort: true }
         ));
         if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
+        await settleTriageTurn();
         return { status: 201, jsonBody: { message } };
       } else {
         await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。', {
@@ -1725,7 +1732,10 @@ async function handleAppendMessage(request, {
     } else if (order?.triageWakeSessionId === sessionId && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
       await wakeTriage(store, order);
     }
-    await store.updateSession(sessionId, { hidden: true, archivedAt: new Date().toISOString() });
+    if (!session.archivedAt || !session.hidden) {
+      await store.updateSession(sessionId, { hidden: true, archivedAt: session.archivedAt || new Date().toISOString() });
+    }
+    await settleTriageTurn();
     return { status: 201, jsonBody: { message } };
   }
 
