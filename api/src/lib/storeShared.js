@@ -843,6 +843,7 @@ function buildWorkOrderListSummary(record) {
         ? { precheck: { prReady: compactPrIdentity(record.acceptedDelivery.precheck.prReady) } } : {}),
     } } : {}),
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
+    ...(record.createdBy?.memberId ? { createdBy: { memberId: record.createdBy.memberId } } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
     ...(record.timedOut === true ? { timedOut: true } : {}),

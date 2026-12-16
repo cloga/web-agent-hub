@@ -5389,7 +5389,7 @@
     return section;
   }
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'favorites', 'machines', 'rooms', 'game-room']);
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'favorites', 'projects', 'machines', 'rooms', 'game-room']);
 
   function orderSidebarSections(sections) {
     return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
@@ -6914,6 +6914,11 @@
     for (const section of orderSidebarSections({
       'super-master': smSec,
       favorites: renderFavoritesSection(isMachineViewActive ? activeSession : null),
+      projects: window.HubProjects?.section({ member: embedMode ? null : state.member, api, openSession: async (id) => {
+        await loadSessions('', { skipAutoSelect: true });
+        await selectSession(id, { expandTree: false });
+        toggleSidebar(false);
+      } }),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -17224,6 +17229,7 @@
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.member = null;
+    window.HubProjects?.reset();
     currentFavorites();
     els.sessionList.replaceChildren();
     state.authMethod = null;

@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { ROLES, defaultApprovalPolicyForRole, sanitizeId } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, ROLES, defaultApprovalPolicyForRole, sanitizeId } = require('./protocol');
 const { allowDevDefaults, isDeployed } = require('./deploymentEnvironment');
 
 const COOKIE_NAME = 'hub_session';
@@ -200,6 +200,7 @@ function canMemberDispatchHost(member, hostId, hostInfo, nodeMap) {
 
 function canMemberAccessSession(member, session, agentNode = null, nodeMap = null) {
   if (!member || !session) return false;
+  if (session.sessionRole === PROJECT_COORDINATOR_ROLE) return member.memberId === session.memberId && member.role === ROLES.OWNER;
   if (member.role === ROLES.OWNER) return true;
   if (session.kind === 'room') {
     const participants = Array.isArray(session.participants) ? session.participants : [];

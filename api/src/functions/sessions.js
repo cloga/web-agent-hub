@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
+const { loadProjectContextForTurn } = require('../lib/projects');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
@@ -31,6 +32,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const {
   EVENT_TYPES,
   EXECUTION_MODES,
+  PROJECT_COORDINATOR_ROLE,
   ROUTED_FOLLOWUP_ROLE,
   ROLES,
   buildEnvelope,
@@ -2815,6 +2817,7 @@ async function submitDirectTurn({
     directChatReasoningEffort = directResolved.reasoningEffort;
   }
 
+  const projectContext = await loadProjectContextForTurn(store, session, member);
   // The original request and a reclaiming heartbeat can both reach the first transcript write.
   const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
     ...messageIdentity,
@@ -2900,7 +2903,7 @@ async function submitDirectTurn({
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
-      prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
+      prompt: buildPromptWithPageContext([handover, projectContext, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
       model: resolvedTurnModel,
@@ -2915,7 +2918,7 @@ async function submitDirectTurn({
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
       ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
-        && !session.hidden && !session.sessionRole && isInteractiveHumanSession(session)
+        && !session.hidden && (!session.sessionRole || session.sessionRole === PROJECT_COORDINATOR_ROLE) && isInteractiveHumanSession(session)
         ? { foregroundInteractive: true } : {}),
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
@@ -3324,9 +3327,12 @@ async function handleCreateShare(request) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
 
-  if (session.shared !== true) {
-    await store.updateSession(sessionId, { shared: true });
-  }
+  const share = await store.mutateSession(sessionId, (current) => {
+    if (current.sessionRole === PROJECT_COORDINATOR_ROLE) return { abort: true, result: 'private' };
+    return current.shared === true ? { abort: true } : { patch: { shared: true } };
+  });
+  if (!share.session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (share.result === 'private') return { status: 403, jsonBody: { error: 'Project coordinator sessions are private.' } };
 
   const { origin } = deriveWebAuthnContext(request);
   return {

@@ -39,6 +39,7 @@ const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
+const projectsJs = fs.readFileSync(path.join(root, 'web', 'projects.js'), 'utf8');
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
 const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
 const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
@@ -117,6 +118,7 @@ for (const [name, src] of [
   ['web/app.js', appJs],
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
+  ['web/projects.js', projectsJs],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
@@ -134,8 +136,8 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
-  errors.push('web/azure-auth.js, copilot-auth.js, decision-inbox.js, game-room.js, mcp-settings.js: inline styles and event attributes are forbidden.');
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+  errors.push('Web modules: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
   errors.push('web/index.html: inline scripts, event handlers and style attributes are forbidden by CSP.');

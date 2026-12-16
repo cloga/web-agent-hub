@@ -1,0 +1,73 @@
+.project-section { min-width: 0; color: var(--text); }
+.project-section > summary {
+  align-content: center;
+  min-height: 36px;
+  padding: 0 8px;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-weight: 600;
+}
+.project-list { display: grid; gap: 2px; min-width: 0; }
+.project-button, .project-list-item {
+  max-width: 100%;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.project-list-item { display: grid; width: 100%; text-align: start; }
+.project-list-item small, .project-status { color: var(--text-muted); overflow-wrap: anywhere; }
+.project-button:hover, .project-list-item:hover { background: var(--surface-muted); }
+.project-button:focus-visible, .project-list-item:focus-visible, .project-section summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.project-button:disabled { opacity: 0.6; cursor: wait; }
+.project-dialog {
+  box-sizing: border-box;
+  width: min(36rem, calc(100% - 24px));
+  max-height: min(85dvh, 48rem);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.project-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.project-dialog h2 { font-size: 1.15rem; margin: 0; flex: 1 1 12rem; }
+.project-dialog h3 { font-size: 1rem; margin: 12px 0 4px; }
+.project-dialog p { margin: 8px 0; }
+.project-dialog ul { padding-inline-start: 1.25rem; margin: 4px 0; }
+.project-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.project-actions > * { min-width: 0; }
+.project-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: 8px;
+}
+.project-counts dt { color: var(--text-muted); }
+.project-counts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.project-form { display: grid; gap: 8px; }
+.project-form label:not(.project-actions) { display: grid; gap: 4px; }
+.project-form input:not([type="checkbox"]), .project-form textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+.project-form input { min-height: 36px; }
+.project-form textarea { resize: vertical; }

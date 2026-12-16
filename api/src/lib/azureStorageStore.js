@@ -1,7 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { sanitizeId } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
+const projects = require('./projectStorage');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
@@ -969,6 +970,7 @@ class AzureStorageStore {
     maxHops = 5,
     maxParallelWorkers = 5,
     projectRepo = null,
+    projectId = '',
     toolkits = null,
     workspaceKey,
     workspaceId = '',
@@ -1049,6 +1051,8 @@ class AzureStorageStore {
         ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
+      ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
+        ? { sessionRole, projectId, projectRepo } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
@@ -1689,8 +1693,14 @@ class AzureStorageStore {
     })) {
       if (entity.rowKey.startsWith('item:')) items.push(JSON.parse(entity.payloadJson));
     }
+
     return items;
   }
+
+  listProjects(memberId) { return projects.listAzureProjects(this, memberId); }
+  getProject(memberId, projectId) { return projects.getAzureProject(this, memberId, projectId); }
+  saveProject(memberId, project, options) { return projects.saveAzureProject(this, memberId, project, options); }
+  deleteProject(memberId, projectId, options) { return projects.deleteAzureProject(this, memberId, projectId, options); }
 
   async mutateSuperMasterMemory(memberId, mutator) {
     await this._ensureInit();

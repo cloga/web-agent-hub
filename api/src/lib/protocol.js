@@ -5,6 +5,7 @@ const DEFAULT_PUBSUB_HUB = 'agenthub';
 const EXECUTION_MODES = Object.freeze(['autopilot', 'hitl', 'readonly', 'no_tools']);
 const DEFAULT_EXECUTION_MODE = 'autopilot';
 const ROUTED_FOLLOWUP_ROLE = 'super_master_routed_followup';
+const PROJECT_COORDINATOR_ROLE = 'project_coordinator';
 
 function resolveDefaultExecutionMode(env = process.env) {
   const raw = String((env && env.HUB_DEFAULT_EXECUTION_MODE) || '').trim().toLowerCase();
@@ -113,6 +114,7 @@ module.exports = {
   EXECUTION_MODES,
   DEFAULT_EXECUTION_MODE,
   ROUTED_FOLLOWUP_ROLE,
+  PROJECT_COORDINATOR_ROLE,
   resolveDefaultExecutionMode,
   EVENT_TYPES,
   ROLES,
