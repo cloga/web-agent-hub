@@ -80,6 +80,7 @@ const {
   TERMINAL_FOLLOWUP_STATUSES,
   isOrderTerminal,
   markFollowupWakePending,
+  matchesFollowupWake,
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('./workOrderFollowup');
@@ -977,6 +978,9 @@ function createSuperMasterVerificationHandlers({
       : null;
     const verificationWriteGate = (latest) => {
       if (isStaleSerialTrigger(latest)) return staleSerialTrigger;
+      if (actor.expectedRoutedWake && !matchesFollowupWake(latest.followupHook, actor.expectedRoutedWake)) {
+        return { status: 409, code: 'FOLLOWUP_REPLACED', error: 'Follow-up wake changed.' };
+      }
       if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
         return { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.' };
       }

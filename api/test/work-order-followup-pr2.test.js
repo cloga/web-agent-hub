@@ -81,6 +81,48 @@ function makeDispatchRecorder(store, sent = []) {
   };
 }
 
+test('high-risk coalesced wakes dispatch through the authorized live model host without changing the owner session', async () => {
+  const { store, sm, orders } = await seedMultiOrderFixture(2);
+  const nowMs = Date.now();
+  await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'live' });
+  for (const hostId of ['host_acl_denied', 'host_live_candidate']) {
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString(),
+      modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL] });
+  }
+  for (const order of orders) {
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, nextGoal: 'Reconcile verification', wakeOnTerminal: true,
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 1 } }));
+  }
+  const currentOrders = () => Promise.all(orders.map((order) => store.getWorkOrder(sm.sessionId, order.workOrderId)));
+  const sent = [];
+  const result = await flushCoalescedFollowupBatches({
+    store, orders: await currentOrders(), nowMs, immediateBacklog: true,
+    authorizeRunner: async (runner, order) => runner.hostId !== 'host_acl_denied' || order.workOrderId === orders[0].workOrderId,
+    buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+    dispatch: makeDispatchRecorder(store, sent),
+  });
+  assert.equal(result.dispatchedItems, 2);
+  assert.equal(sent.length, 1);
+  const [{ hostId, envelope }] = sent;
+  assert.equal(hostId, 'host_live_candidate');
+  assert.equal(envelope.payload.model, AUTO_WAKE_HIGH_RISK_MODEL);
+  assert.equal(envelope.payload.autoWakeModelRouting.rerouteHostId, hostId);
+  const runner = await store.getSession(envelope.sessionId);
+  assert.equal(runner.hidden, true);
+  assert.equal(runner.parentSuperMasterSessionId, sm.sessionId);
+  for (const { followupHook } of await currentOrders()) {
+    assert.equal(followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+    assert.equal(followupHook.wakeSessionId, runner.sessionId);
+    assert.equal(followupHook.wakeHostId, hostId);
+  }
+  const owner = await store.getSession(sm.sessionId);
+  assert.equal(owner.hostId, sm.hostId);
+  assert.equal(owner.preferredModel, sm.preferredModel);
+});
+
 test('a concurrent merge change fences the whole prepared batch, including a non-first item', async (t) => {
   for (const phase of ['context', 'transport', 'confirmed', 'confirmed_after_enqueue', 'cancelled']) await t.test(phase, async () => {
     const { store, sm, orders } = await seedMultiOrderFixture(2);
@@ -349,6 +391,7 @@ test('PR2-AC3 auto-wake model routing: rejects static fallback catalog, never si
     session: {},
     policy: {},
   });
+
   assert.equal(rFallback.allowed, false);
   assert.equal(rFallback.code, 'MODEL_ENTITLEMENT_UNCONFIRMED');
   assert.equal(rFallback.confirmedModel, '');

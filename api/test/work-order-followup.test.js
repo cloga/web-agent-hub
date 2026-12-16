@@ -12,12 +12,23 @@ Module._load = function patchedLoad(request, parent, isMain) {
 };
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { handleWatchBatches } = require('../src/functions/watchBatches');
+const { handleNegotiate, handlePubsubCommand } = require('../src/functions/pubsub');
+const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const { sessionGroup } = require('../src/lib/protocol');
+const { createWatchBatch, reconcileWatchBatch } = require('../src/lib/watchBatch');
+const { AUTO_WAKE_HIGH_RISK_MODEL, FOLLOWUP_BATCH_WINDOW_MS, flushCoalescedFollowupBatches } = require('../src/lib/workOrderFollowupBatch');
 const {
   handleCreateWorkOrder,
+  handleCreateShare,
   handleGetWorkOrderFollowup,
+  handleListMessages,
+  handleListSessions,
+  handleReadMessagePage,
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,
   handleStopWorkOrder,
+  handleAppendMessage,
   handleVerifyWorkOrder,
   reconcileAllExpiredRoomBatches,
 } = require('../src/functions/sessions');
@@ -39,6 +50,248 @@ const {
   summarizeFollowupHook,
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+
+test('quiet follow-up assistant receipts are durable but do not replace the chat preview', async () => {
+  const { store, sm } = await seedFixture();
+  await store.appendMessage(sm.sessionId, { role: 'user', content: 'Keep this preview' });
+  const source = await store.appendMessage(sm.sessionId, {
+    role: 'system', hidden: true, superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, quietPolicy: { hidden: true, redDotAllowed: false },
+    },
+  });
+  const turnId = 't_followup_batch_quiet_receipt';
+  await store.updateSession(sm.sessionId, { superMasterActiveTurns: {
+    [turnId]: { hostId: sm.hostId, sourceMessageId: source.messageId, runnerEpoch: 1 },
+  } });
+  const result = await handleAppendMessage({
+    params: { sessionId: sm.sessionId },
+    json: async () => ({ turnId, role: 'assistant', content: 'Internal reconciliation only' }),
+  }, { authenticatedHost: { hostId: sm.hostId }, store });
+  assert.equal(result.status, 201);
+  assert.equal(result.jsonBody.message.hidden, true);
+  assert.equal((await store.getMessage(sm.sessionId, result.jsonBody.message.messageId)).hidden, true);
+  assert.equal((await store.getSession(sm.sessionId)).lastMessagePreview, 'Keep this preview');
+});
+
+test('WatchBatch HTTP lifecycle enforces owner and live target access without blocking cancellation after revocation', async (t) => {
+  const { store, sm, order } = await seedFixture();
+  const members = [
+    { memberId: 'owner', role: 'member', allowedHosts: [sm.hostId, 'host_worker'] },
+    { memberId: 'other', role: 'owner' },
+  ];
+  for (const [key, value] of Object.entries({
+    HUB_SESSION_SECRET: 'test-watch-batch-secret-1234567890',
+    HUB_MEMBERS_JSON: JSON.stringify(members),
+  })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const request = (method, { batchId, body, memberId = 'owner' } = {}) => handleWatchBatches({
+    method, params: { sessionId: sm.sessionId, batchId }, query: new URLSearchParams(),
+    headers: new Headers({ cookie: buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] }),
+    json: async () => body,
+  }, store);
+  const create = () => request('POST', { body: { title: 'Release', targetState: 'verified',
+    items: [{ roomId: sm.sessionId, workOrderId: order.workOrderId }] } });
+  const first = await create();
+  assert.equal(first.status, 201);
+  const batchId = first.jsonBody.batch.batchId;
+  assert.equal((await request('GET', { batchId })).status, 200);
+  assert.equal((await request('GET')).jsonBody.batches[0].itemCount, 1);
+  assert.equal((await request('GET', { batchId, memberId: 'other' })).status, 403);
+  const second = await create();
+  const disposed = await request('PATCH', { batchId: second.jsonBody.batch.batchId, body: { action: 'dispose' } });
+  assert.equal(disposed.jsonBody.batch.wakeStatus, 'disposed');
+
+  members[0].allowedHosts = [sm.hostId];
+  process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+  assert.equal((await create()).status, 403);
+  assert.equal((await request('GET', { batchId })).status, 403);
+  const cancelled = await request('DELETE', { batchId });
+  assert.equal(cancelled.jsonBody.batch.status, 'cancelled');
+  assert.equal(Object.hasOwn(cancelled.jsonBody.batch, 'items'), false);
+});
+
+test('WatchBatch assistant receipts on the interactive HTTP route respect current target access', async (t) => {
+  const member = { memberId: 'owner', role: 'member', allowedHosts: ['host_sm', 'host_worker'] };
+  const previous = process.env.HUB_MEMBERS_JSON;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = previous;
+  });
+  for (const revoked of [false, true]) await t.test(revoked ? 'revoked target' : 'authorized target', async () => {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([member]);
+    const { store, sm, order } = await seedFixture();
+    await store.appendMessage(sm.sessionId, { role: 'user', content: 'Interactive preview' });
+    const nodeMap = new Map();
+    const batch = await createWatchBatch(store, sm, member, {
+      title: 'Release', targetState: 'verified', items: [{ roomId: sm.sessionId, workOrderId: order.workOrderId }],
+    }, nodeMap);
+    await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+    const sent = [];
+    await reconcileWatchBatch(store, batch, { nowMs: Date.now(), nodeMap, dispatch: makeFakeDispatch(store, sent) });
+    assert.equal(sent.length, 1);
+    const { turnId } = sent[0].envelope;
+    if (revoked) process.env.HUB_MEMBERS_JSON = JSON.stringify([{ ...member, allowedHosts: [sm.hostId] }]);
+    const postReceipt = () => handleAppendMessage({
+      params: { sessionId: sm.sessionId },
+      json: async () => ({ turnId, role: 'assistant', content: 'Release is verified', externalSessionId: 'isolated' }),
+    }, { authenticatedHost: { hostId: sm.hostId }, store });
+    const first = await postReceipt();
+    assert.equal(first.status, 201);
+    assert.equal(first.jsonBody.message.hidden === true, revoked);
+    assert.equal((await postReceipt()).jsonBody.message.messageId, first.jsonBody.message.messageId);
+    assert.equal((await store.getWatchBatchSet(sm.sessionId)).batches[0].status, revoked ? 'active' : 'completed');
+    const current = await store.getSession(sm.sessionId);
+    assert.equal(current.lastMessagePreview, revoked ? 'Interactive preview' : 'Release is verified');
+    assert.notEqual(current.nativeContextSessionId, 'isolated');
+  });
+});
+
+test('routed follow-up HTTP actions keep durable ownership and do not expose the runner session', async (t) => {
+  const { store, sm, order } = await seedFixture();
+  for (const [key, value] of Object.entries({
+    HUB_SESSION_SECRET: 'test-routed-followup-secret-1234567890',
+    HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', workspaceKey: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ host_routed: 'test-routed-host-token' }),
+    WEB_PUBSUB_CONNECTION_STRING: 'Endpoint=https://unit.test;AccessKey=test-only',
+  })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  const nowMs = Date.now();
+  const repo = 'cloga/web-agent-hub';
+  await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString() });
+  await store.upsertHost({ hostId: 'host_routed', adapterType: 'copilot-cli', modelsSource: 'live',
+    models: [AUTO_WAKE_HIGH_RISK_MODEL], lastSeenAt: new Date(nowMs).toISOString() });
+  await store.upsertHost({ hostId: 'host_worker', adapterType: 'dsh', capabilities: { github: true, scopedTools: true },
+    lastSeenAt: new Date(nowMs).toISOString(), workspaceTree: [
+      { workspaceId: 'ws_1', title: 'hub', path: '/tmp/hub', git: { repo, pushHealth: 'healthy', canCreatePr: true, canGitPush: true } },
+    ] });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: {
+    status: 'completed', verificationStatus: 'verified', verificationAttempts: 1,
+  } }));
+  const originalSpec = { precondition: { kind: 'verified' }, nextGoal: 'Run bounded follow-up', wakeOnTerminal: true };
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    ...originalSpec, ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+  const sent = [];
+  await flushCoalescedFollowupBatches({
+    store, nowMs, orders: [await store.getWorkOrder(sm.sessionId, order.workOrderId)],
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+    dispatch: makeFakeDispatch(store, sent),
+  });
+  assert.equal(sent.length, 1);
+  const { envelope } = sent[0];
+  const runnerId = envelope.sessionId;
+  assert.notEqual(runnerId, sm.sessionId);
+  const hostHeaders = new Headers({ 'x-hub-host-id': 'host_routed', 'x-hub-host-token': 'test-routed-host-token' });
+  const memberHeaders = new Headers({ cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] });
+  const request = (sessionId, body, { workOrderId, headers = hostHeaders, search = '' } = {}) => ({
+    url: `http://localhost/api/sessions/${sessionId}${search}`, params: { sessionId, workOrderId },
+    headers, query: new URLSearchParams(search), json: async () => body ?? {},
+  });
+  const bound = { superMasterSessionId: runnerId, sourceMessageId: envelope.payload.sourceMessageId };
+  const dispatch = { ...bound, targetHostId: 'host_worker', projectRepo: repo,
+    prompt: 'Continue the bound work order', executionMode: 'readonly', followup: { nextGoal: 'Check C after B' },
+    followupOf: { workOrderId: order.workOrderId } };
+
+  await t.test('member session listings and direct history omit the hidden runner', async () => {
+    const list = await handleListSessions(request('', null, { headers: memberHeaders, search: '?includeVerifierSessions=1' }));
+    assert.equal(list.status, 200);
+    assert.ok(list.jsonBody.sessions.some((session) => session.sessionId === sm.sessionId));
+    assert.ok(!list.jsonBody.sessions.some((session) => session.sessionId === runnerId));
+    assert.equal((await handleListMessages(request(runnerId, null, { headers: memberHeaders }))).status, 404);
+  });
+
+  await t.test('member subscriptions, commands and sharing cannot expose the runner', async () => {
+    const grant = (id) => `webpubsub.joinLeaveGroup.${sessionGroup(id)}`;
+    for (const [selection, expectedOwnerGrant] of [[{}, true], [{ sessionId: runnerId }, false]]) {
+      const { jsonBody } = await handleNegotiate(request('', selection, { headers: memberHeaders }));
+      const token = new URL(jsonBody.url).searchParams.get('access_token');
+      const { role } = JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+      assert.equal(role.includes(grant(sm.sessionId)), expectedOwnerGrant);
+      assert.ok(!role.includes(grant(runnerId)));
+    }
+    const command = { type: 'turn.cancel', hostId: 'host_routed', sessionId: runnerId, turnId: envelope.turnId };
+    assert.equal((await handlePubsubCommand(request(runnerId, command, { headers: memberHeaders }))).status, 404);
+    assert.equal((await handleCreateShare(request(runnerId, null, { headers: memberHeaders }))).status, 404);
+    assert.equal((await handleSessionQueue(request(runnerId, null, { headers: memberHeaders }), { operation: 'GET' })).status, 404);
+    const messagePage = request(runnerId, null, { headers: memberHeaders });
+    messagePage.params.messageId = bound.sourceMessageId;
+    assert.equal((await handleReadMessagePage(messagePage)).status, 404);
+    messagePage.headers = hostHeaders;
+    assert.equal((await handleReadMessagePage(messagePage)).status, 200);
+  });
+
+  await t.test('only the current bound work order and durable destination are authorized', async () => {
+    const unrelated = await store.createSession({ sessionId: 'sm_unrelated', memberId: 'owner', hostId: sm.hostId, isSuperMaster: true });
+    for (const [destination, patch] of [
+      [unrelated.sessionId, { followupOf: { roomId: sm.sessionId, workOrderId: order.workOrderId } }],
+      [runnerId, { followupOf: { workOrderId: 'wo_unrelated' } }],
+      [runnerId, { explicitApproval: true }],
+    ]) {
+      const denied = await handleCreateWorkOrder(request(destination, { ...dispatch, ...patch }));
+      assert.equal(denied.jsonBody.code, 'FOLLOWUP_WAKE_SCOPE_DENIED');
+    }
+  });
+
+  await t.test('an in-flight write cannot act on a newer wake lease', async () => {
+    const originalMutate = store.mutateWorkOrder.bind(store);
+    const { followupHook } = await store.getWorkOrder(sm.sessionId, order.workOrderId);
+    for (const [handler, body] of [
+      [handleCancelWorkOrderFollowup, bound],
+      [handleVerifyWorkOrder, { ...bound, verdict: 'in_progress', evidence: 'Checkpoint' }],
+    ]) {
+      store.mutateWorkOrder = async (roomId, workOrderId, mutate) => {
+        assert.equal(roomId, sm.sessionId);
+        assert.equal(workOrderId, order.workOrderId);
+        await originalMutate(roomId, workOrderId, () => ({
+          patch: { followupHook: { ...followupHook, wakeLeaseSeq: followupHook.wakeLeaseSeq + 1 } },
+        }));
+        return originalMutate(roomId, workOrderId, mutate);
+      };
+      try {
+        const result = await handler(request(sm.sessionId, body, { workOrderId: order.workOrderId }));
+        assert.equal(result.status, 409);
+        assert.equal(result.jsonBody.code, 'FOLLOWUP_REPLACED');
+        const current = await store.getWorkOrder(sm.sessionId, order.workOrderId);
+        assert.equal(current.followupHook.wakeLeaseSeq, followupHook.wakeLeaseSeq + 1);
+        assert.equal(current.followupHook.status, followupHook.status);
+      } finally {
+        store.mutateWorkOrder = originalMutate;
+        await originalMutate(sm.sessionId, order.workOrderId, () => ({ patch: { followupHook } }));
+      }
+    }
+  });
+
+  await t.test('default successor and renewed follow-up belong to the interactive owner after archival', async () => {
+    const updated = await handleUpsertWorkOrderFollowup(request(sm.sessionId, { ...originalSpec, ...bound, replace: true }, { workOrderId: order.workOrderId }));
+    assert.ok([200, 201].includes(updated.status), JSON.stringify(updated.jsonBody));
+    assert.equal(updated.jsonBody.followup.ownerSuperMasterSessionId, sm.sessionId);
+    const created = await handleCreateWorkOrder(request(runnerId, dispatch));
+    assert.equal(created.status, 201, JSON.stringify(created.jsonBody));
+    const successor = created.jsonBody.workOrder;
+    assert.equal(successor.roomId, sm.sessionId);
+    assert.equal(successor.dispatchedBySuperMasterSessionId, sm.sessionId);
+    const saved = await store.getWorkOrder(sm.sessionId, successor.workOrderId);
+    assert.equal(saved.followupHook.ownerSuperMasterSessionId, sm.sessionId);
+    await store.updateSession(runnerId, { archivedAt: new Date().toISOString() });
+    assert.equal((await resolveFollowupOwnerSession(store, saved)).sessionId, sm.sessionId);
+    assert.equal((await handleCreateWorkOrder(request(runnerId, dispatch))).jsonBody.code, 'FOLLOWUP_WAKE_SCOPE_DENIED');
+  });
+});
 
 async function seedFixture() {
   const store = new MemoryStore();

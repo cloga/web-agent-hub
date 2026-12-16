@@ -12,6 +12,7 @@ const {
 } = require('../lib/auth');
 const {
   EVENT_TYPES,
+  ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
   hostGroup,
   sanitizeId,
@@ -180,7 +181,7 @@ function resolveAskTargetWorkspace(merged, { projectRepo = '', workspaceId = '' 
 }
 
 function canMemberAccessSessionRecord(member, session, nodeMap) {
-  if (!member || !session) return false;
+  if (!member || !session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return false;
   if (session.memberId !== member.memberId && member.role !== 'owner') {
     return false;
   }

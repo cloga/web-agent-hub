@@ -68,6 +68,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'verify_task',
   'read_session_reference',
   'manage_task_followup',
+  'manage_watch_batch',
   'triage_reassign',
   'triage_report_unresolved',
 ]);

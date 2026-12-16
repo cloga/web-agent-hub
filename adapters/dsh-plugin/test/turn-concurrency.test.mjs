@@ -154,6 +154,30 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.ok(h.events.some((event) => event.turnId === 'discovery' && event.type === 'turn.error'));
   });
 
+  for (const sessionId of ['room', 'other']) {
+    test(`${adapterType}: quiet wakes queued in ${sessionId} stay silent but still upload the receipt`, async (t) => {
+      const h = harness(t, adapterType, { maxConcurrentTurns: 1, maxQueuedTurns: 1 });
+      h.bridge.publishToSession = WebAgentHubBridge.prototype.publishToSession;
+      h.bridge._sendWs = (frame) => { if (frame.data) h.events.push(frame.data); return true; };
+      h.start('foreground');
+      await until(() => h.calls.length === 1);
+      const turnId = 't_followup_batch_quiet';
+      const overflowId = 't_followup_batch_quiet_overflow';
+      const quietWake = { quietPolicy: { hidden: true, redDotAllowed: false }, executionMode: 'readonly' };
+      await h.start(turnId, '', quietWake, undefined, sessionId);
+      await h.start(overflowId, '', { ...quietWake, reportFailureToHub: true }, undefined, sessionId);
+      assert.ok(h.requests.some((request) => request.body?.turnId === overflowId && request.body.failurePhase === 'pre_start'));
+      h.gates.get('foreground')();
+      await until(() => h.calls.length === 2);
+      await h.bridge.handleEnvelope({ type: 'session.sync', sessionId });
+      h.gates.get(turnId)();
+      await until(() => h.bridge.activeTurns.size === 0);
+      assert.ok(h.events.some((event) => event.turnId === 'foreground' && event.type === 'turn.done'));
+      assert.deepEqual(h.events.filter((event) => [turnId, overflowId].includes(event.turnId)), []);
+      assert.ok(h.requests.some((request) => request.body?.turnId === turnId && request.body.role === 'assistant'));
+    });
+  }
+
   test(`${adapterType}: distinct participants run concurrently and sync/shutdown preserve room identity`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'host');
