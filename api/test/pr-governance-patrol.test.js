@@ -272,7 +272,13 @@ test('authenticated heartbeat isolates a cancelled PR patrol and throttles each 
   setEnv(t, { HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }) });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: BASE_TIME });
   t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {});
-  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  const cadenceStarted = Promise.withResolvers();
+  const releaseCadence = Promise.withResolvers();
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async ({ triggerHostId }) => {
+    if (triggerHostId !== 'shared') return;
+    cadenceStarted.resolve();
+    await releaseCadence.promise;
+  });
   t.mock.method(console, 'error', () => {});
   let factoryAttempts = 0;
   const factoryTick = t.mock.method(factoryMonitor, 'runFactoryMetamonitorTick', async ({ nowMs }) => {
@@ -295,6 +301,13 @@ test('authenticated heartbeat isolates a cancelled PR patrol and throttles each 
   assert.equal((await heartbeat('shared', 'invalid')).status, 401);
   assert.equal(prTick.mock.callCount(), 0);
   const first = heartbeat('shared', 'heartbeat-token');
+  await cadenceStarted.promise;
+  const overlapping = heartbeat('shared', 'heartbeat-token');
+  await new Promise(setImmediate);
+  const patrolsDuringCadence = [prTick.mock.callCount(), factoryTick.mock.callCount()];
+  releaseCadence.resolve();
+  assert.deepEqual(patrolsDuringCadence, [0, 0], 'patrols must not compete with in-flight cadence');
+  assert.equal((await overlapping).status, 200);
   await new Promise(setImmediate);
   assert.equal(factoryTick.mock.callCount(), 1);
   assert.equal((await heartbeat('other', 'other-token')).status, 200);

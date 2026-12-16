@@ -533,6 +533,29 @@ test('dependencies follow explicit, reverse, pivot and bound PR lineage to the a
   assert.equal((await evaluateWorkOrderDependencies(queue, { roomOrders: [...roomOrders].reverse() })).state, 'ready');
 });
 
+test('external merge evidence cannot satisfy a verified dependency through a same-PR alias', async () => {
+  const prNumber = 54;
+  const external = lineageOrder('external', {
+    verificationStatus: 'merged_externally', mergeState: { status: 'merged', prNumber },
+  });
+  const alias = lineageOrder('alias', { status: 'failed', prNumber });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('external')] });
+  let prReads = 0;
+  const evaluate = () => evaluateWorkOrderDependencies(queue, {
+    roomOrders: [external, alias],
+    prReader: () => { prReads++; return { state: 'closed', merged: true }; },
+  });
+
+  assert.equal((await evaluate()).state, 'permanently_blocked');
+  assert.equal(prReads, 0);
+  queue.dependsOn = [lineageRef('external', 'terminal')];
+  assert.equal((await evaluate()).state, 'ready');
+  queue.dependsOn = [lineageRef('external')];
+  alias.status = 'completed';
+  alias.verificationStatus = 'verified';
+  assert.equal((await evaluate()).state, 'ready');
+});
+
 test('pivot and PR sibling discovery do not fall back to a rejected ancestor', async () => {
   for (const by of ['pivot', 'same PR', 'non-triage supersession']) {
     const rejected = lineageOrder('rejected', {
