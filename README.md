@@ -431,6 +431,10 @@ or Actions capabilities are missing or an unapproved tool is present.
 
 ### Super Master work-order delivery evidence
 
+Work-order execution sessions are omitted from the main sidebar. Open the execution
+from its work-order card or a direct session link to read the history and see whether
+execution has ended. To send a follow-up, use the dispatch's source conversation.
+
 For a single-repository feature, Super Master prefers one qualified Copilot
 executor. A direct request defaults to one unified delivery per source message
 and repository. Use `append_task` on the original order for corrections and

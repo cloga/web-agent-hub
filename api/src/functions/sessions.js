@@ -1170,7 +1170,7 @@ async function handleUpdateSession(request) {
   };
 }
 
-async function handleListMessages(request) {
+async function handleListMessages(request, context) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
@@ -1285,12 +1285,30 @@ async function handleListMessages(request) {
     }
     responseSession = { ...responseSession, ...computeRoomBusyMeta(responseSession, completedTurnIds, hostMap) };
   }
+  let workOrderExecutionState;
+  if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster
+    && session.workOrderId && session.workOrderRoomId) {
+    try {
+      const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId, { readOnly: true });
+      if (order) {
+        const node = order.nodes?.[session.hostId];
+        const active = !isStoppedWorkOrder(order) && (
+          (node?.execSessionId === sessionId && node.status === WORK_ORDER_NODE_STATUSES.RUNNING)
+          || (order.appends || []).some((append) => isActiveAppend(append) && appendTarget(order, append).sessionId === sessionId)
+        );
+        workOrderExecutionState = active ? 'active' : 'ended';
+      }
+    } catch (error) {
+      context?.error('Could not read the work-order execution status.', error.name);
+    }
+  }
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       session: { ...responseSession, ...require('../lib/sessionQueue').queueSnapshot(responseSession) },
       ...(page || {}), messages, syncRequested, liveSyncRequested,
+      ...(workOrderExecutionState ? { workOrderExecutionState } : {}),
     },
   };
 }

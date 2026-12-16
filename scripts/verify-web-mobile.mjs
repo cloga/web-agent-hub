@@ -339,6 +339,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
   const uploadGate = new Promise((resolve) => { releaseUploads = resolve; });
   const context = vm.createContext({
     File,
+    els: { promptInput: { disabled: false } },
     state: { pendingAttachments: [] },
     renderPendingAttachments() {},
     alert(message) { assert.fail(message); },
