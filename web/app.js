@@ -14434,6 +14434,7 @@
       const awaitingReply = Boolean(state.streamingTurnId)
         || countLiveRoomStreams(state.activeSessionId) > 0
         || isRoomSessionBusyOnServer(activeSess)
+        || (isWorkOrderExecutionSession(activeSess) && state.workOrderExecutionState === 'active')
         || Date.now() < state.pendingReplyPollUntil;
       // In polling mode (!wsConnected), still refresh the active session every 5s even when idle
       // so messages persisted slightly late or from other devices never stay blank.
@@ -16337,7 +16338,6 @@
     }
     if (isWorkOrderExecutionSession(active) && data.workOrderExecutionState) {
       state.workOrderExecutionState = data.workOrderExecutionState;
-      if (state.workOrderExecutionState === 'active') startFallbackPolling();
     }
     renderReadonlyWatchBanner();
     if (state.messages.length > 0 || !data.syncRequested) {
