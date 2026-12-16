@@ -8,6 +8,9 @@ const CATEGORIES = [
 ];
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;
+const LIVE_PROBE_FAILURE_CODE = 'LIVE_PROBE_FAILED';
+const isLiveProbeFailure = (record) => record.category === 'silent_degradation'
+  && record.source === 'live_e2e' && record.message === LIVE_PROBE_FAILURE_CODE;
 const UNIFIED_PREMERGE_MIN_VERSIONS = Object.freeze({
   dsh: '0.2.83',
   'copilot-cli': '0.2.84',
@@ -33,7 +36,7 @@ function normalizeAnomaly(input, now = Date.now()) {
     input.category, source, input.signalKey || message.replace(/\b\d+\b/g, '#'),
   ])).digest('hex').slice(0, 24);
   const scope = String(input.memberId || '');
-  const hour = Math.floor(now / 3600000);
+  const hour = isLiveProbeFailure(input) ? 'release' : Math.floor(now / 3600000);
   const anomalyId = crypto.createHash('sha256').update(`${scope}:${input.hostId || ''}:${input.sessionId || ''}:${fingerprint}:${hour}`).digest('hex');
   return {
     anomalyId, fingerprint, category: input.category,
@@ -206,6 +209,6 @@ async function recordHostGhPushContradiction(store, host) {
 
 module.exports = {
   CATEGORIES, ISSUE_PATROL_CATEGORY, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
-  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder,
+  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder, LIVE_PROBE_FAILURE_CODE, isLiveProbeFailure,
   recordUnifiedPremergeDegradation, recordHostGhPushContradiction,
 };

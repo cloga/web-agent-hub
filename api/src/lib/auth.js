@@ -454,6 +454,7 @@ function isSecureRequest(request) {
 
 module.exports = {
   COOKIE_NAME,
+  getHeader,
   sha256Hex,
   verifySecret,
   loadMembers,

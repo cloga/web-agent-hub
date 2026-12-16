@@ -1199,7 +1199,7 @@ class MemoryStore {
     this.anomalies ||= new Map();
     const record = anomalyInbox.normalizeAnomaly(input, now);
     const old = this.anomalies.get(record.anomalyId);
-    if (old && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return structuredClone(old);
+    if (old && (record.category === anomalyInbox.ISSUE_PATROL_CATEGORY || anomalyInbox.isLiveProbeFailure(record))) return structuredClone(old);
     if (old) { record.occurrences += old.occurrences; record.firstSeenAt = old.firstSeenAt; }
     this.anomalies.set(record.anomalyId, record);
     const sorted = [...this.anomalies.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
@@ -1715,6 +1715,18 @@ class MemoryStore {
       revision,
       load: () => Promise.all(roomIds.map((id) => this.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))),
     };
+  }
+
+  async listLiveE2eWorkOrderPage(after, limit, signal) {
+    const orders = [];
+    for (const roomId of [...this.workOrders.keys()].sort()) {
+      if (after && roomId < after.roomId) continue;
+      signal?.throwIfAborted();
+      orders.push(...sweepMemoryPage([...this.workOrders.get(roomId).values()], 'workOrderId',
+        after?.roomId === roomId ? after.workOrderId : '', limit - orders.length));
+      if (orders.length === limit) break;
+    }
+    return structuredClone(orders);
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {
@@ -2748,7 +2760,7 @@ class AzureStorageStore {
       try { old = await this.sessionsTable.getEntity('anomaly', record.anomalyId); }
       catch (error) { if (error.statusCode !== 404) throw error; }
       const previous = old ? JSON.parse(old.payloadJson) : null;
-      if (previous && record.category === anomalyInbox.ISSUE_PATROL_CATEGORY) return previous;
+      if (previous && (record.category === anomalyInbox.ISSUE_PATROL_CATEGORY || anomalyInbox.isLiveProbeFailure(record))) return previous;
       const next = { ...record, occurrences: (previous?.occurrences || 0) + 1, firstSeenAt: previous?.firstSeenAt || record.firstSeenAt };
       const entity = { partitionKey: 'anomaly', rowKey: record.anomalyId, payloadJson: JSON.stringify(next) };
       try {
@@ -3884,6 +3896,26 @@ class AzureStorageStore {
         return entries.every(Boolean) ? entries.map(({ records }) => Array.from(records.values(), ([, order]) => order)) : null;
       },
     };
+  }
+
+  async listLiveE2eWorkOrderPage(after, limit, signal) {
+    await this._ensureInit();
+    const rows = [];
+    const collect = async (filter, afterId) => {
+      for await (const row of sweepTableRows(this.sessionsTable, filter, afterId, limit - rows.length, signal)) {
+        rows.push(row);
+        if (rows.length === limit) break;
+      }
+    };
+    const partition = after && `wo_${escapeOdata(after.roomId)}`;
+    if (partition) await collect(`PartitionKey eq '${partition}'`, after.workOrderId);
+    if (rows.length < limit) {
+      // Include existing orders written before the live E2E API was deployed.
+      const lower = partition ? `PartitionKey gt '${partition}'` : "PartitionKey ge 'wo_'";
+      await collect(`${lower} and PartitionKey lt 'wo\`' and RowKey ge '-'`, '');
+    }
+    return mapWithConcurrency(rows, WORK_ORDER_BLOB_READ_CONCURRENCY,
+      (row) => this._readWorkOrderPayload(row, { projection: 'summary' }));
   }
 
   async getWorkOrderIssueLink(repo, roomId, workOrderId) {

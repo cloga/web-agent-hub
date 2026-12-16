@@ -25,6 +25,19 @@ Check out the engine at an approved tag resolved to an immutable SHA, or use the
 
 Set all three `HUB_DEPLOY_*` GitHub repository variables before merging a change that triggers the instance deployment. Copy the current production origins; do not use placeholder values. The preflight in [`deploy-swa.yml`](../.github/workflows/deploy-swa.yml) stops before upload if a variable is missing, an allowlist is empty, a value is invalid, or a referenced local CSS/JS file is missing. Run `node scripts/configure-swa-deployment.mjs` in a fresh deployment checkout *before* upload; the generated `web/staticwebapp.config.json` and the `?v=` stamps in `web/index.html` are deploy output, not source. `--out <config>` leaves source HTML untouched; add `--html-out <staged-index>` to stamp a separate upload directory, as the bootstrap script does. After upload, run `node scripts/verify-post-deploy-ux.mjs --url "$HUB_DEPLOY_URL"` plus a real owner sign-in and existing passkey check. `/api/health` is a configuration check, not a live check of storage credentials.
 
+### Live E2E writeback
+
+The production health response publishes `deployedCommit` from the API release stamp. After upload and after Hub has confirmed deployment on the work-order ledger, run:
+
+```sh
+node scripts/verify-post-deploy-ux.mjs --url "$HUB_DEPLOY_URL" --deployed-commit "$RELEASE_SHA" --json-out ux-report.json
+node scripts/run-live-e2e-probes.mjs --origin "$HUB_DEPLOY_URL" --deployed-commit "$RELEASE_SHA" --web-probe-report ux-report.json
+```
+
+Set `HUB_DEPLOY_PROBE_TOKEN` in the runner to match the optional SWA API setting `DEPLOY_PROBE_TOKEN`, or use a signed owner session in `HUB_OWNER_TOKEN` (the `hub_session` value, not a GitHub token). Never log or put either credential on a command line. The scoped deploy token cannot start turns; it can only send a dry-run challenge to the target host of a matching pending protocol order. `--dry-run` prints the plan without dispatching challenges or writing results. A failed UX probe that produces a JSON report still needs writeback; keep its nonzero exit status visible.
+
+`GET /api/live-e2e/pending` takes the exact confirmed deployment SHA (which may cover earlier merges), and pages with `nextCursor`, even on an empty page. `POST /api/live-e2e/report` accepts one report or up to 25 distinct `results` per batch; check each result's `status`. A protocol pass needs `probeRunId` from a matching host-authenticated dry-run receipt. `canary_observation` is settled from the Hub's own SHA-bound observation, not by the CLI. An empty plan means no matching ledger entries were ready, not that any probe passed. The private deployment workflow's invocation and ledger-readiness retry are separate integration work.
+
 For the in-place private `main` transition, provision the three GitHub Actions variables from the current deployment and confirm the SWA auth/origin settings above before merging. Before any later visibility change, move deployment variables and the deployment secret into the private deploy repository and remove its self-hosted runner access from the engine repository. Never rely on a condition in an engine workflow to secure a runner from a new workflow authored in a PR.
 
 The in-place workflow requires a reachable DSH release manifest at the configured production origin. It carries forward the checksum-verified bundle and shell tarballs byte for byte only when the local version, `minShellVersion`, and `bundle.bin` SHA-256 match; the manifest then records the checkout that reproduced that bundle. A mismatch builds new assets, except a version downgrade or corrupted assets during reuse stops the workflow before upload. Use the generic provisioning steps below for a first deployment with no prior assets.

@@ -1,5 +1,6 @@
 'use strict';
 
+const { projectConfirmedLiveRelease } = require('../lib/liveE2e');
 const crypto = require('node:crypto');
 const { app } = require('@azure/functions');
 const {
@@ -494,6 +495,7 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     verificationReworkPending: wo.verificationReworkPending === true,
     acceptanceCriteria: wo.acceptanceCriteria || [],
     releaseStatus: normalizeReleaseStatus(wo),
+    liveRelease: projectConfirmedLiveRelease(wo.releaseStatus),
   };
 }
 
@@ -650,6 +652,7 @@ const sameIssueSource = (source, link) => source?.repo === link.issue.repo
 function ledgerIssueOrder({ order, session }, link) {
   return {
     roomId: session.sessionId, workOrderId: order.workOrderId, ownerKind: session.kind === 'room' ? 'room' : 'super_master',
+    liveRelease: projectConfirmedLiveRelease(order.releaseStatus),
     title: order.title || order.workOrderId, roomTitle: session.title || '', prNumbers: link?.prNumbers || [],
     execution: { status: order.status || 'unknown', source: 'work_order', observedAt: order.updatedAt || '' },
     acceptance: {

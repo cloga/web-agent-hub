@@ -26,6 +26,24 @@
     ['hostUpdated', '宿主更新', { confirmed: '已更新', not_applicable: '无需更新', pending: '待更新', unconfirmed: '未确认' }],
   ];
   const VALID_RELEASE_STATUSES = new Set(['confirmed', 'not_applicable', 'pending', 'unconfirmed']);
+  const LIVE_RELEASE_LABELS = {
+    merged: '已合并', deployed: '已部署 · 待线上实测', live_verified: '线上实测通过', live_failed: '线上实测失败 · 待排查',
+  };
+
+  function liveReleaseLabel(release) {
+    if (!release || !Object.hasOwn(LIVE_RELEASE_LABELS, release.stage)) return '';
+    return release.stage === 'deployed' && release.probeTrack === 'exempt'
+      ? '已部署 · 免线上实测' : LIVE_RELEASE_LABELS[release.stage];
+  }
+
+  function liveReleaseLines(live) {
+    return [
+      live.deployedCommit && `部署 Commit：${live.deployedCommit}`,
+      live.probeTrack && `探针轨道：${live.probeTrack}`,
+      live.checkedAt && `检查时间：${live.checkedAt}`,
+      live.probeEvidence,
+    ].filter(Boolean);
+  }
 
   function releaseStagesFor(order) {
     const source = (order && (order.releaseStatus || order.releaseEvidence || order.deliveryEvidence)) || {};
@@ -268,8 +286,11 @@
       const next = merged.status === 'pending' ? '发布环节待合并。'
         : deployed.status === 'pending' ? '发布环节待部署。'
           : deployed.status === 'unconfirmed' ? '如需确认是否上线，请看部署记录。'
-            : host.status === 'pending' ? '发布环节仍待宿主更新。' : '验收环节无需操作。';
-      return ['验收通过。', '通过记录只确认验收，不替代合并、部署或宿主更新证据。', next];
+            : order.liveRelease?.stage === 'live_failed' ? '请核对失败探针和部署提交；分诊不代表已修复。'
+              : order.liveRelease?.stage === 'deployed' && order.liveRelease.probeTrack && order.liveRelease.probeTrack !== 'exempt'
+                ? '等待对应部署提交的线上探针。'
+                : host.status === 'pending' ? '发布环节仍待宿主更新。' : '验收环节无需操作。';
+      return ['验收通过。', '通过记录只确认验收，不替代合并、部署、线上实测或宿主更新证据。', next];
     }
     if (order.verificationStatus === 'rejected') {
       return ['暂未通过验收，不等于功能失败。', reviewReason || (evidence
@@ -584,6 +605,10 @@
         }
         parent.append(row);
       }
+      const live = order.liveRelease;
+      if (liveReleaseLabel(live) && (live.deployedCommit || live.probeTrack)) {
+        this.rawSection(parent, '线上实测记录', liveReleaseLines(live).join('\n'));
+      }
 
       // The service appends verdicts in order. The rejection counter is not a round number.
       const history = (Array.isArray(order.verificationHistory) ? order.verificationHistory : []).filter(Boolean).reverse();
@@ -699,6 +724,15 @@
         `节点：${order.targetDisplayName || order.targetHostId || '—'}`,
         this.elapsed(order),
       ].filter(Boolean).join(' · ')));
+      const live = order.liveRelease;
+      const releaseLabel = liveReleaseLabel(live);
+      if (releaseLabel) {
+        const status = live.stage === 'live_failed' ? 'is-err' : live.stage === 'live_verified' ? 'is-ok' : '';
+        const shortSha = live.deployedCommit && ` · ${live.deployedCommit.slice(0, 12)}`;
+        const badge = element('span', `sm-ledger-pill ${status}`, `${releaseLabel}${shortSha || ''}`);
+        badge.dataset.liveReleaseStage = live.stage;
+        card.append(badge);
+      }
       if (triaging) {
         const triageText = excerpt(order.triageReason) || excerpt(order.verificationEvidence) || excerpt(order.summary);
         card.append(element(
@@ -1001,4 +1035,5 @@
   root.DecisionInboxCounts = countsFor;
   root.DecisionInboxBrief = briefFor;
   root.DecisionInboxReleaseStages = releaseStagesFor;
+  root.DecisionInboxLiveRelease = { label: liveReleaseLabel, lines: liveReleaseLines };
 })(globalThis);

@@ -3,6 +3,7 @@ const { randomUUID, randomBytes } = require('node:crypto');
 const { authenticateHostRequestAsync, authenticateMemberRequest, sha256Hex } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sanitizeId } = require('./protocol');
 const { getStore } = require('./store');
+const { isDeployProbeRequest, pendingProtocolOrder, validId } = require('./liveE2eReport');
 const transport = require('./webPubSub');
 
 const TTL_MS = 60_000;
@@ -18,12 +19,20 @@ function publicResult(value, time) {
 }
 
 async function startProbe(req, { store, env = process.env, sendToUser = transport.sendToUser, now = Date.now } = {}) {
-  if (!owner(req, env)) return error(403, 'Owner required.');
+  const deployProbe = isDeployProbeRequest(req, env);
+  if (!deployProbe && !owner(req, env)) return error(403, 'Owner or deploy probe authentication required.');
   const hostId = req.params.hostId;
   const body = await req.json().catch(() => null);
   if (!validHost(hostId) || body?.dryRun !== true || typeof body.targetDeploymentCommit !== 'string'
     || !/^[0-9a-f]{40}$/.test(body.targetDeploymentCommit)) return error(400, 'Expected dryRun:true and a full targetDeploymentCommit.');
   store ||= getStore(env);
+  if (deployProbe) {
+    const { roomId, workOrderId, targetDeploymentCommit } = body;
+    if (!validId(roomId) || !validId(workOrderId)
+      || !pendingProtocolOrder(await store.getWorkOrder(roomId, workOrderId), targetDeploymentCommit, hostId)) {
+      return error(409, 'Deploy probes must target a pending protocol work order for this host and commit.');
+    }
+  }
   const host = await store.getHost(hostId);
   if (!['copilot-cli', 'dsh'].includes(host?.adapterType)) return error(404, 'Unknown or unsupported host.');
   const previous = await store.getProtocolProbe(hostId);
@@ -33,7 +42,8 @@ async function startProbe(req, { store, env = process.env, sendToUser = transpor
   const challenge = { runId: randomUUID(), track: 'protocol_live', dryRun: true, targetDeploymentCommit: body.targetDeploymentCommit,
     expiresAt: new Date(time + TTL_MS).toISOString() };
   const value = { ...challenge, hostId, adapterType: host.adapterType, deploymentCommitIndependentlyObserved: false,
-    startedAt: new Date(time).toISOString(), status: 'pending', nonceHash: sha256Hex(nonce) };
+    startedAt: new Date(time).toISOString(), status: 'pending', nonceHash: sha256Hex(nonce),
+    ...(deployProbe ? { deployProbe: true } : {}) };
   if (!await store.saveProtocolProbe(hostId, previous?.etag, value)) return error(409, 'Concurrent probe.');
   const envelope = buildEnvelope(EVENT_TYPES.HOST_PROTOCOL_PROBE, { ...challenge, nonce }, { hostId });
   let sent;
@@ -50,10 +60,13 @@ async function startProbe(req, { store, env = process.env, sendToUser = transpor
 }
 
 async function readProbe(req, { store, env = process.env, now = Date.now } = {}) {
-  if (!owner(req, env)) return error(403, 'Owner required.');
+  const deployProbe = isDeployProbeRequest(req, env);
+  if (!deployProbe && !owner(req, env)) return error(403, 'Owner or deploy probe authentication required.');
   if (!validHost(req.params.hostId)) return error(400, 'Invalid host.');
   const slot = await (store || getStore(env)).getProtocolProbe(req.params.hostId);
-  if (!slot || slot.value.runId !== req.params.runId) return error(404, 'Probe not found.');
+  if (!slot || slot.value.runId !== req.params.runId || (deployProbe && slot.value.deployProbe !== true)) {
+    return error(404, 'Probe not found.');
+  }
   return reply(200, publicResult(slot.value, now()));
 }
 

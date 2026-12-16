@@ -17,9 +17,12 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           const repo = 'fixture/project';
           const issue = { key: `${repo}#98`, state: 'closed', url: `https://github.com/${repo}/issues/98`,
             priority: { status: 'P1', source: 'github_issue_labels' } };
+          const deployedCommit = 'a'.repeat(40);
+          const liveRelease = { stage: 'live_failed', deployedCommit, probeTrack: 'api_live',
+            checkedAt: '2026-12-16T00:00:00.000Z', probeEvidence: 'HTTP 503 from API smoke probe.' };
           const workOrders = [
             { roomId: 'sm', workOrderId: 'order-a', title: 'Synthetic setup', ownerKind: 'super_master', status: 'completed',
-              bucket: 'completed_digest', execution: { status: 'completed' }, acceptance: { status: 'verified' }, prNumbers: [11] },
+              bucket: 'completed_digest', execution: { status: 'completed' }, acceptance: { status: 'verified' }, prNumbers: [11], liveRelease },
             { roomId: 'team', workOrderId: 'order-b', title: 'Synthetic fix', ownerKind: 'room', status: 'blocked',
               bucket: 'needs_decision', execution: { status: 'blocked' }, acceptance: { status: 'unknown' }, prNumbers: [12] },
           ];
@@ -63,8 +66,14 @@ test('Issue ledger links an order, finds two sources and shows independent evide
           await page.goto(site.url);
           await openLedger();
           await page.locator('#inbox-tab-completed_digest').getByText('1', { exact: true }).click({ timeout: 5000 });
-          await page.locator('[data-ledger-wo-id="order-a"]').getByRole('button', { name: 'GitHub Issue' }).click({ timeout: 4000 });
+          const card = page.locator('[data-ledger-wo-id="order-a"]');
+          await card.locator('[data-live-release-stage="live_failed"]').filter({ hasText: '线上实测失败' }).waitFor();
+          await card.getByRole('button', { name: 'GitHub Issue' }).click({ timeout: 4000 });
           const panel = page.locator('#sm-ledger-issue-panel');
+          for (const evidence of [deployedCommit, liveRelease.probeTrack, liveRelease.probeEvidence]) {
+            await panel.getByText(evidence, { exact: false }).waitFor();
+          }
+          assert.ok(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth));
           await panel.getByLabel('Issue 编号').fill('Fixture/Project#00098');
           await panel.getByLabel('关联 PR（可选）').fill('11');
           await panel.getByRole('button', { name: '保存关联' }).click();
