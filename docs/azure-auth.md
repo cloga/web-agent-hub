@@ -87,6 +87,10 @@ Errors are fixed codes, never raw CLI output. Summaries contain at most 16 profi
 and 10 subscriptions per profile. No tokens or credential files are uploaded.
 
 Owner repository mappings attach `azureContext` to session/work-order dispatch.
+Work-order retries and continuations (including automatic reassignment and queued
+continuations) retain the original Owner's frozen profile, subscription and tenant,
+or its unbound state, instead of resolving newer settings. A continuation can still
+specify a new selection through the existing Owner-only override.
 Hosts revalidate bound turn context against the authenticated durable turn before
 execution. Copilot ACP, CLI and SDK children and DSH Desktop's local `bash`/`pwsh`
 tool children receive `AZURE_CONFIG_DIR`, broker disabled, and the v2 login selector

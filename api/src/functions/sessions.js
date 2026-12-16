@@ -174,7 +174,7 @@ const {
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('../lib/sessionFavorites');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
-const { contextForSession } = require('../lib/azureRouting');
+const { contextForSession, frozenWorkOrderAzureContext, ownsWorkOrderAzure } = require('../lib/azureRouting');
 const { parseAzureOverride } = require('../lib/azureAuth');
 const { prepareHostEnvelope } = require('../lib/authRouting');
 const { createRoomBatchReconciler, roomSummaryTurnId } = require('../lib/roomBatchReconciler');
@@ -4980,8 +4980,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   const azure = azureOverrideInput(member, body || {});
   if (azure.error) return azure.error;
-  const workOrderAzure = Object.hasOwn(azure.fields, 'azureProfileId') ? azure.fields
-    : member.role === ROLES.OWNER ? parseAzureOverride(session) : {};
+  const hasAzureOverride = Object.hasOwn(azure.fields, 'azureProfileId');
 
   const prompt = String(body.prompt || '').trim().slice(0, automaticActor ? 24000 : 6000);
   if (!prompt) {
@@ -5058,6 +5057,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const effectiveProjectRepo = bodyProjectRepo || session.projectRepo || null;
   let continuationRoot = null;
   let continuationSource = null;
+  let frozenAzureContext;
   if (restartContinuation && !sameOrder(continuationOf, restartContinuation.source)) return continuationRevokedResponse(true);
   if (leadContinuation && !continuationOf) return continuationRevokedResponse(false);
   if (continuationOf) {
@@ -5079,7 +5079,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       console.warn('[super-master] Continuation lineage unavailable', error.message);
       return { status: 409, jsonBody: { code: 'CONTINUATION_LINEAGE_UNAVAILABLE', error: 'Cannot verify the original pivot budget. Restore the source record before continuing.' } };
     }
+    if (!hasAzureOverride) {
+      try {
+        // All continuation callers supply a source reference, not a trusted copy of its credential selection.
+        frozenAzureContext = frozenWorkOrderAzureContext(continuationSource, targetHostIds[0]);
+      } catch (error) {
+        if (error.code !== 'invalid_azure_config') throw error;
+        return { status: 409, jsonBody: { code: error.code, error: 'The source work order has an invalid Azure selection.' } };
+      }
+      if (frozenAzureContext && (session.memberId !== member.memberId || !ownsWorkOrderAzure(member, sourceSession, continuationSource))) {
+        return continuationFailure('forbidden');
+      }
+    }
   }
+  const workOrderAzure = !hasAzureOverride && frozenAzureContext === undefined && member.role === ROLES.OWNER
+    ? parseAzureOverride(session) : azure.fields;
 
   const rawMode = String(body.executionMode || resolveDefaultExecutionMode()).toLowerCase();
   let executionMode = EXECUTION_MODES.includes(rawMode) ? rawMode : resolveDefaultExecutionMode();
@@ -5248,7 +5262,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
-    azureOverride: workOrderAzure.azureProfileId ? workOrderAzure : null,
+    azureOverride: frozenAzureContext || (workOrderAzure.azureProfileId ? workOrderAzure : null),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
       && (!sourceTurnId || sourceTurnId === actor.sourceMessage.turnId) ? actor.sourceMessage.turnId : '',
   };
@@ -5435,6 +5449,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         dependencyState: initialDependencyState,
         queuedDispatchSpec: {
           ...workOrderAzure,
+          ...(frozenAzureContext !== undefined ? { azureContext: frozenAzureContext } : {}),
           targetHostId: targetHostIds[0],
           ...(candidateHostIds ? { candidateHostIds } : {}),
           projectRepo: effectiveProjectRepo || null,
@@ -5786,7 +5801,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       workspacePath: wsCheck.workspacePath,
       matchedGit: wsCheck.matchedGit,
     };
-    const azureContext = await contextForSession(store, {
+    const azureContext = frozenAzureContext !== undefined ? frozenAzureContext : await contextForSession(store, {
       ...workOrderAzure,
       memberId: member.memberId, hostId: hid,
       workspaceId: nodeSnap.workspaceId, workspacePath: nodeSnap.workspacePath,
@@ -6775,6 +6790,19 @@ async function handleRetryWorkOrder(request) {
   }
 
   const snap = existing.configSnapshot || {};
+  const azureContexts = new Map();
+  for (const hid of retryHostIds) {
+    try {
+      const context = frozenWorkOrderAzureContext(existing, hid);
+      if (context && !ownsWorkOrderAzure(member, session, existing)) {
+        return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Only the Azure selection owner can retry this work order.' } };
+      }
+      azureContexts.set(hid, context);
+    } catch (error) {
+      if (error.code !== 'invalid_azure_config') throw error;
+      return { status: 409, jsonBody: { code: error.code, error: 'The source work order has an invalid Azure selection.' } };
+    }
+  }
   const executionMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const frozenProjectRepo = snap.projectRepo || null;
   const nowMs = Date.now();
@@ -6873,8 +6901,9 @@ async function handleRetryWorkOrder(request) {
 
     let execSessionId = (existing.nodes && existing.nodes[hid] && existing.nodes[hid].execSessionId) || '';
     if (!execSessionId) {
+      const azureContext = azureContexts.get(hid);
       const execSession = await store.createSession({
-        ...(effectiveSnap.azureContext ? { azureContext: effectiveSnap.azureContext } : {}),
+        ...(azureContext ? { azureContext } : {}),
         memberId: member.memberId,
         hostId: hid,
         title: `[派单] ${existing.title || '派单任务'}`.slice(0, 80),
@@ -7861,7 +7890,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
       && Array.isArray(chosen.host.models) && chosen.host.models.includes(spec.modelOverride));
 
-    const azureContext = await contextForSession(store, {
+    const frozenAzureContext = Object.hasOwn(spec, 'azureContext') ? frozenWorkOrderAzureContext(wo, chosenHostId) : undefined;
+    if (frozenAzureContext && !ownsWorkOrderAzure(member, roomSession, wo)) {
+      return { changed: false, state: 'continuation_azure_forbidden' };
+    }
+    const azureContext = frozenAzureContext !== undefined ? frozenAzureContext : await contextForSession(store, {
       azureProfileId: spec.azureProfileId, azureSubscriptionId: spec.azureSubscriptionId,
       memberId: member.memberId, hostId: chosenHostId, workspaceId: wsId, workspacePath: wsPath,
       projectRepo: targetRepo, sourceSessionId: roomId,

@@ -2,7 +2,7 @@
 
 const { findMemberById } = require('./auth');
 const { EVENT_TYPES } = require('./protocol');
-const { isValidProfileId, normalizeRepo, resolveAzureBindingForRepo, uuid } = require('./azureAuth');
+const { isValidProfileId, normalizeRepo, parseAzureOverride, resolveAzureBindingForRepo, uuid } = require('./azureAuth');
 const preparedEnvelopes = new WeakSet();
 
 function cleanContext(raw) {
@@ -13,6 +13,36 @@ function cleanContext(raw) {
     ...(uuid(raw.tenantId) ? { tenantId: uuid(raw.tenantId) } : {}),
   };
 }
+function parseFrozenAzureContext(raw) {
+  if (raw === null) return null;
+  const context = cleanContext(raw);
+  if (!context || (raw.subscriptionId != null && !context.subscriptionId) || (raw.tenantId != null && !context.tenantId)) {
+    throw Object.assign(new Error('The stored work-order Azure selection is invalid.'), { code: 'invalid_azure_config' });
+  }
+  return context;
+}
+
+function frozenWorkOrderAzureContext(order, hostId) {
+  const nodes = order.configSnapshot?.nodes || {};
+  const targets = order.targetHostIds || Object.keys(nodes);
+  const node = nodes[hostId] || (targets.length === 1 ? nodes[targets[0]] : null);
+  if (node?.azureContext !== undefined) return parseFrozenAzureContext(node.azureContext);
+  const spec = order.queuedDispatchSpec;
+  if (spec?.azureContext !== undefined) return parseFrozenAzureContext(spec.azureContext);
+  for (const fields of [spec, order.configSnapshot, order]) {
+    if (!fields) continue;
+    const { azureProfileId, azureSubscriptionId } = parseAzureOverride(fields);
+    if (azureProfileId) return cleanContext({ profileId: azureProfileId, subscriptionId: azureSubscriptionId });
+  }
+  // An execution snapshot without a profile froze an unbound route. Unrouted legacy orders have no snapshot.
+  return node ? null : undefined;
+}
+
+function ownsWorkOrderAzure(member, room, order) {
+  return member.role === 'owner' && room?.memberId === member.memberId
+    && (!Object.hasOwn(order, 'createdBy') || order.createdBy?.memberId === member.memberId);
+}
+
 async function contextForSession(store, session, hostId, payload = {}, visited = new Set()) {
   const member = findMemberById(session && session.memberId);
   if (!member || member.role !== 'owner') return null;
@@ -110,5 +140,5 @@ async function authorizeStoredAzureEnvelope(store, envelope) {
 
 module.exports = {
   cleanContext, contextForSession, initializeSessionAzureContext, prepareAzureEnvelope,
-  authorizeStoredAzureEnvelope,
+  authorizeStoredAzureEnvelope, frozenWorkOrderAzureContext, ownsWorkOrderAzure,
 };

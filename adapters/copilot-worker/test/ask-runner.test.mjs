@@ -288,6 +288,27 @@ test('ask scopes MCP loading, fails closed, and rekeys when the definition chang
   await assert.rejects(ask({ requiredMcp: 'workiq' }), /one enabled server/);
 });
 
+test('persistent MCP scope isolates Azure subscriptions within the same profile', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-azure-scope-test-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  const stateRoot = path.join(configDir, 'session-state');
+  const scopes = [];
+  const { ask } = fixture(t, {
+    configDir, sessionStateRoot: stateRoot,
+    onSend: (session) => scopes.push(session.configDirectory),
+  });
+  const azureConfigDir = path.join(configDir, 'azure-profile');
+  const first = '11111111-2222-3333-4444-555555555555';
+  const second = '11111111-2222-3333-4444-666666666666';
+  for (const azureSubscriptionId of [first, second, first]) {
+    await ask({ isSuperMasterAsk: false, disableMcp: true, azureConfigDir, azureSubscriptionId });
+  }
+  assert.equal(scopes.length, 3);
+  assert.equal(path.dirname(scopes[0]), path.join(configDir, 'hub-scoped-sessions'));
+  assert.notEqual(scopes[0], scopes[1]);
+  assert.equal(scopes[0], scopes[2]);
+});
+
 test('ask pool isolates members and GitHub/Azure profile directories and repairs a stale connection', async (t) => {
   const { ask, clients } = fixture(t);
   const githubConfigDir = path.resolve('synthetic-gh-profile');

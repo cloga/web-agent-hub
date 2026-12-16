@@ -519,10 +519,63 @@ test('Azure work-order dispatch and retry freeze resolved profiles on both adapt
     }));
     await store.updateSession(room.sessionId, { azureProfileId: 'changed', azureContext: { profileId: 'changed' } });
     await store.saveAzureConfig('owner', { bindings: { 'example-org/repo': { profileId: 'changed' } } });
-    const retry = await handleRetryWorkOrder(request({}, 'owner', { sessionId: room.sessionId, workOrderId: work.workOrderId }));
+    const retryFor = (memberId) => handleRetryWorkOrder(request({}, memberId, { sessionId: room.sessionId, workOrderId: work.workOrderId }));
+    const members = JSON.parse(process.env.HUB_MEMBERS_JSON);
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([...members, { memberId: 'other-owner', role: 'owner', allowedHosts: ['*'] }]);
+    assert.equal((await retryFor('other-owner')).status, 403, "cannot copy another owner's frozen profile into a replacement execution session");
+    const retry = await retryFor('owner');
     assert.equal(retry.status, 202);
     pending = await store.listPendingTurns('pc');
     for (const item of pending) assert.deepEqual(item.envelope.payload.azureContext, expected);
+  }
+});
+
+test('explicit Azure continuations use only the authorized source snapshot unless the owner supplies an override', async (t) => {
+  for (const [label, bindings, override, expected] of [
+    ['explicit subscription', {}, { azureProfileId: 'staging', azureSubscriptionId: UUID }, { profileId: 'staging', subscriptionId: UUID }],
+    ['repository binding with tenant', { 'example-org/repo': { profileId: 'staging', subscriptionId: UUID, tenantId: UUID } }, {},
+      { profileId: 'staging', subscriptionId: UUID, tenantId: UUID }],
+    ['no binding', {}, {}, undefined],
+    ['intentional replacement override', {}, { azureProfileId: 'staging', azureSubscriptionId: UUID }, { profileId: 'selected' }],
+  ]) {
+    await t.test(label, async () => {
+      const store = setup();
+      await store.saveAgentNode({ agentId: 'pc', adapterType: 'copilot-cli', allowedMembers: ['*'] });
+      await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli',
+        workspaceTree: [{ workspaceId: 'ws', path: 'C:\\repo', git: { repo: 'example-org/repo' } }] });
+      await store.saveAzureConfig('owner', { bindings });
+      const room = await store.createSession({
+        memberId: 'owner', hostId: 'pc', kind: 'room', participants: ['pc'], projectRepo: { repo: 'example-org/repo' },
+      });
+      const create = (fields, memberId) => handleCreateWorkOrder(request({
+        prompt: 'Check deployment', targetHostId: 'pc', executionMode: 'hitl', ...fields,
+      }, memberId, { sessionId: room.sessionId }));
+      const source = await create(override);
+      assert.equal(source.status, 201, JSON.stringify(source.jsonBody));
+      const workOrderId = source.jsonBody.workOrder.workOrderId;
+      const continuationOf = { roomId: room.sessionId, workOrderId };
+      await store.mutateWorkOrder(room.sessionId, workOrderId, (latest) => ({
+        patch: { status: 'failed', nodes: { pc: { ...latest.nodes.pc, status: 'failed' } } },
+      }));
+      await store.updateSession(room.sessionId, { azureProfileId: 'new-session-selection' });
+      await store.saveAzureConfig('owner', { bindings: { 'example-org/repo': { profileId: 'prod' } } });
+      assert.equal((await create({ continuationOf, azureProfileId: '../invalid' })).status, 400);
+      assert.equal((await create({ continuationOf, azureProfileId: 'selected' }, 'family')).status, 403);
+      if (expected) {
+        const members = JSON.parse(process.env.HUB_MEMBERS_JSON);
+        process.env.HUB_MEMBERS_JSON = JSON.stringify([...members, { memberId: 'other-owner', role: 'owner', allowedHosts: ['*'] }]);
+        assert.equal((await create({ continuationOf }, 'other-owner')).status, 403);
+      }
+      const child = await create({ continuationOf, prompt: 'Continue deployment',
+        azureContext: { profileId: 'spoofed' },
+        ...(label === 'intentional replacement override' ? { azureProfileId: 'selected' } : {}),
+      });
+      assert.equal(child.status, 201, JSON.stringify(child.jsonBody));
+      const order = child.jsonBody.workOrder;
+      assert.deepEqual(order.configSnapshot.nodes.pc.azureContext, expected);
+      assert.deepEqual((await store.getSession(order.nodes.pc.execSessionId)).azureContext, expected);
+      assert.deepEqual((await store.getPendingTurn('pc', order.nodes.pc.turnId)).envelope.payload.azureContext, expected);
+    });
   }
 });
 

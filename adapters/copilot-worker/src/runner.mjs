@@ -1960,7 +1960,10 @@ export function createCopilotRunner({
       }));
       if (persistentScope) {
         const scopeIdentity = createHash('sha256')
-          .update(JSON.stringify([mcpScope.key, mcpConfigDir, ctx.member?.memberId, ctx.member?.workspaceKey, ctx.githubConfigDir, ctx.azureConfigDir]))
+          .update(JSON.stringify([
+            mcpScope.key, mcpConfigDir, ctx.member?.memberId, ctx.member?.workspaceKey,
+            ctx.githubConfigDir, ctx.azureConfigDir, ...(ctx.azureSubscriptionId ? [ctx.azureSubscriptionId] : []),
+          ]))
           .digest('hex');
         const configDirectory = path.join(path.dirname(sessionStateRoot), 'hub-scoped-sessions', scopeIdentity);
         fs.mkdirSync(configDirectory, { recursive: true });
