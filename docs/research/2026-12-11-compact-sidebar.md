@@ -30,6 +30,11 @@ CDP commands and parameter names are checked against the running browser's
 - Include long-list scrollbars and idle, streaming (Queue/Steer/Stop),
   read-only watch, and approval layouts; do not lower width gates to hide
   overflow or metadata/action overlap.
+- **2026-12-16:** Check selected and attention backdrops with actual one- and
+  two-button groups in all three themes. Desktop actions and their fade match
+  the row surface; at 360/390px touch and 768px with a mouse the groups are
+  transparent, fit their buttons, and share a centered 42px row with the
+  title. A workspace narrower than 224px retains the padded two-row fallback.
 
 No adapter, protocol, authentication, or host rollout changes.
 
