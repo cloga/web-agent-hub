@@ -150,16 +150,20 @@ test('SDK default does not send a soft wrap-up after 30 minutes of active work',
   assert.deepEqual(run.sends, []);
 });
 
-test('SDK default direct-chat lease survives hours of streaming and a silent in-flight tool', async (t) => {
+test('SDK direct chat survives hours of streaming and silent tooling with the watchdog explicitly off', async (t) => {
   const previous = process.env.COPILOT_TURN_TIMEOUT_MS;
   const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+  const previousToolStall = process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS;
   delete process.env.COPILOT_TURN_TIMEOUT_MS;
   delete process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
+  process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS = '0';
   t.after(() => {
     if (previous === undefined) delete process.env.COPILOT_TURN_TIMEOUT_MS;
     else process.env.COPILOT_TURN_TIMEOUT_MS = previous;
     if (previousMax === undefined) delete process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
     else process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = previousMax;
+    if (previousToolStall === undefined) delete process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS;
+    else process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS = previousToolStall;
   });
   const run = await sdkTurn(t, {
     turnTimeoutMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: undefined, softWrapUpMs: 0,
@@ -740,7 +744,7 @@ test('append_task and verify_task compare canonical workOrderId on receipts', as
   );
 });
 
-test('SDK reads environment budgets and clamps the maximum to the base lease', async (t) => {
+test('SDK honors an explicit environment maximum shorter than the base lease', async (t) => {
   const previousSoft = process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS;
   const previousMax = process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS;
   t.after(() => {
@@ -751,11 +755,14 @@ test('SDK reads environment budgets and clamps the maximum to the base lease', a
   });
   process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS = '0';
   process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS = '50';
-  const run = await sdkTurn(t, { softWrapUpMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: 0 });
-  assert.equal(run.maxWait, 100);
-  await run.tick(80);
+  const run = await sdkTurn(t, { softWrapUpMs: undefined, maxTurnTimeoutMs: undefined, idleTimeoutMs: 0 }, {
+    automatedTurn: true,
+  });
+  assert.equal(run.maxWait, 50);
+  await run.tick(49);
   run.activity('checkpoint');
-  await run.tick(20);
+  assert.equal(run.aborts, 0);
+  await run.tick(1);
   assert.equal((await run.result).error.code, 'TURN_MAX_TIMEOUT');
   assert.equal(run.sends.length, 0);
 });
@@ -772,12 +779,14 @@ test('SDK execution failure retains context without marking timeout', async (t) 
   assert.notEqual(error.timedOut, true);
 });
 
-test('SDK inactive base lease expires instead of extending to the cap', async (t) => {
-  const run = await sdkTurn(t, { idleTimeoutMs: 0 });
+test('SDK reclaims a silent turn at the idle deadline, not at the base lease or hard cap', async (t) => {
+  const run = await sdkTurn(t, { idleTimeoutMs: 150 });
   run.activity('old checkpoint');
   await run.tick(100);
+  assert.equal(run.aborts, 0);
+  await run.tick(50);
   const { error } = await run.result;
-  assert.equal(error.code, 'TURN_MAX_TIMEOUT');
+  assert.equal(error.code, 'TURN_IDLE_TIMEOUT');
   assert.equal(error.partialText, 'old checkpoint');
   assert.equal(run.logs.length, 0);
 });
@@ -821,7 +830,7 @@ test('SDK pre-aborted turn does not send and retains the resumed session ID', as
   assert.equal(unsubscribed, true);
 });
 
-for (const failure of ['idle', 'lease', 'cancel']) {
+for (const failure of ['idle', 'max', 'cancel']) {
   test(`ACP resumed session preserves ${failure} interruption instead of creating a replacement`, async (t) => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
     const child = new EventEmitter();
@@ -844,6 +853,7 @@ for (const failure of ['idle', 'lease', 'cancel']) {
     const controller = new AbortController();
     const runner = createCopilotRunner({
       ...options, engine: 'acp', idleTimeoutMs: failure === 'idle' ? 60 : 0,
+      maxTurnTimeoutMs: failure === 'max' ? 100 : options.maxTurnTimeoutMs,
       spawnImpl: () => child,
     });
     const result = runner.runTurn({
