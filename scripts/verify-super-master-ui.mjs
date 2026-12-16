@@ -359,7 +359,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(input.value.includes('Preserve draft'), 'manual compaction preserves composer draft');
       check(state.queuedTurns[0].sessionId === old.sessionId, 'queue remains attached to the permanent session');
       check(!state.sessions.find((s) => s.sessionId === old.sessionId).archivedAt, 'current history is never archived');
-      check(document.querySelector('.context-compact-divider')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
+      check(document.querySelector('.context-compact-divider .context-compact-text')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
       state.sessions.push({ ...archived, sessionId: 'sm-ui-history' });
       await app.openSuperMasterPolicyModal();
       const history = document.getElementById('sm-history-select');
