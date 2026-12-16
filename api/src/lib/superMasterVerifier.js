@@ -545,7 +545,9 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
   const scopeChanged = !samePrScope(reviewBase, observed.base);
   const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
   const needsApproval = pr && mergeNeedsApproval(workOrder, pr);
-  if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha)) return observed;
+  // A pre-existing BEHIND target needs a drift proof to reuse a recorded PASS for merge, not to record the verdict.
+  if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha
+    || !currentIsolatedPass(workOrder, headSha))) return observed;
   if (pr && (!needsApproval || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
     const driftBaseSha = sameTarget ? reviewBase.mergeBaseSha : reviewBase.sha;
     const [drift, mergeBaseSha] = await Promise.all([

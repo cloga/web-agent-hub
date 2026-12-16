@@ -273,7 +273,8 @@ test('isolated verification dispatches merge as a server frame and the bridge re
       },
     });
     assert.equal(verificationPrecheck.passed, true);
-    return { patch: { ...patch, verificationPrecheck: { ...verificationPrecheck, reviewBase: PR_BASE } } };
+    const reviewBase = { ...PR_BASE, mergeBaseSha: PR_BASE.sha };
+    return { patch: { ...patch, verificationPrecheck: { ...verificationPrecheck, reviewBase } } };
   });
 
   const result = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}` });
