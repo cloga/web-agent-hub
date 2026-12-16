@@ -67,11 +67,12 @@ const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence } = require('./workOrders');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
-const { matchesSerialSource, serialDeliveryParts, serialSource } = require('./workOrderSerialVerification');
+const { matchesSerialSource, serialDeliveryParts, serialSource,
+  hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
-  handbackIncompleteLeadTriage } = require('./leadTriage');
+  handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, HOST_INFRA_RECOVERY } = require('./leadTriage');
 const {
   isEligibleForHostRestartRecovery,
   tryDeterministicHostRestartRecovery,
@@ -317,7 +318,7 @@ function createSuperMasterVerificationHandlers({
             member,
             recoveryLease,
             body: {
-              title: `[重启改派] ${current.title || current.workOrderId}`,
+              title: `[${current.triageHistory?.at(-1)?.recoveryKind === HOST_INFRA_RECOVERY ? '故障改派' : '重启改派'}] ${current.title || current.workOrderId}`,
               prompt,
               targetHostId: targetHost.hostId,
               projectRepo: current.configSnapshot?.projectRepo || current.projectRepo || null,
@@ -506,17 +507,17 @@ function createSuperMasterVerificationHandlers({
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (isExternallyMergedDelivery(workOrder)) return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
+    const baseRetry = hasPendingVerificationBaseRetry(workOrder);
+    if (baseRetry && !isVerificationBaseRetryDue(workOrder, opts.nowMs)) return { workOrder };
     const readonlyReview = isReadonlyReview(workOrder);
     if (hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
         { evidence: workOrder.verificationEvidence || '前置自治恢复预算已用完。' }) };
     }
-    let smSessionId = sanitizeId(workOrder.dispatchedBySuperMasterSessionId || (workOrder.ownerKind === 'super_master' ? roomId : ''));
-    if (!smSessionId || !workOrder || !workOrder.workOrderId) return null;
-
-    let smSession = await store.getSession(smSessionId);
-    if (!smSession || !smSession.isSuperMaster || !smSession.hostId) return null;
+    const smSession = await resolveLeadTriageParent(store, workOrder);
+    if (!smSession) return null;
+    const smSessionId = smSession.sessionId;
     const member = loadMembers().find((m) => m && m.memberId === smSession.memberId);
     if (!member) throw new Error('Super Master verification owner is unavailable.');
     const policy = await loadSuperMasterPolicy(store, member);
@@ -525,11 +526,15 @@ function createSuperMasterVerificationHandlers({
     if (workOrder.triageState === LEAD_TRIAGE && workOrder.verificationStatus === LEAD_TRIAGE) {
       return { workOrder: await wakeTriage(store, workOrder) };
     }
-    if (!readonlyReview && workOrder.verificationStatus === 'pending_verification'
+    if (!baseRetry && !readonlyReview && workOrder.verificationStatus === 'pending_verification'
       && Date.parse(workOrder.verificationSerial?.deadlineAt || '') <= (opts.nowMs ?? Date.now())
       && workOrder.verificationSerial.deliveryKey === serialDeliveryParts(workOrder).join(':')) {
       return { workOrder: await reconcileSerialVerification(store, workOrder,
         workOrder.verificationSerial.sessionId, workOrder.verificationSerial.turnId) };
+    }
+    if (isSingleHostInfraFailure(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
+      return { workOrder: await routeTriage(store, workOrder, 'execution', '执行节点基础设施或授权故障。',
+        (latest) => isSingleHostInfraFailure(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
     if (isWorkOrderTimeout(workOrder)) {
       const ownerSession = await store.getSession(roomId);
@@ -605,8 +610,15 @@ function createSuperMasterVerificationHandlers({
       }
       return { workOrder: updated };
     }
-    if (policy.parallelVerification || deterministic) {
+    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+      if (baseRetry) {
+        const ownerRoom = await store.getSession(roomId);
+        if ((ownerRoom?.kind === 'room' && ownerRoom.archivedAt)
+          || !await canAccessLeadTriage(store, member, smSession, workOrder, nodeMap)) {
+          throw new Error('Verification retry owner or work order scope is no longer authorized.');
+        }
+      }
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
@@ -618,7 +630,12 @@ function createSuperMasterVerificationHandlers({
           ok: true, actorType: 'host', member, hostId: smSession.hostId,
           delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
         }),
-        preparationGuard: routeBlockedToIsolatedVerifier
+        preparationGuard: baseRetry
+          ? (latest, leaseUntil) => (leaseUntil
+            ? latest?.verificationLeaseUntil === leaseUntil && canRetryVerificationBase(latest)
+            : isVerificationBaseRetryDue(latest))
+            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
+          : routeBlockedToIsolatedVerifier
           ? (latest, leaseUntil) => isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
             && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
           : opts.preparationGuard,
@@ -626,15 +643,6 @@ function createSuperMasterVerificationHandlers({
       if (result?.deterministic) return { ...result, workOrder: await routeVerifiedFollowup(store, result.workOrder) };
       return result;
     }
-    const visited = new Set();
-    while (smSession.archivedAt && smSession.nextSessionId) {
-      if (visited.has(smSessionId) || visited.size >= 32) throw new Error('Invalid Super Master verification lineage.');
-      visited.add(smSessionId);
-      smSessionId = smSession.nextSessionId;
-      smSession = await store.getSession(smSessionId);
-      if (!smSession || smSession.memberId !== member.memberId) throw new Error('Super Master successor is unavailable.');
-    }
-
     const [batchAttempt, appendIndex] = serialDeliveryParts(workOrder);
     const deliveryKey = `${batchAttempt}:${appendIndex}`;
     const currentRound = batchAttempt + appendIndex;

@@ -28,6 +28,7 @@ const {
 } = require('./dueWorkOrderSweep');
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
+const { hasPendingVerificationBaseRetry } = require('./workOrderSerialVerification');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
@@ -1061,7 +1062,7 @@ function createRoomBatchReconciler({
           await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
         } else {
           let handledTimeout = false;
-          if (next.dispatchedBySuperMasterSessionId) {
+          if (next.dispatchedBySuperMasterSessionId || (hasPendingVerificationBaseRetry(next) && next.ownerKind === 'super_master')) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
               && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
@@ -1315,6 +1316,10 @@ function createRoomBatchReconciler({
         processedDueIds.add(candidate.workOrderId);
         dueProcessed += 1;
         try {
+          if (meta.reasons.includes('verification_base_retry_due')) {
+            await reconcileOrder(room, candidate);
+            continue;
+          }
           await loadMaps();
           let current = candidate;
           let effectiveMeta = meta;
@@ -1600,7 +1605,7 @@ function createRoomBatchReconciler({
           checkDeadline();
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
-          if (!allDueIds.has(order.workOrderId)) {
+          if (!allDueIds.has(order.workOrderId) && !hasPendingVerificationBaseRetry(order)) {
             if (isPausedByInconclusive(order) || isHandledBySlaRecovery(order)) {
               if (canRecoverRunningAppend(order)) {
                 await reconcileOrder(room, order, { appendOnly: true });

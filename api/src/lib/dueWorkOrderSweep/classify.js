@@ -6,7 +6,7 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../leadTriage');
 const { isMissedHandoffDue } = require('../missedHandoffs');
 const { isActiveAppend } = require('../workOrderAppendLifecycle');
 const { hasPendingMergeReceipt } = require('../workOrderInbox');
-const { serialDeliveryParts } = require('../workOrderSerialVerification');
+const { serialDeliveryParts, hasPendingVerificationBaseRetry, canRetryVerificationBase } = require('../workOrderSerialVerification');
 const { detectBlockedWorkOrderReply } = require('../workOrders');
 
 const DEFAULT_P0_SLA_MS = 15 * 60 * 1000;
@@ -765,6 +765,18 @@ function classifyDueWorkOrder(order, nowMs, hostMap = null, isHostOnline = null,
   const genKey = workOrderGeneration(order).key;
   const curInc = order.inconclusiveState?.generationKey === genKey ? order.inconclusiveState : null;
   const curRec = order.slaRecovery?.generationKey === genKey ? order.slaRecovery : null;
+  if (hasPendingVerificationBaseRetry(order)) {
+    const dueAtMs = order.verificationBaseRetry.notBefore;
+    const eligible = Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')
+      && canRetryVerificationBase(order);
+    const due = eligible && nowMs >= dueAtMs;
+    // This is a new review, not recovery of the previous verification turn.
+    return {
+      isPriorityDue: due, isTrackedPriority: eligible, priority, state, dueAtMs,
+      slaBreached: false, hasActiveInconclusive: false, hostDisconnected: null, missingCallback: false,
+      reasons: due ? ['verification_base_retry_due'] : [],
+    };
+  }
 
   // Exclude already-disposed current-generation orders so they never saturate maxDuePerTick and starve fresh P0s.
   if (curRec && TERMINAL_SLA_RECOVERY_STATUSES.has(curRec.status)) {

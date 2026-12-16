@@ -38,6 +38,7 @@ const {
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
 const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
@@ -285,6 +286,16 @@ function anchoredReviewVerdict(workOrder, text, blockers) {
   return verdict;
 }
 
+function operationalDeliveryAnchors(order, text) {
+  if (isUnifiedPremergeOrder(order) || isDeterministicDeliveryOrder(order)) return [];
+  const scope = [order.prompt, ...(order.acceptanceCriteria || [])].join('\n');
+  const operationalScope = /\b(?:host[- ]ops|hosts?|workers?|process(?:es)?|heartbeats?|diagnos\w*)\b|宿主|进程|运维|诊断/i.test(scope);
+  const explicitlyNoCode = operationalScope && /\b(?:no[- ]code(?: changes)?|(?:do not|must not|never)\s+(?:modify|edit|change)\s+(?:git|code|files))\b|(?:禁止|不得|不要)修改(?:代码|Git)/i.test(scope);
+  const unboundOps = order.verificationFallbackReason === 'repo_out_of_scope' && !boundReviewRepo(order);
+  if (!explicitlyNoCode && !unboundOps) return [];
+  return text.match(/\b(?:PID\s*[:=#]?\s*[1-9]\d*\b|(?:CPU|RAM|memory)\s*[:=]?\s*\d+(?:\.\d+)?\s*%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b)/gi) || [];
+}
+
 function runStage1DeterministicPrecheck(workOrder, {
   hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null, githubOperationVerification = null,
 } = {}) {
@@ -306,6 +317,8 @@ function runStage1DeterministicPrecheck(workOrder, {
       ...matches(/(?:[A-Za-z]:[\\/]|(?:[\w.-]+[\\/])+)[\w./\\-]+\.[A-Za-z0-9]+/g),
     ]),
   };
+  const operations = uniq(operationalDeliveryAnchors(workOrder, text));
+  if (operations.length) detectedAnchors.operations = operations;
   const blockers = [];
   const warnings = [];
   const reviewVerdict = anchoredReviewVerdict(workOrder, text, blockers);
@@ -421,7 +434,7 @@ function runStage1DeterministicPrecheck(workOrder, {
     else if (host.online !== true) warnings.push(`Execution host ${host.hostId || 'unknown'} heartbeat is unknown.`);
   }
   if (!snapshots.length) warnings.push('Execution heartbeat has not been supplied.');
-  if (!detectedAnchors.tests.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
+  if (!detectedAnchors.tests.length && !operations.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
   const structuredSha = normalizeFullSha(structured?.headSha || structured?.commitSha || '');
   const passed = !inFlight && blockers.length === 0;
   const nonTerminalOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status);
@@ -998,7 +1011,7 @@ async function inspectVerifierExit(store, order) {
   if (child.archivedAt || child.sessionRole !== VERIFIER_ROLE || child.hostId !== order.verifierHostId
     || child.verificationRunId !== order.verificationRunId || child.targetWorkOrderId !== order.workOrderId
     || child.targetWorkOrderRoomId !== order.roomId
-    || child.parentSuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return null;
+    || child.parentSuperMasterSessionId !== (order.verifierParentSessionId || order.dispatchedBySuperMasterSessionId || order.roomId)) return null;
   const turnId = sanitizeId(`t_${order.verificationRunId}`);
   const page = await store.listMessagePage(child.sessionId, { limit: 8 });
   // The shared bridge persists successful final replies with durationMs and no status.
@@ -1014,6 +1027,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   if (workOrder.verificationBaseRetry?.notBefore > Date.now()) return { workOrder };
+  if (hasPendingVerificationBaseRetry(workOrder) && !isVerificationBaseRetryDue(workOrder)) return { workOrder };
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   // Host load is shared across members. Only counts are used outside the ledger read.
   const sessions = store.listSessionsForMember(member.memberId, true);
@@ -1074,6 +1088,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (latest.verificationBaseRetry?.notBefore > Date.now()) return { abort: true };
+    if (hasPendingVerificationBaseRetry(latest) && !isVerificationBaseRetryDue(latest)) return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified' || isExternallyMergedDelivery(latest)) return { abort: true };
     const deterministic = isDeterministicDeliveryOrder(latest);
@@ -1111,7 +1126,16 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
       && (githubVerification?.retryable
         || (precheck.passed && latestPrNumber !== undefined && !reviewBaseDelegated && !reviewBase?.mergeBaseSha))) {
-      return { patch: retryPrReviewPatch(latest, { status: 'unavailable' }), result: { deferredBaseRetry: true } };
+      const previousReads = latest.verificationBaseRetry.readAttempts;
+      const readAttempts = (Number.isSafeInteger(previousReads) && previousReads > 0 ? previousReads : 0) + 1;
+      if (readAttempts >= MAX_BASE_RETRIES) {
+        const reason = 'GitHub could not confirm the PR binding after bounded retries; independent review still cannot proceed.';
+        const triage = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-base-unavailable'), reason });
+        return triage ? { patch: { ...triage, verificationBaseRetry: null }, result: { exhaustedBaseRetry: true } } : { abort: true };
+      }
+      const patch = retryPrReviewPatch(latest, { status: 'unavailable' });
+      patch.verificationBaseRetry.readAttempts = readAttempts;
+      return { patch, result: { deferredBaseRetry: true } };
     }
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
@@ -1288,6 +1312,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
         verificationAlertPending: false,
         verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
+        verifierParentSessionId: recovering ? (latest.verifierParentSessionId || latest.dispatchedBySuperMasterSessionId || roomId)
+          : smSession.sessionId,
         verifierHostId: recovering ? latest.verifierHostId : (routeHost?.hostId || ''),
         verifierHostName: recovering ? latest.verifierHostName : (routeHost?.displayName || routeHost?.hostId || ''),
         verificationStartedAt: recovering ? latest.verificationStartedAt : now,
@@ -1314,6 +1340,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const claim = offlineExecution || deterministicOrder ? await claimVerification() : await withVerifierRoutingLock(store, claimVerification);
   if (claim.result?.deferredBaseRetry) return { workOrder: claim.workOrder };
+  if (claim.result?.exhaustedBaseRetry) {
+    const updated = await wakeTriage?.(claim.workOrder);
+    return { workOrder: updated || claim.workOrder };
+  }
   if (!claim.result?.claimed) {
     if (claim.workOrder?.verificationAlertPending && claim.workOrder.verificationStatus === 'escalated') {
       await notifyVerificationEscalation(store, claim.workOrder, send);
@@ -1366,8 +1396,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     verifier = await store.createSession({
       sessionId: verifierId, hostId: marked.verifierHostId, memberId: smSession.memberId,
       title: `[验收] ${workOrder.title || workOrder.workOrderId}`, agentType: chosenHost?.adapterType || 'copilot-cli',
-      isSuperMaster: true, sourceSessionId: smSession.sessionId,
-      sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: smSession.sessionId,
+      isSuperMaster: true, sourceSessionId: marked.verifierParentSessionId,
+      sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: marked.verifierParentSessionId,
       targetWorkOrderId: workOrder.workOrderId, targetWorkOrderRoomId: roomId,
       verificationRunId: marked.verificationRunId,
     });
@@ -1415,7 +1445,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? `the work-order baseline branch ${escapeXmlText(JSON.stringify(baselineRef))}` : 'the repository default branch (determine it independently)'}.`,
     "Inspect the full diff from the effective merge base to the exact head (no truncated patch or repair delta). Verify the target branch's required CI checks passed on that exact head. Cite the repository, PR number, target branch, head SHA, diff and check evidence; pass repo, prNumber and headSha to verify_task. Do not mark verified if any binding, diff or required CI cannot be confirmed.",
   ] : [];
-  const reviewInstructions = mode === 'full' ? [
+  const reviewInstructions = marked.verificationPrecheck?.detectedAnchors?.operations?.length ? [
+    'Verify the operational report against the original DoD using authorized read-only evidence (for example host metrics, process IDs and sample times). Do not require a repository diff for a no-code report.',
+  ] : mode === 'full' ? [
     `${fallbackReason ? 'Full re-review' : 'Round 1'}: Review the full delivery diff (effective merge base to headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
   ] : [
     'Round 2+: Scope freeze. Review only whether each blocker in priorCriticRejection is fully fixed with regression tests, and whether the repair delta itself introduces new regressions or violates the DoD.',

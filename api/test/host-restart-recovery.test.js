@@ -238,6 +238,68 @@ test('host_restart + original host offline past grace window deterministically r
   assert.equal(sessions.some((s) => s.sessionId.startsWith('sm_triage_')), false, 'Zero sm_triage_* sessions created');
 });
 
+test('single-host preflight, auth and crash failures fail over once and share the restart budget', async (t) => {
+  for (const error of ['[WORK_ORDER_BLOCKED] [INFRA_PREFLIGHT_FAILED] preflight_timeout: git',
+    'Authorization error', 'github_unauthorized', 'FATAL ERROR: JavaScript heap out of memory',
+    '宿主机离线（超过 10 分钟无心跳）']) {
+    await t.test(error, async () => {
+      const store = new MemoryStore();
+      const { order } = await seedOrder(store, {
+        maxHostRestartRecoveries: 8,
+        hostRestartRecoveryAttempts: 1,
+        triageHistory: [{ recoveryKind: 'host_infra', hostIds: ['earlier-host'] }],
+        nodes: { 'host-a': { status: 'failed', error } },
+      });
+      const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'execution:1', reason: 'Execution failed' });
+      assert.equal(workOrder.hostRestartRecoveryAttempts, 2);
+      assert.equal(workOrder.triageAttempts, 0);
+      const host = (hostId, overrides = {}) => ({ hostId, online: true, canCreatePr: true, canGitPush: true, ...overrides });
+      let dispatches = 0;
+      const results = await Promise.all([1, 2, 3].map(() => tryDeterministicHostRestartRecovery({
+        store, order: workOrder,
+        inspectOriginalTarget: () => assert.fail('Only restarts qualify for a same-host reconnect'),
+        resumeSameHost: () => assert.fail('A failing host must not receive the same turn again'),
+        listReassignCandidates: () => [
+          host('host-a'), host('earlier-host'), host('degraded', { health: 'degraded' }),
+          host('high-memory', { loadSummary: { freshness: 'fresh', memoryPct: 90 } }),
+          host('no-pr', { canCreatePr: false }), host('no-push', { canGitPush: false }),
+          host('busy', { activeTurnsCount: 2 }), host('healthy'),
+        ],
+        reassignOrder: async (payload) => {
+          dispatches += 1;
+          assert.equal(payload.targetHost.hostId, 'healthy');
+          assert.match(payload.prompt, /Implement deterministic host restart recovery/);
+          const replacement = { roomId: order.roomId, workOrderId: 'wo_replacement' };
+          await reserveWorkOrderContinuation(store, payload.source, `${HOST_RESTART_CONTINUATION}:${payload.dispatchKey}`, replacement);
+          return { replacement };
+        },
+      })));
+      assert.equal(dispatches, 1);
+      assert.ok(results.some((result) => result.outcome === 'same_repo_reassign'));
+      const exhausted = planLeadTriage({ ...order, hostRestartRecoveryAttempts: 2 }, {
+        failureKey: 'execution:2', reason: 'Execution failed',
+      });
+      assert.equal(exhausted.triageHistory.at(-1).recoveryKind, undefined);
+      assert.equal(exhausted.triageAttempts, 1);
+    });
+  }
+});
+
+test('host infra failure hands back when the alternate cannot push, without using a human approval', async () => {
+  const store = new MemoryStore();
+  const { order } = await seedOrder(store, { nodes: { 'host-a': { status: 'failed', error: 'Authorization error' } } });
+  const { workOrder } = await recordLeadTriage(store, order, { failureKey: 'execution:1', reason: 'Execution failed' });
+  assert.equal(isEligibleForHostRestartRecovery({ ...workOrder, pendingHumanApproval: true }), false);
+  const result = await tryDeterministicHostRestartRecovery({
+    store, order: workOrder,
+    listReassignCandidates: () => [{ hostId: 'host-b', online: true, canCreatePr: true, canGitPush: false }],
+    reassignOrder: () => assert.fail('A host with an explicitly unavailable push path is not a valid alternative'),
+  });
+  assert.equal(result.fallback, 'handback');
+  assert.equal(result.boundary, 'no_healthy_alternate_host');
+  assert.equal((await store.getWorkOrder(order.roomId, order.workOrderId)).triageWakeLeaseUntil, 0);
+});
+
 test('host_restart fail-closed: respects maxHostRestartRecoveries budget, stoppedAt, pendingHumanApproval, L3, and ACL denial', async () => {
   const store = new MemoryStore();
   const t0 = Date.parse('2026-12-15T00:00:00.000Z');
