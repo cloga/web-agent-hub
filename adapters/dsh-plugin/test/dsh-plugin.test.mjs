@@ -5487,6 +5487,7 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-hidden-stream-'));
   const published = [];
   const persisted = [];
+  let triageTools;
   try {
     const bridge = new WebAgentHubBridge({
       hubUrl: 'https://hub.example.test',
@@ -5503,7 +5504,10 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
         return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
       },
       runner: {
-        async runTurn({ onDelta, onTool, onReset }) {
+        async runTurn({ hubTools, onDelta, onTool, onReset }) {
+          if (hubTools?.some(({ name }) => name === 'triage_reassign')) {
+            triageTools = hubTools.map(({ name }) => name).sort();
+          }
           onTool('Inspecting PR', { id: 'tc_1', name: 'read_file', phase: 'start', at: Date.now() });
           onDelta('part 1 ');
           onReset();
@@ -5556,6 +5560,7 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
       },
     });
     const triageEvents = published.filter((e) => e.sid === 'sm_triage_run_2');
+    assert.deepEqual(triageTools, ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);

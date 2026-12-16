@@ -917,12 +917,92 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
   }
 });
 
-test('cadence failure is explicit but cannot block authenticated heartbeat and pending-turn discovery', async (t) => {
+test('active lead triage directory exposes only ACL-visible routing metadata and the bound order', async (t) => {
+  const { store, session } = await createAskFixture(t, ['worker', 'candidate', 'offline']);
+  const memberId = 'family';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId, role: 'family', allowedHosts: ['worker', 'candidate', 'offline'] }]);
+  await store.updateSession(session.sessionId, { memberId });
+  for (const hostId of ['worker', 'candidate', 'offline', 'private-host']) {
+    const node = await store.getAgentNode(hostId);
+    await store.saveAgentNode({ ...node, agentId: hostId, allowedMembers: [hostId === 'private-host' ? 'someone-else' : memberId],
+      hiddenWorkspaces: { [memberId]: ['hidden'] } });
+  }
+  const route = (workspaceId, repo) => ({ workspaceId, path: `/fixtures/private-workspace/${workspaceId}`, git: { repo, pushHealth: 'ok' } });
+  await store.upsertHost({
+    hostId: 'candidate', controlPlane: { toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
+    workspaceTree: [route('matching', 'example/project'), route('unrelated', 'example/other'), route('hidden', 'example/project')],
+  });
+  await store.upsertHost({ hostId: 'private-host', workspaceTree: [route('private', 'example/project')] });
+  store.hosts.get('offline').lastSeenAt = '2020-01-01T00:00:00Z';
+  const roomId = session.sessionId;
+  const child = await store.createSession({
+    sessionId: 'sm_triage_scope', hostId: 'worker', memberId, isSuperMaster: true, sessionRole: 'super_master_lead_triage',
+    parentSuperMasterSessionId: roomId, targetWorkOrderId: 'bound', targetWorkOrderRoomId: roomId, verificationRunId: 'sm_triage_scope',
+  });
+  await store.createWorkOrder(roomId, {
+    roomId, workOrderId: 'bound', targetHostIds: ['worker'], createdBy: { memberId },
+    dispatchedBySuperMasterSessionId: roomId, triageState: 'needs_lead_triage', verificationStatus: 'needs_lead_triage',
+    lastTriagedAt: new Date().toISOString(), triageWakeSessionId: child.sessionId, triageAttempts: 1, triageDeliveredAttempt: 1,
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, prompt: 'PRIVATE_ORDER_TEXT',
+  });
+  await store.createWorkOrder(roomId, { roomId, workOrderId: 'other-order', targetHostIds: ['worker'] });
+  const source = await store.appendMessage(child.sessionId, {
+    role: 'system', content: 'triage trigger', superMasterVerificationMeta: { roomId, workOrderId: 'bound' },
+  });
+  const req = makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+    url: `http://localhost/api/super-master/directory?includeDispatchSessions=1&superMasterSessionId=${child.sessionId}&sourceMessageId=${source.messageId}`,
+  });
+  const result = await handleSuperMasterDirectory(req);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody.activeWorkOrders.map((order) => order.workOrderId), ['bound']);
+  assert.deepEqual(result.jsonBody.agents.map((host) => host.hostId), ['candidate']);
+  assert.deepEqual(result.jsonBody.agents[0].workspaces.map((ws) => ws.workspaceId), ['matching']);
+  assert.equal(result.jsonBody.agents[0].controlPlane.canCreatePr, true);
+  assert.doesNotMatch(JSON.stringify(result.jsonBody), /other-order|example\/other|PRIVATE_ORDER_TEXT|private-host|offline|private-workspace|scheduledTasks|referenceableSessions|groups|memory/);
+  assert.equal((await handleSuperMasterAsk(req, { log() {} })).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+
+  const change = (patch) => store.mutateWorkOrder(roomId, 'bound', () => ({ patch }));
+  await change({ configSnapshot: { projectRepo: { repo: 42 } } });
+  assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+  await change({ configSnapshot: {} });
+  const unscopedRepo = await handleSuperMasterDirectory(req);
+  assert.equal(unscopedRepo.status, 200);
+  const projectless = unscopedRepo.jsonBody.agents.find((host) => host.hostId === 'candidate');
+  assert.deepEqual(projectless.workspaces.map((ws) => Object.keys(ws)), [['git'], ['git']]);
+  await change({ createdBy: { memberId: 'someone-else' } });
+  assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+  await change({ createdBy: { memberId }, triageWakeSessionId: 'replacement_run' });
+  assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+  await change({ triageWakeSessionId: child.sessionId, lastTriagedAt: new Date(Date.now() - 900_001).toISOString() });
+  assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
+});
+
+test('due cadence gets the heartbeat budget before a competing room sweep, which runs on the next heartbeat', async (t) => {
   await createAskFixture(t, ['worker']);
+  const sessions = require('../src/functions/sessions');
+  const calls = [];
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(sessions, 'runRoomBatchSweepTick', async () => { calls.push('sweep'); });
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {
+    calls.push('cadence');
+    t.mock.timers.setTime(Date.now() + 4_501);
+  });
+  const heartbeat = () => handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+  }));
+  assert.equal((await heartbeat()).status, 200);
+  assert.deepEqual(calls, ['cadence']);
+  assert.equal((await heartbeat()).status, 200);
+  assert.deepEqual(calls, ['cadence', 'sweep']);
+});
+
+test('cadence failure is explicit but cannot block authenticated heartbeat and pending-turn discovery', async (t) => {
+  const { store } = await createAskFixture(t, ['worker']);
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));
   t.mock.method(require('../src/functions/sessions'), 'runSuperMasterAutomationTick', async () => {
-    throw new Error('Cadence queue unavailable');
+    throw new Error('Cadence queue unavailable; private text');
   });
   const response = await handleHostHeartbeat(makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
@@ -932,7 +1012,10 @@ test('cadence failure is explicit but cannot block authenticated heartbeat and p
   assert.equal(response.jsonBody.host.activeTurnsCount, 1);
   assert.equal(typeof response.jsonBody.pendingTurnCount, 'number');
   assert.deepEqual(response.jsonBody.automation, { status: 'failed', code: 'CADENCE_FAILED' });
-  assert.match(diagnostics[0].join(' '), /Cadence queue unavailable/);
+  assert.match(diagnostics[0].join(' '), /CADENCE_FAILED/);
+  const anomalies = await store.listAnomalies();
+  assert.ok(anomalies.some((item) => item.category === 'cadence_failure' && item.hostId === 'worker'));
+  assert.doesNotMatch(JSON.stringify([diagnostics, anomalies]), /private text/);
 });
 
 test('Azure heartbeat storage retains normalized readonly telemetry across omitted updates and clears explicit unknowns', async () => {

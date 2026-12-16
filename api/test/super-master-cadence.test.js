@@ -176,10 +176,52 @@ test('scan failure propagates and a later tick recovers without marking failed a
   await assert.rejects(tick({ store, nowMs: NOW, members: [member] }), /storage down/);
   const failed = await getSuperMasterCadence({ store, member });
   assert.equal(failed.tasks[0].lastSuccessAt, null);
+  assert.equal(failed.tasks[0].lastFailureAt, new Date(NOW).toISOString());
+  assert.equal(failed.tasks[0].lastFailureCode, 'CADENCE_FAILED');
+  assert.ok((await store.listAnomalies()).some((row) => row.category === 'cadence_failure'));
+  assert.doesNotMatch(JSON.stringify(await store.listAnomalies()), /storage down/);
   store.listHosts = listHosts;
   store.hosts.get('h1').lastSeenAt = new Date(NOW + 5 * 60000 + 1).toISOString();
   const recovered = await tick({ store, nowMs: NOW + 5 * 60000 + 1, members: [member] });
   assert.equal(recovered.completed, 2);
+});
+
+test('daily cadence abandons an expired invalid backlog even when the reservation table was full', async () => {
+  const store = await fixture();
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  const expiredAt = new Date(NOW - 1).toISOString();
+  const { superMasterCadence } = await store.getSession('sm_a');
+  superMasterCadence.actions = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`legacy_${i}`, {
+    token: 'stale', leaseUntil: expiredAt, startedAt: expiredAt, dispatchKey: `frozen_${i}`,
+    finding: { targetHostId: `missing_${i}`, defect: 'obsolete', dedupeKey: `obsolete_${i}`, summary: 'PRIVATE_FINDING' },
+    body: { targetHostId: `missing_${i}`, projectRepo: { repo: 'org/repo' }, prompt: 'PRIVATE_ACTION' },
+  }]));
+  await store.updateSession('sm_a', { superMasterCadence });
+  const outcome = await tick({ store, nowMs: NOW, members: [member], dispatch: () => assert.fail('Out-of-scope route') });
+  assert.equal(outcome.completed, 1);
+  const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.nextDueAt, new Date(NOW + 86_400_000).toISOString());
+  const ledger = (await store.getSession('sm_a')).superMasterCadence.actions;
+  assert.ok(Object.values(ledger).every((record) => record.doneAt));
+  const anomalies = await store.listAnomalies();
+  assert.ok(anomalies.some((row) => row.category === 'cadence_failure' && /ACTION_ABANDONED/.test(row.message)));
+  assert.doesNotMatch(JSON.stringify(anomalies), /PRIVATE_|missing_/);
+});
+
+test('repeated dispatch failure abandons the reservation after two attempts without changing its dispatch key', async () => {
+  const store = await fixture();
+  await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
+  await recordCriticalFallback(store, NOW);
+  const keys = [];
+  const dispatch = async ({ body }) => { keys.push(body.dispatchKey); throw new Error('PRIVATE_DISPATCH_ERROR'); };
+  await assert.rejects(tick({ store, nowMs: NOW, members: [member], dispatch }), /PRIVATE_DISPATCH_ERROR/);
+  const retryAt = NOW + 300_001;
+  store.hosts.get('h1').lastSeenAt = new Date(retryAt).toISOString();
+  assert.equal((await tick({ store, nowMs: retryAt, members: [member], dispatch })).completed, 1);
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
+  assert.equal((await getSuperMasterCadence({ store, member })).tasks[0].lastSuccessAt, new Date(retryAt).toISOString());
+  assert.doesNotMatch(JSON.stringify(await store.listAnomalies()), /PRIVATE_DISPATCH_ERROR/);
 });
 
 test('daily and weekly exact due boundaries and weekly synthesis never includes message bodies', async () => {

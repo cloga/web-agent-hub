@@ -3226,11 +3226,13 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
             async sendAndWait(req) {
               capturedSendPrompt = String((req && req.prompt) || '');
               const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
-              const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
-              assert.ok(dirTool && dirTool.skipPermission === true);
-              assert.ok(askTool && askTool.skipPermission === true);
-              await dirTool.handler({});
-              await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
+              if (!opts.tools?.some((tool) => tool.name === 'triage_reassign')) {
+                const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
+                assert.ok(dirTool && dirTool.skipPermission === true);
+                assert.ok(askTool && askTool.skipPermission === true);
+                await dirTool.handler({});
+                await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
+              }
               return { data: { content: 'Copilot Super Master 汇总完成。' } };
             },
             async destroy() {},
@@ -3303,6 +3305,16 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    await bridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'sm_triage_copilot', turnId: 't_sm_triage_copilot',
+      payload: {
+        prompt: 'Triage order', isSuperMaster: true, sessionRole: 'super_master_lead_triage',
+        executionMode: 'readonly', localEditPolicy: 'orchestrate_only', sourceMessageId: 'packet_triage',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+    assert.deepEqual(capturedSessionOpts.tools.map(({ name }) => name).sort(),
+      ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
     assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_cp_super_master_1');
