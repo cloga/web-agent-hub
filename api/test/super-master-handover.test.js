@@ -2653,17 +2653,25 @@ test('active work orders include archived owners and pending acceptance, excludi
   for (const [workOrderId, status, verificationStatus] of [
     ['active', 'running', 'pending_delivery'], ['pending', 'completed', 'pending_verification'],
     ['decision', 'blocked', 'escalated'], ['obsolete', 'blocked', 'escalated'], ['done', 'completed', 'verified'],
+    ['incomplete', 'blocked', 'lead_triage_incomplete'], ['resolved', 'blocked', 'lead_triage_incomplete'],
+    ['escalation', 'blocked', 'escalated'],
   ]) await store.createWorkOrder('sm', {
     workOrderId, status, verificationStatus, targetHostIds: ['a'],
-    ...(workOrderId === 'decision' ? { escalationMeta: { blockerCategory: 'interactive_auth' } } : {}),
+    ...(workOrderId === 'decision' ? {
+      escalationTier: 'needs_human_decision', escalationMeta: { blockerCategory: 'interactive_auth' },
+    } : {}),
+    ...(workOrderId === 'escalation' ? { escalationMeta: { blockerCategory: 'verification_failed' } } : {}),
+    ...(workOrderId === 'resolved' ? { humanResolvedAt: new Date().toISOString() } : {}),
   });
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
   const orders = await loadSuperMasterActiveWorkOrders(store, member, new Map());
-  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending']);
+  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'escalation', 'incomplete', 'pending']);
   const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages: [], activeWorkOrders: orders });
-  assert.match(summary, /sm\/active/);
-  assert.match(summary, /sm\/pending/);
-  assert.match(summary, /sm\/decision/);
+  assert.match(summary, /sm\/active \[running\]/);
+  assert.match(summary, /sm\/pending \[verifying\]/);
+  assert.match(summary, /sm\/decision \[needs_human_decision\]/);
+  assert.match(summary, /sm\/escalation \[escalated\]/);
+  assert.match(summary, /sm\/incomplete \[lead_triage_incomplete\]/);
   const limited = { memberId: 'kid', role: 'member', allowedHosts: ['a'] };
   await store.createWorkOrder('sm', { workOrderId: 'hidden', status: 'running', targetHostIds: ['b'] });
   const nodes = new Map([['a', { allowedMembers: ['kid'] }], ['b', { allowedMembers: ['owner'] }]]);

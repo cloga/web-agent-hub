@@ -13,7 +13,9 @@ const {
   nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
-const { buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch } = require('./superMasterHandover');
+const {
+  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch, retainsHandoverException,
+} = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -75,6 +77,7 @@ async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
         const targets = order.targetHostIds || Object.keys(order.nodes || {});
         return targets.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
           && (classifyWorkOrder(order) !== 'completed_digest'
+            || retainsHandoverException(order)
             || (order.status === 'completed' && !order.verificationStatus));
       }).map((order) => ({ ...order, roomId: owner.sessionId }))
   )));
