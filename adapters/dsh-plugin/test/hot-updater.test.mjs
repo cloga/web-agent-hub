@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { buildDshPluginRelease } from '../scripts/build-release.mjs';
 import {
@@ -69,7 +70,7 @@ function createTrackingCtx() {
   };
 }
 
-test('buildDshPluginRelease & verifyAndExtractDshBundle: builds valid bundle and rejects tampered or traversal payloads', () => {
+test('buildDshPluginRelease & verifyAndExtractDshBundle: builds valid bundle and rejects tampered or traversal payloads', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rel-build-'));
   const outDir = path.join(tmpDir, 'out');
   const extractDir = path.join(tmpDir, 'extracted');
@@ -86,9 +87,8 @@ test('buildDshPluginRelease & verifyAndExtractDshBundle: builds valid bundle and
     const gzBuf = fs.readFileSync(path.join(outDir, 'bundle.bin'));
     const extracted = verifyAndExtractDshBundle(gzBuf, manifest, extractDir);
     assert.equal(extracted.version, manifest.version);
-    assert.ok(fs.existsSync(extracted.entryPath), 'extracted runtime.mjs must exist');
-    assert.ok(fs.existsSync(path.join(extractDir, 'adapters/shared/bridge.mjs')));
-    assert.ok(fs.existsSync(path.join(extractDir, 'adapters/shared/toolchains.mjs')));
+    const runtime = await import(pathToFileURL(extracted.entryPath).href);
+    assert.equal(typeof runtime.startRuntime, 'function');
 
     // Tampered compressed payload must fail SHA-256 check
     const tampered = Buffer.from(gzBuf);
