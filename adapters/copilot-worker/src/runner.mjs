@@ -608,6 +608,21 @@ export function extractAcpModel(payload) {
 }
 
 const MAX_ACTIVE_TOOLS = 128;
+const MAX_ACTIVE_SUBAGENTS = 32;
+const TOOL_PROGRESS_THROTTLE_MS = 1200;
+const SHELL_OUTPUT_THROTTLE_MS = 2000;
+const SUBAGENT_HINT_THROTTLE_MS = 1500;
+
+function extractLastPrintableLine(raw, maxLen = 160) {
+  const lines = String(raw || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const cleaned = sanitizeRelayText(lines[i], maxLen).replace(/\s+/g, ' ').trim();
+    if (cleaned && /[a-zA-Z0-9\u4e00-\u9fff]/.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
+}
 
 function getToolCallId(data) {
   const id = data.toolCallId || data.callId || data.id;
@@ -626,8 +641,19 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
 
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
+    const safeLabel = sanitizeRelayText(label, 60) || 'subagent';
+    const subId = String(data.agentId || agentId || '').trim();
+    if (subId) {
+      const subs = state.activeSubagents ??= new Map();
+      if (etype === 'subagent.started') {
+        if (!subs.has(subId) && subs.size >= MAX_ACTIVE_SUBAGENTS) subs.delete(subs.keys().next().value);
+        subs.set(subId, safeLabel);
+      } else {
+        subs.delete(subId);
+      }
+    }
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
-    onTool(`${stage}：${sanitizeRelayText(label, 60)}`);
+    onTool(`${stage}：${safeLabel}`);
     if (typeof onDeliveryLifecycle === 'function') {
       if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
         onDeliveryLifecycle(data.deliveryLifecycle);
@@ -654,8 +680,30 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     onDeliveryLifecycle(data.deliveryLifecycle);
   }
 
-  // Isolate subagent text from main assistant bubble (Example-portal lesson)
-  if (agentId) return;
+  // Isolate subagent text from main assistant bubble (Example-portal lesson),
+  // while surfacing throttled progress hints without emitting root ToolTrace steps.
+  if (agentId) {
+    const subLabel = state.activeSubagents?.get(agentId) || 'subagent';
+    const now = Date.now();
+    if (etype === 'tool.execution_start') {
+      const rawName = String(data.toolName || data.name || '');
+      const lowerName = rawName.trim().toLowerCase();
+      if (!BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerName)
+        && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
+        state.lastSubagentHintAt = now;
+        const toolName = sanitizeRelayText(rawName, 60) || 'tool';
+        const detail = extractToolDetail(rawName || 'tool', data.arguments);
+        onTool(detail ? `子代理 ${subLabel}：正在调用 ${toolName}：${detail}` : `子代理 ${subLabel}：正在调用 ${toolName}…`);
+      }
+    } else if (etype === 'assistant.intent') {
+      const intent = sanitizeRelayText(data.intent || data.text || '', 100);
+      if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
+        state.lastSubagentHintAt = now;
+        onTool(`子代理 ${subLabel}：${intent}`);
+      }
+    }
+    return;
+  }
 
   const evModel = extractModelFromCopilotEvent(ev);
   if (evModel && (evModel !== 'auto' || !state.observedModel)) {
@@ -757,6 +805,28 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.textAfterLastWorkTool = false;
       state.taskCompleteToolCalled = false;
       state.taskCompleteSummary = '';
+    }
+  } else if (etype === 'tool.execution_progress' || etype === 'assistant.server_tool_progress') {
+    const rawMsg = data.progressMessage || data.message || data.status || '';
+    const msg = sanitizeRelayText(rawMsg, 160).replace(/\s+/g, ' ').trim();
+    const now = Date.now();
+    if (msg && (!state.lastToolProgressAt || now - state.lastToolProgressAt >= TOOL_PROGRESS_THROTTLE_MS)) {
+      state.lastToolProgressAt = now;
+      const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
+      const toolName = state.activeTools?.get(id)?.toolName || '';
+      onTool(toolName ? `${toolName}：${msg}` : msg);
+    }
+  } else if (etype === 'tool.shell_output' || etype === 'tool.execution_partial_result') {
+    const rawOutput = etype === 'tool.shell_output' ? data.text : data.partialOutput;
+    const now = Date.now();
+    if (!state.lastShellOutputAt || now - state.lastShellOutputAt >= SHELL_OUTPUT_THROTTLE_MS) {
+      const line = extractLastPrintableLine(rawOutput, 140);
+      if (line) {
+        state.lastShellOutputAt = now;
+        const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
+        const toolName = state.activeTools?.get(id)?.toolName || 'shell';
+        onTool(`${toolName}：${line}`);
+      }
     }
   } else if (etype === 'tool.execution_complete') {
     const id = getToolCallId(data === ev ? { toolCallId: data.toolCallId, callId: data.callId } : data);
@@ -2251,6 +2321,7 @@ export function createCopilotRunner({
           },
         }));
         const sessionOpts = {
+          ...(!isAsk ? { streaming: true } : {}),
           ...(nativeContextEligible ? {
             infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
           } : {}),
@@ -2324,6 +2395,12 @@ export function createCopilotRunner({
           return /(?:execution|autopilot|maxContinues|continuationEnabled)/i.test(msg)
             && /(?:unsupported|invalid\s+param|unknown\s+option|not\s+supported|unrecognized)/i.test(msg);
         };
+        const isStreamingUnsupportedError = (err) => {
+          const msg = String((err && err.message) || err || '');
+          if (!msg || isCopilotAuthError(msg)) return false;
+          return /\bstreaming\b/i.test(msg)
+            && /(?:unsupported|invalid\s+param|unknown\s+option|not\s+supported|unrecognized)/i.test(msg);
+        };
         const openSessionWithOptionFallbacks = async (openFn, initialOpts, timeoutLabel, { label, abortSignal } = {}) => {
           let currentOpts = initialOpts;
           while (true) {
@@ -2338,6 +2415,12 @@ export function createCopilotRunner({
               if (abortSignal?.aborted || isCopilotAuthError(errMsg)
                 || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(errMsg))) {
                 throw err;
+              }
+              if (currentOpts.streaming && isStreamingUnsupportedError(err)) {
+                logger.warn(`[copilot-worker] SDK ${label} rejected streaming option, retrying without streaming:`, errMsg);
+                const { streaming: _droppedStreaming, ...nextOpts } = currentOpts;
+                currentOpts = nextOpts;
+                continue;
               }
               if (currentOpts.execution && isAutopilotExecutionUnsupportedError(err)) {
                 logger.warn(`[copilot-worker] SDK ${label} rejected execution.autopilot, retrying without execution:`, errMsg);

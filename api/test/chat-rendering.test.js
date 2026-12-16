@@ -1336,3 +1336,58 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
     }
   }
 });
+
+test('real browser: live progress feed surfaces intermediate notes and current tool progress without expanding details', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, handleHubEvent } = window.uxFixture;
+          state.messages.push({ messageId: 'u-live', turnId: 't-live', role: 'user', content: '排查 autopilot 进度' });
+          handleHubEvent({
+            type: 'turn.delta', sessionId: 'chat', turnId: 't-live',
+            payload: { delta: '收到，先排查 runner.mjs 流式配置。', textEpoch: 0, textEnd: 23 },
+          });
+          handleHubEvent({
+            type: 'turn.delta', sessionId: 'chat', turnId: 't-live',
+            payload: { delta: '', textEpoch: 1, textEnd: 0 },
+          });
+          handleHubEvent({
+            type: 'turn.tool', sessionId: 'chat', turnId: 't-live',
+            payload: {
+              label: '正在调用 powershell：npm test',
+              traceRevision: 1, totalCount: 1, traceStartedAt: Date.now() - 2000,
+              step: { ordinal: 1, revision: 1, label: 'powershell', at: Date.now() - 2000, status: 'running' },
+            },
+          });
+          handleHubEvent({
+            type: 'turn.tool', sessionId: 'chat', turnId: 't-live',
+            payload: { label: 'powershell：✔ 490 passed', traceRevision: 1, totalCount: 1 },
+          });
+        });
+        const feed = page.locator('[data-live-progress-feed]');
+        await feed.waitFor({ timeout: 3000 });
+        const traceOpen = await page.locator('details.activity-trace').evaluate((el) => el.open);
+        assert.equal(traceOpen, false, 'trace details stays collapsed by default');
+        const noteText = await feed.locator('.live-progress-note').first().textContent();
+        assert.match(noteText, /先排查 runner\.mjs/);
+        const currentText = await feed.locator('.live-progress-current').textContent();
+        assert.equal(currentText, 'powershell：✔ 490 passed');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});

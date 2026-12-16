@@ -47,6 +47,42 @@
     return typeof step === 'string' ? step : typeof step?.label === 'string' ? step.label : '';
   }
 
+  const LIVE_PROGRESS_NOTE_LIMIT = 3;
+  const GENERIC_LIVE_PROGRESS_RE = /^(?:正在思考(?:并规划下一步)?…|正在处理…|正在深度思考…|正在连接 Copilot 引擎…|正在加载会话上下文…|正在创建 Copilot 会话…|宿主机已收到，正在准备执行…|工具执行(?:结束|完成)，正在分析结果…|.+ 完成，正在分析结果…)$/;
+
+  function normalizeLiveProgressSnippet(raw, maxLen = 200) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+  }
+
+  function pushLiveProgressNote(prev, raw) {
+    const nextText = normalizeLiveProgressSnippet(raw, 200);
+    const list = Array.isArray(prev) ? prev.slice() : [];
+    if (!nextText) return list;
+    if (list.length > 0 && list[list.length - 1] === nextText) return list;
+    if (list.length > 0) {
+      const last = list[list.length - 1];
+      const prefixLen = Math.min(48, last.length, nextText.length);
+      if (prefixLen >= 12 && (last.startsWith(nextText.slice(0, prefixLen)) || nextText.startsWith(last.slice(0, prefixLen)))) {
+        if (nextText.length > last.length) list[list.length - 1] = nextText;
+        return list;
+      }
+    }
+    list.push(nextText);
+    return list.slice(-LIVE_PROGRESS_NOTE_LIMIT);
+  }
+
+  function mergeStreamTextWithProgress(stream, payload = {}, snapshot = false) {
+    const merged = mergeStreamText(stream, payload, snapshot);
+    const prevEpoch = stream.textEpoch || 0;
+    const nextEpoch = merged.textEpoch || 0;
+    if (nextEpoch > prevEpoch && String(stream.text || '').trim()) {
+      return { ...merged, liveProgress: pushLiveProgressNote(stream.liveProgress, stream.text) };
+    }
+    return merged;
+  }
+
   function executionStepAt(value) {
     const at = typeof value === 'number' ? value
       : typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
@@ -74,11 +110,15 @@
       ? stream.totalCount : (Array.isArray(stream?.tools) ? stream.tools.length : 0);
   }
 
-  function appendExecutionStep(stream, _label, payload = {}) {
+  function appendExecutionStep(stream, label, payload = {}) {
+    const cleanLabel = String(label || '').trim();
+    const notePatch = (!payload?.step && cleanLabel && !GENERIC_LIVE_PROGRESS_RE.test(cleanLabel))
+      ? { liveProgress: pushLiveProgressNote(stream.liveProgress, cleanLabel) }
+      : {};
     if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
-      return mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []);
+      return { ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
     }
-    return { tools: stream.tools };
+    return { ...notePatch, tools: stream.tools };
   }
 
   function mergeIdentifiedTrace(stream, payload, incoming) {
@@ -8925,6 +8965,41 @@
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
     const hint = stream.tool || '';
+    const notes = Array.isArray(stream.liveProgress) ? stream.liveProgress : [];
+    const currentHint = (!waiting && !stream.queued && hint) ? normalizeLiveProgressSnippet(hint, 220) : '';
+    const priorNotes = (!waiting && !stream.queued)
+      ? notes.filter((note) => note && note !== currentHint).slice(-2)
+      : [];
+    let progressFeed = row.querySelector('[data-live-progress-feed]');
+    if (!currentHint && priorNotes.length === 0) {
+      progressFeed?.remove();
+      progressFeed = null;
+    } else {
+      if (!progressFeed) {
+        progressFeed = document.createElement('div');
+        progressFeed.className = 'live-progress-feed';
+        progressFeed.dataset.liveProgressFeed = '1';
+        status.after(progressFeed);
+      }
+      const feedSig = JSON.stringify([priorNotes, currentHint]);
+      if (progressFeed._sig !== feedSig) {
+        progressFeed.textContent = '';
+        for (const note of priorNotes) {
+          const line = document.createElement('div');
+          line.className = 'live-progress-note';
+          line.textContent = note;
+          progressFeed.appendChild(line);
+        }
+        if (currentHint) {
+          const cur = document.createElement('div');
+          cur.className = 'live-progress-current';
+          cur.textContent = currentHint;
+          progressFeed.appendChild(cur);
+        }
+        progressFeed._sig = feedSig;
+      }
+    }
+
     const fragments = row._liveTurn.traceFragments;
     const displayedTrace = fragments?.length
       ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
@@ -8932,7 +9007,7 @@
     let trace = row.querySelector('details.activity-trace');
     if (!trace && (fragments?.length || tools.length > (stream.traceRevision === undefined ? 1 : 0) || hint && !stream.queued)) {
       trace = createExecutionTrace({ ...displayedTrace, tools });
-      status.after(trace);
+      (progressFeed || status).after(trace);
       restoreMessageDetails(row, row.dataset.renderKey);
     }
     if (trace) {
@@ -15387,7 +15462,7 @@
       if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return true;
       rs.queued = false;
       if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
-      Object.assign(rs, observeLiveTurn(rs, env), mergeStreamText(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
+      Object.assign(rs, observeLiveTurn(rs, env), mergeStreamTextWithProgress(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
       if (env.type === 'turn.state') {
         rs.tool = p.tool || rs.tool;
         Object.assign(rs, restoreExecutionTrace({ ...rs, tools: rs.tools || [] }, p));
@@ -15604,7 +15679,7 @@
         upsertSessionStream(targetSid, (s) => ({
           ...s,
           turnId: env.turnId || s.turnId || 'active',
-          ...mergeStreamText(s, env.payload), ...observeLiveTurn(s, env),
+          ...mergeStreamTextWithProgress(s, env.payload), ...observeLiveTurn(s, env),
         }), env.turnId);
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.tool') {
@@ -15620,7 +15695,7 @@
         const p = env.payload;
         upsertSessionStream(targetSid, (s) => ({
           ...s, turnId: p.turnId || env.turnId || s.turnId || 'active',
-          ...mergeStreamText(s, p, true),
+          ...mergeStreamTextWithProgress(s, p, true),
           tool: String(p.tool || s.tool || ''),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
@@ -15791,7 +15866,7 @@
         const next = upsertSessionStream(targetSid, (s) => ({
           ...s,
           turnId: p.turnId || env.turnId || s.turnId || 'active',
-          ...mergeStreamText(s, p, true),
+          ...mergeStreamTextWithProgress(s, p, true),
           tool: String(p.tool || s.tool || '宿主机正在执行…'),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
@@ -16008,7 +16083,7 @@
       upsertSessionStream(targetSid, (s) => ({
         ...s,
         turnId: env.turnId || s.turnId || 'active',
-        ...mergeStreamText(s, env.payload), ...observeLiveTurn(s, env),
+        ...mergeStreamTextWithProgress(s, env.payload), ...observeLiveTurn(s, env),
       }), env.turnId);
       if (!hadStream) renderStreamingControls();
       scheduleLiveStreamRender({ isRoom: false });

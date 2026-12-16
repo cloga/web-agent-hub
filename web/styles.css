@@ -4898,6 +4898,39 @@ body.msg-sheet-open {
   overflow-wrap: anywhere;
 }
 
+.live-progress-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin-top: 5px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.live-progress-note,
+.live-progress-current {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.live-progress-note {
+  opacity: 0.78;
+}
+
+.live-progress-current {
+  color: var(--text);
+  opacity: 0.9;
+}
+
 .activity-trace {
   margin-top: 6px;
   width: 100%;
