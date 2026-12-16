@@ -300,6 +300,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 
 module.exports = {
   appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
-  bindWorkOrderTurn, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt, promoteQueuedAppend, reserveAppendRecovery,
+  bindWorkOrderTurn, executionReceiptId, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt,
+  promoteQueuedAppend, reserveAppendRecovery,
   settleAppend, verifiedDelivery, workOrderTurnFields,
 };

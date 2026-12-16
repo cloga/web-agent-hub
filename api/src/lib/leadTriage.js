@@ -8,6 +8,7 @@ const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { redact } = require('./anomalyInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 
 const LEAD_TRIAGE = 'needs_lead_triage';
 const LEAD_TRIAGE_ROLE = 'super_master_lead_triage';
@@ -52,7 +53,7 @@ function triageWakeOrdinal(order) {
 }
 
 function hasAutonomyExhaustionSignal(order) {
-  return !order.escalationTier && (Boolean(order.verifierInfraExhausted)
+  return !isExternallyMergedDelivery(order) && !order.escalationTier && (Boolean(order.verifierInfraExhausted)
     || ['autonomy_budget_exhausted', 'verifier_infra_exhausted'].includes(order.verificationStatus)
     || ['autonomy_budget_exhausted', 'autonomy_stalled'].includes(order.autonomyBreakerReason)
     || order.escalationMeta?.blockerCategory === 'autonomy_budget_exhausted')
@@ -207,7 +208,7 @@ function leadTriageFailureKey(order, trigger) {
 
 async function recordLeadTriage(store, order, failure, guard = () => true) {
   return store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
-    const patch = guard(latest) && planLeadTriage(latest, failure);
+    const patch = !isExternallyMergedDelivery(latest) && guard(latest) && planLeadTriage(latest, failure);
     return patch ? { patch, result: { applied: true } } : { abort: true };
   });
 }

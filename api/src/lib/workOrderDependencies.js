@@ -3,6 +3,7 @@
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const {
   orderRepo, ownerOf, orderTime, isExecuting, isClosed, prerequisiteQuietSince, isRejectedDelivery, isUnreachable,
   hasActiveDeliveryAppend, matchesDependencyScope, mergedPrNumber, hasMergedDependencyPr, createWorkOrderLineage,
@@ -298,6 +299,14 @@ async function evaluateWorkOrderDependencies(workOrder, {
       return [...(binding ? [prKey(binding)] : []), ...(previousMerge ? [`${orderRepo(order)}#${previousMerge}`] : [])];
     }));
     const sharesReopenedPr = (binding) => binding && activeAppendPrs.has(prKey(binding));
+    const externalMergeOnly = (order) => dep.kind === 'verified' && !activeAppends.has(order)
+      && (order.verificationStatus === 'merged_externally' || isExternallyMergedDelivery(order));
+    // Same-PR aliases must not turn a known external closeout into proof of verification.
+    const externalMergePrs = new Set(valid.filter(externalMergeOnly)
+      .filter((order) => mergedPrNumber(order))
+      .map((order) => `${orderRepo(order)}#${mergedPrNumber(order)}`));
+    const canUseMergeReceipt = (order, binding) => binding
+      && !externalMergeOnly(order) && !externalMergePrs.has(prKey(binding));
     const resolved = (order, outcome, binding, mergedAt) => ({
       dep, ready: true, rootStale,
       resolution: order !== root || outcome === 'pr_merged' ? {
@@ -313,7 +322,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
         entry.outcome === 'pr_merged' && entry.workOrderId === root.workOrderId
         && entry.replacementWorkOrderId === order.workOrderId && entry.repo === binding.repo
         && entry.prNumber === binding.prNumber && (entry.headSha || '') === binding.headSha);
-      if (hasMergedDependencyPr(order, binding) || receipt) {
+      if (canUseMergeReceipt(order, binding) && (hasMergedDependencyPr(order, binding) || receipt)) {
         return resolved(order, 'pr_merged', binding, receipt?.mergedAt);
       }
       if (order.verificationStatus === 'verified') return resolved(order, 'verified');
@@ -328,10 +337,12 @@ async function evaluateWorkOrderDependencies(workOrder, {
     }
     let unavailable = false;
     const live = valid.filter((order) => !isUnreachable(order, nowMs)
+      && !(externalMergeOnly(order) && order.verificationStatus === 'merged_externally')
       && (activeAppends.has(order) || !sharesReopenedPr(lineage.prBindings.get(order.workOrderId))));
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
-      if (binding && !isRejectedDelivery(order) && !activeAppends.has(order) && !sharesReopenedPr(binding)) {
+      if (canUseMergeReceipt(order, binding) && !isRejectedDelivery(order) && !activeAppends.has(order)
+        && !sharesReopenedPr(binding)) {
         if (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince))) {
           unavailable ||= typeof prReader === 'function';
           continue;
@@ -351,7 +362,9 @@ async function evaluateWorkOrderDependencies(workOrder, {
     return {
       dep, live, quietSince, rootStale, pending: truncated || unavailable,
       pendingReason: truncated ? 'lineage exceeds the exploration limit' : 'GitHub PR status is unavailable',
-      reason: `Prerequisite ${dep.workOrderId} cannot reach ${dep.kind === 'terminal' ? 'completion' : 'verified'}`
+      reason: externalMergeOnly(root)
+        ? `Prerequisite ${dep.workOrderId} merged outside Hub verification without a verified delivery.`
+        : `Prerequisite ${dep.workOrderId} cannot reach ${dep.kind === 'terminal' ? 'completion' : 'verified'}`
         + ` (${root.stoppedAt ? 'stopped' : (root.verificationStatus || root.status)}); no live delivery lineage.`,
     };
   }

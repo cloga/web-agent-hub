@@ -3,10 +3,13 @@
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { redact } = require('../lib/anomalyInbox');
+const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
 const { getStore } = require('../lib/store');
+const { FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick } = require('../lib/factoryMetamonitorTick');
 const {
   CONTROL_PLANES,
   PLANE_STATES,
+  METAMONITOR_INTERVAL_MS,
   evaluateFactoryHealth,
   runFactoryMetamonitor,
   readFactoryMetamonitorHeartbeat,
@@ -164,8 +167,9 @@ async function handleFactoryHealthCheckPost(request, _context, { store, env = pr
   });
 }
 
-async function runFactoryMetamonitorTimerTick({ store = getStore(), nowMs = Date.now(), env = process.env } = {}) {
-  return runFactoryMetamonitor({ store, nowMs, env, persist: true });
+function runFactoryMetamonitorTimerTick({ store = getStore(), nowMs, env } = {}) {
+  return withRoomSweepDeadline(Date.now() + FACTORY_TICK_LEASE_MS - 5_000,
+    () => runFactoryMetamonitorTick({ store, nowMs, env, intervalMs: METAMONITOR_INTERVAL_MS }));
 }
 
 for (const [name, route, methods, handler] of [
@@ -179,8 +183,7 @@ for (const [name, route, methods, handler] of [
 if (typeof app.timer === 'function') {
   // Independent 1-minute timer offset 30s from roomBatchTimeoutSweep (:00 every 1m) so a silent
   // sweep process cannot vouch for its own health and worst-case detection stays <= 5m P0 SLA.
-  // Note: Azure SWA Free Managed Functions support HTTP only (no timer execution); on Managed SWA,
-  // an independent authenticated external probe must invoke POST /api/super-master/factory-health/check.
+  // Managed SWA does not execute this timer; host heartbeats drive the same leased check.
   app.timer('factoryMetamonitorSweep', {
     schedule: '30 */1 * * * *',
     handler: async () => {

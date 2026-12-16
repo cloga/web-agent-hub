@@ -15,6 +15,13 @@ Module._load = function (request) {
 
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
+const patrol = require('../src/lib/prGovernancePatrol');
+const factoryMonitor = require('../src/lib/factoryMetamonitorTick');
+const { handleHostHeartbeat } = require('../src/functions/hosts');
+const sessions = require('../src/functions/sessions');
+const wake = require('../src/lib/superMasterThroughputWake');
 const { workOrderGeneration } = require('../src/lib/dueWorkOrderSweep');
 const {
   PATROL_INTERVAL_MS,
@@ -257,6 +264,252 @@ async function seedStandardHosts(store) {
     workspaceTree: [makeWorkspace('ws-gamma', 'acme/gamma', 'github.com')],
   });
 }
+
+test('authenticated heartbeat isolates a cancelled PR patrol and throttles each patrol independently', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  setEnv(t, { HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }) });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: BASE_TIME });
+  t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {});
+  const cadenceStarted = Promise.withResolvers();
+  const releaseCadence = Promise.withResolvers();
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async ({ triggerHostId }) => {
+    if (triggerHostId !== 'shared') return;
+    cadenceStarted.resolve();
+    await releaseCadence.promise;
+  });
+  t.mock.method(console, 'error', () => {});
+  let factoryAttempts = 0;
+  const factoryTick = t.mock.method(factoryMonitor, 'runFactoryMetamonitorTick', async ({ nowMs }) => {
+    if (++factoryAttempts === 1) return { skipped: true, reason: 'lease_lost' };
+    return { nextAtMs: nowMs + 4 * MIN_MS, skipped: true, reason: 'not_due' };
+  });
+  let aborted = false;
+  let prAttempts = 0;
+  const prTick = t.mock.method(patrol, 'runPrGovernancePatrolTick', async () => {
+    if (++prAttempts > 1) return { nextAtMs: Date.now() + PATROL_INTERVAL_MS };
+    await new Promise((_, reject) => {
+      const signal = roomSweepSignal();
+      signal.addEventListener('abort', () => { aborted = true; reject(signal.reason); }, { once: true });
+    });
+  });
+  const heartbeat = (hostId, token) => handleHostHeartbeat({
+    headers: new Headers({ authorization: `Bearer ${token}`, 'x-hub-host-id': hostId }),
+    json: async () => ({}),
+  });
+  assert.equal((await heartbeat('shared', 'invalid')).status, 401);
+  assert.equal(prTick.mock.callCount(), 0);
+  const first = heartbeat('shared', 'heartbeat-token');
+  await cadenceStarted.promise;
+  const overlapping = heartbeat('shared', 'heartbeat-token');
+  await new Promise(setImmediate);
+  const patrolsDuringCadence = [prTick.mock.callCount(), factoryTick.mock.callCount()];
+  releaseCadence.resolve();
+  assert.deepEqual(patrolsDuringCadence, [0, 0], 'patrols must not compete with in-flight cadence');
+  assert.equal((await overlapping).status, 200);
+  await new Promise(setImmediate);
+  assert.equal(factoryTick.mock.callCount(), 1);
+  assert.equal((await heartbeat('other', 'other-token')).status, 200);
+  t.mock.timers.tick(4_500);
+  assert.equal((await first).status, 200);
+  assert.equal(aborted, true);
+  assert.equal(prTick.mock.callCount(), 1);
+  t.mock.timers.setTime(BASE_TIME + MIN_MS);
+  assert.equal((await heartbeat('shared', 'heartbeat-token')).status, 200);
+  assert.equal(prTick.mock.callCount(), 2);
+  assert.equal(factoryTick.mock.callCount(), 2, 'lease loss retries promptly');
+  t.mock.timers.setTime(BASE_TIME + 4 * MIN_MS);
+  assert.equal((await heartbeat('other', 'other-token')).status, 200);
+  assert.equal(factoryTick.mock.callCount(), 2);
+  t.mock.timers.setTime(BASE_TIME + 5 * MIN_MS);
+  assert.equal((await heartbeat('other', 'other-token')).status, 200);
+  assert.equal(factoryTick.mock.callCount(), 3, 'honor the persisted due time, not another full interval');
+  assert.equal(prTick.mock.callCount(), 2);
+  t.mock.timers.setTime(BASE_TIME + 16 * MIN_MS);
+  assert.equal((await heartbeat('shared', 'heartbeat-token')).status, 200);
+  assert.equal(prTick.mock.callCount(), 3);
+});
+
+test('merged zombie releases path and PR dependencies without granting approval or closing live work', async (t) => {
+  const store = new MemoryStore();
+  const repo = 'acme/alpha';
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  await seedStandardHosts(store);
+  await store.upsertHost({ hostId: 'shared', activeTurnIds: ['t_live'], lastSeenAt: new Date(nowMs).toISOString() });
+  await store.createSession({ sessionId: 'sm-owner', memberId: 'owner', hostId: 'shared', isSuperMaster: true });
+  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]) });
+  const startedAt = new Date(nowMs - HOUR_MS).toISOString();
+  for (const [id, turnId, number] of [
+    ['zombie', 't_zombie', 318], ['live', 't_live', 319], ['changed', 't_changed', 320],
+    ['pending', 't_pending', 321], ['append', 't_append', 322], ['issue', 't_issue', 323], ['receipt', 't_receipt', 324],
+    ['conflicting', 't_conflicting', 325], ['queued-append', 't_queued_append', 326], ['race', 't_race', 327],
+  ]) {
+    const binding = { repo, prNumber: number, headSha: sha(number) };
+    await store.createWorkOrder('sm-owner', {
+      workOrderId: id, status: 'running', createdAt: startedAt,
+      pendingHumanApproval: id === 'zombie', dispatchedBySuperMasterSessionId: 'sm-owner',
+      verificationStatus: id === 'zombie' ? 'escalated' : id === 'append' ? 'pending_verification' : 'pending_delivery',
+      configSnapshot: { projectRepo: { repo } },
+      conflictPaths: [id === 'zombie' ? 'api/src' : `docs/${id}.md`],
+      ...(['zombie', 'live', 'changed', 'conflicting', 'queued-append', 'race'].includes(id) ? binding : {}),
+      ...(id === 'pending' ? { verificationAutoRestartPending: true, verificationReworkPending: true } : {}),
+      nodes: { shared: {
+        status: id === 'append' ? 'completed' : 'running', startedAt, turnId: id === 'append' ? 't_original' : turnId,
+        execSessionId: `execution_${id}`,
+        ...(['pending', 'conflicting'].includes(id) ? { backgroundWait: {
+          deliveryBinding: { ...binding, turnId, workOrderId: id, ...(id === 'conflicting' ? {
+            prNumber: undefined, headSha: sha(399),
+          } : {}) },
+        } } : {}),
+      } },
+      ...(id === 'append' ? { appends: [{
+        status: 'running', rework: true, appendId: 'append-rework', startedAt, turnId, execSessionId: 'execution_append',
+        targetHostId: 'shared', backgroundWait: { deliveryBinding: { ...binding, turnId, workOrderId: id } },
+      }] } : id === 'queued-append' ? { appends: [{ status: 'queued', appendId: 'not-yet-dispatched' }] } : {}),
+    });
+  }
+  await store.saveWorkOrderIssueLink({
+    issue: { repo, number: 42, key: `${repo}#42` }, roomId: 'sm-owner', workOrderId: 'issue',
+    sourceCreatedAt: startedAt, prNumbers: [323],
+  }, async () => true);
+  await store.createSession({
+    sessionId: 'execution_receipt', hostId: 'shared', memberId: 'owner', hidden: true,
+    workOrderId: 'receipt', workOrderRoomId: 'sm-owner',
+  });
+  await store.appendMessage('execution_receipt', {
+    turnId: 't_receipt', role: 'assistant', status: 'completed', createdAt: new Date(nowMs - 20 * MIN_MS).toISOString(),
+    content: `\`\`\`json\n${JSON.stringify({
+      state: 'pr_ready', prNumber: 324, prUrl: `https://github.com/${repo}/pull/324`, headSha: sha(324),
+    })}\n\`\`\``,
+  });
+  const queued = await store.createWorkOrder('sm-owner', {
+    workOrderId: 'queued', status: 'queued_blocked', prompt: 'Run after the merged change.',
+    createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo } },
+    dependsOn: [{ kind: 'pr_merged', repo, prNumber: 318 }],
+    conflictPaths: ['api/src/functions/hosts.js'],
+    queuedDispatchSpec: { targetHostId: 'shared', executionMode: 'readonly', projectRepo: { repo } },
+  });
+  const blockers = await evaluateWorkOrderDependencies(queued, {
+    roomOrders: await store.listWorkOrders('sm-owner'), prReader: async () => ({ merged: true }),
+  });
+  assert.ok(blockers.blockers.some(({ kind }) => kind === 'conflict_paths'));
+  const mergedAt = new Date(nowMs - 40 * MIN_MS).toISOString();
+  const fetchImpl = async (input, { method }) => {
+    assert.equal(method, 'GET');
+    const tail = new URL(input).pathname.split('/').at(-1);
+    if (tail === 'pulls') return Response.json([]);
+    const number = Number(tail);
+    if (number === 327) {
+      await store.mutateWorkOrder('sm-owner', 'race', ({ nodes }) => ({ patch: {
+        nodes: { shared: { ...nodes.shared, startedAt: new Date().toISOString(), turnId: 't_new' } },
+      } }));
+    }
+    return Response.json({
+      ...makePr(repo, number, { state: 'closed', headSha: sha(number === 320 ? 321 : number) }),
+      merged: true, merged_at: mergedAt, merge_commit_sha: sha(number, 'b'),
+    });
+  };
+  for (let offset = 0; offset < 10; offset += 1) {
+    const tickAt = nowMs + offset * PATROL_INTERVAL_MS;
+    t.mock.timers.setTime(tickAt);
+    await store.upsertHost({ hostId: 'shared', activeTurnIds: ['t_live'], lastSeenAt: new Date(tickAt).toISOString() });
+    await runPrGovernancePatrol({ store, member: OWNER, repoFilter: repo, nowMs: tickAt, fetchImpl });
+  }
+  const zombie = await store.getWorkOrder('sm-owner', 'zombie');
+  assert.equal(zombie.status, 'completed');
+  assert.equal(zombie.verificationStatus, 'escalated');
+  assert.equal(zombie.pendingHumanApproval, true);
+  assert.equal(zombie.mergeState.reconciliation.source, 'github_pull_request');
+  assert.equal(zombie.mergeState.mergedAt, mergedAt);
+  assert.equal(zombie.releaseStatus.merged.sha, sha(318, 'b'));
+  assert.equal((await store.getWorkOrder('sm-owner', 'live')).status, 'running');
+  assert.equal((await store.getWorkOrder('sm-owner', 'changed')).status, 'running');
+  for (const id of ['conflicting', 'queued-append', 'race']) {
+    assert.equal((await store.getWorkOrder('sm-owner', id)).status, 'running', id);
+  }
+  for (const id of ['pending', 'append', 'issue', 'receipt']) {
+    const reconciled = await store.getWorkOrder('sm-owner', id);
+    assert.equal(reconciled.status, 'completed', id);
+    assert.equal(reconciled.verificationStatus, 'merged_externally', id);
+    assert.equal(reconciled.mergeState.status, 'merged', id);
+    assert.equal(reconciled.verificationReworkPending, false, id);
+    assert.equal(reconciled.verificationAutoRestartPending, false, id);
+    assert.ok(!(reconciled.appends || []).some((append) => append.status === 'running'), id);
+    assert.equal((await sessions.triggerSuperMasterWorkOrderVerification(store, 'sm-owner', reconciled))?.workOrder?.verificationStatus,
+      'merged_externally');
+  }
+  const promoted = await sessions.promoteQueuedBlockedWorkOrder(store, 'sm-owner', 'queued', {
+    nowMs, prReader: () => assert.fail('Local GitHub receipt should satisfy the PR dependency'),
+  });
+  assert.equal(promoted.state, 'dispatched');
+  assert.equal((await store.getWorkOrder('sm-owner', 'queued')).status, 'running');
+  const pending = await store.getWorkOrder('sm-owner', 'pending');
+  const dependent = (kind) => evaluateWorkOrderDependencies({
+    workOrderId: 'dependent', dependsOn: [{ kind, workOrderId: 'pending' }],
+  }, { roomOrders: [pending] });
+  assert.equal((await dependent('terminal')).state, 'ready');
+  assert.match((await dependent('verified')).blockers[0].reason, /outside Hub verification/);
+  await sessions.runRoomBatchSweepTick(store);
+  const afterSweep = await store.getWorkOrder('sm-owner', 'pending');
+  assert.equal(afterSweep.status, 'completed');
+  assert.equal(afterSweep.verificationStatus, 'merged_externally');
+  assert.equal(await store.getPendingTurn('shared', 't_pending'), null);
+  const { evaluateFactoryHealth } = require('../src/lib/factoryMetamonitor');
+  const health = await evaluateFactoryHealth({ store, members: [OWNER], nowMs: Date.now() + HOUR_MS });
+  assert.ok(!health.alerts.some(({ plane }) => plane === 'verification'));
+});
+
+test('persistent PR stall wakes the owner once across cold starts, while healthy ticks never queue work', async (t) => {
+  const { store, backing } = createAzureStore();
+  const repo = 'acme/alpha';
+  const ownerSessionId = 'sm-owner';
+  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]) });
+  t.mock.timers.enable({ apis: ['Date'], now: BASE_TIME });
+  await store.saveAgentNode({ agentId: 'shared', allowedMembers: ['owner'] });
+  await store.createSession({ sessionId: ownerSessionId, memberId: 'owner', hostId: 'shared', isSuperMaster: true });
+  const queue = require('../src/functions/sessionQueue');
+  const submit = queue.submitSessionTurn;
+  const enqueue = t.mock.method(queue, 'submitSessionTurn',
+    async (activeStore, sessionId, member, body, options) => {
+      assert.equal(sessionId, ownerSessionId);
+      assert.equal(member.memberId, 'owner');
+      assert.equal(body.executionMode, 'readonly');
+      assert.match(body.prompt, /"kind":"stalled_pr","repo":"acme\/alpha","prNumber":21/);
+      if (Date.now() >= BASE_TIME + 150 * MIN_MS) return submit(activeStore, sessionId, member, body, options);
+      return { status: 202, jsonBody: { turnId: 'queued-wake' } };
+    });
+  const pr = makePr(repo, 21);
+  const fetchImpl = async (input) => Response.json(new URL(input).pathname.endsWith('/pulls') ? [pr] : {
+    total_count: 1, check_runs: [{ id: 21, name: 'CI', head_sha: pr.head.sha, status: 'completed', conclusion: 'success' }],
+  });
+  for (const minute of [0, 15, 30, 45, 90]) {
+    const nowMs = BASE_TIME + minute * MIN_MS;
+    t.mock.timers.setTime(nowMs);
+    const current = createAzureStore(backing).store;
+    await current.upsertHost({
+      hostId: 'shared', lastSeenAt: new Date(nowMs).toISOString(),
+      workspaceTree: [makeWorkspace('ws-alpha', repo)],
+    });
+    const result = await runPrGovernancePatrolTick({ store: current, members: [OWNER], nowMs, fetchImpl });
+    assert.equal(result.ok, true, JSON.stringify(result.errors));
+    assert.equal(enqueue.mock.callCount(), minute < 30 ? 0 : minute < 90 ? 1 : 2);
+  }
+  const nowMs = BASE_TIME + 150 * MIN_MS;
+  t.mock.timers.setTime(nowMs);
+  await store.upsertHost({ hostId: 'shared', lastSeenAt: new Date(nowMs).toISOString() });
+  const attempt = () => wake.wakeSuperMasterOnStall({
+    store: createAzureStore(backing).store, member: OWNER, source: 'pr_governance', nowMs,
+    findings: [{ kind: 'stalled_pr', repo, prNumber: 21 }],
+  });
+  await Promise.all([attempt(), attempt()]);
+  assert.equal(enqueue.mock.callCount(), 3);
+  const pending = await store.listPendingTurns('shared');
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].sessionId, ownerSessionId);
+  assert.equal(pending[0].envelope.payload.executionMode, 'readonly');
+});
 
 test('constants match #124 P0 acceptance specification', () => {
   assert.equal(PATROL_INTERVAL_MS, 15 * MIN_MS);

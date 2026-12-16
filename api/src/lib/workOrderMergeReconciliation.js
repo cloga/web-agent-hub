@@ -1,16 +1,26 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
+const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
+const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult, dispatchHostPrMerge,
   reconcileTier1BranchUpdate, branchSyncFallback } = require('./superMasterVerifier');
+const { appendTarget, executionReceiptId, isActiveAppend } = require('./workOrderAppendLifecycle');
+const {
+  boundWorkOrderPr, matchesExecutionReceipt, isTerminalExecutionReceipt, extractWorkOrderDeliveryEvidence,
+} = require('./workOrderDeliveryEvidence');
+const { TERMINAL_NODE_STATUSES, deliveryAppends } = require('./workOrders');
+const { mergeReconciliationGeneration } = require('./workOrderMergeState');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
 const READ_WINDOW_MS = 15 * 60_000;
 const READ_TIMEOUT_MS = 1500;
+const MERGED_TURN_GRACE_MS = 5 * 60_000;
+const STALE_EXECUTION_MS = 30 * 60_000;
 
 function due(order, nowMs) {
   if (!hasPendingMergeReceipt(order)) return false;
@@ -111,4 +121,163 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
   return saved.workOrder;
 }
 
-module.exports = { reconcileMergeReceipt };
+function runningMergeScope(order, nowMs) {
+  if (order.status !== 'running' || order.stoppedAt || order.supersededBy || order.humanResolvedAt || order.continuationReservation
+    || order.verificationStatus === 'stopped' || hasPendingMergeReceipt(order)
+    || order.configSnapshot?.executionMode === 'readonly'
+    || order.configSnapshot?.deliveryContract?.state === 'issue_created') return null;
+  const active = (order.appends || []).filter((append) => isActiveAppend(append) || append?.status === 'retrying');
+  if (active.length > 1 || active.some(({ status, startedAt }) => status !== 'running' || !Number.isFinite(Date.parse(startedAt)))) return null;
+  const append = active[0];
+  const project = order.configSnapshot?.projectRepo || order.projectRepo;
+  const repo = normalizeRepo(project?.repo || project) || (!append && boundWorkOrderPr(order)?.repo);
+  if (!repo) return null;
+  const nodes = Object.entries(order.nodes || {});
+  if (!nodes.length) return null;
+  const target = append && appendTarget(order, append);
+  const turns = nodes.flatMap(([hostId, node]) => !append?.execSessionId && append
+    && hostId === target.hostId && node.turnId === append.turnId ? [] : [{ hostId, sessionId: node.execSessionId, record: node }]);
+  if (append) turns.push({ ...target, record: append, append });
+  if (turns.some(({ hostId, sessionId, record }) => record.dispatchStatus === 'pending'
+    || (!TERMINAL_NODE_STATUSES.has(record.status) && (record.status !== 'running' || !hostId || !sessionId || !record.turnId)))) return null;
+  const latestStart = Math.max(...[
+    order.createdAt, order.dequeuedAt, ...nodes.map(([, node]) => node.startedAt),
+    ...(order.appends || []).map((append) => append.startedAt),
+  ].map(Date.parse).filter(Number.isFinite));
+  if (!Number.isFinite(latestStart) || nowMs - latestStart < MERGED_TURN_GRACE_MS) return null;
+  return { repo, append, turns, dispatchedAt: new Date(latestStart).toISOString() };
+}
+
+async function executionReceipt(store, order, { record, sessionId, append, hostId }) {
+  const { turnId } = record;
+  const canonical = await store.getInsertedMessage(sessionId, executionReceiptId(turnId, append));
+  if (canonical) return canonical;
+  const session = await store.getSession(sessionId);
+  if (session?.hostId !== hostId || session?.workOrderId !== order.workOrderId
+    || session?.workOrderRoomId !== order.roomId) return null;
+  const page = await store.listMessagePage(sessionId, { limit: 20 });
+  return page?.messages.findLast((message) => message.turnId === turnId && isTerminalExecutionReceipt(message));
+}
+
+function prBinding(value, repo) {
+  if (!value || (!value.prNumber && !value.prUrl && !value.headSha && !value.repo)) return undefined;
+  const url = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/i.exec(value.prUrl || '');
+  const prNumber = Number(value.prNumber || url?.[2] || 0);
+  const headSha = String(value.headSha || '').toLowerCase();
+  if (!Number.isSafeInteger(prNumber) || prNumber < 0
+    || (value.repo && normalizeRepo(value.repo) !== repo)
+    || (value.prUrl && (normalizeRepo(url?.[1]) !== repo || Number(url?.[2]) !== prNumber))
+    || (headSha && !/^[a-f0-9]{40}$/.test(headSha))) return null;
+  return { repo, prNumber, headSha };
+}
+
+async function observeRunningMerge(store, order, nowMs, readIssueLink) {
+  const scope = runningMergeScope(order, nowMs);
+  if (!scope) return null;
+  const { repo, turns, append, dispatchedAt } = scope;
+  const deliveryKey = `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
+  const precheck = !append && order.verificationPrecheck;
+  const currentPrecheck = precheck && (precheck.deliveryKey === deliveryKey
+    || (!precheck.deliveryKey && deliveryKey === '1:0')) ? precheck : null;
+  const initial = deliveryKey === '1:0' && !order.appends?.length;
+  const current = !append && (initial || currentPrecheck) ? boundWorkOrderPr(order) : null;
+  const operation = order.configSnapshot?.deliveryContract;
+  const sources = [current, currentPrecheck?.prReady, append?.deliveryEvidence, operation?.state === 'pr_merged' ? operation : null];
+  if (initial) sources.push(order, order.deliveryEvidence, order.releaseEvidence, order.mergeState);
+  let settled = true;
+  for (const turn of turns) {
+    const { hostId, sessionId, record } = turn;
+    if (TERMINAL_NODE_STATUSES.has(record.status)) continue;
+    roomSweepSignal()?.throwIfAborted();
+    const host = await store.getHost(hostId);
+    const seen = Date.parse(host?.lastSeenAt);
+    const fresh = nowMs - seen < HOST_ONLINE_TTL_MS;
+    const receipt = await executionReceipt(store, order, turn);
+    const wait = record.backgroundWait?.deliveryBinding;
+    if (wait && !matchesExecutionReceipt({ turnId: record.turnId, deliveryBinding: wait }, order, sessionId, record.turnId)) return null;
+    if (receipt && (!matchesExecutionReceipt(receipt, order, sessionId, record.turnId)
+      || !(Date.parse(receipt.createdAt) >= Date.parse(record.startedAt || order.createdAt)))) return null;
+    if (!append || turn.append) {
+      const evidence = receipt?.deliveryEvidenceResolved ? receipt.deliveryEvidence
+        : receipt && extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId: record.turnId });
+      if (evidence?.deliveryEvidenceError || (receipt?.deliveryEvidence && !evidence)) return null;
+      sources.push(wait, record.deliveryEvidence, receipt?.deliveryBinding, evidence);
+    }
+    if ((fresh && host.activeTurnIds?.includes(record.turnId)) || await store.getPendingTurn(hostId, record.turnId)) {
+      settled = false;
+    } else if (receipt && isTerminalExecutionReceipt(receipt)) {
+      if (!(nowMs - Date.parse(receipt.createdAt) >= MERGED_TURN_GRACE_MS)) settled = false;
+    } else {
+      const lastActivity = Date.parse(record.backgroundWait?.lastHeartbeatAt || record.startedAt || order.createdAt);
+      if (!(nowMs - lastActivity >= STALE_EXECUTION_MS) || Date.parse(record.backgroundWait?.deadlineAt) > nowMs
+        || (fresh ? (!Array.isArray(host.activeTurnIds) || seen < lastActivity) : !(nowMs - seen >= STALE_EXECUTION_MS))) settled = false;
+    }
+  }
+  const bindings = sources.map((source) => prBinding(source, repo)).filter((binding) => binding !== undefined);
+  if (bindings.includes(null)) return null;
+  const numbers = new Set(bindings.map((binding) => binding.prNumber).filter(Boolean));
+  if (numbers.size > 1) return null;
+  const heads = new Set(bindings.map((binding) => binding.headSha).filter(Boolean));
+  if (heads.size > 1) return null;
+  let binding = bindings.find(({ prNumber }) => prNumber);
+  if (!binding && initial && readIssueLink) {
+    const link = await store.getWorkOrderIssueLink(repo, order.roomId, order.workOrderId);
+    if (link?.sourceCreatedAt === order.createdAt && link.roomId === order.roomId && link.workOrderId === order.workOrderId
+      && normalizeRepo(link.issue?.repo) === repo && link.prNumbers?.length === 1) {
+      binding = prBinding({ prNumber: link.prNumbers[0] }, repo);
+    }
+  }
+  if (!binding) return null;
+  const expectedBaseRef = (initial && order.mergeState?.expectedBaseRef) || currentPrecheck?.reviewBase?.ref || undefined;
+  return { settled, candidate: { ...binding, headSha: [...heads][0] || '', dispatchedAt, expectedBaseRef } };
+}
+
+async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, openNumbers, ownsLease, readIssueLink }) {
+  const observed = await observeRunningMerge(store, order, nowMs, readIssueLink);
+  if (!observed || openNumbers.has(observed.candidate.prNumber)) return null;
+  const { candidate } = observed;
+  const receipt = await reader.readMergeReceipt(candidate, nowMs, { allowLegacyBinding: true });
+  roomSweepSignal()?.throwIfAborted();
+  const age = nowMs - Date.parse(receipt.mergedAt);
+  if (!receipt.mergeCommitSha || age < MERGED_TURN_GRACE_MS) return null;
+  const stall = age >= STALE_EXECUTION_MS
+    ? { kind: 'merged_execution_unsettled', repo: candidate.repo, prNumber: candidate.prNumber } : null;
+  if (!observed.settled) return stall;
+  const at = new Date(nowMs).toISOString();
+  const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, async (latest) => {
+    if (!isDeepStrictEqual(latest, order)) return { abort: true };
+    const current = await observeRunningMerge(store, latest, nowMs, readIssueLink);
+    if (!isDeepStrictEqual(current?.candidate, candidate)) return { abort: true };
+    if (!current.settled) return { abort: true, result: 'execution_unsettled' };
+    if (!await ownsLease()) return { abort: true };
+    roomSweepSignal()?.throwIfAborted();
+    const { repo, prNumber } = candidate;
+    const mergeState = {
+      repo, prNumber, headSha: receipt.headSha, ...(candidate.expectedBaseRef ? { expectedBaseRef: candidate.expectedBaseRef } : {}),
+      prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+      reconciliation: { externalGeneration: mergeReconciliationGeneration(latest) },
+    };
+    // A GitHub receipt confirms the merge, not a Hub review or human approval.
+    const confirmed = confirmedMergePatch({ ...latest, mergeState, verificationPrecheck: null }, {
+      ...receipt, verifiedAt: at, source: 'github_pull_request',
+    });
+    const settle = (record) => record.status === 'running'
+      ? { ...record, status: 'completed', completedAt: at, backgroundWait: null, mergeReconciledAt: at } : record;
+    const nodes = Object.fromEntries(Object.entries(latest.nodes).map(([id, node]) => [id, settle(node)]));
+    return {
+      patch: {
+        status: 'completed', completedAt: at, nodes,
+        ...(latest.appends?.length ? { appends: latest.appends.map(settle) } : {}),
+        verificationStatus: latest.verificationStatus === 'escalated' ? 'escalated' : 'merged_externally',
+        verificationReworkPending: false, verificationAutoRestartPending: false, verificationAlertPending: false,
+        verificationSerial: null, verificationSerialRework: null, verificationBaseRetry: null, triageState: '',
+        mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus,
+      },
+      result: 'reconciled',
+    };
+  });
+  if (saved.result === 'reconciled') await notifyMergeResult(saved.workOrder, send);
+  return saved.result === 'execution_unsettled' ? stall : null;
+}
+
+module.exports = { reconcileMergeReceipt, runningMergeScope, reconcileRunningMergedOrder };

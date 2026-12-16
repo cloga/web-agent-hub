@@ -1,0 +1,61 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { loadMembers } = require('./auth');
+const { runFactoryMetamonitor } = require('./factoryMetamonitor');
+const { roomSweepSignal } = require('./roomSweepDeadline');
+const throughputWake = require('./superMasterThroughputWake');
+
+const FACTORY_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
+const FACTORY_TICK_KEY = '!factory-metamonitor:tick';
+const FACTORY_TICK_LEASE_MS = 30_000;
+
+async function runFactoryMetamonitorTick({
+  store, nowMs = Date.now(), env = process.env, intervalMs = FACTORY_HEARTBEAT_INTERVAL_MS,
+} = {}) {
+  const slot = await store.getProtocolProbe(FACTORY_TICK_KEY);
+  const previous = slot?.value;
+  const nextAtMs = (previous?.lastSuccessAtMs ?? -Infinity) + intervalMs;
+  if (nextAtMs > nowMs) return { skipped: true, reason: 'not_due', nextAtMs };
+  if (previous?.leaseUntil > nowMs) {
+    return { skipped: true, reason: 'lease_active', nextAtMs: previous.leaseUntil };
+  }
+  const lease = { token: randomUUID(), leaseUntil: nowMs + FACTORY_TICK_LEASE_MS, lastSuccessAtMs: previous?.lastSuccessAtMs };
+  if (!await store.saveProtocolProbe(FACTORY_TICK_KEY, slot?.etag, lease)) {
+    return { skipped: true, reason: 'lease_contended' };
+  }
+
+  let members, result;
+  const signal = roomSweepSignal();
+  const finish = async (lastSuccessAtMs) => {
+    const current = await store.getProtocolProbe(FACTORY_TICK_KEY);
+    return current?.value?.token === lease.token
+      && await store.saveProtocolProbe(FACTORY_TICK_KEY, current.etag, { lastSuccessAtMs });
+  };
+  try {
+    members = loadMembers(env);
+    result = await runFactoryMetamonitor({ store, nowMs, env, members, persist: true, intervalMs });
+    signal?.throwIfAborted();
+    if (!result.persisted) throw new Error(result.persistError || 'Factory metamonitor did not persist its check.');
+  } catch (error) {
+    if (!signal?.aborted) {
+      await finish(lease.lastSuccessAtMs).catch((cleanupError) => {
+        console.warn('[factory-metamonitor] Failed to release tick lease.', cleanupError.name);
+      });
+    }
+    throw error;
+  }
+  if (!await finish(nowMs)) return { skipped: true, reason: 'lease_lost' };
+  signal?.throwIfAborted();
+  const owners = members.filter((member) => member.role === 'owner');
+  if (owners.length === 1 && owners[0].memberId === result.owner) {
+    const findings = result.alerts.filter((alert) => alert.severity === 'P0' && alert.status === 'open'
+      && alert.occurrences > 1 && nowMs - Date.parse(alert.firstSeenAt) >= FACTORY_HEARTBEAT_INTERVAL_MS)
+      .map(({ plane, state }) => ({ kind: 'critical_factory_health', plane, state }));
+    await throughputWake.wakeSuperMasterOnStall({ store, member: owners[0], source: 'factory_metamonitor', findings, nowMs })
+      .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
+  }
+  return { ...result, nextAtMs: nowMs + intervalMs };
+}
+
+module.exports = { FACTORY_HEARTBEAT_INTERVAL_MS, FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick };

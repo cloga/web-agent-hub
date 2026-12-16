@@ -2918,6 +2918,7 @@ test('persistent slow summary history reads across cold SWA heartbeats cannot st
 
 test('cold SWA follow-up flush isolates a slow reread and queues its due sibling', async (t) => {
   const { store, smSession } = await fixture(t);
+  t.mock.method(require('../src/lib/factoryMetamonitorTick'), 'runFactoryMetamonitorTick', async () => {});
   const nowMs = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: nowMs });
   t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});

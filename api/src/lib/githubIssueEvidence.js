@@ -66,15 +66,17 @@ function parseIssueRef(input) {
   return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number, key: `${repo}#${number}` } : null;
 }
 
-function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), env = process.env, fetchImpl } = {}) {
+function createGitHubIssueReader(rawRepo, {
+  signal = AbortSignal.timeout(8500), env = process.env, token, fetchImpl,
+} = {}) {
   const repo = normalizeRepo(rawRepo);
   if (!repo) throw new TypeError('Expected a GitHub owner/repo.');
   const prefix = `${API}/${repo}`;
   const web = `${WEB}/${repo}`;
-  const repoReadToken = () => premergeReadTokenForRepo(repo, env);
+  const repoReadToken = () => token ?? premergeReadTokenForRepo(repo, env);
   async function read(path, accessToken = '', requestSignal = signal) {
     try {
-      const response = await (fetchImpl || globalThis.fetch)(`${prefix}${path}`, {
+      const response = await (fetchImpl ?? globalThis.fetch)(`${prefix}${path}`, {
         method: 'GET', redirect: 'manual', signal: requestSignal,
         headers: {
           Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
@@ -341,13 +343,14 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     return parent === headSha.toLowerCase() ? { verified: true, isAncestor: true } : { verified: false };
   }
 
-  async function readMergeReceipt({ prNumber, headSha, dispatchedAt, expectedBaseRef }, nowMs) {
-    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !commitSha(headSha) || !date(dispatchedAt)) {
+  async function readMergeReceipt({ prNumber, headSha, dispatchedAt, expectedBaseRef }, nowMs, { allowLegacyBinding = false } = {}) {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !date(dispatchedAt)
+      || (!commitSha(headSha) && !(allowLegacyBinding && headSha === ''))) {
       return { reason: 'invalid_merge_binding' };
     }
     const { value: pr, unavailable } = await getPullRequest(prNumber, repoReadToken());
     if (!pr) return { reason: unavailable ? 'github_unavailable' : 'pr_not_confirmed' };
-    if (pr.head?.sha !== headSha) return { reason: 'head_mismatch' };
+    if (!commitSha(pr.head?.sha) || (headSha && pr.head.sha !== headSha)) return { reason: 'head_mismatch' };
     if (expectedBaseRef && pr.base?.ref !== expectedBaseRef) return { reason: 'base_mismatch' };
     // GitHub can return a test merge SHA for an open PR. It is not a receipt.
     if (pr.state !== 'closed' || pr.merged !== true || pr.draft !== false) return { reason: 'merge_not_confirmed' };
@@ -357,7 +360,10 @@ function createGitHubIssueReader(rawRepo, { signal = AbortSignal.timeout(8500), 
     const mergedAt = Date.parse(pr.merged_at);
     const earliest = Math.floor(Date.parse(dispatchedAt) / 1000) * 1000;
     if (!(mergedAt >= earliest && mergedAt <= nowMs)) return { reason: 'outside_dispatch_window' };
-    return { mergeCommitSha: pr.merge_commit_sha, mergedAt: pr.merged_at };
+    return {
+      mergeCommitSha: pr.merge_commit_sha, mergedAt: pr.merged_at,
+      ...(allowLegacyBinding ? { headSha: pr.head.sha.toLowerCase() } : {}),
+    };
   }
 
   function snapshotFailure(page, resource) {

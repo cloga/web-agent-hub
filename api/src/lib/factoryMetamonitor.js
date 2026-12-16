@@ -2,11 +2,13 @@
 
 const crypto = require('node:crypto');
 const { loadMembers } = require('./auth');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { deliveryAppends, isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const {
@@ -213,14 +215,25 @@ function isSupersededOrClosedOrder(order) {
   );
 }
 
+const hasPendingGoalApproval = (order) => order.pendingHumanApproval === true || order.pendingApproval === true
+  || order.escalationMeta?.blockerCategory === 'l3_human_approval';
+const hasOpenFollowup = (order) => order.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status);
+const hasUnsettledGoalGate = ({ goalGate }) => goalGate
+  && (goalGate.settlement?.status !== 'settled' || !goalGate.settlement.settlementId);
+
 function isOrderGoalCompleted(order) {
   if (!order) return true;
   if (isSupersededOrClosedOrder(order)) return true;
+  if (order.verificationStatus === 'merged_externally') {
+    return isExternallyMergedDelivery(order) && !hasPendingGoalApproval(order) && !hasHumanBoundary(order)
+      && !hasLiveWork(order) && !order.verificationAutoRestartPending && order.triageState !== LEAD_TRIAGE
+      && !hasOpenFollowup(order) && !hasUnsettledGoalGate(order);
+  }
   if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return true;
   if (order.pendingHumanApproval === true || order.pendingApproval === true) return false;
   if (hasPendingMergeReceipt(order)) return false;
   if (order.verificationReworkPending === true) return false;
-  if (order.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return false;
+  if (hasOpenFollowup(order)) return false;
   if (['pending_delivery', 'pending_verification', 'preparing', 'verifying', LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE]
     .includes(order.verificationStatus)) return false;
   if (order.triageState === LEAD_TRIAGE) return false;
@@ -791,6 +804,7 @@ async function evaluateSchedulerFollowupPlane({
         const recoverable = depEval.stallEvidence.recoverable;
         if (recoverable.length && dependencyRepair?.remaining > 0
           && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
+          roomSweepSignal()?.throwIfAborted();
           const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, recoverable });
           if (updated) {
             dependencyRepair.remaining--;
@@ -1401,11 +1415,10 @@ function resolveIncompleteGoalAccountability(order, roomSession, nowMs) {
     || '',
   ).trim();
 
-  const isL3Gated = Boolean(
-    order.pendingHumanApproval === true
-    || order.pendingApproval === true
-    || order.escalationMeta?.blockerCategory === 'l3_human_approval',
-  );
+  const isL3Gated = hasPendingGoalApproval(order);
+  const externalMerge = order.verificationStatus === 'merged_externally';
+  const humanBoundary = hasHumanBoundary(order)
+    || (externalMerge && (order.humanDecisions || []).some(({ status }) => status === 'pending'));
 
   let nextAction = '';
   let deadlineMs = NaN;
@@ -1447,16 +1460,22 @@ function resolveIncompleteGoalAccountability(order, roomSession, nowMs) {
       || Number(order.triageParentHandbackLeaseUntil || 0)
       || parseMs(order.triageDeadlineAt || order.deadlineAt)
       || ((parseMs(order.lastTriagedAt || order.updatedAt) || nowMs) + TRIAGE_DEADLINE_MS);
-  } else if (order.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) {
+  } else if (externalMerge && humanBoundary) {
+    nextAction = 'await_human_boundary_decision';
+    deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.updatedAt || order.createdAt) || nowMs) + DAY_MS);
+  } else if (hasOpenFollowup(order)) {
     nextAction = 'wake_and_dispose_followup';
     deadlineMs = Number(order.followupHook.wakeLeaseUntil || 0)
       || ((Number(order.followupHook.wakeQueuedAtMs || 0) || parseMs(order.followupHook.updatedAt) || nowMs) + P0_FIRST_ACTION_SLA_MS);
-  } else if (['running', 'queued', 'retrying'].includes(order.status)) {
+  } else if (['running', 'queued', 'retrying'].includes(order.status) || (externalMerge && hasLiveWork(order))) {
     nextAction = 'reconcile_active_execution';
     deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.startedAt || order.updatedAt || order.createdAt) || nowMs) + 10 * 60_000);
-  } else if (hasHumanBoundary(order)) {
+  } else if (humanBoundary) {
     nextAction = 'await_human_boundary_decision';
     deadlineMs = parseMs(order.deadlineAt) || ((parseMs(order.updatedAt || order.createdAt) || nowMs) + DAY_MS);
+  } else if (externalMerge) {
+    nextAction = hasUnsettledGoalGate(order) ? 'inspect_goal_gate' : 'inspect_external_merge_receipt';
+    deadlineMs = parseMs(order.deadlineAt) || nowMs + P0_FIRST_ACTION_SLA_MS;
   }
 
   // Explicitly respect missing ownership or missing bounded nextAction on malformed/orphaned blocked orders.
@@ -1466,7 +1485,7 @@ function resolveIncompleteGoalAccountability(order, roomSession, nowMs) {
   const deadlineAt = (explicitlyUnowned || !effectiveNextAction) ? null : isoOrNull(deadlineMs);
   const covered = Boolean(effectiveOwner && deadlineAt && effectiveNextAction);
   const blocked = order.status === 'blocked' || order.status === 'queued_blocked'
-    || order.verificationStatus === 'escalated' || isL3Gated || hasHumanBoundary(order);
+    || order.verificationStatus === 'escalated' || isL3Gated || humanBoundary;
 
   return {
     roomId: order.roomId,
@@ -1606,9 +1625,7 @@ async function evaluateFactorySnapshot({
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
   const resolvedMembers = Array.isArray(members) && members.length > 0 ? members : loadMembers(env);
-  const readSignal = typeof AbortSignal?.timeout === 'function'
-    ? AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000))
-    : undefined;
+  const readSignal = roomSweepSignal(AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000)));
 
   const controlSlot = await readControlSlot(store);
   const pausedSet = parsePausedPlanes(
@@ -1750,7 +1767,7 @@ async function evaluateFactorySnapshot({
     sla: {
       p0DetectionSlaMs: P0_DETECTION_SLA_MS,
       p0FirstActionSlaMs: P0_FIRST_ACTION_SLA_MS,
-      metamonitorIntervalMs: METAMONITOR_INTERVAL_MS,
+      metamonitorIntervalMs: persistedState?.intervalMs || METAMONITOR_INTERVAL_MS,
       activeP0Count: alertsResult.active.filter((a) => a.severity === 'P0').length,
       activePausedCount: alertsResult.active.filter((a) => a.state === PLANE_STATES.PAUSED).length,
     },
@@ -1763,7 +1780,7 @@ async function evaluateFactorySnapshot({
   };
 }
 
-function compactStateForStorage(snapshot, priorState) {
+function compactStateForStorage(snapshot, priorState, intervalMs) {
   const compactAlert = (alert) => ({
     alertId: alert.alertId,
     dedupeKey: alert.dedupeKey,
@@ -1790,6 +1807,7 @@ function compactStateForStorage(snapshot, priorState) {
   const payload = {
     version: 1,
     lastCheckedAt: snapshot.checkedAt,
+    intervalMs: intervalMs || priorState?.intervalMs || METAMONITOR_INTERVAL_MS,
     checkCount: Number(priorState?.checkCount || 0) + 1,
     overallStatus: snapshot.overallStatus,
     ok: snapshot.ok,
@@ -1828,6 +1846,7 @@ async function runFactoryMetamonitor({
   thresholds = null,
   persist = true,
   recordAnomalies = true,
+  intervalMs,
 } = {}) {
   if (!persist) {
     return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
@@ -1853,13 +1872,15 @@ async function runFactoryMetamonitor({
     const snapshot = await evaluateFactorySnapshot({
       store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null,
     }, dependencyRepair);
-    const nextState = compactStateForStorage(snapshot, slot?.value || null);
+    roomSweepSignal()?.throwIfAborted();
+    const nextState = compactStateForStorage(snapshot, slot?.value || null, intervalMs);
     try {
       const ok = await store.saveProtocolProbe(METAMONITOR_STATE_KEY, slot?.etag, nextState);
       if (ok) {
         persisted = true;
         savedSnapshot = {
           ...snapshot,
+          sla: { ...snapshot.sla, metamonitorIntervalMs: nextState.intervalMs },
           heartbeat: {
             lastCheckedAt: nextState.lastCheckedAt,
             checkCount: nextState.checkCount,
@@ -1938,7 +1959,9 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
     }
     const lastMs = parseMs(state.lastCheckedAt);
     const ageMs = Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) : Infinity;
-    const stale = !Number.isFinite(lastMs) || ageMs > METAMONITOR_STALE_MS;
+    const expectedIntervalMs = state.intervalMs || METAMONITOR_INTERVAL_MS;
+    const staleThresholdMs = Math.max(METAMONITOR_STALE_MS, expectedIntervalMs + METAMONITOR_INTERVAL_MS);
+    const stale = !Number.isFinite(lastMs) || ageMs > staleThresholdMs;
     const metamonitorStatus = stale ? PLANE_STATES.MISSED_TRIGGER : PLANE_STATES.HEALTHY;
     const overallStatus = stale ? PLANE_STATES.MISSED_TRIGGER : (state.overallStatus || PLANE_STATES.UNREADABLE);
     return {
@@ -1947,8 +1970,8 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
       stale,
       lastCheckedAt: state.lastCheckedAt,
       ageMs: Number.isFinite(ageMs) ? ageMs : null,
-      expectedIntervalMs: METAMONITOR_INTERVAL_MS,
-      staleThresholdMs: METAMONITOR_STALE_MS,
+      expectedIntervalMs,
+      staleThresholdMs,
       checkCount: Number(state.checkCount || 0),
       overallStatus,
       planeStates: state.planeStates || null,

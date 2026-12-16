@@ -27,6 +27,8 @@ const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
 const { getProductionRelease } = require('../lib/postDeployCanary');
 const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
 const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
+const prGovernance = require('../lib/prGovernancePatrol');
+const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
@@ -35,6 +37,7 @@ const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
+const HEARTBEAT_PATROL_RETRY_MS = 30_000;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -44,6 +47,7 @@ function getHeartbeatRuntimeState(store) {
       cadenceNextAt: new Map(),
       cadenceInFlight: new Set(),
       recoverInFlight: new Map(),
+      patrols: new Map(),
     };
     heartbeatRuntimeState.set(store, state);
   }
@@ -63,6 +67,23 @@ function runWithTimeout(promise, timeoutMs, label) {
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer) clearTimeout(timer);
+  });
+}
+
+function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
+  const nowMs = Date.now();
+  const budgetMs = deadlineAtMs - nowMs;
+  const prior = state.patrols.get(name);
+  if (budgetMs < HEARTBEAT_MAINTENANCE_MIN_MS || prior?.running || prior?.nextAt > nowMs) return null;
+  const attempt = { running: true, nextAt: nowMs + HEARTBEAT_PATROL_RETRY_MS };
+  state.patrols.set(name, attempt);
+  const work = withRoomSweepDeadline(deadlineAtMs, () => tick({ store, nowMs }))
+    .then((result) => {
+      if (Number.isFinite(result?.nextAtMs) && result.nextAtMs > nowMs) attempt.nextAt = result.nextAtMs;
+    })
+    .finally(() => { attempt.running = false; });
+  return runWithTimeout(work, budgetMs, name).catch((error) => {
+    console.error(`[hosts.heartbeat] ${name} degraded; heartbeat continues.`, error.message);
   });
 }
 
@@ -595,6 +616,12 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
     : null;
+  const patrols = hasCadenceInFlight ? [] : [
+    startHeartbeatPatrol(store, hbState, 'PR governance patrol',
+      deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
+    startHeartbeatPatrol(store, hbState, 'factory metamonitor',
+      deadlineAtMs, factoryMetamonitor.runFactoryMetamonitorTick),
+  ];
   const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
   if (!hasCadenceInFlight && recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostId)) {
     const recoveryPromise = Promise.resolve()
@@ -622,14 +649,15 @@ async function handleHostHeartbeat(request) {
     }
   }
   await sweep;
-  const pendingTurns = typeof store.listPendingTurns === 'function'
-    ? await store.listPendingTurns(hostAuth.hostId, {
+  const pending = typeof store.listPendingTurns === 'function'
+    ? store.listPendingTurns(hostAuth.hostId, {
       limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
     }).catch((error) => {
       console.error('[hosts.heartbeat] Pending-turn scan degraded; heartbeat continues.', error.message);
       return [];
     })
     : [];
+  const [pendingTurns] = await Promise.all([pending, ...patrols]);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
