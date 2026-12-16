@@ -1226,6 +1226,25 @@ test('checkCopilotCliAuth: detects persisted config login, env token, or missing
     const legacyRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
     assert.equal(legacyRes.ok, true);
     assert.equal(legacyRes.source, 'config');
+
+    // JSONC config.json with leading // comments, block comments, and https:// URLs inside strings
+    fs.writeFileSync(
+      path.join(tmpRoot, 'config.json'),
+      [
+        '// User settings belong in settings.json.',
+        '// This file is managed automatically.',
+        '{',
+        '  /* multi-line comment */',
+        '  "lastLoggedInUser": { "host": "https://github.com", "login": "lochen_microsoft" },',
+        '  "loggedInUsers": [{ "host": "https://github.com", "login": "lochen_microsoft" }] // trailing comment',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const jsoncRes = checkCopilotCliAuth({ env: {}, configDir: tmpRoot });
+    assert.equal(jsoncRes.ok, true);
+    assert.equal(jsoncRes.source, 'config');
+    assert.equal(jsoncRes.usersCount, 1);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

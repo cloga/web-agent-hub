@@ -572,6 +572,7 @@ export class WebAgentHubBridge {
             const logins = new Map((owners || []).map((login) => [login.toLowerCase(), login]));
             for (const profile of githubAuth.profiles) {
               if (readiness && Date.parse(profile.checkedAt) <= githubCheckedAt) continue;
+              if (profile.status === 'error') continue;
               const previous = ghActiveProfiles[profile.profileId];
               if (previous) logins.delete(previous.toLowerCase());
               ghActiveProfiles[profile.profileId] = profile.status === 'authenticated' ? profile.login : null;
@@ -627,15 +628,24 @@ export class WebAgentHubBridge {
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
       ].filter(Boolean))];
       const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
-      const timedOutProfiles = new Set(Object.entries(readiness?.probes?.githubApi?.profiles || {})
-        .filter(([id, probe]) => probe.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
+      const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
+      const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
+        .filter(([id, probe]) => probe?.ok === false
+          && !['github_auth_required', 'github_unauthorized'].includes(probe.reason)
+          && !ghActiveProfiles?.[id])
         .map(([id]) => id));
+      const timedOutProfiles = new Set(Object.entries(probeProfiles)
+        .filter(([id, probe]) => probe?.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
+        .map(([id]) => id));
+      const readinessCheckedAt = Number(readiness?.githubCheckedAt || 0);
       for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
         if (profileId === 'default') continue;
         const previous = profileMetadata.get(profileId);
         if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
           profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
-        } else if (!login && previous?.status === 'authenticated' && !timedOutProfiles.has(profileId)) {
+        } else if (!login && previous?.status === 'authenticated'
+          && !inconclusiveProfiles.has(profileId)
+          && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
           profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required' });
         }
       }

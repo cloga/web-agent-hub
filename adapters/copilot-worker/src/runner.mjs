@@ -313,6 +313,50 @@ export function formatCopilotError(rawMessage, copilotBin = 'copilot') {
   return cleaned;
 }
 
+function stripJsonComments(raw) {
+  const text = String(raw || '').replace(/^\uFEFF/, '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 export function checkCopilotCliAuth({
   env = process.env,
   configDir = '',
@@ -325,7 +369,7 @@ export function checkCopilotCliAuth({
   const configPath = path.join(baseDir, 'config.json');
   try {
     const raw = fs.readFileSync(configPath, 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(stripJsonComments(raw));
     const users = Array.isArray(parsed && parsed.loggedInUsers)
       ? parsed.loggedInUsers
       : (Array.isArray(parsed && parsed.logged_in_users) ? parsed.logged_in_users : []);

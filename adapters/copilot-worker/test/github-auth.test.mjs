@@ -1325,3 +1325,91 @@ for (const engine of ['sdk', 'acp', 'cli']) {
     });
   }
 }
+
+test('issue-387: probeGitHubAuth classifies Go timeout errors inside state=error and auto-invalidates cache when sibling host updates hosts.yml', async (t) => {
+  const homeDir = fixture(t);
+  const { configDir } = resolveGitHubProfile('cloga', { homeDir, create: true });
+  const hostsFile = path.join(configDir, 'hosts.yml');
+  const cache = {};
+  let now = 2_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let calls = 0;
+  let state = 'signed_out';
+  const execute = async (_args, dir) => {
+    calls += 1;
+    if (dir !== configDir) return summary('');
+    if (state === 'go_timeout') {
+      return '{"hosts":{"github.com":[{"active":true,"login":"cloga","state":"error","error":"Get \\"https://api.github.com/\\": context deadline exceeded"}]}}';
+    }
+    return state === 'authenticated' ? summary('cloga') : summary('');
+  };
+
+  // 1. Initial probe before sibling host logs in -> auth_required (hosts.yml missing)
+  const initial = await probeGitHubAuth({ homeDir, cache, execute, profileIds: ['cloga'], explicitOnly: true });
+  assert.equal(initial.profiles[0].status, 'auth_required');
+  assert.equal(calls, 0, 'missing hosts.yml skips spawning gh');
+
+  // 2. Sibling host on same machine signs in and writes hosts.yml within TTL -> immediate re-probe!
+  state = 'authenticated';
+  now += 5000;
+  fs.writeFileSync(hostsFile, '{"github.com":{"user":"cloga","oauth_token":"gho_sibling"}}');
+  const synced = await probeGitHubAuth({ homeDir, cache, execute, profileIds: ['cloga'], explicitOnly: true });
+  assert.equal(synced.profiles[0].status, 'authenticated');
+  assert.equal(synced.profiles[0].login, 'cloga');
+  assert.equal(calls, 1);
+
+  // 3. Unchanged hosts.yml within TTL hits cache without re-spawning gh
+  now += 5000;
+  const cached = await probeGitHubAuth({ homeDir, cache, execute, profileIds: ['cloga'], explicitOnly: true });
+  assert.equal(cached.profiles[0].status, 'authenticated');
+  assert.equal(calls, 1);
+
+  // 4. Go-level timeout error inside state="error" sets probeTimedOut: true
+  state = 'go_timeout';
+  now += 125_000;
+  const timedOut = await probeGitHubAuth({ homeDir, cache, execute, profileIds: ['cloga'], explicitOnly: true });
+  assert.equal(timedOut.profiles[0].status, 'error');
+  assert.equal(timedOut.profiles[0].probeTimedOut, true);
+  assert.equal(timedOut.probeTimedOut, true);
+});
+
+test('issue-387: heartbeat preserves authenticated profile across non-timeout network errors and does not wipe ghActiveProfiles on status=error', async (t) => {
+  const profileId = 'cloga';
+  const checkedAt = new Date(Date.now() + 5000).toISOString();
+  let authProfile = { profileId, login: 'cloga', status: 'authenticated', host: 'github.com', checkedAt };
+  let readinessProbe = { ok: false, reason: 'github_dns_failed' };
+  let readinessActive = { [profileId]: null };
+  const payloads = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture',
+    githubBindings: { 'cloga/*': profileId },
+    githubAuthController: { getCached: () => ({ cliAvailable: true, checkedAt, profiles: [authProfile] }), dispose() {} },
+    azureAuthController: { getCached: () => ({}), dispose() {} },
+    getToolchains: () => ({
+      gh: 'auth:cloga',
+      ghPrOwners: ['cloga'],
+      ghActiveProfiles: readinessActive,
+      githubCheckedAt: Date.now() - 10_000,
+      probes: { githubApi: { ...readinessProbe, profiles: { [profileId]: readinessProbe } } },
+    }),
+    getWorkspaceTree: () => [{ workspaceId: 'repo', git: { repo: 'cloga/web-agent-hub', remoteHost: 'github.com', pushTransport: 'https', canGitPush: true } }],
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+
+  // 1. Non-timeout DNS/TLS/proxy error in readiness must NOT downgrade confirmed authenticated profile to auth_required
+  await bridge.sendHeartbeat();
+  assert.equal(payloads.at(-1).githubAuth.profiles[0].status, 'authenticated');
+  assert.equal(payloads.at(-1).githubAuth.profiles[0].login, 'cloga');
+
+  // 2. Transient status='error' in newer githubAuth snapshot must NOT wipe ghActiveProfiles/toolchains.gh to 'unauth'
+  authProfile = { profileId, status: 'error', host: 'github.com', checkedAt };
+  readinessActive = { [profileId]: 'cloga' };
+  readinessProbe = { ok: true };
+  await bridge.sendHeartbeat();
+  assert.equal(payloads.at(-1).controlPlane.toolchains.gh, 'auth:cloga');
+  assert.deepEqual(payloads.at(-1).controlPlane.ghPrOwners, ['cloga']);
+});

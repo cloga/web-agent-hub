@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { findWindowsPythonExecutables, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
-import { GITHUB_AUTH_TIMEOUT_MS, githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedFlagError, listGitHubProfileIds, resolveGitHubProfile } from './githubAuth.mjs';
+import { GITHUB_AUTH_TIMEOUT_MS, githubChildEnvironment, hasGitHubProfileConfig, isGitHubCliUnsupportedFlagError, listGitHubProfileIds, parseGitHubAuthStatusJson, resolveGitHubProfile } from './githubAuth.mjs';
 import { probeGitHubApi, probePlaywrightBrowser, probeSpawnPipe } from './hostPreflight.mjs';
 
 const CACHE_TTL_MS = 600000;
@@ -109,7 +109,13 @@ export function probeHostToolchains({
         || ['ENOENT', 'EACCES', 'EPERM', 'ETIMEDOUT', 'ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code)) {
         if (binary === ghBinary && args[0] === 'auth') {
           if (isGitHubCliUnsupportedFlagError(error.stderr)) ghUpgradeRequired = true;
-          if (error.status === 1 && !error.signal && !error.code) return String(error.stdout || '').trim();
+          else if (error.status === 1 && !error.signal && !error.code) {
+            const out = String(error.stdout || '').trim();
+            if (out) return out;
+            if (/^You are not logged into any (?:GitHub hosts\b|accounts on github\.com\s*$)/m.test(String(error.stderr || ''))) {
+              return '{"hosts":{}}';
+            }
+          }
         }
         onFailure?.(error);
         return null;
@@ -170,32 +176,48 @@ export function probeHostToolchains({
       }
     };
     const apiProfiles = new Map();
-    const readAuth = (id, args, childEnv) => {
-      let timedOut = false;
-      const output = run(ghBinary, args, authTimeout, childEnv, (error) => {
-        timedOut = error.code === 'ETIMEDOUT';
-        if (id && timedOut) apiProfiles.set(id, { ok: false, reason: 'github_etimedout' });
-      });
-      ghAvailable ||= output !== null;
-      return timedOut ? undefined : output;
-    };
-    const login = readAuth('default', [
-      'auth', 'status', '--no-refresh', '--active', '--hostname', 'github.com', '--json', 'hosts',
-      '--jq', '.hosts["github.com"][] | select(.active and .state == "success") | .login',
-    ]);
-    const accountsArgs = [
-      'auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts',
-      '--jq', '.hosts["github.com"][] | select(.state == "success") | .login',
-    ];
-    // A missing active-profile result is inconclusive; null is the negative observation.
     const activeProfiles = new Map();
-    if (login !== undefined) activeProfiles.set('default', isLogin(login) ? login : null);
+    const statusArgs = ['auth', 'status', '--no-refresh', '--hostname', 'github.com', '--json', 'hosts'];
     const checkApi = (id, configDir) => {
       apiProfiles.set(id, probeGitHubApi({ ghBinary, env, configDir, execFileSyncImpl }));
     };
-    if (isLogin(login)) addOwners(login);
-    if (isLogin(login)) checkApi('default');
-    addOwners(readAuth(null, accountsArgs));
+    const probeProfileStatus = (id, childEnv, configDir) => {
+      let procErrCode = '';
+      const output = run(ghBinary, statusArgs, authTimeout, childEnv, (error) => {
+        procErrCode = error?.code || '';
+      });
+      if (output === null) {
+        if (ghUpgradeRequired) return;
+        const reason = ['ETIMEDOUT', 'EPERM', 'EACCES', 'ENOENT'].includes(procErrCode)
+          ? (procErrCode === 'ENOENT' ? 'gh_unavailable' : `github_${procErrCode.toLowerCase()}`)
+          : 'github_api_failed';
+        apiProfiles.set(id, { ok: false, reason });
+        return;
+      }
+      ghAvailable = true;
+      let parsed;
+      try {
+        parsed = parseGitHubAuthStatusJson(output);
+      } catch {
+        // Malformed or unexpected non-JSON output is inconclusive, never proof of sign-out.
+        apiProfiles.set(id, { ok: false, reason: 'github_api_failed' });
+        return;
+      }
+      for (const account of parsed.authenticatedLogins) addOwners(account);
+      if (parsed.active.status === 'authenticated' && isLogin(parsed.active.login)) {
+        activeProfiles.set(id, parsed.active.login);
+        checkApi(id, configDir);
+      } else if (parsed.active.status === 'auth_required') {
+        activeProfiles.set(id, null);
+        if (parsed.active.reason === 'github_unauthorized') {
+          apiProfiles.set(id, { ok: false, reason: 'github_unauthorized' });
+        }
+      } else {
+        // Go-level timeout/network/TLS/DNS error inside gh: inconclusive, keep activeProfiles omitted.
+        apiProfiles.set(id, { ok: false, reason: parsed.active.reason || 'github_api_failed' });
+      }
+    };
+    probeProfileStatus('default', env, undefined);
     for (const profileId of listGitHubProfileIds({ homeDir })) {
       let configDir;
       try {
@@ -207,16 +229,7 @@ export function probeHostToolchains({
         activeProfiles.set(profileId, null);
         continue;
       }
-      const profileEnv = githubChildEnvironment(configDir, env);
-      const accounts = readAuth(profileId, [
-        ...accountsArgs.slice(0, -1),
-        '.hosts["github.com"][] | select(.state == "success") | if .active then "active:" + .login else .login end',
-      ], profileEnv);
-      if (accounts === undefined) continue;
-      const active = accounts?.split(/\r?\n/).find((line) => line.startsWith('active:'))?.slice(7);
-      activeProfiles.set(profileId, isLogin(active) ? active : null);
-      if (isLogin(active)) checkApi(profileId, configDir);
-      addOwners(accounts?.replace(/^active:/gm, ''));
+      probeProfileStatus(profileId, githubChildEnvironment(configDir, env), configDir);
     }
     result.ghPrOwners = [...owners.values()];
     if (ghAvailable) result.ghActiveProfiles = Object.fromEntries(activeProfiles);

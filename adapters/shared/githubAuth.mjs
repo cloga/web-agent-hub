@@ -17,9 +17,19 @@ const PROFILE_ID = /^[a-zA-Z0-9._-]{1,48}$/;
 const LOGIN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,38}$/;
 const OPERATION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const CLI_VERSION = /^gh version (\d{1,3}\.\d{1,3}\.\d{1,3})(?:[-+\s]|$)/m;
+const AUTH_REVOKED_RE = /(?:^HTTP 401\b|\bHTTP 401\b|\bBad credentials\b|\bno token available\b)/i;
+const GO_TIMEOUT_RE = /\b(?:timed out|i\/o timeout|context deadline exceeded|Client\.Timeout|TLS handshake timeout)\b/i;
 const caches = new Map();
 export const isGitHubCliUnsupportedFlagError = (text) =>
   /\bunknown flag:\s*--(?:no-refresh|json|active)\b/i.test(stripVTControlCharacters(String(text || '')));
+export function classifyGitHubProbeError(state, errorText = '') {
+  const err = stripVTControlCharacters(String(errorText || ''));
+  if (state === 'timeout' || GO_TIMEOUT_RE.test(err)) return 'github_etimedout';
+  if (/no such host|could not resolve host|ENOTFOUND|EAI_AGAIN/i.test(err)) return 'github_dns_failed';
+  if (/connection refused|ECONNREFUSED|actively refused|proxyconnect/i.test(err)) return 'github_connection_refused';
+  if (/\btls:|\bx509:|certificate verify/i.test(err)) return 'github_tls_failed';
+  return 'github_api_failed';
+}
 const safeLogin = (value) => typeof value === 'string' && LOGIN.test(value)
   && !/^(?:gh[pousr]_|github_pat_)/i.test(value) ? value : '';
 export const validateGitHubProfileId = (id) => typeof id === 'string' && PROFILE_ID.test(id)
@@ -113,7 +123,7 @@ export function launchGitHubProcess(args, options = {}) {
   };
 }
 
-function profileSummary(raw, profileId, checkedAt) {
+export function parseGitHubAuthStatusJson(raw) {
   const parsed = JSON.parse(stripVTControlCharacters(String(raw)));
   const map = parsed?.hosts;
   if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid GitHub auth summary.');
@@ -126,17 +136,55 @@ function profileSummary(raw, profileId, checkedAt) {
     throw new Error('Invalid GitHub auth summary.');
   }
   const hosts = map['github.com'] || [];
-  const active = hosts.find((item) => item?.active === true);
-  const login = safeLogin(active?.login);
-  if (active?.state === 'timeout') {
-    throw Object.assign(new Error('GitHub account probe timed out.'), { code: 'GITHUB_TIMEOUT' });
+  const authenticatedLogins = [];
+  const seenLogins = new Set();
+  for (const item of hosts) {
+    if (item.state !== 'success') continue;
+    const valid = safeLogin(item.login);
+    if (valid && !seenLogins.has(valid.toLowerCase())) {
+      seenLogins.add(valid.toLowerCase());
+      authenticatedLogins.push(valid);
+    }
   }
-  if (active && !['success', 'refresh_expired'].includes(active.state)
-    && !(active.state === 'error' && /(?:^HTTP 401\b|\bBad credentials\b|\bno token available\b)/i.test(active.error || ''))) {
+  const activeEntry = hosts.find((item) => item?.active === true);
+  if (!activeEntry) {
+    return {
+      active: { status: 'auth_required', login: '', reason: 'github_auth_required', timedOut: false },
+      authenticatedLogins,
+    };
+  }
+  const login = safeLogin(activeEntry.login);
+  if (activeEntry.state === 'success') {
+    return {
+      active: { status: 'authenticated', login, reason: '', timedOut: false },
+      authenticatedLogins,
+    };
+  }
+  if (activeEntry.state === 'refresh_expired'
+    || (activeEntry.state === 'error' && AUTH_REVOKED_RE.test(activeEntry.error || ''))) {
+    const unauthorized = activeEntry.state === 'error' && /(?:HTTP 401\b|\bBad credentials\b)/i.test(activeEntry.error || '');
+    return {
+      active: { status: 'auth_required', login, reason: unauthorized ? 'github_unauthorized' : 'github_auth_required', timedOut: false },
+      authenticatedLogins,
+    };
+  }
+  const reason = classifyGitHubProbeError(activeEntry.state, activeEntry.error);
+  return {
+    active: { status: 'error', login, reason, timedOut: reason === 'github_etimedout' },
+    authenticatedLogins,
+  };
+}
+
+function profileSummary(raw, profileId, checkedAt) {
+  const { active } = parseGitHubAuthStatusJson(raw);
+  if (active.status === 'error') {
+    if (active.timedOut) {
+      throw Object.assign(new Error('GitHub account probe timed out.'), { code: 'GITHUB_TIMEOUT' });
+    }
     throw new Error('GitHub account probe did not complete successfully.');
   }
-  return { profileId, status: active?.state === 'success' ? 'authenticated' : 'auth_required',
-    ...(login ? { login } : {}), host: 'github.com', checkedAt };
+  return { profileId, status: active.status,
+    ...(active.login ? { login: active.login } : {}), host: 'github.com', checkedAt };
 }
 
 async function executeGitHub(args, configDir, options) {
@@ -186,6 +234,22 @@ async function probeGitHubCliVersion(options) {
   }
 }
 
+function profileFilesSignature(ids, options = {}) {
+  const disk = options.fsImpl || fs;
+  const parts = [];
+  for (const profileId of [...ids].sort()) {
+    if (profileId === 'default') continue;
+    try {
+      const { configDir } = resolveGitHubProfile(profileId, options);
+      const stat = disk.statSync(path.join(configDir, 'hosts.yml'));
+      parts.push(`${profileId}:${Number(stat.mtimeMs) || 0}:${Number(stat.ctimeMs) || 0}:${Number(stat.size) || 0}`);
+    } catch (error) {
+      parts.push(`${profileId}:${error?.code === 'ENOENT' ? 'missing' : 'err'}`);
+    }
+  }
+  return parts.join('|');
+}
+
 function authSnapshotTtl(snapshot, ttl = AUTH_CACHE_TTL_MS) {
   return snapshot?.probeTimedOut || snapshot?.profiles.some((profile) => profile.status === 'error')
     ? Math.min(ttl, AUTH_PROBE_RETRY_MS) : ttl;
@@ -205,8 +269,10 @@ export async function probeGitHubAuth(options = {}) {
   if (!caches.has(key)) caches.set(key, {});
   if (caches.size > 64) caches.delete(caches.keys().next().value);
   const cache = options.cache || caches.get(key);
+  const fileSignature = profileFilesSignature(ids, { ...options, homeDir, fsImpl });
+  const filesChanged = cache.fileSignature !== undefined && cache.fileSignature !== fileSignature;
   const coversIds = [...ids].every((id) => cache.value?.profiles.some((profile) => profile.profileId === id));
-  if (!force && coversIds && cache.value && Date.now() - cache.at < authSnapshotTtl(cache.value, ttlMs)) return cache.value;
+  if (!force && !filesChanged && coversIds && cache.value && Date.now() - cache.at < authSnapshotTtl(cache.value, ttlMs)) return cache.value;
   if (cache.pending) {
     await cache.pending;
     return probeGitHubAuth({ ...options, cache });
@@ -247,6 +313,7 @@ export async function probeGitHubAuth(options = {}) {
       cliVersion = await probeGitHubCliVersion(options);
     }
     cache.at = Date.now();
+    cache.fileSignature = profileFilesSignature(ids, { ...options, homeDir, fsImpl });
     cache.value = {
       cliAvailable,
       ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
@@ -494,6 +561,10 @@ export function createGitHubAuthController(options = {}) {
         profiles,
       };
       cache.at = previous ? Date.now() : 0;
+      try {
+        const trackedIds = new Set(['default', ...(options.profileIds || []), ...listGitHubProfileIds(options)]);
+        cache.fileSignature = profileFilesSignature(trackedIds, options);
+      } catch {}
       observedSnapshot = cache.value;
       options.onProfileChanged?.();
       await report(operation, !snapshot.cliAvailable ? 'cli_unavailable'
@@ -541,13 +612,20 @@ export function createGitHubAuthController(options = {}) {
       return probe(settings);
     },
     getCached() {
+      let filesChanged = false;
+      if (cache.at && cache.fileSignature !== undefined) {
+        try {
+          const trackedIds = new Set(['default', ...(options.profileIds || []), ...listGitHubProfileIds(options)]);
+          filesChanged = profileFilesSignature(trackedIds, options) !== cache.fileSignature;
+        } catch {}
+      }
       if (!disposed && !active.size && !scheduled && !cache.pending
-        && (!cache.at || Date.now() - cache.at >= authSnapshotTtl(cache.value, options.ttlMs))) {
+        && (filesChanged || !cache.at || Date.now() - cache.at >= authSnapshotTtl(cache.value, options.ttlMs))) {
         scheduled = true;
         setImmediate(() => {
           scheduled = false;
           if (disposed || active.size) return;
-          probe().catch(() => {
+          probe(filesChanged ? { force: true } : {}).catch(() => {
             if (disposed) return;
             const previous = cache.value;
             cache.value = previous
