@@ -1,5 +1,8 @@
 'use strict';
 
+const { scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
+const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
+
 const { persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -1409,6 +1412,12 @@ async function handleAppendMessage(request, {
       insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId),
     });
   }
+  const claimAfterTerminalTurn = () => {
+    if (!orphanRecovery && !isWorkOrderExecution && body.turnId && isTerminalExecutionReceipt({ ...body, role: message.role })) {
+      const failed = classifyTrustedDeliveryState(body).phase === 'failed_or_timed_out';
+      void scheduleWorkOrderClaim(store, hostAuth.hostId, failed ? 'turn.error' : 'turn.done', `turn:${sessionId}:${body.turnId}`);
+    }
+  };
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
@@ -1433,6 +1442,7 @@ async function handleAppendMessage(request, {
       if (order.triageRecoverySessionId === sessionId) {
         await wakeTriage(store, order);
         await settleTriageTurn();
+        claimAfterTerminalTurn();
         return { status: 201, jsonBody: { message } };
       }
       if (assistantCompleted && triageDecision?.kind === 'unresolved') {
@@ -1455,6 +1465,7 @@ async function handleAppendMessage(request, {
         ));
         if (intent.result?.recorded) await wakeTriage(store, intent.workOrder);
         await settleTriageTurn();
+        claimAfterTerminalTurn();
         return { status: 201, jsonBody: { message } };
       } else {
         await closeAndHandBackTriage(store, order, '自治分诊结束，但未返回可核验的排查结果。', {
@@ -1471,6 +1482,7 @@ async function handleAppendMessage(request, {
       await store.updateSession(sessionId, { hidden: true, archivedAt: session.archivedAt || new Date().toISOString() });
     }
     await settleTriageTurn();
+    claimAfterTerminalTurn();
     return { status: 201, jsonBody: { message } };
   }
 
@@ -2049,10 +2061,13 @@ async function handleAppendMessage(request, {
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
     body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
   ], hostAuth.hostId, { receipt: message, sourceMessage });
-  if (body.turnId && !isWorkOrderExecution) await settleQueue();
+  if (body.turnId && !isWorkOrderExecution) {
+    await settleQueue();
+    claimAfterTerminalTurn();
+  }
 
   if (isWorkOrderExecution) {
-    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue });
+    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
   return {

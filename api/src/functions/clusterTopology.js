@@ -5,6 +5,7 @@ const { authenticateMemberRequest } = require('../lib/auth');
 const { buildClusterTopology } = require('../lib/clusterModel');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 
 const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 
@@ -38,8 +39,15 @@ async function handleHostCordon(request) {
     || /[\x00-\x1f\x7f]/.test(body.reason))) {
     return respond(400, { error: 'reason must be a single line of at most 200 characters.' });
   }
-  const state = await getStore().setHostCordon(hostId, body.cordoned, body.reason?.trim() || '');
+  const store = getStore();
+  let wasCordoned = false;
+  const state = await store.setHostCordon(hostId, body.cordoned, body.reason?.trim() || '', {
+    onCommitted: (previous) => { wasCordoned = previous; },
+  });
   if (!state) return respond(404, { error: 'Host not found.' });
+  if (wasCordoned && !state.cordoned) {
+    void scheduleWorkOrderClaim(store, hostId, 'uncordon', `uncordon:${state.cordonedAt}`);
+  }
   return respond(200, { hostId, cordoned: state.cordoned, cordonedAt: state.cordonedAt });
 }
 

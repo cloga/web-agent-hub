@@ -46,42 +46,71 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
 
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
-  requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads,
+  requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads, requireAvailableCapacity = false,
 }) {
-  const reject = (reason) => ({ candidate: null, reason });
+  const reject = (reason, temporary = false) => ({ candidate: null, reason, ...(temporary ? { temporary } : {}) });
   if (roomHostIds && !roomHostIds.has(hostId)) return reject('outside_room_scope');
   const node = nodeMap.get(hostId);
   if (!canMemberAccessAgentNode(member, hostId, node)) return reject('acl_denied');
   const host = hostMap.get(hostId);
-  if (!isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false) {
-    return reject('host_offline');
-  }
-
+  if (!host) return reject('host_offline');
+  const offline = !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false;
+  if (offline && !requireAvailableCapacity) return reject('host_offline');
   const merged = mergeHost(node, host);
+  const probes = merged.controlPlane?.probes;
   // The merged directory view does not retain the raw heartbeat's health field.
   const healthOptions = { requireSdk: merged.adapterType === 'copilot-cli' };
-  if (!isHostExecutionHealthy(host, healthOptions) || !isHostExecutionHealthy(merged, healthOptions)) return reject('host_unhealthy');
-  if (normalizeHostCapacity(merged).draining) return reject('host_draining');
-  const probes = merged.controlPlane?.probes;
-  if (probes?.spawnPipe?.ok === false) return reject('spawn_pipe_unhealthy');
-  if (isWriteTask && targetRepo?.repo && probes?.githubApi?.ok === false) return reject('github_api_unhealthy');
+  const healthy = isHostExecutionHealthy(host, healthOptions) && isHostExecutionHealthy(merged, healthOptions);
+  const availability = offline ? 'host_offline' : !healthy ? 'host_unhealthy'
+    : normalizeHostCapacity(merged).draining ? 'host_draining'
+      : probes?.spawnPipe?.ok === false ? 'spawn_pipe_unhealthy'
+        : isWriteTask && targetRepo?.repo && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '';
+  const workspaceOptions = {
+    preferredWorkspaceId,
+    hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
+  };
+  if (availability) {
+    if (!requireAvailableCapacity) return reject(availability);
+    // An availability fault is not evidence that an unrelated workspace could run this order.
+    const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
+    if (reason) return reject(reason);
+    if (!canMemberDispatchHost(member, hostId, { workspaceId: workspace?.workspaceId || preferredWorkspaceId }, nodeMap).allowed) {
+      return reject('acl_denied');
+    }
+    return reject(availability, true);
+  }
   if (isWriteTask && targetRepo?.repo && !hasRepoWriteToolchains(merged, { requireVerified: requireVerifiedWriteReadiness })) {
     return reject('toolchains_unready');
   }
 
   const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, {
-    preferredWorkspaceId, isWriteTask, requireVerifiedWriteReadiness,
-    hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
+    ...workspaceOptions, isWriteTask, requireVerifiedWriteReadiness,
   });
-  if (reason) return reject(reason);
+  if (reason) {
+    if (requireAvailableCapacity && isWriteTask) {
+      const { workspace: reported } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
+      if ((reported?.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
+        member, hostId, { workspaceId: reported.workspaceId }, nodeMap,
+      ).allowed) return reject('auth.hub/github-degraded', true);
+    }
+    if (requireAvailableCapacity && targetRepo?.repo && !workspace?.path) return reject('workspace_not_found');
+    return reject(reason);
+  }
   const workspaceId = workspace?.workspaceId || preferredWorkspaceId || '';
   if (!canMemberDispatchHost(member, hostId, { workspaceId }, nodeMap).allowed) return reject('acl_denied');
   const { schedulable, blockingTaints, scorePenalty } = evaluateHostSchedulability({ ...host, ...merged }, {
     nowMs, machineLoad: machineLoads?.get(host), repo: targetRepo?.repo, requirePush: isWriteTask, workspace,
     allowCordoned: allowMaintenance, allowMemoryPressure: allowMaintenance,
   });
-  if (!schedulable) return { candidate: null, reason: blockingTaints[0].key, blockingTaints };
+  if (!schedulable) return { ...reject(blockingTaints[0].key, true), blockingTaints };
+  // The bridge reports backlog, not a configurable slot limit. Do not jump its local queue.
+  if (requireAvailableCapacity && hasHostBacklog(host)) return reject('host_saturated', true);
   return { candidate: { hostId, host: merged, workspace, workspaceId, scorePenalty }, reason: '' };
+}
+
+function hasHostBacklog(host) {
+  const capacity = normalizeHostCapacity(host);
+  return capacity.queuedTurnsCount > 0 || (capacity.activeTurnsCount === null && capacity.busy);
 }
 
 function selectDequeueHost({
@@ -94,27 +123,28 @@ function selectDequeueHost({
     hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost,
     requireVerifiedWriteReadiness: Boolean(candidateScope),
     preferredWorkspaceId: hostId === preferredHostId ? preferredWorkspaceId : '',
-    allowMaintenance, machineLoads,
+    allowMaintenance, machineLoads, requireAvailableCapacity: Boolean(candidateScope),
   });
   const preferred = preferredHostId && !candidateScope ? evaluate(preferredHostId, true) : null;
   let evaluatedCount = Number(Boolean(preferred));
   let chosen = preferred?.candidate || null;
   const blockingTaintKeys = new Set();
+  const capacityBlockers = new Set();
   if (!chosen) {
     const candidates = [];
     const loadHosts = new Map();
-    const machineLoads = collectMachineLoads([...hostMap].filter(([hostId]) => (
-      canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))
-    )).map(([, heartbeat]) => heartbeat), nowMs);
+    const machineLoads = collectMachineLoads([...hostMap].filter(([hostId]) => candidateScope
+      || canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))).map(([, heartbeat]) => heartbeat), nowMs);
     for (const hostId of roomHostIds || hostMap.keys()) {
       const heartbeat = hostMap.get(hostId);
       const alreadyEvaluated = preferred && hostId === preferredHostId;
       const eligibleForEvaluation = !candidateScope || candidateScope.has(hostId);
-      const { candidate, blockingTaints } = alreadyEvaluated ? preferred
+      const { candidate, blockingTaints, temporary, reason } = alreadyEvaluated ? preferred
         : eligibleForEvaluation ? evaluate(hostId, false, machineLoads) : {};
       if (eligibleForEvaluation && !alreadyEvaluated) evaluatedCount++;
       if (candidate) candidates.push(candidate);
       for (const { key } of blockingTaints || []) blockingTaintKeys.add(key);
+      if (temporary) capacityBlockers.add(reason);
       if (candidate || (isHostOnline(heartbeat, nowMs) && heartbeat.status !== 'offline' && heartbeat.online !== false
         && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))) {
         loadHosts.set(hostId, candidate ? { ...heartbeat, ...candidate.host } : heartbeat);
@@ -137,8 +167,9 @@ function selectDequeueHost({
     preferredHostId,
     preferredRejectionReason: preferred?.reason || '',
     blockingTaintKeys: [...blockingTaintKeys].sort(),
+    capacityBlockers: [...capacityBlockers].sort(),
     evaluatedCount,
   };
 }
 
-module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost };
+module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog };

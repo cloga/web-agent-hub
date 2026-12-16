@@ -66,6 +66,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
       const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
+      const pkNeMatch = /PartitionKey ne '([^']+)'/.exec(filter);
+      const claimHosts = [...filter.matchAll(/(claimHost\d+) eq '([^']+)'/g)];
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
       const messageMatch = /messageId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
@@ -78,6 +80,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
           if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
           if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
+          if (pkNeMatch && row.partitionKey === pkNeMatch[1]) continue;
+          if (claimHosts.length && !claimHosts.some(([, field, value]) => row[field] === value)) continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (messageMatch && row.messageId !== messageMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
@@ -165,6 +169,30 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_claim';
+      const createdBy = { memberId: 'owner' };
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_one', createdBy, status: 'queued_blocked', conflictPaths: ['api'],
+        queuedDispatchSpec: { candidateHostIds: ['one', 'two'] } });
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_pin', createdBy, status: 'queued_blocked',
+        queuedDispatchSpec: { targetHostId: 'two' } });
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), [{ roomId, workOrderId: 'wo_one', memberId: 'owner' }]);
+      assert.equal((await store.listQueuedClaimRefs('two', 1)).length, 1);
+      assert.deepEqual(await store.listClaimFences(), []);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: {
+        dequeueLease: { token: 'test-lease', expiresAt: Date.now() + 30_000 },
+      } }));
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'queued_blocked']]);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: { status: 'running', dequeueLease: null } }));
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), []);
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'running']]);
+    });
+  }
+});
 
 test('Azure cordon and heartbeat updates preserve one another under ETag conflicts', async () => {
   const store = createAzureStore();

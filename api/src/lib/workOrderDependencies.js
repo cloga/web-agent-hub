@@ -219,15 +219,17 @@ function pathsOverlap(pathsA, pathsB) {
   return false;
 }
 
-function findActiveConflicts(workOrder, allOrders) {
+function findActiveConflicts(workOrder, allOrders, { claimFencesAt = 0 } = {}) {
   const scope = workOrder.conflictScope || '';
   const paths = Array.isArray(workOrder.conflictPaths) ? workOrder.conflictPaths : [];
   if (!scope && paths.length === 0) return [];
   const repo = normalizeRepo(workOrder.configSnapshot?.projectRepo?.repo || workOrder.projectRepo?.repo || '');
   const conflicts = [];
   for (const other of allOrders || []) {
-    if (!other || other.workOrderId === workOrder.workOrderId) continue;
-    if (isClosed(other) || (!hasActiveDeliveryAppend(other) && (!isExecuting(other)
+    if (!other || (other.workOrderId === workOrder.workOrderId && (other.roomId === workOrder.roomId
+      || !other.roomId || !workOrder.roomId))) continue;
+    const claiming = claimFencesAt && other.status === 'queued_blocked' && other.dequeueLease?.expiresAt > claimFencesAt;
+    if (isClosed(other) || (!claiming && !hasActiveDeliveryAppend(other) && (!isExecuting(other)
       || other.verificationStatus === LEAD_TRIAGE_INCOMPLETE || other.mergeState?.status === 'merged'))) continue;
     const otherRepo = normalizeRepo(other.configSnapshot?.projectRepo?.repo || other.projectRepo?.repo || '');
     if (repo && otherRepo && repo !== otherRepo) continue;
@@ -472,6 +474,9 @@ function queuedDependencyBasis(order) {
     dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery, queuedDispatchSpec, targetHostIds,
     configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
     order.roomId, order.projectRepo, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
+    order.pendingApproval, order.pendingHumanApproval, order.escalationTier, order.escalationMeta?.blockerCategory,
+    order.riskTier, order.verificationScopeRequiresApproval, order.dispatchSource, order.prompt, configSnapshot?.detectedHighRiskActions,
+    order.triageState, order.verificationStatus, order.taskType, order.acceptanceCriteria,
   ];
 }
 

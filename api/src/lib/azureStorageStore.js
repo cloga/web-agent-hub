@@ -15,6 +15,7 @@ const messageIndex = require('./messageTableIndex');
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
+const { CLAIM_HOST_FIELDS, CLAIM_FENCE_LIMIT, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
@@ -342,7 +343,7 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
-  async upsertHost(host, { maxRetries = 8 } = {}) {
+  async upsertHost(host, { maxRetries = 8, onCommitted } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
@@ -413,6 +414,7 @@ class AzureStorageStore {
       });
       return {
         record: { ...record, ...cordon },
+        previous: existing ? { ...parsed, ...cordon } : null,
         entity: {
           partitionKey: 'host',
           rowKey: record.hostId,
@@ -441,6 +443,7 @@ class AzureStorageStore {
         } else {
           await this.hostsTable.upsertEntity(entity, 'Replace');
         }
+        onCommitted?.(next.previous);
         return record;
       } catch (error) {
         const isConflict = existing
@@ -463,7 +466,7 @@ class AzureStorageStore {
     }
   }
 
-  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8 } = {}) {
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8, onCommitted } = {}) {
     await this._ensureInit();
     const rowKey = sanitizeId(hostId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -474,6 +477,7 @@ class AzureStorageStore {
           && row.cordonedReason === state.cordonedReason) return state;
         if (!row.etag || row.etag === '*') throw new Error('Host cordon requires a storage ETag.');
         await this.hostsTable.updateEntity({ partitionKey: 'host', rowKey, ...state }, 'Merge', { etag: row.etag });
+        onCommitted?.(row.cordoned === true);
         return state;
       } catch (error) {
         if (error.statusCode === 404) return null;
@@ -1286,6 +1290,7 @@ class AzureStorageStore {
       rowKey: wid,
       roomId: rid,
       updatedAt: now,
+      ...workOrderClaimFields(record),
       ...await this._packWorkOrderPayload(record),
     };
     const discard = async () => {
@@ -1327,6 +1332,42 @@ class AzureStorageStore {
       if (error.statusCode === 404) return null;
       throw error;
     }
+  }
+
+  async listQueuedClaimRefs(hostId, limit) {
+    await this._ensureInit();
+    const host = escapeOdata(hostId);
+    const filter = `PartitionKey ge 'wo_' and PartitionKey lt 'wo\`' and (${CLAIM_HOST_FIELDS.map((field) => `${field} eq '${host}'`).join(' or ')})`;
+    const pages = this.sessionsTable.listEntities({
+      queryOptions: { filter, select: ['rowKey', 'roomId', 'claimMemberId'] },
+    }).byPage({ maxPageSize: limit });
+    const out = [];
+    let remainingPages = 4;
+    for await (const page of pages) {
+      for (const row of page) out.push({ roomId: row.roomId, workOrderId: row.rowKey, memberId: row.claimMemberId });
+      if (out.length >= limit || --remainingPages === 0) break;
+    }
+    return out.slice(0, limit);
+  }
+
+  async listClaimFences() {
+    await this._ensureInit();
+    const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-'";
+    const pages = this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: 64 });
+    const fences = [];
+    let remainingRows = CLAIM_FENCE_LIMIT;
+    let remainingPages = 8;
+    for await (const page of pages) {
+      const current = page.filter((row) => row.roomId);
+      remainingRows -= current.length;
+      if (remainingRows < 0) return null;
+      const entries = await mapWithConcurrency(current, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => (
+        row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson) : claimFence(await this._readWorkOrderPayload(row))
+      ));
+      fences.push(...entries.filter(Boolean));
+      if (--remainingPages === 0 && (page.continuationToken || remainingRows === 0)) return null;
+    }
+    return fences;
   }
 
   async listWorkOrders(roomId, limit = 50, {
@@ -1933,6 +1974,7 @@ class AzureStorageStore {
           rowKey: wid,
           roomId: rid,
           updatedAt: updated.updatedAt,
+          ...workOrderClaimFields(updated),
           ...payloadFields,
         };
         if (executor) {
