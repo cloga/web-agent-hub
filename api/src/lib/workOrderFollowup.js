@@ -490,6 +490,18 @@ async function retireReplacedWake(store, order, { cancelled = false } = {}) {
   }
 }
 
+function cancelledFollowupHook(hook, reason, nowIso) {
+  return {
+    ...hook,
+    status: FOLLOWUP_STATUSES.CANCELLED,
+    wakeLeaseUntil: 0,
+    cancelledAt: nowIso,
+    cancelReason: redact(reason, 200),
+    updatedAt: nowIso,
+    auditTrail: appendAudit(hook.auditTrail, { state: FOLLOWUP_STATUSES.CANCELLED, at: nowIso, reason: redact(reason, 120) }),
+  };
+}
+
 async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'cancelled', expectedWake } = {}) {
   const nowIso = new Date().toISOString();
   let cancelled;
@@ -508,15 +520,7 @@ async function cancelWorkOrderFollowup(store, roomId, workOrderId, { reason = 'c
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up hook is already disposed.', followup: prev } };
     }
     cancelled = latest;
-    const next = {
-      ...prev,
-      status: FOLLOWUP_STATUSES.CANCELLED,
-      wakeLeaseUntil: 0,
-      cancelledAt: nowIso,
-      cancelReason: redact(reason, 200),
-      updatedAt: nowIso,
-      auditTrail: appendAudit(prev.auditTrail, { state: FOLLOWUP_STATUSES.CANCELLED, at: nowIso, reason: redact(reason, 120) }),
-    };
+    const next = cancelledFollowupHook(prev, reason, nowIso);
     return { patch: { followupHook: next }, result: { ok: true, followup: next } };
   });
   if (result?.ok && !result.alreadyCancelled) await retireReplacedWake(store, cancelled, { cancelled: true });
@@ -1652,6 +1656,8 @@ module.exports = {
   registerWorkOrderFollowup,
   readVerifiedFollowupReceipt,
   cancelWorkOrderFollowup,
+  cancelledFollowupHook,
+  retireReplacedWake,
   disposeWorkOrderFollowup,
   reserveFollowupSuccessor,
   releaseFollowupSuccessorReservation,

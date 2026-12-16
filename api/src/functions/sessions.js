@@ -4693,9 +4693,10 @@ async function handleListWorkOrders(request) {
   const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
   const compact = ['1', 'true'].includes(query.get('compact'));
   const status = query.get('status') ?? 'all';
-  if (!['active', 'terminal', 'all'].includes(status)) {
-    return { status: 400, jsonBody: { error: 'status must be active, terminal, or all', code: 'INVALID_STATUS_FILTER' } };
+  if (!['active', 'terminal', 'all', 'queued_blocked'].includes(status)) {
+    return { status: 400, jsonBody: { error: 'status must be active, terminal, all, or queued_blocked', code: 'INVALID_STATUS_FILTER' } };
   }
+  const queueOnly = status === 'queued_blocked';
   const rawLimit = query.get('limit');
   if (rawLimit != null && !/^(?:[1-9]|[1-4][0-9]|50)$/.test(rawLimit)) {
     return { status: 400, jsonBody: { error: 'limit must be an integer from 1 to 50', code: 'INVALID_LIMIT' } };
@@ -4711,6 +4712,7 @@ async function handleListWorkOrders(request) {
   const legacyWorkOrderIds = legacyView ? new Set() : seenWorkOrderIds;
   const legacyExecSessionIds = legacyView ? new Set() : seenExecSessionIds;
   for (const [index, wo] of rawList.entries()) {
+    if (queueOnly && wo.status !== 'queued_blocked') continue;
     const reconciled = status === 'all' && index >= 50
       ? wo
       : await reconcileWorkOrderLiveness(store, sessionId, wo, nowMs, { hostMap }).catch(() => wo);
@@ -4737,7 +4739,7 @@ async function handleListWorkOrders(request) {
   // Fallback recovery: also include any persisted backing/dispatched sessions linked via
   // workOrderRoomId or sourceSessionId so room<->dispatch associations survive page refresh
   // even for legacy single-session dispatches or if a wo_ record was missing.
-  if (typeof store.listSessionsForMember === 'function') {
+  if (!queueOnly && typeof store.listSessionsForMember === 'function') {
     const allSessions = await store.listSessionsForMember(member.memberId, member.role === ROLES.OWNER).catch(() => []);
     const linkedSessions = allSessions.filter((s) => (
       s
@@ -4810,7 +4812,7 @@ async function handleListWorkOrders(request) {
   const visible = legacyOrders || workOrders;
   visible.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   const matches = status === 'all' ? visible : visible.filter(
-    (wo) => isActiveWorkOrderForStatus(wo) === (status === 'active'),
+    (wo) => queueOnly ? wo.status === 'queued_blocked' : isActiveWorkOrderForStatus(wo) === (status === 'active'),
   );
   // Optionless clients historically receive the first 50 stored records plus legacy recoveries.
   const page = legacyOrders ? matches : matches.slice(0, limit);
@@ -7615,39 +7617,51 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   nowMs = Date.now(), hostMap = null, nodeMap = null, prReader = null,
 } = {}) {
   const wo = typeof store.getWorkOrder === 'function' ? await store.getWorkOrder(roomId, workOrderId) : null;
-  if (!wo || wo.status !== 'queued_blocked' || wo.stoppedAt || wo.verificationStatus === 'stopped') {
+  if (!wo || wo.status !== 'queued_blocked') {
     return { changed: false, state: 'skipped' };
   }
   const loadRoomOrders = () => typeof store.listWorkOrders === 'function'
     ? store.listWorkOrders(roomId, 200, { includeAll: Boolean(wo.dependsOn?.length) }) : [wo];
   const readPr = prReader || createDependencyPrReader({ signal: AbortSignal.timeout(8500) });
   const prReads = new Map();
+  const closedUnmergedPrs = new Set();
   const depEval = await evaluateWorkOrderDependencies(wo, {
     roomOrders: await loadRoomOrders(), nowMs,
     prReader: (repo, number) => {
-      const read = Promise.resolve().then(() => readPr(repo, number));
-      prReads.set(`${repo}#${number}`, read);
+      const key = `${repo}#${number}`;
+      const read = Promise.resolve().then(() => readPr(repo, number)).then((pr) => {
+        if (pr?.state === 'closed' && pr.merged === false) closedUnmergedPrs.add(key);
+        return pr;
+      });
+      prReads.set(key, read);
       return read;
     },
   });
   const nowIso = new Date(nowMs).toISOString();
-
-  if (depEval.state !== 'ready') {
-    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, depEval, { nowMs });
+  const isArchivedPhase = (session) => session?.isSuperMaster && session.archivedAt;
+  const persistEvaluation = async ({ archivedPhase = false, leaseToken = '' } = {}) => {
+    const closedPrerequisitePr = archivedPhase && depEval.blockers.some(({ kind, repo, prNumber }) =>
+      kind === 'pr_merged' && closedUnmergedPrs.has(`${repo}#${prNumber}`));
+    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, depEval, {
+      nowMs, archivedPhase, leaseToken, closedPrerequisitePr,
+    });
     if (queueChanged) return { changed: false, state: 'queue_changed' };
     if (updated) {
       await sendToGroup({
         group: sessionGroup(roomId),
         message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated, summary: summarizeWorkOrder(updated) }, { sessionId: roomId }),
-      }).catch(() => {});
+      }).catch((error) => console.warn('[work-order.dequeue] Could not publish dependency update.', workOrderId, error?.message));
     }
-    return { changed: Boolean(updated), state: depEval.state };
-  }
+    return { changed: Boolean(updated), state: updated?.dependencyState?.status || depEval.state };
+  };
+  const roomSession = await store.getSession(roomId);
+  if (isArchivedPhase(roomSession)) return persistEvaluation({ archivedPhase: true });
+  if (wo.stoppedAt || wo.verificationStatus === 'stopped') return { changed: false, state: 'skipped' };
+  if (depEval.state !== 'ready') return persistEvaluation();
   if (wo.dequeueLease?.expiresAt > nowMs) return { changed: false, state: 'lease_busy' };
 
   const spec = wo.queuedDispatchSpec || {};
   const maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : await loadNodeAndHostMaps(store);
-  const roomSession = await store.getSession(roomId);
   const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
   if (!member) return { changed: false, state: 'missing_member' };
   const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
@@ -7775,8 +7789,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       workspacePath: wsPath,
     };
 
-    const promoted = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+    const promoted = await store.mutateWorkOrder(roomId, workOrderId, async (latest) => {
       if (!canCommitRoute(latest)) return { abort: true, result: null };
+      if (roomSession?.isSuperMaster && isArchivedPhase(await store.getSession(roomId))) {
+        return { abort: true, result: 'phase_archived' };
+      }
       return {
         patch: {
           status: 'running',
@@ -7802,6 +7819,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       };
     });
 
+    if (promoted.result === 'phase_archived') return await persistEvaluation({ archivedPhase: true, leaseToken });
     if (!promoted.result) {
       return { changed: false, state: 'lease_lost' };
     }

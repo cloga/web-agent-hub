@@ -3,6 +3,11 @@
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
+const { LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
+const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
+const {
+  cancelledFollowupHook, isOrderStoppedOrSuperseded, retireReplacedWake, TERMINAL_FOLLOWUP_STATUSES,
+} = require('./workOrderFollowup');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const {
   orderRepo, ownerOf, orderTime, isExecuting, isClosed, prerequisiteQuietSince, isRejectedDelivery, isUnreachable,
@@ -222,7 +227,8 @@ function findActiveConflicts(workOrder, allOrders) {
   const conflicts = [];
   for (const other of allOrders || []) {
     if (!other || other.workOrderId === workOrder.workOrderId) continue;
-    if (isClosed(other) || (!hasActiveDeliveryAppend(other) && (!isExecuting(other) || other.mergeState?.status === 'merged'))) continue;
+    if (isClosed(other) || (!hasActiveDeliveryAppend(other) && (!isExecuting(other)
+      || other.verificationStatus === LEAD_TRIAGE_INCOMPLETE || other.mergeState?.status === 'merged'))) continue;
     const otherRepo = normalizeRepo(other.configSnapshot?.projectRepo?.repo || other.projectRepo?.repo || '');
     if (repo && otherRepo && repo !== otherRepo) continue;
     if (scope && other.conflictScope && scope === other.conflictScope) {
@@ -469,8 +475,8 @@ function queuedDependencyBasis(order) {
   ];
 }
 
-function matchesQueuedDependencySnapshot(latest, previous) {
-  return latest?.status === 'queued_blocked' && !isClosed(latest)
+function matchesQueuedDependencySnapshot(latest, previous, { allowClosed = false } = {}) {
+  return latest?.status === 'queued_blocked' && (allowClosed || !isClosed(latest))
     && isDeepStrictEqual(queuedDependencyBasis(latest), queuedDependencyBasis(previous));
 }
 
@@ -485,7 +491,9 @@ function dependencyRecoveryPatch(order, resolutions, at) {
     ? { dependencyRecovery: { at, resolutions } } : {};
 }
 
-async function persistQueuedDependencyEvaluation(store, order, evaluation, { nowMs, recoverable = null }) {
+async function persistQueuedDependencyEvaluation(store, order, evaluation, {
+  nowMs, recoverable = null, archivedPhase = false, closedPrerequisitePr = false, leaseToken = '',
+}) {
   const { state: status, blockers, reason, waitingOn, resolutions = [] } = evaluation;
   const previous = order.dependencyState;
   const checkedAt = new Date(nowMs).toISOString();
@@ -504,15 +512,53 @@ async function persistQueuedDependencyEvaluation(store, order, evaluation, { now
     || !isDeepStrictEqual(previous?.blockers, blockers) || hostWait !== (waitingOn === 'host'))) {
     patch.dependencyState = { status, blockers, reason, ...(waitingOn ? { waitingOn } : {}), checkedAt };
   }
-  if (!Object.keys(patch).length) return { workOrder: null, queueChanged: false };
+  const retiring = archivedPhase || status === 'permanently_blocked';
+  if (!retiring && !Object.keys(patch).length) return { workOrder: null, queueChanged: false };
 
   const result = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
-    if (!matchesQueuedDependencySnapshot(latest, order) || latest.dequeueLease?.expiresAt > nowMs) return { abort: true };
+    if (!matchesQueuedDependencySnapshot(latest, order, { allowClosed: archivedPhase })
+      || (leaseToken ? latest.dequeueLease?.token !== leaseToken : latest.dequeueLease?.expiresAt > nowMs)) {
+      return { abort: true };
+    }
+    let retirement = {};
+    let cancelledWake = null;
+    if (retiring) {
+      const binding = archivedPhase && boundWorkOrderPr(latest);
+      const superseded = archivedPhase && (closedPrerequisitePr || isOrderStoppedOrSuperseded(latest)
+        || latest.supersededByWorkOrderId || latest.supersededAt || latest.autoArchivedReason === 'superseded'
+        || latest.cancelledAt || (binding?.repo === orderRepo(latest) && hasMergedDependencyPr(latest, binding)));
+      const closedReason = archivedPhase
+        ? (superseded ? 'superseded' : 'archived_phase_frozen') : 'dependency_permanently_blocked';
+      const hook = latest.followupHook;
+      if (hook && !TERMINAL_FOLLOWUP_STATUSES.has(hook.status)) {
+        cancelledWake = latest;
+      }
+      retirement = {
+        status: superseded ? 'cancelled' : 'blocked',
+        verificationStatus: superseded ? 'superseded' : 'blocked',
+        verificationReworkPending: false,
+        verificationAlertPending: false,
+        archivedAt: latest.archivedAt || checkedAt,
+        closedAt: latest.closedAt || checkedAt,
+        closedReason,
+        dequeueLease: null,
+        dependencyState: {
+          status: archivedPhase ? closedReason : status,
+          blockers,
+          checkedAt,
+          reason: archivedPhase
+            ? `Super Master phase was archived; re-dispatch intentional work in the active phase.${reason ? ` ${reason}` : ''}`
+            : reason,
+        },
+        ...(cancelledWake ? { followupHook: cancelledFollowupHook(hook, closedReason, checkedAt) } : {}),
+      };
+    }
     return {
-      patch: { ...patch, ...(waitingOn === 'host' ? { dequeueLease: null } : {}), updatedAt: checkedAt },
-      result: true,
+      patch: { ...patch, ...(waitingOn === 'host' ? { dequeueLease: null } : {}), ...retirement, updatedAt: checkedAt },
+      result: { cancelledWake },
     };
   });
+  if (result.result?.cancelledWake) await retireReplacedWake(store, result.result.cancelledWake, { cancelled: true });
   return { workOrder: result.result ? result.workOrder : null, queueChanged: !result.result };
 }
 

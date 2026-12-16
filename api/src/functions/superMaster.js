@@ -1501,7 +1501,7 @@ async function handleSuperMasterDirectory(request) {
           queuedBlockedReconciled++;
           continue;
         }
-        // Archived phases may still have runnable orders; archive status only changes eviction priority.
+        // Archived phases can still have queued rows until the sweep retires them.
         const sourceId = wo.dispatchedBySuperMasterSessionId || ownerSession.sessionId;
         const tier = (archived(ownerSession) || archived(sessionsById.get(sourceId))) ? 0
           : currentSessionId && sourceId !== currentSessionId ? 1 : 2;

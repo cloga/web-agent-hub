@@ -498,9 +498,14 @@ rolled-up pointers, and `byRoom` breaks down the total for up to eight rooms
 with the remainder in `otherRoomOrders`. Running, verification and human
 decision pointers are not rolled up. `queuedBlockedReconciled` counts separately
 the closed, replaced or confirmed-merged queue entries excluded from the
-directory. A session archive alone does not close its queue. Scoped lists and
-task status continue to expose stored records; the directory does not write
-to the ledger or query GitHub for missing PR evidence.
+directory. The queue sweep retires permanently blocked orders and never
+dispatches queued orders from an archived Super Master phase. It marks those
+orders `blocked`, or `cancelled` when already superseded, preserving the reason
+and cancelling outstanding follow-ups. Re-dispatch intentional work in the
+active phase. Use `get_task_status` with `status: "queued_blocked"` (or
+`GET /api/sessions/{sessionId}/work-orders?status=queued_blocked`) to list only
+the remaining blocked queue; retired records remain available in history. The
+directory itself does not write to the ledger or query GitHub for missing PR evidence.
 
 If still over budget, the directory trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before

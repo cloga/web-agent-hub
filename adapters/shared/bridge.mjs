@@ -3828,7 +3828,7 @@ export class WebAgentHubBridge {
           properties: {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；省略则查询当前 Super Master 直派工单' },
             workOrderId: { type: 'string', description: '可选：指定工单 ID；留空查询列表' },
-            status: { type: 'string', enum: ['active', 'terminal', 'all'], description: '可选：列表模式下按状态过滤（active=活跃/待验收，terminal=已结束，all=全部）' },
+            status: { type: 'string', enum: ['active', 'terminal', 'all', 'queued_blocked'], description: '可选：列表模式下按状态过滤（active=活跃/待验收，terminal=已结束，all=全部，queued_blocked=仅排队受阻）' },
             limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：列表模式返回条数上限（轻量默认 12，完整默认 15，最大 50；轻量列表受字节预算限制）' },
             compact: { type: 'boolean', description: '可选：是否返回轻量摘要（列表模式默认 true；指定 workOrderId 默认 false 返回完整详情）' },
           },
