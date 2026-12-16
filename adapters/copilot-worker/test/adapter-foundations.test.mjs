@@ -84,6 +84,20 @@ test('restricted tool policy admits code search and GitHub Actions queries only'
   }
 });
 
+test('restricted policy admits only bare built-in lifecycle tools', () => {
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    for (const toolName of ['task_complete', 'report_intent']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy), true, toolName);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName }, policy), true, toolName);
+      for (const source of [{ serverName: toolName }, { kind: 'mcp' }, { kind: 'custom-tool' }, { kind: 'read' }]) {
+        assert.equal(isToolAllowedUnderLocalEditPolicy(toolName, policy, source), false, toolName);
+        assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'hook', toolName, readOnly: true, ...source }, policy),
+          false, JSON.stringify(source));
+      }
+    }
+  }
+});
+
 test('get_task_status reports progress and delegates the compact list default to the API', async (t) => {
   const bridge = new WebAgentHubBridge({ hubUrl: 'https://example.test', hostId: 'test', hostToken: 'test', runner: {} });
   const notices = [];

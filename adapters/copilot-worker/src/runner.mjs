@@ -35,6 +35,7 @@ import {
   isGitHubMcpTool,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
+  isTurnLifecycleToolName,
   SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
   isPermissionAllowedUnderLocalEditPolicy,
   isRestrictedToolMode,
@@ -95,7 +96,6 @@ const SDK_DISCONNECT_RE = /connection (?:closed|disposed|lost)|not connected|dis
 const COPILOT_RUNTIME_BIN_RE = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i;
 const COPILOT_UNSUPPORTED_ACP_RE = /unsupported mode ['"]?--acp['"]?|only provides the SDK JSON-RPC server/i;
 const READONLY_EXCLUDED_TOOL_SET = new Set(READONLY_EXCLUDED_TOOLS.map((t) => String(t).toLowerCase()));
-const BUILTIN_READONLY_LIFECYCLE_TOOLS = new Set(['task_complete', 'report_intent']);
 const PRE_TOOL_USE_UNSAFE_RE = /(?:^|[-_.:/])(powershell|pwsh|bash|shell|cmd|exec|execute|terminal|write|edit|create|delete|remove|patch|apply|replace|insert|update|push|merge|upload|send|post|do_action)(?:$|[-_.:/])/i;
 const MAX_TELEMETRY_DENIED_ITEMS = 8;
 const MAX_TELEMETRY_TOOL_NAME_LEN = 64;
@@ -150,7 +150,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
   }
   const lowerToolName = reqToolName.toLowerCase();
   if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !String(req.serverName || '').trim();
-  if (BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerToolName)) return !String(req.serverName || '').trim();
+  if (isTurnLifecycleToolName(lowerToolName)) return isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
@@ -687,8 +687,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const now = Date.now();
     if (etype === 'tool.execution_start') {
       const rawName = String(data.toolName || data.name || '');
-      const lowerName = rawName.trim().toLowerCase();
-      if (!BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerName)
+      if (!isTurnLifecycleToolName(rawName)
         && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
         state.lastSubagentHintAt = now;
         const toolName = sanitizeRelayText(rawName, 60) || 'tool';
@@ -780,7 +779,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   } else if (etype === 'tool.execution_start') {
     const rawName = String(data.toolName || data.name || '');
     const lowerName = rawName.trim().toLowerCase();
-    const isLifecycleTool = BUILTIN_READONLY_LIFECYCLE_TOOLS.has(lowerName);
+    const isLifecycleTool = isTurnLifecycleToolName(lowerName);
     if (!isLifecycleTool) {
       state.sawToolRound = true;
       archiveTransition();
@@ -1846,7 +1845,8 @@ export function createCopilotRunner({
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
     const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter((spec) => !readonly || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly'))
+      ? ctx.hubTools.filter((spec) => !readonly
+        || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly', { kind: 'custom-tool' }))
       : [];
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
@@ -2066,7 +2066,8 @@ export function createCopilotRunner({
             activity.touch();
           }
         } : null,
-        onPreToolUse: ({ toolName, toolArgs } = {}) => {
+        onPreToolUse: (req = {}) => {
+          const { toolName, toolArgs } = req;
           if (ctx.signal?.aborted) {
             return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
           }
@@ -2086,6 +2087,17 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: isNoTools
               ? 'No-tools game isolation.' : 'No interactive user input handler is registered.' };
+          }
+          const lifecycleTool = isTurnLifecycleToolName(lowerToolName);
+          if (lifecycleTool && !isPermissionAllowedUnderLocalEditPolicy({ ...req, kind: req.kind ?? 'hook' }, 'readonly')) {
+            // An SDK-generated 'ask' hook can drop MCP provenance.
+            logAndRecordDenial({
+              phase: 'pre_tool_use',
+              kind: 'pre_tool_use',
+              toolName: rawToolName,
+              reasonCode: 'readonly_lifecycle_tool_denied',
+            });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy denied this lifecycle tool call.' };
           }
           if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
             logAndRecordDenial({
@@ -2113,7 +2125,7 @@ export function createCopilotRunner({
           // Fresh isolated ask sessions have no remembered approvals; return undefined so
           // Copilot SDK preserves native permission classification (read/url/mcp with serverName & readOnly).
           if (isAsk) return;
-          if (isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
+          if (!lifecycleTool && isToolAllowedUnderLocalEditPolicy(rawToolName, 'readonly')) return;
           // Fresh non-ask readonly sessions also have no historical approvals; preserve native kind:'mcp'.
           if (!isResumedSession) return;
           // Force classification on resumed sessions in case an earlier approval was remembered.
