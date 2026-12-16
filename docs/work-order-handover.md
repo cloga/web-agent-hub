@@ -55,7 +55,7 @@ At `implementation_complete`, `local_tests_passed`, or `critic_returned`, use th
 - **Missing or unsafe snapshots**: When no snapshot exists, the block explicitly reports `snapshotStatus: missing` and supplies only the bounded latest `verificationHistory` summary. If a stored snapshot fails safety validation on read, injection fails closed (`snapshotStatus: omitted`).
 - **Entry points wired in Phase 1**:
   - Same-host restart gates the resume instruction alone. The shared append builder adds the order's handover as untrusted evidence only after the execution route is authorized.
-  - `api/src/functions/sessions.js` passes the immediate, ACL-checked predecessor to the shared dispatch prompt for manual, dependency-queued and automatic `continuationOf` orders, including room retries and cross-host restart recovery. The block is generated at dispatch, not copied into the replacement ledger prompt. Handover tags in task prose are escaped and cannot substitute for the real block. Unsafe verification evidence is withheld while safe fields such as the verdict are retained.
+  - `api/src/functions/workOrders.js` passes the immediate, ACL-checked predecessor to the shared dispatch prompt for manual, dependency-queued and automatic `continuationOf` orders, including room retries and cross-host restart recovery. The block is generated at dispatch, not copied into the replacement ledger prompt. Handover tags in task prose are escaped and cannot substitute for the real block. Unsafe verification evidence is withheld while safe fields such as the verdict are retained.
 - Phase 2 shutdown and crash-time extraction is not part of milestone publication.
 
 ## Running append recovery
