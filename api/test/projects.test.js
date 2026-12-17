@@ -10,7 +10,7 @@ Module._load = function (name) {
   return load.apply(this, arguments);
 };
 const { handleProjects, handleProject, handleProjectCoordinator } = require('../src/functions/projects');
-const { handleSubmitTurn, handleListMessages, handleCreateShare } = require('../src/functions/sessions');
+const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession } = require('../src/functions/sessions');
 require('../src/functions/sessionQueue');
 Module._load = load;
 
@@ -148,7 +148,7 @@ function azureFixture() {
     for (const [action, row, , options] of actions) {
       const current = rows.get(key(row.partitionKey, row.rowKey));
       if (action === 'create' && current) throw storageError(409);
-      if (action === 'delete' && !current) throw storageError(404);
+      if ((action === 'delete' || action === 'update') && !current) throw storageError(404);
       if (action === 'update' && current?.etag !== options.etag) throw storageError(412);
     }
     for (const [action, row] of actions) {
@@ -164,9 +164,14 @@ function azureFixture() {
       return structuredClone(entity);
     },
     async *listEntities({ queryOptions }) {
-      const [, partition, minRow] = /PartitionKey eq '([^']+)' and RowKey ge '([^']+)'/.exec(queryOptions.filter);
+      const { filter } = queryOptions;
+      const [, partition] = /^PartitionKey eq '([^']+)'/.exec(filter);
+      const minRow = /RowKey ge '([^']+)'/.exec(filter)?.[1];
+      const maxRow = /RowKey lt '([^']+)'/.exec(filter)?.[1];
+      const memberId = /memberId eq '([^']+)'/.exec(filter)?.[1];
       for (const row of [...rows.values()]) {
-        if (row.partitionKey === partition && row.rowKey >= minRow) yield structuredClone(row);
+        if (row.partitionKey === partition && (!minRow || row.rowKey >= minRow)
+          && (!maxRow || row.rowKey < maxRow) && (!memberId || row.memberId === memberId)) yield structuredClone(row);
       }
     },
     async submitTransaction(actions) {
@@ -175,8 +180,13 @@ function azureFixture() {
       apply(actions);
     },
     async createEntity(row) { apply([['create', row]]); },
+    async updateEntity(row, mode, options) { apply([['update', row, mode, options]]); },
+    async upsertEntity(row) { apply([['upsert', row]]); },
+    async deleteEntity(partitionKey, rowKey) { apply([['delete', { partitionKey, rowKey }]]); },
   };
-  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), { sessionsTable, _ensureInit: async () => {} });
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, messagesTable: { async *listEntities() {} }, _ensureInit: async () => {},
+  });
   return [open(), open()];
 }
 
@@ -219,7 +229,7 @@ function req(method, memberId, body, projectId = '') {
   return { method, headers, params: { projectId }, json: async () => body };
 }
 
-async function fixture(t, members) {
+async function fixture(t, members, kind = 'memory') {
   const before = { ...process.env };
   t.after(() => {
     resetStoreForTest(null);
@@ -230,14 +240,96 @@ async function fixture(t, members) {
   process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
   process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;
-  const store = new MemoryStore();
+  const metadata = new MemoryStore();
+  const store = kind === 'azure' ? azureFixture()[0] : metadata;
+  if (store !== metadata) {
+    for (const method of ['listHosts', 'getHost', 'listAgentNodes', 'listSuperMasterMemory', 'listWorkOrders', 'getAzureConfig']) {
+      store[method] = metadata[method].bind(metadata);
+    }
+  }
   resetStoreForTest(store);
   for (const [hostId, adapterType] of [['dsh', 'dsh'], ['copilot', 'copilot-cli']]) {
-    await store.upsertHost({ hostId, adapterType, workspaceTree: [{
+    await metadata.upsertHost({ hostId, adapterType, workspaceTree: [{
       workspaceId: 'repo', path: '/workspace/platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true },
     }] });
   }
   return store;
+}
+
+const ownerMembers = [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }];
+const directSession = (store, memberId = 'owner') => store.createSession({
+  memberId, hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',
+});
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: a deleted linked coordinator can be created or replaced without relaxing owner or session guards`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    for (const relink of [false, true]) {
+      const created = await handleProjects(req('POST', 'owner', { ...input, slug: relink ? 'relink' : 'create' }));
+      const { projectId } = created.jsonBody.project;
+      const bind = (body, member = 'owner') => handleProjectCoordinator(req('POST', member, body, projectId));
+      const original = await directSession(store);
+      const alternate = await directSession(store);
+      const foreign = await directSession(store, 'other');
+      const link = { sessionId: alternate.sessionId };
+      assert.equal((await bind({ sessionId: original.sessionId })).jsonBody.sessionId, original.sessionId);
+      assert.equal((await bind(link)).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+      process.env.HUB_MEMBERS_JSON = JSON.stringify([...ownerMembers, { memberId: 'other', role: 'owner' }]);
+      const remove = (memberId) => handleDeleteSession({ ...req('DELETE', memberId), params: { sessionId: original.sessionId } });
+      assert.equal((await remove('other')).status, 403);
+      assert.equal((await remove('owner')).status, 200);
+      assert.equal(await store.getSession(original.sessionId), null);
+      const overview = () => handleProject(req('GET', 'owner', {}, projectId));
+      assert.equal((await overview()).jsonBody.coordinator, null);
+      assert.equal((await bind(link, 'other')).status, 404);
+      process.env.HUB_MEMBERS_JSON = JSON.stringify(ownerMembers);
+      if (relink) assert.equal((await bind({ sessionId: foreign.sessionId })).jsonBody.code, 'PROJECT_SESSION_NOT_FOUND');
+      const replacement = await bind(relink ? link : {});
+      assert.equal(replacement.status, 200, JSON.stringify(replacement.jsonBody));
+      const { sessionId, project } = replacement.jsonBody;
+      assert.notEqual(sessionId, original.sessionId);
+      if (relink) assert.equal(sessionId, alternate.sessionId);
+      assert.equal(project.coordinatorSessionId, sessionId);
+      assert.equal(project.coordinatorPending, undefined);
+      assert.equal((await store.getSession(sessionId)).projectId, projectId);
+      assert.equal((await overview()).jsonBody.coordinator.sessionId, sessionId);
+      assert.equal((await bind({})).jsonBody.sessionId, sessionId);
+    }
+  });
+
+  test(`${kind}: a stale replacement cannot overwrite the winning reservation`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    const original = await directSession(store);
+    const alternate = await directSession(store);
+    assert.equal((await bind({ sessionId: original.sessionId })).status, 200);
+    assert.equal(await store.deleteSession(original.sessionId), true);
+
+    const saveProject = store.saveProject.bind(store);
+    const waiting = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    t.mock.method(store, 'saveProject', async (ownerId, record, options) => {
+      if (record.coordinatorPending && record.coordinatorSessionId === alternate.sessionId) {
+        waiting.resolve();
+        await resume.promise;
+      }
+      return saveProject(ownerId, record, options);
+    });
+    const linking = bind({ sessionId: alternate.sessionId });
+    try {
+      assert.equal(await Promise.race([waiting.promise, linking.then(() => 'returned before reserving')]), undefined);
+      const winning = await bind({ hostId: 'dsh' });
+      assert.equal(winning.status, 200);
+      resume.resolve();
+      assert.equal((await linking).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+      assert.equal((await store.getSession(alternate.sessionId)).sessionRole, undefined);
+      assert.equal((await bind({})).jsonBody.sessionId, winning.jsonBody.sessionId);
+    } finally {
+      resume.resolve();
+      await linking;
+    }
+  });
 }
 
 test('owner endpoints isolate both records and coordinator transcripts, and inject scoped context for both adapters', async (t) => {
@@ -395,38 +487,37 @@ test('a failed creation releases only its reservation and preserves concurrent e
   assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
 });
 
-test('binding rolls back when the candidate disappears or becomes unavailable after reservation', async (t) => {
-  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
-  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
-  const candidate = () => store.createSession({
-    memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',
-  });
-  const removed = await candidate();
-  const shared = await candidate();
-  const alternate = await candidate();
-  const mutateSession = store.mutateSession.bind(store);
-  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
-  t.mock.method(store, 'mutateSession', async (id, mutator) => {
-    if (id === removed.sessionId) {
-      return mutateSession(id, async (current) => {
-        const outcome = await mutator(current);
-        await store.deleteSession(id);
-        return outcome;
-      });
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: binding rolls back when the candidate disappears or becomes unavailable after reservation`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+    const removed = await directSession(store);
+    const shared = await directSession(store);
+    const alternate = await directSession(store);
+    const mutateSession = store.mutateSession.bind(store);
+    const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    t.mock.method(store, 'mutateSession', async (id, mutator) => {
+      if (id === removed.sessionId) {
+        return mutateSession(id, async (current) => {
+          const outcome = await mutator(current);
+          await store.deleteSession(id);
+          return outcome;
+        });
+      }
+      if (id === shared.sessionId) await mutateSession(id, () => ({ patch: { shared: true } }));
+      return mutateSession(id, mutator);
+    });
+    for (const session of [removed, shared]) {
+      assert.equal((await bind({ sessionId: session.sessionId })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+      assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
     }
-    if (id === shared.sessionId) await mutateSession(id, () => ({ patch: { shared: true } }));
-    return mutateSession(id, mutator);
-  });
-  for (const session of [removed, shared]) {
-    assert.equal((await bind({ sessionId: session.sessionId })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+    assert.equal(await store.getSession(removed.sessionId), null);
+    t.mock.method(store, 'createSession', async () => null);
+    assert.equal((await bind({ hostId: 'dsh' })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
     assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
-  }
-  assert.equal(await store.getSession(removed.sessionId), null);
-  t.mock.method(store, 'createSession', async () => null);
-  assert.equal((await bind({ hostId: 'dsh' })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
-  assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
-  assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
-});
+    assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
+  });
+}
 
 test('a lost creation acknowledgement preserves the committed coordinator and permits later recreation', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);

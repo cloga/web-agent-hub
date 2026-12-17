@@ -126,6 +126,10 @@ function coordinatorBound() {
   return projectError(409, 'PROJECT_COORDINATOR_BOUND', 'This Project already has a coordinator or a pending binding.');
 }
 
+function coordinatorUnavailable() {
+  return projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
+}
+
 function coordinatorReply(project, session, requestedHostId) {
   if (!matchesCoordinator(project, session) || (requestedHostId && requestedHostId !== session.hostId)) {
     throw coordinatorBound();
@@ -143,9 +147,9 @@ async function reserveCoordinator(store, project, sessionId) {
     if (error.code !== 'PROJECT_CHANGED') throw error;
     const latest = await store.getProject(project.ownerMemberId, project.projectId);
     if (!latest || latest.archived || normalizeRepo(latest.primaryRepo) !== normalizeRepo(project.primaryRepo)) throw error;
+    if (!latest.coordinatorPending && !(latest.coordinatorSessionId && await store.getSession(latest.coordinatorSessionId))) throw error;
     if (latest.coordinatorSessionId === sessionId) return { project: latest, acquired: false };
-    if (latest.coordinatorSessionId) throw coordinatorBound();
-    throw error;
+    throw coordinatorBound();
   }
 }
 
@@ -176,19 +180,20 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
     throw projectError(400, 'INVALID_PROJECT', 'Choose either an existing session or a host.');
   }
   const reservedId = project.coordinatorSessionId;
-  if (reservedId && requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
   const bound = reservedId && await store.getSession(reservedId);
-  if (project.coordinatorPending || matchesCoordinator(project, bound)) return coordinatorReply(project, bound, requestedHostId);
+  if (project.coordinatorPending || bound) {
+    if (requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
+    return coordinatorReply(project, bound, requestedHostId);
+  }
 
+  // A deleted coordinator is replaceable, but the CAS still expects the original Project record.
   const generatedId = `s_proj_${createHash('sha256').update(`${member.memberId}:${project.projectId}`).digest('hex').slice(0, 40)}`;
-  const sessionId = reservedId || requestedSessionId || generatedId;
-  const linking = reservedId ? reservedId !== generatedId : Boolean(requestedSessionId);
-  if (linking && requestedHostId) throw coordinatorBound();
+  const sessionId = requestedSessionId || generatedId;
+  const linking = Boolean(requestedSessionId);
   const { hosts, nodeMap } = await loadProjectHosts(store);
   let hostChoice;
   if (linking) {
-    const existing = await store.getSession(sessionId);
-    if (!matchesCoordinator(project, existing)) ensureLinkable(existing, project, hosts, nodeMap);
+    ensureLinkable(await store.getSession(sessionId), project, hosts, nodeMap);
   } else {
     const hostId = requestedHostId || project.defaultHostId;
     const nowMs = Date.now();
@@ -228,15 +233,18 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
       });
     }
     if (!matchesCoordinator(project, session)) {
-      throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
+      throw coordinatorUnavailable();
     }
   } catch (error) {
+    let current;
     try {
       // The session write may have committed even if the storage call failed.
-      await settleCoordinator(store, project, matchesCoordinator(project, await store.getSession(sessionId)));
+      current = await store.getSession(sessionId);
+      await settleCoordinator(store, project, matchesCoordinator(project, current));
     } catch (rollbackError) {
       throw new AggregateError([error, rollbackError], 'Could not settle the failed coordinator reservation.');
     }
+    if (linking && error.statusCode === 404 && !current) throw coordinatorUnavailable();
     throw error;
   }
   const latest = await settleCoordinator(store, project, true);
