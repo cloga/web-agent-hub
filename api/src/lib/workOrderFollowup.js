@@ -6,6 +6,7 @@ const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
 const { isRetiredWorkOrder } = require('./humanBoundaryGate');
+const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { normalizeGithubRepo } = require('./githubRepoAddress');
 const {
@@ -857,6 +858,40 @@ function followupWakeTargets(meta) {
   return Array.isArray(meta.batchItems) && meta.batchItems.length > 0 ? meta.batchItems : [meta];
 }
 
+function ownsFollowupDelivery(hook, { sessionId, hostId, turnId, sourceMessageId }, target) {
+  return hook?.status === FOLLOWUP_STATUSES.ENQUEUED && hook.followupId === target.followupId
+    && hook.wakeLeaseSeq === target.wakeLeaseSeq && hook.wakeSessionId === sessionId && hook.wakeHostId === hostId
+    && hook.wakeTurnId === turnId && hook.wakeMessageId === sourceMessageId && !hook.successorReservation;
+}
+
+async function followupYieldTargets(store, wake, source) {
+  if (!isFollowupWakeMessage(source)) return null;
+  const targets = await Promise.all(followupWakeTargets(source.superMasterVerificationMeta).map(async (target) => {
+    const { roomId, workOrderId, followupId } = target;
+    const order = await store.getWorkOrder(roomId, workOrderId);
+    const hook = order?.followupHook;
+    const identity = { roomId, workOrderId, followupId, wakeLeaseSeq: hook?.wakeLeaseSeq };
+    return ownsFollowupDelivery(hook, { ...wake, sourceMessageId: source.messageId }, identity)
+      && !isUrgentFollowupTrigger(order, hook) ? identity : null;
+  }));
+  return targets.every(Boolean) ? targets : null;
+}
+
+async function rearmYieldedFollowup(store, wake, target) {
+  await store.mutateWorkOrder(target.roomId, target.workOrderId, (order) => {
+    const hook = order.followupHook;
+    if (!ownsFollowupDelivery(hook, wake, target)) return { abort: true };
+    const now = new Date().toISOString();
+    return { patch: { followupHook: {
+      ...hook, status: FOLLOWUP_STATUSES.WAKE_PENDING, wakeAttempts: Math.max(0, Number(hook.wakeAttempts) - 1),
+      wakeLeaseUntil: 0, wakeTurnId: '', wakeMessageId: '', wakeSessionId: '', wakeHostId: '',
+      enqueuedAt: '', redeliveryCooldownUntil: 0, updatedAt: now,
+      auditTrail: appendAudit(hook.auditTrail, { state: FOLLOWUP_STATUSES.WAKE_PENDING, at: now,
+        reason: 'yielded_to_human', turnId: wake.turnId }),
+    } } };
+  });
+}
+
 function followupWakeIds(roomId, workOrderId, hook, attempt = Number(hook.wakeAttempts || 0) + 1) {
   const hash = createHash('sha256')
     .update(`${roomId}:${workOrderId}:${hook.followupId}:${hook.wakeEventKey}:${attempt}`)
@@ -1181,7 +1216,7 @@ async function wakeWorkOrderFollowup({
   }
 
   const parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
-  if (shouldDeferBackgroundWake(parent)) return latest;
+  if (deferBackgroundWakeForHuman(parent, { nowMs, urgent: isUrgentFollowupTrigger(latest) })) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
       disposition: 'blocked',
@@ -1210,7 +1245,7 @@ async function wakeWorkOrderFollowup({
     if (!isCurrentFollowupClaim(current, hook, effectiveNowMs)
       || (Date.now() - leaseStartedAt) >= FOLLOWUP_LEASE_MS) return false;
     const resolved = await resolveFollowupOwnerSession(store, current);
-    if (shouldDeferBackgroundWake(resolved)) {
+    if (deferBackgroundWakeForHuman(resolved, { nowMs: effectiveNowMs, urgent: isUrgentFollowupTrigger(current) })) {
       deferredByBusyRunner = true;
       return false;
     }
@@ -1289,8 +1324,7 @@ async function wakeWorkOrderFollowup({
     if (!ownsLease(current)) return {};
     const curHook = current.followupHook;
     const quietPolicy = require('./workOrderFollowupBatch').computeFollowupQuietNotificationPolicy({
-      isRealL3: current.verificationStatus === 'escalated' || current.escalationTier === 'needs_human_decision'
-        || current.pendingHumanApproval === true || current.pendingApproval === true,
+      isRealL3: isUrgentBackgroundWake(current),
     });
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId,
@@ -1651,6 +1685,8 @@ module.exports = {
   markFollowupWakePending,
   resolveFollowupOwnerSession,
   isFollowupWakeMessage,
+  followupYieldTargets,
+  rearmYieldedFollowup,
   followupWakeIds,
   reserveUnactivatedFollowup,
   wakeWorkOrderFollowup,

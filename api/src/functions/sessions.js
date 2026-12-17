@@ -2203,7 +2203,17 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     }, { steer: true });
   }
   if (session.isSuperMaster) {
-    return submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
+    const response = await submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
+    if (response.status === 202 && response.jsonBody.queued) {
+      const queuedSessionId = response.jsonBody.sessionId;
+      try {
+        const { drainSessionQueue } = require('./sessionQueue');
+        await drainSessionQueue(store, queuedSessionId);
+      } catch (error) {
+        console.error('[session.queue] Accepted input retained for heartbeat drain.', queuedSessionId, error.message);
+      }
+    }
+    return response;
   }
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }

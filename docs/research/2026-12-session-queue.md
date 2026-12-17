@@ -46,6 +46,22 @@ uses the existing Table session record and adapter turn-start/pending-turn contr
 5. Broadcasts include full queue snapshots and revisions. Browser polling/load/
    reconnect reconcile authoritative state without overwriting an active editor.
    Queued replies retain a plain-text excerpt of up to 200 UTF-16 code units.
+
+**2026-12-18 — human input versus callbacks.** Follow-up (including batches) and
+triage handback wakes respect the existing busy/recovery rules plus a
+45-second quiet window after a human submission or completion.
+`HUB_BACKGROUND_WAKE_HUMAN_COOLDOWN_MS` sets a non-negative integer duration
+in milliseconds (`0` disables only the time window). Urgent follow-ups and
+real L3 boundaries bypass that window, not the existing guards.
+
+An unexposed, hidden follow-up or triage handback yields on the same session
+CAS that reserves the human queue head. A durable withdrawal intent rearms
+the exact work-order receipts without charging a retry; heartbeat drain
+reconciles interruptions. After poll exposure (even before ACK), human input
+stays queued and gets a message sequence only on dequeue. Explicit native
+Steer and Native Replay keep their existing paths. Regression coverage:
+`session-queue-api.test.js`, `work-order-followup.test.js`, and
+`chat-rendering.test.js`.
    Legacy replies can preview the source when it is loaded in the current timeline.
    Carried items keep their excerpt, but do not fetch or quote another phase's transcript.
 6. Only existing send-authorized session members may mutate queues; queued sends

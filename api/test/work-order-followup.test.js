@@ -351,6 +351,7 @@ function makeFakeDispatch(store, dispatchedEnvelopes = []) {
     if (opts.authorizeDispatch && !(await opts.authorizeDispatch())) {
       return { delivered: false, reason: 'unauthorized' };
     }
+
     const pending = await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
     if (opts.beforeSend) {
       const ok = await opts.beforeSend();
@@ -369,6 +370,52 @@ function makeRunnerContext(sm) {
     handoverContext: '',
   });
 }
+
+test('a follow-up waits for the full human activity window without spending a wake attempt', async (t) => {
+  const key = 'HUB_BACKGROUND_WAKE_HUMAN_COOLDOWN_MS';
+  const previous = process.env[key];
+  delete process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const { store, sm, order } = await seedFixture();
+  const nowMs = Date.now();
+  await store.updateSession(sm.sessionId, { lastHumanActivityAt: new Date(nowMs - 44999).toISOString() });
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Report completion',
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: sm.sessionId,
+  });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified', verificationRunId: 'vr_cooldown' },
+  }));
+  const marked = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, {
+    trigger: 'verified', eventKey: 'cooldown',
+  });
+  assert.equal(marked.triggered, true);
+  const dispatched = [];
+  const wake = (at) => wakeWorkOrderFollowup({
+    store, order: marked.workOrder, nowMs: at,
+    dispatch: makeFakeDispatch(store, dispatched),
+    authorizeRunner: async () => true,
+    buildRunnerContext: makeRunnerContext(sm),
+  });
+  const deferred = await wake(nowMs);
+  assert.equal(deferred.followupHook.wakeAttempts, 0);
+  assert.equal(dispatched.length, 0);
+  const enqueued = await wake(nowMs + 1);
+  assert.equal(enqueued.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+  assert.equal(dispatched.length, 1);
+});
+
+test('a real L3 follow-up bypasses the human cooldown but not the existing busy guard', async () => {
+  const { deferBackgroundWakeForHuman, isUrgentFollowupTrigger } = require('../src/lib/backgroundWakePriority');
+  const nowMs = Date.now();
+  const session = { lastHumanActivityAt: new Date(nowMs).toISOString() };
+  const urgent = isUrgentFollowupTrigger({ pendingHumanApproval: true, followupHook: {} });
+  assert.equal(deferBackgroundWakeForHuman(session, { nowMs, urgent }), false);
+  assert.equal(deferBackgroundWakeForHuman({ ...session, queuedTurns: [{ id: 'human' }] }, { nowMs, urgent }), true);
+});
 
 test('AC1: explicit registration, query, cancel, idempotency, and concurrent terminal registration', async () => {
   const { store, sm, order } = await seedFixture();

@@ -483,6 +483,7 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
   for (const record of records) {
     const fencedAppend = isFencedAppendPending(record);
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
+    if (session?.deferredBackgroundWake?.turnId === record.turnId) continue;
     const retired = checkpointRetirement(session, record);
     if (retired) {
       await retireCheckpointWakes(store, record.hostId, [retired]);
@@ -541,7 +542,13 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
         }
         if (!permitted) return { abort: true };
         const queueActiveTurns = current.queueActiveTurns || {};
-        if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
+        if (restored && (!currentActive || forHostPoll)) {
+          const registration = currentActive ? queueActiveTurns[record.turnId] : restored;
+          // Exposure is irreversible even when the host has not sent its ACK yet.
+          queueActiveTurns[record.turnId] = forHostPoll
+            ? { ...registration, pollExposedAt: registration.pollExposedAt || new Date().toISOString() }
+            : registration;
+        }
         if (fencedAppend) {
           const activeTurn = queueActiveTurns[record.turnId];
           const pending = await store.getPendingTurn(record.hostId, record.turnId);
@@ -854,7 +861,7 @@ async function recoverHostQueues(store, hostId, {
       isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
     const steers = interactive && Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.steerParentTurnId);
     const hasQueueState = Boolean(
-      wakes.size || steers || (session.queuedTurns || []).length
+      wakes.size || steers || session.deferredBackgroundWake || (session.queuedTurns || []).length
       || (session.queueOutbox || []).length
       || session.queueDispatch?.inputOutboxId
       || session.queueDispatch?.outboxId

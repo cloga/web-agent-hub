@@ -237,14 +237,15 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           event('turn.state', { active: false }, room ? '' : turnId, -10);
           check(row() === live, 'an older idle snapshot cannot close this turn');
           history([{ messageId: 'later', role: 'user', turnId: 'later-question', content: 'Later question', createdAt: at(1) }]);
-          check(before(row(), bubble('Later question')), 'the live row does not move below the next question');
+          check(room ? before(row(), bubble('Later question')) : before(bubble('Later question'), row()),
+            'room streams stay threaded; direct streams stay at the bottom');
           check(trace.open && document.activeElement === trace.querySelector('summary'), 'history replay retains open trace and focus');
           if (!room) {
             event('turn.tool', { queued: true }, 'later-question');
             event('turn.tool', { label: 'Steering', steeredTurnId: 'later-question', traceRevision: 3, totalCount: 2 });
             await settle();
             check(before(bubble('Later question'), row()) && row() === live && trace.open
-              && document.activeElement === trace.querySelector('summary'), 'explicit steer moves the same live row and disclosure');
+              && document.activeElement === trace.querySelector('summary'), 'explicit steer preserves the live row and disclosure');
           } else {
             event('turn.delta', { delta: 'Other participant reply', textEpoch: 0, textEnd: 23 }, otherTurn);
             await settle();
