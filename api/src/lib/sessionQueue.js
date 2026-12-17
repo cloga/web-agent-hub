@@ -158,6 +158,7 @@ function buildRecoveredQueueItem(userMsg, {
     model,
     ...(pageContext ? { pageContext } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(userMsg.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
     createdBy: String(createdBy || userMsg.senderId || '').slice(0, 80),
     createdAt: nowIso,
@@ -815,12 +816,13 @@ function createQueueService({
     return finishPreparation(sessionId, session, claim, owner);
   }
 
-  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '' } = {}) {
+  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body });
+    const input = { ...body, superMasterOrchestrateOnly };
+    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
       createdAt, memberId: member.memberId, deliveryMode: body.deliveryMode === 'steer' ? 'steer' : 'normal',
@@ -840,7 +842,7 @@ function createQueueService({
       }
       throw new QueueError(409, 'A queued message is being dispatched; retry shortly.');
     }
-    return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);
+    return finishPreparation(sessionId, session, { reservation, item: { ...input, id: turnId } }, owner);
   }
 
   function acceptedInput(turnId, message) {
@@ -867,6 +869,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),

@@ -9,6 +9,33 @@ import { classifyRiskTier, loadHumanApprovalPolicy } from '../agent-risk-tier.mj
 
 const cli = fileURLToPath(new URL('../agent-risk-tier.mjs', import.meta.url));
 
+test('owner-protected control-plane paths override ordinary docs, tests and source classification', () => {
+  const policy = loadHumanApprovalPolicy();
+  for (const file of [
+    'AGENTS.md',
+    'api/src/lib/humanBoundaryGate.js',
+    'api/src/lib/superMaster.js',
+    'api/src/lib/superMasterCadence.js',
+    'api/src/lib/superMasterThroughputWake.js',
+    'api/src/lib/superMasterVerifier.js',
+  ]) {
+    const { tier, requiresHumanApproval, matchedPaths, matchedGroups } = classifyRiskTier({ files: [file], policy });
+    assert.deepEqual({ tier, requiresHumanApproval, matchedPaths, matchedGroups },
+      { tier: 'L3', requiresHumanApproval: true, matchedPaths: [file], matchedGroups: ['owner_protected'] }, file);
+  }
+  for (const [file, expected] of [
+    ['README.md', 'L1'],
+    ['docs/research/2026-12-17-risk-tier-autonomy-formula.md', 'L1'],
+    ['scripts/test/agent-risk-tier.test.mjs', 'L1'],
+    ['api/test/factory-metamonitor.test.js', 'L1'],
+    ['api/src/lib/factoryMetamonitor.js', 'L2'],
+  ]) {
+    const { tier, requiresHumanApproval, matchedGroups } = classifyRiskTier({ files: [file], policy });
+    assert.deepEqual({ tier, requiresHumanApproval, matchedGroups },
+      { tier: expected, requiresHumanApproval: false, matchedGroups: [] }, file);
+  }
+});
+
 test('classifies low-risk changes, normalizes paths and gives explicit protection precedence', () => {
   const policy = loadHumanApprovalPolicy();
   policy.groups.owner_protected.prefixes.push('docs/internal/');

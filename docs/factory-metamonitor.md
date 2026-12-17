@@ -10,7 +10,7 @@ When a control plane stops heartbeating, the failed process cannot vouch for its
 
 - Never injects faults into production or bypasses L3 human approvals.
 - Adds zero new Azure resources, storage tables, or paid dependencies.
-- Uses zero LLM/model calls during supervision and never triggers deployments or replays side effects. A scheduled check may separately enqueue a read-only Super Master turn for a persistent P0.
+- Uses zero LLM/model calls during supervision and never triggers deployments or replays side effects. A scheduled check may separately enqueue a Super Master turn for bounded, reversible L1/L2 orchestration on a persistent P0. The turn cannot edit local files, self-merge, deploy directly, or bypass L3 or the existing delivery gates.
 
 ## Monitored Control Planes & Explicit States
 
@@ -52,7 +52,8 @@ Verified references: [Argo DAG dependencies](https://argo-workflows.readthedocs.
 - **Storage reuse**: Persists metamonitor heartbeats and deduplicated alerts under row key `!factory-metamonitor:state` in the existing `WebAgentHubSessions` table (via CAS-protected `getProtocolProbe` / `saveProtocolProbe`). Because `sanitizeId` strips `!`, this key cannot collide with any host probe.
 - **Deduplication**: Keyed per plane and state (`plane:<plane>:<state>`). Repeated checks increment `occurrences` and refresh `lastSeenAt` while preserving the original `alertId`, `firstSeenAt`, unique `owner`, `deadlineAt` (`firstSeenAt + 15m` for P0), and bounded read-only `nextAction`.
 - **SLA targets**: P0 detection `<= 5 min` with the 1-minute native timer; the best-effort 5-minute Managed SWA fallback adds heartbeat jitter and depends on a host being online. P0 first persistent disposition targets `<= 15 min`. `cadence` uses a `5m` grace window aligned with `HEARTBEAT_CADENCE_INTERVAL_MS` (`api/src/functions/hosts.js`).
-- **Exception wake**: A P0 still present on a later check at least five minutes after first observation can wake the unique configured owner's idle Super Master. A CAS-backed cooldown allows at most one factory wake per hour. Manual checks do not enqueue turns.
+- **Exception wake**: A P0 still present on a later check at least five minutes after first observation can wake the unique configured owner's idle Super Master. The session lease and CAS-backed one-hour cooldown guard dispatch. Manual checks do not enqueue turns, and other throughput sources (such as `pr_governance`) remain read-only advisories.
+- **Wake authority**: `factory_metamonitor` requests `autopilot` for Hub orchestration while the host stays read-only for local tools. The turn checks live GitHub and Hub ledger evidence before disposing verified-satisfied or obsolete `wake_pending` hooks, stopping verified superseded orders where safe, or dispatching, appending, or rerouting bounded remediation. The [L1/L2/L3 matrix](research/2026-12-17-risk-tier-autonomy-formula.md) sets the limit: protected agent-policy changes and other L3 actions stop for the owner, with approval bound to the exact head SHA for a PR. The metamonitor cannot grant that approval or replace CI, Critic, or the Hub merge executor.
 
 ## Independent HTTP & Timer Surface
 

@@ -2776,6 +2776,7 @@ async function submitDirectTurn({
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
   const isSuperMasterTurn = Boolean(session.isSuperMaster);
+  const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
   let directChatReasoningEffort = '';
@@ -2824,6 +2825,7 @@ async function submitDirectTurn({
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
   }, { insertOnly: Boolean(inputOutboxId) });
   if (inputOutboxId) options.onInputSaved?.(userMessage);
 
@@ -2848,6 +2850,9 @@ async function submitDirectTurn({
       ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
       : null;
     const normPolicy = normalizeSuperMasterPolicy(rawPolicy);
+    if (superMasterOrchestrateOnly && normPolicy.localEditPolicy === 'allow_edit') {
+      normPolicy.localEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
+    }
     superMasterSystemPrompt = buildSuperMasterSystemPrompt(normPolicy,
       await loadSuperMasterMemoryBlock(store, session.memberId));
     superMasterCapabilityPacks = Array.isArray(normPolicy.capabilityPacks)
