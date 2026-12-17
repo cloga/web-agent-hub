@@ -19,6 +19,7 @@ import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
@@ -681,6 +682,13 @@ function getToolCallId(data) {
   return typeof id === 'string' && id.length <= 256 ? id : '';
 }
 
+function fingerprintCopilotOutcome(data) {
+  const result = data.result;
+  return fingerprintRunawayOutcome(data.success,
+    result?.structuredContent ?? result?.content ?? result?.contents ?? result,
+    data.error ?? result?.error);
+}
+
 function resolveAbortError(signal, { preferReason = false } = {}) {
   const reason = signal?.reason;
   if (reason && (preferReason || reason.code === 'TURN_RUNAWAY_BREACH')) {
@@ -705,7 +713,9 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
-  const agentId = String(ev.agentId || ev.agent_id || '').trim();
+  const toolEvent = etype === 'tool.execution_start' || etype === 'tool.execution_complete';
+  const agentId = String(ev.agentId || ev.agent_id || (toolEvent && data.agentId) || '').trim();
+  const callId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
 
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
@@ -776,6 +786,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
         } else if (typeof rawEntry === 'string') {
           map.set(agentId, entry);
         }
+        if (callId) {
+          const ids = entry.toolIds ??= new Set();
+          if (ids.has(callId)) return;
+          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.values().next().value);
+          ids.add(callId);
+        }
         entry.steps += 1;
         onSubagentEvent?.({
           type: 'step',
@@ -783,6 +799,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           label: entry.label,
           steps: entry.steps,
           toolName: rawName,
+          callId,
+          argsHash: fingerprintRunawayArgs(data.arguments),
         });
         if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
           state.lastSubagentHintAt = now;
@@ -792,6 +810,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           onTool(detail ? `${prefix}：正在调用 ${toolName}：${detail}` : `${prefix}：正在调用 ${toolName}…`);
         }
       }
+    } else if (etype === 'tool.execution_complete' && callId) {
+      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...fingerprintCopilotOutcome(data) });
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
@@ -898,8 +918,9 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       if (!active.has(id) && active.size >= MAX_ACTIVE_TOOLS) active.delete(active.keys().next().value);
       active.set(id, { toolName, detail, label });
     }
-    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
-    onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
+    const argsHash = fingerprintRunawayArgs(data.arguments);
+    onTool(label, { id: callId, phase: 'start', name: toolName, at: ev.timestamp,
+      ...(argsHash !== undefined ? { runaway: { argsHash } } : {}) });
     if (lowerName === 'task_complete') {
       state.taskCompleteToolCalled = true;
       if (data.arguments && data.arguments.summary) {
@@ -942,9 +963,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.taskCompleteToolCalled = false;
       state.taskCompleteSummary = '';
     }
-    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
     const resultContent = data.result?.content;
-    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
+    const outcome = fingerprintCopilotOutcome(data);
+    const lifecycle = { id: callId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
+      ...(outcome.outcomeHash ? { runaway: outcome } : {}),
       ...(failed ? { errorKind: classifyToolFailure(data, data.result,
         ...(Array.isArray(resultContent) ? resultContent.slice(0, 3) : [resultContent])) } : {}) };
     if (!failed && toolName === 'report_intent') {
@@ -1505,8 +1527,13 @@ export function createCopilotRunner({
             const name = u.kind === 'think' ? 'report_intent'
               : safeToolIdentifier(u.name) || acpToolNames.get(id) || safeToolIdentifier(u.kind === 'other' ? '' : u.kind);
             if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
+            const argsHash = terminal ? undefined : fingerprintRunawayArgs(u.rawInput);
+            const outcome = terminal && status !== 'cancelled'
+              ? fingerprintRunawayOutcome(status === 'completed', u.rawOutput ?? u.content, u.error) : {};
+            const runaway = argsHash !== undefined ? { argsHash } : outcome.outcomeHash ? outcome : undefined;
             const lifecycle = terminal || (kind === 'tool_call' && name) || status === 'in_progress'
               ? { id, phase: terminal ? 'finish' : 'start', name, at: Date.now(),
+                ...(runaway ? { runaway } : {}),
                 ...(status === 'completed' ? { success: true } : {}),
                 ...(status === 'failed' ? { success: false, errorKind: classifyToolFailure(u.error, u.rawOutput) } : {}),
               } : undefined;
@@ -2065,7 +2092,9 @@ export function createCopilotRunner({
     const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
-    const interactiveWrap = ctx.interactiveWrap;
+    const { interactiveWrap, runawayGuard } = ctx;
+    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
+    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2095,7 +2124,8 @@ export function createCopilotRunner({
       nativeContextEligible,
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
-      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible),
+      hasPreToolHook,
+      hasPostToolHooks,
       hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
@@ -2253,8 +2283,17 @@ export function createCopilotRunner({
         });
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
-      const wrapAtToolBoundary = () => {
-        const additionalContext = interactiveWrap.takeNotice();
+      const wrapAtToolBoundary = (req = {}, failed = false) => {
+        const { toolResult, toolCallId, agentId, toolArgs } = req;
+        const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
+        if (toolCallId && outcome.outcomeHash) {
+          runawayGuard?.observeToolFinish({
+            callId: toolCallId, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
+            ...outcome,
+          });
+        }
+        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)]
+          .filter(Boolean).join('\n\n');
         return additionalContext ? { additionalContext } : undefined;
       };
       const turnBindings = {
@@ -2285,6 +2324,14 @@ export function createCopilotRunner({
           const lowerToolName = rawToolName.toLowerCase();
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
           if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
+          const policyDecision = turnBindings.readonlyPreToolUse(req, rawToolName, lowerToolName);
+          if (policyDecision?.permissionDecision === 'deny') return policyDecision;
+          const runawayDenial = runawayGuard?.denyToolForWrapup(rawToolName, req.toolCallId, req.agentId);
+          return runawayDenial
+            ? { permissionDecision: 'deny', permissionDecisionReason: runawayDenial }
+            : policyDecision;
+        },
+        readonlyPreToolUse: (req, rawToolName, lowerToolName) => {
           if (!readonly && !isNoTools) return;
           if (isNoTools || (lowerToolName === 'ask_user' && !hasUserInputHandler)) {
             logAndRecordDenial({
@@ -2339,8 +2386,8 @@ export function createCopilotRunner({
           // Force classification on resumed sessions in case an earlier approval was remembered.
           return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
         },
-        onPostToolUse: interactiveWrap ? wrapAtToolBoundary : null,
-        onPostToolUseFailure: interactiveWrap ? wrapAtToolBoundary : null,
+        onPostToolUse: wrapAtToolBoundary,
+        onPostToolUseFailure: (req) => wrapAtToolBoundary(req, true),
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
@@ -2568,7 +2615,7 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...((readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible) ? {
+          ...(hasPreToolHook ? {
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
@@ -2578,10 +2625,10 @@ export function createCopilotRunner({
                   return turnRef.current.onPreToolUse(args);
                 }
                 : turnBindings.onPreToolUse,
-              ...(interactiveWrap || superMasterMain ? {
-                onPostToolUse: turnRef ? () => turnRef.current?.onPostToolUse?.() : turnBindings.onPostToolUse,
+              ...(hasPostToolHooks ? {
+                onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse,
                 // The SDK failure hook's text may come from tool output, not the transport.
-                onPostToolUseFailure: turnRef ? () => turnRef.current?.onPostToolUseFailure?.() : turnBindings.onPostToolUseFailure,
+                onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure,
               } : {}),
               ...(superMasterMain ? {
                 onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),

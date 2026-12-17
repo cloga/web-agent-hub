@@ -32,6 +32,10 @@ test('DSH bridge: enforces shared root tool-call warning and circuit breaker eve
           onTool('tool 1', { id: 'd1', phase: 'start', name: 'view' });
           onTool('tool 2', { id: 'd2', phase: 'start', name: 'grep' });
           onTool('tool 3', { id: 'd3', phase: 'start', name: 'powershell' });
+          assert.equal(signal.aborted, false, 'cap requests a final response before aborting');
+          for (let i = 4; i <= 6; i += 1) {
+            onTool(`tool ${i}`, { id: `d${i}`, phase: 'start', name: 'grep' });
+          }
           assert.equal(signal.aborted, true);
           // Simulate DSH Cordis agent.cancel() resolving with partial result instead of throwing.
           return { text: 'DSH partial output', externalSessionId: 'dsh-ext-42' };
@@ -53,6 +57,7 @@ test('DSH bridge: enforces shared root tool-call warning and circuit breaker eve
     });
 
     assert.ok(published.some((e) => e.type === 'turn.tool' && e.payload?.runawayAlert?.code === 'tool_call_warn'));
+    assert.ok(published.some((e) => e.payload?.runawayAlert?.code === 'tool_call_cap_wrapup'));
     const errEvent = published.find((e) => e.type === 'turn.error');
     assert.equal(errEvent?.payload?.runawayAlert?.code, 'tool_call_cap');
     assert.equal(errEvent?.payload?.externalSessionId, 'dsh-ext-42');

@@ -3221,7 +3221,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
       if (lifecycle?.phase === 'start') {
-        runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id);
+        runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
+      } else if (lifecycle?.phase === 'finish') {
+        runawayGuard.observeToolFinish({ callId: lifecycle.id, ...lifecycle.runaway });
       }
     };
     try {
@@ -3455,6 +3457,7 @@ export class WebAgentHubBridge {
           }
         },
         onTool: emitTool,
+        runawayGuard,
         onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
         ...(copilotDirectChat && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {

@@ -9,11 +9,16 @@
   const clean = (text) => typeof text === 'string' ? text.trim() : '';
   const comparable = (text) => clean(text).replace(/\s+/g, ' ');
 
-  function isEcho(label, source) {
+  function isEcho(label, source, maxLength = 400) {
     const text = comparable(label);
     const original = clean(source);
     return Boolean(text && (text === comparable(original)
-      || (original.length > 400 && text === comparable(original.slice(0, 400)))));
+      || (original.length > maxLength && text === comparable(original.slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, '')))));
+  }
+
+  function isAlertEcho(label, alert) {
+    // The bridge collapses whitespace and bounds turn.tool labels to 160 characters.
+    return isEcho(label, comparable(alert?.label), 160);
   }
 
   function appendNote(stream, raw, after, archiveEpoch = null) {
@@ -58,7 +63,7 @@
   function noteFromHint(stream, label, after) {
     const last = stream.timelineNotes?.at(-1);
     if (genericHint.test(label) || lifecycleHint.test(label) || /^运行预算(?:告警|熔断)：/.test(clean(label))
-      || isEcho(label, stream.text) || isEcho(label, stream?.runawayAlert?.label)
+      || isEcho(label, stream.text) || isAlertEcho(label, stream?.runawayAlert)
       || (last?.archiveEpoch != null && isEcho(label, last.text))) return {};
     return appendNote(stream, label, after);
   }
@@ -148,7 +153,7 @@
     const process = card._process;
     const { disclosure, label, alert, panel, list, current, omitted, nodes } = process;
     const runaway = normalizeAlert(stream.runawayAlert);
-    if (isEcho(hint, stream.text) || (runaway && isEcho(hint, runaway.label))) hint = '';
+    if (isEcho(hint, stream.text) || isAlertEcho(hint, runaway)) hint = '';
     const view = [stream.timelineNotes, stream.tools, completed, hint, title, count, runaway?.label || '', runaway?.severity || ''];
     if (process.view && view.every((value, index) => value === process.view[index])) return;
     process.view = view;
@@ -217,6 +222,6 @@
   }
 
   window.LiveStreamTimeline = Object.freeze({
-    archive, noteFromHint, entries, normalizeAlert, patchAlert, mergeAlerts, createCard, updateCard,
+    archive, noteFromHint, entries, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts, createCard, updateCard,
   });
 })();

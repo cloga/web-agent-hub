@@ -87,12 +87,20 @@
 
   function appendExecutionStep(stream, label, payload = {}) {
     const cleanLabel = String(label || '').trim();
-    const notePatch = payload?.step || payload?.queued
+    const alertEcho = payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(cleanLabel, payload.runawayAlert);
+    const hintPatch = alertEcho ? {} : { tool: label };
+    const notePatch = alertEcho || payload.step || payload.queued
       ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
     if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
-      return { ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
+      return { ...hintPatch, ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
     }
-    return { ...notePatch, tools: stream.tools };
+    return { ...hintPatch, ...notePatch, tools: stream.tools };
+  }
+
+  function snapshotToolHint(stream, payload, fallback = '') {
+    const label = String(payload.tool || '');
+    const alertEcho = payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert);
+    return (!alertEcho && label) || stream.tool || fallback;
   }
 
   function mergeIdentifiedTrace(stream, payload, incoming) {
@@ -14818,7 +14826,7 @@
       if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
       Object.assign(rs, observeLiveTurn(rs, env), mergeStreamTextWithProgress(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
       if (env.type === 'turn.state') {
-        rs.tool = p.tool || rs.tool;
+        rs.tool = snapshotToolHint(rs, p);
         Object.assign(rs, restoreExecutionTrace({ ...rs, tools: rs.tools || [] }, p));
       }
       if (isActive) {
@@ -15068,9 +15076,9 @@
         if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return;
         if (p.queued && existed && !rs.queued && !rs.awaiting && rs.observedAt) return;
         if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
-        rs.tool = String(p.label || '正在处理…');
+        const label = String(p.label || '正在处理…');
         if (!p.queued) Object.assign(rs, observeLiveTurn(rs, env), { observedAt: Date.now() });
-        Object.assign(rs, appendExecutionStep({ ...rs, tools: rs.tools || [] }, rs.tool, p));
+        Object.assign(rs, appendExecutionStep({ ...rs, tools: rs.tools || [] }, label, p));
         rs.queued = Boolean(p.queued);
         if (isActive) {
           setSessionSyncing(false);
@@ -15133,10 +15141,11 @@
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.tool') {
         const had = state.sessionStreams.has(targetSid);
-        const label = String((env.payload && env.payload.label) || '正在处理…');
+        const p = env.payload || {};
+        const label = String(p.label || '正在处理…');
         upsertSessionStream(targetSid, (s) => {
-          return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
-            ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, env.payload) };
+          return { ...s, turnId: env.turnId || s.turnId || 'active',
+            ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p) };
         }, env.turnId);
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.state' && env.payload && env.payload.active) {
@@ -15145,7 +15154,7 @@
         upsertSessionStream(targetSid, (s) => ({
           ...s, turnId: p.turnId || env.turnId || s.turnId || 'active',
           ...mergeStreamTextWithProgress(s, p, true),
-          tool: String(p.tool || s.tool || ''),
+          tool: snapshotToolHint(s, p),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
         }), p.turnId || env.turnId);
@@ -15322,7 +15331,7 @@
           ...s,
           turnId: p.turnId || env.turnId || s.turnId || 'active',
           ...mergeStreamTextWithProgress(s, p, true),
-          tool: String(p.tool || s.tool || '宿主机正在执行…'),
+          tool: snapshotToolHint(s, p, '宿主机正在执行…'),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
         }), p.turnId || env.turnId);
@@ -15523,7 +15532,7 @@
       const label = String(p.label || '正在处理…');
       const hadStream = Boolean(state.streamingTurnId);
       upsertSessionStream(targetSid, (s) => ({
-        ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+        ...s, turnId: env.turnId || s.turnId || 'active',
         ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
       }), env.turnId);
       if (!hadStream) renderStreamingControls();
@@ -19219,7 +19228,7 @@
       } else {
         upsertSessionStream(targetSessionId, (s) => {
           const label = '⚡ 已插队注入新指令，正在转向…';
-          return { ...s, tool: label, ...appendExecutionStep(s, label) };
+          return { ...s, ...appendExecutionStep(s, label) };
         });
       }
       if (isTargetActive) {

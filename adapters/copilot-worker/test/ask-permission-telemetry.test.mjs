@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
+import { createTurnRunawayGuard } from '../../shared/runawayGuard.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 
 /**
@@ -120,6 +121,66 @@ function createMockSdkHarness(t, {
   t.after(() => runner.stop());
 
   return { runner, clients, warnLogs };
+}
+
+for (const executionMode of ['hitl', 'readonly']) {
+  test(`SDK ${executionMode}: delivers runaway notices and permits a final verdict during wrap-up`, async (t) => {
+    const controller = new AbortController();
+    const guard = createTurnRunawayGuard({ env: {}, now: () => 0 });
+    const interactiveWrap = executionMode === 'readonly'
+      ? createInteractiveWrap({ turnId: 'foreground', signal: controller.signal, onRequest() {} }) : undefined;
+    if (interactiveWrap) t.mock.timers.enable({ apis: ['setTimeout'] });
+    const repeats = interactiveWrap ? 5 : 4;
+    const { runner } = createMockSdkHarness(t, {
+      idleTimeoutMs: 0,
+      softWrapUpMs: 0,
+      async onSendAndWait({ options, emit }) {
+        const { hooks } = options;
+        for (let i = 1; i <= repeats; i += 1) {
+          const toolName = 'view';
+          const toolCallId = `search-${i}`;
+          const toolArgs = { path: 'example.c' };
+          emit({ type: 'tool.execution_start', data: { toolCallId, toolName, arguments: toolArgs } });
+          if (interactiveWrap && i === 3) t.mock.timers.tick(150_000);
+          const data = interactiveWrap
+            ? { success: false, toolCallId, error: { code: 'ENOENT', message: 'not found' } }
+            : { success: true, toolCallId, result: { content: 'unchanged' } };
+          if (i % 2 === 0) emit({ type: 'tool.execution_complete', data });
+          const feedback = interactiveWrap
+            ? hooks.onPostToolUseFailure({ toolCallId, toolName, toolArgs, error: 'not found' })
+            : hooks.onPostToolUse({ toolCallId, toolName, toolArgs, toolResult: { textResultForLlm: 'unchanged' } });
+          if (i % 2 !== 0) emit({ type: 'tool.execution_complete', data });
+          if (i === 3) {
+            assert.match(feedback?.additionalContext, /Try a different approach/);
+            if (interactiveWrap) assert.match(feedback.additionalContext, /150 seconds/);
+          } else if (i === repeats) assert.match(feedback?.additionalContext, /structured verdict/);
+          else assert.equal(feedback, undefined);
+        }
+        assert.equal(hooks.onPostToolUse({ toolName: 'report_intent' }), undefined);
+        if (interactiveWrap) {
+          assert.match(hooks.onPreToolUse({ toolName: 'task_complete', kind: 'mcp' }).permissionDecisionReason, /Read-only/);
+        }
+        for (const [toolName, toolCallId] of [['grep', 'denied-1'], ['view', 'denied-2']]) {
+          assert.match(hooks.onPreToolUse({ toolName, toolCallId }).permissionDecisionReason, /Return your final summary/);
+        }
+        assert.notEqual(hooks.onPreToolUse({ toolName: 'task_complete' })?.permissionDecision, 'deny');
+        emit({ type: 'assistant.message', data: { messageId: 'final', content: 'VERDICT: PASS' } });
+        emit({ type: 'session.idle', data: {} });
+      },
+    });
+    const result = await runner.runTurn({
+      sessionId: `runaway-${executionMode}`,
+      executionMode, signal: controller.signal, interactiveWrap, runawayGuard: guard,
+      prompt: 'Review the code', member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool(_label, event) {
+        if (event?.phase === 'start') guard.observeRootToolStart(event.name, event.id, event.runaway?.argsHash);
+        else if (event?.phase === 'finish') guard.observeToolFinish({ callId: event.id, ...event.runaway });
+      },
+    });
+    assert.equal(result.text, 'VERDICT: PASS');
+    assert.equal(guard.isBreached(), false);
+  });
 }
 
 test('isAsk real SDK pipeline preserves native read/url/mcp kinds and approves scoped WorkIQ read-only tools', async (t) => {

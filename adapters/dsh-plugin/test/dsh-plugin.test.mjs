@@ -834,10 +834,14 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.deepEqual(sentMessages[0].source, { kind: 'user' });
   assert.deepEqual(sentMessages[0].content, [{ type: 'text', text: '帮我查一下' }]);
   assert.deepEqual(deltas, ['Reading `#334`', '你好', '世界']);
-  assert.deepEqual(tools, [
+  assert.deepEqual(tools.map(({ label, lifecycle: { runaway, ...lifecycle } }) => ({ label, lifecycle })), [
     { label: '正在调用 read_file…', lifecycle: { id: 'dsh-call', phase: 'start', name: 'read_file', at: 100 } },
     { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false, errorKind: 'not_found' } },
   ]);
+  assert.match(tools[0].lifecycle.runaway?.argsHash ?? '', /^[0-9a-f]{64}$/);
+  assert.match(tools[1].lifecycle.runaway?.outcomeHash ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(tools[1].lifecycle.runaway.outcomeKind, 'error');
+  assert.doesNotMatch(JSON.stringify(tools), /private/);
 
   // Verify cancel passes AgentCancelCause { kind: 'user' }
   const acCancel = new AbortController();

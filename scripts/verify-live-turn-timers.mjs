@@ -143,6 +143,39 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               label, step: { ordinal, revision, status, label: 'read' } });
           }
           await settle();
+          const runaway = [
+            { code: 'doom_loop_action_error_nudge', label: '重复工具循环提醒：尝试不同方法', severity: 'warning' },
+            { code: 'tool_call_cap_wrapup', label: '运行预算上限：请输出结论', severity: 'warning' },
+            { code: 'doom_loop_periodic_cycle_abort', label: '重复工具循环熔断：已中止本轮', severity: 'error' },
+          ];
+          const alertEvent = (alert) => event('turn.tool', { label: alert.label, runawayAlert: alert, traceRevision: 3, totalCount: 2 });
+          if (!room) state.activeSessionId = '';
+          alertEvent(runaway[0]);
+          if (!room) {
+            state.activeSessionId = sessionId;
+            renderMessages();
+          }
+          const checkAlert = (alert) => {
+            const currentRow = row();
+            const banners = [...(currentRow?.querySelectorAll('.live-runaway-alert:not([hidden])') || [])];
+            check(banners.length === 1 && banners[0].textContent === alert.label, 'only the latest accepted runaway alert is displayed');
+            check([...currentRow.querySelectorAll('.live-progress-note')].every((note) =>
+              !runaway.some(({ label }) => note.textContent === label)), 'runaway alerts never become timeline notes');
+            check(document.documentElement.scrollWidth <= innerWidth, 'runaway banner does not overflow');
+          };
+          await settle();
+          checkAlert(runaway[0]);
+          for (const alert of runaway.slice(1)) {
+            alertEvent(alert);
+            await settle();
+            checkAlert(alert);
+          }
+          event('turn.state', { active: true, traceRevision: 3, totalCount: 2,
+            tool: runaway[1].label, runawayAlert: runaway[1] });
+          await settle();
+          checkAlert(runaway[2]);
+          check(!row()?.querySelector('.live-progress-current')?.textContent.includes(runaway[1].label),
+            'stale wrap-up replay does not reappear as current progress');
           const live = row();
           check(before(bubble(first.content), live) && before(bubble(second.content), live),
             'both progress replies must precede their live row (present: ' + !!live + ')');
