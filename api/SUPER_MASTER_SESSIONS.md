@@ -1,9 +1,10 @@
 # Permanent Super Master sessions
 
-The primary Super Master keeps its outer session ID, history, work-order room,
-subscription and client outbox. Conversation length never creates a successor.
-Historical phases created by older releases remain readable; writes to archived
-phases return `SUPER_MASTER_ARCHIVED` with the existing successor reference.
+In-place compaction keeps the primary Super Master's outer session ID, history,
+work-order room, subscription and client outbox. A normal unquoted send at or
+above the 200-message threshold can archive an idle phase and open a successor.
+Writes to archived phases return `SUPER_MASTER_ARCHIVED` with the existing
+successor reference.
 
 ## Context lifecycle
 
@@ -20,8 +21,8 @@ Idle-host recovery uses the same settlement path so cancelled turns cannot block
 the persistent queue after compaction.
 
 `POST /api/super-master/session/compact` accepts `{ "sessionId": "..." }` using the
-existing owner/session ACL. The legacy `/session/rollover` endpoint is an in-place
-alias with compatible response fields, never an archive/create operation.
+existing owner/session ACL. The `/session/rollover` endpoint opens a new phase
+unless called with `compact: true`, which uses in-place compaction.
 The response includes the unchanged `session`, `runnerEpoch`, and persisted system
 `message`. Checkpoints include goals/preferences, unanswered instruction excerpts,
 decisions and active ledger references, bounded to 4,000 serialized characters
@@ -60,11 +61,22 @@ The durable turn commit records which turn carries it. A failed or unsupported
 host run leaves normal chat on the zero-model snapshot. In-place compaction
 does not open a new phase or start a Brief.
 
-Use `read_session_reference` with `roomId` set to the current Super Master phase
-and `refSessionId` to its `previousSessionId`. Follow `nextBeforeCursor` using
-`before` for older messages; use `messageId` with successive `nextOffset` values
-as `offset` to retrieve full text. Only same-member archived ancestors are
-readable as previous Super Master phases. For a same-member chat link
+Use `read_session_reference` with `roomId` set to the current Super Master phase:
+`listPhases: true` lists the active phase first, then accessible archives
+newest-first (by archive or creation time), with links only to visible phases.
+`query` searches in the same order and matches all whitespace-separated
+keywords case-insensitively, with optional `role` and
+`includeCurrent: false`. Search returns compact excerpts and exact reference
+IDs. It inspects at most 12 phases, 220 messages per phase and 600 total, and
+returns up to 25 hits. `truncated` means the scan or results were capped; use
+`refSessionId` to search an individual phase outside the cross-phase window.
+
+Retrieve a hit with `refSessionId` and `messageId`, then pass successive
+`nextOffset` values as `offset` for full text. With no message ID, follow
+`nextBeforeCursor` using `before` for older messages; omitting `refSessionId`
+in this mode still reads the immediate predecessor. Accessible archived phases
+of the same member are readable even outside the predecessor chain. For a
+same-member chat link
 `/?session=...&msg=...`, use its `session` as `refSessionId` and `msg` as
 `messageId`, keeping `roomId` set to the current Super Master phase. This
 read-only lookup still enforces the reference session ACL. Host requests must

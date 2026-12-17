@@ -336,6 +336,10 @@ export const superMasterMethods = {
     before = '',
     sourceMessageId = '',
     superMasterSessionId = '',
+    listPhases,
+    query,
+    role,
+    includeCurrent,
   } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
@@ -347,6 +351,10 @@ export const superMasterMethods = {
     if (offset !== undefined && offset !== null && offset !== '') params.set('offset', String(offset));
     if (limit !== undefined && limit !== null && limit !== '') params.set('limit', String(limit));
     if (before) params.set('before', String(before).trim());
+    if (listPhases) params.set('listPhases', '1');
+    if (query !== undefined) params.set('query', query);
+    if (role !== undefined) params.set('role', role);
+    if (includeCurrent !== undefined) params.set('includeCurrent', String(includeCurrent));
     const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await this._hubApiRequest('GET', `/api/sessions/${encodeURIComponent(sid)}/peer-references${qs}`);
     return {
@@ -955,7 +963,7 @@ export const superMasterMethods = {
       },
       {
         name: 'read_session_reference',
-        description: '只读查询同一所有者的会话或 Super Master 旧阶段。roomId 填当前 Super Master 阶段；链接 /?session=...&msg=... 中的 session 填 refSessionId，msg 填 messageId。',
+        description: '用 listPhases 列出可访问的阶段，或用 query 搜索 Super Master 当前与历史阶段。用 refSessionId 和 messageId 读取命中或同一所有者的聊天链接原文（链接中的 session 和 msg）。',
         parameters: {
           type: 'object',
           properties: {
@@ -965,6 +973,10 @@ export const superMasterMethods = {
             offset: { type: 'number', description: '可选：分页偏移量' },
             limit: { type: 'number', description: '可选：分页大小' },
             before: { type: 'string', description: '会话消息目录翻页：上页返回的 nextBeforeCursor' },
+            listPhases: { type: 'boolean', description: '列出可访问的 Super Master 阶段，最新优先' },
+            query: { type: 'string', maxLength: 200, description: '空格分隔的搜索词；指定 refSessionId 时仅搜该阶段' },
+            role: { type: 'string', enum: ['user', 'assistant', 'system'], description: '仅搜索该角色的消息' },
+            includeCurrent: { type: 'boolean', default: true, description: '跨阶段搜索时是否包含当前阶段' },
           },
           additionalProperties: false,
         },
@@ -979,6 +991,10 @@ export const superMasterMethods = {
             before: args.before || '',
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
+            listPhases: args.listPhases,
+            query: args.query,
+            role: args.role,
+            includeCurrent: args.includeCurrent,
           });
         },
       },

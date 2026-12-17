@@ -10171,7 +10171,10 @@
       placeholder.value = '';
       placeholder.textContent = '回看历史阶段…';
       els.smHistorySelect.appendChild(placeholder);
-      for (const session of state.sessions.filter((s) => s.isSuperMaster && s.archivedAt)) {
+      const phaseTime = (session) => Date.parse(session.archivedAt || session.createdAt) || 0;
+      const archives = state.sessions.filter((s) => s.isSuperMaster && s.archivedAt)
+        .sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
+      for (const session of archives) {
         const option = document.createElement('option');
         option.value = session.sessionId;
         option.textContent = `${new Date(session.archivedAt).toLocaleString()} · ${session.title || 'Super Master'}`;
@@ -19138,7 +19141,7 @@
             if (carriedDraft) saveDraft(targetSessionId, nextDraft);
             await selectSession(targetSessionId);
             if (carriedDraft) saveDraft(previousSessionId, '');
-            showTurnRailPreview('Super Master', '已自动开启新阶段，携带近期摘要与待办接力。', 4000);
+            showTurnRailPreview('Super Master', data.notice || '已自动开启新阶段，携带近期摘要与待办接力。', 4000);
           }
         } else if (state.activeSessionId === targetSessionId) {
           state.selectedHostId = data.session.hostId;
