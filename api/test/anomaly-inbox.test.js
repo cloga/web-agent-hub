@@ -517,6 +517,60 @@ test('handleAppendMessage records runaway_turn telemetry once and skips duplicat
     assert.equal(records[0].source, 'runaway_circuit_breaker');
     assert.equal(records[0].hostId, 'host-runaway-e2e');
     assert.equal(records[0].sessionId, 's_runaway_e2e');
+
+    // Super Master turn retries omit body.messageId and deduplicate via superMasterCompletedTurns.
+    const smSession = await store.createSession({
+      sessionId: 's_sm_runaway',
+      title: 'SM Runaway',
+      memberId: 'owner',
+      hostId: 'host-runaway-e2e',
+      kind: 'direct',
+      isSuperMaster: true,
+    });
+    const makeSmReq = (turnId) => ({
+      params: { sessionId: smSession.sessionId },
+      headers: new Headers({
+        'x-hub-host-id': 'host-runaway-e2e',
+        authorization: 'Bearer host-token-runaway-e2e',
+      }),
+      json: async () => ({
+        turnId,
+        role: 'system',
+        status: 'failed',
+        error: '运行预算熔断：工具调用已达上限',
+        content: '⚠️ 运行预算熔断：工具调用已达上限',
+        turnTelemetry: {
+          runaway: {
+            breach: { code: 'tool_call_cap', severity: 'error', count: 300, limit: 300, label: '运行预算熔断：工具调用已达上限' },
+            alerts: [{ code: 'tool_call_cap', severity: 'error', count: 300, limit: 300 }],
+            stats: { rootToolCalls: 300, maxSubagentSteps: 0, maxCriticSubagentSteps: 0, criticRounds: 0 },
+          },
+        },
+      }),
+    });
+    const smRes1 = await handleAppendMessage(makeSmReq('t_sm_dup'));
+    const smRes2 = await handleAppendMessage(makeSmReq('t_sm_dup'));
+    assert.equal(smRes1.status, 201);
+    assert.equal(smRes2.status, 201);
+    assert.equal(smRes1.jsonBody.message.messageId, smRes2.jsonBody.message.messageId);
+    const smRecords = (await store.listAnomalies()).filter((r) => r.sessionId === 's_sm_runaway');
+    assert.equal(smRecords.length, 1);
+    assert.equal(smRecords[0].occurrences, 1, 'Super Master retry without messageId must not double-count runaway_turn');
+
+    // Cancelled Super Master turn must not record runaway_turn telemetry.
+    await store.updateSession(smSession.sessionId, {
+      queueActiveTurns: {
+        t_sm_cancelled: {
+          hostId: 'host-runaway-e2e',
+          cancelRequestedAt: new Date().toISOString(),
+        },
+      },
+    });
+    const cancelRes = await handleAppendMessage(makeSmReq('t_sm_cancelled'));
+    assert.equal(cancelRes.status, 201);
+    assert.equal(cancelRes.jsonBody.message.status, 'cancelled');
+    const smRecordsAfterCancel = (await store.listAnomalies()).filter((r) => r.sessionId === 's_sm_runaway');
+    assert.equal(smRecordsAfterCancel[0].occurrences, 1, 'cancelled Super Master turn must not increment runaway_turn');
   } finally {
     resetStoreForTest();
   }

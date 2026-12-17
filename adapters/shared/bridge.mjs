@@ -3204,7 +3204,7 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
       if (lifecycle?.phase === 'start') {
-        runawayGuard.observeRootToolStart(lifecycle.name);
+        runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id);
       }
     };
     try {

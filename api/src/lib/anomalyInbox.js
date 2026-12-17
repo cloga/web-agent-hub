@@ -254,20 +254,39 @@ async function recordRunawayTurn(store, {
 }
 
 async function prepareRunawayTurnRecorder(store, { session, sessionId, hostId = '', body = {}, persistedMessage = null } = {}) {
+  const noop = async () => {};
+  noop.skip = () => {};
   const runaway = body?.turnTelemetry?.runaway;
-  if (persistedMessage || !runaway) return async () => {};
-  const existing = body.messageId && typeof store?.getMessage === 'function'
-    ? await store.getMessage(sessionId, body.messageId).catch(() => null)
-    : null;
-  if (existing) return async () => {};
-  return () => recordRunawayTurn(store, {
-    runaway,
-    memberId: session?.memberId || '',
-    sessionId,
-    workOrderId: session?.workOrderId || '',
-    hostId,
-    turnId: body.turnId || '',
-  });
+  if (persistedMessage || !runaway) return noop;
+  let skipped = false;
+  const existingIds = new Set();
+  if (body.messageId && typeof store?.getMessage === 'function') {
+    const existing = await store.getMessage(sessionId, body.messageId).catch(() => null);
+    if (existing) return noop;
+  }
+  if (typeof store?.listMessages === 'function') {
+    const recent = await store.listMessages(sessionId, 200).catch(() => []);
+    if (Array.isArray(recent)) {
+      for (const item of recent) {
+        if (item && item.messageId) existingIds.add(item.messageId);
+      }
+    }
+  }
+  const flush = async (savedMessage) => {
+    if (skipped) return;
+    if (savedMessage?.status === 'cancelled') return;
+    if (savedMessage?.messageId && existingIds.has(savedMessage.messageId)) return;
+    await recordRunawayTurn(store, {
+      runaway,
+      memberId: session?.memberId || '',
+      sessionId,
+      workOrderId: session?.workOrderId || '',
+      hostId,
+      turnId: body.turnId || '',
+    });
+  };
+  flush.skip = () => { skipped = true; };
+  return flush;
 }
 
 module.exports = {

@@ -80,6 +80,52 @@ test('runawayGuard: ignores lifecycle tools, warns once, and breaches once at ca
   assert.equal(breaches.length, 1);
 });
 
+test('runawayGuard: deduplicates repeated root tool start frames with the same callId (ACP pending -> in_progress)', async () => {
+  const guard = createTurnRunawayGuard({ toolCallWarn: 2, toolCallCap: 3 });
+  assert.equal(guard.observeRootToolStart('powershell', 'exec-1'), null);
+  assert.equal(guard.observeRootToolStart('powershell', 'exec-1'), null);
+  assert.equal(guard.observeRootToolStart('powershell', 'exec-1'), null);
+  assert.equal(guard.snapshot().stats.rootToolCalls, 1);
+  assert.equal(guard.isBreached(), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-acp-dedup-'));
+  try {
+    const persisted = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'host-acp',
+      hostToken: 'secret-token',
+      adapterType: 'copilot-cli',
+      workspacesBaseRoot: tmpDir,
+      runawayBudgets: { toolCallWarn: 2, toolCallCap: 3 },
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/messages')) persisted.push(JSON.parse(init.body));
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm-acp' } }) };
+      },
+      runner: {
+        async runTurn({ onTool }) {
+          for (let i = 0; i < 5; i += 1) {
+            onTool(`Running exec-1 update ${i}`, { id: 'exec-1', phase: 'start', name: 'powershell' });
+          }
+          onTool('Completed exec-1', { id: 'exec-1', phase: 'finish', name: 'powershell', success: true });
+          return { text: 'Single long tool completed cleanly.' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+    await bridge._runTurn({
+      sessionId: 's-acp-dedup',
+      turnId: 't-acp-dedup',
+      payload: { prompt: 'Run long check', reportFailureToHub: true, executionMode: 'readonly' },
+    });
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].status, 'completed');
+    assert.equal(persisted[0].turnTelemetry?.runaway, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('runawayGuard: applies stricter budgets to critic subagents and tracks repeated critic rounds', () => {
   assert.equal(isCriticSubagentLabel('critic-final'), true);
   assert.equal(isCriticSubagentLabel('code-review'), true);

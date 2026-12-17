@@ -1189,7 +1189,7 @@ async function handleAppendMessage(request, {
           content: 'Turn cancelled; retired runner output was not retained.', createdAt: queuedTurn.cancelRequestedAt,
         });
         await store.ackPendingTurn(hostAuth.hostId, body.turnId);
-        return { status: 201, jsonBody: { message: saved } };
+        return { status: 201, jsonBody: { message: saved }, skipRunaway: true };
       }
       if (!latest.archivedAt && latest.hostId === hostAuth.hostId && nativeContextRejection
         && completed?.nativeContextReplayed && completed.hostId === hostAuth.hostId
@@ -1200,7 +1200,7 @@ async function handleAppendMessage(request, {
         && completed.hostId === hostAuth.hostId && completed.epoch === (latest.superMasterHostEpoch || 0)
         && (completed.runnerEpoch || 1) === runnerEpoch(latest)) {
         const existing = await store.getMessage(sessionId, completed.messageId);
-        if (existing) return { status: 201, jsonBody: { message: existing }, sourceMessageId: completed.sourceMessageId,
+        if (existing) return { status: 201, jsonBody: { message: existing }, skipRunaway: true, sourceMessageId: completed.sourceMessageId,
           followupWakeTurnId: completed.followupWakeTurnId };
       }
       if (latest.hostId !== hostAuth.hostId || latest.archivedAt || latest.rolloverTargetId
@@ -1347,7 +1347,7 @@ async function handleAppendMessage(request, {
       await require('./sessionQueue').continueNativeContextReplay(store, sessionId, hostAuth.hostId, body.turnId, persisted.completedOutboxId);
       return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: persisted.jsonBody };
     }
-    message = persisted.jsonBody.message;
+    message = persisted.jsonBody.message; if (persisted.skipRunaway) flushRunaway.skip();
     if (persisted.sourceMessageId) {
       sourceMessage = await store.getMessage(sessionId, persisted.sourceMessageId);
       const ref = sourceMessage?.superMasterVerificationMeta;
@@ -1407,7 +1407,7 @@ async function handleAppendMessage(request, {
   } else {
     message = persistedMessage || await store.appendMessage(sessionId, entry, { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
-  await flushRunaway();
+  await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {

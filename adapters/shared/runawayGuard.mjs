@@ -11,6 +11,7 @@ export const DEFAULT_CRITIC_ROUND_CAP = 0;
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
+const MAX_TRACKED_ROOT_TOOL_IDS = 2048;
 const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
 
 function parseBudget(raw, fallback) {
@@ -78,6 +79,7 @@ export function createTurnRunawayGuard({
   let latestAlert = null;
   const alerts = [];
   const warnedSubagents = new Set();
+  const seenRootToolIds = new Set();
 
   const recordAlert = (alert) => {
     latestAlert = alert;
@@ -101,9 +103,17 @@ export function createTurnRunawayGuard({
     onBreach?.(nextBreach);
   };
 
-  const observeRootToolStart = (toolName) => {
+  const observeRootToolStart = (toolName, callId = '') => {
     if (breach) return null;
     if (isTurnLifecycleToolName(String(toolName || ''))) return null;
+    const normalizedId = typeof callId === 'string' ? callId.trim().slice(0, 256) : '';
+    if (normalizedId) {
+      if (seenRootToolIds.has(normalizedId)) return null;
+      if (seenRootToolIds.size >= MAX_TRACKED_ROOT_TOOL_IDS) {
+        seenRootToolIds.delete(seenRootToolIds.values().next().value);
+      }
+      seenRootToolIds.add(normalizedId);
+    }
     rootToolCalls += 1;
     if (budgets.toolCallCap > 0 && rootToolCalls >= budgets.toolCallCap) {
       const next = {
