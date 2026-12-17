@@ -13857,11 +13857,14 @@
   function mergeSuperMasterRunMessage(previous, incoming) {
     const turnId = previous.turnId || incoming.turnId;
     const run = preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun);
-    const relatedWorkOrders = run.relatedWorkOrders ?? incoming.superMasterRun.relatedWorkOrders ?? previous.superMasterRun?.relatedWorkOrders;
+    const alternate = run === incoming.superMasterRun ? previous.superMasterRun : incoming.superMasterRun;
+    // The wire default [] carries no association evidence; it does not revoke a link.
+    const superMasterRun = !getSuperMasterWorkOrderLinks(run).length && getSuperMasterWorkOrderLinks(alternate).length
+      ? { ...run, relatedWorkOrders: alternate.relatedWorkOrders } : run;
     const merged = {
       ...previous, ...incoming,
       ...(turnId ? { turnId } : {}),
-      superMasterRun: relatedWorkOrders && run.relatedWorkOrders !== relatedWorkOrders ? { ...run, relatedWorkOrders } : run,
+      superMasterRun,
     };
     if (incoming._provisionalCollab && previous.messageId && !previous._provisionalCollab) {
       merged.messageId = previous.messageId;
@@ -14858,6 +14861,7 @@
               : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
           } else if (state.messagePaging.viewingOlder) {
             state.messagePaging.hasNewer = true;
+            if (isSuperMasterReceiptMessage(msg)) cacheHiddenSuperMasterRuns(state.messagePaging, [msg]);
           } else {
             state.messages.push(msg);
           }

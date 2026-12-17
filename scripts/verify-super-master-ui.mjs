@@ -23,7 +23,7 @@ export async function verifySuperMasterWorkOrderLinks(evaluate, viewport) {
     const sessionId = 'sm-collaboration-probe';
     const batch = (runId, status, result) => ({ role: 'system', sessionId, turnId: 'turn',
       messageId: 'smrun_' + runId, superMasterRun: { runId, status, createdAt: '2026-01-01T00:00:00Z',
-        results: [{ hostId: 'same-node', ...result }] } });
+        relatedWorkOrders: [], results: [{ hostId: 'same-node', ...result }] } });
     const first = batch('first', 'partial', { status: 'timeout',
       checkedAt: '2026-01-01T00:01:00Z' });
     first.seq = 3;
@@ -31,7 +31,6 @@ export async function verifySuperMasterWorkOrderLinks(evaluate, viewport) {
     const second = batch('second', 'completed', { status: 'ok', answer: 'Source reply',
       checkedAt: '2026-01-01T00:00:00Z' });
     second.seq = 4;
-    second.superMasterRun.relatedWorkOrders = [{ roomId: 'group', targetSessionId: 'execution' }];
     const linked = { workOrderId: 'linked', roomId: 'group', targetSessionId: 'execution', title: 'Linked task',
       status: 'completed', verificationStatus: 'pending_verification', bucket: 'in_flight' };
     smPanelState.activeWorkOrders = [linked, { ...linked, workOrderId: 'other', targetSessionId: 'unrelated' }];
@@ -50,16 +49,20 @@ export async function verifySuperMasterWorkOrderLinks(evaluate, viewport) {
     const visible = await evaluate(`(() => {
       const { state, handleHubEvent } = layoutFixture;
       const pane = document.getElementById('messages');
+      const [first, second] = state.messages;
+      if (pane.childElementCount !== 0) throw new Error('Empty link arrays must not leave receipt rows');
+      handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: {
+        run: { ...second.superMasterRun, relatedWorkOrders: [{ roomId: 'group', targetSessionId: 'execution' }] },
+      } });
       const row = pane.querySelector('.sm-order-links');
       const button = row.querySelector('[data-ledger-target="linked"]');
-      const [first, second] = state.messages;
+      const key = row.dataset.renderKey;
       button.focus({ preventScroll: true });
-      handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: {
-        run: { ...second.superMasterRun, completedAt: '2026-01-01T00:02:00Z', okCount: 2 },
-      } });
       handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId,
-        payload: { messages: structuredClone([first, second]) } });
-      return pane.childElementCount === 1 && row === pane.firstElementChild
+        payload: { messages: structuredClone([first, { ...second, superMasterRun: {
+          ...second.superMasterRun, completedAt: '2026-01-01T00:02:00Z',
+        } }]) } });
+      return pane.childElementCount === 1 && row === pane.firstElementChild && key && row.dataset.renderKey === key
         && row.scrollWidth <= row.clientWidth + 1 && document.activeElement === button
         && row.querySelectorAll('[data-session-target]').length === 2
         && !pane.querySelector('details, .sm-collab-card, .sm-collab-body')

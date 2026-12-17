@@ -330,14 +330,48 @@ test('receipt-only live events do not redraw chat or allocate a provisional mess
   assert.equal(c.state.messagePaging.hasNewer, undefined);
 });
 
-test('a late association survives a stale replay of the same stored receipt', () => {
+test('work-order links survive competing receipt snapshots with the backend empty-array shape', () => {
   const c = vm.createContext({});
-  load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage');
-  const run = { runId: 'run', status: 'completed' };
-  const receipt = { role: 'system', messageId: 'stored-receipt', superMasterRun: run };
-  const associated = c.mergeSuperMasterRunMessage(receipt, { superMasterRun: { ...run, relatedWorkOrders: workOrderLinks } });
-  assert.equal(associated.messageId, receipt.messageId);
-  assert.equal(c.mergeSuperMasterRunMessage(associated, receipt).superMasterRun.relatedWorkOrders, workOrderLinks);
+  load(c, 'getSuperMasterWorkOrderLinks', 'preferSuperMasterRun', 'mergeSuperMasterRunMessage');
+  const run = { runId: 'run', status: 'completed', completedAt: '2026-01-01T00:01:00Z' };
+  const receipt = { role: 'system', messageId: 'stored-receipt', superMasterRun: { ...run, relatedWorkOrders: [] } };
+  const linkedRun = { ...run, relatedWorkOrders: workOrderLinks };
+  const attached = c.mergeSuperMasterRunMessage(receipt, { superMasterRun: linkedRun });
+  assert.equal(attached.messageId, receipt.messageId);
+  assert.equal(attached.superMasterRun.relatedWorkOrders, workOrderLinks, 'equal progress cannot hide a new association');
+
+  const completedAt = '2026-01-01T00:02:00Z';
+  for (const relatedWorkOrders of [[], undefined, [{}]]) {
+    const replay = { ...receipt, superMasterRun: { ...run, completedAt, relatedWorkOrders } };
+    for (const [previous, incoming] of [[attached, replay], [replay, attached]]) {
+      const merged = c.mergeSuperMasterRunMessage(previous, incoming);
+      assert.equal(merged.superMasterRun.completedAt, completedAt, 'the freshest receipt still wins');
+      assert.equal(merged.superMasterRun.relatedWorkOrders, workOrderLinks, 'missing links do not replace a known association');
+    }
+  }
+  const replacement = { ...linkedRun, completedAt, relatedWorkOrders: [{ targetSessionId: 'newer-execution' }] };
+  assert.equal(c.mergeSuperMasterRunMessage(attached, { superMasterRun: replacement }).superMasterRun, replacement);
+});
+
+test('a late link redraws a loaded receipt once and survives reconnect without another row', () => {
+  const { context: c, calls } = fixture();
+  load(c, 'preferSuperMasterRun', 'mergeSuperMasterRunMessage', 'mergePagedMessages', 'getMessageTimestampMs', 'isSameMessage');
+  const run = { runId: 'run', status: 'completed', relatedWorkOrders: [] };
+  const stored = { role: 'system', messageId: 'stored-receipt', seq: 3, superMasterRun: run };
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = {};
+  c.state.messages = [stored];
+  const linked = { ...run, relatedWorkOrders: workOrderLinks };
+  for (const receipt of [linked, structuredClone(linked), run]) {
+    c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', payload: { run: receipt } });
+  }
+  assert.equal(calls.messages, 1);
+  const replayed = c.mergePagedMessages(c.state.messages, [
+    { ...stored, superMasterRun: { ...run, completedAt: '2026-01-01T00:02:00Z' } },
+  ]);
+  assert.equal(replayed.length, 1);
+  assert.equal(replayed[0].messageId, stored.messageId);
+  assert.equal(replayed[0].superMasterRun.relatedWorkOrders, workOrderLinks);
 });
 
 test('an offscreen receipt waits for its page instead of bridging an unloaded message range', () => {
@@ -431,20 +465,41 @@ test('a rebroadcast updates a known older receipt without appending it to the la
   load(c, 'mergePendingSuperMasterRuns', 'mergeVisibleMessages', 'mergePagedMessages', 'mergeSuperMasterRunMessage',
     'preferSuperMasterRun', 'isSameMessage', 'getMessageTimestampMs');
   const older = { role: 'system', messageId: 'smrun_old', seq: 1, createdAt: '2026-01-01T00:09:00Z',
-    superMasterRun: { runId: 'old', status: 'partial', okCount: 0 } };
+    superMasterRun: { runId: 'old', status: 'completed', okCount: 1, relatedWorkOrders: [] } };
   const latest = { role: 'system', messageId: 'smrun_new', seq: 3, createdAt: '2026-01-01T00:12:00Z',
     turnId: 'later', superMasterRun: { runId: 'new', status: 'completed', okCount: 1 } };
   c.state.activeSessionId = 'sm';
   c.state.messagePaging = { hasMore: true, pendingRuns: [older] };
   c.state.messages = [latest];
-  const updated = { runId: 'old', status: 'completed', okCount: 1, relatedWorkOrders: workOrderLinks };
+  const updated = { ...older.superMasterRun, relatedWorkOrders: workOrderLinks };
   c.handleHubEvent({ type: 'super_master.run', sessionId: 'sm', ts: '2026-01-01T00:13:00Z', payload: { run: updated } });
   assert.equal(c.state.messages.length, 1);
   assert.equal(c.mergeVisibleMessages([latest], { latestPage: true }).length, 1);
   const [restored] = c.mergePendingSuperMasterRuns(c.state.messagePaging, [older]);
-  assert.equal(restored.superMasterRun, updated);
+  assert.equal(restored.superMasterRun.relatedWorkOrders, workOrderLinks);
   assert.equal(restored.seq, older.seq);
   assert.equal(restored._provisionalCollab, undefined);
+});
+
+test('a linked receipt arriving as a session message survives paging back to its stored row', () => {
+  const { context: c } = fixture();
+  load(c, 'isSameMessage', 'isTurnTerminalMessage', 'getMessageTimestampMs', 'mergePagedMessages',
+    'cacheHiddenSuperMasterRuns', 'mergePendingSuperMasterRuns', 'mergeSuperMasterRunMessage', 'preferSuperMasterRun');
+  c.cleanNativeUserMessage = (message) => message;
+  c.state.activeSessionId = 'sm';
+  c.state.messagePaging = { viewingOlder: true };
+  c.state.sessionStreams = new Map();
+  const run = { runId: 'run', status: 'completed', relatedWorkOrders: workOrderLinks };
+  const message = { role: 'system', messageId: 'smrun_run', seq: 2, superMasterRun: run };
+  const visible = { role: 'user', messageId: 'older', seq: 1 };
+  c.state.messages = [visible];
+  c.handleHubEvent({ type: 'session.message', sessionId: 'sm', payload: { message } });
+  assert.deepEqual(c.state.messages, [visible], 'the linked receipt stays offscreen until its page is loaded');
+  assert.equal(c.state.messagePaging.hasNewer, true);
+  const [restored] = c.mergePendingSuperMasterRuns(c.state.messagePaging, [
+    { ...message, superMasterRun: { ...run, relatedWorkOrders: [] } },
+  ]);
+  assert.equal(restored.superMasterRun.relatedWorkOrders, workOrderLinks);
 });
 
 test('newly published work-order links stay after intervening messages despite the earlier run start time', () => {
