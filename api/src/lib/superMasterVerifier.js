@@ -492,6 +492,12 @@ function findPriorCriticRejection(history) {
   ));
 }
 
+function findLatestReviewedBase(history) {
+  return history.findLast((entry) => (
+    entry?.isolatedVerifier && entry.reviewedBase && entry.stage1ShortCircuit !== true
+  ))?.reviewedBase;
+}
+
 function incrementalReviewPair(workOrder, headSha, priorEntry) {
   const head = normalizeFullSha(headSha);
   const priorSha = normalizeFullSha(priorEntry.reviewedSha || priorEntry.headSha);
@@ -531,9 +537,12 @@ function delegatedReviewBase(workOrder, precheck = workOrder.verificationPrechec
     && binding.prNumber === reviewPrNumber(workOrder, precheck, repo) ? binding : null;
 }
 
+function samePrTargetRef(left, right) {
+  return Boolean(left?.repo && left.ref && left.repo === right?.repo && left.ref === right.ref);
+}
+
 function samePrScope(left, right) {
-  return Boolean(left && right && left.repo === right.repo && left.prNumber === right.prNumber
-    && left.ref === right.ref);
+  return samePrTargetRef(left, right) && left.prNumber === right.prNumber;
 }
 
 function samePrTarget(left, right) {
@@ -566,8 +575,8 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
     ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
   if (observed.status !== 'confirmed') return observed;
   const sameTarget = samePrTarget(reviewBase, observed.base);
-  const scopeChanged = !samePrScope(reviewBase, observed.base);
-  const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
+  const prScopeChanged = !samePrScope(reviewBase, observed.base);
+  const pr = allowTier1Reuse && !prScopeChanged && unified && verifiedPremergePr(workOrder);
   const needsApproval = pr && mergeNeedsApproval(workOrder, pr);
   // A pre-existing BEHIND target needs a drift proof to reuse a recorded PASS for merge, not to record the verdict.
   if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha
@@ -594,7 +603,9 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
       return { ...observed, reusedReviewBase };
     }
   }
-  return sameTarget ? observed : { status: 'changed', scopeChanged };
+  return sameTarget ? observed : {
+    status: 'changed', prScopeChanged, targetRetargeted: !samePrTargetRef(reviewBase, observed.base),
+  };
 }
 
 function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated } = {}) {
@@ -609,7 +620,9 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
   const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
   if (reviewBaseDelegated) return { mode: 'full', reviewRound, fallbackReason: reviewBaseDelegated.reason };
   const priorEntry = findPriorCriticRejection(history);
-  if (workOrder.verificationBaseRetry?.forceFull) {
+  const prScopeChanged = reviewBase && [findLatestReviewedBase(history), priorEntry?.reviewedBase]
+    .some((base) => base && !samePrScope(base, reviewBase));
+  if (workOrder.verificationBaseRetry?.forceFull || (!priorEntry && prScopeChanged)) {
     return { mode: 'full', reviewRound, fallbackReason: 'review_base_changed_or_unverified' };
   }
   if (!priorEntry) return { mode: 'full', reviewRound };
@@ -632,9 +645,9 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
   if (typeof isAncestor !== 'function' && reviewBase === false && !priorEntry.reviewedBase) {
     return repairPatch(fallbackReason || 'ancestry_unverifiable');
   }
-  if (typeof isAncestor !== 'function' && reviewBase !== undefined
+  if (prScopeChanged || (typeof isAncestor !== 'function' && reviewBase !== undefined
     && (!fallbackReason || fallbackReason === 'identical_head_sha' || (priorEntry.reviewedBase && reviewBase))
-    && !sameReviewBase(priorEntry.reviewedBase, reviewBase)) {
+    && !sameReviewBase(priorEntry.reviewedBase, reviewBase))) {
     return { mode: 'full', ...sharedMeta, fallbackReason: 'review_base_changed_or_unverified' };
   }
   if (fallbackReason) return repairPatch(fallbackReason);
@@ -946,7 +959,7 @@ function resetHumanDecisionState() {
   };
 }
 
-function retryPrReviewPatch(workOrder, { status, scopeChanged }, nowMs = Date.now()) {
+function retryPrReviewPatch(workOrder, { status, targetRetargeted }, nowMs = Date.now()) {
   const priorRetry = workOrder.verificationBaseRetry;
   return {
     ...resetHumanDecisionState(),
@@ -958,7 +971,8 @@ function retryPrReviewPatch(workOrder, { status, scopeChanged }, nowMs = Date.no
       : 'GitHub could not confirm the PR binding; independent review will retry.',
     verificationBaseRetry: {
       forceFull: status === 'changed' || priorRetry?.forceFull === true,
-      scopeChanged: scopeChanged === true || (priorRetry?.scopeChanged ?? (priorRetry?.forceFull ? undefined : false)),
+      // The persisted marker is sticky for observed retargets, not for PR-number changes.
+      scopeChanged: targetRetargeted === true || priorRetry?.scopeChanged === true,
       previousBase: priorRetry?.previousBase || workOrder.verificationPrecheck?.reviewBase || null,
       notBefore: status === 'changed' ? nowMs : nowMs + 60000,
     },
@@ -1094,7 +1108,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     observedPrNumber = reviewPrNumber(workOrder, precheck, ancestryRepo);
     observedHeadSha = normalizeFullSha(precheck.headSha);
     observedReviewBase = observedPrNumber === undefined ? false : null;
-    const prior = findPriorCriticRejection(Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : []);
+    const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
+    const prior = findPriorCriticRejection(history);
+    const lastReviewedBase = findLatestReviewedBase(history);
     if (ancestryRepo && (precheck.passed || (!precheck.inFlight && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy })))) {
       const reader = issueReader(ancestryRepo);
       if (observedPrNumber && observedHeadSha) {
@@ -1114,6 +1130,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         }
       }
       if (prior && !workOrder.verificationBaseRetry?.forceFull && typeof isAncestor !== 'function'
+        && (!lastReviewedBase || samePrScope(lastReviewedBase, observedReviewBase))
         && sameReviewBase(prior.reviewedBase, observedReviewBase)) {
         const pair = incrementalReviewPair(workOrder, precheck.headSha, prior);
         if (!pair.fallbackReason) {
@@ -1335,18 +1352,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     });
     if (!routeHost && !triage) return { abort: true };
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
-    const lastReviewedBase = (latest.verificationHistory || []).findLast((entry) => (
-      entry?.isolatedVerifier && entry.reviewedBase && entry.stage1ShortCircuit !== true
-    ))?.reviewedBase;
+    const lastReviewedBase = findLatestReviewedBase(latest.verificationHistory || []);
     const baseRetry = latest.verificationBaseRetry;
     const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
-    const scopeChanged = priorBases.some((base) => (
-      (latestPrNumber && base.prNumber !== latestPrNumber) || (reviewBase && !samePrScope(base, reviewBase))
-    ));
-    // Legacy full retries did not record whether GitHub had reported a retarget.
-    const unclassifiedRetry = baseRetry?.forceFull === true && (baseRetry.scopeChanged === undefined || !priorBases.length);
+    const targetRetargeted = reviewBase && priorBases.some((base) => !samePrTargetRef(base, reviewBase));
+    // A legacy retry can lack a scope marker. Use its persisted target evidence when available.
+    const unclassifiedRetry = baseRetry?.forceFull === true && !priorBases.length;
     const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
-      && (scopeChanged || baseRetry?.scopeChanged === true || unclassifiedRetry);
+      && (targetRetargeted || baseRetry?.scopeChanged === true || unclassifiedRetry);
     const claimReviewScope = routeHost
       ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, {
         isAncestor, reviewBase, reviewBaseDelegated,
@@ -1894,7 +1907,7 @@ async function dispatchHostPrMerge({
         : liveBase.status === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
       if (syncReady && liveBase.status === 'unavailable') return { abort: true, result };
       if (autoSyncCount > 0 && (syncReady || retryOnAnotherHost)) {
-        return { patch: branchSyncFallback(latest, 'BRANCH_UPDATE_BINDING_CHANGED', nowMs, liveBase.scopeChanged), result };
+        return { patch: branchSyncFallback(latest, 'BRANCH_UPDATE_BINDING_CHANGED', nowMs, liveBase), result };
       }
       return (syncReady || retryOnAnotherHost || ['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status))
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
@@ -2060,7 +2073,7 @@ function matchesMergeReceipt(order, body, nowIso) {
     && Date.parse(verifiedAt) <= Date.parse(nowIso);
 }
 
-function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
+function branchSyncFallback(order, code, nowMs, { prScopeChanged, targetRetargeted } = {}) {
   const merge = order.mergeState;
   return {
     mergeState: {
@@ -2069,8 +2082,10 @@ function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
         ? { autoSyncCount: Math.max(merge.autoSyncCount || 0, 1) } : {}),
       error: `Tier-1 merge stopped (${code}). Resolve the branch or merge policy and submit the updated PR head for independent review.`,
     },
-    ...(scopeChanged ? { verificationBaseRetry: {
-      ...order.verificationBaseRetry, forceFull: true, scopeChanged: true, previousBase: order.verificationPrecheck.reviewBase,
+    ...(prScopeChanged ? { verificationBaseRetry: {
+      ...order.verificationBaseRetry, forceFull: true,
+      scopeChanged: targetRetargeted === true || order.verificationBaseRetry?.scopeChanged === true,
+      previousBase: order.verificationBaseRetry?.previousBase || order.verificationPrecheck.reviewBase,
     } } : {}),
   };
 }
@@ -2255,8 +2270,10 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
       } } } };
     }
     if (code) {
-      return { patch: branchSyncFallback(latest, code, nowMs,
-        observed?.base && !samePrScope(observed.base, reviewBase)) };
+      return { patch: branchSyncFallback(latest, code, nowMs, observed?.base ? {
+        prScopeChanged: !samePrScope(reviewBase, observed.base),
+        targetRetargeted: !samePrTargetRef(reviewBase, observed.base),
+      } : undefined) };
     }
     const headSha = update.headSha;
     const verificationPrecheck = {
@@ -2280,7 +2297,7 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
 
 module.exports = {
   VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
-  verifiedPremergePr, evaluatePremergeFindings, delegatedReviewBase, checkLiveReviewBase, samePrScope, sameReviewBase, retryPrReviewPatch,
+  verifiedPremergePr, evaluatePremergeFindings, delegatedReviewBase, checkLiveReviewBase, samePrTargetRef, sameReviewBase, retryPrReviewPatch,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildCategorySweepReworkEvidence, updateReviewMetrics, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

@@ -5667,28 +5667,41 @@ test('a slow GitHub failure cannot reset a newer active base retry', async (t) =
 });
 
 test('unified target scope gates full Round-2 reviews and pre-merge retries', async (t) => {
-  for (const [label, retry, prNumber, ref, requiresApproval] of [
-    ['same-branch rework', false, PR_BASE.prNumber, PR_BASE.ref, false],
-    ['same-branch pre-merge retry', true, PR_BASE.prNumber, PR_BASE.ref, false],
-    ['PR number changed on rework', false, PR_BASE.prNumber + 1, PR_BASE.ref, true],
-    ['base ref changed on rework', false, PR_BASE.prNumber, 'release', true],
-    ['observed pre-merge retarget even if restored before re-review', true, PR_BASE.prNumber, 'release', true],
+  const replacement = { prNumber: PR_BASE.prNumber + 1 };
+  for (const [label, {
+    retry = false, target = {}, evidence = {}, legacyRetryBase, scopeApproval = false,
+  }] of [
+    ['same-branch rework', {}],
+    ['same-branch pre-merge retry', { retry: true }],
+    ['same-target replacement', { target: replacement }],
+    ['same-target replacement with a legacy full retry', { target: replacement, legacyRetryBase: PR_BASE }],
+    ['replacement still requires approval if the previous target cannot be verified', {
+      target: replacement, legacyRetryBase: { prNumber: PR_BASE.prNumber }, scopeApproval: true,
+    }],
+    ['L3 same-target replacement', { target: replacement, evidence: { riskTier: 'L3' } }],
+    ['same-target replacement explicitly requiring approval', { target: replacement, evidence: { requiresHumanApproval: true } }],
+    ['repository changed on rework', { target: { repo: 'example/retargeted' }, scopeApproval: true }],
+    ['base ref changed on rework', { target: { ref: 'release' }, scopeApproval: true }],
+    ['observed pre-merge retarget even if restored before re-review', {
+      retry: true, target: { ref: 'release' }, scopeApproval: true,
+    }],
   ]) await t.test(label, async (t) => {
     const f = await fixture(t);
     const { roomId, workOrderId } = f.workOrder;
     const read = () => f.store.getWorkOrder(roomId, workOrderId);
     const patch = (update) => f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: update }));
-    const { repo } = PR_BASE;
-    const ready = (number, headSha) => ({
-      state: 'pr_ready', repo, prNumber: number, prUrl: `https://github.com/${repo}/pull/${number}`, headSha, riskTier: 'L2',
+    const ready = ({ repo, prNumber }, headSha, overrides) => ({
+      state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier: 'L2',
+      ...overrides,
     });
     let base = PR_BASE, headSha = SHA, ciReads = 0;
     const transport = globalThis.fetch;
     t.mock.method(globalThis, 'fetch', (url, options) => {
       if (new URL(url).origin !== 'https://api.github.com') return transport(url, options);
       const { pathname, searchParams } = new URL(url);
+      const { repo } = base;
       if (pathname === `/repos/${repo}/pulls/${base.prNumber}`) return Response.json({
-        number: base.prNumber, html_url: ready(base.prNumber, headSha).prUrl, state: 'open', draft: false,
+        number: base.prNumber, html_url: ready(base, headSha).prUrl, state: 'open', draft: false,
         head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } },
       });
       if (pathname === `/repos/${repo}/git/ref/heads/${base.ref}`) {
@@ -5712,7 +5725,7 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
       return Response.json({ merge_base_commit: { sha: base.mergeBaseSha } });
     });
 
-    await patch({ verificationStrategy: 'hub_unified_premerge', deliveryEvidence: ready(base.prNumber, headSha) });
+    await patch({ verificationStrategy: 'hub_unified_premerge', deliveryEvidence: ready(base, headSha) });
     const first = await f.start({ workOrder: await read() });
     assert.deepEqual(first.workOrder.verificationPrecheck.reviewBase, PR_BASE);
     const verdict = await f.verify(first, retry
@@ -5721,7 +5734,10 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
     assert.equal(verdict.status, 200, JSON.stringify(verdict.jsonBody));
     assert.equal(verdict.jsonBody.workOrder.verificationHistory.at(-1).verdict, retry ? 'verified' : 'rejected');
 
-    base = { ...base, prNumber, ref, sha: 'd'.repeat(40), mergeBaseSha: retry ? base.mergeBaseSha : 'd'.repeat(40) };
+    if (!Object.keys(target).length || retry) {
+      base = { ...base, sha: 'd'.repeat(40), mergeBaseSha: retry ? base.mergeBaseSha : 'd'.repeat(40) };
+    }
+    base = { ...base, ...target };
     if (retry) {
       const result = await verifier.dispatchHostPrMerge({
         store: f.store, workOrder: await read(),
@@ -5735,31 +5751,52 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
         sendToUser: () => assert.fail('Merge must not dispatch with stale review evidence'),
       });
       assert.equal(result.reason, 'stale_review_base');
-      if (requiresApproval) {
+      if (scopeApproval) {
         base = { ...base, ref: PR_BASE.ref };
         await patch(verifier.retryPrReviewPatch(result.workOrder, { status: 'unavailable' }, Date.now() - 60000));
       }
     } else {
       headSha = NEXT_SHA;
+      const { configSnapshot } = await read();
       await patch({ status: 'completed', verificationStatus: 'pending_verification', verificationReworkPending: false,
-        appends: [{ appendId: 'rework', status: 'completed', deliveryEvidence: ready(prNumber, headSha) }] });
+        configSnapshot: { ...configSnapshot, projectRepo: { ...configSnapshot.projectRepo, repo: base.repo } },
+        appends: [{ appendId: 'rework', status: 'completed', deliveryEvidence: ready(base, headSha, evidence) }],
+        ...(legacyRetryBase ? { verificationBaseRetry: { forceFull: true, previousBase: legacyRetryBase, notBefore: 0 } } : {}),
+      });
     }
 
     const second = await f.start({ workOrder: await read() });
-    assert.equal(ciReads, 2, 'The replacement run must recheck GitHub CI');
+    assert.equal(ciReads, 2, 'The new review must recheck GitHub CI');
     assert.notEqual(second.verifierSession.sessionId, first.verifierSession.sessionId);
-    assert.deepEqual(second.workOrder.verificationPrecheck.reviewBase, base);
-    assert.equal(second.workOrder.verificationPrecheck.prReady.riskTier, 'L2');
-    assert.equal(second.workOrder.verificationPrecheck.prReady.requiresHumanApproval, false);
+    const { reviewBase, prReady, githubVerification } = second.workOrder.verificationPrecheck;
+    assert.deepEqual(reviewBase, base);
+    assert.equal(githubVerification.prNumber, base.prNumber);
+    assert.equal(githubVerification.headSha, headSha);
+    assert.equal(prReady.riskTier, evidence.riskTier || 'L2');
+    const requiresHumanApproval = evidence.riskTier === 'L3' || evidence.requiresHumanApproval === true;
+    assert.equal(prReady.requiresHumanApproval, requiresHumanApproval);
     assert.equal(second.workOrder.reviewMetrics.reviewScopeMode, 'full');
     assert.equal(second.workOrder.reviewMetrics.fallbackReason, 'review_base_changed_or_unverified');
+    assert.equal(second.workOrder.verificationAncestry, null);
+    assert.equal(Boolean(second.workOrder.verificationScopeRequiresApproval), scopeApproval);
+    const [packet] = await f.store.listMessages(second.verifierSession.sessionId, 5);
+    assert.deepEqual(JSON.parse(packet.content).reviewScope, { mode: 'full', fallbackReason: 'review_base_changed_or_unverified' });
     const passed = await f.verify(second, { evidence: `VERDICT: PASS at ${headSha}\n[P2] Optional naming cleanup.` });
+    if (base.repo !== PR_BASE.repo) {
+      assert.equal(passed.status, 409);
+      assert.equal(passed.jsonBody.code, 'UNTRUSTED_LEDGER');
+      assert.match(passed.jsonBody.error, /BINDING_REPO_DRIFT/);
+      return;
+    }
     assert.equal(passed.status, 200, JSON.stringify(passed.jsonBody));
     const saved = await read();
+    assert.equal(saved.verificationHistory.at(-1).reviewedSha, headSha);
+    assert.deepEqual(saved.verificationHistory.at(-1).reviewedBase, base);
     assert.equal(saved.mergeState.advisoryOnlyP2, true);
     assert.deepEqual(saved.mergeState.findingCounts, { P0: 0, P1: 0, P2: 1 });
+    const requiresApproval = requiresHumanApproval || scopeApproval;
     assert.equal(saved.mergeState.status, requiresApproval ? 'awaiting_l3_approval' : 'merge_eligible');
-    assert.equal(Boolean(saved.verificationScopeRequiresApproval), requiresApproval);
+    assert.equal(Boolean(saved.verificationScopeRequiresApproval), scopeApproval);
     assert.equal(verifier.planHostPrMerge(saved).eligible, !requiresApproval);
   });
 });
@@ -5869,6 +5906,7 @@ for (const [label, response, isAncestor, baseRef = PR_BASE.ref, mergeBaseSha = P
       assert.equal(requeued.verificationStatus, 'pending_verification');
       assert.equal(requeued.verificationAttempts || 0, saved.verificationAttempts || 0);
       assert.equal(requeued.verificationBaseRetry.forceFull, true);
+      assert.equal(requeued.verificationBaseRetry.scopeChanged, true);
       const retired = await f.store.getSession(recovered.verifierSession.sessionId);
       assert.ok(retired.archivedAt);
       assert.equal(retired.verifierNoVerdictAt, undefined);

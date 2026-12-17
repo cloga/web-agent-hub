@@ -637,6 +637,31 @@ test('PR retarget after L3 approval requeues review instead of dispatching merge
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+test('a same-target replacement PR cannot reuse a Tier-1 PASS even at the same head', async (t) => {
+  const store = new storeModule.MemoryStore();
+  const workOrder = makeUnifiedOrder({
+    verificationStatus: 'verified',
+    verificationPrecheck: { ...passingStage1(), reviewBase: {
+      ...REVIEW_BASE, tier1BaseDriftReused: true, fileOverlap: false, originalReviewedBaseSha: REVIEW_BASE.sha,
+    } },
+    verificationHistory: [{
+      verdict: 'verified', isolatedVerifier: true, reviewedSha: SHA_A,
+      reviewedBase: { ...REVIEW_BASE, prNumber: REVIEW_BASE.prNumber - 1 },
+      verificationRunId: 'sm_verify_wo_unified_1_r1',
+    }],
+    mergeState: { status: 'merge_eligible' },
+  });
+  await store.createWorkOrder(workOrder.roomId, workOrder);
+  t.mock.method(globalThis, 'fetch', () => assert.fail('Tier-1 reuse must not probe drift for a PASS from another PR'));
+  const result = await verifier.dispatchHostPrMerge({
+    store, workOrder, hosts: [makeMergeHost('host-a')],
+    sendToUser: () => assert.fail('Do not dispatch merge on the previous PR PASS'),
+  });
+  assert.equal(result.reason, 'missing_independent_review_for_base');
+  assert.equal(result.workOrder.verificationBaseRetry.forceFull, true);
+  assert.equal(result.workOrder.verificationBaseRetry.scopeChanged, false);
+});
+
 test('overlapping post-review base drift queues a full review', async (t) => {
   const store = new storeModule.MemoryStore();
   const workOrder = makeUnifiedOrder({
