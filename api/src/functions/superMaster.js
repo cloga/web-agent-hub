@@ -12,6 +12,7 @@ const {
 } = require('../lib/auth');
 const {
   EVENT_TYPES,
+  ROLES,
   ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
   hostGroup,
@@ -20,14 +21,14 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { createHostLoadComparator, projectHostTelemetry } = require('../lib/hostCapacity');
+const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
-const { azureDirectorySummary } = require('../lib/azureAuth');
-const { githubDirectorySummary, hubPremergeReadiness, normalizeRepo } = require('../lib/githubAuth');
+const { azureDirectorySummary, display } = require('../lib/azureAuth');
+const { githubDirectorySummary, hubPremergeReadiness, isValidProfileId, normalizeRepo, sanitizeGithubAuth } = require('../lib/githubAuth');
 const { readFactoryMetamonitorHeartbeat } = require('../lib/factoryMetamonitor');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
 const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
@@ -208,6 +209,9 @@ function canMemberAccessSessionRecord(member, session, nodeMap) {
 const TRIAGE_DIRECTORY_DENIED = {
   ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Lead triage is limited to its active bound work order.',
 };
+const CALLER_HOST_FORBIDDEN = {
+  ok: false, status: 403, code: 'ACL_FORBIDDEN', error: 'The current member cannot access the Super Master host.',
+};
 
 async function resolveSuperMasterCaller(request, store, { body = null, requireSourceMessage = false, allowVerifier = false,
   allowLeadTriageDirectory = false } = {}) {
@@ -345,6 +349,19 @@ async function loadHostAndNodeMaps(store) {
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
   const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
   return { hbMap, nodeMap };
+}
+
+function canAccessAvailableHost(member, hostId, node, heartbeat) {
+  return Boolean((node || heartbeat) && node?.enabled !== false && node?.disabled !== true
+    && canMemberAccessAgentNode(member, hostId, node));
+}
+
+async function resolveSuperMasterReadCaller(request, store, options) {
+  const caller = await resolveSuperMasterCaller(request, store, options);
+  if (!caller.ok || !caller.superMasterSession) return caller;
+  const { hostId } = caller.superMasterSession;
+  const [node, heartbeat] = await Promise.all([store.getAgentNode(hostId), store.getHost(hostId)]);
+  return canAccessAvailableHost(caller.member, hostId, node, heartbeat) ? caller : CALLER_HOST_FORBIDDEN;
 }
 
 const TERMINAL_WORK_ORDER_STATUSES = new Set([
@@ -1276,13 +1293,14 @@ async function handleSuperMasterPullRequests(request) {
 
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   const onlineSince = Date.now() - ONLINE_TTL_MS;
-  if (!canMemberAccessAgentNode(auth.member, auth.superMasterSession.hostId, nodeMap.get(auth.superMasterSession.hostId))) {
-    return respond(403, { ok: false, status: 'forbidden', error: 'The current member cannot access the Super Master host.' });
+  const callerHostId = auth.superMasterSession.hostId;
+  if (!canAccessAvailableHost(auth.member, callerHostId, nodeMap.get(callerHostId), hbMap.get(callerHostId))) {
+    return respond(403, { ok: false, status: 'forbidden', error: CALLER_HOST_FORBIDDEN.error });
   }
   const accessible = [...hbMap.values()].some((hb) => {
     const node = nodeMap.get(hb.hostId);
     return (node || Date.parse(hb.lastSeenAt) >= onlineSince)
-      && canMemberAccessAgentNode(auth.member, hb.hostId, node)
+      && canAccessAvailableHost(auth.member, hb.hostId, node, hb)
       && filterWorkspaceTreeForMember(hb.workspaceTree, auth.member, node).some((ws) => ws?.workspaceId
         && typeof ws.path === 'string' && ws.path.trim()
         && ['github.com', 'ssh.github.com'].includes(ws.git?.remoteHost)
@@ -1298,9 +1316,80 @@ async function handleSuperMasterPullRequests(request) {
   return respond(snapshot.ok ? 200 : snapshot.status === 'not_found' ? 404 : 503, snapshot);
 }
 
+async function handleSuperMasterGithubAuth(request) {
+  const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+  const store = getStore();
+  const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true });
+  if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if (auth.member.role !== ROLES.OWNER) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to owners.' });
+  }
+  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(auth.superMasterSession.sessionRole)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to the main Super Master session.' });
+  }
+
+  const params = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
+  const hostId = params.get('hostId');
+  const profileId = params.get('profileId');
+  const includeEvents = params.get('includeEvents') ?? 'true';
+  if ((hostId !== null && (!hostId || sanitizeId(hostId) !== hostId || ['.', '..'].includes(hostId)))
+    || (profileId !== null && !isValidProfileId(profileId))
+    || !['true', 'false'].includes(includeEvents)
+    || ['hostId', 'profileId', 'includeEvents'].some((key) => params.getAll(key).length > 1)) {
+    return respond(400, { ok: false, status: 'invalid_request', error: 'Expected valid hostId and profileId filters and a boolean includeEvents.' });
+  }
+
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const available = (id) => canAccessAvailableHost(auth.member, id, nodeMap.get(id), hbMap.get(id));
+  if (!available(auth.superMasterSession.hostId)) {
+    return respond(403, { ok: false, status: 'forbidden', error: CALLER_HOST_FORBIDDEN.error });
+  }
+  if (hostId && !available(hostId)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'The requested host is not accessible.' });
+  }
+
+  const onlineSince = Date.now() - ONLINE_TTL_MS;
+  const hosts = [];
+  for (const id of hostId ? [hostId] : [...new Set([...nodeMap.keys(), ...hbMap.keys()])].sort()) {
+    if (!available(id)) continue;
+    const node = nodeMap.get(id), hb = hbMap.get(id);
+    const githubAuth = sanitizeGithubAuth(hb?.githubAuth, { includeEvents: includeEvents === 'true' });
+    if (profileId) {
+      const profile = githubAuth?.profiles.find((entry) => entry.profileId === profileId);
+      if (!profile) continue;
+      githubAuth.profiles = [profile];
+    }
+    const machineGroupId = opaqueMachineGroupId(hb?.machineGroupId);
+    hosts.push({
+      hostId: id, displayName: display(node?.displayName || hb?.displayName || id, 80) || id,
+      online: Date.parse(hb?.lastSeenAt) >= onlineSince,
+      ...(machineGroupId ? { machineGroupId } : {}),
+      githubAuth,
+    });
+  }
+
+  const body = { ok: true, hosts };
+  if (isWithinSuperMasterToolBudget(body)) return respond(200, body);
+  const profilesWithEvents = hosts.flatMap((host) => host.githubAuth?.profiles.filter((profile) => profile.recentEvents) || []);
+  if (profilesWithEvents.length) {
+    body.recentEventsTruncated = true;
+    body.recentEventsTotalCount = profilesWithEvents.reduce((total, profile) => total + profile.recentEvents.length, 0);
+    for (const limit of [5, 2, 1, 0]) {
+      for (const profile of profilesWithEvents) {
+        if (limit) profile.recentEvents = profile.recentEvents.slice(-limit);
+        else delete profile.recentEvents;
+      }
+      if (isWithinSuperMasterToolBudget(body)) return respond(200, body);
+    }
+  }
+  return respond(413, { ok: false, code: 'GITHUB_AUTH_BUDGET_EXCEEDED', error: 'GitHub Auth summaries exceed the tool budget. Filter by hostId or profileId.' });
+}
+
 async function handleLeadTriageDirectory(store, { member, superMasterSession, triageOrder }) {
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
-  if (!await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
+  const { hostId } = superMasterSession;
+  if (!canAccessAvailableHost(member, hostId, nodeMap.get(hostId), hbMap.get(hostId))
+    || !await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
     return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
   }
   const githubConfig = await loadGithubReadinessBindings(store, member);
@@ -1314,7 +1403,7 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   const agents = [];
   for (const [id, heartbeat] of hbMap) {
     const node = nodeMap.get(id);
-    if (node?.enabled === false || !canMemberAccessAgentNode(member, id, node)
+    if (!canAccessAvailableHost(member, id, node, heartbeat)
       || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
       || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
     const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
@@ -1339,7 +1428,7 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
     roomId: triageOrder.roomId, workOrderId: triageOrder.workOrderId, projectRepo: repo || null,
     status: triageOrder.status, verificationStatus: triageOrder.verificationStatus,
   }] };
-  if (Buffer.byteLength(JSON.stringify(jsonBody)) > 16 * 1024) {
+  if (!isWithinSuperMasterToolBudget(jsonBody)) {
     return { status: 413, jsonBody: { code: 'DIRECTORY_TOO_LARGE', error: 'Scoped routing metadata exceeds the directory tool budget.' } };
   }
   return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody };
@@ -1367,6 +1456,10 @@ async function handleSuperMasterDirectory(request) {
     loadGithubReadinessBindings(store, member),
     readFactoryMetamonitorHeartbeat({ store, nowMs: Date.now() }),
   ]);
+  const callerHostId = auth.superMasterSession?.hostId;
+  if (auth.superMasterSession && !canAccessAvailableHost(member, callerHostId, nodeMap.get(callerHostId), hbMap.get(callerHostId))) {
+    return { status: 403, jsonBody: { code: CALLER_HOST_FORBIDDEN.code, error: CALLER_HOST_FORBIDDEN.error } };
+  }
   // A heartbeat committed during the reads can be newer than the request.
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
@@ -1515,6 +1608,7 @@ async function handleSuperMasterDirectory(request) {
       ];
       const pointer = Object.fromEntries(pointerKeys.filter((key) => summary[key] !== undefined)
         .map((key) => [key, summary[key]]));
+      if (!wo.humanResolvedAt && hasHumanBoundary(wo)) pointer.needsHumanDecision = true;
       if (isUnifiedPremergeOrder(wo)) pointer.verificationStrategy = wo.verificationStrategy;
       if (wo.mergeState?.status) pointer.mergeStatus = wo.mergeState.status;
       pointer.title = Array.from(summary.title).slice(0, 80).join('');
@@ -1530,7 +1624,8 @@ async function handleSuperMasterDirectory(request) {
   const terminalStatuses = TERMINAL_WORK_ORDER_STATUSES;
   let terminalCount = 0;
   const directoryWorkOrders = activeWorkOrders.filter((w) => (
-    ['pending_verification', 'preparing', 'verifying'].includes(w.verificationStatus)
+    w.needsHumanDecision || w.verificationStatus === 'needs_human_decision'
+    || PENDING_WORK_ORDER_VERIFICATIONS.has(w.verificationStatus)
     || !terminalStatuses.has(String(w.status).toLowerCase())
     || terminalCount++ < 15
   ));
@@ -1593,14 +1688,14 @@ async function handleSuperMasterDirectory(request) {
     ...(queuedBlockedReconciled ? { queuedBlockedReconciled } : {}),
     ...(directoryWorkOrders.length < activeWorkOrders.length ? { workOrderHistoryTruncated: true } : {}),
   };
-  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities)) {
+  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities, activeWorkOrders.length)) {
     return {
       status: 413,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        error: 'Host capabilities and live work-order pointers exceed the 16 KB tool budget; no incomplete directory returned. Use scoped work-order lists or get_task_status.',
+        error: 'Minimum host routing metadata exceeds the 16 KB tool budget; no incomplete directory returned. Use the ledger view or get_task_status for work orders.',
         code: 'DIRECTORY_BUDGET_EXCEEDED',
-        requiredBytes: Buffer.byteLength(JSON.stringify(jsonBody)),
+        requiredBytes: Buffer.byteLength(JSON.stringify({ ok: true, httpStatus: 200, ...jsonBody })),
       },
     };
   }
@@ -2403,7 +2498,7 @@ async function handleSuperMasterRunGet(request) {
     return { status: 403, jsonBody: { code: 'ASK_RUN_SCOPE_MISMATCH', error: 'Forbidden' } };
   }
   if (!member) {
-    const caller = await resolveSuperMasterCaller(request, store, {
+    const caller = await resolveSuperMasterReadCaller(request, store, {
       body: { superMasterSessionId: run.superMasterSessionId, sourceMessageId: run.sourceMessageId },
       requireSourceMessage: true,
     });
@@ -2467,7 +2562,7 @@ async function handleSuperMasterAskTelemetry(request) {
 
 async function handleSuperMasterPolicyGet(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store, { requireSourceMessage: false, allowVerifier: true });
+  const caller = await resolveSuperMasterReadCaller(request, store, { allowVerifier: true });
   if (!caller.ok) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
@@ -2519,14 +2614,14 @@ async function handleSuperMasterPolicyPut(request) {
 
 async function handleSuperMasterProactiveScan(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store);
+  const caller = await resolveSuperMasterReadCaller(request, store);
   if (!caller.ok) return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   return { status: 200, jsonBody: await scanSuperMasterProactive({ store, member: caller.member }) };
 }
 
 async function handleSuperMasterCadenceGet(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store);
+  const caller = await resolveSuperMasterReadCaller(request, store);
   if (!caller.ok) return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   return { status: 200, jsonBody: await getSuperMasterCadence({ store, member: caller.member }) };
 }
@@ -2732,6 +2827,13 @@ app.http('superMasterPullRequests', {
   handler: handleSuperMasterPullRequests,
 });
 
+app.http('superMasterGithubAuth', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/github-auth',
+  handler: handleSuperMasterGithubAuth,
+});
+
 app.http('superMasterWorkOrders', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -2902,6 +3004,7 @@ module.exports = {
   handleSuperMasterPatrolPresets,
   handleSuperMasterDirectory,
   handleSuperMasterPullRequests,
+  handleSuperMasterGithubAuth,
   handleSuperMasterWorkOrders,
   handleLedgerOrderIssue,
   handleLedgerIssueLookup,

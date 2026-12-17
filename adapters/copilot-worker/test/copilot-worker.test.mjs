@@ -3356,11 +3356,14 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
               const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
               if (!opts.tools?.some((tool) => tool.name === 'triage_reassign')) {
                 const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
+                const authTool = (opts.tools || []).find((t) => t.name === 'get_github_auth_status');
                 const watchTool = (opts.tools || []).find((t) => t.name === 'manage_watch_batch');
                 assert.ok(dirTool && dirTool.skipPermission === true);
                 assert.ok(askTool && askTool.skipPermission === true);
                 assert.ok(watchTool && watchTool.skipPermission === true);
+                assert.ok(authTool && authTool.skipPermission === true);
                 await dirTool.handler({});
+                await authTool.handler({ hostId: 'dsh-a' });
                 await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
                 await watchTool.handler({ action: 'list' });
               }
@@ -3426,6 +3429,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'append_task',
         'ask_agents',
         'dispatch_task',
+        'get_github_auth_status',
         'get_global_directory',
         'get_task_status',
         'list_repo_pull_requests',
@@ -3437,6 +3441,11 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    const authCall = apiCalls.find((c) => c.url.includes('/api/super-master/github-auth?'));
+    assert.equal(authCall.method, 'GET');
+    assert.deepEqual(Object.fromEntries(new URL(authCall.url).searchParams), {
+      superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1', hostId: 'dsh-a', includeEvents: 'true',
+    });
     assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_cp_super_master_1/watch-batches?sourceMessageId=msg_cp_sm_human_1')));
     await bridge.handleEnvelope({
       v: '1.0', type: 'turn.start', sessionId: 'sm_triage_copilot', turnId: 't_sm_triage_copilot',

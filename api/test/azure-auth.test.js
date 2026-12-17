@@ -445,7 +445,7 @@ test('Azure work-order dispatch and retry freeze bound profiles on both adapter 
   }
 });
 
-test('Azure directory preserves the minimum active ledger and fails explicitly only when irreducible', async () => {
+test('directory caps the ledger and fails explicitly only when host routing is irreducible', async () => {
   const store = setup();
   await store.saveAgentNode({ agentId: 'pc' });
   const room = await store.createSession({ memberId: 'owner', hostId: 'pc', kind: 'room', participants: ['pc'] });
@@ -460,9 +460,22 @@ test('Azure directory preserves the minimum active ledger and fails explicitly o
   for (let index = 120; index < 300; index++) {
     await store.createWorkOrder(room.sessionId, { workOrderId: `live-${index}`, status: 'running', title: 'Active'.repeat(20) });
   }
+  const capped = await handleSuperMasterDirectory(request());
+  assert.equal(capped.status, 200);
+  assert.equal(capped.jsonBody.activeWorkOrdersTotalCount, 300);
+  assert.equal(capped.jsonBody.activeWorkOrdersTruncated, true);
+  await store.upsertHost({
+    hostId: 'pc',
+    workspaceTree: Array.from({ length: 120 }, (_, i) => ({
+      workspaceId: `workspace-${i}-${'w'.repeat(42)}`, path: `/fixtures/repo-${i}`,
+      git: { repo: `owner/${'r'.repeat(80)}-${i}`, pushHealth: 'ok' },
+    })),
+  });
   const irreducible = await handleSuperMasterDirectory(request());
   assert.equal(irreducible.status, 413);
   assert.equal(irreducible.jsonBody.code, 'DIRECTORY_BUDGET_EXCEEDED');
+  assert.ok(irreducible.jsonBody.requiredBytes >= 16000);
+  assert.equal(irreducible.jsonBody.agents, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(irreducible.jsonBody)) < 16000);
   assert.equal((await store.listWorkOrders(room.sessionId, 200, { includeAll: true })).length, 300);
 });

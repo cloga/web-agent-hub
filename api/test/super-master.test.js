@@ -23,6 +23,7 @@ const {
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
+  compactSuperMasterDirectory,
   evaluateStrictDelegationGate,
   evaluateStrictVerificationGate,
   ESCALATION_BLOCKER_CATEGORIES,
@@ -1140,7 +1141,7 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
   }
 });
 
-test('active lead triage directory exposes only ACL-visible routing metadata and the bound order', async (t) => {
+test('active lead triage directory exposes only budgeted ACL-visible routing and the bound order', async (t) => {
   const { store, session } = await createAskFixture(t, ['worker', 'candidate', 'offline']);
   const memberId = 'family';
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId, role: 'family', allowedHosts: ['worker', 'candidate', 'offline'] }]);
@@ -1193,6 +1194,19 @@ test('active lead triage directory exposes only ACL-visible routing metadata and
   assert.equal(unscopedRepo.status, 200);
   const projectless = unscopedRepo.jsonBody.agents.find((host) => host.hostId === 'candidate');
   assert.deepEqual(projectless.workspaces.map((ws) => Object.keys(ws)), [['git'], ['git']]);
+  await change({ configSnapshot: { projectRepo: { repo: 'example/project' } } });
+  for (const hostId of ['candidate', ...Array.from({ length: 4 }, (_, i) => `candidate-${i}`)]) {
+    await store.saveAgentNode({ agentId: hostId, allowedMembers: [memberId] });
+    await store.upsertHost({
+      hostId, controlPlane: { toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
+      workspaceTree: Array.from({ length: 20 }, (_, i) =>
+        route(`work-${String(i).padStart(2, '0')}-${'x'.repeat(35)}`, 'example/project')),
+    });
+  }
+  const crowded = await handleSuperMasterDirectory(req);
+  assert.equal(crowded.status, 413, `scoped tool response was ${toolBytes(crowded.jsonBody)} bytes`);
+  assert.equal(crowded.jsonBody.code, 'DIRECTORY_TOO_LARGE');
+
   await change({ createdBy: { memberId: 'someone-else' } });
   assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
   await change({ createdBy: { memberId }, triageWakeSessionId: 'replacement_run' });
@@ -1338,7 +1352,7 @@ test('directory preserves toolchains instead of evicting online capability cards
   assert.deepEqual(exact.jsonBody.referenceableSessions, baseline.jsonBody.referenceableSessions);
 });
 
-test('directory budget preserves live work while compacting empty details and old references, and fails explicitly if irreducible', async (t) => {
+test('directory budget preserves live work while compacting empty details and old references', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   await store.upsertHost({
     hostId: 'worker', queuedTurnsCount: 2, machineGroupId: 'mg_' + 'a7'.repeat(16),
@@ -1387,10 +1401,138 @@ test('directory budget preserves live work while compacting empty details and ol
     });
   }
   const oversized = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
-  assert.equal(oversized.status, 413);
-  assert.equal(oversized.jsonBody.code, 'DIRECTORY_BUDGET_EXCEEDED');
+  assert.equal(oversized.status, 200);
   assert.ok(toolBytes(oversized.jsonBody) < 16000);
+  const { activeWorkOrders, delegatedWorkOrders, pendingVerifications } = oversized.jsonBody;
+  assert.equal(oversized.jsonBody.activeWorkOrdersTruncated, true);
+  assert.equal(oversized.jsonBody.activeWorkOrdersTotalCount, 241);
+  assert.ok(pendingVerifications.length > 0 && pendingVerifications.length < 240);
+  assert.deepEqual(delegatedWorkOrders.map(({ index }) => activeWorkOrders[index].workOrderId),
+    activeWorkOrders.map(({ workOrderId }) => workOrderId));
+  assert.deepEqual(pendingVerifications.map(({ workOrderId }) => workOrderId),
+    activeWorkOrders.filter(({ verificationStatus }) => verificationStatus === 'pending_verification')
+      .map(({ workOrderId }) => workOrderId));
   assert.equal((await store.listWorkOrders(session.sessionId, 200, { includeAll: true })).length, 241);
+});
+
+test('directory drops to minimal host cards when tier one has room for zero priority pointers', () => {
+  const activeWorkOrders = [
+    ...Array.from({ length: 12 }, (_, i) => ({ workOrderId: `running-${i}`, roomId: 'chief', status: 'running' })),
+    { workOrderId: 'verify', roomId: 'chief', status: 'completed', verificationStatus: 'verifying' },
+  ];
+  const directory = {
+    agents: [{
+      hostId: 'worker', displayName: 'Worker', online: true, adapterType: 'copilot-cli',
+      models: [], mcpServers: [], controlPlane: { canCreatePr: true },
+      workspaces: [{ workspaceId: 'repo', git: { repo: 'sample/repo', canGitPush: true } }],
+    }],
+    groups: [], scheduledTasks: [], referenceableSessions: [],
+    activeWorkOrders,
+    delegatedWorkOrders: activeWorkOrders.map(({ workOrderId }) => ({ workOrderId })),
+    pendingVerifications: [{ workOrderId: 'verify' }],
+    // At this size the larger cards leave 10 bytes for pointers.
+    hubControlPlane: { padding: 'x'.repeat(15220) },
+  };
+  assert.equal(compactSuperMasterDirectory(directory, new Set(['completed'])), true);
+  assert.ok(toolBytes(directory) < 16000);
+  assert.ok(directory.activeWorkOrders.some(({ workOrderId }) => workOrderId === 'verify'),
+    'must use minimal host cards instead of dropping every priority pointer');
+  assert.equal(directory.hubControlPlane, undefined);
+  assert.deepEqual(directory.agents.map(({ hostId, workspaces }) => [hostId, workspaces[0].git.repo]), [['worker', 'sample/repo']]);
+  assert.deepEqual(directory.pendingVerifications, [{ workOrderId: 'verify' }]);
+  assert.deepEqual(directory.delegatedWorkOrders.map(({ index }) => directory.activeWorkOrders[index].workOrderId),
+    directory.activeWorkOrders.map(({ workOrderId }) => workOrderId));
+});
+
+test('directory and policy reject disabled host callers without blocking member reads', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['chief']);
+  const [message] = await store.listMessages(session.sessionId, 1);
+  const query = new URLSearchParams({ superMasterSessionId: session.sessionId, sourceMessageId: message.messageId });
+  const hostHeaders = { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'chief' };
+  await store.saveAgentNode({ ...await store.getAgentNode('chief'), enabled: false });
+  for (const [path, handler] of [['directory', handleSuperMasterDirectory], ['policy', handleSuperMasterPolicyGet]]) {
+    const url = `http://localhost/api/super-master/${path}?${query}`;
+    assert.equal((await handler(makeReq({ headers: hostHeaders, url }))).status, 403, path);
+    assert.equal((await handler(makeReq({ headers: { cookie }, url }))).status, 200, path);
+  }
+});
+
+test('seven-host directory prioritizes live and then blocked work under a 160+ order backlog', async (t) => {
+  const hosts = Array.from({ length: 7 }, (_, i) => `routing-host-${i}`);
+  const { store, cookie, session } = await createAskFixture(t, hosts);
+  const sampledAtMs = Date.now();
+  for (const [i, hostId] of hosts.entries()) {
+    const adapterType = i % 2 ? 'dsh' : 'copilot-cli';
+    await store.saveAgentNode({ ...await store.getAgentNode(hostId), adapterType });
+    await store.upsertHost({
+      hostId, adapterType, activeTurnsCount: i % 2, queuedTurnsCount: i,
+      machineGroupId: `mg_${String(i).repeat(32)}`, loadSummary: { cpuPct: 20, memoryPct: 50, sampledAtMs },
+      controlPlane: {
+        toolchains: { node: '22.14', git: '2.47', gh: 'auth:alice', python: null, playwright: true },
+        canCreatePr: true, probes: {
+          checkedAt: new Date(sampledAtMs).toISOString(),
+          spawnPipe: { ok: true }, githubApi: { ok: true, profiles: { work: { ok: true } } },
+        },
+      },
+      workspaceTree: Array.from({ length: 3 }, (_, j) => ({
+        workspaceId: `workspace-${j}`, title: 'Routing workspace', path: `C:\\repo\\${hostId}\\${j}`,
+        git: { repo: `alice/project-${i}-${j}`, remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true },
+      })),
+    });
+  }
+  const highPriority = [
+    { status: 'failed', escalationTier: 'needs_human_decision' },
+    { status: 'completed', verificationStatus: 'verifying' },
+    { status: 'completed', verificationStatus: 'pending_verification' },
+    ...Array.from({ length: 9 }, () => ({ status: 'running' })),
+  ];
+  const orders = [
+    ...highPriority,
+    ...Array.from({ length: 80 }, () => ({ status: 'queued_blocked' })),
+    ...Array.from({ length: 80 }, () => ({ status: 'retrying' })),
+    ...Array.from({ length: 12 }, () => ({ status: 'completed' })),
+  ];
+  for (const [i, order] of orders.entries()) {
+    await store.createWorkOrder(session.sessionId, {
+      ...order, workOrderId: `routing-work-order-${String(i).padStart(3, '0')}`,
+      title: '工单预览'.repeat(20), resultPreview: '交付摘要'.repeat(30),
+      dispatchedBySuperMasterSessionId: session.sessionId, targetHostIds: [hosts[i % hosts.length]],
+      createdAt: new Date(sampledAtMs - (orders.length - i) * 1000).toISOString(),
+    });
+  }
+  const loadDirectory = () => handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  const response = await loadDirectory();
+  assert.equal(response.status, 200, JSON.stringify(response.jsonBody));
+  const body = response.jsonBody;
+  assert.ok(toolBytes(body) < 16000);
+  assert.equal(body.directoryTelemetryCompacted, true);
+  assert.equal(body.activeWorkOrdersTruncated, true);
+  assert.equal(body.activeWorkOrdersTotalCount, orders.length);
+  assert.deepEqual(new Set(body.agents.map(({ hostId }) => hostId)), new Set(hosts));
+  for (const agent of body.agents) {
+    const i = hosts.indexOf(agent.hostId);
+    assert.equal(agent.online, true);
+    assert.equal(agent.adapterType, i % 2 ? 'dsh' : 'copilot-cli');
+    assert.equal(agent.busy, Boolean(i % 2));
+    assert.equal(agent.activeTurnsCount, i % 2);
+    assert.equal(agent.queuedTurnsCount, i);
+    assert.equal(agent.machineGroupId, `mg_${String(i).repeat(32)}`);
+    assert.deepEqual(agent.controlPlane.toolchains, { node: true, git: true, gh: true, python: false, playwright: true, az: false });
+    assert.deepEqual(agent.controlPlane.probes.githubApi, { ok: true });
+    assert.equal(agent.loadSummary, undefined);
+    assert.equal(agent.workspaces.length, 3);
+    assert.ok(agent.workspaces.every(({ git }) => git.pushHealth === 'ok' && git.canCreatePr === true && git.repo.startsWith('alice/')));
+  }
+  assert.ok(body.serverTasks.every((task) => task.taskId && typeof task.enabled === 'boolean' && !task.title));
+  const ids = body.activeWorkOrders.map(({ workOrderId }) => workOrderId);
+  for (let i = 0; i < highPriority.length; i++) assert.ok(ids.includes(`routing-work-order-${String(i).padStart(3, '0')}`));
+  const blocked = body.activeWorkOrders.filter(({ status }) => status === 'queued_blocked');
+  assert.ok(blocked.length > 0 && blocked.length < 80);
+  assert.ok(!body.activeWorkOrders.some(({ status }) => status === 'retrying'));
+  assert.deepEqual(body.delegatedWorkOrders.map(({ index }) => ids[index]), ids);
+  assert.equal(body.pendingVerifications.length, 2);
+  assert.deepEqual((await loadDirectory()).jsonBody.activeWorkOrders, body.activeWorkOrders);
+  t.diagnostic(`${hosts.length} hosts / ${orders.length} orders: ${toolBytes(body)} bytes, ${ids.length} pointers retained`);
 });
 
 test('directory excludes dispatch sessions before the 60-item limit and supports an explicit inclusive query', async (t) => {
@@ -1683,9 +1825,8 @@ test('directory progressively compacts Chinese previews without losing any concu
         workOrderId ?? activeIds[index]
       )), activeIds);
       if (i + 1 === 100) {
-        assert.equal(response.jsonBody.queuedBlockedSummary.omitted, 1);
-        assert.equal(queueKept, false);
-        assert.ok(response.jsonBody.delegatedWorkOrders.every(({ index }) => Number.isInteger(index)));
+        assert.equal(queueKept, true, 'Keep the blocked pointer when trimming other metadata is enough');
+        assert.equal(response.jsonBody.activeWorkOrdersTruncated, undefined);
       }
       assert.ok(response.jsonBody.pendingVerifications.every(({ workOrderId }) => (
         response.jsonBody.activeWorkOrders.some((order) => order.workOrderId === workOrderId
