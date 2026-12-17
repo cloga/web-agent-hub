@@ -33,6 +33,8 @@ Each plane reports exactly one explicit state:
 
 Paused and unreadable states are never collapsed into `healthy`, and never trigger duplicate recovery actions.
 
+The room sweep checkpoints discovered priority IDs before reconciling orders, even when discovery finishes without moving the cursor. Known due PR-base retries can run during a slow room's regular-scan cooldown, including for orders in rolled Super Master phases that still resolve to an authorized successor. If a sweep cannot reserve at least one second for GitHub reads and another second to persist the result, the retry remains due without spending a read attempt. Follow-up flush failures cool down only their routing bucket, not the room scan. A low-risk wake without a live owner catalog tries a healthy, authorized live-model host before using the owner session default; high-risk and explicit model locks never use that fallback.
+
 The incomplete-goal audit excludes a current-generation external merge only when no approval, execution, follow-up, or Goal Gate settlement remains pending. Outstanding work stays visible with an owner and next action; the merge receipt never counts as independent verification.
 
 ### Queued prerequisite recovery (2026-12-16, #325)

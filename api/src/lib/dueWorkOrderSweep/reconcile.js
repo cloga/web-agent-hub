@@ -3,7 +3,8 @@
 const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('../anomalyInbox');
 const { hasHumanBoundary } = require('../humanBoundaryGate');
-const { roomSweepSignal } = require('../roomSweepDeadline');
+const { roomSweepSignal, withRoomSweepDeadline } = require('../roomSweepDeadline');
+const { hasPendingVerificationBaseRetry } = require('../workOrderSerialVerification');
 const {
   WORK_ORDER_SWEEP_STATES,
   INCONCLUSIVE_STATUSES,
@@ -893,6 +894,7 @@ async function collectDuePriorityCandidates({
   isHostOnline,
   pageSize = DUE_SWEEP_PAGE_SIZE,
   maxDiscoveryPages = DEFAULT_MAX_DISCOVERY_PAGES,
+  discoveryDeadlineAtMs = Infinity,
   regularAfterOrderId = '',
   regularBufferLimit = DEFAULT_REGULAR_ACTIVE_BUDGET * 4,
   handoffAfterOrderId = null,
@@ -909,6 +911,7 @@ async function collectDuePriorityCandidates({
   };
   const dueById = new Map();
   const trackedById = new Set();
+  const trackedBaseRetryIds = new Set();
   const unreadableTrackedIds = [];
   const seenIds = new Set();
   const bufferedRegular = [];
@@ -921,11 +924,11 @@ async function collectDuePriorityCandidates({
 
   const inspectOrder = async (order) => {
     if (!order || !order.workOrderId || seenIds.has(order.workOrderId)) return;
-    seenIds.add(order.workOrderId);
     if (!resolvedHostMap && typeof getHostMap === 'function' && isHighPriorityWorkOrder(order)
-      && !isClosedForSweep(order)) {
+      && !hasPendingVerificationBaseRetry(order) && !isClosedForSweep(order)) {
       resolvedHostMap = await getHostMap();
     }
+    seenIds.add(order.workOrderId);
     const meta = classifyDueWorkOrder(order, nowMs, resolvedHostMap, isHostOnline, room);
     if (Object.hasOwn(stateCounts, meta.state)) {
       stateCounts[meta.state] += 1;
@@ -934,74 +937,98 @@ async function collectDuePriorityCandidates({
       dueById.set(order.workOrderId, { order, meta });
     }
     if (meta.isTrackedPriority) {
-      trackedById.add(order.workOrderId);
+      (hasPendingVerificationBaseRetry(order) ? trackedBaseRetryIds : trackedById).add(order.workOrderId);
     }
   };
 
   // Pass 1a: Individually read previously tracked due IDs so page-1 faults cannot hide known P0s.
-  const trackedIds = Array.isArray(room?.dueSweep?.trackedDueIds) ? room.dueSweep.trackedDueIds : [];
-  for (const wid of trackedIds.slice(0, DEFAULT_MAX_TRACKED_DUE_IDS)) {
-    checkDeadline?.();
-    if (!wid || typeof store.getWorkOrder !== 'function') continue;
+  const trackedIds = (Array.isArray(room?.dueSweep?.trackedDueIds) ? room.dueSweep.trackedDueIds : [])
+    .filter(Boolean).slice(0, DEFAULT_MAX_TRACKED_DUE_IDS);
+  const pendingTrackedIds = new Set(trackedIds);
+  const runDiscoverySlice = (deadline, action) => withRoomSweepDeadline(deadline, async (signal) => {
+    const scopedSignal = roomSweepSignal(abortSignal);
     try {
-      const order = await store.getWorkOrder(room.sessionId, wid);
-      if (order) await inspectOrder(order);
+      await action(() => { checkDeadline?.(); scopedSignal?.throwIfAborted(); }, scopedSignal);
     } catch (error) {
-      if (abortSignal?.aborted) throw error;
-      // Preserve transiently unreadable tracked due IDs rather than silently wiping them.
-      unreadableTrackedIds.push(wid);
-      onError?.({
-        roomId: redact(room.sessionId, 100),
-        workOrderId: redact(wid, 100),
-        error: redact(error?.message || String(error), 240),
-        stage: 'tracked_due_read',
-      });
+      if (abortSignal?.aborted || !signal?.aborted) throw error;
     }
+  });
+  if (typeof store.getWorkOrder === 'function' && trackedIds.length) {
+    const trackedDeadline = maxDiscoveryPages === 0 ? discoveryDeadlineAtMs
+      : Date.now() + Math.max(0, (discoveryDeadlineAtMs - Date.now()) / 2);
+    await runDiscoverySlice(trackedDeadline, async (check) => {
+      for (let i = 0; i < trackedIds.length; i += DEFAULT_RESERVED_DUE_CAPACITY) {
+        check();
+        const ids = trackedIds.slice(i, i + DEFAULT_RESERVED_DUE_CAPACITY);
+        const loaded = await Promise.allSettled(ids.map(async (id) => store.getWorkOrder(room.sessionId, id)));
+        for (let j = 0; j < ids.length; j++) {
+          const wid = ids[j];
+          try {
+            if (loaded[j].status === 'rejected') throw loaded[j].reason;
+            await inspectOrder(loaded[j].value);
+          } catch (error) {
+            if (abortSignal?.aborted) throw error;
+            unreadableTrackedIds.push(wid);
+            onError?.({
+              roomId: redact(room.sessionId, 100),
+              workOrderId: redact(wid, 100),
+              error: redact(error?.message || String(error), 240),
+              stage: 'tracked_due_read',
+            });
+          }
+          pendingTrackedIds.delete(wid);
+        }
+      }
+    });
   }
 
-  // Pass 1b: Single-pass keyset scan across pages to discover newly due / tail-page P0s
-  // while buffering both the resumable regular slice and independent 15-minute handoff slice.
-  let afterId = '';
+  // Resume priority discovery independently of the regular and handoff cursors.
+  let afterId = room.dueSweep?.discoveryAfterOrderId || '';
   let scanReachedEnd = false;
-  const collectHandoff = typeof handoffAfterOrderId === 'string' && handoffLimit > 0;
-  for (let pageIndex = 0; pageIndex < maxDiscoveryPages; pageIndex += 1) {
-    checkDeadline?.();
-    const page = await listWorkOrdersPageIsolated(store, room.sessionId, pageSize, {
-      sweepAfterId: afterId,
-      abortSignal,
-      onError,
-    });
-    if (page.failed) anyPageFailed = true;
-    for (const order of page.orders) {
-      await inspectOrder(order);
-      if (order.workOrderId > regularAfterOrderId) {
-        if (bufferedRegular.length < regularBufferLimit) {
-          bufferedRegular.push(order);
-          bufferedRegularLastId = order.workOrderId;
-        } else {
-          bufferedRegularComplete = false;
+  const collectRegular = afterId <= regularAfterOrderId;
+  const collectHandoff = typeof handoffAfterOrderId === 'string' && afterId <= handoffAfterOrderId && handoffLimit > 0;
+  if (maxDiscoveryPages > 0) await runDiscoverySlice(discoveryDeadlineAtMs, async (check, signal) => {
+    for (let pageIndex = 0; pageIndex < maxDiscoveryPages; pageIndex += 1) {
+      check();
+      const page = await listWorkOrdersPageIsolated(store, room.sessionId, pageSize, {
+        sweepAfterId: afterId, abortSignal: signal, onError,
+      });
+      check();
+      if (page.failed) anyPageFailed = true;
+      for (const order of page.orders) {
+        await inspectOrder(order);
+        if (collectRegular && order.workOrderId > regularAfterOrderId) {
+          if (bufferedRegular.length < regularBufferLimit) {
+            bufferedRegular.push(order);
+            bufferedRegularLastId = order.workOrderId;
+          } else {
+            bufferedRegularComplete = false;
+          }
+        }
+        if (collectHandoff && order.workOrderId > handoffAfterOrderId) {
+          if (bufferedHandoff.length < handoffLimit) {
+            bufferedHandoff.push(order);
+          } else {
+            handoffOverflowSeen = true;
+          }
         }
       }
-      if (collectHandoff && order.workOrderId > handoffAfterOrderId) {
-        if (bufferedHandoff.length < handoffLimit) {
-          bufferedHandoff.push(order);
-        } else {
-          handoffOverflowSeen = true;
-        }
+      if (page.lastId > afterId) afterId = page.lastId;
+      else if (page.hasMore) break;
+      if (!page.hasMore) {
+        scanReachedEnd = !page.failed;
+        break;
       }
     }
-    if (!page.hasMore || page.lastId <= afterId) {
-      scanReachedEnd = !page.failed;
-      break;
-    }
-    afterId = page.lastId;
-  }
-  if (!scanReachedEnd) bufferedRegularComplete = false;
+  });
+  if (!scanReachedEnd || !collectRegular) bufferedRegularComplete = false;
 
   const dueCandidates = [...dueById.values()].sort(compareDueCandidates);
-  const nextTrackedSet = new Set(dueCandidates.map((entry) => entry.order.workOrderId));
+  const nextTrackedSet = new Set([...trackedBaseRetryIds].slice(0, DEFAULT_RESERVED_DUE_CAPACITY));
+  for (const { order } of dueCandidates) nextTrackedSet.add(order.workOrderId);
+  for (const wid of trackedBaseRetryIds) nextTrackedSet.add(wid);
   for (const wid of trackedById) nextTrackedSet.add(wid);
-  for (const wid of unreadableTrackedIds) {
+  for (const wid of [...pendingTrackedIds, ...unreadableTrackedIds]) {
     if (!seenIds.has(wid)) nextTrackedSet.add(wid);
   }
   const nextTrackedIds = [...nextTrackedSet].slice(0, DEFAULT_MAX_TRACKED_DUE_IDS);
@@ -1009,6 +1036,7 @@ async function collectDuePriorityCandidates({
     dueCandidates,
     stateCounts,
     nextTrackedIds,
+    nextDiscoveryAfterOrderId: scanReachedEnd ? '' : afterId,
     bufferedRegular,
     bufferedRegularComplete,
     bufferedRegularLastId,
@@ -1032,7 +1060,7 @@ async function persistDueSweepState(store, room, patch, nowMs) {
     };
     if (isDeepStrictEqual(prior, next)) return { abort: true };
     return { patch: { dueSweep: next } };
-  }, { preserveUpdatedAt: true }).catch(() => {});
+  }, { preserveUpdatedAt: true });
 }
 
 module.exports = {

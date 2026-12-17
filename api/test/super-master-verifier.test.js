@@ -7,7 +7,7 @@ const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
-const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+const { roomSweepSignal, withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 
 const originalLoad = Module._load;
@@ -3134,7 +3134,7 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   assert.equal((await recovered.getWorkOrder(...ready)).followupHook.wakeAttempts, 1);
 });
 
-test('a follow-up flush deadline backs off its room across cold sweeps without starving later rooms', async (t) => {
+test('a timed-out follow-up backs off independently across cold sweeps while room scans continue', async (t) => {
   const { store, smSession, workOrder: { roomId, workOrderId } } = await fixture(t);
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
@@ -3168,15 +3168,16 @@ test('a follow-up flush deadline backs off its room across cold sweeps without s
   const first = sweep(store, { stage: 'orders', roomId, afterOrderId: workOrderId, followups: [[roomId, workOrderId]] });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(slowReads, 1);
-  t.mock.timers.tick(100);
-  const interrupted = await first;
-  assert.equal(interrupted.interrupted, true);
-  const backoff = interrupted.cursor.slowRooms?.find((entry) => entry.roomId === roomId);
-  assert.ok(backoff?.retryAtMs > Date.now(), 'deadline during flush must persist a positive cooldown');
+  t.mock.timers.tick(50);
+  const result = await first;
+  assert.equal(result.interrupted, false);
+  assert.deepEqual(result.cursor.slowRooms, []);
+  const [[, backoff]] = result.cursor.followupBackoffs;
+  assert.ok(backoff.retryAtMs > Date.now(), 'follow-up deadline must persist only a routing cooldown');
+  assert.equal((await store.getSession('zzz_later')).activeHopChain.phase, 'done');
   const cold = coldRoomSweepStore(store);
-  const retry = await sweep(cold, interrupted.cursor);
+  const retry = await sweep(cold, result.cursor);
   assert.equal(retry.interrupted, false);
-  assert.equal((await cold.getSession('zzz_later')).activeHopChain.phase, 'done');
   assert.notEqual((await cold.getWorkOrder(roomId, workOrderId)).followupHook.status, 'enqueued');
   t.mock.timers.setTime(backoff.retryAtMs);
   const recovered = coldRoomSweepStore(cold);
@@ -5235,8 +5236,11 @@ test('room sweep re-dispatches a due base retry from an archived phase even afte
   }));
   await sessions.runRoomBatchSweepTick(f.store, nowMs);
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunId, 'old_run');
+  assert.ok((await f.store.getSession(roomId)).dueSweep.trackedDueIds.includes(workOrderId));
   t.mock.timers.setTime(nowMs + 60_001);
-  await sessions.runRoomBatchSweepTick(f.store, Date.now());
+  await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now(), {
+    cursor: { slowRooms: [{ roomId, stage: 'orders', timeouts: 3, retryAtMs: Date.now() + 900_000 }] },
+  });
   const order = await f.store.getWorkOrder(roomId, workOrderId);
   assert.equal(order.verificationStatus, 'verifying');
   assert.equal(order.verificationRunAttempt, 2);
@@ -5343,6 +5347,102 @@ test('unavailable PR binding retries stop within budget without dispatching a re
   assert.equal(last.workOrder.verificationStatus, 'needs_lead_triage');
   assert.equal(last.workOrder.verificationBaseRetry, null);
   assert.equal(f.dispatched.length, 0);
+});
+
+test('a second due base retry at the sweep deadline keeps its last read attempt for the next sweep', async (t) => {
+  const f = await fixture(t);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { verificationBaseRetry: { notBefore: now, forceFull: true } },
+  }));
+  const later = await f.store.createWorkOrder(roomId, {
+    ...f.workOrder, workOrderId: 'wo_later',
+    verificationBaseRetry: { notBefore: now + 1, forceFull: true, readAttempts: 1 },
+  });
+  t.mock.timers.setTime(now + 1);
+  const transport = globalThis.fetch;
+  let githubReadsAfterFirst = 0;
+  let firstSweep = true;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === 'api.github.com' && firstSweep) {
+      if (Date.now() === now + 4_151) {
+        githubReadsAfterFirst += 1;
+        return new Response(null, { status: 503 });
+      }
+      if (pathname.startsWith(`/repos/${PR_BASE.repo}/compare/`)) t.mock.timers.setTime(now + 4_151);
+    }
+    return transport(url, options);
+  });
+  const sweep = () => sessions.reconcileAllExpiredRoomBatches(f.store, Date.now(), { deadlineAtMs: Date.now() + 4_500 });
+  const result = await sweep();
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationStatus, 'verifying');
+  const deferred = await f.store.getWorkOrder(roomId, later.workOrderId);
+  assert.equal(deferred.verificationStatus, 'pending_verification');
+  assert.deepEqual(deferred.verificationBaseRetry, later.verificationBaseRetry);
+  assert.equal(githubReadsAfterFirst, 0);
+  assert.equal(result.interrupted, false);
+  assert.deepEqual(result.cursor?.slowRooms ?? [], []);
+
+  firstSweep = false;
+  await sweep();
+  const resumed = await f.store.getWorkOrder(roomId, later.workOrderId);
+  assert.equal(resumed.verificationStatus, 'verifying');
+  assert.equal(resumed.verificationRunAttempt, 1);
+  assert.deepEqual(resumed.verificationPrecheck.reviewBase, PR_BASE);
+});
+
+test('base retry preflight can exhaust the sweep read budget without consuming an attempt', async (t) => {
+  const f = await fixture(t);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const { roomId, workOrderId } = f.workOrder;
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { verificationBaseRetry: { notBefore: now, forceFull: true } },
+  }));
+  const listSessions = f.store.listSessionsForMember.bind(f.store);
+  t.mock.method(f.store, 'listSessionsForMember', (...args) => {
+    t.mock.timers.setTime(now + 4_200);
+    return listSessions(...args);
+  }, { times: 1 });
+  const transport = globalThis.fetch;
+  const fetch = t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
+    ? new Response(null, { status: 503 }) : transport(url, options));
+  await withRoomSweepDeadline(now + 4_500, () => f.start({ workOrder }));
+  const current = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.deepEqual(current.verificationBaseRetry, workOrder.verificationBaseRetry);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('a slow GitHub base read uses a bounded slice and persists the read attempt in the same sweep', async (t) => {
+  const f = await fixture(t);
+  const now = Date.now();
+  const { roomId, workOrderId } = f.workOrder;
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: verifier.retryPrReviewPatch(order, { status: 'changed' }, now),
+  }));
+  const transport = globalThis.fetch;
+  let aborted = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname !== 'api.github.com') return transport(url, options);
+    const { signal } = options;
+    const timer = setTimeout(() => {}, 2_500);
+    try {
+      await waitForRoomSweepAbort(signal);
+    } finally {
+      clearTimeout(timer);
+      aborted = signal.aborted;
+    }
+  });
+  const sweep = await sessions.reconcileAllExpiredRoomBatches(f.store, now, { deadlineAtMs: now + 2_500 });
+  assert.equal(sweep.interrupted, false);
+  assert.equal(aborted, true);
+  const pending = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(pending.verificationStatus, 'pending_verification');
+  assert.equal(pending.verificationBaseRetry.readAttempts, 1);
+  assert.ok(pending.verificationBaseRetry.notBefore > workOrder.verificationBaseRetry.notBefore);
 });
 
 test('private PR routing blocks without repo access and still retries transient or unified read failures', async (t) => {

@@ -54,6 +54,7 @@ function makeReconciler(store, {
   onWakeTriage = null,
   onVerify = null,
   onModelCall = null,
+  flushFollowupBatches = null,
   dueSweep = null,
 } = {}) {
   const hostMap = new Map(hosts.map((h) => [h.hostId, h]));
@@ -93,6 +94,7 @@ function makeReconciler(store, {
     wakeTriage: async (...args) => {
       if (onWakeTriage) return onWakeTriage(...args);
     },
+    flushFollowupBatches,
     dueSweep,
   });
 }
@@ -113,6 +115,122 @@ test('a due base retry beyond the priority discovery window uses the regular swe
   });
   await reconciler.runRoomBatchSweepTick(store, nowMs);
   assert.deepEqual(triggered, ['z']);
+});
+
+test('priority discovery reaches a tail base retry when regular reconciliation repeatedly stalls', async (t) => {
+  const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+  const store = new MemoryStore();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const room = await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'host', isSuperMaster: true });
+  for (let i = 0; i < 160; i += 1) {
+    await store.createWorkOrder(room.sessionId, { workOrderId: `a_${String(i).padStart(3, '0')}`, status: 'completed' });
+  }
+  await store.createWorkOrder(room.sessionId, {
+    workOrderId: 'z', status: 'completed', verificationStatus: 'pending_verification', ownerKind: 'super_master',
+    verificationBaseRetry: { notBefore: now, forceFull: true },
+  });
+  const list = store.listWorkOrders.bind(store);
+  t.mock.method(store, 'listWorkOrders', async (id, limit, options) => {
+    if (limit === 16) {
+      const signal = roomSweepSignal();
+      signal.throwIfAborted();
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    return list(id, limit, options);
+  });
+  const triggered = [];
+  const reconciler = makeReconciler(store, {
+    dueSweep: { maxDiscoveryPages: 1, discoveryPageSize: 160 },
+    onVerify: (_store, _roomId, order) => triggered.push(order.workOrderId),
+  });
+  let cursor = null;
+  for (let i = 0; i < 2; i += 1) {
+    const pending = reconciler.reconcileAllExpiredRoomBatches(store, Date.now(), { cursor, deadlineAtMs: Date.now() + 200 });
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(200);
+    ({ cursor } = await pending);
+  }
+  assert.deepEqual(triggered, ['z']);
+});
+
+test('a complete priority scan checkpoints new retry IDs before reconciliation can stall', async (t) => {
+  const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+  const store = new MemoryStore();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { sessionId } = await store.createSession({
+    sessionId: 'sm', memberId: 'owner', hostId: 'host', isSuperMaster: true,
+  });
+  const notBefore = now + 1_000;
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'a_slow', status: 'completed', verificationStatus: 'pending_verification',
+    ownerKind: 'super_master', verificationBaseRetry: { notBefore: now },
+  });
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'z_retry', status: 'completed', verificationStatus: 'pending_verification',
+    ownerKind: 'super_master', verificationBaseRetry: { notBefore, forceFull: true },
+  });
+  const triggered = [];
+  const onVerify = (_store, _roomId, order) => triggered.push(order.workOrderId);
+  const reconciler = makeReconciler(store, {
+    onVerify: async (_store, _roomId, order) => {
+      assert.equal(order.workOrderId, 'a_slow');
+      const signal = roomSweepSignal();
+      signal.throwIfAborted();
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  });
+  let cursor = null;
+  for (let i = 0; i < 2; i += 1) {
+    const pending = reconciler.reconcileAllExpiredRoomBatches(store, Date.now(), { cursor, deadlineAtMs: Date.now() + 200 });
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(200);
+    const result = await pending;
+    assert.equal(result.interrupted, true);
+    cursor = result.cursor;
+  }
+  assert.deepEqual(triggered, []);
+  assert.ok(cursor.slowRooms[0].retryAtMs > notBefore);
+
+  const cold = cloneStoreForColdRestart(store);
+  t.mock.timers.setTime(notBefore);
+  const result = await makeReconciler(cold, { onVerify }).reconcileAllExpiredRoomBatches(cold, notBefore, {
+    cursor: { slowRooms: cursor.slowRooms },
+  });
+  assert.deepEqual(triggered, ['a_slow', 'z_retry']);
+  const { dueSweep } = await cold.getSession(sessionId);
+  assert.equal(dueSweep.discoveryAfterOrderId, '');
+  assert.deepEqual(dueSweep.trackedDueIds, ['a_slow', 'z_retry']);
+  assert.equal(result.interrupted, false);
+  assert.deepEqual(result.cursor.slowRooms, cursor.slowRooms);
+});
+
+test('follow-up failure does not prevent a same-room base retry or turn into room backoff', async (t) => {
+  const store = new MemoryStore();
+  const now = Date.now();
+  const room = await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'host', isSuperMaster: true });
+  const followup = await store.createWorkOrder(room.sessionId, {
+    workOrderId: 'followup', status: 'completed',
+    followupHook: { wakeOnTerminal: true, status: 'wake_pending', wakeQueuedAtMs: now - 60_000 },
+  });
+  await store.createWorkOrder(room.sessionId, {
+    workOrderId: 'retry', status: 'completed', verificationStatus: 'pending_verification', ownerKind: 'super_master',
+    verificationBaseRetry: { notBefore: now },
+  });
+  const triggered = [];
+  const flush = t.mock.fn(async () => { throw new Error('follow-up routing failed'); });
+  const reconciler = makeReconciler(store, { flushFollowupBatches: flush,
+    onVerify: (_store, _roomId, order) => triggered.push(order.workOrderId) });
+  const result = await reconciler.reconcileAllExpiredRoomBatches(store, now, {
+    cursor: { followups: [[room.sessionId, followup.workOrderId]],
+      slowRooms: [{ roomId: room.sessionId, stage: 'followups', timeouts: 3, retryAtMs: now + 60_000 }] },
+  });
+  assert.deepEqual(triggered, ['retry']);
+  assert.equal(flush.mock.callCount(), 1);
+  assert.equal(result.interrupted, false);
+  assert.equal(result.cursor?.slowRooms?.length || 0, 0);
+  assert.equal((await store.getWorkOrder(room.sessionId, followup.workOrderId)).followupHook.status, 'wake_pending');
 });
 
 test('append generation tracks hot resume without changing on dispatch acknowledgement', () => {
