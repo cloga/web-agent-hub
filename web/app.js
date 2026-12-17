@@ -876,8 +876,6 @@
     sessionList: document.getElementById('session-list'),
     themeSelect: document.getElementById('theme-select'),
     metaThemeColor: document.getElementById('meta-theme-color'),
-    memberBadge: document.getElementById('member-badge'),
-    brandTitle: document.getElementById('brand-title'),
     chatTitle: document.getElementById('chat-title'),
     hostStatusDot: document.getElementById('host-status-dot'),
     hostStatusText: document.getElementById('host-status-text'),
@@ -1081,6 +1079,7 @@
     try {
       const data = await loadEmbedConfig();
       state.member = data.member;
+      branding.apply(data.branding);
       applyDefaultExecutionMode(data.defaultExecutionMode);
       loadMemberTheme(state.member);
       renderExecutionModes();
@@ -1997,6 +1996,7 @@
   }
   async function openAdminModal() {
     const isOwner = Boolean(state.member && state.member.role === 'owner');
+    branding.openEditor(isOwner);
     els.tabBtnAgents.classList.toggle('hidden', !isOwner);
     els.adminAgentShortcuts.classList.toggle('hidden', !isOwner);
     els.tabBtnPasskeys.classList.toggle('hidden', !isOwner);
@@ -2060,8 +2060,14 @@
     renderDevicesUpdateBadge();
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
-    renderThemeCopy();
+    branding.render();
+    branding.renderMemberBadge(state.member);
   }
+
+  const branding = window.HubBranding.create({
+    api, i18n: window.SidebarI18n, onSave: renderSessions, isWorkOrderExecutionSession,
+    getSession: () => state.gameRoom?.active ? null : getActiveSession(),
+  });
 
   function roleLabel(role) {
     if (role === 'owner') return '管理员';
@@ -2090,23 +2096,6 @@
     };
   }
 
-  function renderThemeCopy() {
-    const brand = state.theme === 'tech'
-      ? 'Agent Hub'
-      : nav(state.theme === 'business' ? 'workbench' : 'family');
-    if (els.brandTitle) {
-      els.brandTitle.textContent = brand;
-    }
-    const hostLabel = (window.location && window.location.host) ? window.location.host : 'Web Agent Hub';
-    document.title = `${brand} · ${hostLabel}`;
-    if (state.member && els.memberBadge) {
-      const { displayName, memberId, role } = state.member;
-      const roleName = nav(role === 'owner' ? 'owner' : role === 'kid' ? 'kid' : 'member');
-      const name = displayName || memberId;
-      els.memberBadge.textContent = name ? `${name} · ${roleName}` : roleName;
-    }
-  }
-
   function applyTheme(theme, persist = false) {
     const valid = ['tech', 'business', 'playful'].includes(theme) ? theme : 'business';
     state.theme = valid;
@@ -2126,7 +2115,7 @@
     try {
       localStorage.setItem('hub_last_theme_v1', valid);
     } catch {}
-    renderThemeCopy();
+    branding.renderMemberBadge(state.member);
     if (state.member && !state.streamingTurnId) {
       renderMessages();
     }
@@ -3144,7 +3133,7 @@
     name.textContent = (cfg.displayName && String(cfg.displayName).trim()) || host.displayName || pid;
     const leadBadge = document.createElement('span');
     leadBadge.className = 'room-lead-pill room-card-lead-badge hidden';
-    leadBadge.textContent = '群主';
+    branding.setDisplayRole(leadBadge, 'lead');
     const sameHostBadge = document.createElement('span');
     sameHostBadge.className = 'room-same-host-pill hidden';
     sameHostBadge.textContent = '同机';
@@ -3383,7 +3372,8 @@
       ...otherOnline,
       ...otherOffline,
       ...(leadOpt ? [leadOpt] : []),
-    ].filter((opt) => !query || opt.label.toLowerCase().includes(query) || opt.token.toLowerCase().includes(query) || (opt.isLead && '群主lead'.includes(query)));
+    ].filter((opt) => !query || opt.label.toLowerCase().includes(query) || opt.token.toLowerCase().includes(query)
+      || (opt.isLead && `${branding.displayRole('lead')} 群主 lead`.toLowerCase().includes(query)));
     if (options.length === 0) { hideMentionPopover(); return; }
     els.mentionPopover.textContent = '';
     for (let i = 0; i < options.length; i += 1) {
@@ -3400,7 +3390,7 @@
       if (opt.isLead) {
         const leadBadge = document.createElement('span');
         leadBadge.className = 'msg-sender-badge mention-lead-badge';
-        leadBadge.textContent = '群主';
+        branding.setDisplayRole(leadBadge, 'lead');
         btn.appendChild(leadBadge);
       }
       const sub = document.createElement('span');
@@ -3534,6 +3524,8 @@
     const hosts = state.hosts;
     const onlineHosts = hosts.filter((h) => h.online);
     renderCopilotQuota();
+    const activeSession = getActiveSession();
+    branding.renderActiveRole(state.gameRoom?.active ? null : activeSession);
     if (state.gameRoom && state.gameRoom.active) {
       if (els.hostUpdateBanner) els.hostUpdateBanner.classList.add('hidden');
       if (els.roomSubviewTabs) els.roomSubviewTabs.classList.add('hidden');
@@ -3543,7 +3535,6 @@
       renderSessions();
       return;
     }
-    const activeSession = getActiveSession();
     if (isRoomSession(activeSession)) {
       const participants = Array.isArray(activeSession.participants) ? activeSession.participants : [];
       const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
@@ -3552,8 +3543,8 @@
       const leadInfo = leadId ? getHostInfo(leadId) : null;
       const leadOffline = Boolean(leadId && !(leadInfo && leadInfo.online));
       els.hostStatusDot.className = `status-dot ${(onlineCount > 0 && !leadOffline) ? 'online' : 'offline'}`;
-      const leadText = leadId ? ` · 群主: ${(leadInfo && leadInfo.displayName) || leadId}${leadOffline ? ' (离线)' : ''}` : '';
-      els.hostStatusText.textContent = `Group Chat · ${onlineCount}/${participants.length} 在线${leadText}`;
+      branding.renderRoomStatus(`Group Chat · ${onlineCount}/${participants.length} 在线`,
+        leadId ? `${leadInfo?.displayName || leadId}${leadOffline ? ' (离线)' : ''}` : '');
       renderRoomContextBanner(activeSession);
       renderRoomBatchBanner(activeSession);
       if (els.roomRenameBtn) {
@@ -5423,7 +5414,7 @@
     smEntryBtn.type = 'button';
     smEntryBtn.className = 'sm-entry-btn';
     if (isSuperMasterActive) smEntryBtn.setAttribute('aria-current', 'true');
-    smEntryBtn.title = nav('openMaster');
+    smEntryBtn.title = nav('openMaster', branding.displayRole('chief'));
 
     const smIcon = createActionSvg('compass', 15);
     smIcon.setAttribute('stroke-width', '1.9');
@@ -5432,7 +5423,7 @@
 
     const smLabel = document.createElement('span');
     smLabel.className = 'sm-entry-label';
-    smLabel.textContent = nav('superMaster');
+    branding.setDisplayRole(smLabel, 'chief');
     smEntryBtn.appendChild(smLabel);
 
     if (smHighestStatus && smHighestStatus.state !== 'idle') {
@@ -5664,7 +5655,7 @@
           isBusy: busyCount > 0,
           busyCount,
           leadOffline,
-          leadOfflineLabel: nav('leadOfflineName', leadHostInfo?.displayName || leadHostId),
+          leadOfflineLabel: nav('leadOfflineName', branding.displayRole('lead'), leadHostInfo?.displayName || leadHostId),
         }),
       };
     });
@@ -5718,7 +5709,7 @@
         const participants = Array.isArray(room.participants) ? room.participants : [];
         const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
         const relTime = formatRelativeTime(room.updatedAt || room.createdAt);
-        const leadNote = leadOffline ? nav('leadOfflineName', leadHostInfo?.displayName || leadHostId) : '';
+        const leadNote = leadOffline ? nav('leadOfflineName', branding.displayRole('lead'), leadHostInfo?.displayName || leadHostId) : '';
         row.title = [t.textContent, status.label, nav('participantsOnline', onlineCount, participants.length),
           leadNote !== status.label && leadNote, relTime].filter(Boolean).join(' · ');
 
@@ -11819,7 +11810,7 @@
       if (activeRoomForOrder && activeRoomForOrder.leadHostId && pid === activeRoomForOrder.leadHostId) {
         const leadBadge = document.createElement('span');
         leadBadge.className = 'msg-lead-badge';
-        leadBadge.textContent = '群主';
+        branding.setDisplayRole(leadBadge, 'lead');
         sRow.appendChild(leadBadge);
       }
       if (rs.sameHostShared || (pMeta && pMeta.sameHostShared)) {
@@ -12164,7 +12155,7 @@
         if (!isUser && activeRoom.leadHostId && m.senderId === activeRoom.leadHostId) {
           const leadBadge = document.createElement('span');
           leadBadge.className = 'msg-lead-badge';
-          leadBadge.textContent = '群主';
+          branding.setDisplayRole(leadBadge, 'lead');
           sRow.appendChild(leadBadge);
         }
         if (!isUser && m.senderId) {
@@ -14694,7 +14685,7 @@
       return { state: 'attention', label: nav(['approval', 'question', 'error'].includes(bgAtt.kind) ? bgAtt.kind : 'attention') };
     }
     if (leadOffline) {
-      return { state: 'attention', label: leadOfflineLabel || nav('leadOffline') };
+      return { state: 'attention', label: leadOfflineLabel || nav('leadOffline', branding.displayRole('lead')) };
     }
 
     // 2. Active (running / streaming)
@@ -16269,6 +16260,7 @@
         }
       }
       els.chatTitle.textContent = data.session.title || '新对话';
+      branding.renderActiveRole(data.session);
       if (data.session.hostId && data.session.hostId !== state.selectedHostId) {
         state.selectedHostId = data.session.hostId;
         state.selectedModel = '';
@@ -16620,6 +16612,7 @@
     if (me.authConfig) {
       state.authConfig = me.authConfig;
     }
+    branding.apply(me.branding);
     if (me.systemDefaults) applyDefaultExecutionMode(me.systemDefaults.executionMode);
     if (inviteParam) {
       await initInviteFlow(inviteParam);
@@ -16647,7 +16640,6 @@
     state.member = me.member;
     state.authMethod = me.authMethod || 'cookie';
     loadMemberTheme(me.member);
-    renderThemeCopy();
     if (qrLoginParam) {
       await initQrApproveFlow(qrLoginParam, me.member);
       return;
@@ -17993,7 +17985,7 @@
           const chip = document.createElement('span');
           chip.className = 'wo-node-chip';
           const nameSpan = document.createElement('span');
-          nameSpan.textContent = `执行人：${node.displayName || hid}`;
+          branding.setDisplayRole(nameSpan, 'builder', `: ${node.displayName || hid}`);
           chip.appendChild(nameSpan);
           nodeChips.appendChild(chip);
         }
@@ -18140,12 +18132,13 @@
 
     const grid = document.createElement('div');
     grid.className = 'wo-snapshot-grid';
-    const addSnapItem = (label, val) => {
+    const addSnapItem = (label, val, role) => {
       const item = document.createElement('div');
       item.className = 'wo-snapshot-item';
       const l = document.createElement('span');
       l.className = 'wo-snapshot-label';
-      l.textContent = label;
+      if (role) branding.setDisplayRole(l, role);
+      else l.textContent = label;
       const v = document.createElement('span');
       v.className = 'wo-snapshot-val';
       v.textContent = val;
@@ -18154,7 +18147,10 @@
       grid.appendChild(item);
     };
     if (isSingleTarget && singleNode) {
-      addSnapItem('执行人', singleNode.displayName || singleHid);
+      addSnapItem('', singleNode.displayName || singleHid, 'builder');
+    }
+    if (wo.verifierHostId || wo.verifierHostName) {
+      addSnapItem('', wo.verifierHostName || wo.verifierHostId, 'reviewer');
     }
     addSnapItem('执行模式（已冻结）', formatExecutionModeLabel(snap.executionMode) || '允许修改');
     if (snap.projectRepo && snap.projectRepo.repo) {

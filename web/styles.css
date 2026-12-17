@@ -1401,6 +1401,76 @@ html, body {
   color: var(--text-muted);
 }
 
+.branding-fields,
+.branding-preview {
+  display: grid;
+  gap: 8px;
+}
+
+.branding-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.branding-fields label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.branding-fields label:has([name="brand.subtitle"]) {
+  grid-column: 1 / -1;
+}
+
+.branding-fields input {
+  min-width: 0;
+  font-size: 16px;
+}
+
+#branding-settings fieldset {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.branding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.branding-actions button {
+  min-height: 36px;
+}
+
+.branding-preview {
+  padding: 10px 0;
+  border-block: 1px solid var(--border);
+}
+
+.branding-preview ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.branding-preview,
+.branding-status,
+#login-brand-title,
+#login-brand-subtitle {
+  overflow-wrap: anywhere;
+}
+
+.branding-status:not(:empty) {
+  margin-top: 8px;
+}
+
 .settings-theme-select {
   width: 100%;
   max-width: 320px;
@@ -2330,13 +2400,21 @@ body.is-resizing-sidebar {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-weight: 700;
   font-size: 15px;
+}
+
+#brand-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .brand-dot {
   width: 10px;
   height: 10px;
+  flex: none;
   border-radius: 50%;
   background: var(--accent);
 }
@@ -6327,6 +6405,15 @@ button.queue-item-quote:hover {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.chat-role-badge {
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .title-edit-btn {

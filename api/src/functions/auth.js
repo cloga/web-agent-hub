@@ -17,6 +17,7 @@ const {
 } = require('../lib/auth');
 const { ROLES, resolveDefaultExecutionMode, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { loadBootstrapBranding } = require('../lib/branding');
 const { getPresetToolkits } = require('../lib/groupChat');
 const {
   deriveWebAuthnContext,
@@ -111,15 +112,16 @@ async function handleLogout(request) {
   };
 }
 
-async function handleMe(request) {
+async function handleMe(request, context) {
   const authConfig = getAuthConfig();
   const systemDefaults = { executionMode: resolveDefaultExecutionMode() };
   const { member, authMethod } = authenticateMemberWithMethod(request);
+  const branding = await loadBootstrapBranding(getStore, Boolean(member), context);
   if (!member) {
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
-      jsonBody: { authenticated: false, member: null, authMethod: null, authConfig, systemDefaults },
+      jsonBody: { authenticated: false, member: null, authMethod: null, authConfig, systemDefaults, branding },
     };
   }
   return {
@@ -131,6 +133,7 @@ async function handleMe(request) {
       member: toPublicMember(member),
       authConfig,
       systemDefaults,
+      branding,
     },
   };
 }

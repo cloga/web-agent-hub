@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#F6F7F9" id="meta-theme-color" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <title>Web Agent Hub</title>
+    <title>Manifest</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/live-stream-timeline.css" />
@@ -72,7 +72,8 @@
             </div>
           </div>
         </div>
-        <h1>家庭 AI 助手</h1>
+        <h1 id="login-brand-title">妄想成真</h1>
+        <p id="login-brand-subtitle" class="login-subtitle">画饼输入，现实输出</p>
 
         <div id="invite-panel" class="auth-stack hidden">
           <p id="invite-subtitle" class="login-subtitle">正在核验邀请二维码…</p>
@@ -268,7 +269,7 @@
         <div class="sidebar-header">
           <div class="sidebar-brand">
             <span class="brand-dot" aria-hidden="true"></span>
-            <span id="brand-title">Agent Hub</span>
+            <span id="brand-title">妄想成真</span>
           </div>
           <div class="sidebar-header-actions">
             <button
@@ -347,6 +348,7 @@
             <div class="topbar-title-wrap">
               <div class="chat-title-row">
                 <h2 id="chat-title" class="chat-title">新对话</h2>
+                <span id="chat-role-badge" class="chat-role-badge hidden"></span>
                 <span id="embed-repo-badge" class="embed-repo-badge embed-only"></span>
                 <button id="room-rename-btn" type="button" class="title-edit-btn hidden" title="重命名 Group Chat" aria-label="重命名 Group Chat">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -768,6 +770,26 @@
               <option value="playful">童趣（暖色亲子风）</option>
             </select>
           </div>
+          <section id="branding-settings" class="modal-section hidden" aria-labelledby="branding-settings-title">
+            <h4 id="branding-settings-title" data-branding-copy="brandingSettings">品牌与角色命名</h4>
+            <p class="settings-hint" data-branding-copy="brandingHint"></p>
+            <form>
+              <fieldset aria-labelledby="branding-settings-title">
+                <div class="branding-fields"></div>
+                <div class="branding-actions">
+                  <button type="submit" class="btn-primary" data-branding-copy="brandingSave">保存</button>
+                  <button type="button" class="btn-secondary" data-branding-copy="brandingReset" data-branding-reset>恢复默认</button>
+                </div>
+              </fieldset>
+              <div class="branding-preview" aria-labelledby="branding-preview-title">
+                <span id="branding-preview-title" class="field-label" data-branding-copy="brandingPreview">预览</span>
+                <strong></strong>
+                <p class="settings-hint"></p>
+                <ul></ul>
+              </div>
+              <p class="settings-hint branding-status" role="status"></p>
+            </form>
+          </section>
         </div>
 
         <div id="tab-panel-agents" class="tab-panel hidden">
@@ -1028,7 +1050,7 @@
             <div class="room-member-title-group">
               <span id="room-member-status-dot" class="status-dot offline"></span>
               <h3 id="room-member-modal-title">配置成员</h3>
-              <span id="room-member-lead-badge" class="room-lead-pill hidden">群主</span>
+              <span id="room-member-lead-badge" class="room-lead-pill hidden" data-hub-role="lead">项目经理</span>
             </div>
           </div>
           <button id="room-member-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
@@ -1269,7 +1291,7 @@
       <div class="modal-card modal-card-sm-policy">
         <div class="modal-header room-sheet-header">
           <div class="mcp-modal-title-wrap">
-            <h3 id="sm-policy-modal-title">Super Master 配置</h3>
+            <h3 id="sm-policy-modal-title">幕僚长配置</h3>
             <span class="mcp-host-badge">承载宿主 · 模型 · 行为策略 · 能力包 · 护栏</span>
           </div>
           <div class="mcp-modal-header-actions">
@@ -1415,6 +1437,7 @@
     <script src="/tool-telemetry.js" defer></script>
     <script src="/super-master-source-failure.js" defer></script>
     <script src="/i18n.js" defer></script>
+    <script src="/branding.js" defer></script>
     <script src="/live-stream-timeline.js" defer></script>
     <script src="/projects.js" defer></script>
     <script src="/direct-history.js" defer></script>

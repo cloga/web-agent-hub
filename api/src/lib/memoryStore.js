@@ -29,6 +29,17 @@ const {
 
 class MemoryStore {
   #messageToolTelemetry = new WeakMap();
+  #brandingSettings = null;
+
+  async getBrandingSettings() {
+    return structuredClone(this.#brandingSettings);
+  }
+
+  async saveBrandingSettings(expectedEtag, value) {
+    if (this.#brandingSettings?.etag !== expectedEtag) return false;
+    this.#brandingSettings = { etag: (expectedEtag || 0) + 1, value: structuredClone(value) };
+    return true;
+  }
 
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
