@@ -709,8 +709,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
   if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
-  const reason = !automatic ? 'manual' : needsCheckpoint ? 'native_checkpoint_recovery'
-    : nativeContext ? 'hub_safety_ceiling' : 'legacy_pressure';
+  const reason = !automatic ? 'manual' : needsCheckpoint ? 'native_checkpoint_recovery' : 'legacy_pressure';
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
     if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
     const unsettledTurns = Object.values(latest.queueActiveTurns || {}).some((turn) => background || !turn?.cancelRequestedAt);
@@ -743,7 +742,6 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
   const action = {
     manual: '已手动原地压缩上下文',
     native_checkpoint_recovery: '已原地重建原生上下文检查点',
-    hub_safety_ceiling: '已达 Hub 上下文安全上限，原地重建检查点',
     legacy_pressure: '已按传统上下文压力阈值原地压缩',
   }[reason];
   const notice = `${action} · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;

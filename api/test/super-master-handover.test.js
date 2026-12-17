@@ -752,22 +752,31 @@ test('Stop after the failover commit fences both polling and realtime delivery o
   if (result instanceof Error) throw result;
 });
 
-test('native context passes the old pressure boundary, preserves the transcript, and manual compaction still rotates', async (t) => {
-  const { store, submit, reply, compact, sent } = await fixture(t);
+test('native context exceeds 1,000 messages and 2 MiB without rotating until manual compaction', async (t) => {
+  const { store, submit, reply, compact, sent, headers } = await fixture(t);
   const initial = await submit('Start the runner');
   await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', {
     nativeContext: true, externalSessionId: 'native-session',
   });
+  const content = 'x'.repeat(2100);
+  for (let i = 0; i < 1001; i++) {
+    await store.appendMessage('sm', msg(`history-${i}`, 'assistant', content));
+  }
   const attachment = { name: 'evidence.txt', url: 'https://example.test/evidence.txt' };
   await store.appendMessage('sm', {
     messageId: 'unanswered', role: 'user', turnId: 'unanswered-turn',
     content: 'Keep this unanswered message', attachments: [attachment],
   });
-  for (let i = 0; i < 42; i++) {
-    await store.appendMessage('sm', msg(`history-${i}`, 'assistant', 'x'.repeat(2048)));
-  }
-  const next = await submit('Continue');
+  const before = await store.getSession('sm');
+  assert.ok(before.contextMessages > 1000);
+  assert.ok(before.contextBytes > 2 * 1024 * 1024);
+  // A quoted send stays in this phase rather than triggering the independent phase rollover.
+  const submitInPhase = (prompt) => handleSubmitTurn(req({ prompt, replyToMessageId: 'unanswered' }, headers, { sessionId: 'sm' }));
+  const next = await submitInPhase('Continue');
+  assert.equal(next.status, 202);
+  assert.equal(next.jsonBody.session.sessionId, 'sm');
   assert.equal((await store.getSession('sm')).runnerEpoch, 1);
+  assert.ok(!(await store.listMessages('sm')).some((message) => message.compactMeta));
   assert.equal(sent.filter((event) => event.type === 'turn.start').length, 2);
   assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.nativeContextSessionId, 'native-session');
   await reply(next.jsonBody.turnId, 'a', 'Continued', 'sm', {
@@ -781,7 +790,7 @@ test('native context passes the old pressure boundary, preserves the transcript,
   assert.equal(compacted.jsonBody.message.content, compacted.jsonBody.notice);
   assert.deepEqual((await store.getMessage('sm', 'unanswered')).attachments, [attachment]);
   assert.match(JSON.stringify(compacted.jsonBody.session.compactCheckpoint), /Keep this unanswered message/);
-  await submit('Resume after manual compaction');
+  await submitInPhase('Resume after manual compaction');
   const prompt = sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt;
   assert.match(prompt, /mode="warm_start" transition_kind="same_host_checkpoint" reason="manual"/);
   assert.match(prompt, /Warm-start context · Same-host in-place checkpoint rebuild/);
@@ -2703,11 +2712,10 @@ test('native context proof survives a zero-effect pre-start rejection but fails 
   assert.equal(rejected.nativeContextNeedsCheckpoint, true);
 });
 
-test('native context retains a separate hub safety ceiling', () => {
+test('native context bypasses both Hub pressure thresholds', () => {
   const native = { nativeContext: true };
-  assert.equal(contextPressure({ contextMessages: 999, contextBytes: 2 * 1024 * 1024 - 1 }, [], native), false);
-  assert.equal(contextPressure({ contextMessages: 1000 }, [], native), true);
-  assert.equal(contextPressure({ contextBytes: 2 * 1024 * 1024 }, [], native), true);
+  assert.equal(contextPressure({ contextMessages: 1001 }, [], native), false);
+  assert.equal(contextPressure({ contextBytes: 2 * 1024 * 1024 + 1 }, [], native), false);
 });
 
 test('manual compaction retains the same session, preferences, history and work-order room', async (t) => {
@@ -3117,7 +3125,7 @@ test('rollover endpoint rejects anonymous, non-Super-Master, verifier and non-ow
   assert.equal((await rollover()).status, 403);
 });
 
-test('40 new conversation messages and 80KB text pressure compact only once per idle boundary', async (t) => {
+test('40 new conversation messages and 80 KiB of text compact legacy context once per idle boundary', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   for (let i = 0; i < 40; i++) await store.appendMessage('sm', msg(`pressure${i}`, i % 2 ? 'assistant' : 'user', 'x', `p${i >> 1}`));
   const turn = await submit('Boundary');
