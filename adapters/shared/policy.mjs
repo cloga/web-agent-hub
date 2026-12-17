@@ -51,13 +51,13 @@ export const GITHUB_MCP_READ_TOOLS = Object.freeze([
   'actions_get', 'actions_list', 'get_job_logs',
 ]);
 const GITHUB_MCP_READ_TOOL_SET = new Set(GITHUB_MCP_READ_TOOLS);
-const ADO_MCP_PREFIX_RE = /^(?:(?:ado|azure-devops)[-_.]|mcp__(?:ado|azure-devops)__)/;
+const ADO_MCP_PREFIX_RE = /^(?:(?:(?:ado|azure-devops)[-_.]|mcp__(?:ado|azure-devops)__)(?:mcp_ado_)?|mcp_ado_)/;
 const ADO_MCP_READ_TOOLS = new Set([
   'repo_repository', 'repo_get_repo_by_name_or_id',
   'repo_pull_request', 'repo_get_pull_request_by_id', 'repo_list_pull_request_policy_evaluations',
-  'repo_list_pull_request_iterations', 'repo_list_pull_request_iteration_changes',
+  'repo_list_pull_request_iterations', 'repo_list_pull_request_iteration_changes', 'repo_get_pull_request_changes',
   'repo_file', 'repo_get_file_content', 'repo_list_directory',
-  'pipelines_build', 'pipelines_list_builds', 'pipelines_get_build_status',
+  'pipelines_build', 'pipelines_list_builds', 'pipelines_get_builds', 'pipelines_get_build_status',
   'pipelines_run', 'pipelines_get_run',
 ]);
 const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|[-_.:/])/i;
