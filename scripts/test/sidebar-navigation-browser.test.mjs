@@ -218,14 +218,36 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block' });
     page.setDefaultTimeout(8000);
     const errors = [];
-    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    const hostError = (url) => new URL(url, site.url).pathname === '/api/projects/proj_platform/hosts';
+    const expectedErrors = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error' && !(hostError(message.location().url) && message.text().includes('503'))) {
+        errors.push(message.text());
+      }
+    });
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}`));
-    page.on('response', (response) => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
-    let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'], projectId: 'proj_platform' };
-    let session;
+    page.on('response', (response) => {
+      if (response.status() === 503 && hostError(response.url())) expectedErrors.push(503);
+      else if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`);
+    });
+    let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
+      projectId: 'proj_platform', defaultHostId: 'retired-host' };
+    let session, created, failHostRefresh = false;
     let bindings = 0, scopedReads = 0, decisions = 0;
     const items = [];
+    const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
+    const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
+      workspaceTree: [{ workspaceId: 'repo', path: '/repo', git }] };
+    const hosts = [
+      { hostId: 'host-1', displayName: 'A different Git server', online: true, managed: true,
+        workspaceTree: [{ workspaceId: 'other', path: '/other', git: { ...git, remoteHost: 'git.example.com' } }] },
+      matchingHost,
+      { hostId: 'host-2', displayName: 'Offline registered host', online: false, managed: true,
+        workspaceTree: [{ workspaceId: 'ado', path: '/ado',
+          git: { repo: 'dev.azure.com/acme/my%20project/hub', remoteHost: 'ssh.dev.azure.com', pushHealth: 'warning' } }] },
+      { hostId: 'stale-guest', online: false, managed: false },
+    ];
     const order = { title: '<img src=x> approval', workOrderId: 'o', roomId: 'chief',
       bucket: 'needs_decision', status: 'blocked', decisionAbandonEligible: true };
     const capture = async (state) => {
@@ -236,8 +258,15 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await page.route('**/api/**', (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
       const method = route.request().method();
-      const json = (body) => route.fulfill({ json: body });
-      if (pathname === '/api/projects') return json({ projects: [project] });
+      const json = (body, status = 200) => route.fulfill({ json: body, status });
+      if (pathname === '/api/hosts') return json({ hosts });
+      if (pathname === '/api/projects') {
+        if (method === 'POST') {
+          created = { ...route.request().postDataJSON(), projectId: 'proj_created' };
+          return json({ project: created }, 201);
+        }
+        return json({ projects: [project, ...(created ? [created] : [])] });
+      }
       if (pathname === '/api/projects/proj_platform') {
         assert.equal(method, 'PATCH', 'click does not load an overview');
         project = { ...project, ...route.request().postDataJSON() };
@@ -265,7 +294,9 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         return json({ workOrder: order });
       }
       if (pathname === '/api/projects/proj_platform/hosts') {
-        return json({ matchingHosts: [{ hostId: 'host-0', displayName: 'Matching fixture host', online: true, executionHealthy: true }] });
+        if (failHostRefresh) return json({ error: 'Fixture host refresh failed' }, 503);
+        return json({ matchingHosts: [{ hostId: 'host-0', displayName: matchingHost.displayName, online: true,
+          executionHealthy: true, pushHealth: 'ok', canCreatePr: true, memoryPct: 47 }] });
       }
       if (pathname.startsWith('/api/memory') && searchParams.get('projectId') === project.projectId) {
         if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItems: 20, activeCount: items.filter((item) => item.active !== false).length,
@@ -294,16 +325,54 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     if (touch) await page.locator('#menu-btn').tap();
     const section = page.locator('.project-section');
     await section.locator('summary').click();
-    await section.getByRole('button', { name: /Platform.*acme\/platform/ }).click();
+    const platform = section.getByRole('button', { name: /Platform.*acme\/platform/ });
+    await platform.waitFor();
+    const dialog = page.locator('.project-dialog[open]');
+    const inBounds = () => dialog.evaluate((el) => {
+      const editor = el.querySelector('.project-editor-content');
+      return el.scrollWidth <= el.clientWidth + 1 && (!editor || editor.scrollWidth <= editor.clientWidth + 1)
+        && el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
+    });
+    const preferred = dialog.getByRole('combobox', { name: /首选宿主机|Preferred host/ });
+    const matches = preferred.locator('optgroup').first();
+    const english = !touch;
+    if (english) await page.locator('#sidebar-language-btn').click();
+    await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, width === 360 ? 'tech' : 'business');
+    const create = section.getByRole('button', { name: english ? 'New project' : '新建项目' });
+    await create.click();
+    const repo = dialog.getByRole('textbox', { name: /主仓库|Primary repository/ });
+    await preferred.locator('option[value="host-0"]').waitFor({ state: 'attached' });
+    assert.equal(await preferred.locator('option').first().textContent(), english ? 'Automatic (no preference)' : '自动选择（不指定）');
+    assert.equal(await preferred.inputValue(), '');
+    assert.equal(await preferred.locator('option[value="stale-guest"]').count(), 0);
+    await dialog.getByRole('textbox', { name: /^(名称|Name)$/ }).fill('New project fixture');
+    await repo.fill('https://github.com/Acme/Platform.git');
+    assert.equal(await matches.getAttribute('label'), english ? 'Matching hosts' : '匹配的宿主机');
+    assert.deepEqual(await matches.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['host-0']);
+    await preferred.selectOption('host-0');
+    await repo.fill('acme/unknown');
+    await dialog.getByText(/No host reports a workspace|没有宿主机上报此仓库/).waitFor();
+    assert.equal(await preferred.inputValue(), 'host-0');
+    await repo.fill('https://dev.azure.com/Acme/My%20Project/_git/Hub');
+    assert.deepEqual(await matches.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['host-2']);
+    assert.match(await matches.textContent(), /Offline|离线/);
+    await repo.fill('https://github.com/Acme/Platform.git');
+    await repo.press('Tab');
+    assert.ok(await preferred.evaluate((el) => el === document.activeElement && getComputedStyle(el).outlineWidth === '2px'));
+    assert.ok(await inBounds());
+    await capture('create');
+    await dialog.getByRole('button', { name: english ? 'Save' : '保存', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(created.defaultHostId, 'host-0');
+    assert.equal(created.slug, 'new-project-fixture');
+    if (english) await page.locator('#sidebar-language-btn').click();
+    await platform.click();
     await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_coord');
     assert.equal(bindings, 1);
     assert.equal(await page.locator('.project-dialog[open]').count(), 0);
     assert.equal(await section.locator('[aria-current=true]').count(), 1);
     await page.locator('#project-inbox-badge').getByText('1', { exact: true }).waitFor();
     await capture('chat');
-    const dialog = page.locator('.project-dialog[open]');
-    const inBounds = () => dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1
-      && el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1);
     await page.getByRole('button', { name: '项目决策收件箱' }).click();
     await dialog.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();
     await dialog.getByRole('tab', { name: /自动推进中/ }).waitFor();
@@ -342,15 +411,46 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.getByText('Docs convention', { exact: false }).waitFor({ state: 'hidden' });
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
     await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
-    await dialog.getByText('Matching fixture host', { exact: false }).waitFor();
+    const card = dialog.getByRole('listitem').filter({ hasText: 'Matching fixture host' });
+    await card.getByText('内存 47%', { exact: true }).waitFor();
     assert.equal(await dialog.evaluate((el) => el.matches(':modal')), false);
+    assert.equal(await preferred.inputValue(), 'retired-host');
+    assert.match(await preferred.locator('option:checked').textContent(), /不在当前宿主机列表中/);
     await dialog.locator('[name=name]').fill('Platform edited');
-    assert.equal(await dialog.locator('[name=primaryRepo]').evaluate((el) => getComputedStyle(el).fontSize), '16px');
+    assert.equal(await repo.evaluate((el) => getComputedStyle(el).fontSize), touch ? '16px' : '14px');
+    assert.ok(await repo.evaluate((el) => el.readOnly));
     assert.ok(await inBounds());
     await capture('settings');
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    const save = dialog.getByRole('button', { name: '保存', exact: true });
+    const remove = dialog.getByRole('button', { name: '删除项目', exact: true });
+    assert.ok(await remove.evaluate((el) => {
+      const scroll = el.closest('form').querySelector('.project-editor-content');
+      const header = el.closest('dialog').querySelector('header');
+      scroll.scrollTop = scroll.scrollHeight;
+      const save = el.parentElement.querySelector('[type=submit]').getBoundingClientRect();
+      return header.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top + 1
+        && scroll.getBoundingClientRect().bottom <= save.top && el.getBoundingClientRect().right < save.left;
+    }), 'header and separated actions remain visible outside the scrolled form');
+    await save.click();
     await dialog.waitFor({ state: 'hidden' });
+    assert.equal(project.defaultHostId, 'retired-host');
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await card.getByRole('button', { name: '设为首选' }).click();
+    assert.equal(await preferred.inputValue(), 'host-0');
+    if (width === 360) {
+      failHostRefresh = true;
+      await dialog.getByRole('button', { name: '刷新', exact: true }).click();
+      await dialog.getByRole('status').getByText(/Fixture host refresh failed/).waitFor();
+      assert.equal(await preferred.inputValue(), 'host-0');
+      failHostRefresh = false;
+      await dialog.getByRole('button', { name: '刷新', exact: true }).click();
+      await dialog.getByText(/Fixture host refresh failed/).waitFor({ state: 'hidden' });
+    }
+    await save.click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(project.defaultHostId, 'host-0');
     assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 's_coord');
+    assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
   });
