@@ -6,7 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
-const { sendToGroup } = require('../lib/webPubSub');
+const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { opaqueMachineGroupId } = require('../lib/hostCapacity');
 const {
   isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
@@ -419,9 +419,12 @@ async function probeGithubSiblings(store, record, member) {
   const siblings = (await githubHosts(store, member)).map(({ view }) => view).filter((host) =>
     host.online && host.machineGroupId === record.machineGroupId && host.hostId !== record.hostId);
   const expiresAt = new Date(Date.now() + 30000).toISOString();
-  const outcomes = await Promise.allSettled(siblings.map(({ hostId }) => dispatch({ hostId }, EVENT_TYPES.GITHUB_AUTH_PROBE,
-    { profileId: record.profileId, expiresAt }, AbortSignal.timeout(8000))));
-  return outcomes.every((result) => result.status === 'fulfilled' && result.value);
+  const outcomes = await Promise.allSettled(siblings.map(({ hostId }) => sendToUser({
+    userId: hostGroup(hostId),
+    signal: AbortSignal.timeout(8000),
+    message: buildEnvelope(EVENT_TYPES.GITHUB_AUTH_PROBE, { hostId, profileId: record.profileId, expiresAt }, { hostId }),
+  })));
+  return outcomes.every((result) => result.status === 'fulfilled' && result.value.sent === true);
 }
 async function handleUpdateGithubOperation(request) {
   const host = await authenticatedHost(request);

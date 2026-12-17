@@ -1128,6 +1128,9 @@ test('machine/profile mutex fences cross-instance operations and probes only onl
   assert.deepEqual(messages.slice(1).map(({ body }) => [body.type, body.hostId]).sort(), [
     ['github.auth_probe', 'pc'], ['github.auth_probe', 'sibling'],
   ]);
+  for (const { body, url } of messages.slice(1)) {
+    assert.ok(new URL(url).pathname.endsWith(`/users/${encodeURIComponent(`host:${body.hostId}`)}/:send`));
+  }
   assert.equal((await memory.getHost('pc')).githubAuth.profiles[0].status, 'auth_required');
   const logout = await handlers.handleGithubAction(request({ profileId: 'work', action: 'logout' }, 'owner', machine));
   assert.equal(logout.status, 202);
