@@ -81,6 +81,54 @@ function makeDispatchRecorder(store, sent = []) {
   };
 }
 
+test('low-risk terminal wakes prefer an authorized live reroute, then a live fallback, then the session default', async (t) => {
+  for (const expectedHost of ['preferred', 'fallback', 'host_sm_live']) await t.test(expectedHost, async (t) => {
+    const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+    const nowMs = Date.now();
+    await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'static' });
+    for (const hostId of ['fallback', 'unhealthy', 'offline', 'denied', 'preferred']) {
+      await store.upsertHost({ hostId, adapterType: 'copilot-cli', modelsSource: 'live',
+        health: hostId === 'unhealthy' ? 'unhealthy' : 'healthy',
+        models: [hostId === 'fallback' ? 'vendor/other' : `vendor/${AUTO_WAKE_LOW_RISK_MODEL}`] });
+    }
+    const listHosts = store.listHosts.bind(store);
+    t.mock.method(store, 'listHosts', async () => (await listHosts()).map((host) => host.hostId === 'offline'
+      ? { ...host, lastSeenAt: new Date(nowMs - 600_000).toISOString() } : host));
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'terminal' }, wakeOnTerminal: true, nextGoal: 'Reconcile delivery',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+    const sent = [];
+    await flushCoalescedFollowupBatches({
+      store, orders: [await read()], nowMs, immediateBacklog: true,
+      authorizeRunner: async ({ hostId }) => hostId === sm.hostId
+        || (hostId === 'preferred' && expectedHost === 'preferred')
+        || (hostId === 'fallback' && expectedHost !== sm.hostId)
+        || ['unhealthy', 'offline'].includes(hostId),
+      buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+      dispatch: makeDispatchRecorder(store, sent),
+    });
+    assert.equal(sent.length, 1);
+    const [{ hostId, envelope }] = sent;
+    assert.equal(hostId, expectedHost);
+    const hook = (await read()).followupHook;
+    assert.equal(hook.status, FOLLOWUP_STATUSES.ENQUEUED);
+    assert.equal(hook.wakeAttempts, 1);
+    if (hostId === sm.hostId) {
+      assert.equal(envelope.sessionId, sm.sessionId);
+      assert.equal(Object.hasOwn(envelope.payload, 'model'), false);
+      assert.equal(hook.modelRouting.code, 'OK_SESSION_DEFAULT_FALLBACK');
+      assert.equal(hook.modelRouting.fallbackToSessionDefault, true);
+    } else {
+      assert.equal(envelope.payload.model, hostId === 'preferred' ? `vendor/${AUTO_WAKE_LOW_RISK_MODEL}` : 'vendor/other');
+      assert.equal(envelope.payload.scopedFollowupRunner, true);
+      assert.equal((await store.getSession(envelope.sessionId)).parentSuperMasterSessionId, sm.sessionId);
+    }
+    assert.equal((await store.getSession(sm.sessionId)).preferredModel, 'claude-sonnet-4.5');
+  });
+});
+
 test('high-risk coalesced wakes dispatch through the authorized live model host without changing the owner session', async () => {
   const { store, sm, orders } = await seedMultiOrderFixture(2);
   const nowMs = Date.now();
