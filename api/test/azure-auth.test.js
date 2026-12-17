@@ -290,6 +290,27 @@ test('Azure API config response uses sanitized metadata and config replacement r
   assert.equal((await store.getAzureConfig('owner')).bindings['example-org/repo'].profileId, 'work');
 });
 
+test('Azure DevOps bindings resolve from legacy workspace identity without a GitHub context', async () => {
+  const store = setup();
+  const key = 'dev.azure.com/team/o365%20core/flight%20review';
+  const legacy = 'https://team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight%20Review';
+  const binding = { profileId: 'work', subscriptionId: UUID };
+  await store.saveAzureConfig('owner', { bindings: { [legacy]: binding } });
+  assert.deepEqual(await store.getAzureConfig('owner'), { bindings: { [key]: binding } });
+  assert.throws(() => azure.sanitizeAzureConfig({ bindings: { [legacy]: binding, [key]: binding } }));
+  assert.throws(() => azure.sanitizeAzureConfig({ bindings: { 'dev.azure.com/team/%2e%2e/repo': binding } }));
+  await store.upsertHost({ hostId: 'pc', workspaceTree: [{
+    workspaceId: 'flight', path: '/flight', git: { repo: key, remoteHost: 'team.visualstudio.com' }, sessions: [],
+  }] });
+  await store.saveGithubConfig('owner', { bindings: { 'example-org/repo': { profileId: 'github-work' } } });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'pc', workspaceId: 'flight',
+    projectRepo: { repo: 'example-org/repo' } });
+  const { prepareHostEnvelope } = require('../src/lib/authRouting');
+  const { payload } = await prepareHostEnvelope(store, 'pc', { type: 'turn.start', sessionId: session.sessionId, payload: {} });
+  assert.deepEqual(payload.azureContext, binding);
+  assert.equal(payload.githubContext, undefined);
+});
+
 test('Azure direct sends and durable fallback share the same allowlisted task context', async () => {
   const store = setup();
   await store.saveAzureConfig('owner', { bindings: { 'example-org/repo': { profileId: 'work' } } });

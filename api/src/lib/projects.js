@@ -5,6 +5,7 @@ const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { hasSensitiveMemoryContent, sortSuperMasterMemory } = require('./superMasterMemory');
 const { isInternalWorkOrder } = require('./workOrderInbox');
+const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
 
 const PROJECT_ID = /^proj_[a-z0-9-]{1,64}$/;
 const RESOURCE_ID = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -44,13 +45,15 @@ function optionalResourceId(id, field) {
 function normalizeRepo(value) {
   if (value && typeof value === 'object') value = value.repo;
   if (typeof value !== 'string') return '';
+  const ado = parseAdoGitRepo(value);
+  if (ado) return ado.repo;
   const repo = value.trim().toLowerCase();
   return /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/.test(repo) && !/\/(?:\.|\.\.)$/.test(repo) ? repo : '';
 }
 
 function readRepo(value) {
   const repo = typeof value === 'string' && normalizeRepo(value);
-  if (!repo) invalid('Repositories must use owner/name.');
+  if (!repo) invalid('Use GitHub owner/name or an Azure DevOps Git repository address.');
   return repo;
 }
 
@@ -170,9 +173,11 @@ async function enableShareIfNotCoordinator(store, sessionId) {
 function matchingProjectWorkspaces(host, repo) {
   const slug = normalizeRepo(repo);
   if (!slug) return [];
+  const isAdo = slug.startsWith(`${ADO_HOST}/`);
   return (host?.workspaceTree || []).filter((workspace) => workspace?.workspaceId && typeof workspace.path === 'string'
     && workspace.path.trim() && normalizeRepo(workspace.git?.repo) === slug
-    && (!workspace.git?.remoteHost || workspace.git.remoteHost === 'github.com'));
+    && (!workspace.git?.remoteHost || (isAdo
+      ? isAdoGitHost(workspace.git.remoteHost) : workspace.git.remoteHost === 'github.com')));
 }
 
 function workspaceOrder(a, b) {

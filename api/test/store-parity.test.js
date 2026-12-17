@@ -38,6 +38,8 @@ const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMa
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
 const { captureTelemetryBaseline, loadTelemetryFlywheel, SNAPSHOT_COOLDOWN_MS } = require('../src/lib/telemetryFlywheel');
 const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
+const { applyProjectInput, projectWorkspace } = require('../src/lib/projects');
+const { matchWorkspaceForRepo } = require('../src/lib/groupChat');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -172,6 +174,48 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('Store Parity: Project CRUD and workspace readiness preserve distinct ADO and GitHub identities', async (t) => {
+  for (const { name, create } of STORE_FACTORIES) {
+    await t.test(name, async () => {
+      const store = create();
+      const nowMs = Date.now();
+      const org = 'example-org';
+      const projectName = 'Core%20'.repeat(12) + 'Team';
+      const key = `dev.azure.com/${org}/${projectName.toLowerCase()}/flight%20review`;
+      const address = `https://${org}.visualstudio.com/DefaultCollection/${projectName}/_git/Flight%20Review`;
+      const primary = applyProjectInput({ name: 'Flight', slug: 'flight', primaryRepo: address, additionalRepos: ['Acme/Flight'] },
+        { ownerMemberId: 'owner', projectId: 'proj_flight', nowMs });
+      await store.saveProject('owner', primary, { expected: null });
+      const saved = await store.getProject('owner', primary.projectId);
+      assert.equal(saved.primaryRepo, key);
+      assert.deepEqual(saved.additionalRepos, ['acme/flight']);
+      const updated = applyProjectInput({ description: 'Flight review' },
+        { ownerMemberId: 'owner', projectId: primary.projectId, existing: saved, nowMs });
+      await store.saveProject('owner', updated, { expected: saved });
+      assert.equal((await store.listProjects('owner'))[0].description, 'Flight review');
+      await store.upsertHost({
+        hostId: 'flight', lastSeenAt: new Date(nowMs).toISOString(),
+        controlPlane: { canCreatePr: true, ghPrOwners: ['acme'] },
+        workspaceTree: [
+          { workspaceId: 'ado', path: '/ado', git: { repo: key, remoteHost: 'ssh.dev.azure.com', pushTransport: 'ssh',
+            sshIdentityVerified: true, pushHealth: 'ok', canGitPush: true, canCreatePr: false } },
+          { workspaceId: 'github', path: '/github', git: { repo: 'acme/flight', remoteHost: 'github.com', pushTransport: 'https',
+            pushHealth: 'ok', canGitPush: true, canCreatePr: true } },
+        ],
+      });
+      const host = mergeAgentWithHeartbeat(null, await store.getHost('flight'), nowMs);
+      assert.equal(matchWorkspaceForRepo(host.workspaceTree, address).matched.workspaceId, 'ado');
+      const git = projectWorkspace(host, saved.primaryRepo).git;
+      assert.equal(git.repo, key);
+      assert.equal(git.canGitPush, true);
+      assert.equal(git.canCreatePr, false);
+      assert.equal(projectWorkspace(host, 'Acme/Flight').git.canCreatePr, true);
+      assert.equal(await store.deleteProject('owner', primary.projectId, { expected: updated }), true);
+      assert.equal(await store.getProject('owner', primary.projectId), null);
+    });
+  }
+});
 
 test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {
   for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {

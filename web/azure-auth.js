@@ -71,7 +71,7 @@
     }
     buildBindingForm() {
       const form = node('form', '', 'azure-form auth-binding-form');
-      this.repo = field(form, '仓库 owner/repo', { maxLength: 140, required: true });
+      this.repo = field(form, '仓库（GitHub owner/repo 或 Azure DevOps Git 地址）', { maxLength: 1024, required: true });
       this.bindingProfile = field(form, '档位 ID', { maxLength: 32, required: true, pattern: PROFILE.source });
       this.bindingSubscription = field(form, '订阅 UUID（可选）', { pattern: UUID.source });
       this.bindingTenant = field(form, '租户 UUID（可选）', { pattern: UUID.source });
@@ -83,9 +83,9 @@
       form.append(actions);
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const repo = this.repo.value.trim().toLowerCase(), profileId = this.bindingProfile.value.trim();
-        if (!/^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]{1,100}$/.test(repo) || !PROFILE.test(profileId)) {
-          this.error.textContent = '请填写有效 owner/repo 与小写档位 ID。';
+        const repo = this.repo.value.trim(), profileId = this.bindingProfile.value.trim();
+        if (!repo || !PROFILE.test(profileId)) {
+          this.error.textContent = '请填写仓库地址与小写档位 ID。';
           return;
         }
         const binding = { profileId };
@@ -94,9 +94,8 @@
         }
         const next = { ...this.bindings };
         if (this.editingRepo) delete next[this.editingRepo];
-        next[repo] = binding;
         save.disabled = true;
-        if (await this.saveBindings(next)) { form.reset(); this.editingRepo = ''; }
+        if (await this.saveBindings({ ...next, [repo.toLowerCase()]: binding })) { form.reset(); this.editingRepo = ''; }
         save.disabled = false;
       });
       this.bindingForm = form;

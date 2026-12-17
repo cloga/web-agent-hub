@@ -4,6 +4,7 @@ const { findMemberById, canMemberAccessAgentNode } = require('./auth');
 const { EVENT_TYPES } = require('./protocol');
 const { prepareAzureEnvelope, authorizeStoredAzureEnvelope } = require('./azureRouting');
 const { normalizeRepo, resolveGithubBindingForRepo } = require('./githubAuth');
+const { isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
 const prepared = new WeakMap();
 const routed = (envelope) => envelope && [EVENT_TYPES.TURN_START, EVENT_TYPES.ROOM_WORK_ORDER].includes(envelope.type);
 
@@ -24,6 +25,7 @@ async function githubRepoForSession(store, session, payload, host) {
   const tree = Array.isArray(host?.workspaceTree) ? host.workspaceTree : [];
   const workspace = tree.find((ws) => (workspaceId && ws.workspaceId === workspaceId)
     || (workspacePath && ws.path === workspacePath)) || (!superMaster && !workspaceId && !workspacePath ? tree[0] : null);
+  if (isAdoGitHost(workspace?.git?.remoteHost) || parseAdoGitRepo(workspace?.git?.repo)) return null;
   let project = session.projectRepo;
   const parentId = session.workOrderRoomId || session.sourceSessionId;
   if (!project && parentId && parentId !== session.sessionId) {

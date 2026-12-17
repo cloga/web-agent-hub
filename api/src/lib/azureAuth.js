@@ -1,5 +1,7 @@
 'use strict';
 
+const { parseAdoGitRepo } = require('./adoGit.cjs');
+
 // Credentials stay on hosts. Only bounded display metadata and bindings cross this boundary.
 const PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -89,6 +91,8 @@ function azureDirectorySummary(raw) {
   };
 }
 function normalizeRepo(raw) {
+  const ado = parseAdoGitRepo(raw);
+  if (ado) return ado.repo;
   if (typeof raw !== 'string' || raw.length > 140) return '';
   const repo = raw.toLowerCase();
   return REPO_RE.test(repo) && !repo.split('/').some((part) => part === '.' || part === '..' || part.endsWith('.git')) ? repo : '';
