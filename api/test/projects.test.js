@@ -392,6 +392,7 @@ test('Chief Projects route requires the host, an active Owner Chief, and its hum
     [403, { ...chief, rolloverTargetId: 's_next' }, 'dsh', { role: 'user' }],
     [403, chief, 'dsh', { role: 'system', superMasterVerificationMeta: { workOrderId: 'wo_1' } }],
     [403, chief, 'dsh', { role: 'user', peerMessageId: 'peer_other' }],
+    [403, chief, 'dsh', { role: 'user', peerMessageMeta: { peerMessageId: 'peer_other', fromSessionId: 's_peer' } }],
     [403, chief, 'dsh', { role: 'user', hidden: true }],
     [403, chief, 'dsh', { role: 'user', senderId: 'family', senderType: 'member' }],
     [403, chief, 'dsh', null],
@@ -399,6 +400,11 @@ test('Chief Projects route requires the host, an active Owner Chief, and its hum
     const { hidden, archivedAt, rolloverTargetId, ...sessionFields } = fields;
     const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', ...sessionFields });
     const message = source && await store.appendMessage(session.sessionId, { content: 'Fixture', ...source });
+    if (source?.peerMessageMeta) {
+      // Exercise the read boundary with metadata that appendMessage does not store.
+      const stored = store.messages.get(session.sessionId).find(({ messageId }) => messageId === message.messageId);
+      stored.peerMessageMeta = source.peerMessageMeta;
+    }
     if (message && session.isSuperMaster) await recordChiefProjectTurn(store, session, message);
     if (hidden || archivedAt || rolloverTargetId) await store.updateSession(session.sessionId, { hidden, archivedAt, rolloverTargetId });
     for (const method of methods) {

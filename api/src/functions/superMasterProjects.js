@@ -34,7 +34,8 @@ async function authorizeChief(request, store, query) {
     && Object.values(session.superMasterActiveTurns || {})
       .some((turn) => turn.hostId === host.hostId && turn.sourceMessageId === sourceMessageId);
   const source = active && await store.getMessage(sessionId, sourceMessageId);
-  if (source?.role !== 'user' || source.hidden || source.peerMessageId || (source.senderId && source.senderId !== session.memberId)
+  if (source?.role !== 'user' || source.hidden || source.peerMessageId || source.peerMessageMeta
+    || (source.senderId && source.senderId !== session.memberId)
     || (source.senderType && !['user', 'human', 'member'].includes(source.senderType))) {
     throw projectError(403, 'PROJECT_SOURCE_REQUIRED', 'An active turn bound to a human message from this Owner session is required.');
   }

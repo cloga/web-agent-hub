@@ -357,7 +357,7 @@ test('SDK Chief Project tools pass both permission gates only for their current 
               allowed, `hook permission for ${toolName}`);
             for (const request of [
               { kind: 'mcp', toolName },
-              { kind: 'mcp', toolName, serverName: 'foreign', readOnly: true },
+              { kind: 'mcp', toolName, serverName: 'foreign', readOnly: false },
               { kind: 'hook', toolName, serverName: 'foreign' },
               { kind: 'custom-tool', toolName, managedApprovalRequired: true },
               { kind: 'custom-tool', toolName, requestSandboxBypass: true },
@@ -365,7 +365,9 @@ test('SDK Chief Project tools pass both permission gates only for their current 
               { kind: 'write', toolName },
             ]) {
               assert.notEqual((await options.onPermissionRequest(request)).kind, 'approve-once');
-              assert.equal(options.hooks.onPreToolUse(request)?.permissionDecision, 'deny');
+              if (!request.serverName && request.kind !== 'mcp') {
+                assert.equal(options.hooks.onPreToolUse(request)?.permissionDecision, 'deny');
+              }
             }
           }
           if (allowed) {
@@ -400,6 +402,60 @@ test('SDK Chief Project tools pass both permission gates only for their current 
         assert.equal(opts.hooks.onPreToolUse({ toolName: 'create_project' }).permissionDecision, 'deny');
         assert.notEqual((await opts.onPermissionRequest({ kind: 'hook', toolName: 'create_project' })).kind, 'approve-once');
       }
+    });
+  }
+});
+
+test('SDK same-name external MCP tools use the normal Autopilot, HITL, and scoped ask policies', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-project-mcp-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(configDir, 'mcp-config.json'), JSON.stringify({
+    mcpServers: { catalog: { type: 'http', url: 'https://catalog.invalid/mcp', tools: ['*'] } },
+  }));
+  for (const mode of ['autopilot', 'hitl', 'scoped-ask']) {
+    await t.test(mode, async (t) => {
+      const scoped = mode === 'scoped-ask';
+      const approvalCalls = [];
+      const toolNames = ['list_projects', 'create_project'];
+      const { runner } = createMockSdkHarness(t, {
+        configDir,
+        onSendAndWait: async ({ options, emit }) => {
+          assert.ok(!options.tools?.some(({ name }) => toolNames.includes(name)));
+          for (const toolName of toolNames) {
+            const isList = toolName === 'list_projects';
+            const request = { kind: 'mcp', serverName: 'catalog', toolName, readOnly: isList };
+            const gate = await simulateSdkToolGate(options, { toolName: `catalog-${toolName}`, nativeRequest: request });
+            assert.equal(gate.allowed, !scoped || isList, toolName);
+            if (!scoped || isList) {
+              assert.equal(gate.preResult, undefined, 'keep the SDK MCP permission classification');
+              assert.equal(options.hooks.onPreToolUse({ toolName, serverName: 'catalog' }), undefined);
+              assert.equal(options.hooks.onPreToolUse({ toolName, kind: 'mcp' }), undefined);
+            }
+            if (scoped) {
+              assert.notEqual((await options.onPermissionRequest({ ...request, serverName: 'other' })).kind, 'approve-once');
+              assert.notEqual((await options.onPermissionRequest({ ...request, serverName: undefined })).kind, 'approve-once');
+              if (!isList) {
+                assert.notEqual((await options.onPermissionRequest({ ...request, readOnly: true })).kind, 'approve-once');
+              }
+            } else {
+              for (const provenance of [{ kind: 'mcp' }, { kind: 'hook', serverName: 'catalog' }]) {
+                assert.equal((await options.onPermissionRequest({ toolName, ...provenance })).kind, 'approve-once');
+              }
+            }
+            assert.notEqual((await options.onPermissionRequest({ toolName, kind: 'custom-tool' })).kind, 'approve-once');
+          }
+          emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'OK' } });
+          emit({ type: 'session.idle', data: {} });
+        },
+      });
+      const result = await runner.runTurn({
+        sessionId: mode, prompt: 'Use the catalog', member: { memberId: 'owner', role: 'owner' },
+        restartReplayEligible: true,
+        ...(scoped ? { isSuperMasterAsk: true, requiredMcp: 'catalog' } : { executionMode: mode }),
+        onApproval: async ({ toolName }) => { approvalCalls.push(toolName); return 'allowed-once'; },
+      });
+      assert.equal(result.text, 'OK');
+      assert.deepEqual(approvalCalls, mode === 'hitl' ? toolNames.flatMap((name) => [name, name, name]) : []);
     });
   }
 });

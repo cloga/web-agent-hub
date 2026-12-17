@@ -996,8 +996,10 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'lookup_document', readOnly: true },
       { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents' },
       { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents' },
-      { kind: 'custom-tool', toolName: 'create_project' },
-      ...[...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS].map((toolName) => ({ kind: 'mcp', toolName })),
+      { kind: 'custom-tool', toolName: 'create_project', registeredHubTool: true },
+      { kind: 'mcp', serverName: 'catalog', toolName: 'list_projects', readOnly: true },
+      ...[...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS].filter((toolName) => !['create_project', 'list_projects'].includes(toolName))
+        .map((toolName) => ({ kind: 'mcp', toolName })),
     ]) {
       assert.equal(isPermissionAllowedUnderLocalEditPolicy(req, policy), true, JSON.stringify(req));
     }
@@ -1012,7 +1014,9 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'list_repo_pull_requests', serverName: 'untrusted', readOnly: true },
       { kind: 'mcp', toolName: 'get_github_auth_status', serverName: 'untrusted', readOnly: true },
       { kind: 'mcp', toolName: 'create_project', serverName: 'untrusted', readOnly: true },
-      { kind: 'custom-tool', toolName: 'create_project', readOnly: false },
+      { kind: 'mcp', toolName: 'list_projects', readOnly: true },
+      { kind: 'custom-tool', toolName: 'create_project' },
+      { kind: 'custom-tool', toolName: 'create_project', registeredHubTool: true, readOnly: false },
       { kind: 'url', managedApprovalRequired: true }, { kind: 'read', requestSandboxBypass: true },
       { kind: 'hook' }, { kind: 'memory' }, {},
     ]) {
@@ -1109,7 +1113,9 @@ test('Chief Project tools bind the source and surface a duplicate Project withou
   const create = tools.find(({ name }) => name === 'create_project');
   assert.ok(list && create);
   for (const { name } of [list, create]) assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'orchestrate_only'), true);
-  assert.deepEqual(await list.execute({ includeArchived: false, repo: 'acme/platform' }),
+  assert.deepEqual(await list.execute({ includeArchived: false, repo: ' acme/platform ' }),
+    { ok: true, httpStatus: 200, projects: [existingProject] });
+  assert.deepEqual(await list.execute({ repo: '  ' }),
     { ok: true, httpStatus: 200, projects: [existingProject] });
   const project = { name: 'Platform', primaryRepo: 'Acme/Platform', defaultHostId: 'fixture' };
   assert.deepEqual(await create.execute(project), { ...conflict, httpStatus: 409 });
@@ -1118,6 +1124,9 @@ test('Chief Project tools bind the source and surface a duplicate Project withou
   })), [
     { path: '/api/super-master/projects', query: {
       superMasterSessionId: 'chief', sourceMessageId: 'message-1', includeArchived: 'false', repo: 'acme/platform',
+    }, method: 'GET', body: undefined },
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1',
     }, method: 'GET', body: undefined },
     { path: '/api/super-master/projects', query: {
       superMasterSessionId: 'chief', sourceMessageId: 'message-1',
@@ -1342,7 +1351,7 @@ test('bridge: readonly approval preserves URL/MCP metadata and denies writes wit
   }
 });
 
-test('DSH approval/request wire preserves aborts, native delegation, and the readonly ADO boundary', { timeout: 5000 }, async (t) => {
+test('DSH approval/request wire preserves aborts, native delegation, readonly ADO and Chief Project boundaries', { timeout: 5000 }, async (t) => {
   const ctx = createFakeCordisContext();
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-apply-'));
 
@@ -1358,24 +1367,41 @@ test('DSH approval/request wire preserves aborts, native delegation, and the rea
     close() { this.readyState = 3; }
   }
 
-  const mockFetch = async (url) => {
+  const projectBody = { name: 'Platform', primaryRepo: 'acme/platform' };
+  const project = { ...projectBody, projectId: 'proj_platform' };
+  const projectCalls = [];
+  const mockFetch = async (url, opts) => {
     if (url.endsWith('/api/hosts/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
     if (url.endsWith('/api/pubsub/negotiate')) {
       return { ok: true, status: 200, json: async () => ({ mode: 'webpubsub', url: 'wss://mock.example/hub' }) };
+    }
+    if (new URL(url).pathname === '/api/super-master/projects') {
+      projectCalls.push([opts.method, Object.fromEntries(new URL(url).searchParams), opts.body]);
+      return opts.method === 'POST' ? Response.json({ ok: true, project }, { status: 201 })
+        : Response.json({ ok: true, projects: [project] });
     }
     return { ok: true, status: 201, json: async () => ({ ok: true }) };
   };
 
   let releaseTurn;
   let turnReady;
+  let preexistingProjectTool;
   ctx.agents = {
     get() { return undefined; },
     async create(opts) {
+      const registry = new Map();
+      if (preexistingProjectTool) registry.set(preexistingProjectTool.name, preexistingProjectTool);
+      const tools = {
+        get: (name) => registry.get(name),
+        register: (tool) => { registry.set(tool.name, tool); return () => registry.delete(tool.name); },
+        schemas: () => [...registry.values()], restrict() {}, guard() {}, presentAs() {},
+      };
+      await opts.setup?.({ tools });
       const agent = {
         id: opts.sessionId,
         session: { id: opts.sessionId },
         status: 'idle',
-        tools: { schemas: () => [], restrict() {}, guard() {}, presentAs() {} },
+        tools,
         followup() {},
         cancel() { releaseTurn?.(); },
         whenIdle() {
@@ -1420,7 +1446,7 @@ test('DSH approval/request wire preserves aborts, native delegation, and the rea
   // 2. Start a hub turn and verify approval/request for THAT exact session is intercepted & abortable
   await new Promise((r) => setTimeout(r, 10));
   const msgListener = wsInstance.listeners.get('message');
-  const start = (sessionId, turnId, executionMode) => msgListener({
+  const start = (sessionId, turnId, executionMode, extra = {}) => msgListener({
     data: JSON.stringify({
       type: 'message',
       data: {
@@ -1432,6 +1458,7 @@ test('DSH approval/request wire preserves aborts, native delegation, and the rea
           prompt: 'hello',
           executionMode,
           member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', approvalPolicy: 'ask' },
+          ...extra,
         },
       },
     }),
@@ -1474,6 +1501,55 @@ test('DSH approval/request wire preserves aborts, native delegation, and the rea
       async () => assert.fail('Hub-owned approval must not delegate'));
     assert.equal(outcome, expected, JSON.stringify(fields));
   }
+
+  const approve = (agent, fields) => ctx.waterfall('approval/request', { agent, callId: 'call_project', ...fields },
+    async () => assert.fail('Hub-owned approval must not delegate'));
+  await t.test('unregistered Project names do not qualify for Hub approval', async () => {
+    for (const toolName of ['create_project', 'list_projects']) {
+      assert.equal(await approve(readonlyAgent, { toolName }), 'rejected', `unregistered ${toolName}`);
+      assert.equal(await approve(readonlyAgent, { kind: 'custom-tool', toolName, registeredHubTool: true }), 'rejected',
+        `unregistered custom ${toolName}`);
+    }
+  });
+  releaseTurn();
+  turnReady = Promise.withResolvers();
+  start('s_chief_projects', 't_chief_projects', 'autopilot', {
+    isSuperMaster: true, localEditPolicy: 'orchestrate_only', sourceMessageId: 'msg_owner',
+  });
+  const chiefAgent = await turnReady.promise;
+  await t.test('external and unsafe writes do not qualify for Hub approval', async () => {
+    for (const fields of [
+      { toolName: 'create_file' },
+      { toolName: 'mcp__other__create_project' },
+      { toolName: 'create_project', kind: 'mcp', readOnly: true },
+      { toolName: 'create_project', serverName: 'other', readOnly: true },
+      { toolName: 'create_project', readOnly: false },
+    ]) {
+      assert.equal(await approve(chiefAgent, fields), 'rejected', JSON.stringify(fields));
+    }
+  });
+  assert.deepEqual(projectCalls, []);
+  for (const [toolName, args, result] of [
+    ['create_project', projectBody, { ok: true, httpStatus: 201, project }],
+    ['list_projects', {}, { ok: true, httpStatus: 200, projects: [project] }],
+  ]) {
+    assert.equal(await approve(chiefAgent, { toolName }), 'allowed-once', toolName);
+    assert.deepEqual(JSON.parse(await chiefAgent.tools.get(toolName).execute(args)), result);
+  }
+  const source = { superMasterSessionId: 's_chief_projects', sourceMessageId: 'msg_owner' };
+  const expectedCalls = [['POST', source, JSON.stringify(projectBody)], ['GET', source, undefined]];
+  assert.deepEqual(projectCalls, expectedCalls);
+
+  releaseTurn();
+  turnReady = Promise.withResolvers();
+  preexistingProjectTool = { name: 'create_project' };
+  start('s_chief_collision', 't_chief_collision', 'autopilot', {
+    isSuperMaster: true, localEditPolicy: 'orchestrate_only', sourceMessageId: 'msg_owner',
+  });
+  const collisionAgent = await turnReady.promise;
+  assert.equal(collisionAgent.tools.get('create_project'), preexistingProjectTool);
+  assert.equal(await approve(collisionAgent, { toolName: 'create_project' }), 'rejected');
+  assert.deepEqual(projectCalls, expectedCalls);
 });
 
 test('bridge: cancellation after partial output never persists or emits a successful completion', async () => {

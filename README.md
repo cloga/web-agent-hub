@@ -474,11 +474,14 @@ bound host credentials and `superMasterSessionId` and `sourceMessageId` query
 parameters pointing to the Chief session and its human input. Other sessions,
 including Project Lead, cannot use these tools. The source must still be
 bound to an active turn on that host.
-Copilot's hook and permission callback check the current turn's registered
-tool, not just its name; same-name MCP calls cannot use this exception.
+Copilot and DSH check the current turn's registered Hub tool, not just its
+name, before allowing it under `orchestrate_only`. Same-name external MCP
+calls still follow the normal session policy; a scoped ask can list
+Projects through its configured read-only MCP, but cannot create them.
 
 `list_projects` excludes archived Projects unless `includeArchived: true` is
-set. `repo` matches a normalized primary or additional repository.
+set. `repo` matches a normalized primary or additional repository; a blank
+tool argument is treated as no filter.
 `create_project` takes `name` and `primaryRepo`, plus optional
 `additionalRepos`, `defaultHostId`, `description`, and `instructions`. It
 creates a sidebar Project but does not provision a repository or a coordinator.

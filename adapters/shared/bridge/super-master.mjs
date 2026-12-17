@@ -519,7 +519,8 @@ export const superMasterMethods = {
   buildSuperMasterProjectToolSpecs(sessionId, sourceMessageId, notify) {
     const call = async (method, { repo, includeArchived } = {}, body = null) => {
       const query = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId });
-      if (repo != null) query.set('repo', repo);
+      const repoFilter = typeof repo === 'string' ? repo.trim() : repo;
+      if (repoFilter != null && repoFilter !== '') query.set('repo', repoFilter);
       if (includeArchived != null) query.set('includeArchived', String(includeArchived));
       const res = await this._hubApiRequest(method, `/api/super-master/projects?${query}`, body, { timeoutMs: 12000 });
       const ok = res.ok && res.data?.ok === true;

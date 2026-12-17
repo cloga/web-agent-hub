@@ -143,7 +143,13 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
   const serverName = String(req.serverName || '').trim().toLowerCase();
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
-  if ((kind === 'mcp' || kind === 'custom-tool') && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
+  if (SUPER_MASTER_PROJECT_TOOLS.has(name)) {
+    if (kind !== 'mcp' || !serverName) {
+      return kind === 'custom-tool' && !req.serverName && req.registeredHubTool === true;
+    }
+  } else if ((kind === 'mcp' || kind === 'custom-tool') && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) {
+    return !req.serverName;
+  }
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
   const adoToolServer = adoMcpToolServer(name);
   if (adoToolServer || isAdoMcpServer(serverName)) {
