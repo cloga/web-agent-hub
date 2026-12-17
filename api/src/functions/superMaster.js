@@ -1129,10 +1129,10 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
             },
           };
         }
-        if (workOrderGitProvider(latest).provider === 'ado') {
+        if (latest.mergeState.provider === 'ado' || workOrderGitProvider(latest).provider === 'ado') {
           const pr = verifiedPremergePr(latest);
           const merge = latest.mergeState;
-          if (!pr || merge.provider !== 'ado' || merge.reviewerVerified !== true || merge.repo !== pr.repo
+          if (pr?.provider !== 'ado' || merge.provider !== 'ado' || merge.reviewerVerified !== true || merge.repo !== pr.repo
             || merge.prNumber !== pr.prNumber || merge.prUrl !== pr.prUrl || merge.headSha !== explicitApprovedSha
             || merge.reviewedHeadSha !== explicitApprovedSha) {
             return { abort: true, result: { error: {
@@ -1164,7 +1164,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       return { patch: {
         ...fields, ...adoApprovalPatch, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,
         humanDecisions: [...(latest.humanDecisions || []), decision],
-      }, result: { decision } };
+      }, result: { decision, completedAdoApproval: Boolean(adoApprovalPatch.mergeState) } };
     });
     if (!claim.workOrder) return { status: 404, jsonBody: { error: 'Work order not found.', code: 'NOT_FOUND' } };
     if (claim.result?.error) return { status: claim.result.error.status, jsonBody: claim.result.error };
@@ -1193,6 +1193,10 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       decision = order.humanDecisions.find((entry) => entry.id === decision.id);
     }
     let mergeDispatch = null;
+    if (claim.result.completedAdoApproval) {
+      const { routeVerifiedFollowup } = require('./workOrders');
+      order = await routeVerifiedFollowup(store, order);
+    }
     if (body.action === 'approve' && !claim.result.deduplicated && isUnifiedPremergeOrder(order)
       && order.mergeState?.status === 'awaiting_l3_approval'
       && order.mergeState?.reviewerVerified === true

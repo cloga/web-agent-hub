@@ -44,7 +44,8 @@ and deterministic merge commands remain GitHub-only.
 ## Azure DevOps PR review
 
 For a Super Master implementation bound to an ADO repository, submit a structured
-`pr_ready` receipt with its browser PR URL (`dev.azure.com` or `*.visualstudio.com`),
+`pr_ready` receipt with its browser PR URL (`dev.azure.com` or `*.visualstudio.com`,
+including legacy `DefaultCollection` URLs),
 PR number, 40-character source SHA, risk tier and check evidence. The Hub rejects
 cross-repository or conflicting receipts; prose is not proof.
 
@@ -53,7 +54,8 @@ advertising a connected, authenticated `ado` or `azure-devops` MCP. That MCP mus
 be able to read the full PR diff (iteration changes and exact commit file contents),
 policy evaluations and Pipeline builds. The Critic checks the exact source SHA
 (or its current server-generated PR validation merge commit), all required checks,
-and each acceptance criterion. Missing tools, incomplete diffs and inconclusive
+and each acceptance criterion. Check names match case-insensitively; missing or
+ambiguous matches fail verification. Missing tools, incomplete diffs and inconclusive
 policies/checks cannot pass. An installed `az` CLI alone is not a verifier capability:
 these turns do not open a shell or invoke unrestricted CLI commands.
 Copilot also denies ADO MCP calls outside the read allowlist before execution,
@@ -64,7 +66,8 @@ base and ancestry range for a focused repair review.
 ADO pre-merge passes require an Owner Decision Inbox approval bound to the reviewed
 SHA by default. `WAH_ADO_PR_NO_APPROVAL_REPOS` may list exact comma-separated canonical
 ADO repo keys to waive that provider default; an explicit L3 or another human
-boundary still requires approval. Review and approval do not complete the PR.
+boundary still requires approval. Approval closes the Decision Inbox item and
+routes verified follow-ups; it does not satisfy a merge-dependent follow-up or complete the PR.
 An authorized human completes it in ADO after confirming the approved head and
 current branch policies; the Hub neither bypasses policy nor reports a merge receipt.
 

@@ -238,14 +238,18 @@ const ADO_OBSERVATION = {
   }],
 };
 
-test('ADO ready evidence extracts both browser aliases and fails closed on mixed receipts', () => {
+test('ADO ready evidence extracts supported browser aliases and fails closed on mixed receipts', () => {
   const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
   const order = delivery({ configSnapshot: { projectRepo: { repo: ADO_REPO } } });
   const execution = { sessionId: 'exec_delivery', turnId: 'turn_delivery' };
   const extract = (value, extra) => extractWorkOrderDeliveryEvidence({
     role: 'assistant', status: 'completed', turnId: execution.turnId, content: JSON.stringify(value), ...extra,
   }, order, execution);
-  for (const prUrl of [ADO_URL, 'https://example.visualstudio.com/Release%20Core/_git/Project/pullrequest/123']) {
+  for (const prUrl of [
+    ADO_URL,
+    'https://example.visualstudio.com/Release%20Core/_git/Project/pullrequest/123',
+    'https://example.visualstudio.com/DefaultCollection/Release%20Core/_git/Project/pullrequest/123',
+  ]) {
     assert.deepEqual(extract({ ...ADO_READY, prUrl, headSha: SHA.toUpperCase() }), {
       ...ADO_READY, prUrl, checkRuns: [],
     });
@@ -257,6 +261,7 @@ test('ADO ready evidence extracts both browser aliases and fails closed on mixed
     { prUrl: ADO_URL.replace('/Project/', '/Other/') },
     { prUrl: ADO_URL.replace('/example/', '/another/') },
     { prUrl: ADO_URL.replace('/Release%20Core/', '/OtherProject/') },
+    { prUrl: 'https://example.visualstudio.com/OtherCollection/Release%20Core/_git/Project/pullrequest/123' },
     { prUrl: ADO_URL.replace('dev.azure.com', 'dev.azure.com.evil.test') },
     { prUrl: ADO_URL.replace('dev.azure.com', 'user@dev.azure.com') },
     { prUrl: `${ADO_URL}?other=ref` },
@@ -274,8 +279,49 @@ test('ADO ready evidence extracts both browser aliases and fails closed on mixed
   assert.equal(extract(`PR #123 ${ADO_URL} ${SHA}`), null);
 });
 
-for (const adapterType of ['copilot-cli', 'dsh']) {
-  test(`ADO Critic uses a capable ${adapterType} host and approval never dispatches GitHub merge`, async (t) => {
+test('ADO evidence with no trusted repo binding cannot fall back to another provider', () => {
+  const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
+  const execution = { sessionId: 'exec_delivery', turnId: 'turn_delivery' };
+  for (const projectRepo of [undefined, { repo: '' }, { repo: 'dev.azure.com/invalid' }, { repo: 'example/project' }]) {
+    const order = delivery({
+      configSnapshot: { projectRepo }, verificationStrategy: 'hub_unified_premerge',
+      deliveryEvidence: ADO_READY, resultPreview: `PR #123 at ${SHA}. Tests PASSED.`,
+    });
+    const receipt = { role: 'assistant', status: 'completed', turnId: execution.turnId, content: JSON.stringify(ADO_READY) };
+    assert.deepEqual(extractWorkOrderDeliveryEvidence(receipt, order, execution), { deliveryEvidenceError: 'invalid_ado_pr_ready' });
+    assert.equal(verifier.runStage1DeterministicPrecheck(order).passed, false);
+  }
+  const githubPr = { ...ADO_READY, repo: 'example/project', prUrl: `https://github.com/example/project/pull/123` };
+  const mismatched = delivery({
+    configSnapshot: { projectRepo: { repo: 'example/project' } }, verificationStrategy: 'hub_unified_premerge', deliveryEvidence: githubPr,
+  });
+  assert.equal(verifier.runStage1DeterministicPrecheck(mismatched).prReady ?? null, null);
+});
+
+test('ADO required check names use one case-insensitive, unambiguous binding', () => {
+  const { validateAdoReview } = require('../src/lib/adoPremerge');
+  const [run] = ADO_OBSERVATION.checkRuns;
+  const review = { ...ADO_OBSERVATION, requiredChecks: ['pr BUILD'], checkRuns: [{ ...run, name: 'PR BUILD' }] };
+  assert.deepEqual(validateAdoReview(ADO_READY, review, 'main'), {
+    ...review, checkRuns: [{ ...run, name: 'pr BUILD' }],
+  });
+  for (const patch of [
+    { checkRuns: [] },
+    { checkRuns: [{ ...run, name: 'optional check' }] },
+    { checkRuns: [{ ...run, name: 'PR BUILD', conclusion: 'failed' }] },
+    { requiredChecks: ['PR BUILD', 'pr build'], checkRuns: [run, { ...run, id: 22 }] },
+    { requiredChecks: ['PR build', 'lint'], checkRuns: [run, { ...run, id: 22, name: 'PR BUILD' }] },
+    { requiredChecks: ['lint'], checkRuns: [{ ...run, name: 'lint' }] },
+  ]) {
+    assert.equal(validateAdoReview(ADO_READY, { ...review, ...patch }, 'main'), null, JSON.stringify(patch));
+  }
+});
+
+for (const [adapterType, outcome] of [
+  ['copilot-cli', 'approve'], ['dsh', 'approve'], ['dsh', 'reject_rework'],
+  ['dsh', 'expired review'], ['dsh', 'lost repo binding'],
+]) {
+  test(`ADO Critic uses a capable ${adapterType} host and ${outcome} never dispatches GitHub merge`, async (t) => {
     const f = await fixture(t, adapterType);
     delete process.env.WAH_ADO_PR_NO_APPROVAL_REPOS;
     const { explainVerificationStrategy } = require('../src/lib/workOrders');
@@ -314,6 +360,19 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     }
     const invalidVerifier = await f.verify(started, { ...pass, adoReview: ADO_OBSERVATION }, 'worker');
     assert.ok(invalidVerifier.status >= 400);
+    if (outcome === 'expired review') {
+      await verifier.reconcileVerificationRun({
+        store: f.store, workOrder: started.workOrder, hosts,
+        nowMs: Date.parse(started.workOrder.verificationDeadlineAt) + 1,
+      });
+      assert.ok((await f.store.getSession(started.verifierSession.sessionId)).archivedAt);
+      assert.equal((await f.verify(started, { ...pass, adoReview: ADO_OBSERVATION })).status, 403);
+      const saved = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+      assert.equal(saved.mergeState ?? null, null);
+      assert.notEqual(saved.pendingHumanApproval, true);
+      assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+      return;
+    }
     const verified = await f.verify(started, { ...pass, adoReview: ADO_OBSERVATION });
     assert.equal(verified.status, 200, JSON.stringify(verified.jsonBody));
     const order = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
@@ -323,20 +382,66 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.deepEqual(order.verificationPrecheck.adoVerification, ADO_OBSERVATION);
     assert.equal(verifier.planHostPrMerge(order).reason, 'awaiting_l3_approval');
 
-    const decide = (approvedHeadSha) => superMaster.handleSuperMasterWorkOrderDecision(request({
+    const makeDecision = (current, body) => superMaster.handleSuperMasterWorkOrderDecision(request({
       headers: { get: (name) => name.toLowerCase() === 'cookie' ? cookie() : '' },
-      params: { workOrderId: order.workOrderId },
-      body: { action: 'approve', roomId: order.roomId, idempotencyKey: 'ado_owner_decision',
-        expectedUpdatedAt: order.updatedAt, expectedDecisionVersion: 0, approvedHeadSha },
+      params: { workOrderId: current.workOrderId },
+      body: { action: 'approve', roomId: current.roomId, idempotencyKey: 'ado_owner_decision',
+        expectedUpdatedAt: current.updatedAt, expectedDecisionVersion: 0, ...body },
     }), { log() {}, warn() {}, error() {} });
+    if (outcome === 'lost repo binding') {
+      const { workOrder: unbound } = await f.store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({
+        patch: { configSnapshot: { ...order.configSnapshot, projectRepo: { repo: 'dev.azure.com/invalid' } } },
+      }));
+      const rejected = await makeDecision(unbound, { approvedHeadSha: SHA });
+      assert.equal(rejected.jsonBody.code, 'ADO_APPROVAL_BINDING_MISMATCH');
+      assert.ok(!(await f.store.getWorkOrder(order.roomId, order.workOrderId)).approvedHeadSha);
+      assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+      return;
+    }
+    if (outcome === 'reject_rework') {
+      const rejected = await makeDecision(order, { action: outcome, note: 'Recheck delivery.' });
+      assert.equal(rejected.jsonBody.decision?.action, 'reject_rework', JSON.stringify(rejected.jsonBody));
+      const saved = await f.store.getWorkOrder(order.roomId, order.workOrderId);
+      assert.ok(!saved.approvedHeadSha);
+      assert.notEqual(saved.mergeState?.status, 'awaiting_ado_completion');
+      assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+      return;
+    }
+
+    const registered = await registerWorkOrderFollowup(f.store, order.roomId, order.workOrderId, {
+      precondition: { kind: 'verified' }, wakeOnTerminal: true, nextGoal: 'Report the reviewed delivery.',
+      ownerMemberId: 'owner',
+    });
+    assert.equal(registered.followup.wakeTrigger, 'blocked_handback');
+    const { workOrder: pending } = await f.store.mutateWorkOrder(order.roomId, order.workOrderId, () => ({
+      patch: { blockedAsWork: { state: 'awaiting_human_decision', blockerType: 'l3_human_decision',
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        unblockAction: { requiresL3Approval: true, status: 'pending' } } },
+    }));
+    const decide = (approvedHeadSha, extra = {}) => makeDecision(pending, { approvedHeadSha, ...extra });
     assert.equal((await decide()).jsonBody.code, 'APPROVAL_HEAD_REQUIRED');
     assert.equal((await decide(NEXT_SHA)).status, 409);
+    assert.equal((await decide(SHA, { expectedDecisionVersion: 1 })).jsonBody.code, 'STALE_HUMAN_DECISION');
+    assert.equal((await f.store.getWorkOrder(order.roomId, order.workOrderId)).mergeState.status, 'awaiting_l3_approval');
     const approved = await decide(SHA);
     assert.equal(approved.status, 200, JSON.stringify(approved.jsonBody));
     const saved = await f.store.getWorkOrder(order.roomId, order.workOrderId);
     assert.equal(saved.mergeState.status, 'awaiting_ado_completion');
     assert.equal(saved.approvedHeadSha, SHA);
     assert.equal(saved.acceptedDelivery.headSha, SHA);
+    assert.equal(saved.verificationStatus, 'verified');
+    assert.equal(saved.escalationTier, '');
+    assert.equal(saved.pendingHumanApproval, false);
+    assert.equal(saved.pendingApproval, false);
+    assert.equal(saved.blockedAsWork.state, 'resolved');
+    assert.equal(saved.blockedAsWork.deadlineAt, '');
+    assert.equal(saved.blockedAsWork.unblockAction.status, 'completed');
+    assert.equal(approved.jsonBody.workOrder.bucket, 'completed_digest');
+    assert.equal(saved.followupHook.wakeTrigger, 'verified');
+    assert.equal(saved.followupHook.preconditionSatisfied, true);
+    assert.equal((await decide(SHA)).jsonBody.deduplicated, true);
+    assert.equal((await f.store.getWorkOrder(order.roomId, order.workOrderId)).followupHook.auditTrail
+      .filter(({ state, reason }) => state === 'wake_pending' && reason === 'verified').length, 1);
     assert.equal(verifier.planHostPrMerge(saved).reason, 'ado_manual_completion');
     assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
   });
@@ -386,6 +491,7 @@ test('ADO re-review carries prior blockers and counts a full review without trus
 });
 
 test('ADO approval opt-out is exact and cannot waive explicit L3', (t) => {
+  const { adoRepoRequiresApproval } = require('../src/lib/workOrderGitProvider');
   const previous = process.env.WAH_ADO_PR_NO_APPROVAL_REPOS;
   t.after(() => {
     if (previous === undefined) delete process.env.WAH_ADO_PR_NO_APPROVAL_REPOS;
@@ -400,6 +506,10 @@ test('ADO approval opt-out is exact and cannot waive explicit L3', (t) => {
   process.env.WAH_ADO_PR_NO_APPROVAL_REPOS = ADO_REPO;
   assert.equal(make().riskTier, 'L2');
   assert.equal(make({ ...ADO_READY, requiresHumanApproval: true }).riskTier, 'L3');
+  for (const invalid of ['', undefined, 'dev.azure.com/invalid', 'example/project']) {
+    assert.equal(adoRepoRequiresApproval(invalid, { WAH_ADO_PR_NO_APPROVAL_REPOS: invalid ?? '' }), true);
+  }
+  assert.equal(adoRepoRequiresApproval(ADO_REPO, { WAH_ADO_PR_NO_APPROVAL_REPOS: ADO_REPO.toUpperCase() }), false);
 });
 
 for (const scenario of ['already merged', 'merged during review', 'open with test merge SHA']) {

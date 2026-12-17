@@ -12,11 +12,8 @@ function hasAuthenticatedAdoMcp(host) {
       && server.authenticated === true && server.status === 'connected');
 }
 
-function checkNames(value) {
-  if (!Array.isArray(value) || !value.length || value.length > MAX_CHECKS
-    || value.some((name) => typeof name !== 'string' || name.trim() !== name || !name || name.length > 200)
-    || new Set(value.map((name) => name.toLowerCase())).size !== value.length) return null;
-  return value;
+function checkKey(name) {
+  return typeof name === 'string' && name.trim() === name && name.length <= 200 ? name.toLowerCase() : '';
 }
 
 function validateAdoReview(candidate, observation, baselineRef) {
@@ -36,19 +33,22 @@ function validateAdoReview(candidate, observation, baselineRef) {
   if (baseline && !/^[a-f\d]{7,40}$/i.test(baseline) && targetRef !== `refs/heads/${baseline}`) return null;
 
   // The verifier discovers required checks independently. Worker-provided names can only add requirements.
-  const names = checkNames(observation.requiredChecks);
+  const names = observation.requiredChecks;
+  if (!Array.isArray(names) || !names.length || names.length > MAX_CHECKS) return null;
+  const required = new Map(names.map((name) => [checkKey(name), name]));
   const claimed = candidate.requiredChecks || [];
-  if (!names || claimed.some((name) => !names.includes(name))
+  if (required.has('') || required.size !== names.length || claimed.some((name) => !required.has(checkKey(name)))
     || !Array.isArray(observation.checkRuns) || observation.checkRuns.length !== names.length) return null;
-  const required = new Set(names);
   const checkRuns = [];
   for (const run of observation.checkRuns) {
     const sourceSha = fullSha(run?.sourceSha);
-    if (!required.delete(run?.name) || !Number.isSafeInteger(run.id) || run.id < 1
+    const key = checkKey(run?.name);
+    const name = required.get(key);
+    if (!required.delete(key) || !Number.isSafeInteger(run.id) || run.id < 1
       || run.status !== 'completed' || run.conclusion !== 'success'
       || !sourceSha || (sourceSha !== identity.headSha && sourceSha !== mergeSha)
       || (sourceSha !== identity.headSha && run.sourceRef !== `refs/pull/${identity.prNumber}/merge`)) return null;
-    checkRuns.push({ name: run.name, id: run.id, sourceSha, status: 'completed', conclusion: 'success',
+    checkRuns.push({ name, id: run.id, sourceSha, status: 'completed', conclusion: 'success',
       ...(sourceSha !== identity.headSha ? { sourceRef: run.sourceRef } : {}) });
   }
   return {

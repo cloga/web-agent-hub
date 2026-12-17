@@ -37,7 +37,7 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
   isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
-const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding, normalizeAdoPr } = require('./workOrderDeliveryEvidence');
+const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding, isAdoPrEvidence, normalizeAdoPr } = require('./workOrderDeliveryEvidence');
 const { adoRepoRequiresApproval, workOrderGitProvider } = require('./workOrderGitProvider');
 const { hasAuthenticatedAdoMcp, validateAdoReview } = require('./adoPremerge');
 const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -92,6 +92,7 @@ function normalizePrReadyEvidence(workOrder) {
       ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
     };
   }
+  if (isAdoPrEvidence(structured)) return null;
   const prNumberRaw = Number(structured.prNumber);
   const prNumber = Number.isSafeInteger(prNumberRaw) && prNumberRaw > 0 ? prNumberRaw : 0;
   const prUrl = String(structured.prUrl || '').trim();
@@ -403,6 +404,9 @@ function runStage1DeterministicPrecheck(workOrder, {
   const declaration = parseLiveE2e(structured);
   if (declaration === null || structured?.deliveryEvidenceError === 'invalid_live_e2e') {
     blockers.push('Delivery reports an error: invalid or conflicting live_e2e receipt.');
+  }
+  if (structured?.deliveryEvidenceError === 'invalid_ado_pr_ready' || (!ado && isAdoPrEvidence(structured))) {
+    blockers.push('Delivery reports an error: ADO PR evidence requires a valid, bound ADO repository.');
   }
   if (declaration?.track === 'exempt' && !(verifiedGitHub?.status === 'passed' && verifiedGitHub.docsTestsOnly === true)) {
     blockers.push('Delivery reports an error: live_e2e exempt requires independent verification of a complete docs/test-only PR diff.');

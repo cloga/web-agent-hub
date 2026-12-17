@@ -1842,6 +1842,7 @@ function createSuperMasterVerificationHandlers({
     returnVerifierRework,
     wakeTriage,
     wakeFollowup,
+    routeVerifiedFollowup,
     wakeTerminalFollowup,
     reconcileFollowup,
     flushFollowupBatches,

@@ -9,7 +9,7 @@ import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
-import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
 export const RUNTIME_VERSION = '0.2.117';
 
@@ -1477,6 +1477,11 @@ export function startRuntime(ctx, opts = {}) {
     if (!active) {
       return typeof next === 'function' ? next() : 'unavailable';
     }
+    const toolName = req.toolName || '';
+    // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
+    const permissionRequest = req.kind == null && isAdoMcpTool(String(toolName).trim().toLowerCase())
+      ? { ...req, kind: 'mcp' }
+      : req;
     return bridge.requestWebApproval({
       sessionId: active.sessionId,
       participantId: active.participantId,
@@ -1484,8 +1489,8 @@ export function startRuntime(ctx, opts = {}) {
       member: active.member,
       executionMode: active.executionMode || 'hitl',
       localEditPolicy: active.localEditPolicy || '',
-      toolName: (req && req.toolName) || '',
-      permissionRequest: req,
+      toolName,
+      permissionRequest,
       summary: formatApprovalReason(req),
       signal: req && req.signal,
     });

@@ -221,6 +221,10 @@ function textEvidence(sources, state) {
   return evidence;
 }
 
+function isAdoPrEvidence(value) {
+  return value?.provider === 'ado' || Boolean(parseAdoPrUrl(value?.prUrl));
+}
+
 function normalizeAdoPr(value, boundRepo) {
   const url = parseAdoPrUrl(value?.prUrl);
   const headSha = sha(value?.headSha);
@@ -249,6 +253,7 @@ function normalizeEvidence(value, target, contract) {
     binding = normalizeAdoPr(value, boundRepo);
     if (!binding) return null;
   } else {
+    if (isAdoPrEvidence(value)) return null;
     const url = PR_URL.exec(text(value.prUrl));
     if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !url || Number(url[2]) !== prNumber) return null;
     const repo = url[1].toLowerCase();
@@ -300,7 +305,8 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   // fallback. The failure marker contains no usable PR or acceptance evidence.
   const invalid = raw.some(value => isObject(value) && Object.hasOwn(value, 'live_e2e'))
     ? { deliveryEvidenceError: 'invalid_live_e2e' }
-    : target.provider === 'ado' && (raw.length || !fromText) ? { deliveryEvidenceError: 'invalid_ado_pr_ready' } : null;
+    : ((target.provider === 'ado' && (raw.length || !fromText)) || raw.some(isAdoPrEvidence))
+      ? { deliveryEvidenceError: 'invalid_ado_pr_ready' } : null;
   if (!fromText || (legacyCompletion && (!target.repo || !fromText.length))) return invalid;
   return combineEvidence(raw.map(value => normalizeEvidence(value, target, contract)), binding) || invalid;
 }
@@ -352,6 +358,7 @@ function combineEvidence(candidates, binding) {
 
 module.exports = {
   boundWorkOrderPr,
+  isAdoPrEvidence,
   normalizeAdoPr,
   extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE,
   dispatchDeliveryContract, boundOperationCandidate, sameOperationBinding,
