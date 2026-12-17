@@ -1,7 +1,7 @@
 'use strict';
 
 const { canMemberAccessAgentNode, canMemberDispatchHost } = require('./auth');
-const { collectMachineLoads, evaluateHostSchedulability } = require('./clusterModel');
+const { collectMachineLoads, evaluateHostSchedulability, requiredToolchainTaints } = require('./clusterModel');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
@@ -81,6 +81,10 @@ function evaluateDequeueHostCandidate(hostId, {
     preferredWorkspaceId,
     hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
   };
+  const checkToolchains = () => {
+    const blockingTaints = requiredToolchainTaints({ ...host, ...merged }, requiredToolchains);
+    return blockingTaints.length ? { ...reject(blockingTaints[0].key), blockingTaints } : null;
+  };
   if (availability && availability !== COPILOT_SIGNED_OUT) {
     if (!requireAvailableCapacity) return reject(availability);
     // An availability fault is not evidence that an unrelated workspace could run this order.
@@ -89,7 +93,7 @@ function evaluateDequeueHostCandidate(hostId, {
     if (!canMemberDispatchHost(member, hostId, { workspaceId: workspace?.workspaceId || preferredWorkspaceId }, nodeMap).allowed) {
       return reject('acl_denied');
     }
-    return reject(availability, true);
+    return checkToolchains() || reject(availability, true);
   }
   if (!signedOut && isWriteTask && targetRepo?.repo && !hasRepoWriteToolchains(merged, { requireVerified: requireVerifiedWriteReadiness })) {
     return reject('toolchains_unready');
@@ -103,17 +107,19 @@ function evaluateDequeueHostCandidate(hostId, {
       const { workspace: reported } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
       if (reported && (reported.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
         member, hostId, { workspaceId: reported.workspaceId }, nodeMap,
-      ).allowed) return reject('auth.hub/github-degraded', true);
+      ).allowed) return checkToolchains() || reject('auth.hub/github-degraded', true);
     }
     return reject(reason);
   }
   const workspaceId = workspace?.workspaceId || preferredWorkspaceId || '';
   if (!canMemberDispatchHost(member, hostId, { workspaceId }, nodeMap).allowed) return reject('acl_denied');
+  const toolchainRejection = checkToolchains();
+  if (toolchainRejection) return toolchainRejection;
   const { schedulable, blockingTaints, scorePenalty } = evaluateHostSchedulability({
     ...host, ...merged, ...(signedOut ? { adapterType: 'copilot-cli', copilotAuthStatus: 'signed_out' } : {}),
   }, {
     nowMs, machineLoad: machineLoads?.get(host), repo: targetRepo?.repo, requirePush: isWriteTask, workspace,
-    allowCordoned: allowMaintenance, allowMemoryPressure: allowMaintenance, requiredToolchains,
+    allowCordoned: allowMaintenance, allowMemoryPressure: allowMaintenance,
   });
   if (!schedulable) return { ...reject(blockingTaints[0].key, true), blockingTaints };
   // The bridge reports backlog, not a configurable slot limit. Do not jump its local queue.

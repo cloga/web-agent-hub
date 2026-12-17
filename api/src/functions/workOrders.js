@@ -160,7 +160,7 @@ const {
 } = require('../lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
-  projectHostRecoveryRoute, isHealthyHostRecoveryRoute, isWritableHostRecoveryRoute,
+  hostRecoveryExecutionMode, projectHostRecoveryRoute, isHealthyHostRecoveryRoute, isWritableHostRecoveryRoute,
 } = require('../lib/hostRestartRecovery');
 const {
   loadNodeAndHostMaps,
@@ -1615,7 +1615,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
 
   const taskType = gate.taskType;
-  if (taskType === 'review') executionMode = 'readonly';
+  if (taskType === 'review' && requiresRepoWrite(executionMode)) executionMode = 'readonly';
   const isWriteTask = requiresRepoWrite(executionMode);
   const requiredToolchains = normalizeRequiredToolchains(body.requiredToolchains ?? continuationSource?.configSnapshot?.requiredToolchains);
   if (!requiredToolchains || (Object.hasOwn(body, 'requiredToolchains') && (!candidateHostIds || body.requiredToolchains === null))) {
@@ -2926,6 +2926,15 @@ function continuationRevokedResponse(hostRestart) {
   } };
 }
 
+function isAutomaticHostReady(host, requiredToolchains, nowMs = Date.now()) {
+  return isHostOnline(host, nowMs) && host.online !== false && host.status !== 'offline'
+    && isHostExecutionHealthy(host, { requireSdk: true }) && !requiredToolchainTaints(host, requiredToolchains).length;
+}
+
+const automationHostUnavailable = () => ({ status: 409, jsonBody: {
+  code: 'AUTOMATION_HOST_UNAVAILABLE', error: 'The selected execution host no longer meets the frozen routing requirements.',
+} });
+
 async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, recoveryLease }) {
   const actor = {
     ok: true, actorType: 'host', member, delegatedBySuperMaster: true,
@@ -2939,12 +2948,14 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
   if (response.status >= 400 || !order) return response;
   const meta = order.automationMeta;
   const hostRestart = meta?.kind === HOST_RESTART_CONTINUATION;
+  const isWriteTask = requiresRepoWrite(order.configSnapshot?.executionMode);
   if (hostRestart && isWorkOrderStopped(order)) return continuationRevokedResponse(true);
   if (order.automationDispatchComplete) return response;
   const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
-    loadNodeAndHostMaps(store), hostRestart ? loadGithubReadinessBindings(store, member) : null,
+    loadNodeAndHostMaps(store), hostRestart && isWriteTask ? loadGithubReadinessBindings(store, member) : null,
   ]);
   const nowMs = Date.now();
+  const requiredToolchains = order.configSnapshot?.requiredToolchains;
   const routeHosts = hostRestart ? new Map(order.targetHostIds.flatMap((id) => {
     const heartbeat = hostMap.get(id);
     return heartbeat ? [[id, mergeAgentWithHeartbeat(nodeMap.get(id), heartbeat, nowMs, member, githubConfig,
@@ -2966,7 +2977,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     const heartbeat = hostMap.get(node.hostId);
     const route = hostRestart && heartbeat
       && projectHostRecoveryRoute(heartbeat, routeHosts.get(node.hostId), workspace?.matchedGit, nowMs);
-    if (!snapshot || !execution || !info || !isHostOnline(heartbeat, nowMs)
+    if (!snapshot || !execution || !info
       || !canMemberAccessAgentNode(member, node.hostId, nodeMap.get(node.hostId))
       || !canMemberDispatchHost(member, node.hostId, hostRestart ? workspace : info, nodeMap).allowed
       || !canMemberAccessSession(member, execution, nodeMap.get(node.hostId), nodeMap)
@@ -2974,11 +2985,12 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       || execution.workOrderId !== order.workOrderId || execution.workOrderRoomId !== order.roomId
       || !workspace?.ready || workspace.workspaceId !== snapshot.workspaceId
       || workspace.workspacePath !== snapshot.workspacePath
-      || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath
-      || (meta?.kind === LEAD_TRIAGE_CONTINUATION && (!isHostExecutionHealthy(heartbeat, { requireSdk: true })
-        || requiredToolchainTaints(heartbeat, order.configSnapshot?.requiredToolchains).length))
-      || (hostRestart && (!isHealthyHostRecoveryRoute(route) || !isWritableHostRecoveryRoute(route)))) {
+      || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath) {
       return automationRouteRevoked();
+    }
+    if (!isAutomaticHostReady(heartbeat, requiredToolchains, nowMs)
+      || (hostRestart && (!isHealthyHostRecoveryRoute(route, requiredToolchains) || (isWriteTask && !isWritableHostRecoveryRoute(route))))) {
+      return automationHostUnavailable();
     }
   }
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.
@@ -3005,9 +3017,9 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       }
       return true;
     };
-    let accessFailure, continuationSource;
+    let accessFailure, continuationSource, readinessChanged;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
-      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      const { hostMap: currentHosts, nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
       const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
         { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order, { targetRoomId: order.roomId });
       if (!access.ok) {
@@ -3015,6 +3027,10 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         return false;
       }
       continuationSource = access.sourceOrder;
+      if (!isAutomaticHostReady(currentHosts.get(node.hostId), requiredToolchains)) {
+        readinessChanged = true;
+        return false;
+      }
       if (hostRestart) {
         const { roomId, workOrderId } = order.continuationOf;
         const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
@@ -3029,7 +3045,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     } : undefined;
     if (authorizeDispatch && !await authorizeDispatch()) {
       if (hostRestart) await reconcileStoppedRestart(false);
-      return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
+      return readinessChanged ? automationHostUnavailable()
+        : accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
     }
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
@@ -3061,10 +3078,14 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       delivered = await dispatchTurnStartReliably(store, node.hostId, envelope, {
         requireDurability: true,
         authorizeDispatch,
-        ...(hostRestart && authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
+        ...(authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
       });
     } finally {
       if (hostRestart) stopped = await reconcileStoppedRestart(delivered?.reason !== 'already_delivered');
+    }
+    if (readinessChanged) {
+      await clearWorkOrderTurnDispatch(store, node);
+      return automationHostUnavailable();
     }
     if (stopped || (authorizeDispatch && delivered.reason === 'already_delivered')) {
       return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
@@ -3799,7 +3820,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   }
 
   const snap = existing.configSnapshot || {};
-  const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
+  const frozenExecMode = reworkActor?.hostRestartResume ? hostRecoveryExecutionMode(existing)
+    : EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   if (body.executionMode && isExecutionModeEscalation(body.executionMode, frozenExecMode)) {
     return {
       status: 403,
@@ -4097,6 +4119,7 @@ async function canDeliverWorkOrderAppend(store, workOrder, append, memberId, { b
   if (!memberId || !target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
     || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
     || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
+  if (append.hostRestartResume && !isAutomaticHostReady(await store.getHost(hostId), workOrder.configSnapshot?.requiredToolchains)) return false;
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
   return Boolean(await require('./sessionQueue').resolveQueueMember(store, memberId, target, hostId, {
     turnId: append.turnId, payload: { workspacePath, ...workOrderTurnFields(workOrder, append) },
@@ -4250,7 +4273,8 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   }
   if (await hasDeliveredAppend(store, workOrder, append)) return markQueued();
   if (!await authorizeDispatch()) return onVeto();
-  const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
+  const frozenExecMode = append.hostRestartResume ? hostRecoveryExecutionMode(workOrder)
+    : EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const nodeSnap = (snap.nodes && snap.nodes[targetHostId]) || {
     workspacePath: node.workspacePath || '',
     model: node.model || '',

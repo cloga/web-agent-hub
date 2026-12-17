@@ -46,9 +46,14 @@ async function observeCopilotTurn(store, hostId, message) {
   const completed = message.role === 'assistant' && (message.status === 'completed'
     || (!message.status && !message.workOrderWait && Number.isFinite(message.durationMs)));
   if (!failed && !completed) return;
-  await store.upsertHost({ hostId, copilotAuthStatus: failed ? 'signed_out' : 'authenticated' }, {
-    authOnly: true, authObservedAtMs: Date.parse(message.createdAt),
-  });
+  try {
+    await store.upsertHost({ hostId, copilotAuthStatus: failed ? 'signed_out' : 'authenticated' }, {
+      authOnly: true, authObservedAtMs: Date.parse(message.createdAt),
+    });
+  } catch {
+    // The receipt is already committed. Its settlement must not depend on the host projection.
+    console.warn('[host] COPILOT_AUTH_OBSERVATION_FAILED', { hostId, outcome: failed ? 'signed_out' : 'authenticated' });
+  }
 }
 
 module.exports = { COPILOT_SIGNED_OUT, normalizeCopilotAuthStatus, copilotAuthStatus, nextCopilotAuth,

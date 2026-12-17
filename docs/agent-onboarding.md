@@ -540,10 +540,14 @@ For new direct implementation/refactor or read-only orders, Super Master can pas
 already checked. The Hub filters by host/workspace ACLs, toolchain and
 execution readiness, then ranks by physical-machine pressure. Read-only orders
 can use a matching workspace without GitHub login or push/PR readiness; write
-orders still require verified push and PR capability. The dispatch API also
+orders still require verified push and PR capability. The `dispatch_task` tool and dispatch API
 accepts `requiredToolchains: ["az", "playwright"]` (either or both) with a candidate
 list. These are tool availability checks, not authorization to access Azure
 or a browser target, and carry over to dequeue and automatic reassignment.
+If no authorized matching candidate has the required tools, dispatch returns
+`NO_QUALIFIED_ROUTING_HOST` instead of waiting for capacity. A tool-ready
+candidate that is temporarily unavailable can still make the order eligible
+for capacity wait.
 
 The directory shows `copilotAuthStatus` and `authDegraded` separately from
 `online`. A Copilot CLI runtime reporting `signed_out` is excluded from

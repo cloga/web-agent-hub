@@ -361,6 +361,18 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   assert.equal(readonly.status, 201, JSON.stringify(readonly.jsonBody));
   assert.deepEqual(readonly.jsonBody.workOrder.targetHostIds, ['no-pr']);
   assert.deepEqual(readonly.jsonBody.workOrder.configSnapshot.requiredToolchains, ['az', 'playwright']);
+
+  await store.upsertHost({ hostId: 'a-idle', online: false, status: 'offline' });
+  const missingTool = await dispatch({ candidateHostIds: ['a-idle', 'cordoned', 'hot'], requiredToolchains: ['az'],
+    executionMode: 'readonly', taskType: 'research', independentTask: true, prompt: 'Inspect the existing code.' });
+  assert.equal(missingTool.status, 409, JSON.stringify(missingTool.jsonBody));
+  assert.equal(missingTool.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
+  assert.ok(missingTool.jsonBody.blockingTaintKeys.includes('node.hub/az-required'));
+  await store.setHostCordon('no-pr', true, 'maintenance');
+  const mixed = await dispatch({ candidateHostIds: ['a-idle', 'no-pr'], requiredToolchains: ['az'],
+    executionMode: 'readonly', taskType: 'research', independentTask: true, prompt: 'Inspect the existing code.' });
+  assert.equal(mixed.status, 201, JSON.stringify(mixed.jsonBody));
+  assert.equal(mixed.jsonBody.workOrder.dependencyState.waitingOn, 'host');
 });
 
 test('a late-bound dispatch keeps its executor reservation and honors only the approval it received', { timeout: 5000 }, async (t) => {

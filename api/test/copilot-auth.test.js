@@ -320,3 +320,32 @@ test('Copilot terminal receipts taint only the assigned runtime and recover with
   await heartbeat({ copilotAuthStatus: 'authenticated' });
   assert.equal((await card()).copilotAuthStatus, 'authenticated');
 });
+
+test('a failed auth observation cannot abort work-order and queue settlement', async (t) => {
+  const { store } = setup(t);
+  const sessionId = 'auth-storage-fault';
+  const turnId = 'turn-auth-failure';
+  const workOrderRoomId = 'room-auth-fault';
+  const workOrderId = 'wo-auth-fault';
+  await store.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli' });
+  await store.createSession({ sessionId: workOrderRoomId, hostId: 'pc', memberId: 'owner' });
+  await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner', workOrderId, workOrderRoomId });
+  await store.createWorkOrder(workOrderRoomId, {
+    workOrderId, status: 'running', targetHostIds: ['pc'],
+    nodes: { pc: { hostId: 'pc', execSessionId: sessionId, turnId, status: 'running' } },
+  });
+  await store.updateSession(sessionId, { queueActiveTurns: { [turnId]: { hostId: 'pc' } } });
+  const authWrite = t.mock.method(store, 'upsertHost', async () => { throw new Error('private storage diagnostic'); });
+  const warning = t.mock.method(console, 'warn', () => {});
+
+  const result = await handleAppendMessage(hostReq({
+    role: 'system', status: 'failed', turnId, content: 'This session is not signed in.',
+  }, 'pc', { sessionId }), { store });
+  assert.equal(result.status, 201);
+  assert.equal(authWrite.mock.calls[0].arguments[1].authOnly, true);
+  assert.equal((await store.listMessages(sessionId)).length, 1);
+  assert.equal((await store.getWorkOrder(workOrderRoomId, workOrderId)).nodes.pc.status, 'failed');
+  assert.equal((await store.getSession(sessionId)).queueActiveTurns?.[turnId], undefined);
+  assert.match(JSON.stringify(warning.mock.calls.map(({ arguments: args }) => args)), /COPILOT_AUTH_OBSERVATION_FAILED/);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls.map(({ arguments: args }) => args)), /private storage diagnostic/);
+});
