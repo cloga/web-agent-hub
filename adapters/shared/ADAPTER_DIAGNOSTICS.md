@@ -201,8 +201,12 @@ same-role requests remain FIFO. Native steering uses the participant key;
 fallback steering cancels only that role. Sync, shutdown persistence and stale
 recovery retain the original room ID and participant attribution.
 
-Shared heartbeats report `busy`, `status`, `activeTurnsCount`, and
-`queuedTurnsCount` (all local queues). Active counts exclude workspace preparation.
+Shared heartbeats report `busy`, `status`, `activeTurnsCount`, `queuedTurnsCount`,
+and a bounded `activeTurnIds` list. IDs include direct and work-order turns
+from preparation through settlement, plus locally queued turns. Active counts
+are occupied slots on the current worker; `busy` can stay true at zero local
+slots while a previous worker drains. Drain and capped inventories are not
+proof that a turn is absent.
 Diagnostic/upgrade `sessionIds` remain unqualified outer session IDs.
 Room-scoped MCP controls reuse the first still-live participant session instead
 of creating an unrelated idle SDK session; steering remains participant-exact.

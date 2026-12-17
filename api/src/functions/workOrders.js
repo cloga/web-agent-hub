@@ -18,7 +18,9 @@ const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostOnline } = require('../lib/hostCapacity');
-const { reportedTurnState } = require('../lib/turnLiveness');
+const {
+  reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+} = require('../lib/turnLiveness');
 const { evaluateDequeueHostCandidate, selectDequeueHost } = require('../lib/workOrderDequeueRouting');
 const { collectMachineLoads } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
@@ -680,6 +682,8 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
         resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
         error: resolvedNodeError,
+        ...(orphanRecovery && receipt.failurePhase === 'orphan' && resolvedNodeError.startsWith(`${ORPHAN_RUNNING_REASON}:`)
+          ? { failureReason: ORPHAN_RUNNING_REASON } : {}),
       };
       nodes[hostAuth.hostId] = nextNode;
       const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nodes);
@@ -866,24 +870,31 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   let hostMap = options.hostMap;
   if (!hostMap) ({ hostMap } = await loadNodeAndHostMaps(store));
   const settleUnregisteredTurn = async (entry, hostId, sessionId, allowAbsent) => {
-    const { turnId, startedAt, backgroundWait } = entry;
+    const { turnId, backgroundWait } = entry;
     if (!turnId || !sessionId || backgroundWait) return;
     const lost = (host) => {
-      const state = reportedTurnState(host, turnId, nowMs);
-      return state === 'stalled' || (allowAbsent && state === 'absent'
-        && Date.parse(host.lastSeenAt) - Date.parse(startedAt || '') >= 90_000);
+      if (allowAbsent && isWorkOrderTurnOrphaned(host, entry, nowMs)) return ORPHAN_RUNNING_REASON;
+      return reportedTurnState(host, turnId, nowMs) === 'stalled' ? 'stalled' : '';
     };
     if (!lost(hostMap.get(hostId))) return;
     const [session, host, pending] = await Promise.all([
       store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, turnId),
     ]);
     // Queue registrations have their own confirmation and CAS before clearing an orphan.
-    if (!lost(host) || pending || !session || session.queueActiveTurns?.[turnId]
+    const reason = lost(host);
+    if (!reason || pending || !session || session.archivedAt || session.queueActiveTurns?.[turnId]
       || session.superMasterActiveTurns?.[turnId]
       || session.queueOutbox?.some((item) => item.hostId === hostId && item.turnId === turnId)) return;
+    if (reason === ORPHAN_RUNNING_REASON) {
+      const messages = await store.listMessages(sessionId, 100);
+      if (hasRecentWorkOrderTurnActivity(messages, turnId, nowMs, 100)
+        || !isWorkOrderTurnOrphaned(await store.getHost(hostId), entry, nowMs)) return;
+    }
     const result = await replayWorkOrderReceipt({ params: { sessionId }, json: async () => ({
       turnId, role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
-      content: '宿主机已不再运行此回合，或长时间没有执行进展，已回收孤儿回合。',
+      content: reason === ORPHAN_RUNNING_REASON
+        ? `${ORPHAN_RUNNING_REASON}: 宿主机连续三次未报告此工单回合，已转入恢复。`
+        : '宿主机仍报告此回合，但长时间没有执行进展，已回收停滞回合。',
     }) }, { authenticatedHost: { hostId }, orphanedAt: nowMs, store });
     if (result.status >= 400) throw new Error(`Could not reconcile work-order turn ${turnId}: ${result.jsonBody.error}`);
     return store.getWorkOrder(roomId, workOrder.workOrderId);
@@ -1670,6 +1681,30 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       return { status: err.status || 400, jsonBody: { error: err.message, code: err.code || 'INVALID_FOLLOWUP_SPEC' } };
     }
   }
+  const parentHook = continuationSource?.followupHook;
+  const inheritedHook = body.followup == null && !(wakeOnTerminal && body.nextGoal != null)
+    && parentHook?.status !== FOLLOWUP_STATUSES.CANCELLED && !parentHook?.cancelledAt
+    && parentHook?.precondition && parentHook?.nextGoal ? parentHook : null;
+  const buildDispatchFollowup = (order, nowIso) => {
+    const spec = inheritedHook ? {
+      precondition: inheritedHook.precondition,
+      nextGoal: inheritedHook.nextGoal,
+      projectRepo: inheritedHook.projectRepo || effectiveProjectRepo?.repo,
+      dedupeKey: crypto.createHash('sha256').update(JSON.stringify([
+        inheritedHook.followupId || inheritedHook.dedupeKey, order.roomId, order.workOrderId,
+      ])).digest('hex').slice(0, 24),
+    } : followupSpec;
+    if (!spec) return null;
+    return buildInitialFollowupHook(order, spec, {
+      ownerMemberId: inheritedHook?.ownerMemberId || member.memberId,
+      ownerSuperMasterSessionId: inheritedHook?.ownerSuperMasterSessionId || order.dispatchedBySuperMasterSessionId
+        || (session.isSuperMaster ? session.sessionId : ''),
+      wakeOnTerminal: wakeOnTerminal || inheritedHook?.wakeOnTerminal,
+      source: { originKind: actor.actorType === 'host' ? 'tool' : 'api',
+        sourceMessageId, sourceTurnId, registeredByHostId: actor.hostId || '', registeredByMemberId: member.memberId },
+      nowIso,
+    });
+  };
 
   // Native dependsOn[] + conflictScope / conflictPaths validation and persistent queued_blocked enqueue
   const depNorm = normalizeDependsOn(body.dependsOn, {
@@ -1930,19 +1965,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       batchAttempt: 1,
       summaryAttempt: 0,
     };
-    if (followupSpec) {
-      queuedWo.followupHook = buildInitialFollowupHook(queuedWo, followupSpec, {
-        ownerMemberId: member.memberId,
-        ownerSuperMasterSessionId: queuedWo.dispatchedBySuperMasterSessionId || '',
-        wakeOnTerminal,
-        source: {
-          originKind: actor.actorType === 'host' ? 'tool' : 'api',
-          registeredByHostId: actor.hostId || '',
-          registeredByMemberId: member.memberId,
-        },
-        nowIso: nowIsoQueued,
-      });
-    }
+    const hook = buildDispatchFollowup(queuedWo, nowIsoQueued);
+    if (hook) queuedWo.followupHook = hook;
     return queuedWo;
   }
 
@@ -2644,21 +2668,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     batchAttempt: 1,
     summaryAttempt: allImmediatelyTerminal ? 1 : 0,
   };
-  if (followupSpec) {
-    workOrder.followupHook = buildInitialFollowupHook(workOrder, followupSpec, {
-      ownerMemberId: member.memberId,
-      ownerSuperMasterSessionId: dispatchedBySuperMasterSessionId || (session.isSuperMaster ? session.sessionId : ''),
-      wakeOnTerminal,
-      source: {
-        originKind: actor.actorType === 'host' ? 'tool' : 'api',
-        sourceMessageId,
-        sourceTurnId,
-        registeredByHostId: actor.hostId || '',
-        registeredByMemberId: member.memberId,
-      },
-      nowIso,
-    });
-  }
+  const dispatchFollowup = buildDispatchFollowup(workOrder, nowIso);
+  if (dispatchFollowup) workOrder.followupHook = dispatchFollowup;
 
   if (continuationReserved) {
     const discardExecutionSessions = async () => {

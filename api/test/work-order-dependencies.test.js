@@ -94,6 +94,44 @@ async function createDependencyFixture(t) {
   return { store, smSession, sent };
 }
 
+test('queued and immediate continuations inherit the durable hook unless replaced or cancelled', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+  const repo = 'example/project';
+  const parentHook = { status: 'registered', followupId: 'fu_parent', ownerMemberId: 'owner',
+    ownerSuperMasterSessionId: sessionId, precondition: { kind: 'pr_merged', repo, prNumber: 17 },
+    nextGoal: 'Confirm rollout after the merge', dedupeKey: 'parent', wakeOnTerminal: true };
+  for (const [suffix, options, status] of [
+    ['queued', { dependsOn: ['gate'] }, 'registered'],
+    ['immediate', {}, 'registered'],
+    ['explicit', { followup: { precondition: 'terminal', nextGoal: 'Use a new goal' } }, 'registered'],
+    ['cancelled', {}, 'cancelled'],
+  ]) {
+    const workOrderId = `parent_${suffix}`;
+    const base = { createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' } };
+    await store.createWorkOrder(sessionId, { ...base, workOrderId, status: 'failed', targetHostIds: ['worker-a'],
+      nodes: { 'worker-a': { status: 'failed' } }, followupHook: { ...parentHook, status } });
+    if (suffix === 'queued') await store.createWorkOrder(sessionId, { ...base, workOrderId: 'gate', status: 'running' });
+    const response = await sessions.handleCreateWorkOrder(makeReq({
+      params: { sessionId }, headers: { cookie: ownerCookie() },
+      body: { projectRepo: repo, targetHostId: 'worker-a', title: suffix, prompt: `Continue ${suffix}`,
+        acceptanceCriteria: ['Verify completion'], executionMode: 'hitl', continuationOf: { roomId: sessionId, workOrderId }, ...options },
+    }));
+    assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+    const hook = (await store.getWorkOrder(sessionId, response.jsonBody.workOrder.workOrderId)).followupHook;
+    if (suffix === 'cancelled') {
+      assert.equal(hook, undefined);
+    } else if (suffix === 'explicit') {
+      assert.equal(hook.nextGoal, 'Use a new goal');
+    } else {
+      for (const key of ['ownerSuperMasterSessionId', 'precondition', 'nextGoal', 'wakeOnTerminal']) {
+        assert.deepEqual(hook?.[key], parentHook[key], `${suffix}: ${key}`);
+      }
+      assert.notEqual(hook.dedupeKey, parentHook.dedupeKey);
+    }
+  }
+});
+
 test('scheduler and monitor leave a recovered order waiting on its host without rewriting it', async (t) => {
   const { store, smSession, sent } = await createDependencyFixture(t);
   const roomId = smSession.sessionId;
@@ -669,6 +707,27 @@ const lineageRef = (workOrderId, kind = 'verified') => ({ kind, workOrderId, roo
 const lineageOrder = (workOrderId, patch = {}) => ({
   workOrderId, roomId: 'room', createdBy: { memberId: 'owner' }, projectRepo: { repo: 'example/project' },
   status: 'completed', ...patch,
+});
+
+test('explicit PR stalls require authoritative PR state and no live recovery in the latest tracked lineage', async () => {
+  const repo = 'example/project';
+  const pr = { kind: 'pr_merged', repo, prNumber: 27 };
+  const early = lineageOrder('early', { status: 'running', prNumber: 27, createdAt: '2026-12-15T00:00:00Z' });
+  const latest = lineageOrder('latest', { status: 'blocked', prNumber: 27, createdAt: '2026-12-16T00:00:00Z' });
+  const successor = lineageOrder('recovery', { status: 'running', continuationOf: lineageRef('latest') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [pr] });
+  const evaluate = (state, orders = [early, latest], dependsOn = [pr]) => evaluateWorkOrderDependencies(
+    { ...queue, dependsOn }, { roomOrders: orders, prReader: async () => state, monitor: true },
+  );
+  const open = { state: 'open', merged: false };
+  assert.equal((await evaluate(open)).stallReason, `pr:${repo}#27:blocked`);
+  assert.equal((await evaluate(open, [early, latest, successor])).stallReason, undefined);
+  assert.equal((await evaluate({ state: 'closed', merged: false })).stallReason, `pr:${repo}#27:closed_unmerged`);
+  assert.equal((await evaluate({ unavailable: true })).stallReason, undefined);
+  assert.equal((await evaluate({ state: 'closed', merged: true })).state, 'ready');
+  const failed = { ...latest, status: 'failed', prNumber: undefined };
+  assert.equal((await evaluate(null, [failed], [lineageRef('latest')])).stallReason, 'work_order:latest:failed');
+  assert.equal((await evaluate(null, [failed, successor], [lineageRef('latest')])).stallReason, undefined);
 });
 
 test('dependencies follow explicit, reverse, pivot and bound PR lineage to the actual live successor', async () => {

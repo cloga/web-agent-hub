@@ -1,11 +1,13 @@
 'use strict';
 
-const { isStalledTurnActivity, reportedTurnState } = require('../lib/turnLiveness');
+const {
+  isStalledTurnActivity, reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+} = require('../lib/turnLiveness');
 
 const { isDeepStrictEqual } = require('node:util');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const {
-  appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
+  appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findBoundMainNode, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
   isFencedAppendPending, matchesAppendRegistration, persistExecutionReceipt,
 } = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
@@ -1012,7 +1014,8 @@ async function recoverHostQueues(store, hostId, {
             && !sessionListedActive;
           if (!turnUnavailable(turnId) && !hostRestartedPastDrain) continue;
           if (outboxTurnIds.has(turnId) || await store.getPendingTurn(hostId, turnId)) continue;
-          if (workOrderExecution && !stalled && (idleConfirmed || hostRestartedPastDrain || activeTurnSet)) {
+          let orphanedWorkOrder = false;
+          if (workOrderExecution && !stalled) {
             const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
             const append = findBoundAppend(order, hostId, session.sessionId, turnId);
             if (isActiveAppend(append) && !append.backgroundWait) {
@@ -1030,9 +1033,15 @@ async function recoverHostQueues(store, hostId, {
               }
               continue;
             }
+            const node = findBoundMainNode(order, hostId, session.sessionId, turnId);
+            if (node && !(Date.parse(node.backgroundWait?.deadlineAt || '') <= now)) {
+              if (!isWorkOrderTurnOrphaned(await store.getHost(hostId), node, now)
+                || hasRecentWorkOrderTurnActivity(messages, turnId, now, 500)) continue;
+              orphanedWorkOrder = true;
+            }
           }
-          if (!idleConfirmed && !hostRestartedPastDrain) continue;
-          if (!hostRestartedPastDrain) {
+          if (!orphanedWorkOrder && !idleConfirmed && !hostRestartedPastDrain) continue;
+          if (!orphanedWorkOrder && !hostRestartedPastDrain) {
             const observedMs = Date.parse(turn.idleObservedAt || '');
             if (!Number.isFinite(observedMs)) {
               await store.mutateSession(session.sessionId, (latest) => {
@@ -1074,11 +1083,12 @@ async function recoverHostQueues(store, hostId, {
             status: 'failed',
             failurePhase: 'orphan',
             zeroSideEffect: false,
-            ...(restartObservedIdle && sessionIdle ? {
+            ...(!orphanedWorkOrder && restartObservedIdle && sessionIdle ? {
               interruption: { reason: 'worker_restart', interruptedTurnId: turnId,
                 hadToolExecution: null, recoverable: false },
             } : {}),
-            content: stalled ? '宿主机仍报告此回合，但长时间没有执行进展，已回收停滞回合。' : pauseInteractiveQueue
+            content: orphanedWorkOrder ? `${ORPHAN_RUNNING_REASON}: 宿主机连续三次未报告此工单回合，已转入恢复。`
+              : stalled ? '宿主机仍报告此回合，但长时间没有执行进展，已回收停滞回合。' : pauseInteractiveQueue
               ? '上一回合因宿主机重启或中断未返回结果，后续队列已暂停等待恢复或跳过。'
               : '上一回合因宿主机重启或中断未返回结果，已自动清理。',
             createdAt: new Date(now).toISOString(),

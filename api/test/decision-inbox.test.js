@@ -23,6 +23,14 @@ const old = {
   completedAt: '2026-12-10T00:00:00Z', ownerKind: 'super_master',
 };
 
+test('exhausted incomplete triage is visible without creating an approval gate', () => {
+  const order = { ...old, verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 };
+  assert.equal(inbox.needsHumanDecision(order), true);
+  assert.equal(inbox.countWorkOrderBuckets([order], NOW).needsDecision, 1);
+  assert.equal(inbox.needsHumanDecision({ ...order, triageAttempts: 1 }), false);
+  assert.equal(inbox.needsHumanDecision({ ...order, humanResolvedAt: new Date(NOW).toISOString() }), false);
+});
+
 test('active status and Decision Inbox agree for closed deliveries and genuine review gates', () => {
   const { isActiveWorkOrderForStatus } = require('../src/lib/workOrders');
   const dirty = {

@@ -34,6 +34,7 @@ const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+const { runFactoryMetamonitor } = require('../src/lib/factoryMetamonitor');
 const { reconcileClosedHumanBoundary } = require('../src/lib/humanBoundaryGate');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
@@ -1734,10 +1735,17 @@ test('heartbeat replays primary receipts after a crash and honors the background
         const store = create();
         const complete = await startEvidenceOrder(store, { append: true });
         const now = Date.now();
-        await store.upsertHost({ hostId: 'worker', lastSeen: new Date(now).toISOString() });
         await store.mutateWorkOrder('room', 'evidence', (order) => ({
-          patch: { appends: [{ ...order.appends[0], turnId: 't_next' }] },
+          patch: { appends: [{ ...order.appends[0], turnId: 't_next' }],
+            nodes: { worker: { ...order.nodes.worker, startedAt: new Date(now - 3600_000).toISOString() } } },
         }));
+        let seenAt = now;
+        t.mock.method(Date, 'now', () => seenAt);
+        for (const offset of [-60_000, -30_000, 0]) {
+          seenAt = now + offset;
+          await store.upsertHost({ hostId: 'worker', startedAt: new Date(now - 3600_000).toISOString(),
+            busy: false, activeTurnIds: [], activeTurnsCount: 0, queuedTurnsCount: 0 });
+        }
         await store.updateSession('execution', {
           queueActiveTurns: { original: { hostId: 'worker', createdAt: new Date(now - 3600000).toISOString() } },
           queuedTurns: [{ id: 'next', prompt: 'Run the next turn', createdBy: 'owner', createdAt: new Date(now).toISOString() }],
@@ -2312,6 +2320,66 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(fetched.configSnapshot.projectRepo.repo, 'cloga/web-agent-hub');
     assert.equal(fetched.appends.length, 1);
     assert.equal(fetched.appends[0].appendId, 'app_1');
+  });
+
+  test(`store parity [${name}]: exhausted triage and a stalled dependency notify their owner once`, async () => {
+    const store = create();
+    const roomId = 'sm_closure';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const repo = 'example/project';
+    const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+    await store.createSession({ sessionId: roomId, memberId: 'owner', hostId, isSuperMaster: true });
+    const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
+      ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
+      configSnapshot: { projectRepo: { repo } } };
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed',
+      verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dependsOn: [{ kind: 'verified', roomId, repo, workOrderId: 'upstream' }] });
+    assert.equal(classifyWorkOrder(await store.getWorkOrder(roomId, 'upstream')), 'needs_decision');
+    for (const time of [nowMs, nowMs + 60_000]) {
+      await runFactoryMetamonitor({ store, nowMs: time, members });
+      const order = await store.getWorkOrder(roomId, 'downstream');
+      assert.equal(order.status, 'queued_blocked');
+      assert.equal(order.dependencyState?.stalled, true);
+      assert.equal(order.dependencyState.stallReason, 'work_order:upstream:lead_triage_incomplete');
+      assert.equal(order.dependencyState.stalledAt, new Date(nowMs).toISOString());
+    }
+    const messages = await store.listMessages(roomId, 20);
+    for (const kind of ['dependency_upstream_stalled', 'lead_triage_exhausted']) {
+      assert.equal(messages.filter((message) => message.content.startsWith(`[${kind}]`)).length, 1);
+    }
+  });
+
+  test(`store parity [${name}]: running orphan requires three consecutive heartbeats and 180 seconds`, async (t) => {
+    const store = create();
+    const started = Date.parse('2026-12-17T08:00:00Z');
+    const startedAt = new Date(started).toISOString();
+    let now = started;
+    t.mock.method(Date, 'now', () => now);
+    await store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room' });
+    await store.createSession({ sessionId: 'execution', memberId: 'owner', hostId: 'worker',
+      workOrderId: 'order', workOrderRoomId: 'room' });
+    await store.createWorkOrder('room', { roomId: 'room', workOrderId: 'order', status: 'running',
+      targetHostIds: ['worker'], nodes: { worker: { status: 'running', turnId: 't_work', execSessionId: 'execution', startedAt } } });
+    for (const [seconds, activeTurnIds, expectLost] of [
+      [120, [], false], [150, [], false], [175, [], false], [180, ['t_work'], false],
+      [210, [], false], [240, [], false], [270, undefined, false], [300, [], false], [330, [], false], [360, [], false],
+      [420, [], false], [470, [], false], [480, [], true],
+    ]) {
+      now = started + seconds * 1000;
+      if (seconds === 300) await store.appendMessage('execution', { turnId: 't_work', role: 'system',
+        content: 'Runner activity', createdAt: new Date(now).toISOString() });
+      const host = await store.upsertHost({ hostId: 'worker', startedAt, busy: false, activeTurnsCount: 0,
+        queuedTurnsCount: activeTurnIds?.length || 0, activeTurnIds });
+      const order = await reconcileWorkOrderLiveness(store, 'room', await store.getWorkOrder('room', 'order'), now, {
+        hostMap: new Map([['worker', host]]),
+      });
+      assert.equal(order.nodes.worker.status, expectLost ? 'failed' : 'running', `heartbeat at ${seconds}s`);
+      if (expectLost) assert.equal(order.nodes.worker.failureReason, 'orphan_running_turn_lost');
+    }
   });
 
   test(`store parity [${name}]: workOrder round-trip preserves host-restart recovery and handback boundary fields`, async () => {

@@ -298,6 +298,13 @@ const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersed
   || order.archivedAt || order.cancelledAt || order.revokedAt || ['cancelled', 'archived', 'superseded'].includes(order.status)
   || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
 
+function hasExhaustedLeadTriage(order) {
+  const max = order?.maxTriageAttempts;
+  return order?.verificationStatus === LEAD_TRIAGE_INCOMPLETE
+    && Number.isSafeInteger(order.triageAttempts)
+    && order.triageAttempts >= (Number.isSafeInteger(max) && max > 0 ? max : 2);
+}
+
 function isActiveLeadTriageRun(session, order, nowMs = Date.now()) {
   // The child stores its triage run ID in the existing isolated-session binding field.
   const leadTriageRunId = session.verificationRunId;
@@ -806,7 +813,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 }
 
 module.exports = {
-  LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
+  LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS, hasExhaustedLeadTriage,
   MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
   HOST_INFRA_RECOVERY, hostRecoveryLimit, isSingleHostInfraFailure,
   isHostRestartInterruption, triageWakeOrdinal, handbackAttempt, isActiveLeadTriageRun,

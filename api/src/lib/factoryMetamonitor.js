@@ -17,6 +17,9 @@ const {
   LEAD_TRIAGE_INCOMPLETE,
   TRIAGE_DEADLINE_MS,
   triageWakeOrdinal,
+  hasExhaustedLeadTriage,
+  resolveLeadTriageParent,
+  canAccessLeadTriage,
   needsLeadTriageHandback,
   isLeadTriageHandbackRetryDue,
 } = require('./leadTriage');
@@ -39,9 +42,50 @@ const {
   isQueuedHostWait, persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 const { matchesDependencyScope } = require('./workOrderLineage');
+const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
+
+async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, content }) {
+  if (!member || order.closureNotices?.[kind]?.deliveredAt) return;
+  const parent = await resolveLeadTriageParent(store, order);
+  if (parent?.memberId !== member.memberId) return;
+  const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  if (!await canAccessLeadTriage(store, member, parent, order, nodes)) return;
+  const { roomId, workOrderId } = order;
+  const claim = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    const prior = current.closureNotices?.[kind];
+    if (!eligible(current) || prior?.deliveredAt || prior?.leaseUntil > nowMs
+      || current.dispatchedBySuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return { abort: true };
+    const next = { sessionId: parent.sessionId, leaseUntil: nowMs + 120_000,
+      ...(prior?.sessionId !== parent.sessionId && prior?.sessionId ? { previousSessionId: prior.sessionId } : {}) };
+    return { patch: { closureNotices: { ...current.closureNotices, [kind]: next } }, result: next };
+  });
+  if (!claim.result) return;
+  const { sessionId, previousSessionId, leaseUntil } = claim.result;
+  const messageId = `m_closure_${hashId([kind, roomId, workOrderId])}`;
+  const previouslyDelivered = previousSessionId && await store.getInsertedMessage(previousSessionId, messageId);
+  if (!previouslyDelivered && !await store.getInsertedMessage(sessionId, messageId)) {
+    const current = await store.getWorkOrder(roomId, workOrderId);
+    const owner = current && await resolveLeadTriageParent(store, current);
+    if (!eligible(current) || owner?.sessionId !== sessionId || current.closureNotices?.[kind]?.leaseUntil !== leaseUntil
+      || !await canAccessLeadTriage(store, member, owner, current, nodes)) return;
+    const message = await store.appendMessage(sessionId, { messageId, role: 'system', senderType: 'system',
+      content: `[${kind}] ${roomId}/${workOrderId}: ${content}` }, { insertOnly: true });
+    await require('./webPubSub').sendToGroup({
+      group: sessionGroup(sessionId),
+      message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId }),
+    }).catch((error) => console.warn('[work-order.closure] Notice stored; realtime delivery unavailable.', kind, error?.message));
+  }
+  await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    const notice = current.closureNotices?.[kind];
+    return notice?.leaseUntil === leaseUntil && notice.sessionId === sessionId
+      ? { patch: { closureNotices: { ...current.closureNotices, [kind]: {
+        sessionId: previouslyDelivered ? previousSessionId : sessionId, deliveredAt: new Date(nowMs).toISOString(),
+      } } } } : { abort: true };
+  });
+}
 
 const CONTROL_PLANES = Object.freeze([
   'roomBatchSweep',
@@ -696,7 +740,7 @@ async function checkVerifiedMergeCandidates(candidates, { signal, env, concurren
 
 async function evaluateSchedulerFollowupPlane({
   orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env, priorScan,
-  store, sessionById, dependencyRepair,
+  store, sessionById, dependencyRepair, members,
 }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.schedulerStallMs;
@@ -758,6 +802,25 @@ async function evaluateSchedulerFollowupPlane({
   const verifiedMergeCandidates = [];
   const stalledHandbacks = [];
   const failedItems = [];
+  const notify = async (order, spec) => {
+    if (!(dependencyRepair?.noticesRemaining > 0) || order.closureNotices?.[spec.kind]?.deliveredAt) return;
+    const ownerId = order.createdBy?.memberId || sessionById.get(order.roomId)?.memberId;
+    dependencyRepair.noticesRemaining--;
+    try {
+      roomSweepSignal()?.throwIfAborted();
+      await recordClosureNotice(store, order, members.find((member) => member.memberId === ownerId), nowMs, spec);
+    } catch (error) {
+      failedItems.push({ kind: 'work_order_closure_notice_failed', roomId: order.roomId, workOrderId: order.workOrderId,
+        reason: redact(error?.message || String(error), 160) });
+    }
+  };
+  const isExhausted = (order) => hasExhaustedLeadTriage(order) && !isSupersededOrClosedOrder(order)
+    && !hasLiveWork(order) && !order.continuationReservation;
+  const hasStalledDependency = (order) => order?.dependencyState?.stalled === true
+    && ((order.status === 'queued_blocked' && !isSupersededOrClosedOrder(order))
+      || (order.closedReason === 'dependency_permanently_blocked' && !order.stoppedAt && !order.humanResolvedAt));
+  const stalledDependencyNotice = { kind: 'dependency_upstream_stalled', eligible: hasStalledDependency,
+    content: '上游依赖已停滞。请核对依赖状态及现有恢复路径；不要绕过审批或依赖。' };
 
   // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
   const followupScopeCounts = new Map();
@@ -773,7 +836,13 @@ async function evaluateSchedulerFollowupPlane({
   const offset = Math.floor(nowMs / METAMONITOR_INTERVAL_MS) % (orders.length || 1);
   for (let cursor = 0; cursor < orders.length; cursor++) {
     const order = orders[(cursor + offset) % orders.length];
-    if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
+    if (!order || isInternalWorkOrder(order)) continue;
+    if (isSupersededOrClosedOrder(order)) {
+      if (hasStalledDependency(order)) await notify(order, stalledDependencyNotice);
+      continue;
+    }
+    if (isExhausted(order)) await notify(order, { kind: 'lead_triage_exhausted', eligible: isExhausted,
+      content: '自治分诊次数已用尽。请在决策收件箱核对工单与授权，再决定下一步。' });
     const roomOrders = ordersByRoom.get(order.roomId) || [order];
     const mergeCandidate = verifiedMergeCandidate(order, mergeOrders, nowMs);
     if (mergeCandidate) verifiedMergeCandidates.push(mergeCandidate);
@@ -797,18 +866,22 @@ async function evaluateSchedulerFollowupPlane({
       }
       const context = dependencyContexts.get(order.roomId);
       let depEval;
+      let current = order;
       try {
         depEval = await evaluateWorkOrderDependencies(order, {
           context, nowMs, monitor: true, prReader: readStalePr,
         });
         const recoverable = depEval.stallEvidence.recoverable;
-        if (recoverable.length && dependencyRepair?.remaining > 0
+        if (dependencyRepair?.remaining > 0
           && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
           roomSweepSignal()?.throwIfAborted();
-          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, recoverable });
+          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, {
+            nowMs, recoverable: recoverable.length ? recoverable : null, monitorStallOnly: !recoverable.length,
+          });
           if (updated) {
+            current = updated;
             dependencyRepair.remaining--;
-            dependencyRecoveries.push({
+            if (recoverable.length) dependencyRecoveries.push({
               roomId: updated.roomId, workOrderId: updated.workOrderId, ...updated.dependencyRecovery,
             });
           }
@@ -826,7 +899,8 @@ async function evaluateSchedulerFollowupPlane({
       const promotionStallMs = followedReplacement ? Math.max(stallMs, DEAD_PREREQUISITE_AGE_MS) : stallMs;
       const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
-      if (deadPrerequisites.length) {
+      if (depEval?.stallReason && hasStalledDependency(current)) await notify(current, stalledDependencyNotice);
+      if (deadPrerequisites.length || (depEval?.stallReason && effectiveAgeMs >= DEAD_PREREQUISITE_AGE_MS)) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_dead_prereq',
           prerequisiteIds: deadPrerequisites,
@@ -1707,7 +1781,7 @@ async function evaluateFactorySnapshot({
       orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet,
       planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds, readSignal, env,
       priorScan: persistedState?.verifiedMergeScan,
-      store, sessionById, dependencyRepair,
+      store, sessionById, dependencyRepair, members: resolvedMembers,
     }),
   ]);
   const verification = evaluateVerificationPlane({
@@ -1855,7 +1929,8 @@ async function runFactoryMetamonitor({
   let savedSnapshot = null;
   let persisted = false;
   let persistError = null;
-  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, recoveries: [], prReads: new Map() };
+  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES,
+    recoveries: [], prReads: new Map() };
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
     let slot = null;
@@ -1865,7 +1940,7 @@ async function runFactoryMetamonitor({
       persistError = redact(error?.message || String(error), 240);
       savedSnapshot = await evaluateFactorySnapshot({
         store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: null,
-      }, { ...dependencyRepair, remaining: 0 });
+      }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
       break;
     }
 

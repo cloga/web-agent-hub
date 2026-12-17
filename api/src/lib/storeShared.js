@@ -717,6 +717,7 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
     next.turnActivity = [...next.turnActivity];
     while (next.turnActivity.length && JSON.stringify(next).length > maxChars) next.turnActivity.pop();
   }
+  if (next.turnInventory && JSON.stringify(next).length > maxChars) next.turnInventory = null;
 
   return next;
 }
