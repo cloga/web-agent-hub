@@ -43,8 +43,22 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   setting unless its request explicitly includes `oauthClientId`. Azure uses ETags
   so concurrent edits to different fields cannot overwrite each other. Invalid IDs
   already in storage are ignored so the fallback and settings repair remain available.
-- Inventory is allowlisted to `{cliAvailable,cliUpgradeRequired?,cliVersion?,probeTimedOut?,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
-  at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
+- Inventory is allowlisted, at most 16 profiles, GitHub.com only. Both adapters share the isolated
+  profile lifecycle recorder. It atomically rewrites `auth-events.jsonl` beside the profile with a
+  `0o600` create mode, rejecting links and keeping at most 100 records / 64 KiB. It never writes
+  diagnostics for the native/default config. Initial probes and status/reason changes are recorded;
+  unchanged probes do not write. The recorder emits typed metadata, never raw subprocess output,
+  OAuth responses, credentials, or device codes. Token markers are the type and first eight hex
+  digits of SHA-256, when a file-backed credential can be identified. A 401 identifies the rejected
+  credential, not whether GitHub evicted it, revoked it, or rejected it for another reason.
+- Owner-only `GET /api/github-auth/config` correlates hosts by `machineGroupId` and includes up to
+  ten recent events per profile (oldest first), latest transition and reason, expiry and refresh
+  timestamps, and counters. Counters reflect the retained host ring, not an all-time metric:
+  refresh success/failure/reuse count recorded refresh attempts and lock reuse, and consecutive failures count
+  recorded failures since recovery, not repeated identical probes. A shared same-machine ring can
+  appear on multiple hosts; attribute entries by event `hostId` when available. Timelines may be
+  shortened under the host record storage budget before trimming profile inventory. Older adapters
+  omit these fields. The global directory projects scalar profile summaries only, with no timeline.
 - Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.
   Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never
   a browser-supplied ID. Without a dispatched ID the host may use its own local setting. Actions add

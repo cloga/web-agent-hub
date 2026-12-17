@@ -601,6 +601,18 @@ function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CH
   return next;
 }
 
+function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  // Discard the oldest timeline entries before optional profile inventory or live host state.
+  for (let count = 10; count > 0 && JSON.stringify(record).length > maxChars; count--) {
+    for (const profile of record.githubAuth.profiles) {
+      if (profile.recentEvents?.length !== count) continue;
+      if (count === 1) delete profile.recentEvents;
+      else profile.recentEvents.shift();
+      if (JSON.stringify(record).length <= maxChars) return;
+    }
+  }
+}
+
 function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   if (record.controlPlane && Object.hasOwn(record.controlPlane, 'probes')) {
     const { probes: raw, ...controlPlane } = record.controlPlane;
@@ -610,8 +622,9 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   if (Object.hasOwn(record, 'githubAuth')) {
     record = { ...record, githubAuth: sanitizeGithubAuth(record.githubAuth) };
     if (JSON.stringify(record).length > maxChars && record.githubAuth) {
-      record.githubAuth = { ...record.githubAuth, profiles: [...record.githubAuth.profiles] };
-      while (JSON.stringify(record).length > maxChars && record.githubAuth.profiles.length) record.githubAuth.profiles.pop();
+      const { profiles } = record.githubAuth;
+      trimGithubEventsToHostBudget(record, maxChars);
+      while (JSON.stringify(record).length > maxChars && profiles.length) profiles.pop();
       if (JSON.stringify(record).length > maxChars) delete record.githubAuth;
     }
   }
@@ -1176,7 +1189,7 @@ module.exports = {
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   MAX_HOST_PAYLOAD_CHARS, SUPER_MASTER_RUN_CAS_ATTEMPTS,
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
-  fitWorkOrderRecordToBudget, fitHostRecordToBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
+  fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
   sanitizeHiddenWorkspaces, sanitizeAgentLabels, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
   ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,

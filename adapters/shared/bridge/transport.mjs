@@ -213,13 +213,18 @@ export const transportMethods = {
       for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
         if (profileId === 'default') continue;
         const previous = profileMetadata.get(profileId);
-        if (typeof previous?.refreshable === 'boolean' && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
+        if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
+          && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
+        const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
+          refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
+        const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
+          consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
         if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
-          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
+          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
         } else if (!login && previous?.status === 'authenticated'
           && !inconclusiveProfiles.has(profileId)
           && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
-          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required' });
+          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
         }
       }
       const payload = {

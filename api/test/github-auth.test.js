@@ -453,6 +453,72 @@ test('heartbeat inventory is bounded, allowlisted, persisted and owner-only with
   assert.ok(JSON.stringify(large).length <= 28000);
 });
 
+test('only owner config returns bounded, allowlisted GitHub auth diagnostics with machine correlation', async (t) => {
+  const { store } = setup(t);
+  const ts = new Date().toISOString();
+  const machineGroupId = `mg_${'8'.repeat(32)}`;
+  const secret = 'ghp_fixture_access_credential', deviceCode = 'ABCD-1234', oldSecret = 'F1'.repeat(20);
+  const event = { ts, event: 'probe_transition', profileId: 'work', status: 'auth_required', prevStatus: 'authenticated',
+    reason: 'github_unauthorized', httpStatus: 401, tokenTypePrefix: 'ghp', tokenFingerprint: 'abc123ab',
+    tokenAgeSec: 3600, expiresAt: ts, durationMs: 200, hostId: 'sibling', machineGroupId, login: 'octocat' };
+  const invalid = { ...event, event: 'probe_error', hostId: deviceCode, login: secret, reason: oldSecret,
+    tokenFingerprint: secret, tokenTypePrefix: 'Bearer fixture', durationMs: '1', tokenAgeSec: -1,
+    machineGroupId: secret, httpStatus: 999, expiresAt: deviceCode, access_token: secret,
+    refresh_token: oldSecret, userCode: deviceCode, client_secret: 'CLIENT_SECRET_FIXTURE' };
+  const raw = { cliAvailable: true, profiles: [{ ...profile(), lastReason: 'github_unauthorized', lastTransitionAt: ts,
+    lastHttpStatus: 401, consecutiveFailures: 2, refreshSuccesses: 1, refreshFailures: 2, refreshReuses: 3,
+    lastFailureReason: secret, tokenFingerprint: oldSecret, tokenTypePrefix: 'ghp',
+    recentEvents: [...Array.from({ length: 11 }, (_, i) => ({ ...event, durationMs: i })), event, invalid,
+      { ...event, profileId: 'other' }, { ...event, ts: oldSecret }, { ...event, event: secret }] },
+  { ...profile(), profileId: secret }] };
+  await handleHostHeartbeat(hostRequest({ githubAuth: raw, machineGroupId }));
+  await store.upsertHost({ hostId: 'legacy', machineGroupId, githubAuth: { cliAvailable: true, profiles: [profile('older')] } });
+  assert.equal((await handlers.handleGetGithubConfig(request({}, null))).status, 401);
+  assert.equal((await handlers.handleGetGithubConfig(request({}, 'family'))).status, 403);
+  const owner = await handlers.handleGetGithubConfig(request());
+  assert.equal(owner.status, 200);
+  assert.equal(owner.headers['Cache-Control'], 'no-store');
+  const host = owner.jsonBody.hosts.find(({ hostId }) => hostId === 'pc');
+  assert.equal(host.machineGroupId, machineGroupId);
+  const [diagnostics] = host.githubAuth.profiles;
+  assert.equal(host.githubAuth.profiles.length, 1);
+  assert.equal(diagnostics.recentEvents.length, 7);
+  assert.deepEqual(diagnostics.recentEvents.at(-2), event);
+  assert.deepEqual(diagnostics.recentEvents.at(-1), {
+    ts, event: 'probe_error', profileId: 'work', status: 'auth_required', prevStatus: 'authenticated',
+  });
+  assert.equal(diagnostics.refreshFailures, 2);
+  assert.equal(diagnostics.refreshSuccesses, 1);
+  assert.equal(diagnostics.refreshReuses, 3);
+  assert.equal(diagnostics.consecutiveFailures, 2);
+  assert.equal(owner.jsonBody.hosts.find(({ hostId }) => hostId === 'legacy').githubAuth.profiles[0].recentEvents, undefined);
+  for (const value of [secret, deviceCode, oldSecret, 'CLIENT_SECRET_FIXTURE']) assert.ok(!JSON.stringify(owner.jsonBody).includes(value));
+  const compact = github.githubDirectorySummary(host.githubAuth);
+  assert.doesNotMatch(JSON.stringify(compact), /recentEvents|tokenFingerprint|refreshFailures/);
+  assert.equal(compact.profiles[0].lastReason, 'github_unauthorized');
+});
+
+test('host storage sheds older auth events before dropping profiles or live state', async (t) => {
+  const { store } = setup(t);
+  const ts = new Date(Date.now() - 1000).toISOString();
+  const makeProfile = (profileId, checkedAt = ts) => ({
+    ...profile(profileId), checkedAt, recentEvents: Array.from({ length: 10 }, (_, durationMs) => ({
+      ts: checkedAt, event: 'probe_transition', profileId, durationMs, status: 'auth_required', httpStatus: 401,
+      reason: 'github_unauthorized', tokenFingerprint: 'abc123ab',
+    })),
+  });
+  const models = ['x'.repeat(22000)];
+  await store.upsertHost({ hostId: 'pc', models, githubAuth: { profiles: Array.from({ length: 16 }, (_, i) => makeProfile(`p${i}`)) } });
+  const before = await store.getHost('pc');
+  assert.ok(before.githubAuth.profiles.every(({ recentEvents }) => recentEvents.length < 10 && recentEvents.at(-1).durationMs === 9));
+  assert.equal(await store.updateGithubProfile('pc', makeProfile('p0', new Date().toISOString())), true);
+  const after = await store.getHost('pc');
+  assert.ok(JSON.stringify(after).length <= 28000);
+  assert.deepEqual(after.models, models);
+  assert.equal(after.githubAuth.profiles.length, 16);
+  assert.equal(after.githubAuth.profiles.find(({ profileId }) => profileId === 'p0').recentEvents.at(-1).durationMs, 9);
+});
+
 test('operation protocol is durable, host/owner bound, sanitized and code-ready constrained', async (t) => {
   const { store, messages } = setup(t);
   const started = await start(store);
@@ -1267,14 +1333,22 @@ test('directory inventory remains owner-only and yields to live ledgers under th
   const { store } = setup(t);
   for (let i = 0; i < 20; i++) {
     await store.saveAgentNode({ agentId: `pc-${i}`, allowedMembers: ['*'] });
-    await store.upsertHost({ hostId: `pc-${i}`, githubAuth: { cliAvailable: true, profiles: Array.from({ length: 16 }, (_, j) => profile(`p${j}`)) } });
+    const profiles = Array.from({ length: 16 }, (_, j) => {
+      const current = profile(`p${j}`);
+      return { ...current, lastReason: 'github_unauthorized', lastTransitionAt: current.checkedAt, consecutiveFailures: 1,
+        recentEvents: Array.from({ length: 10 }, () => ({
+          ts: current.checkedAt, event: 'probe_transition', reason: 'github_unauthorized', profileId: current.profileId, httpStatus: 401,
+        })) };
+    });
+    await store.upsertHost({ hostId: `pc-${i}`, githubAuth: { cliAvailable: true, profiles } });
   }
   const room = await store.createSession({ memberId: 'owner', hostId: 'pc-0', kind: 'room', participants: ['pc-0'] });
   await store.createWorkOrder(room.sessionId, { workOrderId: 'active', status: 'running', title: 'Active',
     ownerKind: 'super_master', nodes: {}, configSnapshot: {} });
   const ownerDirectory = await handleSuperMasterDirectory(request());
   assert.equal(ownerDirectory.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) < 25000);
+  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) <= 16 * 1024);
+  assert.doesNotMatch(JSON.stringify(ownerDirectory.jsonBody), /recentEvents/);
   assert.ok(ownerDirectory.jsonBody.activeWorkOrders.some((w) => w.workOrderId === 'active'));
   const familyDirectory = await handleSuperMasterDirectory(request({}, 'family'));
   assert.ok(familyDirectory.jsonBody.agents.every((a) => !Object.hasOwn(a, 'githubAuth')));

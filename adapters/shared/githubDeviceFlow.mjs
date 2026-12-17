@@ -9,7 +9,7 @@ const PERMANENT_REFRESH_ERRORS = new Set([
 ]);
 const validSeconds = (value) => Number.isSafeInteger(value) && value > 0;
 const validToken = (value) => typeof value === 'string' && /^[a-zA-Z0-9_]{20,255}$/.test(value);
-const failure = (code) => Object.assign(new Error('GitHub device authorization failed.'), { code });
+const failure = (code, httpStatus) => Object.assign(new Error('GitHub device authorization failed.'), { code, httpStatus });
 function tokenResult(body, previousRefreshToken) {
   if (body?.token_type !== 'bearer' || !validToken(body.access_token)
     || (Object.hasOwn(body, 'refresh_token') && !validToken(body.refresh_token))) return null;
@@ -40,24 +40,27 @@ export async function authorizeGitHubDevice({
         ...init, redirect: 'error', signal: AbortSignal.any([signal, reqTimeout]),
       });
     } catch (error) {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted) throw failure('cancelled');
       if (reqTimeout.aborted || error?.name === 'TimeoutError') throw failure('timeout');
-      throw error;
+      throw failure('login_failed');
     }
-    if (response.ok) return response.json();
+    const httpStatus = response.status;
+    if (response.ok) {
+      try { return { body: await response.json(), httpStatus }; } catch { throw failure('login_failed', httpStatus); }
+    }
     if (oauthErrors.length) {
       const body = await response.json().catch(() => null);
       if (SETUP_ERRORS.includes(body?.error)
-        || ([400, 401, 403, 404].includes(response.status) && oauthErrors.includes(body?.error))) return body;
+        || ([400, 401, 403, 404].includes(httpStatus) && oauthErrors.includes(body?.error))) return { body, httpStatus };
     }
-    throw failure('login_failed');
+    throw failure('login_failed', httpStatus);
   };
   const post = async (url, params, oauthErrors = []) => {
-    const body = await request(url, {
+    const { body, httpStatus } = await request(url, {
       method: 'POST', headers: { Accept: 'application/json' },
       body: new URLSearchParams({ client_id: clientId.trim(), ...params }),
     }, oauthErrors.length ? oauthErrors : SETUP_ERRORS);
-    if (SETUP_ERRORS.includes(body?.error)) throw failure('device_login_unconfigured');
+    if (SETUP_ERRORS.includes(body?.error)) throw failure('device_login_unconfigured', httpStatus);
     return body;
   };
   const device = await post('https://github.com/login/device/code', { scope: 'repo' });
@@ -92,15 +95,18 @@ export async function authorizeGitHubDevice({
     if (result?.error === 'access_denied') throw failure('cancelled');
     const credentials = tokenResult(result);
     if (!credentials) throw failure('login_failed');
-    const user = await request('https://api.github.com/user', {
+    const { body: user, httpStatus } = await request('https://api.github.com/user', {
       headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${credentials.token}` },
     });
-    return { login: user?.login, clientId: clientId.trim(), ...credentials };
+    return { login: user?.login, clientId: clientId.trim(), ...credentials,
+      ...(Number.isInteger(httpStatus) ? { httpStatus } : {}) };
   }
 }
 
 export async function refreshGitHubAccessToken({ clientId, refreshToken, signal, fetchImpl = globalThis.fetch }) {
-  const failure = (code, permanent = false) => Object.assign(new Error('GitHub OAuth refresh failed.'), { code, permanent });
+  const failure = (code, permanent = false, httpStatus) => Object.assign(new Error('GitHub OAuth refresh failed.'), {
+    code, permanent, httpStatus,
+  });
   if (!isGitHubDeviceLoginConfigured(clientId) || !validToken(refreshToken)) throw failure('invalid_refresh_configuration');
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -115,12 +121,12 @@ export async function refreshGitHubAccessToken({ clientId, refreshToken, signal,
   } catch (error) {
     if (signal?.aborted) throw failure('cancelled');
     if (timeout.aborted || error?.name === 'TimeoutError') throw failure('GITHUB_TIMEOUT');
-    throw failure('github_refresh_unavailable');
+    throw failure('github_refresh_unavailable', false, response?.status);
   }
   if ((response.ok || [400, 401, 403].includes(response.status)) && PERMANENT_REFRESH_ERRORS.has(body?.error)) {
-    throw failure(body.error, true);
+    throw failure(body.error, true, response.status);
   }
   const credentials = response.ok && !body?.error && tokenResult(body, refreshToken);
-  if (!credentials) throw failure('github_refresh_unavailable');
-  return credentials;
+  if (!credentials) throw failure('github_refresh_unavailable', false, response.status);
+  return { ...credentials, ...(Number.isInteger(response.status) ? { httpStatus: response.status } : {}) };
 }

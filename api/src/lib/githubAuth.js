@@ -1,6 +1,7 @@
 'use strict';
 
 const { isObject, uuid, display } = require('./azureAuth');
+const { opaqueMachineGroupId } = require('./hostCapacity');
 
 const PROFILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
@@ -12,19 +13,79 @@ const ERRORS = new Set(['cli_unavailable', 'cli_upgrade_required', 'auth_require
   'invalid_profile', 'operation_failed', 'profile_busy', 'default_profile_forbidden', 'github_operation_failed',
   'device_login_unconfigured']);
 const CLI_VERSION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
+const EVENT_NAMES = new Set(['login_started', 'login_succeeded', 'login_failed', 'refresh_succeeded', 'refresh_failed',
+  'refresh_skipped_reused', 'probe_transition', 'probe_error', 'logout']);
+const REASONS = new Set([
+  'github_auth_required', 'github_unauthorized', 'github_etimedout', 'github_dns_failed', 'github_connection_refused',
+  'github_tls_failed', 'github_api_failed', 'github_token_expired', 'github_refresh_expired', 'github_refresh_rejected',
+  'cli_unavailable', 'cli_upgrade_required', 'device_login_unconfigured', 'login_failed', 'cancelled',
+  'invalid_refresh_configuration', 'bad_refresh_token', 'incorrect_client_credentials', 'invalid_grant',
+  'access_denied', 'expired_token', 'github_refresh_unavailable',
+]);
+const PREFIXES = new Set(['gho', 'ghu', 'ghp', 'ghs', 'ghr', 'github_pat', 'other']);
+const FINGERPRINT = /^[a-f0-9]{8}$/;
+const diagnosticTime = (value) => typeof value === 'string' && value.length === 24 && timestamp(value) === value ? value : null;
+const within = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+const safeIdentity = (value, format) => typeof value === 'string' && format.test(value)
+  && !/(?:gh[pousr]_|github_pat_)/i.test(value)
+  && !/^(?:[a-zA-Z0-9]{40}|[A-Z0-9]{4}-[A-Z0-9]{4})$/.test(value);
 
 function isValidProfileId(value) {
-  return typeof value === 'string' && PROFILE_RE.test(value) && !['default', 'native'].includes(value.toLowerCase());
+  return safeIdentity(value, PROFILE_RE) && !['default', 'native'].includes(value.toLowerCase());
 }
 function timestamp(value) {
   if (typeof value !== 'string' || value.length > 40 || !Number.isFinite(Date.parse(value))) return null;
   return new Date(value).toISOString();
 }
 function login(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$/.test(value)
-    && !/^(?:github_pat|gh[pousr]_)/i.test(value) ? value : '';
+  return safeIdentity(value, /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$/) && !/^github_pat/i.test(value) ? value : '';
 }
-function sanitizeGithubAuth(raw) {
+function sanitizeEvent(raw, profileId) {
+  if (!isObject(raw) || raw.profileId !== profileId || !EVENT_NAMES.has(raw.event)) return null;
+  const ts = diagnosticTime(raw.ts);
+  if (!ts) return null;
+  const { event, hostId, status, prevStatus, reason, httpStatus, tokenAgeSec, durationMs } = raw;
+  const identity = login(raw.login), machineGroupId = opaqueMachineGroupId(raw.machineGroupId);
+  const expiresAt = diagnosticTime(raw.expiresAt);
+  return { ts, event, profileId,
+    ...(safeIdentity(hostId, /^[a-zA-Z0-9._-]{1,64}$/) ? { hostId } : {}),
+    ...(machineGroupId ? { machineGroupId } : {}),
+    ...(identity ? { login: identity } : {}),
+    ...(PROFILE_STATUSES.has(status) ? { status } : {}),
+    ...(PROFILE_STATUSES.has(prevStatus) ? { prevStatus } : {}),
+    ...(REASONS.has(reason) ? { reason } : {}),
+    ...(within(httpStatus, 100, 599) ? { httpStatus } : {}),
+    ...tokenMarkers(raw),
+    ...(within(tokenAgeSec, 0, 0x7fffffff) ? { tokenAgeSec } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(within(durationMs, 0, 0x7fffffff) ? { durationMs } : {}),
+  };
+}
+function tokenMarkers({ tokenTypePrefix, tokenFingerprint }) {
+  return {
+    ...(PREFIXES.has(tokenTypePrefix) ? { tokenTypePrefix } : {}),
+    ...(typeof tokenFingerprint === 'string' && FINGERPRINT.test(tokenFingerprint) ? { tokenFingerprint } : {}),
+  };
+}
+function profileDiagnostics(item, includeEvents) {
+  const { lastReason, lastFailureReason, lastHttpStatus, consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } = item;
+  const lastTransitionAt = diagnosticTime(item.lastTransitionAt);
+  const recentEvents = includeEvents && Array.isArray(item.recentEvents)
+    ? item.recentEvents.slice(-10).map((event) => sanitizeEvent(event, item.profileId)).filter(Boolean) : [];
+  return {
+    ...(REASONS.has(lastReason) ? { lastReason } : {}),
+    ...(REASONS.has(lastFailureReason) ? { lastFailureReason } : {}),
+    ...(within(lastHttpStatus, 100, 599) ? { lastHttpStatus } : {}),
+    ...tokenMarkers(item),
+    ...(lastTransitionAt ? { lastTransitionAt } : {}),
+    ...(within(consecutiveFailures, 0, 100) ? { consecutiveFailures } : {}),
+    ...(within(refreshSuccesses, 0, 100) ? { refreshSuccesses } : {}),
+    ...(within(refreshFailures, 0, 100) ? { refreshFailures } : {}),
+    ...(within(refreshReuses, 0, 100) ? { refreshReuses } : {}),
+    ...(recentEvents.length ? { recentEvents } : {}),
+  };
+}
+function sanitizeGithubAuth(raw, { includeEvents = true } = {}) {
   if (!isObject(raw)) return null;
   const profiles = [], seen = new Set();
   for (const item of (Array.isArray(raw.profiles) ? raw.profiles.slice(0, 64) : [])) {
@@ -42,6 +103,7 @@ function sanitizeGithubAuth(raw) {
       ...(validHost && typeof item.refreshable === 'boolean' ? { refreshable: item.refreshable } : {}),
       ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
       ...(lastRefreshedAt ? { lastRefreshedAt } : {}),
+      ...(validHost ? profileDiagnostics(item, includeEvents) : {}),
     });
     if (profiles.length === 16) break;
   }
@@ -56,7 +118,12 @@ function sanitizeGithubAuth(raw) {
     checkedAt: timestamp(raw.checkedAt), profiles };
 }
 function githubDirectorySummary(raw) {
-  return sanitizeGithubAuth(raw);
+  const auth = sanitizeGithubAuth(raw, { includeEvents: false });
+  if (!auth) return null;
+  return { ...auth, profiles: auth.profiles.map(({ profileId, status, login, checkedAt,
+    refreshable, tokenExpiresAt, lastRefreshedAt, lastReason, lastTransitionAt, consecutiveFailures }) => ({
+    profileId, status, login, checkedAt, refreshable, tokenExpiresAt, lastRefreshedAt, lastReason, lastTransitionAt, consecutiveFailures,
+  })) };
 }
 function normalizeRepo(raw, wildcard = false) {
   if (typeof raw !== 'string' || raw.length > 140) return '';
@@ -125,7 +192,7 @@ function githubConfigForStorage({ bindings, ...config }) {
   return { ...config, bindings: manual, ...(Object.keys(personalBindings).length ? { personalBindings } : {}) };
 }
 function personalGithubBindings(raw) {
-  const auth = sanitizeGithubAuth(raw);
+  const auth = sanitizeGithubAuth(raw, { includeEvents: false });
   if (!auth?.cliAvailable || auth.probeTimedOut || auth.cliUpgradeRequired) return [];
   const candidates = auth.profiles.flatMap(({ status, login, profileId }) => {
     const repo = status === 'authenticated' && normalizeRepo(`${login}/*`, true);
