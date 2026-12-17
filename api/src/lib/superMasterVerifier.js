@@ -37,7 +37,7 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
 } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
-const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
@@ -1046,11 +1046,17 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
-  const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
+  // Leave time in a sweep to persist an unavailable read instead of repeating it without a receipt.
+  const retryReadSignal = hasPendingVerificationBaseRetry(workOrder) && roomSweepSignal()
+    ? AbortSignal.timeout(Math.min(8_500, Math.floor(roomSweepRemainingMs() / 2))) : null;
+  const issueReader = (repo) => createGitHubIssueReader(repo, {
+    signal: roomSweepSignal(retryReadSignal || AbortSignal.timeout(8_500)),
+  });
+  const githubVerification = candidate ? await issueReader(candidate.repo).verifyPremerge(candidate) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution
     ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
   const githubOperationVerification = operationCandidate
-    ? await createGitHubIssueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
+    ? await issueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
   const deterministicOrder = isDeterministicDeliveryOrder(workOrder);
   const ancestryRepo = boundReviewRepo(workOrder);
   let observedPrNumber, observedHeadSha, observedReviewBase, observedDelegation, observedAncestry;
@@ -1061,7 +1067,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     observedReviewBase = observedPrNumber === undefined ? false : null;
     const prior = findPriorCriticRejection(Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : []);
     if (ancestryRepo && (precheck.passed || (!precheck.inFlight && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy })))) {
-      const reader = createGitHubIssueReader(ancestryRepo);
+      const reader = issueReader(ancestryRepo);
       if (observedPrNumber && observedHeadSha) {
         if (isUnifiedPremergeOrder(workOrder)) {
           observedReviewBase = githubVerification?.base || null;
@@ -1091,6 +1097,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const observedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const now = new Date().toISOString();
   const claimVerification = () => store.mutateWorkOrder(roomId, workOrder.workOrderId, async (latest) => {
+    roomSweepSignal()?.throwIfAborted();
     if (preparationGuard && !preparationGuard(latest)) return { abort: true };
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };

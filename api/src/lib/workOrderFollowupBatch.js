@@ -276,7 +276,6 @@ async function dispatchBatchBucket({
   const contextPreview = await buildRunnerContext(parent, { followupOrders: authorizedOrders });
   if (!contextPreview) return { dispatched: false, count: 0 };
 
-  const isLegacyOnlyBucket = authorizedOrders.every((o) => !o.followupHook?.wakeOnTerminal);
   const routingOptions = {
     riskClass: highestRisk,
     hostRecord,
@@ -284,29 +283,31 @@ async function dispatchBatchBucket({
     policy: contextPreview.policy || {},
   };
   let modelRouting = resolveAutoWakeModelRouting(routingOptions);
+  const allowDefaultFallback = highestRisk !== 'high' && modelRouting.source !== 'explicit_lock'
+    && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
-  if (!modelRouting.allowed && (highestRisk === 'high' || modelRouting.source === 'explicit_lock')) {
+  if (!modelRouting.allowed) {
     const candidates = allHosts.filter((host) => host.hostId !== parent.hostId && isHostOnline(host, nowMs)
-      && isHostExecutionHealthy(host) && findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel)
-      && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)));
-    for (const host of candidates) {
+      && isHostExecutionHealthy(host)
+      && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)))
+      .map((host) => ({ host, routing: resolveAutoWakeModelRouting({ ...routingOptions, hostRecord: host }) }))
+      .filter(({ routing }) => routing.allowed)
+      .sort((a, b) => Number(a.routing.code === 'OK_LIVE_FALLBACK') - Number(b.routing.code === 'OK_LIVE_FALLBACK'));
+    for (const { host, routing } of candidates) {
       const route = { ...parent, hostId: host.hostId, workspaceId: '', workspacePath: '', dshSessionId: '' };
       if (!(await Promise.all(authorizedOrders.map((order) => authorizeRunner(route, order)))).every(Boolean)) continue;
-      modelRouting = resolveAutoWakeModelRouting({ ...routingOptions, candidateHosts: [{ ...host, online: true }] });
-      if (modelRouting.rerouteHostId === host.hostId) {
-        reroutedHost = host;
-        modelRouting = { ...modelRouting, allowed: true,
-          confirmedModel: findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel), code: 'OK_REROUTED' };
-        break;
-      }
+      reroutedHost = host;
+      modelRouting = { ...routing, rerouteHostId: host.hostId, code: 'OK_REROUTED' };
+      break;
     }
   }
-  if (!modelRouting.allowed && isLegacyOnlyBucket && highestRisk !== 'high' && modelRouting.source !== 'explicit_lock') {
+  if (!modelRouting.allowed && allowDefaultFallback) {
     modelRouting = {
       ...modelRouting,
       allowed: true,
       confirmedModel: '',
       fallbackToSessionDefault: true,
+      code: 'OK_SESSION_DEFAULT_FALLBACK',
     };
   }
 
