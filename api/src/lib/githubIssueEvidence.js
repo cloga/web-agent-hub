@@ -461,6 +461,22 @@ function createGitHubIssueReader(rawRepo, {
         && value.merge_commit_sha === candidate.mergeSha) return { ...candidate, status: 'passed' };
       return blocked('GitHub does not confirm the requested PR head and merge commit during the order.');
     }
+    if (candidate.state === 'pr_closed') {
+      const { prNumbers } = candidate;
+      if (!Array.isArray(prNumbers) || !prNumbers.length || ![...prNumbers].every(validNumber)) {
+        return blocked('Invalid PR numbers in GitHub close receipt.');
+      }
+      const pulls = await Promise.all(prNumbers.map((number) => getPullRequest(number, accessToken)));
+      for (const [index, { value, unavailable }] of pulls.entries()) {
+        const number = prNumbers[index];
+        if (unavailable) return blocked(`GitHub data for PR #${number} is unavailable or rate-limited.`);
+        if (!value) return blocked(`PR #${number} was not found in the bound repository.`);
+        if (value.state !== 'closed' || value.merged !== false || !isRecent(value.closed_at)) {
+          return blocked(`GitHub does not confirm PR #${number} was closed without merging during the order.`);
+        }
+      }
+      return { ...candidate, status: 'passed' };
+    }
     return blocked('Invalid GitHub operation receipt.');
   }
 

@@ -122,10 +122,11 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
 }
 
 function runningMergeScope(order, nowMs) {
+  const operation = order.configSnapshot?.deliveryContract;
   if (order.status !== 'running' || order.stoppedAt || order.supersededBy || order.humanResolvedAt || order.continuationReservation
     || order.verificationStatus === 'stopped' || hasPendingMergeReceipt(order)
     || order.configSnapshot?.executionMode === 'readonly'
-    || order.configSnapshot?.deliveryContract?.state === 'issue_created') return null;
+    || (operation && operation.state !== 'pr_merged')) return null;
   const active = (order.appends || []).filter((append) => isActiveAppend(append) || append?.status === 'retrying');
   if (active.length > 1 || active.some(({ status, startedAt }) => status !== 'running' || !Number.isFinite(Date.parse(startedAt)))) return null;
   const append = active[0];

@@ -1,5 +1,6 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo } = require('./githubAuth');
 const { parseLiveE2e } = require('./liveE2e');
 const { deliveryAppends } = require('./workOrders');
@@ -8,6 +9,8 @@ const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
 const MAX_JSON_FENCES = 16;
 const MAX_JSON_FENCE_CHARS = 64 * 1024;
+const MAX_PR_CLOSE_NUMBERS = 20;
+const MAX_PR_CLOSE_CRITERION_CHARS = 512;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const normalized = (value) => text(value).toLowerCase();
@@ -25,8 +28,45 @@ function dispatchDeliveryContract(acceptanceCriteria) {
     if (issue) return { state: 'issue_created', title: issue[1].trim() };
     const pr = /^pr_merged #([1-9]\d*) ([a-f\d]{40})$/i.exec(spec);
     if (pr && Number.isSafeInteger(Number(pr[1]))) return { state: 'pr_merged', prNumber: Number(pr[1]), headSha: sha(pr[2]) };
+    const closed = markers[0].length <= MAX_PR_CLOSE_CRITERION_CHARS && /^pr_closed\s+(.+)$/i.exec(spec);
+    if (closed) {
+      const tokens = closed[1].split(/\s*,\s*|\s+/);
+      if (tokens.length <= MAX_PR_CLOSE_NUMBERS && tokens.every((token) => /^#[1-9]\d*$/.test(token))) {
+        const prNumbers = tokens.map((token) => Number(token.slice(1)));
+        if (prNumbers.every(Number.isSafeInteger)) return { state: 'pr_closed', prNumbers: [...new Set(prNumbers)].sort((a, b) => a - b) };
+      }
+    }
   }
-  throw new Error('Supply one deliveryContract: issue_created <exact title> or deliveryContract: pr_merged #<number> <full head SHA>.');
+  throw new Error('Supply one deliveryContract: issue_created <exact title>, pr_merged #<number> <full head SHA>, or pr_closed #<number> [...] (up to 20 space- or comma-separated PR numbers).');
+}
+
+function normalizeClosedPulls(value, contract, repo) {
+  const expected = contract.prNumbers;
+  if (!Array.isArray(expected) || !expected.length || expected.length > MAX_PR_CLOSE_NUMBERS) return null;
+  const single = Object.hasOwn(value, 'prNumber') || Object.hasOwn(value, 'prUrl');
+  const parallel = Object.hasOwn(value, 'prNumbers') || Object.hasOwn(value, 'prUrls');
+  const pairs = Object.hasOwn(value, 'prs');
+  if (Number(single) + Number(parallel) + Number(pairs) !== 1) return null;
+  let prs;
+  if (single) {
+    prs = [value];
+  } else if (pairs && Array.isArray(value.prs)) {
+    prs = value.prs;
+  } else if (parallel && Array.isArray(value.prNumbers) && Array.isArray(value.prUrls)
+    && value.prNumbers.length === expected.length && value.prUrls.length === expected.length) {
+    prs = value.prNumbers.map((prNumber, index) => ({ prNumber, prUrl: value.prUrls[index] }));
+  }
+  if (prs?.length !== expected.length) return null;
+  const urls = new Map();
+  for (const pr of prs) {
+    if (!isObject(pr) || !Number.isSafeInteger(pr.prNumber) || pr.prNumber < 1 || urls.has(pr.prNumber)) return null;
+    const url = `https://github.com/${repo}/pull/${pr.prNumber}`;
+    if (normalized(pr.prUrl) !== url) return null;
+    urls.set(pr.prNumber, url);
+  }
+  const prNumbers = [...urls.keys()].sort((a, b) => a - b);
+  return isDeepStrictEqual(prNumbers, expected)
+    ? { state: contract.state, repo, prNumbers, prUrls: prNumbers.map((number) => urls.get(number)) } : null;
 }
 
 function normalizeOperation(value, contract, repo) {
@@ -49,7 +89,7 @@ function normalizeOperation(value, contract, repo) {
     return headSha && headSha === contract.headSha && mergeSha && normalized(value.prUrl) === prUrl
       ? { state: contract.state, repo, prNumber, prUrl, headSha, mergeSha } : null;
   }
-  return null;
+  return contract.state === 'pr_closed' ? normalizeClosedPulls(value, contract, repo) : null;
 }
 
 function boundOperationCandidate(order, evidence) {
@@ -97,7 +137,7 @@ function boundWorkOrderPr(order) {
 }
 
 function sameOperationBinding(candidate, observed) {
-  return Boolean(candidate && observed && Object.keys(candidate).every((key) => candidate[key] === observed[key]));
+  return Boolean(candidate && observed && Object.keys(candidate).every((key) => isDeepStrictEqual(candidate[key], observed[key])));
 }
 
 function matchesExecutionReceipt(receipt, order, sessionId, turnId) {
@@ -288,10 +328,13 @@ function combineEvidence(candidates, binding) {
   const [first] = candidates;
   if (!first || (hasValue(binding?.repo) && normalized(binding.repo) !== first.repo)
     || (hasValue(binding?.prNumber) && binding.prNumber !== first.prNumber)
+    || (hasValue(binding?.prNumbers) && !isDeepStrictEqual(binding.prNumbers, first.prNumbers))
+    || (hasValue(binding?.prUrls) && !isDeepStrictEqual(binding.prUrls, first.prUrls))
     || (hasValue(binding?.headSha) && sha(binding.headSha) !== first.headSha)
     || candidates.some((next) => !next || next.repo !== first.repo || next.state !== first.state
       || next.prNumber !== first.prNumber || next.headSha !== first.headSha || next.issueNumber !== first.issueNumber
-      || next.mergeSha !== first.mergeSha)) return null;
+      || next.mergeSha !== first.mergeSha || !isDeepStrictEqual(next.prNumbers, first.prNumbers)
+      || !isDeepStrictEqual(next.prUrls, first.prUrls))) return null;
 
   const required = new Map(candidates.flatMap((candidate) => candidate.requiredChecks.map((name) => [name.toLowerCase(), name])));
   const checkRuns = new Map();

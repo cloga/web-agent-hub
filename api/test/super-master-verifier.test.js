@@ -9,6 +9,7 @@ const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal, withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
+const { dispatchDeliveryContract, extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 
 const originalLoad = Module._load;
 Module._load = function loadWithAzureStub(request) {
@@ -220,6 +221,60 @@ async function fixture(t, adapterType = 'copilot-cli') {
     setGitHubMergeReceipt: (receipt) => { githubMergeReceipt = receipt; },
   };
 }
+
+test('Stage 1 settles a contracted PR close without pr_ready, a Critic or a merge command', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const repo = 'example/project';
+  const prNumbers = [81, 86, 112];
+  const prUrls = prNumbers.map((number) => `https://github.com/${repo}/pull/${number}`);
+  const deliveryContract = dispatchDeliveryContract(['deliveryContract: pr_closed #112, #81 #86']);
+  const deliveryContractAt = '2026-12-17T12:00:00Z';
+  const uncontracted = {
+    ...f.workOrder, resultPreview: 'Requested PRs were closed.', verificationStrategy: 'hub_unified_premerge',
+  };
+  const contracted = { ...uncontracted, configSnapshot: { ...uncontracted.configSnapshot, deliveryContract, deliveryContractAt } };
+  const turn = { sessionId: f.execution.sessionId, turnId: 'close-turn' };
+  const receipt = {
+    role: 'assistant', status: 'completed', turnId: turn.turnId,
+    content: `\`\`\`json\n${JSON.stringify({ state: 'pr_closed', prNumbers, prUrls })}\n\`\`\``,
+  };
+  const deliveryEvidence = extractWorkOrderDeliveryEvidence(receipt, contracted, turn);
+  assert.ok(deliveryEvidence);
+  const ordinary = verifier.runStage1DeterministicPrecheck(uncontracted);
+  assert.equal(ordinary.passed, false);
+  assert.ok(ordinary.blockers.includes('Unified pre-merge delivery requires structured pr_ready evidence.'));
+  assert.equal(verifier.runStage1DeterministicPrecheck({ ...uncontracted, deliveryEvidence }).passed, false);
+  assert.equal(verifier.runStage1DeterministicPrecheck({ ...contracted, deliveryEvidence }).passed, false);
+
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { ...contracted, deliveryEvidence },
+  }));
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const path = new URL(url).pathname;
+    assert.match(path, /^\/repos\/example\/project\/pulls\/(?:81|86|112)$/);
+    const number = Number(path.split('/').at(-1));
+    reads.push(number);
+    return Response.json({
+      number, html_url: `https://github.com/${repo}/pull/${number}`, state: 'closed', merged: false,
+      closed_at: deliveryContractAt, base: { repo: { full_name: repo } },
+    });
+  });
+  const result = await f.start({ workOrder });
+  assert.equal(result.deterministic, true);
+  const saved = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(saved.verificationStatus, 'verified');
+  assert.equal(saved.verificationPrecheck.prReady, undefined);
+  assert.deepEqual(saved.verificationPrecheck.detectedAnchors.pullRequests, prUrls);
+  assert.deepEqual(saved.verificationPrecheck.githubOperationVerification.prNumbers, prNumbers);
+  assert.equal(saved.verificationHistory.at(-1).isolatedVerifier, false);
+  assert.equal(saved.verifierSessionId, '');
+  assert.equal(saved.mergeState, undefined);
+  for (const url of prUrls) assert.ok(saved.verificationEvidence.includes(url));
+  assert.deepEqual(reads, prNumbers);
+  assert.deepEqual(f.dispatched, []);
+});
 
 for (const scenario of ['already merged', 'merged during review', 'open with test merge SHA']) {
   test(`legacy verification reads GitHub merge evidence: ${scenario}`, async (t) => {

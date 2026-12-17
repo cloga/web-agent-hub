@@ -658,7 +658,10 @@ function normalizeAcceptanceCriteria(raw) {
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    const text = String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim().slice(0, MAX_ACCEPTANCE_CRITERION_CHARS).trim();
+    const criterion = String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim();
+    // Let the contract parser reject an oversized PR list rather than silently dropping its tail.
+    const text = /^deliveryContract\s*:\s*pr_closed\b/i.test(criterion)
+      ? criterion : criterion.slice(0, MAX_ACCEPTANCE_CRITERION_CHARS).trim();
     if (!text || seen.has(text)) continue;
     seen.add(text);
     out.push(text);
@@ -1272,7 +1275,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
   const delegationLine = normPolicy.delegationMode === 'prefer_delegate'
     ? '- 派单策略（prefer_delegate）：优先调用 dispatch_task（附 projectRepo 与清晰 acceptanceCriteria，默认省略 roomId）派发给能力就绪的健康节点；无匹配节点或用户要求时再视本机权限决定。'
     : '- 派单策略（strict · 严格派单 · API 硬门禁已生效）：implementation 工单须提供至少 1 条有效 acceptanceCriteria（去空白 ≥4 字），pushHealth=blocked 时 API 拒绝。改代码/写文件/专域仓库或 >2 步执行任务一律通过 dispatch_task 派给健康节点；无健康节点时先在授权内派发受控自愈，仅在自愈穷尽或命中 L3 边界时请示。';
-  lines.push('- 仅建 Issue 或仅合入已审 PR 时，仍使用 taskType=implementation，但在派单 acceptanceCriteria 中单列 `deliveryContract: issue_created <Issue 精确标题>` 或 `deliveryContract: pr_merged #<PR号> <已审完整 head SHA>`。仅用于纯运维交付，不授权绕过审校/CI/审批；普通代码单不得使用此契约。');
+  lines.push('- 纯 GitHub 操作用 taskType=implementation，在 acceptanceCriteria 单列：`deliveryContract: issue_created <Issue 精确标题>`、`deliveryContract: pr_merged #<PR号> <已审完整 head SHA>` 或 `deliveryContract: pr_closed #<PR号> [...]`（最多 20 个同仓 PR，空格或逗号分隔）。普通代码单禁用；不得绕过审校/CI/审批。');
 
   const verificationLine = normPolicy.verificationMode === 'light'
     ? '- 验收严格度（light · 轻量验收）：收到 [工单交付待验收] 时核对交付摘要与核心结果无明显缺口即调用 verify_task 落盘；遇明显失败或缺失再打回或升级。'

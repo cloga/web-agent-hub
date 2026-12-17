@@ -477,6 +477,10 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
   if (contract?.state === 'pr_merged') {
     return `纯合入交付：仅针对 PR #${contract.prNumber} 的已审 head ${contract.headSha}，遵守既有审校、CI 与批准门禁，不改代码、不绕过保护。合入后以顶层 JSON 代码块返回 state: "pr_merged", prNumber, prUrl, headSha, mergeSha；Hub 将独立读取 GitHub 核验。`;
   }
+  if (contract?.state === 'pr_closed') {
+    const prs = contract.prNumbers.map((number) => `#${number}`).join(', ');
+    return `纯关闭 PR 交付：仅在绑定仓库关闭 PR ${prs}，不得合入、不改代码。以顶层 JSON 代码块返回 state: "pr_closed", prNumbers, prUrls（数字与对应 GitHub PR URL 的数组，包含全部指定 PR）；Hub 将独立核验每个 PR 在派单后关闭且未合入。`;
+  }
   if (isUnifiedPremergeOrder(workOrder)) {
     const prefix = taskType === 'refactor'
       ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'

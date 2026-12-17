@@ -597,6 +597,27 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
   assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
 });
 
+test('a PR close dispatch freezes the full list and tells the worker to return an operation receipt', async (t) => {
+  const { dispatch, events } = await singleRepoFixture(t);
+  const marker = 'deliveryContract: pr_closed';
+  const numbers = Array.from({ length: 20 }, (_, i) => 1234567890123456 + i);
+  const criteria = `${marker} ${numbers.toReversed().map((number) => `#${number}`).join(', ')}`;
+  const task = { prompt: 'Close the specified stale draft PRs without merging.' };
+  const invalid = await dispatch({ ...task, acceptanceCriteria: [`${marker} #81${' '.repeat(512)}#86`] });
+  assert.equal(invalid.jsonBody.code, 'INVALID_DELIVERY_CONTRACT');
+  assert.match(invalid.jsonBody.error, /pr_closed/);
+  const response = await dispatch({ ...task, acceptanceCriteria: [criteria] });
+  assert.equal(response.status, 201, JSON.stringify(response.jsonBody.error));
+  const { workOrder } = response.jsonBody;
+  assert.deepEqual(workOrder.configSnapshot.deliveryContract, { state: 'pr_closed', prNumbers: numbers });
+  assert.ok(workOrder.configSnapshot.deliveryContractAt);
+  assert.equal(workOrder.verificationFallbackReason, 'deterministic_delivery');
+  const { payload } = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === workOrder.workOrderId);
+  assert.equal(payload.verificationStrategy, undefined);
+  assert.match(payload.prompt, /state: "pr_closed", prNumbers, prUrls/);
+  assert.doesNotMatch(payload.prompt, /submit_pr_ready|legacy_dual.*You own PR closeout/);
+});
+
 test('a continuation executes with its negotiated strategy after Hub repo config disappears', async (t) => {
   const { store, dispatch, events } = await singleRepoFixture(t);
   const original = await dispatch();
