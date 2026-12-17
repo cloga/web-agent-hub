@@ -4,9 +4,9 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
-const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
+const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, isSuperMasterHostCapable } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
-const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
+const { isHostOnline } = require('./hostCapacity');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -92,7 +92,8 @@ function resolveAutoWakeModelRouting({
   ).trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
-      && host.online === true && findLiveEntitledModel(liveEntitledModelsOf(host), model));
+      && host.online === true && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
+      && findLiveEntitledModel(liveEntitledModelsOf(host), model));
     return candidate ? { rerouteHostId: candidate.hostId } : {};
   };
 
@@ -287,8 +288,8 @@ async function dispatchBatchBucket({
     && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
   if (!modelRouting.allowed) {
-    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId && isHostOnline(host, nowMs)
-      && isHostExecutionHealthy(host)
+    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId
+      && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
       && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)))
       .map((host) => ({ host, routing: resolveAutoWakeModelRouting({ ...routingOptions, hostRecord: host }) }))
       .filter(({ routing }) => routing.allowed)
@@ -346,7 +347,8 @@ async function dispatchBatchBucket({
       + (o.followupHook.prMergedEvidence?.mergeCommitSha ? `:${o.followupHook.prMergedEvidence.mergeCommitSha}` : ''))
     .sort()
     .join('|');
-  const hash = createHash('sha256').update(batchKey).digest('hex').slice(0, 24);
+  // An uncharged retry may pick a different host; its hidden session cannot be reused across hosts.
+  const hash = createHash('sha256').update(reroutedHost ? `${batchKey}|${reroutedHost.hostId}` : batchKey).digest('hex').slice(0, 24);
   const messageId = `m_followup_batch_${hash}`;
   const turnId = `t_followup_batch_${hash}`;
   const destination = reroutedHost ? await store.createSession({
@@ -380,7 +382,7 @@ async function dispatchBatchBucket({
       || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
     if (reroutedHost) {
       const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
-      if (!isHostOnline(currentHost) || !isHostExecutionHealthy(currentHost)
+      if (!isHostOnline(currentHost) || !isSuperMasterHostCapable(currentHost, { requireConfirmedSdk: true })
         || !liveEntitledModelsOf(currentHost).includes(modelRouting.confirmedModel)
         || !(await Promise.all(expected.map((order) => authorizeRunner(destination, order)))).every(Boolean)) return false;
     }

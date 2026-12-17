@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
+const { isHostOnline } = require('./hostCapacity');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const {
   LEAD_TRIAGE,
@@ -14,7 +15,7 @@ const {
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
-  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
+  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint, isSuperMasterHostCapable,
   nativeWakeOutboxId: wakePacketId } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
@@ -1028,9 +1029,8 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
       : owner.sessionId !== session.sessionId || owner.hostId !== session.hostId)
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
     if (routed) {
-      const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
       const host = (await store.listHosts()).find((entry) => entry.hostId === session.hostId);
-      if (!isHostOnline(host) || !isHostExecutionHealthy(host)
+      if (!isHostOnline(host) || !isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
         || !liveEntitledModelsOf(host).includes(hook.modelRouting?.confirmedModel)
         || !await canAccessLeadTriage(store, member, owner, order, nodeMap)) return false;
     }

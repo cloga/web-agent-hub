@@ -79,11 +79,18 @@ test('Azure WatchBatch writes a bounded existing-table entity and rejects stale 
   await assert.rejects(() => store.saveWatchBatchSet('owner', [{ title: 'x'.repeat(28_001) }], entity.etag), /storage budget/);
 });
 
-test('automatic routing considers an online live-entitled candidate even with no primary catalog or a lock', () => {
+test('automatic routing only suggests SDK-capable live-entitled hosts for high-risk and locked wakes', () => {
+  const eligible = { adapterType: 'copilot-cli', online: true,
+    controlPlane: { sdkAvailable: true }, modelsSource: 'live', models: ['gpt-6.3-astra', 'locked'] };
   const candidateHosts = [
-    { hostId: 'static', online: true, modelsSource: 'fallback', models: ['gpt-6.3-astra', 'locked'] },
-    { hostId: 'offline', online: false, modelsSource: 'live', models: ['gpt-6.3-astra', 'locked'] },
-    { hostId: 'target', online: true, modelsSource: 'live', models: ['gpt-6.3-astra', 'locked'] },
+    { ...eligible, hostId: 'static', modelsSource: 'fallback' },
+    { ...eligible, hostId: 'offline', online: false },
+    { ...eligible, hostId: 'dsh', adapterType: 'dsh' },
+    { ...eligible, hostId: 'no-sdk', controlPlane: { sdkAvailable: true, sdkStatus: 'missing' } },
+    { ...eligible, hostId: 'unknown-sdk', controlPlane: {} },
+    { ...eligible, hostId: 'no-readonly', controlPlane: { sdkAvailable: true, readonlyCapable: false } },
+    { ...eligible, hostId: 'unreachable', status: 'unreachable' },
+    { ...eligible, hostId: 'target' },
   ];
   const options = { riskClass: 'high', hostRecord: { hostId: 'primary' }, candidateHosts };
   assert.equal(resolveAutoWakeModelRouting(options).rerouteHostId, 'target');

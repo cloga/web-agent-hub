@@ -14,7 +14,7 @@ const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { handleWatchBatches } = require('../src/functions/watchBatches');
 const { handleNegotiate, handlePubsubCommand } = require('../src/functions/pubsub');
-const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const { filterQueuePendingTurns, handleSessionQueue } = require('../src/functions/sessionQueue');
 const { sessionGroup } = require('../src/lib/protocol');
 const { createWatchBatch, reconcileWatchBatch } = require('../src/lib/watchBatch');
 const { AUTO_WAKE_HIGH_RISK_MODEL, FOLLOWUP_BATCH_WINDOW_MS, flushCoalescedFollowupBatches } = require('../src/lib/workOrderFollowupBatch');
@@ -44,6 +44,7 @@ const {
   disposeWorkOrderFollowup,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
+  authorizeFollowupWake,
   reconcileFollowupTurnCompleted,
   reconcileWorkOrderFollowup,
   resolveFollowupOwnerSession,
@@ -173,7 +174,7 @@ test('routed follow-up HTTP actions keep durable ownership and do not expose the
   const repo = 'cloga/web-agent-hub';
   await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString() });
   await store.upsertHost({ hostId: 'host_routed', adapterType: 'copilot-cli', modelsSource: 'live',
-    models: [AUTO_WAKE_HIGH_RISK_MODEL], lastSeenAt: new Date(nowMs).toISOString() });
+    controlPlane: { sdkAvailable: true }, models: [AUTO_WAKE_HIGH_RISK_MODEL], lastSeenAt: new Date(nowMs).toISOString() });
   await store.upsertHost({ hostId: 'host_worker', adapterType: 'dsh', capabilities: { github: true, scopedTools: true },
     lastSeenAt: new Date(nowMs).toISOString(), workspaceTree: [
       { workspaceId: 'ws_1', title: 'hub', path: '/tmp/hub', git: { repo, pushHealth: 'healthy', canCreatePr: true, canGitPush: true } },
@@ -206,6 +207,31 @@ test('routed follow-up HTTP actions keep durable ownership and do not expose the
   const dispatch = { ...bound, targetHostId: 'host_worker', projectRepo: repo,
     prompt: 'Continue the bound work order', executionMode: 'readonly', followup: { nextGoal: 'Check C after B' },
     followupOf: { workOrderId: order.workOrderId } };
+
+  await t.test('polling rechecks host health and capability before exposing an already queued wake', async (t) => {
+    const pending = await store.getPendingTurn('host_routed', envelope.turnId);
+    const poll = () => filterQueuePendingTurns(store, [pending]);
+    const runner = await store.getSession(runnerId);
+    const source = await store.getMessage(runnerId, bound.sourceMessageId);
+    const authorize = () => authorizeFollowupWake(store, runner, { memberId: 'owner', role: 'owner' },
+      new Map(), source, envelope.turnId);
+    const eligible = { hostId: 'host_routed', adapterType: 'copilot-cli', status: 'idle',
+      controlPlane: { sdkAvailable: true } };
+    for (const [name, overrides] of [
+      ['DSH adapter', { adapterType: 'dsh' }],
+      ['SDK unavailable', { controlPlane: { sdkAvailable: false } }],
+      ['SDK unconfirmed', { controlPlane: {} }],
+      ['read-only disabled', { controlPlane: { sdkAvailable: true, readonlyCapable: false } }],
+      ['unhealthy status', { status: 'error' }],
+    ]) await t.test(name, async (t) => {
+      t.after(() => store.upsertHost(eligible));
+      assert.equal(await authorize(), true);
+      assert.equal((await poll()).length, 1);
+      await store.upsertHost({ ...eligible, ...overrides });
+      assert.equal(await authorize(), false);
+      assert.equal((await poll()).length, 0);
+    });
+  });
 
   await t.test('member session listings and direct history omit the hidden runner', async () => {
     const list = await handleListSessions(request('', null, { headers: memberHeaders, search: '?includeVerifierSessions=1' }));
