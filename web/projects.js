@@ -22,13 +22,6 @@
     online: ['Online', '在线'], offline: ['Offline', '离线'], unhealthy: ['Execution unavailable', '暂不可执行'],
     matchingHosts: ['Matching hosts', '匹配的宿主机'], useHost: ['Use host', '设为首选'],
     none: ['None', '无'], prReady: ['PR ready', '可创建 PR'], noPr: ['PR unavailable', '无法创建 PR'],
-    inherited: ['Inherited global memory (read-only)', '继承的全局记忆（只读）'],
-    capacity: ['Active entries / Limit per repository', '活跃条目 / 每仓库上限'],
-    scope: ['Repository', '仓库'], category: ['Category', '分类'], title: ['Title', '标题'], content: ['Memory (no credentials)', '记忆内容（请勿输入凭据）'],
-    addMemory: ['Add memory', '新增记忆'], editMemory: ['Edit memory', '编辑记忆'], archiveMemory: ['Archive', '归档'],
-    pin: ['Pin', '置顶'], unpin: ['Unpin', '取消置顶'], cancel: ['Cancel', '取消'],
-    preference: ['Preference', '用户偏好'], decision: ['Decision', '长期决策'],
-    cluster_lesson: ['Cluster lesson', '集群经验'], routing_rule: ['Routing rule', '路由规则'],
   };
   const label = (key) => copy[key][window.SidebarI18n?.getLanguage() === 'en' ? 0 : 1];
   const endpoint = (id) => `/api/projects${id ? `/${encodeURIComponent(id)}` : ''}`;
@@ -430,121 +423,9 @@
   }
 
   function openMemory(current, project) {
-    const path = `${endpoint(project.projectId)}/memories`;
     const panel = show(current, `${label('memory')} · ${project.name}`, 'memory');
-    const line = status();
-    const errorLine = status();
-    errorLine.setAttribute('role', 'alert');
-    const list = node('div', '', 'sm-memory-list');
-    const inherited = node('details');
-    const inheritedList = node('div', '', 'sm-memory-list');
-    inherited.append(node('summary', label('inherited')), inheritedList);
-    const form = node('form', '', 'project-form');
-    const scope = field('select', 'scope');
-    for (const repo of [project.primaryRepo, ...project.additionalRepos]) scope.add(new Option(repo, `repo:${repo}`));
-    const category = field('select', 'category');
-    for (const key of ['preference', 'decision', 'cluster_lesson', 'routing_rule']) category.add(new Option(label(key), key));
-    const title = field('input', 'title');
-    title.required = true; title.maxLength = 80;
-    const content = field('textarea', 'content');
-    content.required = true; content.maxLength = 400; content.rows = 3;
-    const pin = node('input');
-    pin.type = 'checkbox';
-    const pinLabel = node('label', '', 'project-actions');
-    pinLabel.append(pin, node('span', label('pin')));
-    const actions = node('div', '', 'project-actions');
-    const save = button('addMemory');
-    save.type = 'submit';
-    const cancel = button('cancel', resetForm);
-    cancel.hidden = true;
-    actions.append(pinLabel, save, cancel);
-    form.append(actions);
-    panel.append(button('refresh', () => void loadMemory()), line, errorLine, list, inherited, form);
-    let editing = '';
-    let version = 0;
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      if (save.disabled) return;
-      if (await write(save, editing, editing ? 'PATCH' : 'POST', {
-        scope: scope.value, category: category.value, title: title.value, content: content.value, pinned: pin.checked,
-      })) resetForm();
-    });
-    void loadMemory();
-
-    function field(tag, key) {
-      const control = node(tag);
-      control.name = key;
-      const row = node('label', label(key));
-      row.append(control);
-      form.append(row);
-      return control;
-    }
-
-    function resetForm() {
-      editing = '';
-      form.reset();
-      scope.disabled = false;
-      save.textContent = label('addMemory');
-      cancel.hidden = true;
-    }
-
-    function card(item, editable) {
-      const row = node('article', '', 'sm-memory-item');
-      row.append(node('strong', `${item.pinned ? '★ ' : ''}${item.title}`),
-        node('span', editable ? item.scope.slice(5) : 'global', 'sm-memory-category'), node('p', item.content));
-      if (editable) {
-        const controls = node('div', '', 'sm-memory-actions');
-        const edit = button('editMemory', () => {
-          editing = item.id;
-          scope.value = item.scope;
-          scope.disabled = true;
-          category.value = item.category;
-          title.value = item.title;
-          content.value = item.content;
-          pin.checked = Boolean(item.pinned);
-          save.textContent = label('save');
-          cancel.hidden = false;
-          title.focus();
-        });
-        const pinButton = button(item.pinned ? 'unpin' : 'pin', () => void write(pinButton, item.id, 'PATCH', { pinned: !item.pinned }));
-        const archive = button('archiveMemory', async () => {
-          if (await write(archive, item.id, 'DELETE') && editing === item.id) resetForm();
-        });
-        controls.append(edit, pinButton, archive);
-        row.append(controls);
-      }
-      return row;
-    }
-
-    async function loadMemory() {
-      const request = ++version;
-      errorLine.textContent = '';
-      line.textContent = label('loading');
-      try {
-        const data = await current.api(path);
-        if (version !== request || !panel.isConnected) return;
-        line.textContent = `${label('capacity')}: ${data.items.length} / ${data.maxItemsPerRepo}`;
-        list.replaceChildren(...(data.items.length ? data.items.map((item) => card(item, true)) : [node('p', label('none'))]));
-        inheritedList.replaceChildren(...(data.inherited.length ? data.inherited.map((item) => card(item, false)) : [node('p', label('none'))]));
-      } catch (error) {
-        if (version !== request) return;
-        line.textContent = '';
-        errorLine.textContent = error.message;
-      }
-    }
-
-    async function write(control, id, method, body) {
-      control.disabled = true;
-      errorLine.textContent = '';
-      try {
-        await current.api(id ? `${path}/${encodeURIComponent(id)}` : path, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
-        await loadMemory();
-        return true;
-      } catch (error) {
-        errorLine.textContent = error.message;
-        return false;
-      } finally { control.disabled = false; }
-    }
+    panel.classList.add('sm-memory-section');
+    void window.HubMemory.mount(panel, { api: current.api, project, prefix: 'project-memory-panel' }).load();
   }
 
   for (const [key, open] of [['inbox', openLedger], ['memory', openMemory], ['settings', openEditor]]) {

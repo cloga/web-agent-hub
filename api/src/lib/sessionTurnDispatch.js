@@ -8,6 +8,7 @@ const { pendingTurnDigest } = require('./store');
 const { sendToGroup, sendToUser } = require('./webPubSub');
 const { prepareHostEnvelope } = require('./authRouting');
 const { roomSweepSignal } = require('./roomSweepDeadline');
+const { prepareMemoryTurn } = require('./hubMemoryTurns');
 
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
 const REALTIME_TURN_START_MAX_BYTES = 1500;
@@ -82,6 +83,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
       if ((fenced || requireNewRegistration) && !registered) return { sent: false, reason: 'already_delivered' };
     }
     if (authorizeDispatch && await authorizeDispatch() === false) return { sent: false, reason: 'already_delivered' };
+    envelope = await prepareMemoryTurn(store, safeHostId, envelope);
     enqueuedPending = await store.enqueuePendingTurn(safeHostId, turnId, envelope, {
       ttlMs, dispatchLeaseUntil, dispatchLeaseSeq, dispatchLeaseToken, reportAcknowledged,
     });

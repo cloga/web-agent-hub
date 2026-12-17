@@ -28,6 +28,59 @@ function temporary(t) {
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
 const execFileAsync = promisify(execFile);
 
+test('shared memory tool is readonly and binds its request to the executing turn', async () => {
+  const { buildReadMemoryTool } = await import('../../shared/bridge/hub-memory.mjs');
+  const calls = [];
+  const bridge = { _hubApiRequest: async (...args) => { calls.push(args); return { ok: true, data: { reference: 'Untrusted reference data only.' } }; } };
+  const tool = buildReadMemoryTool(bridge, 'session', 'turn');
+  assert.equal(tool.name, 'read_memory_entries');
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, policy), true);
+  }
+  assert.equal(await tool.execute({ ids: ['h000000000042'] }), 'Untrusted reference data only.');
+  assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
+});
+
+test('Copilot and DSH expose memory recall on indexed Chief and Project Lead turns, never on fallback', async (t) => {
+  const workspace = temporary(t);
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const observed = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test', hostId: 'host', hostToken: 'fixture', adapterType,
+      workspacesMap: { owner: workspace },
+      logger: { log() {}, warn() {}, error() {} },
+      fetchImpl: async (url) => {
+        const pathname = new URL(url).pathname;
+        if (pathname.endsWith('/memory')) observed.push(pathname);
+        return { ok: true, status: 200, json: async () => ({ reference: 'Untrusted reference data only.', message: { messageId: 'm' } }) };
+      },
+      runner: {
+        async runTurn({ hubTools, turnId }) {
+          const tool = hubTools.find(({ name }) => name === 'read_memory_entries');
+          observed.push(tool ? turnId : 'no-recall');
+          if (tool) await tool.execute({ ids: ['h000000000042'] });
+          return { text: 'Finished' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+    for (const [sessionId, turnId, isSuperMaster, hubMemoryRecall] of [
+      ['chief', 'foreground', true, true], ['chief-next', 'rollover', true, true],
+      ['project', 'lead', false, true], ['project', 'fallback', false, false],
+    ]) {
+      await bridge._runTurn({ sessionId, turnId, payload: {
+        prompt: 'Bounded turn memory test', executionMode: 'readonly', isSuperMaster, hubMemoryRecall,
+        sourceMessageId: 'm_source', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      } });
+    }
+    assert.deepEqual(observed, [
+      'foreground', '/api/sessions/chief/turns/foreground/memory',
+      'rollover', '/api/sessions/chief-next/turns/rollover/memory',
+      'lead', '/api/sessions/project/turns/lead/memory', 'no-recall',
+    ], adapterType);
+  }
+});
+
 test('semantic Brief runner starts only under a host claim and runs with no tools or reuse', async () => {
   const calls = [];
   const runs = [];

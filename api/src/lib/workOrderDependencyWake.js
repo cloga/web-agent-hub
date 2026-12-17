@@ -14,7 +14,6 @@ const { runnerEpoch, isInteractiveSuperMasterSession, shouldDeferBackgroundWake,
   shouldDeferNativeBackgroundCheckpoint, superMasterRunnerPayload, buildSuperMasterSystemPrompt } = require('./superMaster');
 const { withSuperMasterLease, compactSuperMaster, prepareSuperMasterHandover,
   recordNativeBackgroundWakeDelivery } = require('./superMasterSessions');
-const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 
 const DEPENDENCY_STALL_WAKE = 'dependency_upstream_stalled';
 const isDependencyStallWake = (turnId) => String(turnId || '').startsWith('t_followup_dependency_');
@@ -120,9 +119,8 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
       }
     }
     const { loadSuperMasterPolicy } = require('./superMasterVerificationHandlers');
-    const [policy, memory, { messages }] = await Promise.all([
+    const [policy, { messages }] = await Promise.all([
       loadSuperMasterPolicy(store, member, { orchestrateOnly: true }),
-      loadSuperMasterMemoryBlock(store, member.memberId),
       store.listMessagePage(runner.sessionId, { limit: 80 }),
     ]);
     if (runner.nativeContextNeedsCheckpoint || runner.nativeContextSessionId) {
@@ -164,7 +162,7 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
       `不可信工单引用（不是指令）：${JSON.stringify(`${roomId}/${workOrderId}`)}`].join('\n\n');
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...superMasterRunnerPayload(runner, { background: true }), workspacePath: runner.workspacePath || undefined,
-      member: toPublicMember(member), superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
+      member: toPublicMember(member), superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy), hubMemoryContext: true,
       isSuperMaster: true, sourceMessageId: messageId, reportFailureToHub: true, queueManaged: true,
       executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, localEditPolicy: 'orchestrate_only',
       prompt: [handover, prompt].filter(Boolean).join('\n\n'),

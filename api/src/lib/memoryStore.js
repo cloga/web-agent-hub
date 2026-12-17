@@ -171,6 +171,7 @@ class MemoryStore {
     this.superMasterAskScopes = new Map();
     this.superMasterPolicies = new Map();
     this.superMasterMemory = new Map();
+    this.hubMemoryTurns = new Map();
     this.projects = new Map();
     this.azureConfigs = new Map();
     this.azureOperations = new Map();
@@ -539,7 +540,7 @@ class MemoryStore {
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
     if (!this._sessionVersions) this._sessionVersions = new Map();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -547,7 +548,8 @@ class MemoryStore {
       if (!existing) return { session: null, result: null };
       const ver = this._sessionVersions.get(id) || 0;
       const snapshot = JSON.parse(JSON.stringify(existing));
-      const outcome = await mutator(snapshot);
+      const memoryTurns = this.hubMemoryTurns.get(id) || {};
+      const outcome = await mutator(snapshot, hubMemory ? structuredClone(memoryTurns) : undefined);
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
@@ -560,6 +562,9 @@ class MemoryStore {
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
       this.sessions.set(id, updated);
+      if (outcome.memoryTurns || Object.keys(memoryTurns).length) {
+        this.hubMemoryTurns.set(id, require('./hubMemory').pruneMemoryTurns(outcome.memoryTurns || memoryTurns, updated));
+      }
       this._sessionVersions.set(id, ver + 1);
       return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
     }
@@ -579,6 +584,7 @@ class MemoryStore {
   async deleteSession(sessionId) {
     const id = sanitizeId(sessionId);
     const existed = this.sessions.delete(id);
+    this.hubMemoryTurns.delete(id);
     this.messages.delete(id);
     this.workOrders.delete(id);
     for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
@@ -819,6 +825,11 @@ class MemoryStore {
     return structuredClone(items);
   }
 
+  async getHubMemory(memberId, memoryId) {
+    const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
+    return structuredClone(items.find((item) => item.id === memoryId) || null);
+  }
+
   async listProjects(memberId) {
     return structuredClone(sortProjects([...(this.projects.get(projectPartition(memberId))?.values() || [])]));
   }
@@ -848,8 +859,10 @@ class MemoryStore {
     const partition = superMasterMemoryPartition(memberId);
     const items = this.superMasterMemory.get(partition) || [];
     const next = mutator(structuredClone(items));
-    this.superMasterMemory.set(partition, [...items.filter((item) => item.id !== next.id), structuredClone(next)]);
-    return structuredClone(next);
+    const writes = Array.isArray(next) ? next : [next];
+    const changed = new Set(writes.map((item) => item.id));
+    this.superMasterMemory.set(partition, [...items.filter((item) => !changed.has(item.id)), ...structuredClone(writes)]);
+    return structuredClone(writes[0]);
   }
 
   async getAzureConfig(memberId) {

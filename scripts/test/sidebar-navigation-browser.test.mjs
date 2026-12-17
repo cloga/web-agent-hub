@@ -267,8 +267,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       if (pathname === '/api/projects/proj_platform/hosts') {
         return json({ matchingHosts: [{ hostId: 'host-0', displayName: 'Matching fixture host', online: true, executionHealthy: true }] });
       }
-      if (pathname.startsWith('/api/projects/proj_platform/memories')) {
-        if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItemsPerRepo: 20,
+      if (pathname.startsWith('/api/memory') && searchParams.get('projectId') === project.projectId) {
+        if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItems: 20, activeCount: items.filter((item) => item.active !== false).length,
           inherited: [{ id: 'global', title: 'Global preference', content: 'Keep replies short.', scope: 'global' }] });
         if (method === 'POST') {
           const item = { ...route.request().postDataJSON(), id: 'repo-note' };

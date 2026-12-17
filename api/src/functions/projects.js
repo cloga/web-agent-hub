@@ -9,12 +9,12 @@ const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
-const { MAX_REPO_MEMORY_ITEMS, memoryScope, saveSuperMasterMemory, sortSuperMasterMemory } = require('../lib/superMasterMemory');
+const { handleProjectMemories } = require('./memory');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const {
   applyProjectInput, buildProjectOverview, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator,
-  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts, projectRepoScopes,
-  projectWorkspace, scopedProjectMemories, validateFields, validateProjectId,
+  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
+  projectWorkspace, validateFields, validateProjectId,
 } = require('../lib/projects');
 
 const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId']);
@@ -107,24 +107,6 @@ const handleProjectHosts = ownerRoute(async (request, store, member) => {
   const project = await getProject(request, store, member);
   const { hosts } = await loadProjectHosts(store);
   return reply(200, { matchingHosts: projectMatchingHosts(project, hosts, Date.now()) });
-});
-
-const handleProjectMemories = ownerRoute(async (request, store, member) => {
-  const project = await getProject(request, store, member);
-  if (request.method === 'GET') {
-    const all = await store.listSuperMasterMemory(member.memberId);
-    return reply(200, {
-      items: scopedProjectMemories(project, all).map((item) => ({ ...item, scope: memoryScope(item) })),
-      inherited: sortSuperMasterMemory(all.filter((item) => item.active !== false && memoryScope(item) === 'global')),
-      maxItemsPerRepo: MAX_REPO_MEMORY_ITEMS,
-    });
-  }
-  const creating = request.method === 'POST';
-  const memoryId = creating ? '' : request.params?.memoryId;
-  if (!creating && !memoryId) throw projectError(400, 'INVALID_MEMORY', 'memoryId is required.');
-  const body = request.method === 'DELETE' ? { active: false } : await readJson(request);
-  const item = await saveSuperMasterMemory(store, member.memberId, body, { memoryId, repoScopes: projectRepoScopes(project) });
-  return reply(creating ? 201 : 200, { item });
 });
 
 function ensureLinkable(session, project, hosts, nodeMap) {

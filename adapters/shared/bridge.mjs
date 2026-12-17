@@ -34,6 +34,7 @@ import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mj
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { superMasterMethods } from './bridge/super-master.mjs';
+import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { DEFERRED_DRAINING_STEER_GRACE_MS, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 
@@ -3322,6 +3323,9 @@ export class WebAgentHubBridge {
             onTool: emitTool,
           })
           : (prReadyTool ? [prReadyTool] : []));
+      if (payload.hubMemoryRecall === true && executionMode !== 'no_tools') {
+        hubTools.push(buildReadMemoryTool(this, sessionId, turnId));
+      }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
       activeState.githubRepo = githubContext?.repo || '';
