@@ -198,7 +198,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
       deliverySummary: { prNumber: 498, prUrl: 'javascript:alert(1)', checksPassed: 3, checksFailed: 1, checksTotal: 5 },
       latestReview: { verdict: 'rejected', findingCounts: { P1: 2 }, blockingFindings: [
         { severity: 'P1', category: 'regression', message: '<img src=x onerror=alert(1)> PR #498: api/src/routes.js:17 gives 403; token=synthetic-secret wo_machine' },
-        { severity: 'P1', category: 'test', message: '缺少 \\x60web/decision-inbox.js\\x60 的回归断言。' },
+        { severity: 'P1', category: 'test', message: '缺少 web/decision-inbox.js 的回归断言。' },
       ] },
     };
     inbox.render([circuit]);
