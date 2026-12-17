@@ -93,6 +93,13 @@ export async function verifyExperienceUi(evaluate, viewport) {
         check(banner.getBoundingClientRect().height <= 39, 'single-line compact banner');
         check(getComputedStyle(document.getElementById('host-update-remote-btn')).display === 'none', 'no large auto-update button');
         check(getComputedStyle(document.getElementById('host-update-dismiss-btn')).display === 'none', 'no second auto-update action');
+        renderHostUpdateBanner({ ...host, version: host.recommendedVersion, recommendedSha: 'abc123456789',
+          updateStatus: { ...host.updateStatus, lastError: 'active-turns' } });
+        check(banner.classList.contains('is-auto-update') && banner.getBoundingClientRect().height <= 39,
+          'deferred build update stays compact');
+        check(guide.textContent === '空闲自动升 v0.2.53 新构建 #abc1234' && guide.scrollWidth <= guide.clientWidth + 1,
+          'same-version build is readable without truncation');
+        check(guide.title.includes('有进行中任务，空闲后自动升级'), 'deferred build update tooltip explains the delay');
         guide.click();
         check(!document.getElementById('host-update-modal').classList.contains('hidden'), 'capsule opens details');
         document.getElementById('host-update-modal-close').click();

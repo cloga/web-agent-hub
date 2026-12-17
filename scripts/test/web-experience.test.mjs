@@ -56,6 +56,114 @@ test('host status shows only connectivity and the active turn count', () => {
   assert.equal(context.hostActivityLabel({ online: true, busy: true, activeTurnsCount: null }), '在线');
 });
 
+function hostUpdateFixture() {
+  const element = () => {
+    const classes = new Set();
+    return {
+      dataset: {},
+      classList: {
+        add: (value) => classes.add(value),
+        remove: (value) => classes.delete(value),
+        contains: (value) => classes.has(value),
+        toggle: (value, force) => force ? classes.add(value) : classes.delete(value),
+      },
+    };
+  };
+  const els = Object.fromEntries([
+    'hostUpdateBanner', 'hostUpdateText', 'hostUpdateRemoteBtn', 'hostUpdateGuideBtn',
+    'hostUpdateModal', 'hostUpdateModalMeta',
+  ].map((key) => [key, element()]));
+  const state = { member: { role: 'owner' }, dismissedHostUpdates: new Set() };
+  const context = vm.createContext({
+    els, state,
+    findSameMachineHelperHost: () => null,
+    buildHostUpgradeHint: () => '',
+    buildHostUpgradeCommand: () => '',
+    buildPeerUpgradePrompt: () => '',
+    toggleSidebar: () => {},
+  });
+  vm.runInContext(app.slice(app.indexOf('  function openHostUpdateModal('),
+    app.indexOf('  const savingComposerPreferences')), context);
+  const host = {
+    hostId: 'host-0', online: true, updateAvailable: true, adapterType: 'copilot-cli',
+    version: '0.2.123', recommendedVersion: '0.2.124', recommendedSha: 'abc123456789',
+    controlPlane: { autoUpdateEnabled: true },
+    updateStatus: { managed: true, mode: 'http' },
+  };
+  return { ...context, host };
+}
+
+test('host update deferrals stay compact and explain the delay in the tooltip', () => {
+  const { els, host, renderHostUpdateBanner, state } = hostUpdateFixture();
+  for (const role of ['owner', 'member']) {
+    state.member.role = role;
+    for (const [lastError, detail] of [
+      ['active-turns', '有进行中任务，空闲后自动升级'],
+      ['busy-or-stopped', '升级检查进行中'],
+      ['status-unavailable', '节点正忙暂未回包，稍后自动重试'],
+    ]) {
+      renderHostUpdateBanner({ ...host, updateStatus: { ...host.updateStatus, lastError } });
+      assert.ok(els.hostUpdateBanner.classList.contains('is-auto-update'), lastError);
+      assert.equal(els.hostUpdateGuideBtn.textContent, '空闲自动升 v0.2.124');
+      assert.ok(els.hostUpdateGuideBtn.title.includes(detail), `${role}: ${lastError}`);
+      assert.ok(els.hostUpdateRemoteBtn.classList.contains('hidden'));
+    }
+  }
+});
+
+test('host update failures and stale deferrals expand and expose owner actions', () => {
+  const { els, host, renderHostUpdateBanner } = hostUpdateFixture();
+  for (const [lastError, updateStale, detail] of [
+    ['dirty-worktree', false, '工作区有未提交改动'],
+    ['Network install failed', false, 'Network install failed'],
+    ['active-turns', true, '有进行中任务'],
+    ['', true, 'CDN 自动托管'],
+  ]) {
+    renderHostUpdateBanner({ ...host, updateStale, updateStatus: { ...host.updateStatus, lastError } });
+    assert.ok(!els.hostUpdateBanner.classList.contains('is-auto-update'), lastError || 'stale');
+    assert.ok(els.hostUpdateText.textContent.includes(detail));
+    assert.ok(!els.hostUpdateRemoteBtn.classList.contains('hidden'));
+    assert.equal(els.hostUpdateGuideBtn.textContent, '升级指南');
+  }
+});
+
+test('host update labels show the build for equal semvers and preserve real version transitions', () => {
+  const { els, host, openHostUpdateModal, renderHostUpdateBanner } = hostUpdateFixture();
+  for (const version of ['0.2.124', 'v0.2.124+previous']) {
+    const sameVersion = { ...host, version };
+    renderHostUpdateBanner(sameVersion);
+    openHostUpdateModal(sameVersion);
+    for (const label of [els.hostUpdateText.textContent, els.hostUpdateGuideBtn.textContent,
+      els.hostUpdateGuideBtn.title, els.hostUpdateModalMeta.textContent]) {
+      assert.match(label, /v0\.2\.124 新构建 #abc1234\b/);
+      assert.doesNotMatch(label, /→/);
+    }
+  }
+  renderHostUpdateBanner({ ...host, version: host.recommendedVersion, recommendedSha: undefined });
+  assert.equal(els.hostUpdateGuideBtn.textContent, '空闲自动升 v0.2.124 新构建');
+  renderHostUpdateBanner(host);
+  assert.match(els.hostUpdateGuideBtn.title, /v0\.2\.123 → v0\.2\.124/);
+});
+
+test('host update dismissal is pinned to one build and the sidebar can reopen it', () => {
+  const { els, host, renderHostUpdateBanner, showHostUpdateFromSidebar, state } = hostUpdateFixture();
+  const firstBuild = { ...host, version: host.recommendedVersion };
+  const secondBuild = { ...firstBuild, recommendedSha: 'abc123400000' };
+  renderHostUpdateBanner(firstBuild);
+  const { dismissKey } = els.hostUpdateBanner.dataset;
+  assert.ok(dismissKey.endsWith(`:${firstBuild.recommendedSha}`));
+  state.dismissedHostUpdates.add(dismissKey);
+  renderHostUpdateBanner(firstBuild);
+  assert.ok(els.hostUpdateBanner.classList.contains('hidden'));
+  renderHostUpdateBanner(secondBuild);
+  assert.ok(!els.hostUpdateBanner.classList.contains('hidden'));
+  assert.notEqual(els.hostUpdateBanner.dataset.dismissKey, dismissKey);
+  showHostUpdateFromSidebar(firstBuild);
+  assert.ok(!state.dismissedHostUpdates.has(dismissKey));
+  assert.ok(!els.hostUpdateBanner.classList.contains('hidden'));
+  assert.equal(els.hostUpdateBanner.dataset.dismissKey, dismissKey);
+});
+
 const helpers = app.slice(app.indexOf('  const EXECUTION_TRACE_LIMIT'), app.indexOf('  const embedParams'));
 const ownershipContext = vm.createContext({});
 vm.runInContext(app.slice(app.indexOf('  function getWorkOrderNoticeOwnership('),
