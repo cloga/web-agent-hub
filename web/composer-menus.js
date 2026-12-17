@@ -77,9 +77,12 @@
       if (!active) return;
       const { host, key } = active;
       const quota = host?.copilotQuota;
-      const snapshots = quota?.quotaSnapshots;
-      const primaryKey = snapshots?.premium_interactions ? 'premium_interactions' : 'chat';
-      const primary = snapshots?.[primaryKey];
+      const snapshots = quota?.quotaSnapshots || {};
+      const buckets = Object.keys(labels);
+      const primaryKey = buckets.find((bucket) => !snapshots[bucket]?.isUnlimitedEntitlement
+        && Number.isFinite(snapshots[bucket]?.remainingPercentage))
+        ?? buckets.find((bucket) => snapshots[bucket]?.isUnlimitedEntitlement);
+      const primary = snapshots[primaryKey];
       const updatedAt = Date.parse(quota?.fetchedAt);
       const remaining = primary?.remainingPercentage;
       const used = Number.isFinite(remaining) ? 100 - remaining : null;
@@ -106,7 +109,7 @@
       addLine('Copilot 配额 · 宿主默认账号', 'copilot-quota-heading');
       if (notices[status]) addLine(notices[status], 'copilot-quota-note');
       for (const [bucket, name] of Object.entries(labels)) {
-        const entry = snapshots?.[bucket];
+        const entry = snapshots[bucket];
         if (!entry || (bucket !== primaryKey && entry.isUnlimitedEntitlement)) continue;
         const parts = [];
         if (entry.isUnlimitedEntitlement) parts.push('不限量');

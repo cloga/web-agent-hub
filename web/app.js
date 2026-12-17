@@ -3940,6 +3940,7 @@
       renderModels(state.hosts.find((host) => host.hostId === hostId));
     }
     renderSuperMasterReasoningPicker();
+    renderCopilotQuota();
   }
 
   function preserveNewerChatPreferences(incoming, previous) {
@@ -4317,6 +4318,7 @@
       saveDraft(sessionId, '');
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
+        renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
         state.streamingText = '';
@@ -15681,6 +15683,7 @@
     }
     const active = getActiveSession();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
+      || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
       || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
       refreshComposerPreferences();
     }
@@ -16350,6 +16353,8 @@
         state.selectedHostId = data.session.hostId;
         state.selectedModel = '';
         renderHosts();
+      } else {
+        renderCopilotQuota();
       }
     }
     if (state.messages.length > 0 || !data.syncRequested) {
@@ -17216,6 +17221,7 @@
     state.sessions = [];
     composerReasoningOverrides.clear();
     state.activeSessionId = null;
+    renderCopilotQuota();
     state.messages = [];
     provisionalFinals.clear();
     if (els.promptInput) {
@@ -19240,6 +19246,7 @@
         state.sessions = state.sessions.filter((s) => s.sessionId !== createdFreshSessionId);
         if (state.activeSessionId === createdFreshSessionId) {
           state.activeSessionId = null;
+          renderCopilotQuota();
           saveActiveSessionId('');
           syncSessionQuery('');
         }

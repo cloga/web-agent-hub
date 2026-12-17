@@ -115,6 +115,7 @@ if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),

@@ -1960,7 +1960,9 @@ export function createCopilotRunner({
         ? importErr
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
-      sdkErr.zeroSideEffect ??= !isCopilotAuthError(sdkErr.message);
+      const authFailure = isCopilotAuthError(sdkErr.message);
+      if (authFailure) quota.invalidateAuth(false);
+      sdkErr.zeroSideEffect ??= !authFailure;
       throw sdkErr;
     }
     const CopilotClient = mod && (mod.CopilotClient || (mod.default && mod.default.CopilotClient));
@@ -2138,6 +2140,7 @@ export function createCopilotRunner({
     let healthy = false;
     let reconnect = false;
     let enteredSendAndWait = false;
+    let turnAuthFailed = false;
     let clientStartMs = 0;
     let sessionOpenMs = 0;
     const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
@@ -3123,6 +3126,8 @@ export function createCopilotRunner({
       } catch (error) {
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
+        turnAuthFailed = isCopilotAuthError(err.message);
+        if (turnAuthFailed) quota.invalidateAuth(false);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
@@ -3137,7 +3142,7 @@ export function createCopilotRunner({
       } finally {
         if (enteredSendAndWait) {
           interactiveWrap?.stop();
-          quota.afterTurn();
+          if (!turnAuthFailed) quota.afterTurn();
         }
         stopLease();
         if (askAborted && askTurnStarted && aborted) {
@@ -3169,6 +3174,7 @@ export function createCopilotRunner({
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
           const authFailure = isCopilotAuthError(error.message || '');
           if (authFailure) {
+            if (!turnAuthFailed) quota.invalidateAuth(false);
             healthy = false;
             error.authRequired = { kind: 'copilot' };
           }
@@ -3408,7 +3414,6 @@ export function createCopilotRunner({
             throw nativeFailure(formatCopilotError(msg, copilotBin));
           }
           if (isCopilotAuthError(msg)) {
-            quota.invalidateAuth(false);
             void askPool.invalidateIdle().catch(() => {});
             void turnPool.invalidateIdle().catch(() => {});
             err.authRequired = { kind: 'copilot' };

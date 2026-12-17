@@ -121,6 +121,8 @@ export function createCopilotQuotaCollector({ createClient, logger = console }) 
     },
     invalidateAuth(refreshNow = true) {
       latest = null;
+      clearTimeout(afterTurnTimer);
+      afterTurnTimer = undefined;
       if (inFlight) {
         retryAfterAuth = refreshNow;
         controller.abort('auth_changed');

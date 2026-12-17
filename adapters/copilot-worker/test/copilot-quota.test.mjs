@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { createCopilotQuotaCollector } from '../src/copilotQuota.mjs';
+import { createCopilotRunner } from '../src/runner.mjs';
 
 const rpcResult = (remainingPercentage) => ({
   quotaSnapshots: { premium_interactions: { remainingPercentage, usedRequests: 10, token: 'discard' } },
@@ -89,6 +90,73 @@ test('auth invalidation clears a pending account and timeout tears down its dedi
   assert.equal(collector.getSnapshot(), null);
   await collector.stop();
 });
+
+test('auth failure cancels a debounced refresh left by an earlier turn', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  let calls = 0;
+  const collector = createCopilotQuotaCollector({
+    createClient: () => ({
+      async start() {},
+      async stop() {},
+      rpc: { account: { getQuota: async () => rpcResult(100 - ++calls) } },
+    }),
+  });
+  t.after(() => collector.stop());
+  collector.start();
+  await setImmediate();
+  t.mock.timers.tick(30_000);
+  collector.afterTurn();
+  collector.invalidateAuth(false);
+  t.mock.timers.tick(30_000);
+  await setImmediate();
+  assert.equal(collector.getSnapshot(), null);
+  assert.equal(calls, 1, 'no RPC at the cancelled post-turn deadline');
+  t.mock.timers.tick(240_000);
+  await setImmediate();
+  assert.equal(calls, 2, 'the periodic refresh is still active');
+});
+
+for (const elapsed of [30_000, 60_001]) {
+  test(`SDK turn auth failure at +${elapsed}ms does not schedule or call the quota RPC`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+    let quotaCalls = 0;
+    const sdk = {
+      CopilotClient: class {
+        rpc = { account: { getQuota: async () => rpcResult(100 - ++quotaCalls) } };
+        async start() {}
+        async stop() {}
+        async createSession() {
+          return {
+            sessionId: 'quota-auth-fixture',
+            on() { return () => {}; },
+            async sendAndWait() { throw new Error('This session is not signed in.'); },
+          };
+        }
+      },
+    };
+    const runner = createCopilotRunner({
+      engine: 'sdk', copilotBin: 'fake-copilot', sessionMapPath: '', sdkLoader: async () => sdk,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    t.after(() => runner.stop());
+    runner.startQuotaPolling(sdk);
+    await setImmediate();
+    assert.equal(runner.getCopilotQuota()?.quotaSnapshots.premium_interactions.remainingPercentage, 99);
+    t.mock.timers.tick(elapsed);
+    await assert.rejects(runner.runTurn({
+      prompt: 'fixture', sessionId: 'quota-auth', turnId: 'turn', member: { role: 'owner' },
+    }), { authRequired: { kind: 'copilot' } });
+    await setImmediate();
+    assert.equal(runner.getCopilotQuota(), null);
+    assert.equal(quotaCalls, 1, 'no immediate account RPC');
+    t.mock.timers.tick(60_000);
+    await setImmediate();
+    assert.equal(quotaCalls, 1, 'no delayed account RPC');
+    await runner.invalidateAuthCache();
+    await setImmediate();
+    assert.equal(quotaCalls, 2, 'successful sign-in refreshes the account');
+  });
+}
 
 test('missing quota RPC and auth errors are unavailable without leaking exception details', async () => {
   let attempt = 0;
