@@ -76,6 +76,75 @@ async function checkSidebarLanguage(page, language) {
 }
 
 for (const [width, touch] of [[1280, false], [360, true]]) {
+  test(`real browser: Projects create, edit, overview and direct coordinator at ${width}px`, { timeout: 60000 }, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: touch, isMobile: touch,
+      locale: 'zh-CN', reducedMotion: 'reduce' });
+    page.setDefaultTimeout(8000);
+    let project;
+    let session;
+    const counts = { active: 3, pendingVerification: 1, waitingOnYou: 1, queuedBlocked: 2, completedRecent: 4 };
+    const order = { title: '<img src=x> approval', workOrderId: 'o', status: 'blocked' };
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      const method = route.request().method();
+      const json = (body) => route.fulfill({ json: body });
+      if (pathname === '/api/projects') {
+        if (method === 'GET') return json({ projects: project ? [project] : [] });
+        project = { ...route.request().postDataJSON(), projectId: 'proj_platform' };
+        return json({ project });
+      }
+      if (pathname === '/api/projects/proj_platform') {
+        if (method === 'PATCH') {
+          project = { ...project, ...route.request().postDataJSON() };
+          return json({ project });
+        }
+        return json({ project, coordinator: null, counts, workOrders: [order], waitingOnYou: [order],
+          recentCompleted: [], matchingHosts: [], scopedMemories: { count: 0, items: [] } });
+      }
+      if (pathname === '/api/projects/proj_platform/coordinator') {
+        session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
+          title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
+        return json({ sessionId: session.sessionId });
+      }
+      if (pathname === '/api/sessions') return json({ sessions: session ? [session] : [] });
+      if (pathname === '/api/sessions/s_coord/messages') return json({ session, messages: [] });
+      if (pathname.endsWith('/queue')) return json({ queue: { items: [] } });
+      return json({});
+    });
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    assert.equal(await page.locator('.project-section').count(), 0, 'not shown to non-owners');
+    await page.evaluate(() => {
+      window.uxFixture.state.member.role = 'owner';
+      window.uxFixture.renderSessions();
+    });
+    if (touch) await page.locator('#menu-btn').tap();
+    const section = page.locator('.project-section');
+    assert.equal(await section.getAttribute('open'), null);
+    await section.locator('summary').click();
+    await section.getByRole('button', { name: '新建项目' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[name=name]').fill('Platform');
+    await dialog.locator('[name=slug]').fill('platform');
+    await dialog.locator('[name=primaryRepo]').fill('acme/platform');
+    assert.equal(await dialog.locator('[name=primaryRepo]').evaluate((el) => getComputedStyle(el).fontSize), '16px');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await dialog.getByText('等待你处理', { exact: true }).first().waitFor();
+    assert.equal(await dialog.getByText(order.title, { exact: false }).count(), 2);
+    assert.equal(await dialog.locator('img').count(), 0);
+    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+    await dialog.getByRole('button', { name: '编辑项目' }).click();
+    await dialog.locator('[name=name]').fill('Platform edited');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await dialog.getByRole('heading', { name: /Platform edited/ }).waitFor();
+    await dialog.getByRole('button', { name: '创建项目助手' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 's_coord');
+    assert.deepEqual(site.unexpected, []);
+  });
+
   test(`real browser: work-order execution stays out of the sidebar and opens by card or URL at ${width}px`, { timeout: 60000 }, async t => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());

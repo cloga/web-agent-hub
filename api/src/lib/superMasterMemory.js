@@ -124,5 +124,6 @@ async function loadSuperMasterMemoryBlock(store, memberId) {
 
 module.exports = {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
+  hasSensitiveMemoryContent: (value) => SENSITIVE.test(value),
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock,
 };

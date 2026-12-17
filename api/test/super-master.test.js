@@ -15,6 +15,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const {
   validateSuperMasterAskPayload,
   summarizeMcpHealth,
@@ -1678,6 +1679,59 @@ test('directory excludes dispatch sessions before the 60-item limit and supports
   }));
   assert.equal(inclusive.jsonBody.referenceableSessions[0].sessionId, 'dispatch_74');
   assert.equal(inclusive.jsonBody.referenceableSessions.length, 60);
+});
+
+test('directory only lists a project coordinator for its current owner', async (t) => {
+  const { store } = await createAskFixture(t, ['worker']);
+  const members = [
+    { memberId: 'owner', role: 'owner', githubLogin: 'alice' },
+    { memberId: 'other', role: 'owner' },
+  ];
+  process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+  const node = await store.getAgentNode('worker');
+  await store.saveAgentNode({ ...node, allowedMembers: ['*'] });
+  const common = { memberId: 'owner', hostId: 'worker', kind: 'direct' };
+  await store.createSession({ ...common, sessionId: 'regular_direct' });
+  await store.createSession({ ...common, sessionId: 'private_coord', title: 'Private coordinator title',
+    workspaceTitle: 'Private workspace title', sessionRole: PROJECT_COORDINATOR_ROLE, projectId: 'proj_private',
+    projectRepo: { repo: 'sample/private-repo' } });
+
+  const directory = async (id) => {
+    const result = await handleSuperMasterDirectory(makeReq({ headers: { cookie: makeAuthCookie(id) },
+      url: 'http://localhost/api/super-master/directory?includeDispatchSessions=1' }));
+    assert.equal(result.status, 200);
+    return result.jsonBody.referenceableSessions;
+  };
+  assert.ok((await directory('owner')).some(({ sessionId }) => sessionId === 'private_coord'));
+  const secondOwner = await directory('other');
+  assert.ok(secondOwner.some(({ sessionId }) => sessionId === 'regular_direct'));
+  assert.doesNotMatch(JSON.stringify(secondOwner), /private_coord|Private coordinator title|Private workspace title|sample\/private-repo/);
+
+  for (const role of ['family', 'kid']) {
+    process.env.HUB_MEMBERS_JSON = JSON.stringify([{ ...members[0], role }, members[1]]);
+    const demoted = await directory('owner');
+    assert.ok(demoted.some(({ sessionId }) => sessionId === 'regular_direct'));
+    assert.ok(!demoted.some(({ sessionId }) => sessionId === 'private_coord'));
+  }
+});
+
+test('work-order fallback never treats a project coordinator as a legacy dispatch session', async (t) => {
+  const { store } = await createAskFixture(t, ['worker']);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', role: 'owner', githubLogin: 'alice' },
+    { memberId: 'other', role: 'owner' },
+  ]);
+  const room = await store.createSession({ sessionId: 'shared_room', kind: 'room', memberId: 'owner', hostId: 'worker' });
+  const linked = { memberId: 'owner', kind: 'direct', hostId: 'worker', sourceSessionId: room.sessionId };
+  await store.createSession({ ...linked, sessionId: 'legacy_dispatch', title: 'Legacy dispatch' });
+  await store.createSession({ ...linked, sessionId: 'private_coord', title: 'Private coordinator title',
+    sessionRole: PROJECT_COORDINATOR_ROLE, projectId: 'proj_private' });
+  await store.appendMessage('private_coord', { role: 'assistant', content: 'Private coordinator reply' });
+  const result = await handleListWorkOrders(makeReq({ headers: { cookie: makeAuthCookie('other') },
+    params: { sessionId: room.sessionId } }));
+  assert.equal(result.status, 200);
+  assert.match(JSON.stringify(result.jsonBody), /legacy_dispatch/);
+  assert.doesNotMatch(JSON.stringify(result.jsonBody), /private_coord|Private coordinator (title|reply)/);
 });
 
 test('directory rolls up queued_blocked backlog before changing discovery cards or live pointers', async (t) => {

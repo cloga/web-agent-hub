@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
+const { enableShareIfNotCoordinator, isProjectCoordinator, withProjectContext } = require('../lib/projects');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
@@ -2770,7 +2771,7 @@ async function submitDirectTurn({
     ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
-  const effectivePrompt = buildPromptWithReplyQuote(prompt, replyCtx);
+  const effectivePrompt = await withProjectContext(store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
   const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
   if (options.nativeReplayMessageId && (!isInteractiveSuperMasterSession(session) || replaySource?.role !== 'user' || replaySource.hidden)) {
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
@@ -2915,7 +2916,7 @@ async function submitDirectTurn({
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
       ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
-        && !session.hidden && !session.sessionRole && isInteractiveHumanSession(session)
+        && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)
         ? { foregroundInteractive: true } : {}),
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isSuperMasterTurn ? {
@@ -3324,9 +3325,8 @@ async function handleCreateShare(request) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
 
-  if (session.shared !== true) {
-    await store.updateSession(sessionId, { shared: true });
-  }
+  const shareError = await enableShareIfNotCoordinator(store, sessionId);
+  if (shareError) return shareError;
 
   const { origin } = deriveWebAuthnContext(request);
   return {

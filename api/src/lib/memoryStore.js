@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { sanitizeId } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
+const { validateProjectId } = require('./projects');
+const { projectPartition, sortProjects, validateWrite, assertUnchanged } = require('./projectStorage');
 const { sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubConfig } = require('./githubAuth');
@@ -156,6 +158,7 @@ class MemoryStore {
     this.superMasterAskScopes = new Map();
     this.superMasterPolicies = new Map();
     this.superMasterMemory = new Map();
+    this.projects = new Map();
     this.azureConfigs = new Map();
     this.azureOperations = new Map();
     this.githubConfigs = new Map();
@@ -396,6 +399,7 @@ class MemoryStore {
     maxHops = 5,
     maxParallelWorkers = 5,
     projectRepo = null,
+    projectId = '',
     toolkits = null,
     workspaceKey,
     workspaceId = '',
@@ -476,6 +480,8 @@ class MemoryStore {
         ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
+      ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
+        ? { sessionRole, projectId, projectRepo } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
@@ -531,7 +537,7 @@ class MemoryStore {
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
-      if ((this._sessionVersions.get(id) || 0) !== ver) {
+      if (this.sessions.get(id) !== existing || (this._sessionVersions.get(id) || 0) !== ver) {
         continue;
       }
       if (githubStatusLease && !githubOperations.ownsStatusLease(this.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) {
@@ -797,6 +803,31 @@ class MemoryStore {
   async listSuperMasterMemory(memberId) {
     const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
     return structuredClone(items);
+  }
+
+  async listProjects(memberId) {
+    return structuredClone(sortProjects([...(this.projects.get(projectPartition(memberId))?.values() || [])]));
+  }
+
+  async getProject(memberId, projectId) {
+    const partition = this.projects.get(projectPartition(memberId));
+    return structuredClone(partition?.get(validateProjectId(projectId)) || null);
+  }
+
+  async saveProject(memberId, project, { expected } = {}) {
+    const key = projectPartition(memberId);
+    const partition = this.projects.get(key) || new Map();
+    validateWrite(memberId, project, [...partition.values()], expected);
+    partition.set(project.projectId, structuredClone(project));
+    this.projects.set(key, partition);
+    return structuredClone(project);
+  }
+
+  async deleteProject(memberId, projectId, { expected } = {}) {
+    const partition = this.projects.get(projectPartition(memberId));
+    const id = validateProjectId(projectId);
+    assertUnchanged(partition?.get(id) || null, expected);
+    return partition?.delete(id) ?? false;
   }
 
   async mutateSuperMasterMemory(memberId, mutator) {

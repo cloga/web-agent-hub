@@ -6,8 +6,8 @@ import { test } from 'node:test';
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
-test('sidebar mounts Favorites after Super Master without changing the order of other navigation', () => {
-  const expected = ['super-master', 'favorites', 'machines', 'rooms', 'game-room'];
+test('sidebar mounts Projects after Favorites without changing the order of other navigation', () => {
+  const expected = ['super-master', 'favorites', 'projects', 'machines', 'rooms', 'game-room'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -19,7 +19,9 @@ test('sidebar mounts Favorites after Super Master without changing the order of 
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
   const nodes = { smSec: expected[0], renderFavoritesSection: () => expected[1], isMachineViewActive: false,
-    machinesSec: expected[2], roomSec: expected[3], gameNavSec: expected[4] };
+    window: { HubProjects: { section: () => expected[2] } }, embedMode: false, state: {}, api() {},
+    loadSessions() {}, selectSession() {}, toggleSidebar() {},
+    machinesSec: expected[3], roomSec: expected[4], gameNavSec: expected[5] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
