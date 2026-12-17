@@ -1704,6 +1704,11 @@ export class WebAgentHubBridge {
       return this.copilotAuth.startDeviceCodeLogin(request);
     }
 
+    if (env.type === 'github.auth_probe') {
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId || env.payload?.hostId !== this.hostId) return;
+      return this.githubAuth.probeSibling(env.payload);
+    }
+
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
       const request = env.payload;
       if (!request || request.hostId !== this.hostId || (env.hostId && env.hostId !== this.hostId)) {
