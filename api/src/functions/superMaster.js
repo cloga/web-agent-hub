@@ -21,10 +21,7 @@ const {
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
-const {
-  MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
-  isChiefMemory, saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
-} = require('../lib/superMasterMemory');
+const { handleSuperMasterMemory } = require('./memory');
 const {
   isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, normalizeRepo: normalizeProjectRepo, validateProjectId,
 } = require('../lib/projects');
@@ -2680,52 +2677,6 @@ app.http('superMasterCadencePut', {
   methods: ['PUT'], authLevel: 'anonymous', route: 'super-master/cadence',
   handler: handleSuperMasterCadencePut,
 });
-
-async function handleSuperMasterMemory(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { ok: false, error: 'Member authentication required.', code: 'UNAUTHORIZED' } };
-  const store = getStore();
-  const headers = { 'Cache-Control': 'no-store' };
-  const method = String(request.method || 'GET').toUpperCase();
-  try {
-    if (method === 'GET') {
-      const url = new URL(request.url || 'http://localhost/');
-      const category = url.searchParams.get('category');
-      if (category && !MEMORY_CATEGORIES.includes(category)) {
-        return { status: 400, headers, jsonBody: { ok: false, error: 'Invalid category.', code: 'INVALID_MEMORY' } };
-      }
-      const all = await store.listSuperMasterMemory(member.memberId);
-      const items = sortSuperMasterMemory(all.filter((item) =>
-        (url.searchParams.get('includeArchived') === '1' || item.active !== false) && (!category || item.category === category)));
-      return { status: 200, headers, jsonBody: {
-        ok: true, items, activeCount: all.filter((item) => item.active !== false).length,
-        chiefActiveCount: all.filter((item) => item.active !== false && isChiefMemory(item)).length,
-        maxItems: MAX_MEMORY_ITEMS, promptChars: formatSuperMasterMemoryBlock(all).length,
-        maxPromptChars: MAX_MEMORY_PROMPT_CHARS,
-      } };
-    }
-    if (!['POST', 'PATCH', 'DELETE'].includes(method)) {
-      return { status: 405, headers, jsonBody: { ok: false, error: 'Method not allowed.' } };
-    }
-    let body = { active: false };
-    if (method !== 'DELETE') {
-      try { body = await request.json(); }
-      catch { return { status: 400, headers, jsonBody: { ok: false, error: 'Invalid JSON body.', code: 'INVALID_BODY' } }; }
-    }
-    const memoryId = method === 'POST' ? '' : request.params?.memoryId;
-    if (method !== 'POST' && !memoryId) {
-      return { status: 400, headers, jsonBody: { ok: false, error: 'memoryId is required.', code: 'INVALID_MEMORY' } };
-    }
-    const item = await saveSuperMasterMemory(store, member.memberId, body, { memoryId });
-    return { status: 200, headers, jsonBody: { ok: true, item } };
-  } catch (error) {
-    if (error.status === 400 || error.status === 404) {
-      return { status: error.status, headers, jsonBody: { ok: false, error: error.message, code: error.code } };
-    }
-    console.warn('[super-master-memory] Memory storage unavailable.');
-    return { status: 503, headers, jsonBody: { ok: false, error: 'Memory storage unavailable. Retry later.', code: 'MEMORY_UNAVAILABLE' } };
-  }
-}
 
 app.http('superMasterMemory', {
   methods: ['GET', 'POST'], authLevel: 'anonymous', route: 'super-master/memory', handler: handleSuperMasterMemory,

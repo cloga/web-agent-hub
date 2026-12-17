@@ -91,6 +91,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'stop_task',
   'verify_task',
   'read_session_reference',
+  'read_memory_entries',
   'manage_task_followup',
   'manage_watch_batch',
   'triage_reassign',

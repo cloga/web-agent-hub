@@ -274,6 +274,7 @@ export const transportMethods = {
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
           adoReadonlyPrReview: true,
           pendingTurnWakeup: true,
+          hubMemoryRecall: true,
         },
         ...(controlPlane ? { controlPlane } : {}),
       };

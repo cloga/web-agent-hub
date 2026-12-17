@@ -1164,7 +1164,7 @@ class AzureStorageStore {
     return paged ? out : out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -1176,12 +1176,21 @@ class AzureStorageStore {
         throw error;
       }
       const existing = JSON.parse(unpackMessagePayloadFromTable(entity).json);
-      const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
+      const memoryTurns = entity.hubMemorypayloadJson !== undefined ? JSON.parse(unpackMessagePayloadFromTable(
+        Object.fromEntries(Object.entries(entity).filter(([key]) => key.startsWith('hubMemory'))
+          .map(([key, value]) => [key.slice('hubMemory'.length), value])),
+      ).json) : {};
+      const outcome = await mutator(JSON.parse(JSON.stringify(existing)), hubMemory ? memoryTurns : undefined);
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
+      const nextMemory = outcome.memoryTurns || entity.hubMemorypayloadJson !== undefined
+        ? require('./hubMemory').pruneMemoryTurns(outcome.memoryTurns || memoryTurns, updated) : {};
+      const privateWrite = Object.keys(nextMemory).length
+        ? Object.fromEntries(Object.entries(packSessionPayloadForTable(nextMemory)).map(([key, value]) => [`hubMemory${key}`, value]))
+        : {};
       const sessionWrite = {
         partitionKey: 'session',
         rowKey: updated.sessionId,
@@ -1189,6 +1198,7 @@ class AzureStorageStore {
         hostId: updated.hostId,
         updatedAt: updated.updatedAt,
         ...packSessionPayloadForTable(updated),
+        ...privateWrite,
       };
       try {
         if (githubStatusLease) {
@@ -1720,10 +1730,34 @@ class AzureStorageStore {
     for await (const entity of this.sessionsTable.listEntities({
       queryOptions: { filter: `PartitionKey eq '${partition}'` },
     })) {
-      if (entity.rowKey.startsWith('item:')) items.push(JSON.parse(entity.payloadJson));
+      if (entity.rowKey.startsWith('item:')) {
+        const record = this._parseMemoryRow(entity);
+        if (record) items.push(record);
+      }
     }
 
     return items;
+  }
+
+  _parseMemoryRow(entity) {
+    try {
+      const entry = JSON.parse(entity.payloadJson);
+      if (entry && `item:${entry.id}` === entity.rowKey) return entry;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    console.warn('[hub-memory] Malformed memory row excluded.');
+    return null;
+  }
+
+  async getHubMemory(memberId, memoryId) {
+    await this._ensureInit();
+    try {
+      return this._parseMemoryRow(await this.sessionsTable.getEntity(superMasterMemoryPartition(memberId), `item:${memoryId}`));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
   }
 
   listProjects(memberId) { return projects.listAzureProjects(this, memberId); }
@@ -1742,15 +1776,16 @@ class AzureStorageStore {
         if (error.statusCode !== 404) throw error;
       }
       const next = mutator(await this.listSuperMasterMemory(memberId));
+      const writes = Array.isArray(next) ? next : [next];
       const guardEntity = { partitionKey, rowKey: 'guard', revision: crypto.randomUUID() };
       const actions = [
         guard ? ['update', guardEntity, 'Replace', { etag: guard.etag }] : ['create', guardEntity],
-        ['upsert', { partitionKey, rowKey: `item:${next.id}`, payloadJson: JSON.stringify(next) }, 'Replace'],
+        ...writes.map((item) => ['upsert', { partitionKey, rowKey: `item:${item.id}`, payloadJson: JSON.stringify(item) }, 'Replace']),
       ];
       try {
         // The partition guard serializes creates, edits and reactivation across Function instances.
         await this.sessionsTable.submitTransaction(actions);
-        return next;
+        return writes[0];
       } catch (error) {
         if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
       }

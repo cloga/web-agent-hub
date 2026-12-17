@@ -29,7 +29,7 @@ export function formatHubToolError(err, fallbackCode = 'TOOL_EXECUTION_ERROR') {
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
-const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'ask_agents', 'manage_task_followup']);
+const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'read_memory_entries', 'ask_agents', 'manage_task_followup']);
 // DSH's HOST_UNSUPPORTED can reject a remote route without identifying it; local execution may still work.
 const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
 const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_version_unsupported']);

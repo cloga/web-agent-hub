@@ -10042,126 +10042,8 @@
     }
   }
 
-  const smMemory = {
-    list: document.getElementById('sm-memory-list'),
-    form: document.getElementById('sm-memory-form'),
-    status: document.getElementById('sm-memory-status'),
-    error: document.getElementById('sm-memory-error'),
-    add: document.getElementById('sm-memory-add'),
-    cancel: document.getElementById('sm-memory-cancel'),
-    scope: document.getElementById('sm-memory-scope'),
-    category: document.getElementById('sm-memory-category'),
-    title: document.getElementById('sm-memory-title'),
-    content: document.getElementById('sm-memory-content'),
-    pinned: document.getElementById('sm-memory-pinned'),
-    refresh: document.getElementById('sm-memory-refresh'),
-  };
-  const smMemoryCategories = { preference: '用户偏好', decision: '长期决策', cluster_lesson: '集群经验', routing_rule: '路由规则' };
-  let smMemoryLoadVersion = 0;
-  let smMemoryEditingId = '';
-
-  function resetSuperMasterMemoryForm() {
-    smMemoryEditingId = '';
-    smMemory.form.reset();
-    smMemory.add.textContent = '新增记忆';
-    smMemory.cancel.classList.add('hidden');
-  }
-
-  function showSuperMasterMemoryError(error) {
-    smMemory.error.textContent = error.message || '长期记忆操作失败，请重试。';
-    smMemory.error.classList.remove('hidden');
-  }
-
-  async function loadSuperMasterMemory() {
-    const version = ++smMemoryLoadVersion;
-    smMemory.error.classList.add('hidden');
-    smMemory.status.textContent = '正在读取云端记忆…';
-    smMemory.list.replaceChildren();
-    try {
-      const data = await api('/api/super-master/memory');
-      if (version !== smMemoryLoadVersion) return;
-      smMemory.status.textContent = `${data.chiefActiveCount ?? data.activeCount}/${data.maxItems} 条 Chief 活跃记忆 · 回合参考 ${data.promptChars}/${data.maxPromptChars} 字符`;
-      for (const item of data.items) {
-        const row = document.createElement('article');
-        row.className = 'sm-memory-item';
-        const heading = document.createElement('strong');
-        heading.textContent = `${item.pinned ? '★ ' : ''}${item.title}`;
-        const category = document.createElement('span');
-        category.className = 'sm-memory-category';
-        category.textContent = `${smMemoryCategories[item.category] || item.category} · ${item.scope || 'global'}`;
-        const preview = document.createElement('p');
-        preview.textContent = item.content.length > 120 ? `${item.content.slice(0, 119)}…` : item.content;
-        const actions = document.createElement('div');
-        actions.className = 'sm-memory-actions';
-        const edit = document.createElement('button');
-        edit.type = 'button';
-        edit.className = 'btn-ghost-sm';
-        edit.textContent = '编辑';
-        edit.addEventListener('click', () => {
-          smMemoryEditingId = item.id;
-          smMemory.scope.value = item.scope || 'global';
-          smMemory.category.value = item.category;
-          smMemory.title.value = item.title;
-          smMemory.content.value = item.content;
-          smMemory.pinned.checked = Boolean(item.pinned);
-          smMemory.add.textContent = '保存记忆';
-          smMemory.cancel.classList.remove('hidden');
-          smMemory.title.focus();
-        });
-        actions.append(edit);
-        for (const [label, method, body] of [
-          [item.pinned ? '取消置顶' : '置顶', 'PATCH', { pinned: !item.pinned }],
-          ['归档删除', 'DELETE', null],
-        ]) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'btn-ghost-sm';
-          button.textContent = label;
-          button.setAttribute('aria-label', `${label}：${item.title}`);
-          button.addEventListener('click', async () => {
-            button.disabled = true;
-            smMemory.error.classList.add('hidden');
-            try {
-              await api(`/api/super-master/memory/${encodeURIComponent(item.id)}`, {
-                method, ...(body ? { body: JSON.stringify(body) } : {}),
-              });
-              if (method === 'DELETE' && smMemoryEditingId === item.id) resetSuperMasterMemoryForm();
-              await loadSuperMasterMemory();
-            } catch (error) { showSuperMasterMemoryError(error); }
-            finally { button.disabled = false; }
-          });
-          actions.appendChild(button);
-        }
-        row.append(heading, category, preview, actions);
-        smMemory.list.appendChild(row);
-      }
-      if (!data.items.length) smMemory.list.textContent = '暂无长期记忆。';
-    } catch (error) {
-      if (version !== smMemoryLoadVersion) return;
-      smMemory.status.textContent = '云端记忆读取失败';
-      showSuperMasterMemoryError(error);
-    }
-  }
-
-  if (smMemory.refresh) smMemory.refresh.addEventListener('click', loadSuperMasterMemory);
-  if (smMemory.cancel) smMemory.cancel.addEventListener('click', resetSuperMasterMemoryForm);
-  if (smMemory.form) smMemory.form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (smMemory.add.disabled) return;
-    smMemory.add.disabled = true;
-    smMemory.error.classList.add('hidden');
-    try {
-      const path = `/api/super-master/memory${smMemoryEditingId ? `/${encodeURIComponent(smMemoryEditingId)}` : ''}`;
-      await api(path, { method: smMemoryEditingId ? 'PATCH' : 'POST', body: JSON.stringify({
-        scope: smMemory.scope.value,
-        category: smMemory.category.value, title: smMemory.title.value,
-        content: smMemory.content.value, pinned: smMemory.pinned.checked,
-      }) });
-      resetSuperMasterMemoryForm();
-      await loadSuperMasterMemory();
-    } catch (error) { showSuperMasterMemoryError(error); }
-    finally { smMemory.add.disabled = false; }
-  });
+  const smMemorySection = document.getElementById('sm-memory-section');
+  const smMemory = smMemorySection && window.HubMemory?.mount(smMemorySection, { api });
 
   async function openSuperMasterPolicyModal() {
     if (!els.smPolicyModal) return;
@@ -10190,7 +10072,7 @@
       }
     }
     els.smPolicyModal.classList.remove('hidden');
-    void loadSuperMasterMemory();
+    void smMemory?.load();
     try {
       const data = await api('/api/super-master/policy');
       if (data && data.policy) {

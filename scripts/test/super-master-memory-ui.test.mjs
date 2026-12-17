@@ -13,7 +13,7 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
     const cases = [360, 390, 1280].flatMap((width) =>
       ['tech', 'business', 'playful'].map((theme) => ({ width, theme })));
     await Promise.all(cases.map(({ width, theme }) => t.test(`${width}px/${theme}`, async () => {
-      const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, locale: 'zh-CN', serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
         const runtimeErrors = [];
@@ -21,25 +21,29 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
         const items = [];
         let failWrite = false;
         await page.route('**/api/toolkit-catalog', (route) => route.fulfill({ json: { toolkits: [] } }));
-        await page.route('**/api/super-master/**', async (route) => {
+        await page.route('**/api/super-master/policy', (route) => route.fulfill({ json: { policy: {} } }));
+        await page.route(/\/api\/memory(?:\/[^/?]+)?(?:\?.*)?$/, async (route) => {
           const request = route.request();
           const url = new URL(request.url());
-          let response = { policy: {} };
+          const method = request.method();
+          let response;
           let status = 200;
-          if (url.pathname.includes('/memory')) {
-            const method = request.method();
-            if (method === 'GET') response = { ok: true, items: items.filter((item) => item.active !== false),
-              activeCount: items.filter((item) => item.active !== false).length, maxItems: 40, promptChars: items.length ? 180 : 0, maxPromptChars: 2400 };
-            else if (failWrite) { status = 400; response = { ok: false, error: '疑似凭据不能写入长期记忆。' }; }
-            else if (method === 'POST') {
-              const item = { ...request.postDataJSON(), id: 'memory-one', active: true };
-              items.push(item);
-              response = { ok: true, item };
-            } else {
-              const item = items.find((entry) => entry.id === url.pathname.split('/').at(-1));
-              Object.assign(item, method === 'DELETE' ? { active: false } : request.postDataJSON());
-              response = { ok: true, item };
-            }
+          if (method === 'GET') {
+            const scope = url.searchParams.get('scope');
+            const matching = items.filter((item) => scope ? item.scope === scope : !item.scope.startsWith('repo:'));
+            response = { ok: true, items: matching, maxItems: 40,
+              activeCount: matching.filter((item) => item.active !== false && item.memoryStatus !== 'expired').length };
+          } else if (failWrite) {
+            status = 400;
+            response = { ok: false, error: '疑似凭据不能写入长期记忆。' };
+          } else if (method === 'POST') {
+            const item = { ...request.postDataJSON(), id: 'memory-one', active: true, readOnly: false };
+            items.push(item);
+            response = { ok: true, item };
+          } else {
+            const item = items.find((entry) => entry.id === url.pathname.split('/').at(-1));
+            Object.assign(item, method === 'DELETE' ? { active: false } : request.postDataJSON());
+            response = { ok: true, item };
           }
           await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(response) });
         });
@@ -51,15 +55,18 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
         }, theme);
         await page.locator('#sm-policy-modal:not(.hidden)').waitFor();
         assert.equal(await page.locator('#sm-memory-section').getAttribute('open'), null);
-        await page.locator('#sm-memory-section summary').click();
+        await page.locator('#sm-memory-section > summary').click();
         await page.locator('#sm-memory-status').filter({ hasText: '0/40' }).waitFor();
         const title = '长期决策' + '界'.repeat(70);
         const content = '<img src=x onerror=alert(1)>' + '记'.repeat(360);
         await page.locator('#sm-memory-category').selectOption('decision');
+        await page.locator('#sm-memory-kind').selectOption('fact');
+        await page.locator('#sm-memory-expiry').selectOption('14');
         await page.locator('#sm-memory-title').fill(title);
         await page.locator('#sm-memory-content').fill(content);
         await page.locator('#sm-memory-add').click();
         await page.locator('#sm-memory-list article').waitFor();
+        assert.equal(items[0].ttlDays, 14);
         assert.equal(await page.locator('#sm-memory-list img').count(), 0);
         assert.equal(await page.locator('#sm-memory-list p').textContent(), `${content.slice(0, 119)}…`);
         await page.locator('#sm-memory-list button').filter({ hasText: /^置顶$/ }).click();
@@ -103,6 +110,15 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
         }
         await page.locator('#sm-memory-list button').filter({ hasText: '归档删除' }).click();
         await page.locator('#sm-memory-status').filter({ hasText: '0/40' }).waitFor();
+        items.push({ id: 'old-fact', scope: 'repo:acme/docs', category: 'decision', title: 'Old fact',
+          content: 'An expired reference.', readOnly: true, memoryStatus: 'expired' });
+        await page.locator('#sm-memory-filter').fill('repo:acme/docs');
+        await page.locator('#sm-memory-refresh').click();
+        await page.locator('#sm-memory-list').getByText(/已到期/).waitFor();
+        assert.equal(await page.locator('#sm-memory-form').isVisible(), false);
+        await page.locator('#sm-memory-filter').clear();
+        await page.locator('#sm-memory-refresh').click();
+        await page.locator('#sm-memory-form').waitFor();
         failWrite = true;
         await page.locator('#sm-memory-title').fill('Invalid secret');
         await page.locator('#sm-memory-content').fill('Bearer example');

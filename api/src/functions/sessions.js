@@ -2848,8 +2848,8 @@ async function submitDirectTurn({
     const normPolicy = await loadSuperMasterPolicy(store, member, {
       orchestrateOnly: superMasterOrchestrateOnly, fallbackOnReadError: !superMasterOrchestrateOnly,
     });
-    superMasterSystemPrompt = buildSuperMasterSystemPrompt(normPolicy,
-      await loadSuperMasterMemoryBlock(store, session.memberId));
+    superMasterSystemPrompt = buildSuperMasterSystemPrompt(normPolicy, isInteractiveSuperMasterSession(session)
+      ? '' : await loadSuperMasterMemoryBlock(store, session.memberId));
     superMasterCapabilityPacks = Array.isArray(normPolicy.capabilityPacks)
       ? normPolicy.capabilityPacks.filter((p) => p && p.enabled !== false)
       : [];
@@ -2914,6 +2914,7 @@ async function submitDirectTurn({
       dshSessionId: session.dshSessionId || undefined,
       workspacePath: session.workspacePath || undefined,
       member: memberPayload,
+      ...(isInteractiveSuperMasterSession(session) || isProjectCoordinator(session) ? { hubMemoryContext: true } : {}),
       ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
         && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)
         ? { foregroundInteractive: true } : {}),

@@ -48,7 +48,6 @@ const {
 } = require('../lib/superMasterSessions');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
-const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 
 const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -352,8 +351,8 @@ function serviceFor(store, overrides = {}) {
       const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
       if (!await authorizeNativeWakeSource(store, session, member, nodeMap, source, wake.turnId)) return null;
       const dependencyWake = isDependencyStallWake(wake.turnId);
-      const [policy, memory, history] = await Promise.all([
-        loadSuperMasterPolicy(store, member, { orchestrateOnly: dependencyWake }), loadSuperMasterMemoryBlock(store, member.memberId),
+      const [policy, history] = await Promise.all([
+        loadSuperMasterPolicy(store, member, { orchestrateOnly: dependencyWake }),
         store.listMessagePage(sessionId, { limit: 80 }),
       ]);
       const handover = await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages,
@@ -365,7 +364,8 @@ function serviceFor(store, overrides = {}) {
         member: toPublicMember(member),
         sourceMessageId: source.messageId,
         isSuperMaster: true,
-        superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy, memory),
+        superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+        hubMemoryContext: true,
         localEditPolicy: policy.localEditPolicy || 'orchestrate_only',
         executionMode: 'readonly',
         autoApprove: false,
