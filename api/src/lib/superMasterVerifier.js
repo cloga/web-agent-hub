@@ -311,13 +311,16 @@ function runStage1DeterministicPrecheck(workOrder, {
 } = {}) {
   const text = deliveryText(workOrder);
   const structured = structuredDeliveryEvidence(workOrder);
+  const operation = workOrder.configSnapshot?.deliveryContract;
+  const operationCandidate = operation ? boundOperationCandidate(workOrder, structured) : null;
+  const operationPrUrls = operationCandidate?.prUrls || [];
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
   const uniq = (items) => Array.from(new Set(items.filter(Boolean).map((v) => String(v).slice(0, 240)))).slice(0, 10);
   const detectedAnchors = {
     commits: uniq([structured?.headSha, structured?.commitSha, ...matches(/\b[a-f0-9]{7,40}\b/gi)]),
-    pullRequests: uniq([structured?.prUrl, structured?.prNumber ? `PR #${structured.prNumber}` : '', ...matches(/\bPR\s*#\s*\d+|\bhttps:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/gi)]),
+    pullRequests: uniq([structured?.prUrl, structured?.prNumber ? `PR #${structured.prNumber}` : '', ...operationPrUrls, ...matches(/\bPR\s*#\s*\d+|\bhttps:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/gi)]),
     runs: uniq([structured?.runUrl, structured?.runId ? `Run #${structured.runId}` : '', ...matches(/\bRun\s*#?\s*\d+|\bhttps:\/\/github\.com\/[^\s/]+\/[^\s/]+\/actions\/runs\/\d+/gi)]),
-    urls: uniq([structured?.issueUrl, structured?.prUrl, ...matches(/https?:\/\/[^\s<>"`]+/gi)]),
+    urls: uniq([structured?.issueUrl, structured?.prUrl, ...operationPrUrls, ...matches(/https?:\/\/[^\s<>"`]+/gi)]),
     tests: uniq([
       structured?.tests?.passed === true ? (structured.tests.summary || 'PASSED') : '',
       ...matches(/\bPASS(?:ED)?\b|\bexit\s*=\s*0\b|\b0\s+failed\b|\b\d+\s*\/\s*\d+\s+(?:tests?|passed)\b|测试通过|测试全部通过/gi),
@@ -332,8 +335,6 @@ function runStage1DeterministicPrecheck(workOrder, {
   const blockers = [];
   const warnings = [];
   const reviewVerdict = anchoredReviewVerdict(workOrder, text, blockers);
-  const operation = workOrder.configSnapshot?.deliveryContract;
-  const operationCandidate = operation ? boundOperationCandidate(workOrder, structured) : null;
   const verifiedOperation = sameOperationBinding(operationCandidate, githubOperationVerification) ? githubOperationVerification : null;
   if (operation && !operationCandidate) {
     blockers.push(`Delivery requires a structured ${operation.state} receipt matching the dispatch contract.`);
@@ -1232,7 +1233,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (deterministic && precheck.passed) {
       const evidence = precheck.reviewVerdict
         ? `Accepted the read-only review report (VERDICT: ${precheck.reviewVerdict}); this does not approve or merge the reviewed PR.`
-        : `Independently verified ${currentOperation.state} on GitHub: ${currentOperation.issueUrl || currentOperation.prUrl}.`;
+        : `Independently verified ${currentOperation.state} on GitHub: ${currentOperation.prUrls?.join(', ') || currentOperation.issueUrl || currentOperation.prUrl}.`;
       const patch = {
         verificationStatus: 'verified',
         verificationDeliveryKey: deliveryKey,

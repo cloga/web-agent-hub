@@ -4,7 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
-const { boundOperationCandidate, dispatchDeliveryContract, extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
+const {
+  boundOperationCandidate, dispatchDeliveryContract, extractWorkOrderDeliveryEvidence, sameOperationBinding,
+} = require('../src/lib/workOrderDeliveryEvidence');
 const { classifyWorkOrder, normalizeReleaseStatus } = require('../src/lib/workOrderInbox');
 const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
 const { registerWorkOrderFollowup, markFollowupWakePending, wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
@@ -235,6 +237,113 @@ test('terminal Issue and squash merge receipts require the exact dispatch and Gi
   assert.equal(fetch.mock.callCount(), 10);
   assert.throws(() => dispatchDeliveryContract(['deliveryContract: pr_merged #145 123abcd']), /full head SHA/);
   assert.throws(() => dispatchDeliveryContract(['deliveryContract: issue_created A', 'deliveryContract: issue_created B']), /Supply one/);
+});
+
+const CLOSE_PR_NUMBERS = [81, 86, 112];
+const closePrUrl = (number) => `https://github.com/${PREMERGE_REPO}/pull/${number}`;
+const closeMarker = (numbers) => `deliveryContract: pr_closed ${numbers}`;
+const closeReceipt = (prNumbers = CLOSE_PR_NUMBERS) => ({
+  state: 'pr_closed', prNumbers, prUrls: prNumbers.map(closePrUrl),
+});
+
+test('PR close dispatch binds a sorted, deduplicated and bounded list of positive PR numbers', () => {
+  assert.deepEqual(dispatchDeliveryContract([closeMarker('#81')]), { state: 'pr_closed', prNumbers: [81] });
+  for (const numbers of ['#112 #86 #81', '#112, #86,#81 #86']) {
+    assert.deepEqual(dispatchDeliveryContract([closeMarker(numbers)]), { state: 'pr_closed', prNumbers: CLOSE_PR_NUMBERS });
+  }
+  const max = Array.from({ length: 20 }, (_, i) => `#${i + 1}`).join(' ');
+  assert.equal(dispatchDeliveryContract([closeMarker(max)]).prNumbers.length, 20);
+  for (const invalid of ['', '#0', '#-81', '#081', '81', '#81 #foo', '#81#86', '#81,,#86', '#81,', '#9007199254740992', `${max} #21`]) {
+    assert.throws(() => dispatchDeliveryContract([closeMarker(invalid)]), /issue_created.*pr_merged.*pr_closed/, invalid);
+  }
+  assert.throws(() => dispatchDeliveryContract([closeMarker('#81'), closeMarker('#86')]), /Supply one/);
+});
+
+test('PR close receipts combine only when their representations bind the exact same PR set', () => {
+  const order = makeUnifiedOrder({ createdAt: '2026-12-17T12:00:00Z' });
+  const config = order.configSnapshot;
+  const expected = { ...closeReceipt(), repo: PREMERGE_REPO, notBefore: order.createdAt };
+  const binding = { sessionId: 'exec-a', turnId: 'turn-a' };
+  const extract = (structured, fenced) => extractWorkOrderDeliveryEvidence({
+    role: 'assistant', status: 'completed', turnId: 'turn-a', deliveryEvidence: structured,
+    content: fenced ? `\`\`\`json\n${JSON.stringify(fenced)}\n\`\`\`` : '',
+  }, order, binding);
+  config.deliveryContract = dispatchDeliveryContract([closeMarker('#81')]);
+  const single = { state: 'pr_closed', prNumber: 81, prUrl: closePrUrl(81) };
+  assert.deepEqual(boundOperationCandidate(order, extract(single, closeReceipt([81]))), {
+    ...expected, ...closeReceipt([81]),
+  });
+
+  config.deliveryContract = dispatchDeliveryContract([closeMarker('#81 #86 #112')]);
+  const pairs = { state: 'pr_closed', prs: [112, 81, 86].map((prNumber) => ({ prNumber, prUrl: closePrUrl(prNumber) })) };
+  const evidence = extract(pairs, closeReceipt([86, 112, 81]));
+  const candidate = boundOperationCandidate(order, evidence);
+  assert.deepEqual(candidate, expected);
+  assert.ok(sameOperationBinding(candidate, { ...structuredClone(expected), status: 'passed' }));
+  for (const mismatched of [
+    { prNumbers: [81, 86] }, { prNumbers: [81, 86, 113] }, { prUrls: [...expected.prUrls].reverse() }, { notBefore: '2026-12-16T12:00:00Z' },
+  ]) assert.equal(sameOperationBinding(candidate, { ...expected, ...mismatched }), false);
+
+  for (const invalid of [
+    single, closeReceipt([81, 86]), closeReceipt([81, 86, 113]), closeReceipt([81, 86, 112, 113]), closeReceipt([81, 81, 112]),
+    { ...closeReceipt(), repo: 'other/repo' },
+    { ...closeReceipt(), prUrls: [closePrUrl(81), 'https://github.com/other/repo/pull/86', closePrUrl(112)] },
+    { ...closeReceipt(), prUrls: [closePrUrl(86), closePrUrl(81), closePrUrl(112)] },
+    { ...closeReceipt(), prUrls: [closePrUrl(81), closePrUrl(86)] },
+    { ...closeReceipt(), live_e2e: {} }, { ...pairs, prNumbers: [81] },
+  ]) {
+    assert.equal(boundOperationCandidate(order, invalid), null, JSON.stringify(invalid));
+    const combined = extract(pairs, invalid);
+    assert.equal(boundOperationCandidate(order, combined), null, JSON.stringify(invalid));
+    assert.ok(!combined || combined.deliveryEvidenceError === 'invalid_live_e2e', JSON.stringify(invalid));
+  }
+});
+
+test('independent PR close verification requires a recent, unmerged closure for every bound PR', async () => {
+  const notBefore = '2026-12-17T12:00:00Z';
+  const candidate = { ...closeReceipt(), repo: PREMERGE_REPO, notBefore };
+  const pull = (number) => ({
+    number, html_url: closePrUrl(number), state: 'closed', merged: false, closed_at: notBefore,
+    base: { repo: { full_name: PREMERGE_REPO } },
+  });
+  const paths = [];
+  let replacement;
+  const reader = createGitHubIssueReader(PREMERGE_REPO, {
+    token: 'test-token',
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      assert.equal(options.headers.Authorization, 'Bearer test-token');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.redirect, 'manual');
+      paths.push(path);
+      const number = Number(path.split('/').at(-1));
+      return number === 86 && replacement ? replacement() : Response.json(pull(number));
+    },
+  });
+  assert.deepEqual(await reader.verifyOperation(candidate), { ...candidate, status: 'passed' });
+  assert.deepEqual(paths.splice(0), CLOSE_PR_NUMBERS.map((number) => `/repos/${PREMERGE_REPO}/pulls/${number}`));
+
+  for (const badRecord of [
+    { state: 'open' }, { merged: true }, { merged: null }, { closed_at: '2026-12-17T11:59:59Z' },
+    { closed_at: null }, { base: { repo: { full_name: 'other/repo' } } }, { number: 87 },
+  ]) {
+    replacement = () => Response.json({ ...pull(86), ...badRecord });
+    const result = await reader.verifyOperation(candidate);
+    assert.equal(result.status, 'blocked', JSON.stringify(badRecord));
+    assert.match(result.reason, /PR #86/);
+  }
+  for (const status of [404, 429, 503]) {
+    replacement = () => new Response(null, { status });
+    const result = await reader.verifyOperation(candidate);
+    assert.equal(result.status, 'blocked');
+    assert.match(result.reason, status === 404 ? /not found/ : /unavailable or rate-limited/);
+  }
+  paths.length = 0;
+  for (const prNumbers of [undefined, [], [81, 0], [81, '86'], [Number.MAX_SAFE_INTEGER + 1]]) {
+    assert.equal((await reader.verifyOperation({ ...candidate, prNumbers })).status, 'blocked');
+  }
+  assert.equal((await reader.verifyOperation({ ...candidate, repo: 'other/repo' })).status, 'blocked');
+  assert.deepEqual(paths, []);
 });
 
 test('strategy negotiation requires a configured repository and capable Super Master hosts for write work', (t) => {
