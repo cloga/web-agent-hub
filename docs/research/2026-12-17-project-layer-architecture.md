@@ -44,3 +44,11 @@ The Super Master directory can reference a coordinator only for its current owne
 [Claude Code memory](https://code.claude.com/docs/en/memory) shares repository guidance between worktrees while bounding prompt growth. Chief injects `global` and `host:*`; Project Leads inherit active `global` read-only and inject the repositories in their Project, including additional repos. Repository memory is shared by Projects for the same owner and canonical repository. Chief still lists all scopes. Pins order entries within a scope; a full scope cannot use all of a Project Lead's prompt allocation.
 
 [Azure Table transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions) require one partition. The existing per-owner memory mutation checks both the saved and requested scopes and applies quota inside the same conditional write. Chief retains 40 active entries; each canonical repository gets 20. Legacy overflow remains editable and archivable; additions or reactivations must fit the applicable bucket. Project archive/delete does not delete memory. No migration, separate tables, vector service, or Chief relay is needed.
+
+## Project editor host preference
+
+- **verified_at:** 2026-12-18
+- **recheck_trigger:** Project repository identity, host response fields, or editor focus/scroll behavior changes.
+- **related_assets:** `web/projects.js`, `web/projects.css`, `scripts/test/sidebar-navigation-browser.test.mjs`.
+
+Use the [native select and option groups](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/select), a [named dialog with visible keyboard focus](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/), and [fixed dialog chrome around a scrollable body](https://primer.style/product/components/dialog/). Do not add a custom combobox or make the Settings & Hosts drawer modal. The existing Playwright journey verifies that automatic selection is first; GitHub and Azure DevOps workspaces rank only for the current primary repository; unlisted saved IDs survive a save; refresh errors keep the selection; and the header and separated actions remain reachable at 360, 390, and 1280px. Match ranking is a UI hint, not a change to coordinator eligibility.
