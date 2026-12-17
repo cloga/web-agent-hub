@@ -1,7 +1,6 @@
 'use strict';
 
 const { deliveryAppends } = require('./workOrders');
-const { isLeadTriageHandbackMessage } = require('./leadTriage');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 
 const serialDeliveryParts = (order) => [Number(order.batchAttempt || 1), deliveryAppends(order.appends).length];
@@ -26,8 +25,8 @@ function isVerificationBaseRetryDue(order, nowMs = Date.now()) {
 
 function serialSource(actor) {
   const source = actor.sourceMessage;
-  return !actor.verifierSession && !actor.reworkIntent && source?.superMasterVerificationMeta && !isLeadTriageHandbackMessage(source)
-    && !require('./workOrderFollowup').isFollowupWakeMessage(source)
+  return !actor.verifierSession && !actor.reworkIntent && source?.role === 'system'
+    && source.messageId?.startsWith('m_verify_') && source.superMasterVerificationMeta?.deliveryKey
     ? source : null;
 }
 

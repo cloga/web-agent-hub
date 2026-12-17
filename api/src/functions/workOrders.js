@@ -24,6 +24,7 @@ const { hasHumanBoundary } = require('../lib/humanBoundaryGate');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { observePostDeployCanary } = require('../lib/postDeployCanary');
 const { app } = require('@azure/functions');
@@ -3874,8 +3875,10 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       ...(actor.hostId ? { hostId: actor.hostId } : {}),
     },
   };
+  if (!await canDeliverWorkOrderAppend(store, existing, appendRecord, member.memberId, { beforeCommit: true })) {
+    return appendAccessDenied();
+  }
 
-  let appendIndex = existingAppends.length + 1;
   const commitAppend = (executor) => store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
@@ -3919,18 +3922,17 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     latestAppends.push(added);
     const nextStatus = deriveWorkOrderStatus(nextNodes, targetIds, latestAppends);
     const acceptedDelivery = verifiedDelivery(latest);
+    const reset = {
+      stoppedAt: '',
+      ...(acceptedDelivery ? { acceptedDelivery } : {}),
+      ...resetHumanDecisionState(),
+      ...(serialTrigger ? { verificationSerialRework: null } : {}),
+      verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
+      verificationPrecheck: null,
+    };
     return {
-      patch: {
-        appends: latestAppends,
-        status: nextStatus,
-        stoppedAt: '',
-        ...(acceptedDelivery ? { acceptedDelivery } : {}),
-        ...resetHumanDecisionState(),
-        ...(serialTrigger ? { verificationSerialRework: null } : {}),
-        verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
-        verificationPrecheck: null,
-      },
-      result: { deduplicated: false, append: added, appendIndex: latestAppends.length },
+      patch: { appends: latestAppends, status: nextStatus, ...reset },
+      result: { deduplicated: false, append: added, appendIndex: latestAppends.length, prior: latest, resetFields: Object.keys(reset) },
     };
   }, { executor });
 
@@ -3980,10 +3982,12 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   if (!updatedWo) {
     return { status: 404, jsonBody: { error: '派单记录不存在。', code: 'NOT_FOUND' } };
   }
-  if (mutRes && mutRes.appendIndex) appendIndex = mutRes.appendIndex;
-
-  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, appendIndex, member);
-  if (dispatch.accessDenied) return appendAccessDenied();
+  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, mutRes.appendIndex, member,
+    { clearDeniedDispatch: false });
+  if (dispatch.accessDenied) {
+    await rollbackDeniedAppend(store, updatedWo, mutRes, claim?.key ? { ...claim, repo } : null);
+    return appendAccessDenied();
+  }
   const dispatchedWo = dispatch.workOrder;
   const summary = summarizeWorkOrder(dispatchedWo);
   await sendToGroup({
@@ -4009,7 +4013,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
 const isWorkOrderStopped = (order) => Boolean(order?.stoppedAt || order?.verificationStatus === 'stopped');
 
-async function canDeliverWorkOrderAppend(store, workOrder, append, memberId) {
+async function canDeliverWorkOrderAppend(store, workOrder, append, memberId, { beforeCommit = false } = {}) {
   const { hostId, sessionId } = appendTarget(workOrder, append);
   const target = sessionId && await store.getSession(sessionId);
   const node = workOrder.nodes?.[hostId];
@@ -4019,7 +4023,45 @@ async function canDeliverWorkOrderAppend(store, workOrder, append, memberId) {
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
   return Boolean(await require('./sessionQueue').resolveQueueMember(store, memberId, target, hostId, {
     turnId: append.turnId, payload: { workspacePath, ...workOrderTurnFields(workOrder, append) },
-  }));
+  }, false, beforeCommit ? append : null));
+}
+
+async function rollbackDeniedAppend(store, committed, { append, prior, resetFields }, claim) {
+  const { hostId, sessionId } = appendTarget(committed, append);
+  const { result } = await store.mutateWorkOrder(committed.roomId, committed.workOrderId, async (latest) => {
+    const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
+    if (current?.appendId !== append.appendId || current.createdAt !== append.createdAt
+      || current.requestedBy?.memberId !== append.requestedBy.memberId
+      || current.dispatchStatus !== 'pending' || !isActiveAppend(current)) return { abort: true };
+    const execution = await store.getSession(sessionId);
+    if (execution?.queueActiveTurns?.[append.turnId]?.deliveredAt || await findStoredAppendReceipt(store, latest, current)) {
+      return { abort: true };
+    }
+
+    const appends = latest.appends.filter((entry) => entry !== current);
+    const sameAppends = isDeepStrictEqual(appends, prior.appends || []);
+    const patch = { appends: sameAppends ? prior.appends : appends };
+    // Keep a newer delivery, verification result or stop instead of restoring a stale snapshot.
+    if (!isStoppedWorkOrder(latest) && latest.batchAttempt === prior.batchAttempt) {
+      if (latest.status === committed.status) {
+        const sameTargets = isDeepStrictEqual(latest.nodes, prior.nodes) && isDeepStrictEqual(latest.targetHostIds, prior.targetHostIds);
+        patch.status = sameAppends && sameTargets ? prior.status : deriveWorkOrderStatus(latest.nodes, latest.targetHostIds, appends);
+      }
+      if (sameAppends && latest.verificationStatus === committed.verificationStatus
+        && latest.verificationRunId === prior.verificationRunId && latest.verificationDeliveryKey === prior.verificationDeliveryKey) {
+        for (const key of resetFields) if (isDeepStrictEqual(latest[key], committed[key])) patch[key] = prior[key];
+      }
+    }
+    return {
+      patch, result: { rolledBack: true },
+      ...(claim && !ownsFeatureSource({ ...latest, ...patch }, append.sourceMessageId, claim.repo) ? { releaseExecutor: claim } : {}),
+    };
+  });
+  if (result?.staleExecutor) throw new Error('Could not roll back the denied append executor reservation.');
+  if (result?.rolledBack) {
+    if (claim) await releaseFeatureExecutor(store, committed.roomId, claim, committed.workOrderId);
+    await clearWorkOrderTurnDispatch(store, { hostId, execSessionId: sessionId, turnId: append.turnId });
+  }
 }
 
 async function markAppendDispatchQueued(store, workOrder, append) {
@@ -4045,7 +4087,7 @@ async function hasAppendDispatch(store, hostId, sessionId, append) {
       && pending.envelope?.payload?.workOrderAppendId === append.appendId));
 }
 
-async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member) {
+async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member, { clearDeniedDispatch = true } = {}) {
   const snap = workOrder.configSnapshot || {};
   const { hostId: targetHostId, sessionId } = appendTarget(workOrder, append);
   const node = workOrder.nodes?.[targetHostId];
@@ -4072,7 +4114,7 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       && entry.dispatchStatus === 'pending' && appendTarget(latest, entry).sessionId === sessionId)) return false;
     if (!await canDeliverWorkOrderAppend(store, latest, current, member.memberId)) {
       accessDenied = true;
-      await clearWorkOrderTurnDispatch(store, target);
+      if (clearDeniedDispatch) await clearWorkOrderTurnDispatch(store, target);
       return false;
     }
     return true;
@@ -4080,10 +4122,10 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   if (!node?.execSessionId || node.execSessionId !== sessionId || append.requestedBy?.memberId !== member.memberId) {
     return { workOrder, accessDenied: true };
   }
+  if (!await authorizeDispatch()) return readLatest();
   if (await hasAppendDispatch(store, targetHostId, sessionId, append)) {
     return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
   }
-  if (!await authorizeDispatch()) return readLatest();
   const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const nodeSnap = (snap.nodes && snap.nodes[targetHostId]) || {
     workspacePath: node.workspacePath || '',

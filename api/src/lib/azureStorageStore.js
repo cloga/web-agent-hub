@@ -1268,7 +1268,7 @@ class AzureStorageStore {
       if (!currentExecutor(record, orderAction[1].rowKey, lease)) return false;
       if (!row.etag || row.etag === '*') throw new Error('An executor claim requires a storage ETag.');
       // Takeover and publication compete on this exact ETag. A loser cannot leave an order or append behind.
-      const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary });
+      const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary && !lease.release });
       await writeOrder(this.sessionsTable, orderAction, previous,
         ['update', { ...address, payloadJson }, 'Replace', { etag: row.etag }]);
       return true;
@@ -1983,8 +1983,9 @@ class AzureStorageStore {
           ...workOrderClaimFields(updated),
           ...payloadFields,
         };
-        if (executor) {
-          if (!await this._commitExecutor(rid, executor, ['update', next, 'Replace', { etag: entity.etag }], entity)) {
+        const claim = outcome.releaseExecutor ? { ...outcome.releaseExecutor, release: true } : executor;
+        if (claim) {
+          if (!await this._commitExecutor(rid, claim, ['update', next, 'Replace', { etag: entity.etag }], entity)) {
             if (payloadFields.payloadBlobKey) await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
             return { workOrder: existing, result: { staleExecutor: true } };
           }

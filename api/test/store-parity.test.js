@@ -685,6 +685,25 @@ test('a stale executor cannot publish a work order or release a newer claim for 
   }
 });
 
+test('denied append rollback releases only its matching executor in the same mutation', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const executor = { key: 'feature', leaseId: 'original', expiresAt: Date.now() + 60000 };
+    const reserve = (leaseId) => store.reserveWorkOrderDispatch('room', executor.key, { workOrderId: 'task', leaseId });
+    assert.ok((await reserve(executor.leaseId)).reserved);
+    await store.createWorkOrder('room', { workOrderId: 'task' });
+    await store.mutateWorkOrder('room', 'task', () => ({ patch: { appends: [{ appendId: 'repair', status: 'running' }] } }), { executor });
+    const undo = (leaseId) => store.mutateWorkOrder('room', 'task', () => ({
+      patch: { appends: [] }, releaseExecutor: { ...executor, leaseId },
+    }));
+    assert.equal((await undo('stale')).result.staleExecutor, true);
+    assert.equal((await store.getWorkOrder('room', 'task')).appends.length, 1);
+    assert.equal((await reserve('new')).reserved, false);
+    assert.deepEqual((await undo(executor.leaseId)).workOrder.appends, []);
+    assert.equal(await store.releaseWorkOrderDispatch('room', executor.key, 'task', executor.leaseId), true);
+    assert.ok((await reserve('new')).reserved);
+  }
+});
+
 for (const append of [false, true]) for (const takeoverWins of [false, true]) {
   test(`Azure ${append ? 'append' : 'creation'}: ${takeoverWins ? 'takeover' : 'publication'} wins one atomic claim`, async (t) => {
     const store = createAzureStore();

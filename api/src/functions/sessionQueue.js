@@ -185,7 +185,7 @@ async function isReadonlyWatchSession(store, session) {
     (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
 }
 
-async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
+async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false, appendCandidate = null) {
   if (await isReadonlyWatchSession(store, session)) return null;
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
     leadContinuationAuthorized, isLeadTriageHandbackMessage, isIncompleteForHandback,
@@ -227,7 +227,10 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   // require the envelope to match an actual append in the referenced ledger.
   const appendOrder = workOrder || (appendId && targetHostId && envelope.payload.workOrderRoomId
     && envelope.payload.workOrderId && await store.getWorkOrder(envelope.payload.workOrderRoomId, envelope.payload.workOrderId));
-  const append = appendOrder && findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId);
+  // Only the pre-commit ACL probe supplies a candidate; delivery must resolve a persisted append.
+  const append = appendOrder && (findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId)
+    || (appendCandidate && appendCandidate.turnId === envelope?.turnId && appendCandidate.targetHostId === targetHostId
+      && appendCandidate.execSessionId === session.sessionId ? appendCandidate : null));
   if (append || appendId) {
     if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)
       || ((append.requestedBy?.memberId || append.orphanRecoveryAttempts)

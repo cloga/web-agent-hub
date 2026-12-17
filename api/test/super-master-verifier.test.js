@@ -3547,10 +3547,13 @@ test('failed authorized serial rework routes to triage, retaining the older acce
     ...source, verdict: 'rejected', evidence: 'The new requirement is not satisfied.',
   } }))).status, 200);
   const apply = (content) => sessions.handleAppendWorkOrder(request({ ...delegated, body: { ...source, content } }));
+  const before = await f.store.getWorkOrder(roomId, workOrderId);
+  let deniedTurnId;
   const appendMessage = f.store.appendMessage.bind(f.store);
   const accessRace = t.mock.method(f.store, 'appendMessage', async (sessionId, message, options) => {
     const saved = await appendMessage(sessionId, message, options);
     if (sessionId === f.execution.sessionId && message.role === 'user') {
+      deniedTurnId = message.turnId;
       await f.store.updateSession(sessionId, { workspacePath: 'revoked-workspace' });
     }
     return saved;
@@ -3560,14 +3563,15 @@ test('failed authorized serial rework routes to triage, retaining the older acce
   } finally {
     accessRace.mock.restore();
   }
-  const pending = (await f.store.getWorkOrder(roomId, workOrderId)).appends.at(-1);
-  assert.equal(pending.dispatchStatus, 'pending');
-  assert.equal(await f.store.getPendingTurn('worker', pending.turnId), null);
+  const rolledBack = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.deepEqual({ ...rolledBack, updatedAt: before.updatedAt }, before);
+  assert.ok(deniedTurnId);
+  assert.equal(await f.store.getPendingTurn('worker', deniedTurnId), null);
   assert.equal((await apply('Do not bypass workspace authorization.')).status, 403);
   await f.store.updateSession(f.execution.sessionId, { workspacePath: '' });
   const rework = await apply('Repair the new requirement.');
   assert.equal(rework.status, 200);
-  assert.equal(rework.jsonBody.append.turnId, pending.turnId);
+  assert.notEqual(rework.jsonBody.append.turnId, deniedTurnId);
   assert.equal(rework.jsonBody.append.rework, true);
   assert.equal((await apply('Do not create a second rework.')).jsonBody.deduplicated, true);
   const finished = await sessions.handleAppendMessage(request({
@@ -3627,6 +3631,130 @@ test('serial verification rejects an expired or replaced trigger but accepts the
     assert.equal(append.status, 409);
     assert.deepEqual(await f.store.getWorkOrder(roomId, workOrderId), before);
   });
+});
+
+test('a lead-triage packet can append to its bound work order without a serial verification run', async (t) => {
+  const f = await fixture(t);
+  const active = (await f.verify(await f.start(), { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const result = await sessions.handleAppendWorkOrder(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: active.roomId, workOrderId: active.workOrderId },
+    body: { superMasterSessionId: child.sessionId, sourceMessageId: `packet_${child.sessionId}`, content: 'Repair the bound task.' },
+  }));
+  assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+  assert.equal(result.jsonBody.append.dispatchStatus, 'queued');
+});
+
+test('forbidden append delivery preserves the work order and its handback authorization', async (t) => {
+  const { handbackDelivery } = require('../src/lib/leadTriage');
+  for (const phase of ['before commit', 'after commit', 'after enqueue']) await t.test(phase, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    const workspace = { workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' } };
+    const { workspaceId, path: workspacePath } = workspace;
+    f.store.hosts.get('worker').workspaceTree = [workspace];
+    f.store.hosts.get('reviewer').workspaceTree = [workspace];
+    await f.store.updateSession(f.execution.sessionId, { workspaceId, workspacePath, workOrderRoomId: roomId, workOrderId });
+    const prepared = (await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
+      configSnapshot: { ...order.configSnapshot, nodes: { worker: { workspaceId, workspacePath } } },
+      appends: [{ appendId: 'prior', status: 'failed', isolatedFailure: true }],
+    } }))).workOrder;
+    const active = (await f.verify(await f.start({ workOrder: prepared }), {
+      verdict: 'escalated', evidence: 'Ordinary acceptance failure.',
+    })).jsonBody.workOrder;
+    const child = await f.store.getSession(active.triageWakeSessionId);
+    await sessions.handleAppendMessage(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+      params: { sessionId: child.sessionId },
+      body: { messageId: 'triage_callback', turnId: `t_${child.sessionId}`, role: 'assistant', status: 'completed', content: 'Hand back.' },
+    }));
+    const before = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.equal(before.verificationStatus, 'lead_triage_incomplete');
+    const wake = f.network.find(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).envelope;
+    const credentials = { superMasterSessionId: wake.sessionId, sourceMessageId: wake.payload.sourceMessageId };
+    const headers = { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': wake.hostId };
+    const params = { sessionId: roomId, workOrderId };
+    const read = () => sessions.handleGetWorkOrder(request({ headers, params,
+      url: `http://localhost/api/test?${new URLSearchParams(credentials)}` }));
+    assert.equal((await read()).status, 200);
+
+    const revokeWorkspace = () => { f.store.hosts.get('worker').workspaceTree = []; };
+    const mutate = f.store.mutateWorkOrder.bind(f.store);
+    let committedAppend;
+    t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+      const saved = await mutate(...args);
+      if (saved.result?.append && !saved.result.deduplicated) {
+        committedAppend = saved.result.append;
+        if (phase === 'after commit') revokeWorkspace();
+      }
+      return saved;
+    });
+    if (phase === 'before commit') revokeWorkspace();
+    if (phase === 'after enqueue') {
+      const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+      t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, ...args) => {
+        const pending = await enqueue(hostId, turnId, ...args);
+        if (turnId === committedAppend?.turnId) revokeWorkspace();
+        return pending;
+      });
+    }
+
+    const result = await sessions.handleAppendWorkOrder(request({
+      headers, params, body: { ...credentials, content: 'Try the original execution workspace.' },
+    }));
+    assert.equal(result.status, 403, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.code, 'FORBIDDEN');
+    if (phase === 'before commit') assert.equal(committedAppend, undefined);
+    else {
+      assert.ok(committedAppend, 'The regression fixture must exercise the post-commit denial path');
+      assert.equal(await f.store.getPendingTurn('worker', committedAppend.turnId), null);
+      assert.equal((await f.store.getSession(f.execution.sessionId)).queueActiveTurns?.[committedAppend.turnId], undefined);
+    }
+    const after = await f.store.getWorkOrder(roomId, workOrderId);
+    assert.deepEqual({ ...after, updatedAt: before.updatedAt }, before);
+    if (phase === 'before commit') assert.equal(after.updatedAt, before.updatedAt);
+    assert.equal(handbackDelivery(after), handbackDelivery(before));
+    assert.equal((await read()).status, 200);
+    const continuation = await sessions.handleCreateWorkOrder(request({
+      headers, params, body: { ...credentials, continuationOf: `${roomId}/${workOrderId}`, targetHostId: 'reviewer',
+        projectRepo: 'example/project', acceptanceCriteria: before.acceptanceCriteria, prompt: 'Continue on the healthy host.' },
+    }));
+    assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
+  });
+});
+
+test('denied direct append releases its executor claim without reverting a concurrent update', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { verificationStrategy: 'hub_unified_premerge' } }));
+  const source = await f.store.appendMessage(roomId, { role: 'user', content: 'Repair the delivery.' });
+  const append = () => sessions.handleAppendWorkOrder(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': f.smSession.hostId },
+    params: { sessionId: roomId, workOrderId },
+    body: { superMasterSessionId: roomId, sourceMessageId: source.messageId, content: source.content },
+  }));
+  const mutate = f.store.mutateWorkOrder.bind(f.store);
+  t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+    const saved = await mutate(...args);
+    if (saved.result?.append && !saved.result.deduplicated) {
+      await mutate(roomId, workOrderId, () => ({ patch: { verificationStatus: 'verified', resultPreview: 'Concurrent evidence' } }));
+      await f.store.updateSession(f.execution.sessionId, { workspacePath: 'revoked-workspace' });
+    }
+    return saved;
+  }, { times: 1 });
+  const denied = await append();
+  assert.equal(denied.jsonBody.code, 'FORBIDDEN');
+  const after = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.deepEqual(after.appends || [], []);
+  assert.equal(after.status, 'completed');
+  assert.equal(after.verificationStatus, 'verified');
+  assert.equal(after.resultPreview, 'Concurrent evidence');
+
+  await f.store.updateSession(f.execution.sessionId, { workspacePath: '' });
+  const retried = await append();
+  assert.equal(retried.status, 200, JSON.stringify(retried.jsonBody));
+  assert.equal(retried.jsonBody.append.dispatchStatus, 'queued');
 });
 
 test('a bound lead callback can reassign through the dispatch gate or hand back silently', async (t) => {
