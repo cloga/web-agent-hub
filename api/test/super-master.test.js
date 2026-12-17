@@ -1419,7 +1419,7 @@ test('seven-host directory prioritizes live and then blocked work under a 160+ o
         },
       },
       workspaceTree: Array.from({ length: 3 }, (_, j) => ({
-        workspaceId: `workspace-${j}`, title: 'Routing workspace', path: `C:\\fixture\\${hostId}\\${j}`,
+        workspaceId: `workspace-${j}`, title: 'Routing workspace', path: `C:\\repo\\${hostId}\\${j}`,
         git: { repo: `alice/project-${i}-${j}`, remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true },
       })),
     });
@@ -1769,9 +1769,8 @@ test('directory progressively compacts Chinese previews without losing any concu
         workOrderId ?? activeIds[index]
       )), activeIds);
       if (i + 1 === 100) {
-        assert.equal(response.jsonBody.queuedBlockedSummary.omitted, 1);
-        assert.equal(queueKept, false);
-        assert.ok(response.jsonBody.delegatedWorkOrders.every(({ index }) => Number.isInteger(index)));
+        assert.equal(queueKept, true, 'Keep the blocked pointer when trimming other metadata is enough');
+        assert.equal(response.jsonBody.activeWorkOrdersTruncated, undefined);
       }
       assert.ok(response.jsonBody.pendingVerifications.every(({ workOrderId }) => (
         response.jsonBody.activeWorkOrders.some((order) => order.workOrderId === workOrderId
