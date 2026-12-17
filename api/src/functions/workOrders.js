@@ -145,6 +145,7 @@ const {
 } = require('../lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
+  projectHostRecoveryRoute, isHealthyHostRecoveryRoute, isWritableHostRecoveryRoute,
 } = require('../lib/hostRestartRecovery');
 const {
   loadNodeAndHostMaps,
@@ -175,6 +176,7 @@ const {
   sendToUser,
   loadNodeAndHostMaps,
   mergeAgentWithHeartbeat,
+  loadGithubReadinessBindings,
   isWorkOrderOwnerSession,
   authenticateWorkOrderActor,
   buildParticipantInfos,
@@ -2819,8 +2821,16 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
   const hostRestart = meta?.kind === HOST_RESTART_CONTINUATION;
   if (hostRestart && isWorkOrderStopped(order)) return continuationRevokedResponse(true);
   if (order.automationDispatchComplete) return response;
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-  const infos = buildParticipantInfos(order.targetHostIds, hostMap, nodeMap, ownerSession.participantConfigs, {
+  const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
+    loadNodeAndHostMaps(store), hostRestart ? loadGithubReadinessBindings(store, member) : null,
+  ]);
+  const nowMs = Date.now();
+  const routeHosts = hostRestart ? new Map(order.targetHostIds.flatMap((id) => {
+    const heartbeat = hostMap.get(id);
+    return heartbeat ? [[id, mergeAgentWithHeartbeat(nodeMap.get(id), heartbeat, nowMs, member, githubConfig,
+      { preserveReportedGitCapabilities: true })]] : [];
+  })) : hostMap;
+  const infos = buildParticipantInfos(order.targetHostIds, routeHosts, nodeMap, ownerSession.participantConfigs, {
     projectRepo: order.configSnapshot?.projectRepo, member,
   });
   for (const node of Object.values(order.nodes || {})) {
@@ -2829,19 +2839,23 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     const execution = node.execSessionId && await store.getSession(node.execSessionId);
     const info = infos.find((item) => item.hostId === node.hostId);
     const workspace = snapshot && resolveWorkOrderNodeWorkspace({
-      hostId: node.hostId, hostInfo: info, hostRecord: hostMap.get(node.hostId),
+      hostId: node.hostId, hostInfo: info, hostRecord: routeHosts.get(node.hostId),
       agentNode: nodeMap.get(node.hostId), member, projectRepo: order.configSnapshot.projectRepo,
       overrideWorkspaceId: snapshot.workspaceId,
     });
-    if (!snapshot || !execution || !info || !isHostOnline(hostMap.get(node.hostId), Date.now())
+    const heartbeat = hostMap.get(node.hostId);
+    const route = hostRestart && heartbeat
+      && projectHostRecoveryRoute(heartbeat, routeHosts.get(node.hostId), workspace?.matchedGit, nowMs);
+    if (!snapshot || !execution || !info || !isHostOnline(heartbeat, nowMs)
       || !canMemberAccessAgentNode(member, node.hostId, nodeMap.get(node.hostId))
-      || !canMemberDispatchHost(member, node.hostId, info, nodeMap).allowed
+      || !canMemberDispatchHost(member, node.hostId, hostRestart ? workspace : info, nodeMap).allowed
       || !canMemberAccessSession(member, execution, nodeMap.get(node.hostId), nodeMap)
       || execution.archivedAt || execution.hostId !== node.hostId
       || execution.workOrderId !== order.workOrderId || execution.workOrderRoomId !== order.roomId
       || !workspace?.ready || workspace.workspaceId !== snapshot.workspaceId
       || workspace.workspacePath !== snapshot.workspacePath
-      || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath) {
+      || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath
+      || (hostRestart && (!isHealthyHostRecoveryRoute(route) || !isWritableHostRecoveryRoute(route)))) {
       return { status: 403, jsonBody: {
         code: 'AUTOMATION_ROUTE_REVOKED', error: 'The exact frozen execution session and workspace must remain authorized before delivery.',
       } };

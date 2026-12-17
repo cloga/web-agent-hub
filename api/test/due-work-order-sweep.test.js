@@ -97,6 +97,24 @@ function makeReconciler(store, {
   });
 }
 
+test('a due base retry beyond the priority discovery window uses the regular sweep budget', async () => {
+  const store = new MemoryStore();
+  const nowMs = Date.now();
+  const room = await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'host', isSuperMaster: true });
+  await store.createWorkOrder(room.sessionId, { workOrderId: 'a', status: 'completed', verificationStatus: 'verified' });
+  await store.createWorkOrder(room.sessionId, {
+    workOrderId: 'z', status: 'completed', verificationStatus: 'pending_verification',
+    dispatchedBySuperMasterSessionId: room.sessionId, verificationBaseRetry: { notBefore: nowMs, forceFull: true },
+  });
+  const triggered = [];
+  const reconciler = makeReconciler(store, {
+    dueSweep: { maxDiscoveryPages: 1, discoveryPageSize: 1 },
+    onVerify: (_store, _roomId, order) => triggered.push(order.workOrderId),
+  });
+  await reconciler.runRoomBatchSweepTick(store, nowMs);
+  assert.deepEqual(triggered, ['z']);
+});
+
 test('append generation tracks hot resume without changing on dispatch acknowledgement', () => {
   const order = {
     roomId: 'room', workOrderId: 'order', status: 'running',

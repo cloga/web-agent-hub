@@ -910,6 +910,49 @@ test('stage 1 rejects non-completed deliveries, failure markers, and anchor-free
   assert.equal(verifier.runStage1DeterministicPrecheck(delivery({ error: 'persisted execution failure' })).passed, false);
 });
 
+test('stage 1 accepts host diagnostics evidence without relaxing repository delivery checks', () => {
+  const report = 'Worker PID 13240. CPU: 20%, memory: 75%. Sampled at 2026-12-17T01:00:00Z.';
+  const ops = delivery({
+    prompt: 'Diagnose the host worker. Do not modify git or create commits or PRs.',
+    verificationFallbackReason: 'repo_out_of_scope',
+    resultPreview: report,
+  });
+  const checked = verifier.runStage1DeterministicPrecheck(ops);
+  assert.equal(checked.passed, true, checked.shortCircuitReason);
+  assert.equal(verifier.runStage1DeterministicPrecheck({ ...ops, resultPreview: '' }).passed, false);
+  assert.equal(verifier.runStage1DeterministicPrecheck({ ...ops, error: 'Worker did not run' }).passed, false);
+  assert.equal(verifier.runStage1DeterministicPrecheck({
+    ...ops, prompt: 'Inspect the worker', configSnapshot: { executionMode: 'readonly' },
+  }).passed, true, 'An unbound out-of-scope diagnostic can provide operational evidence');
+  assert.equal(verifier.runStage1DeterministicPrecheck(delivery({
+    prompt: 'Implement worker crash handling; no PR required.',
+    resultPreview: report, verificationFallbackReason: 'repo_out_of_scope',
+  })).passed, false, 'A repository implementation still needs repository delivery anchors');
+});
+
+test('stage 1 uses operational evidence for readonly diagnostics and explicit no-PR host ops', () => {
+  const resultPreview = 'Worker PID 13240. Memory: 78%. Sampled at 2026-12-17T01:00:00Z.';
+  for (const order of [
+    delivery({ taskType: 'research', prompt: 'Measure worker memory usage.', verificationFallbackReason: 'readonly_order',
+      configSnapshot: { executionMode: 'readonly', projectRepo: { repo: 'example/project' } }, resultPreview }),
+    delivery({ prompt: 'Diagnose the host worker; no-PR report only.', resultPreview }),
+  ]) {
+    const precheck = verifier.runStage1DeterministicPrecheck(order);
+    assert.equal(precheck.passed, true, precheck.shortCircuitReason);
+  }
+  assert.equal(verifier.runStage1DeterministicPrecheck(delivery({
+    taskType: 'research', prompt: 'Research repository architecture.', verificationFallbackReason: 'readonly_order',
+    configSnapshot: { executionMode: 'readonly', projectRepo: { repo: 'example/project' } }, resultPreview,
+  })).passed, false);
+  assert.equal(verifier.runStage1DeterministicPrecheck(delivery({
+    prompt: 'Implement deterministic startup, diagnose worker health, and deliver a no-PR report.', resultPreview,
+  })).passed, false);
+  assert.equal(verifier.runStage1DeterministicPrecheck(delivery({
+    taskType: 'review', configSnapshot: { executionMode: 'readonly' },
+    prompt: 'Inspect the worker health; no-PR report.', resultPreview: `VERDICT: PASS\n${resultPreview}`,
+  })).passed, false);
+});
+
 test('stage 1 distinguishes an offline execution heartbeat from missing or unknown heartbeats', () => {
   const offline = verifier.runStage1DeterministicPrecheck(delivery({ verificationHostSnapshot: [{ hostId: 'worker', online: false }] }));
   assert.equal(offline.passed, false);
@@ -5161,6 +5204,145 @@ test('private legacy PRs delegate a full review and accept the bound readonly ve
     assert.equal(result.jsonBody.workOrder.mergeState, undefined);
     assert.equal(githubReads, 1, 'Only the claim attempts the cloud read');
   });
+});
+
+test('room sweep re-dispatches a due base retry from an archived phase even after SLA handback', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  for (const [sessionId, nextSessionId] of [['sm_middle', 'sm_active'], ['sm_active', '']]) {
+    await f.store.createSession({ sessionId, hostId: 'sm-host', memberId: 'owner', isSuperMaster: true });
+    if (nextSessionId) await f.store.updateSession(sessionId, { archivedAt: new Date(nowMs).toISOString(), nextSessionId });
+  }
+  await f.store.updateSession('sm_parent', { archivedAt: new Date(nowMs).toISOString(), nextSessionId: 'sm_middle' });
+  const { roomId, workOrderId } = f.workOrder;
+  const gated = await f.store.createWorkOrder(roomId, {
+    ...f.workOrder, workOrderId: 'wo_awaiting_human',
+    verificationBaseRetry: { notBefore: nowMs, forceFull: true }, pendingHumanApproval: true,
+  });
+  await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
+    patch: {
+      verificationBaseRetry: { notBefore: nowMs + 1, forceFull: true, previousBase: PR_BASE },
+      verificationRunId: 'old_run', verificationRunAttempt: 1,
+      slaRecovery: {
+        generationKey: require('../src/lib/dueWorkOrderSweep').workOrderGeneration({
+          ...order, verificationRunId: 'old_run', verificationRunAttempt: 1,
+        }).key,
+        status: 'bounded_handoff',
+      },
+    },
+  }));
+  await sessions.runRoomBatchSweepTick(f.store, nowMs);
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunId, 'old_run');
+  t.mock.timers.setTime(nowMs + 60_001);
+  await sessions.runRoomBatchSweepTick(f.store, Date.now());
+  const order = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(order.verificationStatus, 'verifying');
+  assert.equal(order.verificationRunAttempt, 2);
+  const child = await f.store.getSession(order.verifierSessionId);
+  assert.equal(child.parentSuperMasterSessionId, 'sm_active');
+  assert.equal(child.targetWorkOrderRoomId, roomId);
+  const [packet] = await f.store.listMessages(child.sessionId, 5);
+  assert.equal(JSON.parse(packet.content).reviewScope.mode, 'full');
+  assert.equal((await f.store.getWorkOrder(roomId, gated.workOrderId)).verificationStatus, 'pending_verification');
+  t.mock.timers.setTime(nowMs + 120_002);
+  await sessions.runRoomBatchSweepTick(f.store, Date.now());
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunAttempt, 2);
+});
+
+test('rolled-phase base retry resumes lost preparation and reconciles an ownerKind-only verifier deadline', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  await f.store.saveSuperMasterPolicy('owner', { parallelVerification: false });
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.createSession({ sessionId: 'sm_successor', hostId: 'sm-host', memberId: 'owner', isSuperMaster: true });
+  await f.store.updateSession(roomId, { archivedAt: new Date(nowMs).toISOString(), nextSessionId: 'sm_successor' });
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { dispatchedBySuperMasterSessionId: '', verificationBaseRetry: { notBefore: nowMs, forceFull: true } },
+  }));
+  t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('injected preparation crash'); }, { times: 1 });
+  await assert.rejects(sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, workOrder), /injected preparation crash/);
+  const before = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(before.verificationStatus, 'preparing');
+  await sessions.runRoomBatchSweepTick(f.store, nowMs);
+  assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start').length, 0, 'Live lease is not replayed');
+  t.mock.timers.tick(120001);
+  for (const { hostId } of f.hosts) await f.store.upsertHost({ hostId });
+  // The handoff page is periodic, so let its existing cadence process the expired lease.
+  t.mock.timers.tick(15 * 60_000);
+  for (const { hostId } of f.hosts) await f.store.upsertHost({ hostId });
+  await sessions.runRoomBatchSweepTick(f.store, Date.now());
+  const resumed = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(resumed.verificationStatus, 'verifying');
+  assert.equal(resumed.verificationRunId, before.verificationRunId);
+  assert.equal(resumed.verifierSessionId, before.verifierSessionId);
+  assert.equal(resumed.verificationDeadlineAt, before.verificationDeadlineAt, 'A resumed lease cannot move the deadline');
+  assert.equal(f.network.filter(({ envelope }) => envelope.type === 'turn.start').length, 1);
+  assert.ok(await f.store.getPendingTurn(resumed.verifierHostId, `t_${resumed.verificationRunId}`));
+  t.mock.timers.setTime(Date.parse(resumed.verificationDeadlineAt) + 1);
+  for (const { hostId } of f.hosts) await f.store.upsertHost({ hostId });
+  await sessions.runRoomBatchSweepTick(f.store, Date.now());
+  const after = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(after.verificationStatus, 'needs_lead_triage');
+  assert.ok((await f.store.getSession(resumed.verifierSessionId)).archivedAt);
+});
+
+test('host failover uses scoped heartbeat health and admits a healthy former verifier', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.saveGithubConfig('owner', { bindings: { 'example/project': { profileId: 'work' } } });
+  for (const [hostId, { probe, ...fields }] of Object.entries({
+    'a-hot': { loadSummary: { memoryPct: 90, sampledAtMs: Date.now() } },
+    'a-offline': { status: 'offline' },
+    'a-degraded': { status: 'degraded' },
+    'a-unhealthy': { health: 'unhealthy' },
+    'a-probe': { probe: { spawnPipe: { ok: false, reason: 'spawn_eperm' } } },
+    'a-auth': { probe: { githubApi: { ok: true, profiles: { work: { ok: false, reason: 'github_unauthorized' } } } } },
+    reviewer: { activeTurnsCount: 2, loadSummary: { memoryPct: 90, sampledAtMs: Date.now() - 61_000 } },
+  })) {
+    const adapterType = hostId === 'a-hot' ? 'dsh' : 'copilot-cli';
+    await f.store.saveAgentNode({ agentId: hostId, adapterType, allowedMembers: ['owner'] });
+    await f.store.upsertHost({
+      hostId, adapterType, activeTurnsCount: 0, ...fields,
+      workspaceTree: [{ workspaceId: 'repo', path: 'C:\\repo', git: {
+        repo: 'example/project', remoteHost: 'github.com', pushTransport: 'https',
+        pushHealth: 'ok', canGitPush: true, canCreatePr: true,
+      } }],
+      githubAuth: { cliAvailable: true, profiles: [{ profileId: 'work', status: 'authenticated', login: 'example', host: 'github.com' }] },
+      controlPlane: { canCreatePr: true, ghPrOwners: ['example'], probes: probe },
+    });
+  }
+  const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: {
+    status: 'failed', taskType: 'implementation', verifierHostId: 'reviewer', resultPreview: '',
+    nodes: { worker: { ...f.workOrder.nodes.worker, status: 'failed', error: 'Authorization error' } },
+  } }));
+  const result = await sessions.triggerSuperMasterWorkOrderVerification(f.store, roomId, workOrder);
+  const replacement = result.workOrder.supersededBy;
+  assert.ok(replacement, result.workOrder.triageReason || result.workOrder.verificationEvidence);
+  const dispatched = await f.store.getWorkOrder(replacement.roomId, replacement.workOrderId);
+  assert.deepEqual(dispatched.targetHostIds, ['reviewer']);
+});
+
+test('unavailable PR binding retries stop within budget without dispatching a reviewer', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const transport = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
+    ? new Response(null, { status: 503 }) : transport(url, options));
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationBaseRetry: { notBefore: nowMs, forceFull: true, previousBase: PR_BASE } },
+  }));
+  const first = await f.start({ workOrder });
+  assert.equal(first.workOrder.verificationStatus, 'pending_verification');
+  assert.equal(first.workOrder.verificationBaseRetry.forceFull, true);
+  t.mock.timers.setTime(first.workOrder.verificationBaseRetry.notBefore);
+  const last = await f.start({ workOrder: first.workOrder });
+  assert.equal(last.workOrder.verificationStatus, 'needs_lead_triage');
+  assert.equal(last.workOrder.verificationBaseRetry, null);
+  assert.equal(f.dispatched.length, 0);
 });
 
 test('private PR routing blocks without repo access and still retries transient or unified read failures', async (t) => {

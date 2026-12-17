@@ -17,12 +17,14 @@ const LEAD_TRIAGE_CONTINUATION = 'lead_triage_continuation';
 const LEAD_TRIAGE_HANDBACK = 'lead_triage_handback';
 const TRIAGE_DEADLINE_MS = 15 * 60 * 1000;
 const MAX_HOST_RESTART_RECOVERIES = 2;
+const HOST_INFRA_RECOVERY = 'host_infra';
 const MAX_HANDBACK_RETRIES = 5;
 const HANDBACK_RETRY_BASE_MS = 30 * 1000;
 const HANDBACK_RETRY_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const sameOrder = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?.workOrderId;
 const HOST_RESTART_EXACT_RE = /(?:⚠️\s*)?宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启[，,]?\s*本轮执行被中断|上一回合因宿主机重启或中断未返回结果|进程重启中断|restarting\s+worker\s+to\s+load\s+updated\s+code/i;
 const HOST_RESTART_ERROR_RE = /宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启|进程重启中断|worker\s+(?:auto-?update\s+)?restart(?:ed|ing)?|host\s+restart(?:ed|ing)?/i;
+const HOST_INFRA_FAILURE_RE = /\b(?:INFRA_PREFLIGHT_FAILED|preflight_timeout|github_unauthorized|host[-_ ](?:offline|disconnected|crash(?:ed)?)|OOM(?:Killed)?)\b|Authorization error|heap out of memory|宿主机离线（超过|宿主机已不再运行此回合/i;
 
 function isHostRestartInterruption(order, extraText = '') {
   if (!order || typeof order !== 'object') return false;
@@ -44,6 +46,26 @@ function isHostRestartInterruption(order, extraText = '') {
   const extra = String(extraText || '');
   if (extra && HOST_RESTART_EXACT_RE.test(extra)) return true;
   return false;
+}
+
+function isSingleHostInfraFailure(order) {
+  if (['running', 'queued', 'retrying'].includes(order.status)
+    || order.appends?.some((append) => ['running', 'queued', 'retrying'].includes(append?.status))) return false;
+  const targets = new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean));
+  if (targets.size !== 1) return false;
+  const append = order.appends?.at(-1);
+  const records = append ? [append] : [order, ...Object.values(order.nodes || {})];
+  return records.some((record) => {
+    if (!['failed', 'error', 'offline', 'blocked', 'timed_out'].includes(record?.status)) return false;
+    if (record.status === 'offline') return true;
+    return [record.failureReason, record.interruptionKind, record.error].some((value) => HOST_INFRA_FAILURE_RE.test(value || ''))
+      || /^(?:\[WORK_ORDER_BLOCKED\]\s*)?(?:\[INFRA_PREFLIGHT_FAILED\]|Authorization error\b|github_unauthorized\b)/i.test(record.resultPreview || '');
+  });
+}
+
+function hostRecoveryLimit(order) {
+  return Number.isSafeInteger(order.maxHostRestartRecoveries) && order.maxHostRestartRecoveries > 0
+    ? Math.min(order.maxHostRestartRecoveries, MAX_HOST_RESTART_RECOVERIES) : MAX_HOST_RESTART_RECOVERIES;
 }
 
 function triageWakeOrdinal(order) {
@@ -155,22 +177,23 @@ function planLeadTriage(order, {
     && (!entry.workOrderId || (entry.roomId === order.roomId && entry.workOrderId === order.workOrderId)))) return null;
   const maxTriageAttempts = Number.isSafeInteger(order.maxTriageAttempts) && order.maxTriageAttempts > 0 ? order.maxTriageAttempts : 2;
   const attempts = Number.isSafeInteger(order.triageAttempts) && order.triageAttempts > 0 ? order.triageAttempts : 0;
-  const maxHostRestartRecoveries = Number.isSafeInteger(order.maxHostRestartRecoveries) && order.maxHostRestartRecoveries > 0
-    ? order.maxHostRestartRecoveries : MAX_HOST_RESTART_RECOVERIES;
+  const maxHostRestartRecoveries = hostRecoveryLimit(order);
   const restartAttempts = Number.isSafeInteger(order.hostRestartRecoveryAttempts) && order.hostRestartRecoveryAttempts > 0
     ? order.hostRestartRecoveryAttempts : 0;
-  const recoverableHostRestart = (hostRestartInterrupted === true || isHostRestartInterruption(order, `${reason || ''}\n${evidence || ''}`))
-    && restartAttempts < maxHostRestartRecoveries;
+  const recoveryKind = restartAttempts >= maxHostRestartRecoveries ? ''
+    : (hostRestartInterrupted === true || isHostRestartInterruption(order, `${reason || ''}\n${evidence || ''}`))
+      ? 'host_restart' : isSingleHostInfraFailure(order) ? HOST_INFRA_RECOVERY : '';
   const hostIds = [...new Set([
     ...(order.targetHostIds || Object.keys(order.nodes || {})), order.targetHostId, order.verifierHostId, ...attemptedHostIds,
   ].filter(Boolean))];
+  const executionHostIds = [...new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean))];
   const completed = completedSessionId && order.triageState === LEAD_TRIAGE
     && order.triageWakeSessionId === completedSessionId && checkedControlPlanes.length > 0;
   if (order.triageState === LEAD_TRIAGE && !completed) return null;
   const completedHistory = completed ? history.map((entry, index) => index === history.length - 1
     ? { ...entry, completedAt: now, completedSessionId, checkedControlPlanes, hostIds: [...new Set([...(entry.hostIds || []), ...hostIds])],
       investigationEvidence: String(evidence).slice(0, 600) } : entry) : history;
-  if (!recoverableHostRestart && attempts >= maxTriageAttempts) {
+  if (!recoveryKind && attempts >= maxTriageAttempts) {
     const investigations = completedHistory.filter((entry) => entry.completedAt
       && entry.checkedControlPlanes?.length && entry.investigationEvidence);
     if (!completed || investigations.length < maxTriageAttempts) {
@@ -189,12 +212,12 @@ function planLeadTriage(order, {
   }
   return {
     triageState: LEAD_TRIAGE, triageReason: reason,
-    triageAttempts: recoverableHostRestart ? attempts : attempts + 1, maxTriageAttempts,
-    ...(recoverableHostRestart ? { hostRestartRecoveryAttempts: restartAttempts + 1, maxHostRestartRecoveries } : {}),
+    triageAttempts: recoveryKind ? attempts : attempts + 1, maxTriageAttempts,
+    ...(recoveryKind ? { hostRestartRecoveryAttempts: restartAttempts + 1, maxHostRestartRecoveries } : {}),
     lastTriagedAt: now, triageWakeLeaseUntil: 0, triageWakeSessionId: '', triageRecoverySessionId: '', triageHistory: [...completedHistory, {
       roomId: order.roomId, workOrderId: order.workOrderId,
       failureKey, reason, evidence: String(evidence).slice(0, 600), hostIds, checkedControlPlanes, at: now,
-      ...(recoverableHostRestart ? { recoveryKind: 'host_restart' } : {}),
+      ...(recoveryKind ? { recoveryKind, executionHostIds } : {}),
     }],
     ...(downgradedFromEscalated ? { downgradedFromEscalated: true } : {}),
     escalationTier: '', escalationMeta: null, verificationStatus: LEAD_TRIAGE, verificationAlertPending: false,
@@ -785,6 +808,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
   MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
+  HOST_INFRA_RECOVERY, hostRecoveryLimit, isSingleHostInfraFailure,
   isHostRestartInterruption, triageWakeOrdinal, handbackAttempt, isActiveLeadTriageRun,
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, normalizeHandbackRecord, parseHandbackTriage,
   parseLeadTriageDecision, leadContinuationAuthorized,
