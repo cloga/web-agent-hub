@@ -1,8 +1,8 @@
 (function () {
   'use strict';
 
-  window.HubDirectHistory = ({ getMessageTimestampMs, normalizeUserTextForMatch,
-    isTurnTerminalMessage, sameDirectUserId, nativeAssistantPrompts }) => {
+  window.HubDirectHistory = ({ getMessageTimestampMs, normalizeUserTextForMatch, normalizeAssistantTextForMatch,
+    isTurnTerminalMessage, sameDirectUserId, confirmedNativeMessageIds, nativeAssistantPrompts }) => {
     const nativeSteerParents = new WeakMap();
     const isInterruption = (row) => row.role === 'system'
       && ['interrupted', 'failed', 'cancelled', 'stopped'].includes(row.status);
@@ -53,6 +53,60 @@
       return steer.turnId;
     }
 
+    function matchDirectAssistantMessage(existing, candidate, hubRows, userTimes) {
+      const content = normalizeAssistantTextForMatch(candidate.content);
+      if (!content) return { index: -1 };
+      const at = getMessageTimestampMs(candidate);
+      let best = -1;
+      let bestDistance = Infinity;
+      let bestSteer = '';
+      for (const [index, previous] of existing.entries()) {
+        if (previous.role !== 'assistant' || previous.superMasterRun
+          || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
+        const hub = candidate._nativeHistory ? previous : candidate;
+        const native = candidate._nativeHistory ? candidate : previous;
+        if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
+        const aliases = confirmedNativeMessageIds.get(hub);
+        const knownAlias = aliases?.has(native.messageId);
+        const previousContent = normalizeAssistantTextForMatch(previous.content);
+        const nativeContent = candidate._nativeHistory ? content : previousContent;
+        const hubContent = candidate._nativeHistory ? previousContent : content;
+        if (!nativeContent || (hubContent !== nativeContent
+          && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) {
+          if (knownAlias) return { index };
+          continue;
+        }
+        if (hub.turnId && hub.turnId === native.turnId) return { index };
+        if (aliases && !knownAlias) continue;
+        const prompt = nativeAssistantPrompts.get(native);
+        let legacySteer = '';
+        if (prompt) {
+          // Prompt identity is stronger than comparing host time with Hub write time.
+          if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
+            && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
+            && sameDirectUserId(row, prompt))) return { index };
+          if (!native.contentTruncated && hubContent === nativeContent) {
+            legacySteer = matchLegacyDirectSteer(hub, native, prompt, existing, hubRows);
+          }
+          if (!legacySteer && !knownAlias) continue;
+        }
+        if (knownAlias) return { index, legacySteer };
+        const previousAt = getMessageTimestampMs(previous);
+        const distance = Math.abs(previousAt - at);
+        // A prompt between host and Hub timestamps is evidence of a different turn.
+        if (!at || !previousAt || distance > 5000 || userTimes.some((time) =>
+          Math.min(at, previousAt) < time && time <= Math.max(at, previousAt))) continue;
+        if (distance < bestDistance) {
+          best = index;
+          bestDistance = distance;
+          bestSteer = legacySteer;
+        } else if (distance === bestDistance) {
+          best = -1;
+        }
+      }
+      return { index: best, legacySteer: bestSteer };
+    }
+
     function recordNativeAssistantPrompts(messages) {
       let prompt;
       let interactionRoot;
@@ -91,6 +145,6 @@
         || (a.seq > 0 && b.seq > 0 ? a.seq - b.seq : Number(b.seq > 0) - Number(a.seq > 0)));
     }
 
-    return { directUserTiming, matchLegacyDirectSteer, orderDirectHistoryBySequence, recordNativeAssistantPrompts };
+    return { directUserTiming, matchDirectAssistantMessage, orderDirectHistoryBySequence, recordNativeAssistantPrompts };
   };
 })();
