@@ -535,11 +535,30 @@ measurement is valid; offline hosts and samples older than 60 seconds have
 unknown load. The optional `machineGroupId` is an opaque identifier scoped to
 this Hub origin; it neither grants host access nor reports other members.
 
-For new direct implementation/refactor orders, Super Master can pass
+For new direct implementation/refactor or read-only orders, Super Master can pass
 `projectRepo` and up to eight `candidateHostIds` with the task-specific tools
 already checked. The Hub filters by host/workspace ACLs, toolchain and
-execution readiness, same-repo verified push and PR capability, then ranks by
-physical-machine pressure. Fresh memory usage at or above 90% yields
+execution readiness, then ranks by physical-machine pressure. Read-only orders
+can use a matching workspace without GitHub login or push/PR readiness; write
+orders still require verified push and PR capability. The `dispatch_task` tool and dispatch API
+accepts `requiredToolchains: ["az", "playwright"]` (either or both) with a candidate
+list. These are tool availability checks, not authorization to access Azure
+or a browser target, and carry over to dequeue and automatic reassignment.
+If no authorized matching candidate has the required tools, dispatch returns
+`NO_QUALIFIED_ROUTING_HOST` instead of waiting for capacity. A tool-ready
+candidate that is temporarily unavailable can still make the order eligible
+for capacity wait.
+
+The directory shows `copilotAuthStatus` and `authDegraded` separately from
+`online`. A Copilot CLI runtime reporting `signed_out` is excluded from
+automatic placement and has the `auth.hub/copilot-signed-out` taint even if its
+heartbeat is current. The Hub can also infer sign-out from an authenticated
+turn failure, including from older workers. An omitted or `unknown` login
+status never clears a sign-out; a successful turn or an `authenticated`
+heartbeat does. This clears the host taint, not independent review history
+or other capability checks. A DSH runtime on the same machine is unaffected.
+
+Fresh memory usage at or above 90% yields
 `memory_high`; disk at or below 5% free or below 2 GiB free yields `disk_low`.
 Both yield `critical`; otherwise pressure is `none`. Candidate work orders
 prefer a non-saturated eligible node; an explicit `targetHostId` can still

@@ -1,5 +1,7 @@
 'use strict';
 
+const { copilotAuthStatus } = require('./hostCopilotAuth');
+
 const HOST_ONLINE_TTL_MS = 90_000;
 const HOST_LOAD_TTL_MS = 60_000;
 const HOST_TELEMETRY_CLOCK_SKEW_MS = 5_000;
@@ -109,6 +111,7 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
 
 function isHostExecutionHealthy(host = {}, { requireSdk = false } = {}) {
   return host.health !== 'unhealthy' && host.health !== 'failed'
+    && copilotAuthStatus(host) !== 'signed_out'
     && (!requireSdk || (host.sdkAvailable !== false && host.capabilities?.sdkAvailable !== false
     && host.controlPlane?.sdkAvailable !== false
     && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));

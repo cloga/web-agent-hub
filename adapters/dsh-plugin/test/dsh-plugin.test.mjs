@@ -5329,9 +5329,12 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   const dispatchTool = tools.find((t) => t.name === 'dispatch_task');
   const followupTool = tools.find((t) => t.name === 'manage_task_followup');
   assert.ok(dispatchTool && followupTool);
+  assert.deepEqual(dispatchTool.parameters.properties.requiredToolchains.items.enum, ['az', 'playwright']);
 
   await dispatchTool.execute({
-    targetHostId: 'host_w',
+    candidateHostIds: ['host_w', 'host_other'],
+    projectRepo: 'example/project',
+    requiredToolchains: ['az', 'playwright'],
     prompt: 'Do A',
     followup: { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' },
     wakeOnTerminal: true,
@@ -5342,6 +5345,7 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   await followupTool.execute({ workOrderId: 'wo_1', action: 'cancel', reason: 'stop' });
 
   assert.equal(calls.length, 5);
+  assert.deepEqual(calls[0].body.requiredToolchains, ['az', 'playwright']);
   assert.deepEqual(calls[0].body.followup, { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' });
   assert.equal(calls[0].body.wakeOnTerminal, true);
   assert.equal(calls[1].method, 'POST');

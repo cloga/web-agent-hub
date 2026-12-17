@@ -5,6 +5,10 @@ const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy, hasRepo
   projectHostTelemetry } = require('./hostCapacity');
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
+const { EXECUTION_MODES } = require('./protocol');
+const { isReadOnlyWorkOrder } = require('./workOrders');
+const { requiresRepoWrite } = require('./workOrderDequeueRouting');
+const { requiredToolchainTaints } = require('./clusterModel');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const {
   LEAD_TRIAGE,
@@ -161,7 +165,14 @@ function projectHostRecoveryRoute(heartbeat, merged, git, nowMs) {
   };
 }
 
-function isHealthyHostRecoveryRoute(host) {
+function hostRecoveryExecutionMode(order) {
+  const mode = order.configSnapshot?.executionMode || order.executionMode;
+  if (mode === 'no_tools') return mode;
+  if (isReadOnlyWorkOrder(order)) return 'readonly';
+  return EXECUTION_MODES.includes(mode) ? mode : 'hitl';
+}
+
+function isHealthyHostRecoveryRoute(host, requiredToolchains) {
   const unavailable = ['offline', 'unreachable', 'error', 'degraded', 'failed', 'unhealthy'];
   return host?.online === true
     && !unavailable.includes(host.status)
@@ -169,6 +180,7 @@ function isHealthyHostRecoveryRoute(host) {
     && isHostExecutionHealthy(host, { requireSdk: true })
     && !normalizeHostCapacity(host).draining
     && host.controlPlane?.probes?.spawnPipe?.ok !== false
+    && !requiredToolchainTaints(host, requiredToolchains).length
     && !(host.loadSummary?.freshness === 'fresh' && host.loadSummary.memoryPct >= 90);
 }
 
@@ -180,14 +192,14 @@ function isWritableHostRecoveryRoute(host) {
     && host.matchedWorkspacePushHealth !== 'blocked';
 }
 
-function pickBestAlternateHost(candidates = [], originalHostIds = new Set()) {
+function pickBestAlternateHost(candidates = [], originalHostIds = new Set(), { isWriteTask = true, requiredToolchains } = {}) {
   const eligible = (Array.isArray(candidates) ? candidates : []).filter((host) => (
-    host?.hostId && !originalHostIds.has(host.hostId) && isHealthyHostRecoveryRoute(host) && isWritableHostRecoveryRoute(host)
+    host?.hostId && !originalHostIds.has(host.hostId) && isHealthyHostRecoveryRoute(host, requiredToolchains)
+    && (!isWriteTask || isWritableHostRecoveryRoute(host))
   ));
   if (!eligible.length) return null;
   return eligible.sort((a, b) => (
-    capabilityRank(a) - capabilityRank(b)
-    || gitPushRank(a) - gitPushRank(b)
+    (isWriteTask ? capabilityRank(a) - capabilityRank(b) || gitPushRank(a) - gitPushRank(b) : 0)
     || compareHostCapacity(a, b)
     || String(a.hostId).localeCompare(String(b.hostId))
   ))[0];
@@ -349,9 +361,8 @@ async function tryDeterministicHostRestartRecovery({
     // Past grace (or original host cannot resume) -> deterministic same-repo reassignment if eligible.
     const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
     const taskType = current.taskType || current.configSnapshot?.taskType || '';
-    const isReassignableTask = Boolean(projectRepo?.repo)
-      && ['', 'implementation', 'refactor'].includes(taskType)
-      && current.configSnapshot?.executionMode !== 'readonly';
+    const isWriteTask = requiresRepoWrite(hostRecoveryExecutionMode(current));
+    const isReassignableTask = Boolean(projectRepo?.repo) && (!isWriteTask || ['', 'implementation', 'refactor'].includes(taskType));
 
     if (isReassignableTask && typeof listReassignCandidates === 'function' && typeof reassignOrder === 'function') {
       const candidates = await listReassignCandidates({ store, order: current, parent, nowMs });
@@ -360,7 +371,9 @@ async function tryDeterministicHostRestartRecovery({
         .flatMap(({ executionHostIds, deterministicRecovery }) => executionHostIds
           || [deterministicRecovery?.fromHostId, deterministicRecovery?.kind === 'same_host_resume' ? deterministicRecovery.hostId : ''])
         .filter(Boolean);
-      const chosen = pickBestAlternateHost(candidates, new Set([...targetIds, ...failedHosts]));
+      const chosen = pickBestAlternateHost(candidates, new Set([...targetIds, ...failedHosts]), {
+        isWriteTask, requiredToolchains: current.configSnapshot?.requiredToolchains,
+      });
       if (chosen) {
         if (typeof authorizeRunner === 'function' && !await authorizeRunner(parent, current)) {
           return { handled: false, fallback: 'close_only', reason: '当前 Super Master 无权访问分诊节点或绑定工单。' };
@@ -459,6 +472,7 @@ async function tryDeterministicHostRestartRecovery({
 }
 
 module.exports = {
+  hostRecoveryExecutionMode,
   projectHostRecoveryRoute,
   isHealthyHostRecoveryRoute,
   isWritableHostRecoveryRoute,

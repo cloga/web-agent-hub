@@ -2,6 +2,7 @@
 
 const { persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { observeCopilotTurn, readTurnAuthRequired } = require('../lib/hostCopilotAuth');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -1131,10 +1132,7 @@ async function handleAppendMessage(request, {
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
-  const authRequired = body.role === 'system' && body.status === 'failed'
-    && body.authRequired && (body.authRequired.kind === 'copilot' || body.authRequired.kind === 'github')
-    ? { kind: body.authRequired.kind }
-    : null;
+  const authRequired = readTurnAuthRequired(body);
   const hasVisibleAssistantPayload = Boolean(String(content || '').trim())
     || (Array.isArray(body.attachments) && body.attachments.length > 0);
   const nativeContextRejection = !persistedMessage && isInteractiveSuperMasterSession(session)
@@ -1407,6 +1405,7 @@ async function handleAppendMessage(request, {
     message = persistedMessage || await store.appendMessage(sessionId, isRoom || session.isSuperMaster ? entry
       : await require('../lib/sessionQueue').bindDirectAssistantSteers(store, session, entry, steeredTurnIds), { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
+  if (!orphanRecovery) await observeCopilotTurn(store, hostAuth.hostId, message);
   await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);

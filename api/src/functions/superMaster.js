@@ -1410,7 +1410,7 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
       || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
       || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
     const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
-    if (!host.online || host.draining) continue;
+    if (!host.online || host.draining || host.copilotAuthStatus === 'signed_out') continue;
     const workspaces = host.workspaceTree.filter((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
       && (!repo || ws.git.repo.toLowerCase() === repo)).map((ws) => ({
       ...(repo ? { workspaceId: ws.workspaceId } : {}),
@@ -1471,12 +1471,16 @@ async function handleSuperMasterDirectory(request) {
   // 1. Agent capability cards (strictly ACL-filtered)
   const allHostIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
   const agents = [];
+  const copilotAuthByHost = new Map();
   const scheduledTasks = [];
   for (const id of allHostIds) {
     const node = nodeMap.get(id) || null;
     if (!canMemberAccessAgentNode(member, id, node)) continue;
     const heartbeat = hbMap.get(id) || null;
     const merged = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
+    if (merged.copilotAuthStatus) copilotAuthByHost.set(id, {
+      copilotAuthStatus: merged.copilotAuthStatus, authDegraded: merged.authDegraded,
+    });
     const azureAuth = heartbeat?.azureAuth;
     const authenticatedProfiles = Array.isArray(azureAuth?.profiles)
       ? azureAuth.profiles.filter((profile) => profile?.status === 'authenticated').length : 0;
@@ -1518,7 +1522,7 @@ async function handleSuperMasterDirectory(request) {
         ghPrOwners: merged.controlPlane?.ghPrOwners || [],
         canCreatePr: merged.controlPlane?.canCreatePr === true,
         ...merged.controlPlane,
-        toolchains: { ...merged.controlPlane?.toolchains, az },
+          toolchains: { ...merged.controlPlane?.toolchains, az },
       },
       ...(member.role === 'owner' && merged.azureAuth ? { azureAuth: azureDirectorySummary(merged.azureAuth) } : {}),
       ...(member.role === 'owner' && merged.githubAuth ? { githubAuth: githubDirectorySummary(merged.githubAuth) } : {}),
@@ -1692,6 +1696,15 @@ async function handleSuperMasterDirectory(request) {
     workOrderSummariesCompacted: true,
     ...(queuedBlockedReconciled ? { queuedBlockedReconciled } : {}),
   };
+  for (const agent of jsonBody.agents) Object.assign(agent, copilotAuthByHost.get(agent.hostId));
+  // Budget the auth summary separately only if compaction may drop agent-card fields.
+  if (copilotAuthByHost.size && !isWithinSuperMasterToolBudget(jsonBody)) {
+    for (const agent of jsonBody.agents) {
+      delete agent.copilotAuthStatus;
+      delete agent.authDegraded;
+    }
+    jsonBody.copilotAuthByHost = Object.fromEntries(copilotAuthByHost);
+  }
   if (!compactSuperMasterDirectory(jsonBody, queuePriorities)) {
     return {
       status: 413,
@@ -1703,6 +1716,8 @@ async function handleSuperMasterDirectory(request) {
       },
     };
   }
+  delete jsonBody.copilotAuthByHost;
+  for (const agent of jsonBody.agents) Object.assign(agent, copilotAuthByHost.get(agent.hostId));
   const cordonedAgents = jsonBody.agents.filter(({ hostId }) => hbMap.get(hostId)?.cordoned === true);
   for (const agent of cordonedAgents) agent.cordoned = true;
   if (cordonedAgents.length && !isWithinSuperMasterToolBudget(jsonBody)) {

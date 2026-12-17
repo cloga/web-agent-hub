@@ -838,6 +838,59 @@ test('host restart resumes the original execution without scanning handover evid
   assert.match(envelope.payload.prompt, /latestVerificationEvidence: Exercise GET \/api\/sessions\/\{id\}/);
 });
 
+test('deterministic readonly recovery honors the frozen toolchain on both host restart and sign-out', async (t) => {
+  for (const [mode, taskType, failure] of [
+    ['readonly', 'review', 'host_restart'],
+    ['autopilot', 'research', 'host_infra'],
+    ['no_tools', 'review', 'host_restart'],
+  ]) await t.test(`${failure}/${mode}`, async (t) => {
+    const f = await hostRestartPathB(t, 'copilot-cli');
+    const git = { repo: 'example/project', pushHealth: 'blocked', canGitPush: false, canCreatePr: false };
+    const workspaceTree = [{ workspaceId: 'alternate', path: 'C:\\work\\repo', git }];
+    await f.store.upsertHost({ hostId: 'reviewer', workspaceTree, controlPlane: { toolchains: { az: '2.81' } } });
+    await f.store.upsertHost({ hostId: 'sm-host', workspaceTree, activeTurnsCount: 0 });
+    const { workOrder } = await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, (latest) => ({
+      patch: {
+        taskType, configSnapshot: { ...latest.configSnapshot, executionMode: mode, taskType, requiredToolchains: ['az'] },
+        triageHistory: latest.triageHistory.map((entry) => ({ ...entry, recoveryKind: failure })),
+      },
+    }));
+    await Promise.all([f.recover(), f.recover()]);
+    const saved = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+    assert.ok(saved.supersededBy);
+    const replacement = await f.store.getWorkOrder(saved.supersededBy.roomId, saved.supersededBy.workOrderId);
+    assert.deepEqual(replacement.targetHostIds, ['reviewer']);
+    assert.deepEqual(replacement.configSnapshot.requiredToolchains, ['az']);
+    const turns = f.pendingWrites.filter(({ envelope }) => envelope.type === 'turn.start');
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].envelope.payload.executionMode, mode === 'no_tools' ? mode : 'readonly');
+    assert.equal(turns[0].envelope.payload.autoApprove, false);
+  });
+});
+
+test('restart recovery withdraws a pending replacement if its required tool disappears before transport', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  await f.store.upsertHost({ hostId: 'reviewer', controlPlane: { toolchains: { playwright: true } } });
+  await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, (latest) => ({
+    patch: { configSnapshot: { ...latest.configSnapshot, requiredToolchains: ['playwright'] } },
+  }));
+  const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+  let queued = false;
+  t.mock.method(f.store, 'enqueuePendingTurn', async (...args) => {
+    const record = await enqueue(...args);
+    if (args[0] === 'reviewer') {
+      queued = true;
+      await f.store.upsertHost({ hostId: 'reviewer', controlPlane: { toolchains: { playwright: false } } });
+    }
+    return record;
+  });
+  await f.recover();
+  assert.equal(queued, true);
+  assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+  assert.ok(!f.network.some(({ envelope }) => envelope.hostId === 'reviewer' && envelope.type === 'turn.start'));
+  assert.ok(!(await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId)).supersededBy);
+});
+
 test('room continuation retry requires current creator ACL and dispatches the predecessor handover', async (t) => {
   const f = await fixture(t);
   const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
@@ -1467,6 +1520,7 @@ test('verifiers exclude known missing SDK and unscoped DSH nodes, including fall
   const base = { hostId: 'example-desktop', adapterType: 'copilot-cli', online: true };
   const healthy = { ...base, hostId: 'sdk-host', busy: true, controlPlane: { sdkStatus: 'available' } };
   for (const patch of [
+    { copilotAuthStatus: 'signed_out' },
     { sdkAvailable: false }, { readonlyCapable: false },
     { controlPlane: { sdkAvailable: false } }, { controlPlane: { readonlyCapable: false } },
     { controlPlane: { sdkStatus: 'unavailable' } }, { controlPlane: { sdkStatus: 'missing' } },

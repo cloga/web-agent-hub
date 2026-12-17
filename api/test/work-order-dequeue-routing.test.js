@@ -26,6 +26,27 @@ const inputs = {
   mergeHost: (_, heartbeat) => heartbeat,
 };
 
+test('readonly fallback excludes signed-out nodes and requires requested tools but not GitHub or push readiness', () => {
+  const noPush = { pushHealth: 'blocked', canGitPush: false, canCreatePr: false };
+  const hostMap = new Map([
+    ['signed-out', host({ copilotAuthStatus: 'signed_out', controlPlane: { toolchains: { az: '2.81', playwright: true } } })],
+    ['missing-browser', host({ controlPlane: { toolchains: { az: '2.81' }, probes: { playwrightBrowser: { ok: false } } } })],
+    ['missing-az', host({ controlPlane: { toolchains: { playwright: true } } })],
+    ['read-only', host({ workspaceTree: [workspace('readonly-ws', noPush)], queuedTurnsCount: 1,
+      controlPlane: { toolchains: { az: '2.81', playwright: true }, probes: { githubApi: { ok: false } } } })],
+  ]);
+  const select = (overrides = {}) => selectDequeueHost({
+    ...inputs, hostMap, preferredHostId: 'signed-out', isWriteTask: false,
+    requiredToolchains: ['az', 'playwright'], ...overrides,
+  });
+  const result = select();
+  assert.equal(result.preferredRejectionReason, 'auth.hub/copilot-signed-out');
+  assert.ok(result.blockingTaintKeys.includes('auth.hub/copilot-signed-out'));
+  assert.equal(result.chosen.hostId, 'read-only');
+  assert.equal(result.chosen.workspaceId, 'readonly-ws');
+  assert.equal(select({ isWriteTask: true }).chosen, null);
+});
+
 test('execution health gates apply in both modes; GitHub probe and Git capability gates only apply to repo writes', () => {
   const evaluate = (heartbeat, options) => evaluateDequeueHostCandidate('candidate', {
     ...inputs, hostMap: new Map([['candidate', heartbeat]]), ...options,

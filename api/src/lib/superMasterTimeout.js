@@ -6,6 +6,8 @@ const { isWorkOrderTimeout, loadBoundedPivotRoot, escapeXmlText } = require('./s
 const { LEAD_TRIAGE, LEAD_TRIAGE_CONTINUATION, leadContinuationAuthorized } = require('./leadTriage');
 const { canMemberAccessSession } = require('./auth');
 const { canAccessContinuation } = require('./workOrderContinuation');
+const { requiresRepoWrite } = require('./workOrderDequeueRouting');
+const { requiredToolchainTaints } = require('./clusterModel');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
 const reference = (order) => ({ roomId: order.roomId, workOrderId: order.workOrderId });
@@ -77,10 +79,11 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     && order.verificationStatus === LEAD_TRIAGE && order.triageWakeSessionId === leadTriageSessionId
     && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt && !order.pendingHumanApproval
     : null;
+  const isWriteTask = requiresRepoWrite(workOrder.configSnapshot?.executionMode);
   if (!(current ? current(workOrder) : isWorkOrderTimeout(workOrder)) || workOrder.sessionRole === 'super_master_verifier'
     || ownerSession?.sessionRole === 'super_master_verifier'
-    || !['', 'implementation', 'refactor'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || '')
-    || workOrder.configSnapshot?.executionMode === 'readonly'
+    || (!isWriteTask && !leadTriageSessionId)
+    || (isWriteTask && !['', 'implementation', 'refactor'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || ''))
     || workOrder.pendingHumanApproval || workOrder.pendingApproval || workOrder.humanResolvedAt
     || workOrder.humanApprovedAt || (workOrder.humanDecisions || []).some((decision) => decision.status === 'pending')
     || active(workOrder)) return { handled: false };
@@ -130,16 +133,17 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   if (root[field]?.state === 'blocked') {
     return { handled: false, reason: root[field].reason };
   }
-  const candidates = hosts.filter((host) => host.online === true && isHostExecutionHealthy(host, { requireSdk: true })
+  const candidates = hosts.filter((host) => host.online === true && host.status !== 'offline'
+    && isHostExecutionHealthy(host, { requireSdk: true })
     && !normalizeHostCapacity(host).draining && host.controlPlane?.probes?.spawnPipe?.ok !== false
-    && host.pushHealth !== 'blocked' && !['blocked', 'warning'].includes(host.matchedWorkspacePushHealth)
-    && (!workOrder.configSnapshot?.projectRepo?.repo || (hasRepoWriteToolchains(host)
-      && capabilityRank(host) < 2 && gitPushRank(host) < 2)));
+    && requiredToolchainTaints(host, workOrder.configSnapshot?.requiredToolchains).length === 0
+    && (!isWriteTask || (host.pushHealth !== 'blocked' && !['blocked', 'warning'].includes(host.matchedWorkspacePushHealth)
+      && (!workOrder.configSnapshot?.projectRepo?.repo || (hasRepoWriteToolchains(host)
+        && capabilityRank(host) < 2 && gitPushRank(host) < 2)))));
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true), nowMs);
-  const checkpointHost = localCheckpointHost(workOrder);
+  const checkpointHost = isWriteTask ? localCheckpointHost(workOrder) : '';
   const chosen = candidates.sort((a, b) => (
-    capabilityRank(a) - capabilityRank(b)
-    || gitPushRank(a) - gitPushRank(b)
+    (isWriteTask ? capabilityRank(a) - capabilityRank(b) || gitPushRank(a) - gitPushRank(b) : 0)
     || Number(b.hostId === checkpointHost) - Number(a.hostId === checkpointHost)
     || byLoad(a, b)
     || a.hostId.localeCompare(b.hostId)

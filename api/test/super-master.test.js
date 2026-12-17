@@ -315,9 +315,10 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' },
     params: { sessionId: session.sessionId },
     body: {
-      ...target, projectRepo: 'alice/project', taskType: 'implementation', executionMode: 'autopilot',
+      projectRepo: 'alice/project', taskType: 'implementation', executionMode: 'autopilot',
       prompt: 'Implement the change', acceptanceCriteria: ['Regression tests pass'],
       superMasterSessionId: session.sessionId, sourceMessageId: source.messageId,
+      ...target,
     },
   }));
   const deficient = await dispatch({ candidateHostIds: ['no-pr', 'wrong-repo', 'no-git'] });
@@ -352,6 +353,26 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   const explicit = await dispatch({ targetHostId: 'cordoned', dispatchKey: 'maintenance-target' });
   assert.equal(explicit.status, 201, JSON.stringify(explicit.jsonBody));
   assert.deepEqual(explicit.jsonBody.workOrder.targetHostIds, ['cordoned']);
+
+  await store.upsertHost({ hostId: 'no-pr', controlPlane: { toolchains: { az: '2.81', playwright: true },
+    probes: { githubApi: { ok: false } } } });
+  const readonly = await dispatch({ candidateHostIds: ['a-idle', 'no-pr'], requiredToolchains: ['az', 'playwright'],
+    executionMode: 'readonly', taskType: 'review', independentTask: true, prompt: 'Inspect the existing code.' });
+  assert.equal(readonly.status, 201, JSON.stringify(readonly.jsonBody));
+  assert.deepEqual(readonly.jsonBody.workOrder.targetHostIds, ['no-pr']);
+  assert.deepEqual(readonly.jsonBody.workOrder.configSnapshot.requiredToolchains, ['az', 'playwright']);
+
+  await store.upsertHost({ hostId: 'a-idle', online: false, status: 'offline' });
+  const missingTool = await dispatch({ candidateHostIds: ['a-idle', 'cordoned', 'hot'], requiredToolchains: ['az'],
+    executionMode: 'readonly', taskType: 'research', independentTask: true, prompt: 'Inspect the existing code.' });
+  assert.equal(missingTool.status, 409, JSON.stringify(missingTool.jsonBody));
+  assert.equal(missingTool.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
+  assert.ok(missingTool.jsonBody.blockingTaintKeys.includes('node.hub/az-required'));
+  await store.setHostCordon('no-pr', true, 'maintenance');
+  const mixed = await dispatch({ candidateHostIds: ['a-idle', 'no-pr'], requiredToolchains: ['az'],
+    executionMode: 'readonly', taskType: 'research', independentTask: true, prompt: 'Inspect the existing code.' });
+  assert.equal(mixed.status, 201, JSON.stringify(mixed.jsonBody));
+  assert.equal(mixed.jsonBody.workOrder.dependencyState.waitingOn, 'host');
 });
 
 test('a late-bound dispatch keeps its executor reservation and honors only the approval it received', { timeout: 5000 }, async (t) => {
