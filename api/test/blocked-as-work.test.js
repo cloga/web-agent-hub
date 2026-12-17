@@ -1140,7 +1140,9 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
   assert.equal(badShaRes.jsonBody.code, 'CONTINUATION_SHA_MISMATCH');
 
   // Valid handoff to childA and childB (DSH -> Copilot cross-adapter continuation!)
-  const { vs: vsA } = await createChild('wo-child-a');
+  const extendedCriteria = [...CRITERIA, 'Add a regression test for the rework.'];
+  const extendedCriteriaDigest = computeCriteriaDigest(extendedCriteria);
+  const { vs: vsA } = await createChild('wo-child-a', { acceptanceCriteria: extendedCriteria });
   const { vs: vsB } = await createChild('wo-child-b');
   for (const childId of ['wo-child-a', 'wo-child-b']) {
     const handoff = await handleHandoffContinuation(makeReq('room-cont', 'wo-root', {
@@ -1149,6 +1151,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
     }), { store, env, now });
     assert.equal(handoff.status, 200);
     assert.equal(handoff.jsonBody.blockedAsWork.cumulativeRejections, 1);
+    assert.equal(handoff.jsonBody.blockedAsWork.goalBinding.criteriaDigest, childId === 'wo-child-a' ? extendedCriteriaDigest : CRITERIA_DIGEST);
     assert.equal(handoff.jsonBody.blockedAsWork.firstHandling.adapterType, 'dsh', 'Original firstHandling must remain immutable');
     assert.equal(handoff.jsonBody.blockedAsWork.actualCompensations.at(-1).kind, 'continuation_handoff_inherited');
     assert.equal(handoff.jsonBody.blockedAsWork.actualCompensations.at(-1).adapterType, 'copilot-cli');
@@ -1163,7 +1166,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
         verdict: 'rejected',
         designId: DESIGN_A,
         reviewedSha: SHA_1,
-        criteriaDigest: CRITERIA_DIGEST,
+        criteriaDigest: extendedCriteriaDigest,
         repo: REPO,
         generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-wo-child-a' },
         evidenceRefs: EVIDENCE_REFS_1,
@@ -1199,6 +1202,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
   const rootAfterRace = await store.getWorkOrder('room-cont', 'wo-root');
   assert.equal(rootAfterRace.boundedPivot.count, 1);
   assert.equal(rootAfterRace.verificationAttempts, 3);
+  assert.equal(rootAfterRace.blockedAsWork.goalBinding.criteriaDigest, CRITERIA_DIGEST);
 
   // Untrusted ledger cases: missing root & tampered digest -> owned pending_ledger_audit hold, zero fresh budget, zero side-effect replay!
   const { vs: vsOrphan } = await createChild('wo-orphan', {

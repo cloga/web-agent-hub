@@ -17,6 +17,7 @@ const NATIVE_CONTEXT_MAX_MESSAGES = 1000;
 const NATIVE_CONTEXT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RUNNER_EPOCH = 2147483647;
 const NATIVE_CONTEXT_BOOTSTRAP_GRACE_MS = 120_000;
+const VERIFIER_COOLDOWN_MS = 10 * 60_000;
 
 function runnerEpoch(session) {
   const value = Number(session.runnerEpoch);
@@ -779,7 +780,7 @@ function normalizeControlPlaneTelemetry(raw) {
   return Object.keys(telemetry).length > 0 ? telemetry : null;
 }
 
-function resolveReadonlyCapability(host, failure = null, { explicitOnly = false } = {}) {
+function resolveReadonlyCapability(host, failure = null, { explicitOnly = false, nowMs = Date.now() } = {}) {
   const signals = [host, host.capabilities || {}, host.controlPlane || {}];
   const flag = (key) => signals.some((s) => s[key] === false) ? false
     : signals.some((s) => s[key] === true) ? true : null;
@@ -796,13 +797,26 @@ function resolveReadonlyCapability(host, failure = null, { explicitOnly = false 
     if (failure.sdkAvailable === false) sdkAvailable = false;
     readonlyCapable = false;
   }
-  if ((!explicitOnly && failure?.verifierNoVerdictAt) || flag('readonly') === false
+  if (flag('readonly') === false
     || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
     || (host.adapterType === 'dsh' && (scopedTools === false || (!explicitOnly && scopedTools !== true)))) readonlyCapable = false;
   else if (readonlyCapable === null && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true)) {
     readonlyCapable = true;
   }
-  return { sdkAvailable, readonlyCapable };
+  const restartedAfter = (at) => Date.parse(host.startedAt || '') > Date.parse(at)
+    && readonlyCapable === true && isHostExecutionHealthy(host, { requireSdk: true })
+    && (host.adapterType !== 'copilot-cli' || sdkAvailable === true)
+    && host.controlPlane?.probes?.spawnPipe?.ok !== false;
+  const afterLastVerdict = (at) => at && !(Date.parse(failure.verifierVerdictAt) >= Date.parse(at));
+  const noVerdictMs = Date.parse(failure?.verifierNoVerdictAt);
+  return {
+    sdkAvailable, readonlyCapable,
+    ...(!explicitOnly && afterLastVerdict(failure?.verifierAuthFailedAt) && !restartedAfter(failure.verifierAuthFailedAt)
+      ? { verifierAuthFailed: true } : {}),
+    ...(!explicitOnly && noVerdictMs <= nowMs && noVerdictMs > nowMs - VERIFIER_COOLDOWN_MS
+      && afterLastVerdict(failure.verifierNoVerdictAt) && !restartedAfter(failure.verifierNoVerdictAt)
+      ? { verifierNoVerdictAt: failure.verifierNoVerdictAt } : {}),
+  };
 }
 
 function compactDirectoryQueue(directory, queuePriorities, overBudget) {
@@ -988,25 +1002,27 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
   return !overBudget();
 }
 
-async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false } = {}) {
+async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false, nowMs = Date.now() } = {}) {
   const [history, runs] = await Promise.all([
     sessions || store.listSessionsForMember(memberId),
     store.listSuperMasterRuns('', 100),
   ]);
   const failures = new Map();
-  const cutoff = Date.now() - 24 * 60 * 60000;
-  const record = (hostId, text, at, verifierOnly = false) => {
+  const cutoff = nowMs - 24 * 60 * 60000;
+  const recordVerifierEvent = (hostId, key, at, since) => {
+    const time = Date.parse(at);
+    if (!(time > since && time <= nowMs)) return;
+    const previous = failures.get(hostId) || {};
+    if (!(Date.parse(previous[key]) >= time)) failures.set(hostId, { ...previous, [key]: at });
+  };
+  const record = (hostId, text, at) => {
     if (Date.parse(at || '') < cutoff || !Number.isFinite(Date.parse(at || ''))) return;
     const sdkMissing = /Restricted tool modes require @github\/copilot-sdk/i.test(text || '');
     const unscoped = /Restricted modes require DSH scoped tools\.restrict\/guard\/presentAs support/i.test(text || '');
     const previous = failures.get(hostId) || {};
-    if (verifierOnly) {
-      if (!(Date.parse(previous.verifierNoVerdictAt) >= Date.parse(at))) {
-        failures.set(hostId, { ...previous, verifierNoVerdictAt: at });
-      }
-    } else if ((sdkMissing || unscoped) && !(Date.parse(previous.at) >= Date.parse(at))) {
-      failures.set(hostId, { at, ...(sdkMissing ? { sdkAvailable: false } : {}),
-        ...(previous.verifierNoVerdictAt ? { verifierNoVerdictAt: previous.verifierNoVerdictAt } : {}) });
+    if ((sdkMissing || unscoped) && !(Date.parse(previous.at) >= Date.parse(at))) {
+      const { sdkAvailable, ...other } = previous;
+      failures.set(hostId, { ...other, at, ...(sdkMissing ? { sdkAvailable: false } : {}) });
     }
   };
   for (const run of runs) {
@@ -1018,14 +1034,19 @@ async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, 
   const recent = history.filter((s) => s.memberId === memberId && s.sessionRole === 'super_master_verifier'
     && Date.parse(s.updatedAt || '') >= cutoff);
   if (includeVerifierFailures) {
-    for (const session of recent) record(session.hostId, '', session.verifierNoVerdictAt, true);
+    for (const session of recent) {
+      recordVerifierEvent(session.hostId, 'verifierVerdictAt', session.verifierVerdictAt, cutoff);
+      if (!session.verifierSubmissionRejected) {
+        recordVerifierEvent(session.hostId, 'verifierNoVerdictAt', session.verifierNoVerdictAt, nowMs - VERIFIER_COOLDOWN_MS);
+      }
+    }
   }
   await Promise.all(recent.slice(0, 30).map(async (session) => {
     const messages = await store.listMessages(session.sessionId, 5);
     for (const message of messages) {
       if (message.status === 'failed') record(session.hostId, message.content, message.createdAt);
-      if (includeVerifierFailures && !session.verifierNoVerdictAt && session.agentType === 'copilot-cli'
-        && session.verificationRunId && message.turnId === `t_${session.verificationRunId}`
+      if (includeVerifierFailures && session.agentType === 'copilot-cli'
+        && session.verificationRunId && message.turnId === sanitizeId(`t_${session.verificationRunId}`)
         && message.status === 'failed'
         && ['assistant', 'system'].includes(message.role)) {
         const text = String(message.content || '').trim();
@@ -1033,8 +1054,9 @@ async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, 
         const warning = message.role === 'system'
           ? /^⚠️?[ \t]+([\s\S]*)$/u.exec(text.split(/\r?\n\r?\n---\r?\n(?=⚠)/u).at(-1)) : null;
         const diagnostic = warning ? warning[1].replace(/（已保留失败前最后进展，可断点续跑）$/u, '') : text;
-        if (englishAuthFailure.test(diagnostic) || (warning && /^Copilot CLI 尚未登录认证（/u.test(diagnostic))) {
-          record(session.hostId, '', message.createdAt, true);
+        if (message.authRequired?.kind === 'copilot' || englishAuthFailure.test(diagnostic)
+          || (warning && /^Copilot CLI 尚未登录认证（/u.test(diagnostic))) {
+          recordVerifierEvent(session.hostId, 'verifierAuthFailedAt', message.createdAt, cutoff);
         }
       }
     }

@@ -1640,6 +1640,9 @@ function createSuperMasterVerificationHandlers({
     }
     if (verifyResult && verifyResult.strictGate) {
       const { status, allowed, ...details } = verifyResult.strictGate;
+      if (actor.verifierSession && [403, 409].includes(status)) {
+        await store.updateSession(actor.verifierSession.sessionId, { verifierSubmissionRejected: true });
+      }
       return { status, jsonBody: details };
     }
     if (verifyResult.duplicate) return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
@@ -1647,7 +1650,12 @@ function createSuperMasterVerificationHandlers({
       escalationTier: updatedWo.escalationTier, verificationAttempts: verifyResult.nextAttempts, escalatedByCircuitBreaker: false,
     } };
     if (actor.verifierSession) {
-      await store.updateSession(actor.verifierSession.sessionId, { archivedAt: nowIso, hidden: true });
+      const recorded = verifyResult.applied && updatedWo.verificationHistory?.some((entry) => (
+        entry.isolatedVerifier && entry.verificationRunId === actor.verifierSession.verificationRunId && entry.verdict
+      ));
+      await store.updateSession(actor.verifierSession.sessionId, {
+        archivedAt: nowIso, hidden: true, ...(recorded ? { verifierVerdictAt: nowIso } : {}),
+      });
       await store.deletePendingTurnsForSession(actor.verifierSession.hostId, actor.verifierSession.sessionId);
     }
     if (verifyResult.retryPrReview) {

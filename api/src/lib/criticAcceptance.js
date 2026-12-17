@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { readInternalDesignReview } = require('./superMaster');
-const { latestDeliveryAppend } = require('./workOrders');
+const { canonicalAcceptanceCriteria, latestDeliveryAppend } = require('./workOrders');
 
 const MAX_PROGRESS_CHECKPOINTS = 5;
 const DEFAULT_BACKGROUND_WAIT_MAX_MS = 30 * 60 * 1000;
@@ -857,9 +857,7 @@ function validateDeliveryBindingMatch({
 }
 
 function computeCriteriaDigest(acceptanceCriteria) {
-  const normalized = (Array.isArray(acceptanceCriteria) ? acceptanceCriteria : [])
-    .map((item) => String(item || '').trim().replace(/\s+/g, ' '))
-    .filter(Boolean);
+  const normalized = canonicalAcceptanceCriteria(acceptanceCriteria);
   return crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 32);
 }
 

@@ -106,6 +106,7 @@ const {
   TERMINAL_NODE_STATUSES,
   RETRYABLE_NODE_STATUSES,
   isExecutionModeEscalation,
+  retainsAcceptanceCriteria,
   computeDispatchKey,
   computeAppendKey,
   evaluateDispatchGate,
@@ -1592,7 +1593,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (continuationSource && JSON.stringify(deliveryContract) !== JSON.stringify(continuationSource.configSnapshot?.deliveryContract || null)) {
     return { status: 400, jsonBody: { code: 'INVALID_DELIVERY_CONTRACT', error: 'A continuation must retain the original delivery contract.' } };
   }
-  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
+  if (continuationSource && !retainsAcceptanceCriteria(continuationSource.acceptanceCriteria, acceptanceCriteria)) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
   let capacityWait = false;
