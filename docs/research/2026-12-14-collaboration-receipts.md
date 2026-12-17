@@ -1,5 +1,7 @@
 # Collaboration receipts and linked ledger entries
 
+The receipt disclosure described below is historical. Chat now omits receipt-only messages and shows explicit work-order navigation inline; storage and receipt lookup remain unchanged. See [current timeline behavior](2026-12-15-timeline-activity.md).
+
 - **verified_at:** 2026-12-14
 - **Recheck when:** the ask receipt starts publishing work-order keys, the #106 execution-state contract changes, or #27 changes timestamp formatting.
 - **Sources:** [WAI disclosure](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/), [Primer Details](https://primer.style/product/components/details/), [#83](https://github.com/cloga/web-agent-hub/pull/83), [#87](https://github.com/cloga/web-agent-hub/issues/87).

@@ -15,7 +15,7 @@ import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
-import { verifyMcpSourceFailureUi, verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
+import { verifySuperMasterWorkOrderLinks, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
 import { verifyFavoritesUi } from './verify-favorites-ui.mjs';
 
@@ -51,8 +51,6 @@ const copilotAuthJs = fs.readFileSync(copilotAuthJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
-const sourceFailureJsPath = path.join(root, 'web', 'super-master-source-failure.js');
-const sourceFailureJs = fs.readFileSync(sourceFailureJsPath, 'utf8');
 
 const errors = [];
 
@@ -131,7 +129,6 @@ for (const [name, src] of [
   ['web/copilot-auth.js', copilotAuthJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
-  ['web/super-master-source-failure.js', sourceFailureJs],
 ]) {
   try { new vm.Script(src, { filename: name }); }
   catch (err) { errors.push(`Syntax error in ${name}: ${err.message}`); }
@@ -186,7 +183,8 @@ if (mobileIdx < 0) {
 for (const selector of [
   '.msg-row',
   '.sm-verification-notice-row',
-  '.sm-collab-row',
+  '.dispatch-activity-row',
+  '.sm-order-links',
   '.dispatch-notice-row',
   '.system-event-row',
 ]) {
@@ -202,7 +200,7 @@ for (const selector of [
     }
   }
 }
-for (const selector of ['.sm-reply-card.sm-verification-card', '.sm-collab-card', '.activity-trace']) {
+for (const selector of ['.sm-reply-card.sm-verification-card', '.dispatch-activity', '.activity-trace']) {
   const rule = css.slice(css.indexOf(`${selector} {`)).split('}')[0];
   if (!/(?:^|[;{])\s*width:\s*100%\s*;/.test(rule) || !/max-width:\s*100%\s*;/.test(rule)) {
     errors.push(`web/styles.css: ${selector} must fill its message column without a narrower width cap.`);
@@ -402,12 +400,10 @@ if (!staticOnly) {
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
-    verifyHandoverPage: async (evaluate, viewport, controls) => {
+    verifyHandoverPage: async (evaluate, viewport) => {
       if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
-      await evaluate(sourceFailureJs);
-      await verifyMcpSourceFailureUi(evaluate, viewport);
       await verifySuperMasterUi(evaluate, viewport);
-      await verifySuperMasterCollaboration(evaluate, viewport, controls);
+      await verifySuperMasterWorkOrderLinks(evaluate, viewport);
     },
     verifyDispatchOwnershipPage: verifyDispatchOwnershipUi, verifyFavoritesPage: verifyFavoritesUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {

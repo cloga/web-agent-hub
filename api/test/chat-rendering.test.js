@@ -256,6 +256,7 @@ function directHistoryFunctions() {
     ${slice('function coveredAssistantProgress(', 'function updateLiveStreamRowInPlace(')}
     ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
     ${slice('function isTurnTerminalMessage(', 'function pruneCompletedRoomStreams(')}
+    ${slice('function getSuperMasterWorkOrderLinks(', 'function refreshDispatchActivitySummary(')}
     ${slice('const provisionalFinals', 'function handleHubEvent(')}
     ${slice('const confirmedNativeMessageIds', 'function mergePendingSuperMasterRuns(')}
     ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages,
@@ -1401,13 +1402,14 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             const ctx = { messageId: 'ctx', role: 'user', turnId: 'prompt',
               content: '[执行约束]\\nContext\\n[用户指令]\\nKeep the chat stable' };
             const run = { runId: 'run', checkedCount: 1, results: [], okCount: 0 };
+            const receipt = { messageId: 'run-message', role: 'system', content: 'Stored receipt summary', superMasterRun: run };
+            const emptyReceipt = { ...receipt, messageId: 'empty-receipt', content: '', superMasterRun: { runId: 'empty' } };
             const verification = { messageId: 'reply', role: 'system', content: 'Delivered',
               superMasterVerificationMeta: { workOrderId: 'wo', deliverySummary: 'Node reply' } };
             const dispatch = { messageId: 'dispatch', role: 'system', content: 'Dispatched task',
               dispatchMeta: { workOrderId: 'wo', title: 'Task', status: 'running' } };
             state.messages = [
-              ctx, { messageId: 'run-message', role: 'system', content: 'Collaboration audit', superMasterRun: run },
-              verification, dispatch,
+              ctx, receipt, emptyReceipt, verification, dispatch,
               ...Array.from({ length: 20 }, (_, i) => ({
                 messageId: 'history-' + i, role: 'assistant', content: 'History ' + i + '\\n\\n' + 'Long content. '.repeat(30),
               })),
@@ -1429,34 +1431,24 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             }
             renderMessages();
             const messages = document.getElementById('messages');
+            const assertReceiptsAbsent = () => {
+              check(!messages.querySelector('.sm-collab-row, .sm-collab-card, .sm-collab-body, [data-render-key*=":message:run-message"], [data-render-key*=":message:empty-receipt"], [data-render-key*=":message:replay-receipt"]')
+                && !/协作记录|Stored receipt summary|Replay receipt summary/.test(messages.textContent), 'Receipts must not render a disclosure, summary, or empty row');
+              check(messages.querySelector('[data-message-id="ctx"]').nextElementSibling?.querySelector('.sm-reply-details'),
+                'Receipt-only messages must not leave a gap between visible rows');
+            };
+            assertReceiptsAbsent();
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === 4, 'All disclosure types must be exercised in each chat mode');
+            check(details.length === 3, 'Context, verification and execution trace must remain');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             const disclosureKeys = new Set(details.map((el) => el.dataset.collapseKey));
-            const collabKey = messages.querySelector('.sm-collab-card').dataset.collapseKey;
             for (const el of details) el.open = true;
             // Force replacement before the asynchronous native toggle has fired.
             ctx.content += ' changed';
-            run.checkedCount += 1;
             verification.superMasterVerificationMeta.deliverySummary += ' changed';
             renderMessages();
             check([...messages.querySelectorAll('details')].every((el) => el.open), 'Immediate rebuild must capture open intent');
-            check(messages.querySelector('.sm-collab-card').dataset.collapseKey === collabKey,
-              'Rebuilding a collaboration card must preserve its disclosure key');
             check(messages.querySelector('.sm-reply-card.is-expanded'), 'Restored reply must restore its expanded class');
-            const lateRun = { ...run, checkedCount: run.checkedCount + 1, status: 'completed' };
-            const emitRun = () => handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: lateRun } });
-            emitRun();
-            const runRow = messages.querySelector('.sm-collab-row');
-            check(runRow.dataset.renderKey && runRow.querySelector('details').dataset.collapseKey === collabKey,
-              'Late receipts must retain reconciliation and disclosure keys');
-            check(runRow.querySelector('details').open, 'Late receipts must preserve expanded state');
-            emitRun();
-            check(messages.querySelector('.sm-collab-row') === runRow, 'Duplicate receipts must not replace the card');
-            runRow.querySelector('details').open = false;
-            renderMessages();
-            check(!messages.querySelector('.sm-collab-row details').open, 'Close after late receipt must survive reconciliation');
-            messages.querySelector('.sm-collab-row details').open = true;
             state.autoScrollPinned = false;
             messages.scrollTop = Math.min(200, messages.scrollHeight - messages.clientHeight);
             const scrollTop = messages.scrollTop;
@@ -1467,6 +1459,21 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             const observer = new MutationObserver(() => {});
             observer.observe(messages, { childList: true });
             let before = window.chatRenderCount;
+            const focused = messages.querySelector('.activity-trace summary');
+            focused.focus({ preventScroll: true });
+            const replayReceipt = { ...receipt, messageId: 'replay-receipt', content: 'Replay receipt summary',
+              superMasterRun: { runId: 'replay', status: 'completed', results: [{ status: 'ok', answer: 'Not chat text' }] } };
+            for (const liveRun of [{ ...run, status: 'completed', okCount: 1 }, replayReceipt.superMasterRun]) {
+              handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: liveRun } });
+            }
+            handleHubEvent({ type: 'session.message', sessionId, payload: { message: replayReceipt } });
+            check(window.chatRenderCount === before, 'Receipt-only realtime updates must not rerender');
+            handleHubEvent({ type: 'session.history', sessionId, payload: { messages: [...structuredClone(state.messages), replayReceipt] } });
+            assertReceiptsAbsent();
+            check(document.activeElement === focused && focused.parentElement.open
+              && focused.parentElement.dataset.collapseKey && observer.takeRecords().length === 0
+              && Math.abs(messages.scrollTop - scrollTop) <= 1, 'Receipt replay must preserve trace identity, focus and scroll');
+            before = window.chatRenderCount;
             for (let i = 0; i < 3; i++) {
               handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });
               handleHubEvent({ type: 'session.message', sessionId, payload: { message: structuredClone(ctx) } });
