@@ -308,6 +308,64 @@ test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools i
   }
 });
 
+test('ADO MCP permission gates deny unlisted calls before native permissions on restricted turns', async (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ado-permission-'));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(configDir, 'mcp-config.json'), JSON.stringify({
+    mcpServers: { ado: { type: 'http', url: 'https://ado.invalid/mcp', tools: ['*'] } },
+  }));
+  for (const [mode, context] of [
+    ['verifier', { executionMode: 'readonly', readonlySuperMaster: true }],
+    ['restricted-autopilot', { executionMode: 'autopilot', isSuperMasterMain: true, localEditPolicy: 'orchestrate_only' }],
+    ['scoped-ask', { isSuperMasterAsk: true, requiredMcp: 'ado' }],
+    ['unscoped-ask', { isSuperMasterAsk: true }],
+  ]) {
+    await t.test(mode, async (t) => {
+      const { runner } = createMockSdkHarness(t, {
+        configDir,
+        onSendAndWait: async ({ options, emit }) => {
+          for (const request of [
+            { toolName: 'ado-repo_vote_pull_request' },
+            { toolName: 'azure-devops.repo_complete_pull_request' },
+            { toolName: 'mcp_azure-devops_pipelines_run_pipeline' },
+            { toolName: 'mcp__ado__repo_vote_pull_request' },
+            { toolName: 'mcp_ado_pipelines_run' },
+            { serverName: 'ado', toolName: 'verify_task' },
+            { serverName: 'azure-devops', toolName: 'mcp__ado__repo_pull_request' },
+            { toolName: 'ado-repo_pull_request', readOnly: false },
+          ]) {
+            assert.equal(options.hooks.onPreToolUse(request)?.permissionDecision, 'deny', JSON.stringify(request));
+            for (const kind of ['mcp', 'hook', 'read', 'url']) {
+              assert.notEqual((await options.onPermissionRequest({ kind, readOnly: true, ...request })).kind,
+                'approve-once', `${kind}: ${JSON.stringify(request)}`);
+            }
+          }
+
+          for (const [serverName, toolName] of [
+            ['ado', 'ado_repo_pull_request'],
+            ['ado', 'mcp__ado__pipelines_build'],
+            ['ado', 'mcp_ado_repo_get_pull_request_changes'],
+            ['azure-devops', 'azure-devops-repo_pull_request'],
+            ['azure-devops', 'mcp_azure-devops_pipelines_get_run'],
+          ]) {
+            const readAllowed = !context.isSuperMasterAsk || context.requiredMcp === serverName;
+            assert.equal(options.hooks.onPreToolUse({ toolName })?.permissionDecision, readAllowed ? undefined : 'deny', toolName);
+            assert.equal((await options.onPermissionRequest({ kind: 'hook', toolName })).kind === 'approve-once', readAllowed, toolName);
+            assert.equal((await options.onPermissionRequest({ kind: 'mcp', serverName, toolName })).kind === 'approve-once',
+              readAllowed, toolName);
+          }
+          emit({ type: 'assistant.message', data: { messageId: 'm1', content: 'OK' } });
+          emit({ type: 'session.idle', data: {} });
+        },
+      });
+      const result = await runner.runTurn({
+        sessionId: `ado-${mode}`, prompt: 'Inspect the PR', member: { memberId: 'owner', role: 'owner' }, ...context,
+      });
+      assert.equal(result.text, 'OK');
+    });
+  }
+});
+
 test('non-ask readonly preserves native MCP on fresh sessions and forces ask only on resumed sessions', async (t) => {
   // 1. Fresh readonly session -> workiq-retrieve returns undefined and gets approved via native kind:'mcp'
   let freshGate;

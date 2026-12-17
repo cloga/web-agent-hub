@@ -265,6 +265,7 @@ export const transportMethods = {
         capabilities: {
           unifiedPremerge: true,
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
+          adoReadonlyPrReview: true,
         },
         ...(controlPlane ? { controlPlane } : {}),
       };

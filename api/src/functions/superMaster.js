@@ -61,7 +61,9 @@ const {
   validateSuperMasterAskPayload,
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
-const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
+const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge, verifiedPremergePr } = require('../lib/superMasterVerifier');
+const { verifiedDelivery } = require('../lib/workOrderAppendLifecycle');
+const { workOrderGitProvider } = require('../lib/workOrderGitProvider');
 const { isWithinSuperMasterToolBudget } = require('../lib/superMasterToolBudget');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
@@ -1098,6 +1100,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       const projection = await contextualInboxOrder(store, member, currentNodes, currentSession, latest);
       const stateError = humanDecisionStateError(latest, body, projection);
       if (stateError) return { abort: true, result: { error: stateError } };
+      let adoApprovalPatch = {};
       if (body.action === 'approve' && isUnifiedPremergeOrder(latest)
         && latest.mergeState?.status === 'awaiting_l3_approval') {
         const explicitApprovedSha = normalizeFullSha(body.approvedHeadSha || '');
@@ -1126,6 +1129,23 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
             },
           };
         }
+        if (latest.mergeState.provider === 'ado' || workOrderGitProvider(latest).provider === 'ado') {
+          const pr = verifiedPremergePr(latest);
+          const merge = latest.mergeState;
+          if (pr?.provider !== 'ado' || merge.provider !== 'ado' || merge.reviewerVerified !== true || merge.repo !== pr.repo
+            || merge.prNumber !== pr.prNumber || merge.prUrl !== pr.prUrl || merge.headSha !== explicitApprovedSha
+            || merge.reviewedHeadSha !== explicitApprovedSha) {
+            return { abort: true, result: { error: {
+              status: 409, code: 'ADO_APPROVAL_BINDING_MISMATCH', error: 'The verified ADO PR or reviewed head no longer matches this decision.',
+            } } };
+          }
+          adoApprovalPatch = {
+            verificationStatus: 'verified',
+            verificationAlertPending: false,
+            acceptedDelivery: verifiedDelivery({ ...latest, verificationStatus: 'verified' }),
+            mergeState: { ...merge, status: 'awaiting_ado_completion', approvedHeadSha: explicitApprovedSha, updatedAt: now },
+          };
+        }
       }
       const decision = {
         id: body.idempotencyKey, fingerprint, action: body.action, note: (body.note || '').trim(),
@@ -1142,9 +1162,9 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
             pendingHumanApproval: false, pendingApproval: false,
           } : {};
       return { patch: {
-        ...fields, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,
+        ...fields, ...adoApprovalPatch, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,
         humanDecisions: [...(latest.humanDecisions || []), decision],
-      }, result: { decision } };
+      }, result: { decision, completedAdoApproval: Boolean(adoApprovalPatch.mergeState) } };
     });
     if (!claim.workOrder) return { status: 404, jsonBody: { error: 'Work order not found.', code: 'NOT_FOUND' } };
     if (claim.result?.error) return { status: claim.result.error.status, jsonBody: claim.result.error };
@@ -1173,6 +1193,10 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       decision = order.humanDecisions.find((entry) => entry.id === decision.id);
     }
     let mergeDispatch = null;
+    if (claim.result.completedAdoApproval) {
+      const { routeVerifiedFollowup } = require('./workOrders');
+      order = await routeVerifiedFollowup(store, order);
+    }
     if (body.action === 'approve' && !claim.result.deduplicated && isUnifiedPremergeOrder(order)
       && order.mergeState?.status === 'awaiting_l3_approval'
       && order.mergeState?.reviewerVerified === true

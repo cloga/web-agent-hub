@@ -98,6 +98,19 @@ test('restricted policy admits only bare built-in lifecycle tools', () => {
   }
 });
 
+test('Azure DevOps MCP access permits PR diff and check reads but not completion or pipeline mutations', () => {
+  for (const [toolName, allowed] of [
+    ['repo_pull_request', true], ['repo_list_pull_request_iteration_changes', true], ['pipelines_build', true],
+    ['mcp_ado_repo_get_pull_request_changes', true], ['mcp_ado_pipelines_get_builds', true],
+    ['repo_pull_request_write', false], ['repo_vote_pull_request', false], ['pipelines_write', false],
+  ]) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(`mcp__ado__${toolName}`, 'orchestrate_only'), allowed);
+    assert.equal(isPermissionAllowedUnderLocalEditPolicy({
+      kind: 'mcp', serverName: 'ado', toolName, readOnly: true,
+    }, 'orchestrate_only'), allowed);
+  }
+});
+
 test('get_task_status reports progress and delegates the compact list default to the API', async (t) => {
   const bridge = new WebAgentHubBridge({ hubUrl: 'https://example.test', hostId: 'test', hostToken: 'test', runner: {} });
   const notices = [];

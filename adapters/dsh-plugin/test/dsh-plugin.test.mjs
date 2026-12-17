@@ -1306,7 +1306,7 @@ test('bridge: readonly approval preserves URL/MCP metadata and denies writes wit
   }
 });
 
-test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents via next() and respects req.signal abort', async () => {
+test('DSH approval/request wire preserves aborts, native delegation, and the readonly ADO boundary', { timeout: 5000 }, async (t) => {
   const ctx = createFakeCordisContext();
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-apply-'));
 
@@ -1331,19 +1331,25 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
   };
 
   let releaseTurn;
-  let capturedAgent;
+  let turnReady;
   ctx.agents = {
     get() { return undefined; },
     async create(opts) {
-      capturedAgent = {
+      const agent = {
         id: opts.sessionId,
         session: { id: opts.sessionId },
         status: 'idle',
+        tools: { schemas: () => [], restrict() {}, guard() {}, presentAs() {} },
         followup() {},
         cancel() { releaseTurn?.(); },
-        whenIdle() { return new Promise((resolve) => { releaseTurn = resolve; }); },
+        whenIdle() {
+          return new Promise((resolve) => {
+            releaseTurn = resolve;
+            turnReady.resolve(agent);
+          });
+        },
       };
-      return { agent: capturedAgent, async dispose() {} };
+      return { agent, async dispose() {} };
     },
   };
 
@@ -1355,6 +1361,11 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
     preventSleep: false,
     fetchImpl: mockFetch,
     WebSocketImpl: MockWs,
+  });
+  t.after(() => {
+    releaseTurn?.();
+    ctx.emit('dispose');
+    fs.rmSync(wsDir, { recursive: true, force: true });
   });
 
   // 1. Non-hub agent MUST delegate to next(), never hijack DSH Desktop native approvals
@@ -1373,23 +1384,25 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
   // 2. Start a hub turn and verify approval/request for THAT exact session is intercepted & abortable
   await new Promise((r) => setTimeout(r, 10));
   const msgListener = wsInstance.listeners.get('message');
-  msgListener({
+  const start = (sessionId, turnId, executionMode) => msgListener({
     data: JSON.stringify({
       type: 'message',
       data: {
         v: '1.0',
         type: 'turn.start',
-        sessionId: 's_family_1',
-        turnId: 't_99',
+        sessionId,
+        turnId,
         payload: {
           prompt: 'hello',
+          executionMode,
           member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', approvalPolicy: 'ask' },
         },
       },
     }),
   });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(capturedAgent, 'hub turn should have created DSH agent');
+  turnReady = Promise.withResolvers();
+  start('s_family_1', 't_99', 'hitl');
+  const capturedAgent = await turnReady.promise;
 
   const reqAbort = new AbortController();
   const hubApprovalPromise = ctx.waterfall(
@@ -1406,8 +1419,25 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
   assert.equal(await hubApprovalPromise, 'cancelled');
 
   releaseTurn();
-  ctx.emit('dispose');
-  fs.rmSync(wsDir, { recursive: true, force: true });
+  turnReady = Promise.withResolvers();
+  start('s_ado_review', 't_ado_review', 'readonly');
+  const readonlyAgent = await turnReady.promise;
+  for (const [fields, expected] of [
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes' }, 'allowed-once'],
+    [{ toolName: 'mcp__azure-devops__pipelines_get_builds' }, 'allowed-once'],
+    [{ toolName: 'mcp__ado__repo_complete_pull_request' }, 'rejected'],
+    [{ toolName: 'mcp__ado__pipelines_run_pipeline' }, 'rejected'],
+    [{ toolName: 'mcp__ado__unknown' }, 'rejected'],
+    [{ toolName: 'repo_get_pull_request_changes', reason: 'ADO read' }, 'rejected'],
+    [{ toolName: 'mcp__other__repo_get_pull_request_changes' }, 'rejected'],
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes', kind: 'mcp', serverName: 'other' }, 'rejected'],
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes', readOnly: false }, 'rejected'],
+  ]) {
+    const outcome = await ctx.waterfall('approval/request',
+      { agent: readonlyAgent, callId: 'call_ado_review', ...fields },
+      async () => assert.fail('Hub-owned approval must not delegate'));
+    assert.equal(outcome, expected, JSON.stringify(fields));
+  }
 });
 
 test('bridge: cancellation after partial output never persists or emits a successful completion', async () => {

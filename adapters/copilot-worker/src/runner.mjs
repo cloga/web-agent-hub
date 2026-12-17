@@ -34,6 +34,9 @@ import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import {
   GITHUB_MCP_READ_TOOLS,
+  adoMcpToolServer,
+  isAdoMcpServer,
+  isAdoMcpTool,
   isGitHubMcpTool,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
@@ -117,12 +120,14 @@ function isPreToolUseUnsafeReadonlyTool(toolName) {
   const lower = String(toolName || '').trim().toLowerCase();
   if (!lower) return false;
   return READONLY_EXCLUDED_TOOL_SET.has(lower) || PRE_TOOL_USE_UNSAFE_RE.test(lower)
-    || (isGitHubMcpTool(lower) && !isToolAllowedUnderLocalEditPolicy(lower, 'readonly'));
+    || ((isGitHubMcpTool(lower) || isAdoMcpTool(lower)) && !isToolAllowedUnderLocalEditPolicy(lower, 'readonly'));
 }
 
 function extractHookMcpServerPrefix(toolName) {
   const lower = String(toolName || '').trim().toLowerCase();
   if (!lower) return '';
+  const adoServer = adoMcpToolServer(lower);
+  if (adoServer) return adoServer;
   if (/^(?:github-mcp-server[-_.]|mcp__github-mcp-server__)/.test(lower)) return 'github-mcp-server';
   if (/^(?:githubiq(?:$|[-_.])|mcp__githubiq__)/.test(lower)) return 'githubiq';
   if (/^(?:github[-_.]|mcp__github__)/.test(lower)) return 'github-mcp-server';
@@ -146,6 +151,13 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
   return Boolean(normalized) && normalized === scope;
 }
 
+function readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName) {
+  const nameServer = extractHookMcpServerPrefix(lowerToolName);
+  if (!isAdoMcpServer(nameServer) && !isAdoMcpServer(req.serverName)) return null;
+  return (!isAsk || isScopedMcpServerMatch(req.serverName || nameServer, mcpScopeName))
+    && isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
+}
+
 function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
@@ -153,6 +165,8 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
+  const adoPermission = readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName);
+  if (adoPermission !== null) return adoPermission;
   if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !String(req.serverName || '').trim();
   if (isTurnLifecycleToolName(lowerToolName)) return isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
@@ -2365,8 +2379,9 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
           }
-          if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
-            if (isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
+          const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk, mcpScope?.name);
+          if (adoPermission === false || isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
+            if (adoPermission === false || isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
               logAndRecordDenial({
                 phase: 'pre_tool_use',
                 kind: 'pre_tool_use',

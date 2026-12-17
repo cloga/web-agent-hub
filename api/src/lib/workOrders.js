@@ -9,6 +9,7 @@ const { summarizeFollowupHook } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
 const { sameOrder } = require('./workOrderContinuation');
+const { gitProvider, workOrderGitProvider } = require('./workOrderGitProvider');
 
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
@@ -55,6 +56,10 @@ function explainVerificationStrategy({
   if (!isSuperMasterWorkOrder) return legacy(null);
   if (isReadOnlyWorkOrder({ taskType }, executionMode)) return legacy('readonly_order');
   if (deliveryContract) return legacy('deterministic_delivery');
+  // ADO uses the JSON receipt, not the GitHub-only worker tool; review is never worker-owned.
+  if (gitProvider(projectRepo).provider === 'ado') {
+    return { verificationStrategy: VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE, verificationFallbackReason: null };
+  }
   if (!parallelVerification) return legacy('parallel_verification_disabled');
   if (!Array.isArray(targetHosts) || targetHosts.length === 0) return legacy('no_target_hosts');
   if (!targetHosts.every((host) => isHostUnifiedPremergeCapable(host))) return legacy('host_legacy');
@@ -463,6 +468,9 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
     return `纯合入交付：仅针对 PR #${contract.prNumber} 的已审 head ${contract.headSha}，遵守既有审校、CI 与批准门禁，不改代码、不绕过保护。合入后以顶层 JSON 代码块返回 state: "pr_merged", prNumber, prUrl, headSha, mergeSha；Hub 将独立读取 GitHub 核验。`;
   }
   if (isUnifiedPremergeOrder(workOrder)) {
+    if (workOrderGitProvider(workOrder).provider === 'ado') {
+      return 'Azure DevOps PR delivery: work in an isolated worktree of the bound repository. Run the repository validation and wait for required branch policy / Azure Pipelines checks for the exact source SHA. Do not complete the PR, enable autocomplete, or run a duplicate Critic. Return one standalone JSON object with state="pr_ready", provider="ado", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns. Use the actual ADO browser PR URL; the Hub routes an independent readonly Critic and normally requires a head-bound Decision Inbox approval before an authorized owner completes the PR in ADO. Do not call the GitHub submit_pr_ready tool.';
+    }
     const prefix = taskType === 'refactor'
       ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
       : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
