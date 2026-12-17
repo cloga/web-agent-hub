@@ -331,6 +331,8 @@ test('warm Turn and fresh Ask callbacks fence retry even before SDK tool events'
     tool: (opts) => opts.tools[0].handler({}),
     permission: (opts) => opts.onPermissionRequest({ kind: 'read' }),
     hook: (opts) => opts.hooks.onPreToolUse({ toolName: 'view' }),
+    postTool: (opts) => opts.hooks.onPostToolUse({ toolCallId: 'fixture-tool' }),
+    postToolFailure: (opts) => opts.hooks.onPostToolUseFailure({ toolCallId: 'fixture-tool' }),
     question: (opts) => opts.onUserInputRequest({ question: 'Continue?' }),
     ask: (opts) => opts.hooks.onPreToolUse({ toolName: 'view' }),
   })) {

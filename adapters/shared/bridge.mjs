@@ -2843,9 +2843,8 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
-    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null,
-    computeConflict, computeFailure,
-    deliveryBinding = { sessionId, turnId },
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
+    authRequired = null, computeConflict, computeFailure, deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -3709,8 +3708,7 @@ export class WebAgentHubBridge {
           failurePhase,
           zeroSideEffect,
           authRequired,
-          computeConflict,
-          computeFailure,
+          computeConflict, computeFailure,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
           deliveryBinding,
