@@ -29,6 +29,7 @@
   const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{8}$/.test(value) ? `fp:${value}` : '';
   const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? `HTTP ${value}` : '';
   const displayTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+  const machineLabel = (host) => host.machine || host.displayName?.trim() || host.hostId;
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
   const LOGIN_UNAVAILABLE = '当前同机暂无可用的登录节点，请检查宿主状态后刷新重试。';
@@ -1155,13 +1156,13 @@
         members.forEach(({ hostId }) => grouped.add(hostId));
         const rep = byId.get(group.representativeHostId) || members[0];
         const machineName = group.machineName || (members.length > 1 ? `机器组 (${members.length} 个 Agent)`
-          : rep.machine || rep.displayName || rep.hostId);
+          : machineLabel(members[0]));
         this.machineCards.push({ ...rep, machineGroupId: group.machineGroupId, members, group,
           machineName, online: members.some((member) => member.online) });
       }
       for (const host of byId.values()) {
         if (!grouped.has(host.hostId)) this.machineCards.push({ ...host, machineGroupId: null, members: [host],
-          machineName: host.machine || host.displayName || host.hostId });
+          machineName: machineLabel(host) });
       }
       const profiles = new Set(this.machineCards.flatMap((host) => (host.group?.profiles || host.githubAuth?.profiles || [])
         .map((profile) => profile.profileId).filter(validProfile)));

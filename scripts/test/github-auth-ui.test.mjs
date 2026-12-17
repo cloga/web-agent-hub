@@ -264,7 +264,7 @@ test('machine title survives representative rotation and agents share token pill
       assert.equal(await account.getByText('HTTP 503', { exact: true }).count(), 0);
       const timeline = copilot.locator('details');
       assert.equal(await timeline.locator('ol').isVisible(), false);
-      const screenshots = process.env.GITHUB_AUTH_SCREENSHOT_DIR;
+      const screenshots = process.env.GITHUB_SCREENSHOT_DIR;
       if (screenshots) await card.screenshot({ path: path.join(screenshots, `auth-${width}-collapsed.png`) });
       await timeline.locator('summary').click();
       await timeline.getByText(/探测异常 · 请求超时 · HTTP 503/).waitFor();
@@ -710,7 +710,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await dev.getByRole('button', { name: '退出登录', exact: true }).click();
       await dialog.getByText('操作成功', { exact: true }).waitFor();
       await dialog.getByRole('button', { name: '关闭' }).click();
-      await dev.getByText('未登录', { exact: true }).waitFor();
+      await dev.locator('.azure-profile > .auth-profile-info').getByText('未登录', { exact: true }).waitFor();
       await home.getByText(SIGNED_IN, { exact: true }).waitFor();
       assert.deepEqual(f.calls.filter((call) => call.path.endsWith('/action')).map((call) => call.body),
         [{ profileId: PROFILE_ID, action: 'refresh' }, { profileId: PROFILE_ID, action: 'logout' }]);
@@ -864,7 +864,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             };
           }, theme);
           assert.deepEqual(metrics, { overflow: false, centered: true, cards: true, layered: true, buttons: true, lowContrast: [],
-            badges: [['未配置', '在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
+            badges: [['未配置', '未登录', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
           if (process.env.GITHUB_SCREENSHOT_DIR) {
             await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `github-settings-${theme}-${width}.png`) });
@@ -1456,7 +1456,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await page.locator('#tab-btn-agents').click();
         const panel = page.locator('#github-auth-panel');
         const hostCard = panel.locator('.azure-host').first();
-        await hostCard.getByText('GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
+        await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
         await hostCard.getByText('需升级 gh', { exact: true }).waitFor();
         await hostCard.getByText(/winget upgrade --id GitHub\.cli -e/).waitFor();
         await hostCard.getByRole('button', { name: '刷新', exact: true }).click();
@@ -1522,9 +1522,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await page.locator('#tab-btn-agents').click();
       const panel = page.locator('#github-auth-panel');
       const hostCard = panel.locator('.azure-host').first();
-      await hostCard.getByText('GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
+      await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
       await hostCard.getByText(/宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失/).waitFor();
-      await hostCard.getByText('探测超时', { exact: true }).waitFor();
+      await hostCard.getByRole('list', { name: 'Agent' }).getByText('探测超时', { exact: true }).waitFor();
       assert.equal(await hostCard.getByText('GitHub CLI 不可用').count(), 0);
 
       // Trigger a failed login so the failure notice appears
