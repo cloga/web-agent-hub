@@ -456,10 +456,16 @@ test('Azure ledger rebuilds corrupt checkpoints from canonical rows on a cold in
   }
 });
 
-test('Azure rebuilds a v1 ledger checkpoint and hydrates v1 Blob summaries before classification', async () => {
+test('Azure rebuilds an older ledger checkpoint and hydrates older Blob summaries before projection', async () => {
   const { store, open, blobs } = createMockAzureStore();
   const gates = [{
     workOrderId: 'hold', status: 'blocked', blockedAsWork: { state: 'awaiting_human_decision' },
+    verificationHistory: [{ verdict: 'rejected', blockingFindings: [{ severity: 'P1', message: 'web/app.js:17 breaks PR #42.' }] }],
+    verificationPrecheck: { prReady: {
+      prNumber: 42, prUrl: 'https://github.com/example-owner/work/pull/42', headSha: 'b'.repeat(40),
+      checkRuns: [{ name: 'Web', status: 'completed', conclusion: 'failure' }],
+    } },
+    configSnapshot: { detectedHighRiskActions: ['Update production permissions'] },
   }, {
     workOrderId: 'external', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true,
     mergeState: { status: 'merged', reconciliation: { externalGeneration: '1:0' } },
@@ -467,27 +473,32 @@ test('Azure rebuilds a v1 ledger checkpoint and hydrates v1 Blob summaries befor
   for (const order of gates) {
     const blobKey = `old-orders/${order.workOrderId}.json`;
     const full = { ...order, roomId: 'legacy' };
-    const { blockedAsWork, mergeState, ...summary } = full;
+    const { blockedAsWork, mergeState, verificationHistory, verificationPrecheck, configSnapshot, ...summary } = full;
     await store.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(JSON.stringify(full)));
     await store.sessionsTable.createEntity({
       partitionKey: 'wo_legacy', rowKey: order.workOrderId, payloadBlobKey: blobKey,
-      listSummaryJson: JSON.stringify({ ...summary, inboxPrIdentityVersion: 1,
+      listSummaryJson: JSON.stringify({ ...summary, inboxPrIdentityVersion: 2,
         ...(mergeState ? { mergeState: { status: mergeState.status } } : {}) }),
     });
   }
   const source = await store.getWorkOrderLedgerSources(['legacy']);
   const [[generation]] = source.revision;
-  await store.blobContainer.getBlockBlobClient(`ledger-checkpoints/v1/legacy/${generation}.json.gz`)
+  await store.blobContainer.getBlockBlobClient(`ledger-checkpoints/v2/legacy/${generation}.json.gz`)
     .uploadData(gzipSync(JSON.stringify({ generation, revision: 0, fingerprint: '0',
       records: gates.map(({ workOrderId, status }) => [workOrderId, [0, { workOrderId, status, roomId: 'legacy' }]]),
     })));
   const load = async () => (await (await open().getWorkOrderLedgerSources(['legacy'])).load())[0];
   const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+  const { ledgerEvidenceFor } = require('../src/lib/workOrderLedgerEvidence');
   for (const rows of [await load(), await load()]) {
     assert.equal(rows.length, 2);
     assert.deepEqual(rows.map(classifyWorkOrder), ['needs_decision', 'needs_decision']);
+    const held = rows.find((row) => row.workOrderId === 'hold');
+    assert.deepEqual(ledgerEvidenceFor(held), ledgerEvidenceFor(gates[0]), 'old Blob and cold checkpoint preserve the same projection as a full MemoryStore record');
+    assert.equal(ledgerEvidenceFor(held).deliverySummary.checksFailed, 1);
+    assert.equal(ledgerEvidenceFor(held).latestReview.blockingFindings[0].severity, 'P1');
   }
-  assert.ok([...blobs.keys()].some((key) => key.startsWith('ledger-checkpoints/v2/')));
+  assert.ok([...blobs.keys()].some((key) => key.startsWith('ledger-checkpoints/v3/')));
 });
 
 test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {

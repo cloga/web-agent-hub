@@ -9,6 +9,7 @@ const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
+const { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 
 function hasPendingLeaseFence(record) {
   return Number(record?.dispatchLeaseUntil || 0) > 0 || Number(record?.dispatchLeaseSeq || 0) > 0;
@@ -722,7 +723,7 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
-const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 2;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = LEDGER_EVIDENCE_VERSION;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
@@ -835,6 +836,10 @@ function buildWorkOrderListSummary(record) {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
     inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
+    ledgerEvidence: ledgerEvidenceFor(record),
+    ...(record.dependencyState ? { dependencyState: {
+      status: record.dependencyState.status, reason: ledgerExcerpt(record.dependencyState.reason),
+    } } : {}),
     ...compactPrIdentity(record),
     ...(record.verificationPrecheck?.prReady ? { verificationPrecheck: {
       prReady: compactPrIdentity(record.verificationPrecheck.prReady),
@@ -925,6 +930,8 @@ function buildWorkOrderListSummary(record) {
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
       headSha: record.mergeState.headSha, deliveryKey: record.mergeState.deliveryKey,
+      reviewerVerified: record.mergeState.reviewerVerified,
+      reviewedHeadSha: record.mergeState.reviewedHeadSha,
       ...compactPrIdentity(record.mergeState),
       mergedAt: record.mergeState.mergedAt,
       ...(record.mergeState.reconciliation?.externalGeneration

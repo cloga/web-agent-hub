@@ -62,6 +62,7 @@ const {
   validateSuperMasterPolicyInput,
 } = require('../lib/superMaster');
 const { VERIFIER_ROLE, normalizeFullSha, isUnifiedPremergeOrder, dispatchHostPrMerge } = require('../lib/superMasterVerifier');
+const { ledgerEvidenceFor, redactLedgerText, ledgerExcerpt } = require('../lib/workOrderLedgerEvidence');
 const { isWithinSuperMasterToolBudget } = require('../lib/superMasterToolBudget');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
@@ -410,6 +411,11 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     || (wo.verificationStatus === 'verifying' ? validIso(wo.verificationStartedAt) : '')
     || runningNodeStart
     || (wo.status === 'running' && wo.verificationStatus !== 'pending_delivery' ? validIso(wo.startedAt) : '');
+  const { deliverySummary, latestReview, detectedHighRiskActions } = ledgerEvidenceFor(wo);
+  const approvalStartsMerge = wo.pendingHumanApproval === true && isUnifiedPremergeOrder(wo)
+    && wo.mergeState?.status === 'awaiting_l3_approval' && wo.mergeState?.reviewerVerified === true
+    && deliverySummary?.prNumber === wo.mergeState.prNumber
+    && Boolean(normalizeFullSha(wo.headSha)) && normalizeFullSha(wo.mergeState.reviewedHeadSha) === normalizeFullSha(wo.headSha);
   return {
     workOrderId: wo.workOrderId,
     ownerKind,
@@ -437,9 +443,9 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     ...(Number.isFinite(Number(wo.verificationAttempts)) ? { verificationAttempts: Number(wo.verificationAttempts) } : {}),
     ...(wo.verifiedAt ? { verifiedAt: wo.verifiedAt } : {}),
     attemptCount: Math.max(0, Number(wo.attemptCount) || 0, ...Object.values(nodes).map((node) => Number(node && node.attempt) || 0)),
-    summary: String(wo.resultPreview || wo.summary || primaryTarget.summary
-      || firstNode.latestAppendPreview || firstNode.resultPreview || firstNode.error || ''),
-    error: String(wo.error || firstNode.error || ''),
+    summary: redactLedgerText(wo.resultPreview || wo.summary || primaryTarget.summary
+      || firstNode.latestAppendPreview || firstNode.resultPreview || firstNode.error),
+    error: redactLedgerText(wo.error || firstNode.error),
     createdAt: wo.createdAt || '',
     updatedAt: wo.updatedAt || wo.createdAt || '',
     ...(validIso(wo.startedAt) ? { startedAt: wo.startedAt } : {}),
@@ -455,9 +461,18 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     approvedHeadSha: wo.approvedHeadSha || '', headSha: wo.headSha || '',
     pendingHumanApproval: wo.pendingHumanApproval === true,
     humanDecisionVersion: wo.humanDecisionVersion || 0,
-    escalationMeta: wo.escalationMeta || null,
-    verificationEvidence: wo.verificationEvidence || '',
-    verificationHistory: wo.verificationHistory || [],
+    escalationMeta: wo.escalationMeta ? {
+      ...wo.escalationMeta, whyNotSelfHealable: ledgerExcerpt(wo.escalationMeta.whyNotSelfHealable, 600),
+    } : null,
+    deliverySummary, latestReview, detectedHighRiskActions, approvalStartsMerge,
+    dependencyState: wo.dependencyState ? {
+      status: wo.dependencyState.status, reason: ledgerExcerpt(wo.dependencyState.reason),
+    } : null,
+    verificationEvidence: redactLedgerText(wo.verificationEvidence),
+    verificationHistory: (Array.isArray(wo.verificationHistory) ? wo.verificationHistory : []).filter(Boolean).map((entry) => ({
+      verdict: entry.verdict, status: entry.status, at: entry.at, createdAt: entry.createdAt, attempt: entry.attempt,
+      verificationRunId: entry.verificationRunId, reason: redactLedgerText(entry.reason), evidence: redactLedgerText(entry.evidence),
+    })),
     verificationRunId: wo.verificationRunId || '',
     verificationReworkPending: wo.verificationReworkPending === true,
     acceptanceCriteria: wo.acceptanceCriteria || [],
@@ -484,7 +499,7 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     [...nodeMap].map(([id, node]) => [id, canMemberAccessAgentNode(member, id, node)]).sort(),
     owners.map(({ sessionId, isSuperMaster, title, projectRepo }) => [sessionId, isSuperMaster, title, projectRepo]),
   ];
-  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket, 'active-v3'])).digest('hex');
+  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket, 'active-v4'])).digest('hex');
   const slice = (snapshot) => ({ ...snapshot, orders: snapshot.orders.slice(offset, offset + limit) });
 
   for (let attempt = 0; attempt < 4; attempt++) {
