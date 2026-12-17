@@ -13,11 +13,10 @@ const {
   sha256Hex,
   toPublicMember,
 } = require('../lib/auth');
-const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
+const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
 const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
-const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
@@ -30,9 +29,10 @@ const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostH
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
-const { getProductionRelease } = require('../lib/postDeployCanary');
-const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
-const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
+const { normalizeBundleSha } = require('../lib/adapterReleaseDigest');
+const { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAvailable,
+  dispatchHostUpdate } = require('../lib/hostUpdates');
+const { validAgentOperations } = require('../lib/agentOperations');
 const prGovernance = require('../lib/prGovernancePatrol');
 const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
 
@@ -94,11 +94,6 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
   });
 }
 
-const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.118',
-  'copilot-cli': '0.2.125',
-});
-
 function parseSemverTuple(raw) {
   const m = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
   if (!m) return null;
@@ -113,23 +108,6 @@ function compareSemver(a, b) {
     if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
   }
   return 0;
-}
-
-function recommendedAdapterRelease(adapterType) {
-  if (!Object.hasOwn(RECOMMENDED_ADAPTER_VERSIONS, adapterType)) return { version: '', sha: '' };
-  const stamp = getProductionRelease();
-  return {
-    version: stamp?.versions[adapterType] || RECOMMENDED_ADAPTER_VERSIONS[adapterType],
-    sha: normalizeBundleSha(stamp?.adapterDigests?.[adapterType]),
-  };
-}
-
-function isHostUpdateAvailable(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
-  if (!release.version || !hb?.lastSeenAt) return false;
-  const current = String(hb.version || '').trim();
-  const digest = hostBundleSha(hb);
-  return !current || compareReleaseSemver(current, release.version) < 0
-    || Boolean(release.sha && digest && !bundleShaMatches(release.sha, digest));
 }
 
 function resolveBoundedAskCapability(adapterType, hb) {
@@ -583,6 +561,11 @@ async function handleHostHeartbeat(request) {
   const capabilities = sanitizeHostCapabilities(body.capabilities);
   const adapterType = body.adapterType || node?.adapterType || 'dsh';
   const authStatus = normalizeCopilotAuthStatus(body.copilotAuthStatus ?? body.controlPlane?.copilotAuthStatus);
+  const controlPlane = normalizeControlPlaneTelemetry(body.controlPlane);
+  const updatePolicy = {};
+  for (const key of ['autoUpdateCapable', 'canDispatchSelfHeal']) {
+    if (typeof body.controlPlane?.[key] === 'boolean') updatePolicy[key] = body.controlPlane[key];
+  }
   let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
@@ -591,6 +574,7 @@ async function handleHostHeartbeat(request) {
     ...(authStatus ? { copilotAuthStatus: authStatus } : {}),
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
+    activeTurnsReported: Number.isSafeInteger(body.activeTurnsCount) && body.activeTurnsCount >= 0,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     turnActivity,
@@ -611,7 +595,9 @@ async function handleHostHeartbeat(request) {
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
+    ...(Object.hasOwn(body, 'controlPlane') ? {
+      controlPlane: Object.keys(updatePolicy).length ? { ...controlPlane, ...updatePolicy } : controlPlane,
+    } : {}),
   }, {
     authObservedAtMs: requestStartedAtMs,
     onCommitted: (prior) => { previous = prior; },
@@ -911,13 +897,6 @@ async function handleAdminUpdateAgent(request) {
   };
 }
 
-function validAgentOperations(body) {
-  return ['roles', 'mutedDefects'].every((key) => !Object.hasOwn(body, key)
-    || (Array.isArray(body[key]) && body[key].length <= 16 && body[key].every((value) => (
-      typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)
-    ))));
-}
-
 async function handleAdminRotateAgentToken(request) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
@@ -1025,8 +1004,8 @@ async function handleTriggerHostUpdate(request) {
   const hostId = sanitizeId(request.params && request.params.hostId);
   if (!hostId) return { status: 400, jsonBody: { error: 'Missing hostId' } };
 
-  const env = buildEnvelope('host.update', { requestedBy: member.memberId, force: true }, { hostId });
-  const dispatch = await sendToGroup({ group: hostGroup(hostId), message: env }).catch(() => ({ sent: false }));
+  const dispatch = await dispatchHostUpdate({ hostId, requestedBy: member.memberId, force: true })
+    .catch(() => ({ sent: false }));
   return {
     status: 202,
     headers: { 'Cache-Control': 'no-store' },

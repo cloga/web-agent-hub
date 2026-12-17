@@ -91,7 +91,7 @@ function requiredMatch(source, pattern, location) {
 
 export function verifyAdapterVersions(repoRoot = ROOT) {
   const read = (file) => fs.readFileSync(path.join(repoRoot, file), 'utf8');
-  const hostsFile = 'api/src/functions/hosts.js';
+  const hostsFile = 'api/src/lib/hostUpdates.js';
   const recommended = /RECOMMENDED_ADAPTER_VERSIONS\s*=\s*Object\.freeze\(\s*\{([\s\S]*?)\}\s*\)/.exec(read(hostsFile))?.[1];
   if (!recommended) throw new Error(`${hostsFile}: cannot read RECOMMENDED_ADAPTER_VERSIONS`);
   const workerFile = ENTRY_POINTS[0];

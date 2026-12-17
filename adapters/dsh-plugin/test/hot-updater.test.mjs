@@ -661,7 +661,7 @@ test('Adapter versions stay synced across package.json, runtime exports, and REC
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..', '..');
   const dshPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'adapters', 'dsh-plugin', 'package.json'), 'utf8'));
   const copilotPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'adapters', 'copilot-worker', 'package.json'), 'utf8'));
-  const hostsSrc = fs.readFileSync(path.join(repoRoot, 'api', 'src', 'functions', 'hosts.js'), 'utf8');
+  const updatesSrc = fs.readFileSync(path.join(repoRoot, 'api', 'src', 'lib', 'hostUpdates.js'), 'utf8');
 
   const dshIndex = await import('../src/index.mjs');
   const dshRuntime = await import('../src/runtime.mjs');
@@ -674,8 +674,8 @@ test('Adapter versions stay synced across package.json, runtime exports, and REC
   assert.equal(defaultBridge.version, dshPkg.version, 'WebAgentHubBridge default version must match dsh-plugin package.json');
   assert.equal(COPILOT_WORKER_VERSION, copilotPkg.version, 'COPILOT_WORKER_VERSION must match copilot-worker package.json');
 
-  const recMatch = hostsSrc.match(/RECOMMENDED_ADAPTER_VERSIONS\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/);
-  assert.ok(recMatch, 'hosts.js must declare RECOMMENDED_ADAPTER_VERSIONS');
+  const recMatch = updatesSrc.match(/RECOMMENDED_ADAPTER_VERSIONS\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/);
+  assert.ok(recMatch, 'hostUpdates.js must declare RECOMMENDED_ADAPTER_VERSIONS');
   assert.match(recMatch[1], new RegExp(`dsh:\\s*'${dshPkg.version.replace(/\./g, '\\.')}'`));
   assert.match(recMatch[1], new RegExp(`'copilot-cli':\\s*'${copilotPkg.version.replace(/\./g, '\\.')}'`));
 });

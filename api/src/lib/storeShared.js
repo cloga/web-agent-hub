@@ -1010,11 +1010,6 @@ function sanitizeHiddenWorkspaces(raw) {
   return out;
 }
 
-function sanitizeAgentLabels(raw) {
-  return Array.isArray(raw) ? [...new Set(raw.filter((value) => typeof value === 'string'
-    && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)))].slice(0, 16) : [];
-}
-
 function normalizeReplyToMeta(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const messageId = sanitizeId(raw.messageId);
@@ -1234,7 +1229,7 @@ module.exports = {
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
   fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
-  sanitizeHiddenWorkspaces, sanitizeAgentLabels, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
+  sanitizeHiddenWorkspaces, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
   ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepMemoryPage, sweepTableRows, observeCommittedOperations,
