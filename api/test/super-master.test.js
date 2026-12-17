@@ -1141,7 +1141,7 @@ test('directory and ask preflight share SDK and scoped-tool capability evidence'
   }
 });
 
-test('active lead triage directory exposes only ACL-visible routing metadata and the bound order', async (t) => {
+test('active lead triage directory exposes only budgeted ACL-visible routing and the bound order', async (t) => {
   const { store, session } = await createAskFixture(t, ['worker', 'candidate', 'offline']);
   const memberId = 'family';
   process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId, role: 'family', allowedHosts: ['worker', 'candidate', 'offline'] }]);
@@ -1194,6 +1194,19 @@ test('active lead triage directory exposes only ACL-visible routing metadata and
   assert.equal(unscopedRepo.status, 200);
   const projectless = unscopedRepo.jsonBody.agents.find((host) => host.hostId === 'candidate');
   assert.deepEqual(projectless.workspaces.map((ws) => Object.keys(ws)), [['git'], ['git']]);
+  await change({ configSnapshot: { projectRepo: { repo: 'example/project' } } });
+  for (const hostId of ['candidate', ...Array.from({ length: 4 }, (_, i) => `candidate-${i}`)]) {
+    await store.saveAgentNode({ agentId: hostId, allowedMembers: [memberId] });
+    await store.upsertHost({
+      hostId, controlPlane: { toolchains: { gh: 'auth:example' }, probes: { spawnPipe: { ok: true } } },
+      workspaceTree: Array.from({ length: 20 }, (_, i) =>
+        route(`work-${String(i).padStart(2, '0')}-${'x'.repeat(35)}`, 'example/project')),
+    });
+  }
+  const crowded = await handleSuperMasterDirectory(req);
+  assert.equal(crowded.status, 413, `scoped tool response was ${toolBytes(crowded.jsonBody)} bytes`);
+  assert.equal(crowded.jsonBody.code, 'DIRECTORY_TOO_LARGE');
+
   await change({ createdBy: { memberId: 'someone-else' } });
   assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
   await change({ createdBy: { memberId }, triageWakeSessionId: 'replacement_run' });

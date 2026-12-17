@@ -519,6 +519,8 @@ directory tries minimal host cards first. Compact cards preserve host identity,
 turn/queue counts, machine group and workspace Git/PR routing. Legacy `view=ledger` / `compact=1`
 intentionally omit discovery. The API returns `413 DIRECTORY_BUDGET_EXCEEDED`
 only if minimum routing metadata for all visible hosts cannot fit.
+The lead-triage directory enforces the same strict 16,000-byte tool limit,
+including the adapter wrapper.
 
 Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
 is a non-negative integer or `null` for missing, invalid or offline readings.

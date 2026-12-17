@@ -1428,7 +1428,7 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
     roomId: triageOrder.roomId, workOrderId: triageOrder.workOrderId, projectRepo: repo || null,
     status: triageOrder.status, verificationStatus: triageOrder.verificationStatus,
   }] };
-  if (Buffer.byteLength(JSON.stringify(jsonBody)) > 16 * 1024) {
+  if (!isWithinSuperMasterToolBudget(jsonBody)) {
     return { status: 413, jsonBody: { code: 'DIRECTORY_TOO_LARGE', error: 'Scoped routing metadata exceeds the directory tool budget.' } };
   }
   return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody };

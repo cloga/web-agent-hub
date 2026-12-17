@@ -89,8 +89,8 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.118',
-  'copilot-cli': '0.2.125',
+  dsh: '0.2.117',
+  'copilot-cli': '0.2.124',
 });
 
 function parseSemverTuple(raw) {
