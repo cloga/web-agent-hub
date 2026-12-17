@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('./anomalyInbox');
 const {
   DUE_SWEEP_PAGE_SIZE,
@@ -1350,7 +1351,9 @@ function createRoomBatchReconciler({
         discoveryAfterOrderId: discovery.nextDiscoveryAfterOrderId,
         stateCounts: discovery.stateCounts,
       };
-      if (discoveryState.discoveryAfterOrderId !== (room.dueSweep?.discoveryAfterOrderId || '')) {
+      // A scan can discover retries and wrap back to the same cursor before order processing stalls.
+      if (discoveryState.discoveryAfterOrderId !== (room.dueSweep?.discoveryAfterOrderId || '')
+        || !isDeepStrictEqual(discoveryState.trackedDueIds, room.dueSweep?.trackedDueIds || [])) {
         await saveDueState(discoveryState);
       }
 

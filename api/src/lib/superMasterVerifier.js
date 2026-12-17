@@ -56,6 +56,8 @@ const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MERGE_LEASE_MS = 120 * 1000;
 const MAX_AUTO_SYNCS = 1;
 const MAX_BASE_RETRIES = 2;
+const GITHUB_VERIFICATION_READ_MS = 8_500;
+const MIN_BASE_RETRY_READ_MS = 1_000;
 const SYNC_CI_WINDOW_MS = 30 * 60_000;
 const MAX_MERGE_HOSTS = 3;
 // These shared-adapter results are emitted only before invoking `gh pr merge`.
@@ -1028,13 +1030,21 @@ async function inspectVerifierExit(store, order) {
   return { child, ended };
 }
 
+function baseRetryReadBudgetMs() {
+  // Reserve the other half of the sweep for persisting the result and dispatching any claimed review.
+  return Math.min(GITHUB_VERIFICATION_READ_MS, Math.floor(roomSweepRemainingMs() / 2));
+}
+
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
   triggerRework, isAncestor, preparationGuard }) {
   if (isExternallyMergedDelivery(workOrder)) return { workOrder };
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   if (workOrder.verificationBaseRetry?.notBefore > Date.now()) return { workOrder };
-  if (hasPendingVerificationBaseRetry(workOrder) && !isVerificationBaseRetryDue(workOrder)) return { workOrder };
+  const baseRetry = hasPendingVerificationBaseRetry(workOrder);
+  if (baseRetry && (!isVerificationBaseRetryDue(workOrder) || baseRetryReadBudgetMs() < MIN_BASE_RETRY_READ_MS)) {
+    return { workOrder };
+  }
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   // Host load is shared across members. Only counts are used outside the ledger read.
   const sessions = store.listSessionsForMember(member.memberId, true);
@@ -1046,11 +1056,12 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
-  // Leave time in a sweep to persist an unavailable read instead of repeating it without a receipt.
-  const retryReadSignal = hasPendingVerificationBaseRetry(workOrder) && roomSweepSignal()
-    ? AbortSignal.timeout(Math.min(8_500, Math.floor(roomSweepRemainingMs() / 2))) : null;
+  const readBudgetMs = baseRetryReadBudgetMs();
+  // Preflight can use up the sweep budget; don't start or charge a truncated read.
+  if (baseRetry && readBudgetMs < MIN_BASE_RETRY_READ_MS) return { workOrder };
+  const retryReadSignal = baseRetry && roomSweepSignal() ? AbortSignal.timeout(readBudgetMs) : null;
   const issueReader = (repo) => createGitHubIssueReader(repo, {
-    signal: roomSweepSignal(retryReadSignal || AbortSignal.timeout(8_500)),
+    signal: roomSweepSignal(retryReadSignal || AbortSignal.timeout(GITHUB_VERIFICATION_READ_MS)),
   });
   const githubVerification = candidate ? await issueReader(candidate.repo).verifyPremerge(candidate) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution

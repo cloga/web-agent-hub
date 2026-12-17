@@ -154,6 +154,58 @@ test('priority discovery reaches a tail base retry when regular reconciliation r
   assert.deepEqual(triggered, ['z']);
 });
 
+test('a complete priority scan checkpoints new retry IDs before reconciliation can stall', async (t) => {
+  const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+  const store = new MemoryStore();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { sessionId } = await store.createSession({
+    sessionId: 'sm', memberId: 'owner', hostId: 'host', isSuperMaster: true,
+  });
+  const notBefore = now + 1_000;
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'a_slow', status: 'completed', verificationStatus: 'pending_verification',
+    ownerKind: 'super_master', verificationBaseRetry: { notBefore: now },
+  });
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'z_retry', status: 'completed', verificationStatus: 'pending_verification',
+    ownerKind: 'super_master', verificationBaseRetry: { notBefore, forceFull: true },
+  });
+  const triggered = [];
+  const onVerify = (_store, _roomId, order) => triggered.push(order.workOrderId);
+  const reconciler = makeReconciler(store, {
+    onVerify: async (_store, _roomId, order) => {
+      assert.equal(order.workOrderId, 'a_slow');
+      const signal = roomSweepSignal();
+      signal.throwIfAborted();
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  });
+  let cursor = null;
+  for (let i = 0; i < 2; i += 1) {
+    const pending = reconciler.reconcileAllExpiredRoomBatches(store, Date.now(), { cursor, deadlineAtMs: Date.now() + 200 });
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(200);
+    const result = await pending;
+    assert.equal(result.interrupted, true);
+    cursor = result.cursor;
+  }
+  assert.deepEqual(triggered, []);
+  assert.ok(cursor.slowRooms[0].retryAtMs > notBefore);
+
+  const cold = cloneStoreForColdRestart(store);
+  t.mock.timers.setTime(notBefore);
+  const result = await makeReconciler(cold, { onVerify }).reconcileAllExpiredRoomBatches(cold, notBefore, {
+    cursor: { slowRooms: cursor.slowRooms },
+  });
+  assert.deepEqual(triggered, ['a_slow', 'z_retry']);
+  const { dueSweep } = await cold.getSession(sessionId);
+  assert.equal(dueSweep.discoveryAfterOrderId, '');
+  assert.deepEqual(dueSweep.trackedDueIds, ['a_slow', 'z_retry']);
+  assert.equal(result.interrupted, false);
+  assert.deepEqual(result.cursor.slowRooms, cursor.slowRooms);
+});
+
 test('follow-up failure does not prevent a same-room base retry or turn into room backoff', async (t) => {
   const store = new MemoryStore();
   const now = Date.now();
