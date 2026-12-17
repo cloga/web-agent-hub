@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const source = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const inboxSource = fs.readFileSync(new URL('../../web/decision-inbox.js', import.meta.url), 'utf8');
 
 function load(context, ...names) {
   for (const name of names) {
@@ -139,24 +140,30 @@ const page = (workOrders, extra = {}) => ({
 
 test('decision retry opens its Super Master, preserves existing drafts and never auto-sends', async () => {
   const calls = [];
-  const c = vm.createContext({
-    state: { activeSessionId: 'other', sessions: [
-      { sessionId: 'sm', isSuperMaster: true }, { sessionId: 'other' },
-    ] },
-    els: { promptInput: { value: 'Unsent human draft', focus() { calls.push('focus'); } } },
-    selectSession: async (id) => { calls.push(id); c.state.activeSessionId = id; c.els.promptInput.value = 'Existing SM draft'; },
+  const state = { activeSessionId: 'other', sessions: [
+    { sessionId: 'sm', isSuperMaster: true }, { sessionId: 'other', isSuperMaster: true },
+  ] };
+  const promptInput = { value: 'Unsent human draft', focus() { calls.push('focus'); } };
+  const { DecisionInbox } = vm.runInNewContext(`${inboxSource}\n({ DecisionInbox })`);
+  const { chatRetry } = DecisionInbox.createChatActions({
+    api: () => assert.fail('Chat retry must not send a turn'),
+    getSessions: () => state.sessions,
+    getActiveSession: () => state.sessions.find((session) => session.sessionId === state.activeSessionId),
+    getCurrentSuperMasterSession: () => null,
+    isWritableSuperMasterSession: (session) => Boolean(session?.isSuperMaster),
+    selectSession: async (id) => { calls.push(id); state.activeSessionId = id; promptInput.value = 'Existing SM draft'; },
+    promptInput,
     saveDraft: (id, value) => calls.push([id, value]),
     autoResizePrompt: () => calls.push('resize'),
     syncComposerActionButtons: () => calls.push('buttons'),
-    closeSuperMasterLedgerModal: () => calls.push('close'),
+    closeLedger: ({ restoreFocus }) => calls.push(['close', restoreFocus]),
   });
-  load(c, 'prepareSuperMasterDecisionRetry');
-  await c.prepareSuperMasterDecisionRetry({ dispatchedBySuperMasterSessionId: 'sm' }, 'Safe continuation instruction');
-  assert.equal(c.state.activeSessionId, 'sm');
-  assert.equal(c.els.promptInput.value, 'Existing SM draft\n\nSafe continuation instruction');
-  assert.ok(calls.includes('close') && calls.includes('focus'));
-  c.state.sessions = [];
-  await assert.rejects(() => c.prepareSuperMasterDecisionRetry({}, 'retry'), /Super Master/);
+  await chatRetry({ dispatchedBySuperMasterSessionId: 'sm' }, 'Safe continuation instruction');
+  assert.equal(state.activeSessionId, 'sm');
+  assert.equal(promptInput.value, 'Existing SM draft\n\nSafe continuation instruction');
+  assert.deepEqual(calls, [['close', false], 'sm', ['sm', promptInput.value], 'resize', 'buttons', 'focus']);
+  state.sessions = [];
+  await assert.rejects(() => chatRetry({}, 'retry'), /Super Master/);
 });
 
 test('work-order links open the focused ledger outside rooms and preserve room navigation', () => {
@@ -553,16 +560,26 @@ test('ledger failures remain visible until retry succeeds, with one request shar
   assert.equal(c.smPanelState.activeWorkOrders[0].verificationStatus, 'verified');
 });
 
+function loadLedgerRenderer(context, DecisionInbox) {
+  DecisionInbox.createChatActions = () => ({});
+  Object.assign(context, {
+    window: { DecisionInbox },
+    serverQueue: {}, QueueManager: {},
+    getActiveSession: undefined, getCurrentSuperMasterSession: undefined, isWritableSuperMasterSession: undefined,
+    selectSession: undefined, closeSuperMasterLedgerModal: undefined, saveDraft: undefined, autoResizePrompt: undefined,
+    syncComposerActionButtons: undefined, formatSyncNetworkError: undefined,
+  });
+  load(context, 'getGlobalLedgerWorkOrders', 'renderSuperMasterLedgerList');
+}
+
 test('post-cleanup refresh waits for a pre-POST load and then requests a fresh ledger', async () => {
   const { context: c } = fixture();
   let refresh, release;
   c.els.smLedgerList = {};
-  c.prepareSuperMasterDecisionRetry = () => {};
-  c.window = { DecisionInbox: class {
+  loadLedgerRenderer(c, class {
     constructor(options) { refresh = options.refresh; }
     render() {}
-  } };
-  load(c, 'getGlobalLedgerWorkOrders', 'renderSuperMasterLedgerList');
+  });
   const offsets = [];
   c.api = async (route) => {
     offsets.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
@@ -585,12 +602,11 @@ test('events during post-cleanup reconciliation cause one follow-up refresh afte
   const timers = [], requests = [];
   c.setTimeout = (callback) => { timers.push(callback); return timers.length; };
   c.els.smLedgerList = {};
-  c.prepareSuperMasterDecisionRetry = () => {};
-  c.window = { DecisionInbox: class {
+  loadLedgerRenderer(c, class {
     constructor(options) { refresh = options.refresh; settle = options.onBulkSettled; this.bulkPending = true; }
     render() {}
-  } };
-  load(c, 'getGlobalLedgerWorkOrders', 'renderSuperMasterLedgerList', 'scheduleSuperMasterLedgerRefresh');
+  });
+  load(c, 'scheduleSuperMasterLedgerRefresh');
   c.api = async (route) => {
     requests.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
     if (requests.length === 1) return new Promise((resolve) => { release = resolve; });

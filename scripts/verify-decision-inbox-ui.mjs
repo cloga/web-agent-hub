@@ -27,13 +27,14 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
       { ...base, workOrderId: 'digest', status: 'completed', verificationStatus: 'verified', verifiedAt: base.updatedAt, bucket: 'completed_digest' },
       { ...base, workOrderId: 'stale', status: 'failed', bucket: 'completed_digest', staleEligible: true },
     ];
-    let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
+    let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], rechecks = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
     let bulkRefreshes = 0;
     const config = {
       tabs, list, refresh: async (options) => { if (options?.afterBulk) bulkRefreshes++; },
       getMemberId: () => 'owner',
       navigate: async () => { navigated++; }, stop: async () => { stopped++; },
       chatRetry: async (order, prompt) => { retryPrompts.push({ order, prompt }); },
+      recheck: async (order, prompt) => { rechecks.push({ order, prompt }); },
       confirm: () => { confirmations++; return allowBulk; },
       onUpdate: (order) => {
         orders = orders.map((item) => item.workOrderId === order.workOrderId ? { ...item, ...order } : item);
@@ -96,8 +97,8 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     check(links.querySelector('a').href.includes('/commit/'), 'delivery HEAD anchor');
     for (const node of [links, source, decisionDetails]) { node.open = false; node.dispatchEvent(new Event('toggle')); }
     await inbox.prepareRetry(orders[0], true);
-    check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
-      && retryPrompts[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck prepares safe chat context without auto-sending');
+    check(rechecks.length === 1 && retryPrompts.length === 0 && rechecks[0].prompt.includes('continuationOf: sm/decision')
+      && rechecks[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck submits safe chat context without recording a decision');
     check(!list.querySelector('[data-bulk-resolve]'), 'stale cleanup is separate from the decision tab');
     document.getElementById('inbox-tab-completed_digest').click();
     check(list.querySelector('[data-bulk-resolve="stale"]'), 'eligible history exposes cleanup in the digest');

@@ -3,6 +3,133 @@ import test from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
+test('Decision Inbox recheck and chat retry only use a writable Super Master', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const [scenario, width] of [['send', 1280], ['queue', 375], ['fail', 375], ['unavailable', 375], ['chat', 375]]) {
+    await t.test(scenario, async (caseTest) => {
+      const context = await browser.newContext({
+        viewport: { width, height: 900 }, isMobile: width < 768, hasTouch: width < 768, serviceWorkers: 'block',
+      });
+      caseTest.after(() => context.close());
+      const page = await context.newPage();
+      const busy = scenario === 'queue';
+      const chat = scenario === 'chat';
+      const start = chat ? 'archived' : busy ? 'selected-sm' : 'chat';
+      const target = busy ? 'selected-sm' : 'current-sm';
+      const savedDraft = '  Existing Super Master draft.\n';
+      const order = {
+        roomId: chat ? 'archived' : 'room', workOrderId: 'original', title: 'Resume original delivery',
+        ...(chat ? {} : { dispatchedBySuperMasterSessionId: 'archived' }),
+        ownerKind: 'super_master', status: 'failed', bucket: 'needs_decision',
+        escalationMeta: { blockerCategory: chat ? 'host_offline_unreachable' : 'interactive_auth' },
+      };
+      const waitForReply = Promise.withResolvers();
+      let snapshot = { sessionId: target, queuedTurns: [], queueVersion: 0 };
+      let messages = [];
+      const posts = [];
+      await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+      await page.route('**/api/super-master/work-orders?*', (route) => route.fulfill({
+        json: { offset: 0, total: 1, hasMore: false, workOrders: [order] },
+      }));
+      await page.route('**/api/sessions/*/queue', (route) => route.fulfill({ json: snapshot }));
+      await page.route('**/api/sessions/*/messages?*', (route) => route.fulfill({ json: { messages, hasMore: false } }));
+      await page.route('**/api/sessions/*/turns', async (route) => {
+        const body = route.request().postDataJSON();
+        posts.push({ path: new URL(route.request().url()).pathname, body });
+        await waitForReply.promise;
+        if (scenario === 'fail') return route.fulfill({ status: 503, json: { error: 'Synthetic turn rejected' } });
+        snapshot = { ...snapshot, queueVersion: 1, queuedTurns: busy ? [{
+          id: 'queued-recheck', clientItemId: body.clientItemId, prompt: body.prompt, attachments: [],
+        }] : [] };
+        if (!busy) messages = [{ messageId: 'recheck', role: 'user', content: body.prompt, createdAt: new Date().toISOString() }];
+        return route.fulfill({ status: 202, json: { ...snapshot, queued: true } });
+      });
+      await page.goto(site.url);
+      await page.evaluate(renderLocalState, 'idle');
+      await page.evaluate(async ({ start, target, savedDraft, unavailable }) => {
+        const app = window.uxFixture;
+        const sm = { isSuperMaster: true, hostId: 'host-0', workspaceId: 'repo' };
+        const unusable = [
+          { sessionId: 'archived', archivedAt: '2026-12-17T00:00:00Z' },
+          { sessionId: 'rolling', rolloverTargetId: 'current-sm' },
+          { sessionId: 'hidden', hidden: true },
+          { sessionId: 'target', targetWorkOrderId: 'work' },
+          { sessionId: 'worker', workOrderId: 'work' },
+          { sessionId: 'room', kind: 'room' },
+          { sessionId: 'verifier', sessionRole: 'verifier' },
+          { sessionId: 'watch-sm', hostId: 'host-1', dshSessionId: 'native' },
+        ].map((session) => ({ ...sm, title: session.sessionId, updatedAt: '2026-12-17T00:00:00Z', ...session }));
+        app.state.sessions.push(...unusable);
+        if (!unavailable) app.state.sessions.push(
+          { ...sm, sessionId: 'current-sm', title: 'Current Super Master', updatedAt: '2026-12-16T00:00:00Z' },
+          { ...sm, sessionId: 'selected-sm', title: 'Selected Super Master', updatedAt: '2026-12-15T00:00:00Z' },
+        );
+        if (start !== 'chat') await app.selectSession(start);
+        const draftKey = `web_agent_hub_draft:probe:${target}`;
+        localStorage.setItem(draftKey, savedDraft);
+        document.querySelector('#prompt-input').value = start === target ? savedDraft : 'Leave this unrelated draft alone.';
+        document.querySelector('#sm-ledger-btn').classList.remove('hidden');
+      }, { start, target, savedDraft, unavailable: scenario === 'unavailable' });
+      await page.locator('#sm-ledger-btn').click();
+      const modal = page.locator('#sm-ledger-modal');
+      const card = modal.locator('[data-ledger-wo-id="original"]');
+      const action = card.locator(`[data-decision-action="${chat ? 'chat_retry' : 'recheck'}"]`);
+      const composer = page.locator('#prompt-input');
+      await action.click({ timeout: 4000 });
+      if (scenario === 'unavailable') {
+        await card.getByRole('status').filter({ hasText: '未找到可用的 Super Master' }).waitFor({ timeout: 4000 });
+        assert.deepEqual(posts, []);
+        assert.equal(await modal.isVisible(), true);
+        assert.equal(await composer.inputValue(), 'Leave this unrelated draft alone.');
+        return;
+      }
+      if (!chat) {
+        try {
+          await card.getByRole('status').filter({ hasText: '正在提交重检' }).waitFor({ timeout: 4000 });
+          assert.equal(await action.isDisabled(), true);
+          await action.dispatchEvent('click');
+        } finally { waitForReply.resolve(); }
+        if (scenario === 'fail') {
+          await card.getByRole('status').filter({ hasText: 'Synthetic turn rejected' }).waitFor({ timeout: 4000 });
+          assert.equal(await action.isEnabled(), true);
+          assert.equal(await modal.isVisible(), true);
+          assert.equal(await composer.inputValue(), 'Leave this unrelated draft alone.');
+        }
+        assert.equal(posts.length, 1, 'one submission despite the second click');
+        assert.equal(posts[0].path, `/api/sessions/${target}/turns`);
+        assert.equal(posts[0].body.deliveryMode, 'queue');
+        assert.match(posts[0].body.prompt, /我已在执行节点完成登录/);
+        assert.ok(posts[0].body.prompt.includes(`continuationOf: ${order.roomId}/original`));
+        assert.ok(!posts[0].body.prompt.includes('draft'));
+        if (scenario === 'fail') return;
+      }
+      await modal.waitFor({ state: 'hidden', timeout: 4000 });
+      await page.waitForURL((url) => url.searchParams.get('session') === target, { timeout: 4000 });
+      await composer.waitFor({ state: 'visible', timeout: 4000 });
+      assert.equal(await composer.isEnabled(), true);
+      const draftKey = `web_agent_hub_draft:probe:${target}`;
+      if (chat) {
+        await page.waitForFunction(() => document.activeElement?.id === 'prompt-input', null, { timeout: 4000 });
+        const draft = await composer.inputValue();
+        assert.ok(draft.startsWith(`${savedDraft}\n\n`), 'existing target draft is not trimmed or replaced');
+        assert.match(draft, /continuationOf: archived\/original/);
+        assert.equal(await page.evaluate((key) => localStorage.getItem(key), draftKey), draft);
+        assert.deepEqual(posts, [], 'chat retry only drafts');
+      } else {
+        if (busy) await page.locator('#queue-banner').waitFor({ timeout: 4000 });
+        else await page.locator('#messages').getByText(/我已在执行节点完成登录/).waitFor({ timeout: 4000 });
+        assert.equal(await composer.inputValue(), savedDraft);
+        assert.equal(await page.evaluate((key) => localStorage.getItem(key), draftKey), savedDraft);
+        if (!busy) assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_draft:probe:chat')),
+          'Leave this unrelated draft alone.');
+      }
+    });
+  }
+});
+
 test('Issue ledger links an order, finds two sources and shows independent evidence at 1280 and 375px', async () => {
   const site = await serveLocalSite();
   try {

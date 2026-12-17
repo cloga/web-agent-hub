@@ -2179,9 +2179,14 @@
   function sessionUpdatedTime(session) {
     return Date.parse(session?.updatedAt || session?.createdAt || '') || 0;
   }
+  function isWritableSuperMasterSession(session) {
+    return Boolean(session?.isSuperMaster && !session.archivedAt && !session.rolloverTargetId && !session.hidden
+      && !session.targetWorkOrderId && !session.workOrderId && !isRoomSession(session)
+      && (!session.sessionRole || session.sessionRole === 'super_master') && !isReadonlyWatchSession(session));
+  }
   function getCurrentSuperMasterSession() {
     return state.sessions
-      .filter((s) => s?.isSuperMaster && !s.archivedAt && s.kind !== 'room')
+      .filter(isWritableSuperMasterSession)
       .sort((a, b) => sessionUpdatedTime(b) - sessionUpdatedTime(a))[0] || null;
   }
   function isRoomSession(sess) { return Boolean(sess && sess.kind === 'room'); }
@@ -9731,7 +9736,13 @@
         renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
         copyText: (text) => copyRawText(text, { exact: true }),
         getMemberId: () => state.member && state.member.memberId,
-        chatRetry: prepareSuperMasterDecisionRetry,
+        ...window.DecisionInbox.createChatActions({
+          api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
+          getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
+          getActiveSession, getCurrentSuperMasterSession, isWritableSuperMasterSession, selectSession,
+          closeLedger: closeSuperMasterLedgerModal, promptInput: els.promptInput,
+          saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+        }),
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         onBulkUpdate: (orders) => {
@@ -9767,22 +9778,6 @@
       const replacement = focused.id && document.getElementById(focused.id);
       (replacement && modal.contains(replacement) ? replacement : els.smLedgerClose)?.focus({ preventScroll: true });
     }
-  }
-
-  async function prepareSuperMasterDecisionRetry(order, prompt) {
-    const sessions = state.sessions.filter((session) => session.isSuperMaster && !session.targetWorkOrderId);
-    const target = sessions.find((session) => session.sessionId === (order.dispatchedBySuperMasterSessionId || order.roomId))
-      || sessions.find((session) => session.sessionId === state.activeSessionId) || sessions[0];
-    if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
-    await selectSession(target.sessionId);
-    if (state.activeSessionId !== target.sessionId) throw new Error('切换 Super Master 失败，请重试。');
-    const existing = els.promptInput.value.trim();
-    els.promptInput.value = existing ? `${existing}\n\n${prompt}` : prompt;
-    saveDraft(target.sessionId, els.promptInput.value);
-    autoResizePrompt();
-    syncComposerActionButtons();
-    closeSuperMasterLedgerModal();
-    els.promptInput.focus();
   }
 
   async function openSuperMasterLedgerModal(focusWorkOrderId = '', opener = document.activeElement) {
@@ -9833,12 +9828,12 @@
     highlightFocus();
   }
 
-  function closeSuperMasterLedgerModal() {
+  function closeSuperMasterLedgerModal({ restoreFocus = true } = {}) {
     smPanelState.issueLedger?.reset();
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
-    const restoreFocus = smPanelState.restoreLedgerFocus;
+    const restore = smPanelState.restoreLedgerFocus;
     smPanelState.restoreLedgerFocus = null;
-    restoreFocus?.();
+    if (restoreFocus) restore?.();
   }
 
   function renderSuperMasterPolicyForm() {
@@ -10262,7 +10257,7 @@
     if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
     else loadSuperMasterPanelState();
   });
-  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', closeSuperMasterLedgerModal);
+  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', () => closeSuperMasterLedgerModal());
   if (els.smLedgerModal) {
     els.smLedgerModal.addEventListener('click', (e) => {
       if (e.target === els.smLedgerModal) closeSuperMasterLedgerModal();
