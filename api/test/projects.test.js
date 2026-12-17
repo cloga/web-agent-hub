@@ -102,6 +102,43 @@ test('projects exact repo context and bounded, deterministic counts and summarie
     sessions: [session], nowMs }), overview);
 });
 
+test('overview reports unsettled coordinator turns even before host telemetry confirms them', () => {
+  const project = { ...make(), coordinatorSessionId: 's_coord' };
+  const session = { memberId: 'owner', kind: 'direct', sessionId: 's_coord', sessionRole: PROJECT_COORDINATOR_ROLE,
+    projectRepo: 'Acme/Platform', projectId: project.projectId, hostId: 'dsh' };
+  const hosts = [{ hostId: 'dsh', lastSeenAt: now }];
+  const busy = (fields) => buildProjectOverview({
+    project, sessions: [{ ...session, ...fields }], workOrders: [], memories: [], hosts, nowMs,
+  }).coordinator.busy;
+  assert.equal(busy({ queueActiveTurns: {}, queueOutbox: [] }), false);
+  assert.equal(busy({ queueActiveTurns: { turn: { turnId: 'turn' } } }), true);
+  assert.equal(busy({ queueOutbox: [{ turnId: 'turn' }] }), true);
+  assert.equal(busy({ isBusy: true }), true);
+});
+
+test('overview omits internal orders and does not count closed deliveries as recent completions', () => {
+  const work = (workOrderId, fields = {}) => ({
+    workOrderId, roomId: 'sm', projectRepo: 'Acme/Platform', status: 'completed', updatedAt: now, ...fields,
+  });
+  const overview = buildProjectOverview({
+    project: make(), sessions: [], memories: [], hosts: [], nowMs,
+    workOrders: [
+      work('sm_verify_1', { status: 'running' }), work('legacy_sm_verify_2'),
+      work('recovered', { recoveredFromSession: true, verificationStatus: 'verifying' }),
+      work('closed-at', { closedAt: now }), work('closed-status', { status: 'closed' }),
+      work('closed-flag', { closed: true }), work('superseded-id', { supersededByWorkOrderId: 'valid' }),
+      work('superseded-at', { supersededAt: now }), work('revoked', { revokedAt: now }),
+      work('stopped', { stoppedAt: now }), work('legacy-stop', { verificationStatus: 'stopped' }),
+      work('valid'),
+    ].map(buildWorkOrderListSummary),
+  });
+  assert.equal(overview.counts.active, 0);
+  assert.equal(overview.counts.pendingVerification, 0);
+  assert.doesNotMatch(JSON.stringify(overview.workOrders), /sm_verify_|recovered/);
+  assert.equal(overview.counts.completedRecent, 1);
+  assert.deepEqual(overview.recentCompleted.map((order) => order.workOrderId), ['valid']);
+});
+
 function azureFixture() {
   const rows = new Map();
   const key = (partitionKey, rowKey) => JSON.stringify([partitionKey, rowKey]);
@@ -212,7 +249,8 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
   assert.equal((await handleProjects(req('GET', ''))).status, 401);
   assert.equal((await handleProjects(req('POST', 'member', input))).status, 403);
   const memory = (scope, title, content) => ({ scope, title, content, category: 'preference' });
-  await saveSuperMasterMemory(store, 'owner', memory('repo:acme/platform', 'Project', 'Use focused tests'));
+  await saveSuperMasterMemory(store, 'owner', memory('repo:Acme/Platform', 'Project', 'Use focused tests'));
+  assert.equal((await store.listSuperMasterMemory('owner'))[0].scope, 'repo:Acme/Platform');
   await saveSuperMasterMemory(store, 'owner', memory('global', 'Global', 'Global reference'));
   await saveSuperMasterMemory(store, 'other', memory('repo:acme/platform', 'Private', 'Other owner private'));
   const parents = [];
@@ -223,6 +261,14 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     title: 'Own work', createdBy: { memberId: 'owner' } });
   await store.createWorkOrder(parents[0].sessionId, { workOrderId: 'guest-work', projectRepo: 'acme/platform', status: 'running',
     title: 'Private guest work', createdBy: { memberId: 'other' } });
+  for (const [workOrderId, fields] of [
+    ['sm_verify_1', {}], ['legacy_sm_verify_2', {}], ['recovered', { recoveredFromSession: true }],
+    ['closed', { closedAt: now }],
+  ]) {
+    await store.createWorkOrder(parents[0].sessionId, {
+      workOrderId, projectRepo: 'Acme/Platform', status: 'completed', createdBy: { memberId: 'owner' }, ...fields,
+    });
+  }
   await store.createWorkOrder(parents[1].sessionId, { workOrderId: 'second', projectRepo: 'acme/platform', status: 'running', title: 'Private other work' });
   for (const hostId of ['dsh', 'copilot']) {
     const created = await handleProjects(req('POST', 'owner', { ...input, slug: hostId, instructions: 'Follow project conventions.' }));
@@ -251,7 +297,9 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     assert.equal(envelope.payload.isSuperMaster, undefined);
     const overview = await handleProject(req('GET', 'owner', {}, projectId));
     assert.equal(overview.jsonBody.coordinator.sessionId, sessionId);
-    assert.deepEqual(overview.jsonBody.workOrders.map((order) => order.workOrderId), ['first']);
+    assert.deepEqual(overview.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['closed', 'first']);
+    assert.equal(overview.jsonBody.counts.completedRecent, 0);
+    assert.deepEqual(overview.jsonBody.scopedMemories.items.map((entry) => entry.content), ['Use focused tests']);
     assert.equal(buildWorkOrderListSummary({ createdBy: { memberId: 'owner' } }).createdBy.memberId, 'owner');
     assert.equal((await handleProject(req('PATCH', 'owner', { primaryRepo: 'acme/other' }, projectId))).jsonBody.code, 'PROJECT_REPO_BOUND');
     assert.equal((await handleProject(req('PATCH', 'owner', { archived: true }, projectId))).jsonBody.project.archived, true);
@@ -271,7 +319,12 @@ test('links an eligible existing session but refuses Super Master, shared, and a
   await store.updateSession(session.sessionId, { shared: true });
   const link = () => handleProjectCoordinator(req('POST', 'owner', { sessionId: session.sessionId }, projectId));
   assert.equal((await link()).status, 409);
-  await store.updateSession(session.sessionId, { shared: false });
+  for (const busy of [{ isBusy: true }, { queueActiveTurns: { turn: { turnId: 'turn' } } }, { queueOutbox: [{ turnId: 'turn' }] }]) {
+    await store.updateSession(session.sessionId, { shared: false, isBusy: false, queueActiveTurns: {}, queueOutbox: [], ...busy });
+    assert.equal((await link()).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+  }
+  await store.updateSession(session.sessionId, { queueOutbox: [] });
   assert.equal((await link()).jsonBody.sessionId, session.sessionId);
   const another = (await handleProjects(req('POST', 'owner', { ...input, slug: 'another' }))).jsonBody.project.projectId;
   assert.equal((await handleProjectCoordinator(req('POST', 'owner', { sessionId: session.sessionId }, another))).status, 409);
@@ -305,7 +358,97 @@ test('an in-flight coordinator reservation cannot be replaced before its session
   assert.equal((await creating).status, 200);
 });
 
-test('concurrent opens on different hosts cannot report success for the wrong host', async (t) => {
+test('a failed creation releases only its reservation and preserves concurrent edits', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const alternate = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const failure = new Error('Coordinator storage failure');
+  t.mock.method(store, 'createSession', async () => {
+    started.resolve();
+    await resume.promise;
+    throw failure;
+  });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const failed = assert.rejects(bind({ hostId: 'dsh' }), (error) => error === failure);
+  try {
+    await started.promise;
+    assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+    const saveProject = store.saveProject.bind(store);
+    let injected = false;
+    t.mock.method(store, 'saveProject', async (ownerId, project, options) => {
+      if (!injected && !project.coordinatorSessionId) {
+        injected = true;
+        const edit = await handleProject(req('PATCH', ownerId, { description: 'Concurrent edit' }, projectId));
+        assert.equal(edit.status, 200);
+      }
+      return saveProject(ownerId, project, options);
+    });
+  } finally {
+    resume.resolve();
+    await failed;
+  }
+  const latest = await store.getProject('owner', projectId);
+  assert.equal(latest.coordinatorSessionId, '');
+  assert.equal(latest.description, 'Concurrent edit');
+  assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
+});
+
+test('binding rolls back when the candidate disappears or becomes unavailable after reservation', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const candidate = () => store.createSession({
+    memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',
+  });
+  const removed = await candidate();
+  const shared = await candidate();
+  const alternate = await candidate();
+  const mutateSession = store.mutateSession.bind(store);
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  t.mock.method(store, 'mutateSession', async (id, mutator) => {
+    if (id === removed.sessionId) {
+      return mutateSession(id, async (current) => {
+        const outcome = await mutator(current);
+        await store.deleteSession(id);
+        return outcome;
+      });
+    }
+    if (id === shared.sessionId) await mutateSession(id, () => ({ patch: { shared: true } }));
+    return mutateSession(id, mutator);
+  });
+  for (const session of [removed, shared]) {
+    assert.equal((await bind({ sessionId: session.sessionId })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+  }
+  assert.equal(await store.getSession(removed.sessionId), null);
+  t.mock.method(store, 'createSession', async () => null);
+  assert.equal((await bind({ hostId: 'dsh' })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+  assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+  assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
+});
+
+test('a lost creation acknowledgement preserves the committed coordinator and permits later recreation', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const createSession = store.createSession.bind(store);
+  const failure = new Error('Coordinator acknowledgement lost');
+  const mock = t.mock.method(store, 'createSession', async (fields) => {
+    await createSession(fields);
+    throw failure;
+  });
+  const bind = () => handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  await assert.rejects(bind(), (error) => error === failure);
+  const { coordinatorSessionId } = await store.getProject('owner', projectId);
+  assert.ok(coordinatorSessionId);
+  assert.equal((await bind()).jsonBody.sessionId, coordinatorSessionId);
+  mock.mock.restore();
+  await store.deleteSession(coordinatorSessionId);
+  assert.equal((await bind()).jsonBody.sessionId, coordinatorSessionId);
+  assert.equal((await store.getSession(coordinatorSessionId)).sessionRole, PROJECT_COORDINATOR_ROLE);
+});
+
+test('concurrent opens on different hosts cannot act on the same pending reservation', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
   const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
   const createSession = store.createSession.bind(store);
@@ -319,19 +462,19 @@ test('concurrent opens on different hosts cannot report success for the wrong ho
     return createSession(fields);
   });
   const bind = (hostId) => handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
-  const losing = bind('copilot');
+  const creating = bind('copilot');
   try {
     await started.promise;
-    const winning = await bind('dsh');
-    assert.equal(winning.status, 200);
-    assert.equal((await store.getSession(winning.jsonBody.sessionId)).hostId, 'dsh');
+    const competing = await bind('dsh');
+    assert.equal(competing.status, 409);
+    assert.equal(competing.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
   } finally {
     resume.resolve();
-    await losing;
+    await creating;
   }
-  const result = await losing;
-  assert.equal(result.status, 409);
-  assert.equal(result.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+  const result = await creating;
+  assert.equal(result.status, 200);
+  assert.equal((await store.getSession(result.jsonBody.sessionId)).hostId, 'copilot');
 });
 
 test('duplicate opens converge when both try to reserve the same coordinator', async (t) => {

@@ -4,6 +4,7 @@ const { isHostOnline, projectHostTelemetry } = require('./hostCapacity');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { hasSensitiveMemoryContent, sortSuperMasterMemory } = require('./superMasterMemory');
+const { isInternalWorkOrder } = require('./workOrderInbox');
 
 const PROJECT_ID = /^proj_[a-z0-9-]{1,64}$/;
 const RESOURCE_ID = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -14,6 +15,7 @@ const ACTIVE = new Set(['running', 'retrying', 'queued', 'dispatching', 'reworki
 const VERIFYING = new Set(['pending_verification', 'preparing', 'verifying']);
 const BLOCKED = new Set(['queued_blocked', 'blocked']);
 const DONE = new Set(['done', 'completed']);
+const CLOSED = new Set(['closed', 'superseded', 'revoked', 'stopped', 'cancelled', 'canceled']);
 
 function projectError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
@@ -69,7 +71,7 @@ function applyProjectInput(input, { ownerMemberId, projectId, existing, nowMs })
     ...existing, ...input,
   };
   const primaryRepo = readRepo(data.primaryRepo);
-  if (existing?.coordinatorSessionId && primaryRepo !== existing.primaryRepo) {
+  if (existing?.coordinatorSessionId && primaryRepo !== normalizeRepo(existing.primaryRepo)) {
     throw projectError(409, 'PROJECT_REPO_BOUND', 'A Project with a coordinator cannot change its primary repository.');
   }
   if (typeof data.slug !== 'string' || !/^[a-z0-9-]{1,64}$/.test(data.slug)) invalid('Invalid slug (use 1–64 lowercase letters, digits or hyphens).');
@@ -85,13 +87,15 @@ function applyProjectInput(input, { ownerMemberId, projectId, existing, nowMs })
     primaryRepo, additionalRepos, defaultHostId: optionalResourceId(data.defaultHostId, 'defaultHostId'),
     instructions: projectText(data.instructions, 'instructions', 4000),
     coordinatorSessionId: existing?.coordinatorSessionId || '',
+    ...(existing?.coordinatorPending ? { coordinatorPending: true } : {}),
     archived: data.archived, createdAt: existing?.createdAt || now, updatedAt: now,
   };
 }
 
 function scopedProjectMemories(project, memories) {
+  const scope = `repo:${normalizeRepo(project.primaryRepo)}`;
   return sortSuperMasterMemory(memories.filter((entry) => entry?.active !== false
-    && entry?.scope === `repo:${project.primaryRepo}`));
+    && typeof entry?.scope === 'string' && entry.scope.toLowerCase() === scope));
 }
 
 function buildProjectContextBlock(project, scopedMemories) {
@@ -127,14 +131,22 @@ function buildProjectContextBlock(project, scopedMemories) {
 }
 
 function matchesCoordinator(project, session) {
+  const repo = normalizeRepo(project.primaryRepo);
   return Boolean(session && session.sessionId === project.coordinatorSessionId
     && session.memberId === project.ownerMemberId && session.kind === 'direct'
     && session.sessionRole === PROJECT_COORDINATOR_ROLE && session.projectId === project.projectId
-    && normalizeRepo(session.projectRepo) === project.primaryRepo);
+    && repo && normalizeRepo(session.projectRepo) === repo);
 }
 
 function isProjectCoordinator(session) {
   return session.sessionRole === PROJECT_COORDINATOR_ROLE;
+}
+
+function isProjectSessionBusy(session, host, nowMs) {
+  return Boolean(session.isBusy || session.queueDispatch || session.queueOutbox?.length
+    || Object.keys(session.queueActiveTurns || {}).length
+    || (isHostOnline(host, nowMs) && host.workspaceTree?.some((ws) => ws.sessions?.some((chat) => chat.busy
+      && (chat.hubSessionId === session.sessionId || (session.dshSessionId && chat.sessionId === session.dshSessionId))))));
 }
 
 async function withProjectContext(store, session, member, prompt) {
@@ -156,8 +168,10 @@ async function enableShareIfNotCoordinator(store, sessionId) {
 }
 
 function matchingProjectWorkspaces(host, repo) {
+  const slug = normalizeRepo(repo);
+  if (!slug) return [];
   return (host?.workspaceTree || []).filter((workspace) => workspace?.workspaceId && typeof workspace.path === 'string'
-    && workspace.path.trim() && normalizeRepo(workspace.git?.repo) === repo
+    && workspace.path.trim() && normalizeRepo(workspace.git?.repo) === slug
     && (!workspace.git?.remoteHost || workspace.git.remoteHost === 'github.com'));
 }
 
@@ -177,24 +191,21 @@ const orderTime = (order) => order.updatedAt || order.createdAt || '';
 function isProjectWorkOrder(project, order) {
   const repo = normalizeRepo(order.projectRepo) || normalizeRepo(order.configSnapshot?.projectRepo);
   return Boolean((project.coordinatorSessionId && order.roomId === project.coordinatorSessionId)
-    || repo === project.primaryRepo || project.additionalRepos.includes(repo));
+    || (repo && (repo === normalizeRepo(project.primaryRepo) || project.additionalRepos.some((item) => normalizeRepo(item) === repo))));
 }
 
 function buildProjectOverview({ project, sessions, workOrders, memories, hosts, nowMs }) {
   const session = sessions.find((item) => matchesCoordinator(project, item));
   const host = session && hosts.find((item) => item.hostId === session.hostId);
   const online = isHostOnline(host, nowMs);
-  const busy = online && Boolean(session?.isBusy
-    || (session?.queueDispatch?.turnId && host.activeTurnIds?.includes(session.queueDispatch.turnId))
-    || host.workspaceTree?.some((ws) => ws.sessions?.some((chat) => chat.busy
-      && (chat.hubSessionId === session.sessionId || (session.dshSessionId && chat.sessionId === session.dshSessionId)))));
+  const busy = online && isProjectSessionBusy(session, host, nowMs);
   const coordinator = session ? {
     sessionId: session.sessionId, hostId: session.hostId,
     hostDisplayName: compact(host?.displayName || session.hostId, 80),
     online, busy, updatedAt: session.updatedAt,
   } : null;
 
-  const rows = workOrders.filter((order) => isProjectWorkOrder(project, order))
+  const rows = workOrders.filter((order) => !isInternalWorkOrder(order) && isProjectWorkOrder(project, order))
     .sort((a, b) => orderTime(b).localeCompare(orderTime(a))
       || a.workOrderId.localeCompare(b.workOrderId) || a.roomId.localeCompare(b.roomId));
   const counts = { active: 0, pendingVerification: 0, waitingOnYou: 0, queuedBlocked: 0, completedRecent: 0 };
@@ -203,13 +214,14 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
   const recentCompleted = [];
   for (const order of rows) {
     const { status, verificationStatus } = order;
-    const closed = order.humanResolvedAt || order.supersededBy || order.revokedAt || order.stoppedAt
-      || order.cancelledAt || ['stopped', 'cancelled', 'canceled'].includes(status);
+    const closed = order.closed === true || order.closedAt || order.humanResolvedAt || order.supersededBy
+      || order.supersededByWorkOrderId || order.supersededAt || order.autoArchivedReason === 'superseded'
+      || order.revokedAt || order.stoppedAt || order.cancelledAt || CLOSED.has(status) || CLOSED.has(verificationStatus);
     const waiting = !closed && (status === 'needs_human_decision'
       || verificationStatus === 'needs_human_decision' || hasHumanBoundary(order) || order.pendingApproval === true);
     const pending = !closed && (VERIFYING.has(verificationStatus) || status === 'pending_verification');
     const completedAt = Date.parse(order.completedAt || order.finishedAt || orderTime(order));
-    const completed = !waiting && !pending && DONE.has(status) && completedAt <= nowMs && completedAt >= nowMs - RECENT_MS;
+    const completed = !closed && !waiting && !pending && DONE.has(status) && completedAt <= nowMs && completedAt >= nowMs - RECENT_MS;
     if (!closed && ACTIVE.has(status)) counts.active++;
     if (pending) counts.pendingVerification++;
     if (!closed && BLOCKED.has(status)) counts.queuedBlocked++;
@@ -247,7 +259,7 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 
 module.exports = {
   applyProjectInput, buildProjectContextBlock, buildProjectOverview,
-  enableShareIfNotCoordinator, isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
+  enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   projectError, projectWorkspace, matchingProjectWorkspaces, validateFields, validateProjectId,
   withProjectContext,
 };

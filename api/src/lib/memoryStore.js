@@ -537,7 +537,7 @@ class MemoryStore {
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
-      if ((this._sessionVersions.get(id) || 0) !== ver) {
+      if (this.sessions.get(id) !== existing || (this._sessionVersions.get(id) || 0) !== ver) {
         continue;
       }
       if (githubStatusLease && !githubOperations.ownsStatusLease(this.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) {

@@ -9,9 +9,10 @@ const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
+const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const {
-  applyProjectInput, buildProjectOverview, isProjectWorkOrder, matchesCoordinator, matchingProjectWorkspaces,
-  optionalResourceId, projectError, projectWorkspace, validateFields, validateProjectId,
+  applyProjectInput, buildProjectOverview, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator,
+  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectWorkspace, validateFields, validateProjectId,
 } = require('../lib/projects');
 
 const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId']);
@@ -72,7 +73,7 @@ async function overview(store, project) {
     .map((session) => session.sessionId);
   const orders = await mapWithConcurrency(ledgerIds, 4,
     (id) => store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }));
-  const matching = orders.flat().filter((order) => isProjectWorkOrder(project, order));
+  const matching = orders.flat().filter((order) => !isInternalWorkOrder(order) && isProjectWorkOrder(project, order));
   const workOrders = (await mapWithConcurrency(matching, 4, (order) => order.createdBy?.memberId
     ? order : store.getWorkOrder(order.roomId, order.workOrderId)))
     .filter((order) => order && (!order.createdBy?.memberId || order.createdBy.memberId === ownerId));
@@ -104,20 +105,15 @@ function ensureLinkable(session, project, hosts, nodeMap) {
   if (!session || session.memberId !== project.ownerMemberId) {
     throw projectError(404, 'PROJECT_SESSION_NOT_FOUND', 'Session not found.');
   }
+  const host = hosts.find((item) => item.hostId === session.hostId);
   if (session.kind !== 'direct' || session.isSuperMaster || session.sessionRole || session.workOrderId
     || session.hidden || session.archivedAt || session.shared || session.allowPeerMessages
-    || session.queueDispatch || session.queuedTurns?.length) {
+    || session.queuedTurns?.length || isProjectSessionBusy(session, host)) {
     throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Choose an idle, private direct session.');
   }
-  const host = hosts.find((item) => item.hostId === session.hostId);
-  const workspaces = matchingProjectWorkspaces(host, project.primaryRepo);
-  if (!workspaces
+  if (!matchingProjectWorkspaces(host, project.primaryRepo)
     .some((workspace) => workspace.workspaceId === session.workspaceId && workspace.path === session.workspacePath)) {
     throw projectError(409, 'PROJECT_SESSION_REPO_MISMATCH', 'The session workspace does not match the primary repository.');
-  }
-  if (isHostOnline(host) && session.dshSessionId && workspaces.some((workspace) =>
-    workspace.sessions?.some((chat) => chat.sessionId === session.dshSessionId && chat.busy))) {
-    throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Choose an idle, private direct session.');
   }
   // An existing direct session on a shared host may already have non-owner subscribers.
   if (loadMembers().some((member) => member.memberId !== project.ownerMemberId
@@ -130,19 +126,42 @@ function coordinatorBound() {
   return projectError(409, 'PROJECT_COORDINATOR_BOUND', 'This Project already has a coordinator or a pending binding.');
 }
 
+function coordinatorReply(project, session, requestedHostId) {
+  if (!matchesCoordinator(project, session) || (requestedHostId && requestedHostId !== session.hostId)) {
+    throw coordinatorBound();
+  }
+  return reply(200, { project, sessionId: session.sessionId });
+}
+
 async function reserveCoordinator(store, project, sessionId) {
-  if (project.coordinatorSessionId === sessionId) return project;
   try {
-    return await store.saveProject(project.ownerMemberId, {
-      ...project, coordinatorSessionId: sessionId, updatedAt: new Date().toISOString(),
+    const saved = await store.saveProject(project.ownerMemberId, {
+      ...project, coordinatorSessionId: sessionId, coordinatorPending: true, updatedAt: new Date().toISOString(),
     }, { expected: project });
+    return { project: saved, acquired: true };
   } catch (error) {
     if (error.code !== 'PROJECT_CHANGED') throw error;
     const latest = await store.getProject(project.ownerMemberId, project.projectId);
-    if (!latest || latest.archived || latest.primaryRepo !== project.primaryRepo) throw error;
-    if (latest.coordinatorSessionId === sessionId) return latest;
+    if (!latest || latest.archived || normalizeRepo(latest.primaryRepo) !== normalizeRepo(project.primaryRepo)) throw error;
+    if (latest.coordinatorSessionId === sessionId) return { project: latest, acquired: false };
     if (latest.coordinatorSessionId) throw coordinatorBound();
     throw error;
+  }
+}
+
+async function settleCoordinator(store, project, keepBinding) {
+  const { ownerMemberId, projectId, coordinatorSessionId } = project;
+  for (let attempt = 0; ; attempt++) {
+    const latest = await store.getProject(ownerMemberId, projectId);
+    if (!latest?.coordinatorPending || latest.coordinatorSessionId !== coordinatorSessionId) return latest;
+    const { coordinatorPending, ...record } = latest;
+    try {
+      return await store.saveProject(ownerMemberId, {
+        ...record, coordinatorSessionId: keepBinding ? coordinatorSessionId : '', updatedAt: new Date().toISOString(),
+      }, { expected: latest });
+    } catch (error) {
+      if (error.code !== 'PROJECT_CHANGED' || attempt >= 7) throw error;
+    }
   }
 }
 
@@ -159,10 +178,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   const reservedId = project.coordinatorSessionId;
   if (reservedId && requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
   const bound = reservedId && await store.getSession(reservedId);
-  if (matchesCoordinator(project, bound)) {
-    if (requestedHostId && requestedHostId !== bound.hostId) throw coordinatorBound();
-    return reply(200, { project, sessionId: bound.sessionId });
-  }
+  if (project.coordinatorPending || matchesCoordinator(project, bound)) return coordinatorReply(project, bound, requestedHostId);
 
   const generatedId = `s_proj_${createHash('sha256').update(`${member.memberId}:${project.projectId}`).digest('hex').slice(0, 40)}`;
   const sessionId = reservedId || requestedSessionId || generatedId;
@@ -186,36 +202,48 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
     if (!hostChoice) throw projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
   }
 
-  project = await reserveCoordinator(store, project, sessionId);
+  const reservation = await reserveCoordinator(store, project, sessionId);
+  project = reservation.project;
+  // Only the request that won the Project CAS may change the session or roll back the binding.
+  if (!reservation.acquired) return coordinatorReply(project, await store.getSession(sessionId), requestedHostId);
   const fields = {
     sessionRole: PROJECT_COORDINATOR_ROLE, projectId: project.projectId,
     projectRepo: normalizeGitRepoSpec(project.primaryRepo),
   };
   let session;
-  if (linking) {
-    ({ session } = await store.mutateSession(sessionId, (current) => {
-      if (matchesCoordinator(project, current)) return { abort: true };
-      ensureLinkable(current, project, hosts, nodeMap);
-      return { patch: fields };
-    }));
-  } else {
-    const { host, workspace } = hostChoice;
-    session = await store.createSession({
-      ...fields, sessionId, memberId: member.memberId, workspaceKey: member.workspaceKey,
-      hostId: host.hostId, workspaceId: workspace.workspaceId, workspaceTitle: workspace.title,
-      workspacePath: workspace.path, agentType: host.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
-      title: project.name, ifNotExists: true,
-    });
+  try {
+    if (linking) {
+      ({ session } = await store.mutateSession(sessionId, (current) => {
+        if (matchesCoordinator(project, current)) return { abort: true };
+        ensureLinkable(current, project, hosts, nodeMap);
+        return { patch: fields };
+      }));
+    } else {
+      const { host, workspace } = hostChoice;
+      session = await store.createSession({
+        ...fields, sessionId, memberId: member.memberId, workspaceKey: member.workspaceKey,
+        hostId: host.hostId, workspaceId: workspace.workspaceId, workspaceTitle: workspace.title,
+        workspacePath: workspace.path, agentType: host.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+        title: project.name, ifNotExists: true,
+      });
+    }
+    if (!matchesCoordinator(project, session)) {
+      throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
+    }
+  } catch (error) {
+    try {
+      // The session write may have committed even if the storage call failed.
+      await settleCoordinator(store, project, matchesCoordinator(project, await store.getSession(sessionId)));
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], 'Could not settle the failed coordinator reservation.');
+    }
+    throw error;
   }
-  if (!matchesCoordinator(project, session)) {
-    throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
-  }
-  if (requestedHostId && session.hostId !== requestedHostId) throw coordinatorBound();
-  const latest = await store.getProject(member.memberId, project.projectId);
+  const latest = await settleCoordinator(store, project, true);
   if (latest?.archived || latest?.coordinatorSessionId !== sessionId) {
     throw projectError(409, 'PROJECT_CHANGED', 'The Project changed. Refresh and retry.');
   }
-  return reply(200, { project: latest, sessionId });
+  return coordinatorReply(latest, session, requestedHostId);
 });
 
 app.http('projectsCollection', { methods: ['GET', 'POST'], route: 'projects', authLevel: 'anonymous', handler: handleProjects });

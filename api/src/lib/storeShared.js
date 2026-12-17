@@ -859,6 +859,8 @@ function buildWorkOrderListSummary(record) {
     ...(record.finishedAt ? { finishedAt: record.finishedAt } : {}),
     ...(record.lastProgressAt ? { lastProgressAt: record.lastProgressAt } : {}),
     ...(record.stoppedAt ? { stoppedAt: record.stoppedAt } : {}),
+    ...(record.closed === true ? { closed: true } : {}),
+    ...(record.closedAt ? { closedAt: record.closedAt } : {}),
     ...(record.archivedAt ? { archivedAt: record.archivedAt } : {}),
     ...(record.cancelledAt ? { cancelledAt: record.cancelledAt } : {}),
     ...(record.revokedAt ? { revokedAt: record.revokedAt } : {}),
