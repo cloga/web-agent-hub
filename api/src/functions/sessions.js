@@ -2201,9 +2201,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     return require('./sessionQueue').enqueueSessionTurn(request, {
       ...body,
       clientItemId: body.clientItemId ?? crypto.randomUUID(),
-      replyTo: body.replyToMessageId
-        ? { ...(isPlainObject(body.replyTo) ? body.replyTo : {}), messageId: body.replyToMessageId }
-        : null,
+      replyTo: body.replyToMessageId ? { ...(isPlainObject(body.replyTo) ? body.replyTo : {}), messageId: body.replyToMessageId } : null,
     }, { steer: true });
   }
   if (session.isSuperMaster) {
