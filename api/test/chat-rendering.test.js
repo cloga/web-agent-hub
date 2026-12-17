@@ -1684,9 +1684,9 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         assert.equal(await final.getByText(saved.content, { exact: true }).count(), 1);
         assert.equal(await cards.nth(1).locator('details').getAttribute('open'), '');
         await cards.nth(1).locator('summary').press('Enter');
-        const closedFeed = cards.nth(1).locator('.live-progress-feed');
+        const closedFeed = cards.nth(1).locator('.live-progress-feed[inert]');
+        await closedFeed.waitFor({ state: 'attached', timeout: 5000 });
         await closedFeed.waitFor({ state: 'hidden', timeout: 5000 });
-        assert.ok(await closedFeed.evaluate((node) => node.inert));
 
         await page.reload();
         await page.evaluate(renderLocalState, 'idle');
