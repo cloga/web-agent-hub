@@ -3,9 +3,9 @@
 const DEFAULT_BRANDING = Object.freeze({
   brand: Object.freeze({ en: 'Manifest', zh: '妄想成真', subtitle: '画饼输入，现实输出' }),
   roles: Object.freeze({
-    chief: Object.freeze({ en: 'Chief', zh: '幕僚长' }),
-    lead: Object.freeze({ en: 'Lead', zh: '项目经理' }),
-    builder: Object.freeze({ en: 'Builder', zh: '牛马' }),
+    chief: Object.freeze({ en: 'Chief', zh: '赛博智囊' }),
+    lead: Object.freeze({ en: 'Lead', zh: '赛博灯神' }),
+    builder: Object.freeze({ en: 'Builder', zh: '赛博牛马' }),
     reviewer: Object.freeze({ en: 'Reviewer', zh: '审校员' }),
   }),
 });

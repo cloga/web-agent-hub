@@ -150,10 +150,11 @@ that new execution. Automatic rework remains fenced at dispatch boundaries.
 The Hub owner can change the product name, optional subtitle, and English and
 Chinese labels for Chief, Lead, Builder, and Reviewer in **Settings → Appearance
 → Branding & role labels**. Preview changes before saving, or use **Reset to
-defaults** to restore Manifest / 妄想成真. Saving updates the current page
-immediately; other clients see the new labels on their next load. The installed
-PWA name remains Manifest; chat history, access roles, and adapter protocols are
-not changed.
+defaults** to restore Manifest / 妄想成真 and the default Chinese role labels:
+赛博智囊 (Chief), 赛博灯神 (Lead), 赛博牛马 (Builder), and 审校员 (Reviewer).
+Saving updates the current page immediately; other clients see the new labels
+on their next load. The installed PWA name remains Manifest; chat history,
+access roles, and adapter protocols are not changed.
 
 Signed-in members can `GET /api/settings/branding`. Owners can `PATCH` it with a
 partial `{ "brand": { "en": "New name" }, "roles": { "chief": { "en": "Guide" } } }`

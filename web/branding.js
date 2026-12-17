@@ -4,9 +4,9 @@
   const defaults = {
     brand: { en: 'Manifest', zh: '妄想成真', subtitle: '画饼输入，现实输出' },
     roles: {
-      chief: { en: 'Chief', zh: '幕僚长' },
-      lead: { en: 'Lead', zh: '项目经理' },
-      builder: { en: 'Builder', zh: '牛马' },
+      chief: { en: 'Chief', zh: '赛博智囊' },
+      lead: { en: 'Lead', zh: '赛博灯神' },
+      builder: { en: 'Builder', zh: '赛博牛马' },
       reviewer: { en: 'Reviewer', zh: '审校员' },
     },
   };
@@ -44,6 +44,7 @@
       input.className = 'text-input';
       input.required = key !== 'subtitle';
       input.maxLength = maxLength;
+      if (role) input.placeholder = defaults.roles[role][key];
       label.append(name, input);
       container.append(label);
       fields.push({ input, name, role, caption, read: config => (role ? config.roles[role] : config.brand)[key],
