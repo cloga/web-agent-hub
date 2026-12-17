@@ -57,7 +57,8 @@ function fixture(t, { alternateGrant = true, protocolVersion = 4, onSend, onOpen
           },
           getQuota: async (request) => {
             calls.push(['quota', request]);
-            return { quotaSnapshots: { chat: { remainingPercentage: request.selectionId === 'selector-a' ? 50 : undefined } } };
+            const remainingPercentage = !request.selectionId ? 75 : request.selectionId === 'selector-a' ? 50 : undefined;
+            return { quotaSnapshots: { chat: { remainingPercentage } } };
           },
         },
         models: { list: async (request) => {
@@ -297,6 +298,20 @@ for (const [status, errorType] of [[429, 'rate_limit'], [402, 'quota'], [401, 'a
     assert.ok(events('models').filter(({ selectionId }) => selectionId === 'selector-a').length > 1);
   });
 }
+
+test('a scoped account auth failure cannot invalidate the default composer quota', async (t) => {
+  const { Client, runner, turn, events } = fixture(t, {
+    onSend: () => { throw providerError(401, 'authentication'); },
+  });
+  runner.startQuotaPolling({ CopilotClient: Client });
+  await runner.startComputeCatalog();
+  const defaultQuota = runner.getCopilotQuota();
+  assert.equal(defaultQuota.quotaSnapshots.chat.remainingPercentage, 75);
+
+  await assert.rejects(turn(choice({ account: 'a' })), { computeFailure: 401 });
+  assert.deepEqual(runner.getCopilotQuota(), defaultQuota);
+  assert.equal(events('quota').filter(({ selectionId }) => !selectionId).length, 1);
+});
 
 test('a structured session.error survives the SDK event-only completion path', async (t) => {
   const { runner, turn, events } = fixture(t, {
