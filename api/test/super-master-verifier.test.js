@@ -4326,7 +4326,10 @@ test('lead reassignment cap hands back the real boundary and redacted failed-nod
   assert.match(boundary.reason, /同一任务链已自动改派过 1 次/);
   assert.match(boundary.failureSummary, /worker.*git push failed with HTTP 401/);
   assert.doesNotMatch(boundary.failureSummary, /synthetic-secret/);
-  const turn = f.network.map(({ envelope }) => envelope).find(({ turnId }) => turnId?.startsWith('t_triage_handback_'));
+  const turns = f.pendingWrites.map(({ envelope }) => envelope).filter(({ turnId }) => turnId?.startsWith('t_triage_handback_'));
+  assert.equal(turns.length, 1);
+  const [turn] = turns;
+  assert.ok(!f.network.some(({ envelope }) => envelope.type === 'turn.start' && envelope.turnId === turn.turnId));
   assert.match(turn.payload.prompt, /lead_reassign_budget_exhausted/);
   assert.doesNotMatch(turn.payload.prompt, /没有可用的授权同仓库节点|synthetic-secret/);
 });
