@@ -474,6 +474,8 @@ bound host credentials and `superMasterSessionId` and `sourceMessageId` query
 parameters pointing to the Chief session and its human input. Other sessions,
 including Project Lead, cannot use these tools. The source must still be
 bound to an active turn on that host.
+Copilot's hook and permission callback check the current turn's registered
+tool, not just its name; same-name MCP calls cannot use this exception.
 
 `list_projects` excludes archived Projects unless `includeArchived: true` is
 set. `repo` matches a normalized primary or additional repository.

@@ -3442,8 +3442,14 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
                 assert.ok(listProjectsTool?.skipPermission && createProjectTool?.skipPermission);
                 await dirTool.handler({});
                 await authTool.handler({ hostId: 'dsh-a' });
-                await listProjectsTool.handler({ repo: 'example/infra' });
-                await createProjectTool.handler({ name: 'Infra', primaryRepo: 'example/infra' });
+                for (const [tool, toolArgs] of [
+                  [listProjectsTool, { repo: 'example/infra' }],
+                  [createProjectTool, { name: 'Infra', primaryRepo: 'example/infra' }],
+                ]) {
+                  assert.equal(await opts.hooks.onPreToolUse({ toolName: tool.name, toolArgs }), undefined);
+                  assert.equal((await opts.onPermissionRequest({ kind: 'custom-tool', toolName: tool.name })).kind, 'approve-once');
+                  await tool.handler(toolArgs);
+                }
                 await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
                 await watchTool.handler({ action: 'list' });
               }

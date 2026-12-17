@@ -80,12 +80,13 @@ export function isAdoMcpServer(name) {
   return ADO_MCP_SERVERS.has(String(name || '').trim().toLowerCase());
 }
 
+export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_project']);
+
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
   'list_repo_pull_requests',
   'get_github_auth_status',
-  'list_projects',
-  'create_project',
+  ...SUPER_MASTER_PROJECT_TOOLS,
   'ask_agents',
   'dispatch_task',
   'append_task',
