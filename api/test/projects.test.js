@@ -276,3 +276,91 @@ test('links an eligible existing session but refuses Super Master, shared, and a
   const another = (await handleProjects(req('POST', 'owner', { ...input, slug: 'another' }))).jsonBody.project.projectId;
   assert.equal((await handleProjectCoordinator(req('POST', 'owner', { sessionId: session.sessionId }, another))).status, 409);
 });
+
+test('an in-flight coordinator reservation cannot be replaced before its session exists', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const alternate = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
+  const createSession = store.createSession.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(store, 'createSession', async (fields) => {
+    started.resolve(fields.sessionId);
+    await resume.promise;
+    return createSession(fields);
+  });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const creating = bind({ hostId: 'dsh' });
+  try {
+    const reservedId = await started.promise;
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, reservedId);
+    const competing = await bind({ sessionId: alternate.sessionId });
+    assert.equal(competing.status, 409);
+    assert.equal(competing.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+    assert.equal((await store.getSession(alternate.sessionId)).sessionRole, undefined);
+  } finally {
+    resume.resolve();
+    await creating;
+  }
+  assert.equal((await creating).status, 200);
+});
+
+test('concurrent opens on different hosts cannot report success for the wrong host', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const createSession = store.createSession.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(store, 'createSession', async (fields) => {
+    if (fields.hostId === 'copilot') {
+      started.resolve();
+      await resume.promise;
+    }
+    return createSession(fields);
+  });
+  const bind = (hostId) => handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
+  const losing = bind('copilot');
+  try {
+    await started.promise;
+    const winning = await bind('dsh');
+    assert.equal(winning.status, 200);
+    assert.equal((await store.getSession(winning.jsonBody.sessionId)).hostId, 'dsh');
+  } finally {
+    resume.resolve();
+    await losing;
+  }
+  const result = await losing;
+  assert.equal(result.status, 409);
+  assert.equal(result.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+});
+
+test('duplicate opens converge when both try to reserve the same coordinator', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const saveProject = store.saveProject.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let first = true;
+  t.mock.method(store, 'saveProject', async (...args) => {
+    if (first) {
+      first = false;
+      started.resolve();
+      await resume.promise;
+    }
+    return saveProject(...args);
+  });
+  const bind = () => handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const slow = bind();
+  let fast;
+  try {
+    await started.promise;
+    fast = await bind();
+  } finally {
+    resume.resolve();
+    await slow;
+  }
+  assert.equal(fast.status, 200);
+  assert.equal((await slow).status, 200);
+  assert.equal((await slow).jsonBody.sessionId, fast.jsonBody.sessionId);
+  assert.equal((await store.listSessionsForMember('owner')).length, 1);
+});

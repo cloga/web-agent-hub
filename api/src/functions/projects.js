@@ -126,6 +126,26 @@ function ensureLinkable(session, project, hosts, nodeMap) {
   }
 }
 
+function coordinatorBound() {
+  return projectError(409, 'PROJECT_COORDINATOR_BOUND', 'This Project already has a coordinator or a pending binding.');
+}
+
+async function reserveCoordinator(store, project, sessionId) {
+  if (project.coordinatorSessionId === sessionId) return project;
+  try {
+    return await store.saveProject(project.ownerMemberId, {
+      ...project, coordinatorSessionId: sessionId, updatedAt: new Date().toISOString(),
+    }, { expected: project });
+  } catch (error) {
+    if (error.code !== 'PROJECT_CHANGED') throw error;
+    const latest = await store.getProject(project.ownerMemberId, project.projectId);
+    if (!latest || latest.archived || latest.primaryRepo !== project.primaryRepo) throw error;
+    if (latest.coordinatorSessionId === sessionId) return latest;
+    if (latest.coordinatorSessionId) throw coordinatorBound();
+    throw error;
+  }
+}
+
 const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   let project = await getProject(request, store, member);
   if (project.archived) throw projectError(409, 'PROJECT_ARCHIVED', 'Unarchive the Project before opening its coordinator.');
@@ -136,23 +156,23 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (requestedSessionId && requestedHostId) {
     throw projectError(400, 'INVALID_PROJECT', 'Choose either an existing session or a host.');
   }
-  const bound = project.coordinatorSessionId && await store.getSession(project.coordinatorSessionId);
+  const reservedId = project.coordinatorSessionId;
+  if (reservedId && requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
+  const bound = reservedId && await store.getSession(reservedId);
   if (matchesCoordinator(project, bound)) {
-    if ((requestedSessionId && requestedSessionId !== bound.sessionId) || (requestedHostId && requestedHostId !== bound.hostId)) {
-      throw projectError(409, 'PROJECT_COORDINATOR_BOUND', 'This Project already has a coordinator.');
-    }
+    if (requestedHostId && requestedHostId !== bound.hostId) throw coordinatorBound();
     return reply(200, { project, sessionId: bound.sessionId });
   }
 
   const generatedId = `s_proj_${createHash('sha256').update(`${member.memberId}:${project.projectId}`).digest('hex').slice(0, 40)}`;
+  const sessionId = reservedId || requestedSessionId || generatedId;
+  const linking = reservedId ? reservedId !== generatedId : Boolean(requestedSessionId);
+  if (linking && requestedHostId) throw coordinatorBound();
   const { hosts, nodeMap } = await loadProjectHosts(store);
-  if (bound && ((requestedSessionId && requestedSessionId !== bound.sessionId) || requestedHostId)) {
-    throw projectError(409, 'PROJECT_COORDINATOR_BOUND', 'A coordinator is already reserved for this Project. Retry with the reserved session.');
-  }
-  const existingId = requestedSessionId || (bound && bound.sessionId);
   let hostChoice;
-  if (existingId) {
-    ensureLinkable(await store.getSession(existingId), project, hosts, nodeMap);
+  if (linking) {
+    const existing = await store.getSession(sessionId);
+    if (!matchesCoordinator(project, existing)) ensureLinkable(existing, project, hosts, nodeMap);
   } else {
     const hostId = requestedHostId || project.defaultHostId;
     const nowMs = Date.now();
@@ -166,19 +186,14 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
     if (!hostChoice) throw projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
   }
 
-  const sessionId = existingId || generatedId;
-  if (sessionId !== project.coordinatorSessionId) {
-    project = await store.saveProject(member.memberId, {
-      ...project, coordinatorSessionId: sessionId, updatedAt: new Date().toISOString(),
-    }, { expected: project });
-  }
+  project = await reserveCoordinator(store, project, sessionId);
   const fields = {
     sessionRole: PROJECT_COORDINATOR_ROLE, projectId: project.projectId,
     projectRepo: normalizeGitRepoSpec(project.primaryRepo),
   };
   let session;
-  if (existingId) {
-    ({ session } = await store.mutateSession(existingId, (current) => {
+  if (linking) {
+    ({ session } = await store.mutateSession(sessionId, (current) => {
       if (matchesCoordinator(project, current)) return { abort: true };
       ensureLinkable(current, project, hosts, nodeMap);
       return { patch: fields };
@@ -195,6 +210,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (!matchesCoordinator(project, session)) {
     throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
   }
+  if (requestedHostId && session.hostId !== requestedHostId) throw coordinatorBound();
   const latest = await store.getProject(member.memberId, project.projectId);
   if (latest?.archived || latest?.coordinatorSessionId !== sessionId) {
     throw projectError(409, 'PROJECT_CHANGED', 'The Project changed. Refresh and retry.');

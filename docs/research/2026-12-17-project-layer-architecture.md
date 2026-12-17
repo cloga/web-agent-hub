@@ -30,3 +30,5 @@ Favorites are shortcuts to specific sessions, not durable repository boundaries.
 | **3** | Give Super Master a cross-project status rollup and share an event-driven work queue across projects. Escalate decisions, not transcripts. |
 
 Phase 1 neither migrates nor rewrites Favorites, Groups, Super Master sessions, or Work Orders. Archiving a Project pauses coordinator context; deleting it leaves its private chat history intact. A bound Project's primary repository cannot be changed in place because the underlying chat is tied to a repository workspace. Existing direct chats can be linked only if the workspace matches and the chat was not shared or visible to other configured members; use a new coordinator on a shared host.
+
+The Super Master directory can reference a coordinator only for its current owner, and legacy dispatch recovery never projects a coordinator as a work order. A coordinator reservation has one session ID even before the session exists: matching retries converge, while conflicting session or host selections return a conflict rather than silently switching.

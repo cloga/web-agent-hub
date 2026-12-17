@@ -38,6 +38,7 @@ const {
 const {
   EVENT_TYPES,
   EXECUTION_MODES,
+  PROJECT_COORDINATOR_ROLE,
   ROUTED_FOLLOWUP_ROLE,
   ROLES,
   buildEnvelope,
@@ -1186,6 +1187,7 @@ async function handleListWorkOrders(request) {
     const linkedSessions = allSessions.filter((s) => (
       s
       && s.kind !== 'room'
+      && s.sessionRole !== PROJECT_COORDINATOR_ROLE
       && (s.workOrderRoomId === sessionId || s.sourceSessionId === sessionId)
       && !hasBackingOrder(s, legacyWorkOrderIds, legacyExecSessionIds)
     ));
