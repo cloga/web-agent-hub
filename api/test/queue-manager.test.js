@@ -385,6 +385,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   const context = actualFunctions(['loadMessages'], {
     state,
     els,
+    branding: { renderActiveRole() {} },
     async refreshQueue() {},
     computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
     api: () => new Promise((resolve) => { resolvers.push(resolve); }),
