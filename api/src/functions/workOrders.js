@@ -1309,12 +1309,17 @@ async function existingDelivery(store, member, nodeMap, owner) {
   } };
 }
 
+const automationRouteRevoked = () => ({ status: 403, jsonBody: {
+  code: 'AUTOMATION_ROUTE_REVOKED', error: 'The exact frozen execution session and workspace must remain authorized before delivery.',
+} });
+
 async function duplicateDispatchReceipt(store, member, nodeMap, order, {
-  includeSummary = false, followupDisposition, room,
+  includeSummary = false, followupDisposition, room, automatic = false,
 } = {}) {
   if ((room && !canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap))
     || !await canAccessWorkOrderTargets(store, member, order, nodeMap)) {
-    return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original dispatch is required.' } };
+    return automatic ? automationRouteRevoked()
+      : { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original dispatch is required.' } };
   }
   return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
     workOrder: order, deduplicated: true,
@@ -1796,7 +1801,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const queuedDispatchKeyInfo = computeDispatchKey({ ...dispatchIdentity, idempotencyKey: body.idempotencyKey });
       if (!continuationOf && queuedDispatchKeyInfo.key) {
         const existingDup = findDuplicateWorkOrder(roomOrders, queuedDispatchKeyInfo);
-        if (existingDup) return duplicateDispatchReceipt(store, member, nodeMap, existingDup, { includeSummary: true });
+        if (existingDup) return duplicateDispatchReceipt(store, member, nodeMap, existingDup, {
+          includeSummary: true, automatic: Boolean(automaticActor),
+        });
       }
 
       let queuedWorkOrderId = candidateWoId;
@@ -2287,7 +2294,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         if (owner) return existingDelivery(store, member, nodeMap, owner);
       }
       const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo, nowMs);
-      if (duplicate) return duplicateDispatchReceipt(store, member, nodeMap, duplicate);
+      if (duplicate) return duplicateDispatchReceipt(store, member, nodeMap, duplicate, { automatic: Boolean(automaticActor) });
       if (singleDelivery) {
         const owner = existingList.find((order) => ownsFeatureSource(order, sourceMessageId, directRepo));
         if (owner) return existingDelivery(store, member, nodeMap, owner);
@@ -2323,7 +2330,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           ? await store.getWorkOrder(sessionId, resv.reservation.workOrderId)
           : null;
         if (existingOrder && findDuplicateWorkOrder([existingOrder], dispatchKeyInfo, nowMs)) {
-          return duplicateDispatchReceipt(store, member, nodeMap, existingOrder);
+          return duplicateDispatchReceipt(store, member, nodeMap, existingOrder, { automatic: Boolean(automaticActor) });
         }
         return {
           status: 409,
@@ -2903,9 +2910,7 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       || workspace.workspacePath !== snapshot.workspacePath
       || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath
       || (hostRestart && (!isHealthyHostRecoveryRoute(route) || !isWritableHostRecoveryRoute(route)))) {
-      return { status: 403, jsonBody: {
-        code: 'AUTOMATION_ROUTE_REVOKED', error: 'The exact frozen execution session and workspace must remain authorized before delivery.',
-      } };
+      return automationRouteRevoked();
     }
   }
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.

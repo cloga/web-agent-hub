@@ -176,6 +176,7 @@ test('only the creator or an owner with room access can manage an unassigned ord
   assert.equal(await canAccessWorkOrderTargets(store, owners, unassigned, nodes), true);
   assert.equal(await canAccessWorkOrderTargets(store, guest, unassigned, nodes), true);
   assert.equal(await canAccessWorkOrderTargets(store, { ...guest, memberId: 'other' }, unassigned, nodes), false);
+  assert.equal(await canAccessWorkOrderTargets(store, { ...guest, memberId: 'owner' }, unassigned, nodes), true);
   assert.equal(await canAccessWorkOrderTargets(store, guest, { ...unassigned, queuedDispatchSpec: { targetHostId: 'private' } }, nodes), false);
   await store.updateSession(sessionId, { hostId: 'private' });
   assert.equal(await canAccessWorkOrderTargets(store, guest, unassigned, nodes), false);

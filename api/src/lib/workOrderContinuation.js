@@ -44,10 +44,11 @@ async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
     order.targetHostId, spec?.targetHostId].filter(Boolean));
   if (!targets.size) {
     // The shortlist is an execution scope, not an assignment or a grant to manage the order.
-    if (order.status !== 'queued_blocked' || !spec?.candidateHostIds?.length || !member
-      || (member.role !== ROLES.OWNER && member.memberId !== order.createdBy?.memberId)) return false;
+    if (order.status !== 'queued_blocked' || !spec?.candidateHostIds?.length || !member) return false;
     const room = await store.getSession(order.roomId);
-    return Boolean(room && canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap));
+    return Boolean(room && (member.role === ROLES.OWNER || member.memberId === room.memberId
+      || member.memberId === order.createdBy?.memberId)
+      && canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap));
   }
   for (const hostId of targets) {
     const frozen = order.configSnapshot?.nodes?.[hostId];
