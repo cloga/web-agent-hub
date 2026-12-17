@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const deferred = require('../../scripts/test/fixtures/deferred.cjs');
 const Module = require('node:module');
 const load = Module._load;
 Module._load = function (name, ...args) {
@@ -1088,6 +1089,32 @@ test('owner config groups sibling profiles, ranks representatives and counts dis
     profiles: [known()] }).deviceLoginClientId, undefined);
 });
 
+test('owner config groups hosts and active profiles without Map.groupBy on Node 20', async (t) => {
+  const { store } = setup(t);
+  const machineGroupId = `mg_${'6'.repeat(32)}`;
+  for (const hostId of ['pc', 'other', 'legacy']) {
+    await store.upsertHost({ hostId, ...(hostId === 'legacy' ? {} : { machineGroupId }),
+      githubAuth: { cliAvailable: true, deviceLoginConfigured: true, profiles: [profile()] } });
+  }
+  const started = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { machineGroupId }));
+  assert.equal(started.status, 202);
+
+  const descriptor = Object.getOwnPropertyDescriptor(Map, 'groupBy');
+  try {
+    Object.defineProperty(Map, 'groupBy', { configurable: true, value: undefined });
+    const config = await handlers.handleGetGithubConfig(request());
+    assert.equal(config.status, 200);
+    assert.deepEqual(config.jsonBody.machineGroups.map((group) => ({
+      machineGroupId: group.machineGroupId,
+      members: group.hosts.map(({ hostId }) => hostId).sort(),
+      profiles: group.profiles,
+    })), [{ machineGroupId, members: ['other', 'pc'], profiles: [{ profileId: 'work', status: 'refreshing' }] }]);
+  } finally {
+    if (descriptor) Object.defineProperty(Map, 'groupBy', descriptor);
+    else delete Map.groupBy;
+  }
+});
+
 test('machine/profile mutex fences cross-instance operations and probes only online siblings after a host result', async (t) => {
   const { store: memory, messages } = setup(t);
   const machineGroupId = `mg_${'2'.repeat(32)}`, otherGroupId = `mg_${'3'.repeat(32)}`;
@@ -1232,7 +1259,7 @@ test('a delayed success projector cannot reclaim a lease after newer auth_requir
     const report = () => handlers.handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
     const id = (await start(store, target)).jsonBody.operationId;
     assert.equal((await report()).status, 200);
-    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    const reached = deferred(), release = deferred();
     const claim = store.claimGithubStatus;
     store.claimGithubStatus = async function (payload, options) {
       if (payload.status === 'authenticated') {
@@ -1285,7 +1312,7 @@ test('success projection settles only a permanently superseded lease after claim
       const started = await start(store, target);
       assert.equal(started.status, 202);
       const opId = started.jsonBody.operationId;
-      const reached = Promise.withResolvers(), release = Promise.withResolvers();
+      const reached = deferred(), release = deferred();
       const mutate = store.mutateSession, updateProfile = store.updateGithubProfile;
       const pause = async () => { reached.resolve(); await release.promise; };
       if (phase === 'inventory') {
@@ -1355,7 +1382,7 @@ test('superseded reports cannot commit a snapshot, broadcast, or release the rep
       const sessionId = `${label}-${phase.replace(' ', '-')}`;
       await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner' });
       const mutate = store.mutateSession;
-      const oldReady = Promise.withResolvers(), resumeOld = Promise.withResolvers();
+      const oldReady = deferred(), resumeOld = deferred();
       let pause = true;
       store.mutateSession = async function (id, mutator, options) {
         const result = await mutate.call(this, id, async (current) => {

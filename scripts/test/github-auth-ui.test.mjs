@@ -5,6 +5,7 @@ import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
+import deferred from './fixtures/deferred.cjs';
 
 const PROFILE_ID = 'alice';
 const LOGIN = 'alice';
@@ -1002,7 +1003,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
   for (const status of ['authenticated', 'auth_required']) {
     test(`restored GitHub probe errors reconcile to ${status} without a host action`, async () => {
       const f = await fixture(390), { page } = f;
-      const releaseConfig = Promise.withResolvers();
+      const releaseConfig = deferred();
       try {
         const ts = '2026-12-10T10:00:00.000Z';
         const snapshot = { ...required, ts, payload: { ...required.payload, status: 'error',
@@ -1038,7 +1039,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
   test('chat refresh probes the matching online profile and waits for fresh inventory before showing login', async () => {
     const f = await fixture(360), { page } = f;
-    const releaseResult = Promise.withResolvers();
+    const releaseResult = deferred();
     try {
       const ts = '2026-12-10T10:00:00.000Z';
       let recovered = false, polls = 0;
@@ -1497,7 +1498,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     const target = { sessionId: 'chat', profileId: PROFILE_ID, repo: PROJECT_REPO };
     const report = () => handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
     const ownerHeaders = new Map([['cookie', `hub_session=${signSessionToken('owner', process.env)}`]]);
-    const pendingPoll = Promise.withResolvers(), releasePoll = Promise.withResolvers();
+    const pendingPoll = deferred(), releasePoll = deferred();
     const f = await fixture(390), { page } = f;
     let operationId;
     try {

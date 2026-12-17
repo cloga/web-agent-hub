@@ -127,6 +127,15 @@ async function githubHosts(store, member) {
   }
   return hosts;
 }
+function groupBy(items, keyOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return groups;
+}
 async function handleGetGithubConfig(request) {
   const caller = owner(request);
   if (caller.error) return caller.error;
@@ -136,8 +145,8 @@ async function handleGetGithubConfig(request) {
   ]);
   const hubClientId = resolveHubOauthClientId(config).clientId;
   const hosts = inventory.map(({ view }) => ({ ...view, deviceLoginClientId: deviceClientId(view.githubAuth, hubClientId) }));
-  const groups = Map.groupBy(inventory.filter(({ view }) => view.machineGroupId), ({ view }) => view.machineGroupId);
-  const active = Map.groupBy(await store.listGithubMachineOperations(new Set(groups.keys())), (r) => r.machineGroupId);
+  const groups = groupBy(inventory.filter(({ view }) => view.machineGroupId), ({ view }) => view.machineGroupId);
+  const active = groupBy(await store.listGithubMachineOperations(new Set(groups.keys())), (r) => r.machineGroupId);
   const machineGroups = [...groups].map(([machineGroupId, group]) => ({
     machineGroupId,
     hosts: group.map(({ view: { hostId, displayName, online, adapterType } }) => ({ hostId, displayName, online, adapterType })),

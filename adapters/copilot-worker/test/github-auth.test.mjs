@@ -1898,7 +1898,8 @@ test('native hosts.yml invalidates a warm cache when directory watching is unava
 
 test('active GitHub operations defer watched probes and disposal closes watchers and cancels debounce', async (t) => {
   const homeDir = fixture(t), watchers = new Map(), changes = [];
-  const { promise: pending, resolve: release } = Promise.withResolvers();
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
   const { configDir } = resolveGitHubProfile('watch-team', { homeDir, create: true });
   const hostsFile = path.join(configDir, 'hosts.yml');
   let probes = 0;
