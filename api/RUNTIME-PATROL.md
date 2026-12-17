@@ -43,6 +43,11 @@ Patrol reconciles a stuck wait only once its retry deadline has passed.
 Exhausted verification and merge follow-ups are handed back without
 authorizing downstream work, and WatchBatches account for them as unresolved
 rather than reporting verification or merge success.
+Projects count verifier waits as pending verification and exclude both waits
+and exhaustion from recent completions. An exhausted route alone cannot
+satisfy a terminal or verified dependency; patrol records it as a dead
+prerequisite after the normal quiet period if no live replacement or valid
+delivery evidence exists.
 
 Old `lead_triage_incomplete` rows qualify for recovery only with matching
 transient triage provenance (including bound unresolved child results), zero

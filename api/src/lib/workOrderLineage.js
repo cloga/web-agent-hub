@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeRepo } = require('./githubAuth');
+const { VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { isActiveAppend } = require('./workOrderAppendLifecycle');
@@ -38,7 +39,7 @@ function isUnreachable(order, nowMs) {
   if (isClosed(order)) return true;
   if (lifecycleLeaseUntil(order) > nowMs || hasActiveDeliveryAppend(order)) return false;
   const phase = order.verificationStatus || order.status;
-  if (phase === 'lead_triage_incomplete' || order.status === 'lead_triage_incomplete') return true;
+  if (phase === VERIFIER_ROUTE_UNAVAILABLE || phase === 'lead_triage_incomplete' || order.status === 'lead_triage_incomplete') return true;
   if (['needs_human_decision', 'escalated', 'needs_lead_triage', 'pending_verification', 'preparing', 'verifying'].includes(phase)) return false;
   return (DEAD_STATUSES.has(order.status) || (isRejectedDelivery(order) && !isExecuting(order)))
     && !order.verificationReworkPending;

@@ -199,6 +199,21 @@ test('overview omits internal orders and does not count closed deliveries as rec
   assert.deepEqual(overview.recentCompleted.map((order) => order.workOrderId), ['valid']);
 });
 
+test('overview separates verifier-route waits and exhaustion from recent completions', () => {
+  const workOrders = ['waiting_verifier', 'verification_route_unavailable', 'verified'].map((verificationStatus) =>
+    buildWorkOrderListSummary({
+      workOrderId: verificationStatus, roomId: 'sm', projectRepo: 'Acme/Platform',
+      status: 'completed', verificationStatus, updatedAt: now,
+    }));
+  const overview = buildProjectOverview({
+    project: make(), sessions: [], memories: [], hosts: [], workOrders, nowMs,
+  });
+  assert.equal(overview.counts.pendingVerification, 1);
+  assert.equal(overview.counts.waitingOnYou, 0);
+  assert.equal(overview.counts.completedRecent, 1);
+  assert.deepEqual(overview.recentCompleted.map((order) => order.workOrderId), ['verified']);
+});
+
 function azureFixture() {
   const rows = new Map();
   const key = (partitionKey, rowKey) => JSON.stringify([partitionKey, rowKey]);
