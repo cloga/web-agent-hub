@@ -207,11 +207,12 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (linking) {
     ensureLinkable(await store.getSession(sessionId), project, hosts, nodeMap);
   } else {
-    const hostId = requestedHostId || project.defaultHostId;
     const nowMs = Date.now();
-    const candidates = hosts.filter((host) => (!hostId || host.hostId === hostId)
-      && isHostOnline(host, nowMs) && isHostExecutionHealthy(host, { requireSdk: host.adapterType === 'copilot-cli' }))
-      .sort((a, b) => a.hostId.localeCompare(b.hostId));
+    const candidates = hosts.filter((host) => (!requestedHostId || host.hostId === requestedHostId)
+      && host.status !== 'offline' && isHostOnline(host, nowMs)
+      && isHostExecutionHealthy(host, { requireSdk: host.adapterType === 'copilot-cli' }))
+      .sort((a, b) => Number(b.hostId === project.defaultHostId) - Number(a.hostId === project.defaultHostId)
+        || a.hostId.localeCompare(b.hostId));
     for (const host of candidates) {
       const workspace = projectWorkspace(host, project.primaryRepo);
       if (workspace) { hostChoice = { host, workspace }; break; }

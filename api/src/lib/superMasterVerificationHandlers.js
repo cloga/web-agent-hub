@@ -34,6 +34,7 @@ const {
   superMasterRunnerPayload,
 } = require('./superMaster');
 const { recoverTimedOutWorkOrder, TIMEOUT_SUGGESTION } = require('./superMasterTimeout');
+const { requiresRepoWrite } = require('./workOrderDequeueRouting');
 const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const {
   withSuperMasterLease,
@@ -455,6 +456,7 @@ function createSuperMasterVerificationHandlers({
         reason: '安全改派受限：当前子分诊会话无权访问绑定工单或目标节点。' };
     }
     const priorHosts = new Set(order.targetHostIds || Object.keys(order.nodes || {}));
+    const isWriteTask = requiresRepoWrite(order.configSnapshot?.executionMode);
     const roomScope = ownerSession.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
     const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession.participantConfigs, {
       projectRepo, toolkits: ownerSession.toolkits || [], member,
@@ -465,7 +467,7 @@ function createSuperMasterVerificationHandlers({
       const node = nodeMap.get(info.hostId);
       const workspace = resolveWorkOrderNodeWorkspace({ hostId: info.hostId, hostInfo: info, hostRecord: host,
         agentNode: node, member, projectRepo });
-      return workspace.ready && workspace.matchedGit?.pushHealth !== 'blocked'
+      return workspace.ready && (!isWriteTask || workspace.matchedGit?.pushHealth !== 'blocked')
         ? [{
           ...host,
           ...mergeAgentWithHeartbeat(node, host, Date.now(), member),

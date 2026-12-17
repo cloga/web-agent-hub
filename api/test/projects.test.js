@@ -730,6 +730,17 @@ test('a lost creation acknowledgement preserves the committed coordinator and pe
   assert.equal((await store.getSession(coordinatorSessionId)).sessionRole, PROJECT_COORDINATOR_ROLE);
 });
 
+test('coordinator skips a signed-out default without moving an explicit host request', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'copilot' }))).jsonBody.project.projectId;
+  await store.upsertHost({ hostId: 'copilot', copilotAuthStatus: 'signed_out' });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  assert.equal((await bind({ hostId: 'copilot' })).jsonBody.code, 'PROJECT_NO_HOST');
+  const result = await bind({});
+  assert.equal(result.status, 200);
+  assert.equal((await store.getSession(result.jsonBody.sessionId)).hostId, 'dsh');
+});
+
 test('concurrent opens on different hosts cannot act on the same pending reservation', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
   const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;

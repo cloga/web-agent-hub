@@ -11,6 +11,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
@@ -373,7 +374,7 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
-  async upsertHost(host, { maxRetries = 8, onCommitted, isUpdateAvailable } = {}) {
+  async upsertHost(host, { maxRetries = 8, onCommitted, isUpdateAvailable, authOnly = false, authObservedAtMs = Date.now() } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
@@ -383,6 +384,17 @@ class AzureStorageStore {
       const now = new Date(nowMs).toISOString();
       const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
       const cordon = readHostCordon(existing);
+      const adapterType = String(host.adapterType || parsed.adapterType || 'dsh');
+      const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(parsed, host.copilotAuthStatus, authObservedAtMs) : null;
+      if (authOnly) {
+        if (!auth || !existing) return null;
+        if (!supportsCas || !existing.etag || existing.etag === '*') throw new Error('Host auth update requires a storage ETag.');
+        const record = fitHostRecordToBudget({ ...parsed, ...auth });
+        return { record: { ...record, ...cordon }, entity: {
+          partitionKey: 'host', rowKey: safeHostId, lastSeenAt: existing.lastSeenAt, ...cordon,
+          payloadJson: JSON.stringify(record),
+        } };
+      }
       const askRuntimeFenceAt = nextAskRuntimeFence(host, parsed, nowMs);
       if (askRuntimeFenceAt === null) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
@@ -416,7 +428,13 @@ class AzureStorageStore {
       const merged = {
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
-        adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
+        adapterType,
+        ...(adapterType === 'copilot-cli' ? {
+          copilotAuthStatus: parsed.copilotAuthStatus,
+          copilotAuthObservedAt: parsed.copilotAuthObservedAt,
+          copilotAuthFailedAt: parsed.copilotAuthFailedAt,
+          ...auth,
+        } : {}),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
         ...normalizeStoredHostTelemetry(parsed),

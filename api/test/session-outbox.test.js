@@ -400,6 +400,29 @@ test('AzureStorageStore.upsertHost uses ETag CAS with 409/412 retry to prevent l
   assert.equal(merged.busy, true);
 });
 
+test('host auth-only updates preserve heartbeat fields and reject stale observations in both stores', async () => {
+  const azure = azureFixture().store;
+  azure.hostsTable = azure.sessionsTable;
+  const t0 = Date.now();
+  for (const store of [new MemoryStore(), azure]) {
+    const hostId = 'pc';
+    const write = (copilotAuthStatus, authObservedAtMs) => store.upsertHost({ hostId, copilotAuthStatus }, { authOnly: true, authObservedAtMs });
+    assert.equal(await write('signed_out', t0), null);
+    const before = await store.upsertHost({ hostId, adapterType: 'copilot-cli', activeTurnsCount: 2, activeTurnIds: ['a', 'b'] });
+    await write('signed_out', t0 + 2);
+    assert.equal(await write('authenticated', t0 + 1), null);
+    const failed = await store.getHost(hostId);
+    assert.equal(failed.copilotAuthStatus, 'signed_out');
+    assert.equal(failed.lastSeenAt, before.lastSeenAt);
+    assert.deepEqual(failed.activeTurnIds, before.activeTurnIds);
+    await write('authenticated', t0 + 3);
+    assert.equal(await write('signed_out', t0 + 2), null);
+    const recovered = await store.getHost(hostId);
+    assert.equal(recovered.copilotAuthStatus, 'authenticated');
+    assert.equal(recovered.copilotAuthFailedAt, undefined);
+  }
+});
+
 test('flushOutbox backs off after repeated failures and abandons non-denied poison pills after max attempts', async () => {
   const store = new MemoryStore();
   await store.createSession({ sessionId: 's_poison', memberId: 'owner', hostId: 'host' });

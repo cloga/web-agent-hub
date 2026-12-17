@@ -1467,6 +1467,7 @@ test('verifiers exclude known missing SDK and unscoped DSH nodes, including fall
   const base = { hostId: 'example-desktop', adapterType: 'copilot-cli', online: true };
   const healthy = { ...base, hostId: 'sdk-host', busy: true, controlPlane: { sdkStatus: 'available' } };
   for (const patch of [
+    { copilotAuthStatus: 'signed_out' },
     { sdkAvailable: false }, { readonlyCapable: false },
     { controlPlane: { sdkAvailable: false } }, { controlPlane: { readonlyCapable: false } },
     { controlPlane: { sdkStatus: 'unavailable' } }, { controlPlane: { sdkStatus: 'missing' } },

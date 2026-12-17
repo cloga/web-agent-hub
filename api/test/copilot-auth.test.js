@@ -278,3 +278,45 @@ test('handleAppendMessage persists allowlisted authRequired and senderHostId met
   assert.equal(invalid.status, 201);
   assert.equal(invalid.jsonBody.message.authRequired, undefined);
 });
+
+test('Copilot terminal receipts taint only the assigned runtime and recover without changing heartbeat freshness', async (t) => {
+  const { store } = setup(t);
+  const heartbeat = (body = {}) => handleHostHeartbeat(hostReq({ adapterType: 'copilot-cli', ...body }));
+  assert.equal((await heartbeat({ activeTurnsCount: 2 })).status, 200);
+  const before = await store.getHost('pc');
+  await store.createSession({ sessionId: 'session-auth', hostId: 'pc', memberId: 'owner' });
+  const receipt = (turnId, role, status, content, extra) => handleAppendMessage(
+    hostReq({ turnId, role, status, content, ...extra }, 'pc', { sessionId: 'session-auth' }), { store },
+  );
+  await receipt('github', 'system', 'failed', 'This session is not signed in.', { authRequired: { kind: 'github' } });
+  assert.notEqual((await store.getHost('pc')).copilotAuthStatus, 'signed_out');
+  assert.equal((await receipt('failed', 'system', 'failed', '⚠️ This session is not signed in.')).status, 201);
+  const failed = await store.getHost('pc');
+  assert.equal(failed.copilotAuthStatus, 'signed_out');
+  assert.ok(Number.isFinite(Date.parse(failed.copilotAuthFailedAt)));
+  assert.equal(failed.lastSeenAt, before.lastSeenAt);
+  assert.equal(failed.activeTurnsCount, 2);
+
+  await heartbeat({ copilotAuthStatus: 'unknown' });
+  await heartbeat();
+  const card = async () => (await handleSuperMasterDirectory(memberReq())).jsonBody.agents.find((host) => host.hostId === 'pc');
+  assert.equal((await card()).online, true);
+  assert.equal((await card()).copilotAuthStatus, 'signed_out');
+  assert.equal((await card()).authDegraded, true);
+  await receipt('still-failed', 'assistant', 'failed', 'Failed');
+  assert.equal((await store.getHost('pc')).copilotAuthStatus, 'signed_out');
+  await receipt('success', 'assistant', 'completed', 'Done');
+  assert.equal((await card()).copilotAuthStatus, 'authenticated');
+  assert.equal((await card()).authDegraded, false);
+  assert.equal((await store.getHost('pc')).copilotAuthFailedAt, undefined);
+
+  await heartbeat({ controlPlane: { copilotAuthStatus: 'signed_out' } });
+  assert.equal((await card()).copilotAuthStatus, 'signed_out');
+  store.agentNodes.set('pc', { agentId: 'pc', adapterType: 'copilot-cli', allowedMembers: ['*'], displayName: 'n'.repeat(16000) });
+  const compact = await handleSuperMasterDirectory(memberReq());
+  assert.equal(compact.status, 200);
+  assert.equal(compact.jsonBody.agentCapabilitiesCompacted, true);
+  assert.equal(compact.jsonBody.agents.find((host) => host.hostId === 'pc').copilotAuthStatus, 'signed_out');
+  await heartbeat({ copilotAuthStatus: 'authenticated' });
+  assert.equal((await card()).copilotAuthStatus, 'authenticated');
+});

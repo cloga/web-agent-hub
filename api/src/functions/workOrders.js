@@ -17,12 +17,14 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { isHostOnline } = require('../lib/hostCapacity');
+const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { copilotAuthStatus } = require('../lib/hostCopilotAuth');
 const {
   reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
 } = require('../lib/turnLiveness');
-const { evaluateDequeueHostCandidate, selectDequeueHost } = require('../lib/workOrderDequeueRouting');
-const { collectMachineLoads } = require('../lib/clusterModel');
+const { evaluateDequeueHostCandidate, selectDequeueHost, normalizeRequiredToolchains,
+  requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
+const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 const { hasHumanBoundary } = require('../lib/humanBoundaryGate');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -1614,6 +1616,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
 
   const taskType = gate.taskType;
   if (taskType === 'review') executionMode = 'readonly';
+  const isWriteTask = requiresRepoWrite(executionMode);
+  const requiredToolchains = normalizeRequiredToolchains(body.requiredToolchains ?? continuationSource?.configSnapshot?.requiredToolchains);
+  if (!requiredToolchains || (Object.hasOwn(body, 'requiredToolchains') && (!candidateHostIds || body.requiredToolchains === null))) {
+    return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
+      error: 'requiredToolchains accepts az and/or playwright with candidateHostIds.' } };
+  }
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
   let deliveryContract;
   try {
@@ -1633,13 +1641,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   let capacityWait = false;
   if (candidateHostIds) {
-    if (!effectiveProjectRepo?.repo || continuationOf || !['implementation', 'refactor'].includes(taskType)
-      || executionMode === 'readonly' || explicitWorkspaceId || Object.keys(workspaceOverrides).length
+    if (!effectiveProjectRepo?.repo || continuationOf || (isWriteTask && !['implementation', 'refactor'].includes(taskType))
+      || explicitWorkspaceId || Object.keys(workspaceOverrides).length
       || body.modelOverride || Object.keys(modelOverrides).length) {
       return { status: 400, jsonBody: { code: 'INVALID_ROUTING_CANDIDATES',
-        error: 'Load routing requires repo-bound implementation or refactor without continuation or host-specific overrides.' } };
+        error: 'Load routing requires a repo-bound implementation, refactor or restricted execution mode without continuation or host-specific overrides.' } };
     }
-    const githubConfig = await loadGithubReadinessBindings(store, member);
+    const githubConfig = isWriteTask ? await loadGithubReadinessBindings(store, member) : null;
     const routeNowMs = Date.now();
     const strictGate = evaluateStrictDelegationGate({ policy: superMasterPolicy, taskType, acceptanceCriteria, isSuperMasterDispatch });
     if (!strictGate.allowed) {
@@ -1647,8 +1655,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       return { status, jsonBody: details };
     }
     const { chosen, blockingTaintKeys, capacityBlockers } = selectDequeueHost({
-      hostMap, nodeMap, roomSession: session, member, candidateHostIds,
-      targetRepo: effectiveProjectRepo, isWriteTask: true, nowMs: routeNowMs,
+      hostMap, nodeMap, roomSession: session, member, candidateHostIds, requiredToolchains,
+      targetRepo: effectiveProjectRepo, isWriteTask, nowMs: routeNowMs,
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, routeNowMs, member, githubConfig, {
         preserveReportedGitCapabilities: true,
       }),
@@ -1657,7 +1665,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     if (!chosen && !capacityWait) {
       return { status: 409, jsonBody: { code: 'NO_QUALIFIED_ROUTING_HOST',
         error: blockingTaintKeys.length ? `No candidate is schedulable; cluster taints blocked eligible hosts: ${blockingTaintKeys.join(', ')}.`
-          : 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.',
+          : isWriteTask ? 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.'
+            : 'No authorized candidate has a matching workspace and is ready to run this order.',
         ...(blockingTaintKeys.length ? { blockingTaintKeys } : {}),
       } };
     }
@@ -1736,6 +1745,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const dispatchIdentity = {
     roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
+    requiredToolchains,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
@@ -1853,7 +1863,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           policy: superMasterPolicy,
           taskType,
           acceptanceCriteria,
-          targetNodeSnapshots: [{ hostId: hid, matchedGit: wsCheck.matchedGit }],
+          targetNodeSnapshots: isWriteTask ? [{ hostId: hid, matchedGit: wsCheck.matchedGit }] : [],
           isSuperMasterDispatch,
         });
         if (!strictGate.allowed) {
@@ -1961,6 +1971,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       configSnapshot: {
         executionMode,
         taskType,
+        ...(requiredToolchains.length ? { requiredToolchains } : {}),
         detectedHighRiskActions: Array.isArray(body.riskActions) && body.riskActions.some((action) => String(action || '').trim())
           ? gate.detectedHighRiskActions : [],
         ...(effectiveProjectRepo ? { projectRepo: effectiveProjectRepo } : {}),
@@ -2291,12 +2302,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       policy: superMasterPolicy,
       taskType,
       acceptanceCriteria,
-      targetNodeSnapshots: [nodeSnap],
+      targetNodeSnapshots: isWriteTask ? [nodeSnap] : [],
       isSuperMasterDispatch,
     });
     if (!strictGate.allowed) {
       const { status, allowed, ...details } = strictGate;
       return { status, jsonBody: details };
+    }
+
+    if (perm.allowed && copilotAuthStatus(hostRecord) === 'signed_out') {
+      return { status: 409, jsonBody: { code: 'TARGET_HOST_COPILOT_SIGNED_OUT', hostId: hid,
+        error: 'The target host is signed out of Copilot CLI.' } };
+    }
+    if (perm.allowed && requiredToolchainTaints(hostRecord || {}, requiredToolchains).length) {
+      return { status: 409, jsonBody: { code: 'TARGET_TOOLCHAINS_UNAVAILABLE', hostId: hid,
+        error: 'The target host has not verified the required toolchains.' } };
     }
 
     const hasBoundProjectRepo = Boolean(effectiveProjectRepo && effectiveProjectRepo.repo);
@@ -2594,6 +2614,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
+    ...(requiredToolchains.length ? { requiredToolchains } : {}),
     ...deliveryFields(nowIso),
     dispatchSource,
     reasoningEffort: workOrderReasoningEffort,
@@ -2954,6 +2975,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       || !workspace?.ready || workspace.workspaceId !== snapshot.workspaceId
       || workspace.workspacePath !== snapshot.workspacePath
       || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath
+      || (meta?.kind === LEAD_TRIAGE_CONTINUATION && (!isHostExecutionHealthy(heartbeat, { requireSdk: true })
+        || requiredToolchainTaints(heartbeat, order.configSnapshot?.requiredToolchains).length))
       || (hostRestart && (!isHealthyHostRecoveryRoute(route) || !isWritableHostRecoveryRoute(route)))) {
       return automationRouteRevoked();
     }
@@ -4383,7 +4406,8 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const preferredWorkspaceId = preferredHostId ? spec.workspaceId || '' : '';
   const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
-  const isWriteTask = execMode !== 'readonly';
+  const isWriteTask = requiresRepoWrite(execMode);
+  const requiredToolchains = wo.configSnapshot?.requiredToolchains;
   const taskType = spec.taskType || wo.taskType || 'implementation';
   const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
   const checkedRoute = async (targetHostId, currentRoom, currentMaps, at, loads) => {
@@ -4408,7 +4432,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const github = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
     const result = evaluateDequeueHostCandidate(targetHostId, {
       ...currentMaps, member, roomHostIds: currentRoom.isSuperMaster ? null : new Set(getRoomHostIds(currentRoom)),
-      preferredWorkspaceId,
+      preferredWorkspaceId, requiredToolchains,
       targetRepo, isWriteTask, nowMs: at, requireVerifiedWriteReadiness: true, requireAvailableCapacity: true,
       machineLoads: loads || collectMachineLoads([...currentMaps.hostMap.values()], at),
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, at, member, github, { preserveReportedGitCapabilities: true }),
@@ -4417,7 +4441,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     if (preferredWorkspaceId && result.candidate.workspaceId !== preferredWorkspaceId) return reject('workspace_changed');
     if (!evaluateStrictDelegationGate({
       policy, taskType, acceptanceCriteria: wo.acceptanceCriteria, isSuperMasterDispatch: smOrder,
-      targetNodeSnapshots: [{ matchedGit: result.candidate.workspace?.git }],
+      targetNodeSnapshots: isWriteTask ? [{ matchedGit: result.candidate.workspace?.git }] : [],
     }).allowed) return reject('strict_delegation_denied');
     return { ...result, policy };
   };
@@ -4429,7 +4453,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   } : selectDequeueHost({
     ...maps, roomSession, member, preferredHostId, preferredWorkspaceId,
     candidateHostIds: controlled ? queuedClaimHostIds(wo) : spec.candidateHostIds,
-    targetRepo, isWriteTask, nowMs,
+    targetRepo, isWriteTask, nowMs, requiredToolchains,
     mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
       preserveReportedGitCapabilities: true,
     }),

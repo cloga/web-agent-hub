@@ -755,6 +755,7 @@ function computeDispatchKey({
   targetHostIds = [],
   executionMode = '',
   taskType = '',
+  requiredToolchains = [],
 } = {}) {
   const explicitRaw = String(dispatchKey || idempotencyKey || '').trim().slice(0, 120);
   if (explicitRaw) {
@@ -776,6 +777,7 @@ function computeDispatchKey({
     targetHostIds: normalizedTargets,
     executionMode: String(executionMode || ''),
     taskType: String(taskType || ''),
+    ...(requiredToolchains.length ? { requiredToolchains } : {}),
   };
   const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
   if (!projectRepo && !deliveryContract && !dependsOn.length) return { key: hash(payload), explicit: false };

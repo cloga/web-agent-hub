@@ -12,6 +12,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
@@ -193,15 +194,27 @@ class MemoryStore {
     this._ledgerRevision += 1;
   }
 
-  async upsertHost(host, { onCommitted, isUpdateAvailable } = {}) {
+  async upsertHost(host, { onCommitted, isUpdateAvailable, authOnly = false, authObservedAtMs = Date.now() } = {}) {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
+    const adapterType = host.adapterType || existing.adapterType;
+    const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(existing, host.copilotAuthStatus, authObservedAtMs) : null;
+    if (authOnly) {
+      if (!auth || !existing.hostId) return null;
+      const record = { ...existing, ...auth };
+      this.hosts.set(host.hostId, record);
+      return record;
+    }
     const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
     if (askRuntimeFenceAt === null) return null;
     const { cordoned, cordonedAt, cordonedReason, ...merged } = {
       ...existing,
       ...host,
+      copilotAuthStatus: adapterType === 'copilot-cli' ? existing.copilotAuthStatus : undefined,
+      copilotAuthObservedAt: adapterType === 'copilot-cli' ? existing.copilotAuthObservedAt : undefined,
+      copilotAuthFailedAt: adapterType === 'copilot-cli' ? existing.copilotAuthFailedAt : undefined,
+      ...auth,
       ...normalizeHostCapacity(host),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,

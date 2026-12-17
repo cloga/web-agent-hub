@@ -22,6 +22,7 @@ const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = requir
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
 const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
+const { copilotAuthStatus, normalizeCopilotAuthStatus } = require('../lib/hostCopilotAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
@@ -371,6 +372,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       return { ...ws, git };
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
+  const authStatus = adapterType === 'copilot-cli' ? copilotAuthStatus({ ...hb, adapterType }) : undefined;
   const version = (hb && hb.version) || '';
   const recommended = recommendedAdapterRelease(adapterType);
   const updateAvailable = isHostUpdateAvailable(adapterType, hb, recommended);
@@ -389,6 +391,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     hiddenWorkspaces: (node && node.hiddenWorkspaces) || {},
     managed: Boolean(node),
     online,
+    ...(authStatus ? { copilotAuthStatus: authStatus, authDegraded: authStatus === 'signed_out' } : {}),
     ...capacity,
     ...projectHostTelemetry(hb, now),
     lastSeenAt,
@@ -579,11 +582,13 @@ async function handleHostHeartbeat(request) {
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
   const adapterType = body.adapterType || node?.adapterType || 'dsh';
+  const authStatus = normalizeCopilotAuthStatus(body.copilotAuthStatus ?? body.controlPlane?.copilotAuthStatus);
   let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
     adapterType,
+    ...(authStatus ? { copilotAuthStatus: authStatus } : {}),
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
@@ -608,6 +613,7 @@ async function handleHostHeartbeat(request) {
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
   }, {
+    authObservedAtMs: requestStartedAtMs,
     onCommitted: (prior) => { previous = prior; },
     isUpdateAvailable: (host) => isHostUpdateAvailable(node?.adapterType || host.adapterType, host),
   });

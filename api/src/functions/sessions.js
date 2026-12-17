@@ -2,6 +2,7 @@
 
 const { persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { observeCopilotTurn } = require('../lib/hostCopilotAuth');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -1407,6 +1408,7 @@ async function handleAppendMessage(request, {
     message = persistedMessage || await store.appendMessage(sessionId, isRoom || session.isSuperMaster ? entry
       : await require('../lib/sessionQueue').bindDirectAssistantSteers(store, session, entry, steeredTurnIds), { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
+  if (!orphanRecovery) await observeCopilotTurn(store, hostAuth.hostId, message);
   await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
