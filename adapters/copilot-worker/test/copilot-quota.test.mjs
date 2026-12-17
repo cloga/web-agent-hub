@@ -110,3 +110,42 @@ test('missing quota RPC and auth errors are unavailable without leaking exceptio
   assert.ok(warnings.every((line) => !line.includes('secret')));
   await collector.stop();
 });
+
+test('a stalled quota cleanup cannot block worker shutdown or start another quota client', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  let created = 0;
+  let stopping = 0;
+  let releaseCleanup;
+  const cleanup = new Promise((resolve) => { releaseCleanup = resolve; });
+  t.after(releaseCleanup);
+  const warnings = [];
+  const collector = createCopilotQuotaCollector({
+    logger: { warn: (line) => warnings.push(line) },
+    createClient: () => {
+      created++;
+      return {
+        async start() {},
+        async forceStop() { stopping++; await cleanup; },
+        rpc: { account: { getQuota: async () => rpcResult(90) } },
+      };
+    },
+  });
+  collector.start();
+  await setImmediate();
+  assert.equal(stopping, 1, 'the dedicated SDK client is being disposed');
+  collector.invalidateAuth();
+  collector.afterTurn();
+  t.mock.timers.tick(300_000);
+  assert.equal(created, 1, 'keep the retiring client single-flight');
+  let stopped = false;
+  const shutdown = collector.stop().then(() => { stopped = true; });
+  t.mock.timers.tick(5_000);
+  await setImmediate();
+  assert.equal(stopped, true, 'cleanup must not block worker stop/drain indefinitely');
+  assert.equal(warnings.length, 1);
+  assert.equal(collector.getSnapshot(), null);
+  releaseCleanup();
+  await shutdown;
+  await setImmediate();
+  assert.equal(created, 1, 'no auth retry after stop');
+});

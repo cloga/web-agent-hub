@@ -12642,9 +12642,10 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaPicker } = window.HubComposerMenus;
   let quotaPicker;
   function copilotQuotaContext(session) {
-    if (!session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
+    if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
     const host = getHostInfo(session.hostId);
     return (host?.adapterType || session.agentType) === 'copilot-cli'
       ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host }
@@ -12653,59 +12654,10 @@
 
   function renderCopilotQuota() {
     if (!els.copilotQuotaPicker) return;
-    quotaPicker ||= window.createCopilotQuotaPicker({
-      picker: els.copilotQuotaPicker, button: els.copilotQuotaBtn, panel: els.copilotQuotaPanel, close: closeComposerMenu,
+    quotaPicker ||= createCopilotQuotaPicker({
+      picker: els.copilotQuotaPicker, button: els.copilotQuotaBtn, panel: els.copilotQuotaPanel,
     });
     quotaPicker.render(state.gameRoom?.active ? null : copilotQuotaContext(getActiveSession()));
-  }
-
-  function closeComposerMenu(button, menu, restoreFocus = false) {
-    menu.classList.add('hidden');
-    button.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) button.focus();
-  }
-
-  function bindComposerMenu(button, menu) {
-    const items = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((item) => item.getClientRects().length);
-    const open = (last = false) => {
-      if (button.getAttribute('aria-disabled') === 'true') return;
-      menu.classList.remove('hidden');
-      button.setAttribute('aria-expanded', 'true');
-      const visible = items();
-      visible.at(last ? -1 : 0)?.focus();
-    };
-    button.addEventListener('click', () => {
-      if (menu.classList.contains('hidden')) open();
-      else closeComposerMenu(button, menu, true);
-    });
-    button.addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      event.preventDefault();
-      open(event.key === 'ArrowUp');
-    });
-    menu.addEventListener('keydown', (event) => {
-      if (event.key === 'Tab' && event.shiftKey) {
-        event.preventDefault();
-        event.stopPropagation();
-        closeComposerMenu(button, menu, true);
-        return;
-      }
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const visible = items();
-      const i = visible.indexOf(document.activeElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? visible.length - 1
-        : (i + (event.key === 'ArrowUp' ? -1 : 1) + visible.length) % visible.length;
-      visible[next]?.focus();
-    });
-    menu.addEventListener('focusout', (event) => {
-      if (event.relatedTarget && !menu.contains(event.relatedTarget) && event.relatedTarget !== button) {
-        closeComposerMenu(button, menu);
-      }
-    });
-    document.addEventListener('click', (event) => {
-      if (!button.contains(event.target) && !menu.contains(event.target)) closeComposerMenu(button, menu);
-    });
   }
 
   function renderExecutionModes() {
@@ -15155,9 +15107,10 @@
       && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
     );
     if (env.type === 'turn.done') {
-      const quotaContext = copilotQuotaContext(roomSession);
+      const copilotUsage = env.payload?.copilotUsage;
+      const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
       if (quotaContext && env.hostId === roomSession.hostId) {
-        quotaPicker?.remember(quotaContext.key, env.payload?.copilotUsage, executionStepAt(env.ts));
+        quotaPicker?.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
       }
       if (isActive) renderCopilotQuota();
       stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);

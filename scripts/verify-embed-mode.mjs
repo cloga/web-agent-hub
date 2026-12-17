@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs) {
-  const copilotQuotaJs = readFileSync(new URL('../web/copilot-quota.js', import.meta.url), 'utf8');
+  const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -108,7 +108,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(i18nJs)});
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(timelineJs)});
-      win.eval(${JSON.stringify(copilotQuotaJs)});
+      win.eval(${JSON.stringify(composerMenusJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

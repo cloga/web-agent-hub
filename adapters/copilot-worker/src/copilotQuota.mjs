@@ -51,6 +51,7 @@ export function createCopilotQuotaCollector({ createClient, logger = console }) 
   let poll;
   let afterTurnTimer;
   let inFlight;
+  let stopping;
   let controller;
   let retryAfterAuth = false;
   let lastAttemptAt = -Infinity;
@@ -133,7 +134,17 @@ export function createCopilotQuotaCollector({ createClient, logger = console }) 
       clearInterval(poll);
       clearTimeout(afterTurnTimer);
       controller?.abort('stopped');
-      return inFlight;
+      if (!inFlight || stopping) return stopping;
+      // Bound the caller's wait without releasing the retiring client's single-flight slot.
+      const pending = inFlight;
+      const shutdown = new AbortController();
+      const timeout = setTimeout(() => shutdown.abort('shutdown_timeout'), TIMEOUT_MS);
+      timeout.unref?.();
+      stopping = withAbortSignal(() => pending, shutdown.signal).catch((error) => {
+        if (!shutdown.signal.aborted) throw error;
+        logger.warn('[copilot-worker] Timed out waiting for quota SDK shutdown.');
+      }).finally(() => clearTimeout(timeout));
+      return stopping;
     },
   };
 }

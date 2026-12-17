@@ -482,6 +482,15 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         assert.equal(await quota.getAttribute('data-quota-state'), 'unlimited', 'Super Master falls back to Chat when Premium is absent');
         await quota.click();
         assert.match(await page.locator('#copilot-quota-panel').textContent(), /Chat · 不限量/);
+        await page.evaluate(() => {
+          const send = (turnId, offset, payload) => window.uxFixture.handleHubEvent({
+            type: 'turn.done', sessionId: 'sm-1', hostId: 'host-1', turnId,
+            ts: Date.now() + offset, payload: { length: 0, participantId: 'sm_epoch_1', ...payload },
+          });
+          send('sm-usage', 0, { copilotUsage: { currentTokens: 25, tokenLimit: 100 } });
+          send('sm-watch-report', 1, {});
+        });
+        assert.match(await page.locator('#copilot-quota-panel').textContent(), /25 \/ 100 tokens/);
         await page.keyboard.press('Escape');
         assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
         const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
@@ -798,6 +807,13 @@ test('embed-only controls stay out of the main page and Escape closes the menu b
       window.uxFixture.embedState.site = { allowedOrigins: [location.origin] };
     });
     await embed.evaluate(renderLocalState, 'idle');
+    await embed.evaluate(() => {
+      const { state, renderHosts } = window.uxFixture;
+      state.member.role = 'owner';
+      state.sessions.find((session) => session.sessionId === state.activeSessionId).hostId = 'host-1';
+      renderHosts();
+    });
+    assert.equal(await frame.locator('#copilot-quota-btn').isVisible(), false, 'embed config omits account quota');
     for (const selector of ['#embed-open-main', '#embed-close']) {
       const control = frame.locator(selector);
       assert.ok(await control.isVisible(), `${selector} is visible in the embedded topbar`);
@@ -1193,13 +1209,21 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         await quotaPanel.waitFor({ state: 'visible' });
         assert.equal(await quota.getAttribute('aria-expanded'), 'true');
         assert.match(await quotaPanel.textContent(), /20%.*80\s*\/\s*100.*剩余 20.*重置.*Chat.*70%.*更新/);
-        await page.evaluate(() => {
+        const completeTurn = (offset, payload) => page.evaluate(({ offset, payload }) => {
           window.uxFixture.handleHubEvent({
-            type: 'turn.done', sessionId: 'copilot-chat', hostId: 'host-1', turnId: 'quota-fixture-turn',
-            ts: new Date().toISOString(), payload: { length: 0, copilotUsage: { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 } },
+            type: 'turn.done', sessionId: 'copilot-chat', hostId: 'host-1', turnId: `quota-turn-${offset}`,
+            ts: Date.UTC(2026, 11, 17) + offset, payload: { length: 0, ...payload },
           });
-        });
-        assert.match(await quotaPanel.textContent(), /当前会话上下文 · 25 \/ 100 tokens.*输入 \/ 输出 12 \/ 0 tokens/);
+        }, { offset, payload });
+        const attested = /当前会话上下文 · 25 \/ 100 tokens.*输入 \/ 输出 12 \/ 0 tokens/;
+        await completeTurn(0, { copilotUsage: { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 } });
+        assert.match(await quotaPanel.textContent(), attested);
+        await completeTurn(2, {});
+        assert.match(await quotaPanel.textContent(), attested, 'older workers can omit usage');
+        await completeTurn(3, { copilotUsage: { currentTokens: -1, tokenLimit: '103', inputTokens: 1.5 } });
+        assert.match(await quotaPanel.textContent(), attested, 'bad values do not erase or advance the sample');
+        await completeTurn(1, { copilotUsage: { currentTokens: 26, tokenLimit: 100, inputTokens: 0, outputTokens: 1 } });
+        assert.match(await quotaPanel.textContent(), /当前会话上下文 · 26 \/ 100 tokens.*输入 \/ 输出 0 \/ 1 tokens/);
         const panel = await quotaPanel.boundingBox();
         assert.ok(panel && panel.x >= 0 && panel.x + panel.width <= width + 1, `quota panel fits ${width}px`);
         await page.keyboard.press('Escape');
