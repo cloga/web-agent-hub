@@ -104,7 +104,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             createdAt: at(-2000), durationMs: 3700 };
           const oldTurn = sessionId + '-old';
           const oldPrompt = { messageId: 'old-prompt', role: 'user', turnId: oldTurn,
-            content: 'Previous prompt' + '\\n\\nEarlier context.'.repeat(35), createdAt: at(-11000) };
+            content: 'Previous prompt' + '\\n\\nEarlier context.'.repeat(65), createdAt: at(-11000) };
           const oldSteer = { messageId: 'old-steer', role: 'user', turnId: oldTurn + '-steer',
             content: 'Previous steering note', createdAt: at(-8000) };
           const old = { messageId: 'old-reply', role: 'assistant', turnId: oldTurn,
@@ -177,10 +177,11 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(!row()?.querySelector('.live-progress-current')?.textContent.includes(runaway[1].label),
             'stale wrap-up replay does not reappear as current progress');
           const live = row();
-          check(before(bubble(first.content), live) && before(bubble(second.content), live),
-            'both progress replies must precede their live row (present: ' + !!live + ')');
+          check(before(messageRow(first.messageId), live) && before(messageRow(second.messageId), live)
+            && before(live?.querySelector('[data-text-epoch="0"]'), live?.querySelector('.live-process-card')),
+            'native progress messages keep their place and streamed narration remains before its tools');
           check(bubbles(first.content).length === 2, 'identical text in old history is not collapsed into this turn');
-          const progressBubbles = () => [bubble(first.content), bubble(second.content)];
+          const progressBubbles = () => [first, second].map((msg) => messageRow(msg.messageId)?.querySelector('.msg-bubble'));
           check(progressBubbles().every((el) => el && !duration(el)), 'live progress replies have no static turn duration');
           check(progressBubbles().every((el) => {
             const actions = el?.closest('.msg-row')?.querySelector('.msg-actions');
@@ -262,7 +263,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             tools: observed.tools, traceRevision: 3 });
           await settle();
           check(status().includes('1 项运行中') && row().querySelector('[data-turn-started-at]')?.dataset.turnStartedAt === String(now - 4000)
-            && (room ? before(bubble(second.content), row()) : before(bubble('Later question'), row())),
+            && (room ? before(messageRow(second.messageId), row()) : before(bubble('Later question'), row())),
           'reconstructed stream recovers the clock, trace, and last known anchor');
           const terminal = { role: 'assistant', messageId: 'final', turnId, content: 'Synthetic final answer',
             createdAt: at(10), toolCallCount: 2, durationMs: 8100,

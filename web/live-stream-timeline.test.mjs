@@ -9,9 +9,37 @@ const start = source.indexOf('  const EXECUTION_TRACE_LIMIT');
 const end = source.indexOf('  function startFrontendVersionChecks', start);
 const scope = { window: {} };
 runInNewContext(`${timeline}\n${source.slice(start, end)}`, scope);
-const { archive, entries, noteFromHint } = scope.window.LiveStreamTimeline;
+const { noteFromHint, parts } = scope.window.LiveStreamTimeline;
 
-test('live text epochs and tool calls interleave without replayed narration or final answer copies', () => {
+test('ordered parts keep both prose epochs, merge consecutive calls, and ignore legacy echoes', () => {
+  let stream = { turnId: 'live', text: '', tools: [] };
+  const delta = (textEpoch, delta, extra) => {
+    stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, { textEpoch, delta, ...extra }) };
+  };
+  const tool = (ordinal, label) => {
+    stream = { ...stream, ...scope.appendExecutionStep(stream, label, ordinal ? {
+      traceRevision: ordinal, totalCount: ordinal, step: { ordinal, revision: ordinal, label, status: 'running' },
+    } : {}) };
+  };
+  delta(0, 'First narration');
+  const firstKey = parts(stream)[0].key;
+  tool(0, 'First narration');
+  delta(1, '');
+  tool(0, 'First narration');
+  tool(1, 'Read');
+  tool(2, 'Search');
+  delta(1, 'Second narration');
+  delta(2, '', { archivedText: 'Second narration' });
+  tool(3, 'Check');
+  delta(2, 'Final answer');
+  const sequence = parts(stream);
+  assert.equal(sequence[0].key, firstKey);
+  assert.deepEqual(Array.from(sequence, (part) => part.text || Array.from(part.rows, (entry) => entry.step?.label)),
+    ['First narration', ['Read', 'Search'], 'Second narration', ['Check'], 'Final answer']);
+  assert.equal(new Set(Array.from(sequence, (part) => part.key)).size, 5);
+});
+
+test('late steps and repeated resets update their original parts without losing observed text', () => {
   let stream = { text: '', tools: [] };
   const delta = (payload) => { stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, payload) }; };
   const tool = (payload) => { stream = { ...stream, ...scope.appendExecutionStep(stream, payload.label, payload) }; };
@@ -34,18 +62,69 @@ test('live text epochs and tool calls interleave without replayed narration or f
   delta({ delta: '', textEpoch: 3, archivedText: null });
   delta({ delta: 'Final answer, updated', textEpoch: 3 });
   assert.equal(stream.text, 'Final answer, updated');
-  assert.deepEqual(Array.from(entries(stream, 2).rows, (row) => row.note?.text || row.step.label),
-    [first, 'read', second, 'check']);
-  assert.equal(entries(stream, 2).rows[1].step.status, 'success');
+  const sequence = parts(stream);
+  assert.deepEqual(Array.from(sequence, (part) => part.text || part.rows[0].step.label),
+    [first, 'read', second, 'check', 'Final answer', 'Final answer, updated']);
+  assert.equal(sequence[1].rows[0].step.status, 'success');
 });
 
-test('authoritative reset recovers buffered prose and enriches a racing snapshot in place', () => {
-  const stream = { text: 'Partial', textEpoch: 1 };
-  const patch = archive(stream, {}, 2, 0);
+test('non-stepped progress stays between the observed prose epochs at the same tool count', () => {
+  let stream = { turnId: 'live', text: '', tools: [] };
+  const delta = (textEpoch, text) => {
+    stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, { textEpoch, delta: text }) };
+  };
+  const note = (label, metadata = {}) => {
+    stream = { ...stream, ...scope.appendExecutionStep(stream, label, { traceRevision: 0, ...metadata }) };
+  };
+  const order = (value, options) => Array.from(parts(value, options), (part) => part.type === 'text' ? part.text
+    : [part.active, ...Array.from(part.rows, (row) => row.note?.text || row.step?.label)]);
+  note('Initial intent');
+  delta(0, 'First prose');
+  note('Continuing');
+  assert.deepEqual(order(stream), [[false, 'Initial intent'], 'First prose', [true, 'Continuing']]);
+  delta(1, '');
+  note('Subagent started');
+  delta(1, 'Second prose');
+  note('Subagent started');
+  note('Steering accepted', { steeredTurnId: 'steer', steerRevision: 1 });
+  const expected = [[false, 'Initial intent'], 'First prose', [false, 'Continuing', 'Subagent started'],
+    'Second prose', [true, 'Subagent started', 'Steering accepted']];
+  assert.deepEqual(order(stream), expected);
+
+  const next = { turnId: 'next', text: 'Final prose', tools: [],
+    ...noteFromHint({ turnId: 'next' }, 'Next fragment intent', 0) };
+  assert.deepEqual(order(scope.combineExecutionTraces([stream, next], next.turnId),
+    { completed: true, finalText: next.text }), [
+    ...expected.slice(0, -1), [false, 'Subagent started', 'Steering accepted', 'Next fragment intent'], 'Final prose',
+  ]);
+});
+
+test('a multi-epoch reconnect preserves observed epochs and recovers only evidenced unseen prose', () => {
+  let stream = { turnId: 'live', text: '', tools: [] };
+  const update = (payload, snapshot) => {
+    stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, payload, snapshot),
+      ...(snapshot ? scope.restoreExecutionTrace(stream, payload) : {}) };
+  };
+  update({ delta: 'Partial' });
+  const original = parts(stream)[0].key;
+  update({ delta: '', textEpoch: 1 });
+  update({ text: 'Current', archivedText: 'Buffered since reconnect', textEpoch: 4, traceRevision: 3, totalCount: 3,
+    tools: Array.from({ length: 3 }, (_, i) => ({ ordinal: i + 1, revision: i + 1, label: `Tool ${i + 1}` })) }, true);
+  update({ textEpoch: 4, archivedText: 'Buffered since reconnect', delta: '' });
+  const sequence = parts(stream);
+  assert.equal(sequence[0].key, original);
+  assert.deepEqual(Array.from(sequence, (part) => part.text || part.total), ['Partial', 2, 'Buffered since reconnect', 1, 'Current']);
+  assert.deepEqual(Array.from(sequence.filter((part) => part.type === 'text'), (part) => part.textEpoch), [0, 3, 4]);
+});
+
+test('an authoritative reset fills buffered text without moving its known ordinal boundary', () => {
+  let stream = { text: 'Partial', textEpoch: 1, textAfter: 0 };
+  stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, { textEpoch: 2, delta: '' }) };
   const complete = { textEpoch: 2, archivedText: 'Partial `#334`' };
-  const notes = archive({ ...patch, textEpoch: 2 }, complete, 2, 1).timelineNotes;
-  assert.deepEqual(Array.from(notes, ({ id, after, text }) => [id, after, text]), [[1, 0, 'Partial `#334`']]);
-  assert.equal(archive({ text: '', textEpoch: 1 }, complete, 2, 0).timelineNotes[0].text, 'Partial `#334`');
+  const enriched = scope.mergeStreamTextWithProgress({ ...stream, totalCount: 1 }, complete);
+  assert.deepEqual(Array.from(enriched.textParts, ({ textEpoch, after, text }) => [textEpoch, after, text]),
+    [[1, 0, 'Partial `#334`']]);
+  assert.equal(scope.mergeStreamTextWithProgress({ text: '', textEpoch: 1 }, complete).textParts[0].text, 'Partial `#334`');
 });
 
 test('host startup and queue hints are live status, not completed narration', () => {
@@ -59,7 +138,7 @@ test('host startup and queue hints are live status, not completed narration', ()
     { label: '已排队（当前队列 1 条），将在本轮结束后自动执行…', traceRevision: 0 },
   ]) {
     stream = { ...stream, ...scope.appendExecutionStep(stream, payload.label, payload) };
-    assert.equal(entries(stream, 0).rows.length, 0, payload.label);
+    assert.equal(parts(stream).length, 0, payload.label);
   }
 });
 
@@ -80,7 +159,7 @@ test('runaway alert events update only the banner, even before the stream observ
     // Both 1:1 handlers calculate the banner and timeline patches from the old stream.
     stream = { ...stream, ...patchAlert(stream, payload),
       ...scope.appendExecutionStep(stream, payload.label, payload) };
-    assert.equal(entries(stream, 0).rows.length, 0, code);
+    assert.equal(parts(stream, { hint: stream.tool }).length, 0, code);
     assert.equal(stream.tool, progress, code);
     assert.equal(scope.snapshotToolHint(stream, { tool: payload.label, runawayAlert }), progress, code);
     if (severity === 'error') assert.equal(stream.runawayAlert.label, label);
@@ -97,7 +176,7 @@ test('a genuine progress hint or trace step is not dropped just because an alert
     runawayAlert, traceRevision: 1, totalCount: 1,
     step: { ordinal: 1, revision: 1, status: 'running', label: 'Read file' },
   }) };
-  assert.deepEqual(Array.from(entries(stream, 1).rows, (row) => row.note?.text || row.step.label),
+  assert.deepEqual(Array.from(parts(stream)[0].rows, (row) => row.note?.text || row.step.label),
     [progress, 'Read file']);
 });
 
@@ -106,7 +185,7 @@ test('distinct notes with the same prefix survive until the visible bounded wind
   for (let index = 0; index < 106; index++) {
     stream = { ...stream, ...noteFromHint(stream, `This progress prefix stays the same: ${index}`, 0) };
   }
-  const window = entries(stream, 0);
+  const [window] = parts(stream);
   assert.equal(window.rows.length, 100);
   assert.equal(window.omitted, true);
   assert.match(window.rows[0].note.text, /: 6$/);
@@ -119,6 +198,9 @@ test('persisted legacy executionTrace sits alongside turns without any trace dat
   const ordered = scope.attachCompletedExecutionTraces([traced, plain], []);
   const trace = ordered.find((item) => item._completedExecutionTrace)?._completedExecutionTrace;
   assert.deepEqual(Array.from(trace.tools, (step) => step.label), ['Read', 'Checked']);
+  assert.deepEqual(Array.from(parts(trace, { completed: true, finalText: traced.content }), (part) => part.type),
+    ['tool_group', 'text']);
+  assert.deepEqual(Array.from(parts({}, { completed: true, finalText: plain.content }), (part) => part.type), ['text']);
   assert.equal(ordered.at(-1), plain);
   assert.equal(ordered.length, 3);
 });

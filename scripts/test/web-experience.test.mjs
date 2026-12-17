@@ -185,6 +185,20 @@ function traceFixture() {
   return context;
 }
 
+test('steered trace fragments offset tool ordinals without rekeying the live prose', () => {
+  const context = traceFixture();
+  const step = (label) => ({ ordinal: 1, revision: 1, label, status: 'success' });
+  const live = { turnId: 'live', textEpoch: 1, textAfter: 1, text: 'Final',
+    textParts: [{ textEpoch: 0, after: 0, text: 'Checking' }], tools: [step('Read')], totalCount: 1 };
+  const timeline = context.window.LiveStreamTimeline;
+  const previous = { turnId: 'steered', tools: [step('Search')], totalCount: 1 };
+  const merged = context.combineExecutionTraces([previous, live], live.turnId);
+  const sequence = timeline.parts(merged, { completed: true, finalText: 'Final' });
+  assert.deepEqual(Array.from(sequence, (part) => part.text || part.rows[0].ordinal), [1, 'Checking', 2, 'Final']);
+  assert.deepEqual(Array.from(sequence.filter((part) => part.type === 'text'), (part) => part.key),
+    Array.from(timeline.parts(live).filter((part) => part.type === 'text'), (part) => part.key));
+});
+
 test('execution timestamps use local HH:MM:SS, accept epoch/ISO and reject invalid values', () => {
   const context = traceFixture();
   const at = new Date(2026, 11, 12, 3, 4, 5).getTime();

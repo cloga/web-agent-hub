@@ -21,67 +21,108 @@
     return isEcho(label, comparable(alert?.label), 160);
   }
 
-  function appendNote(stream, raw, after, archiveEpoch = null) {
-    const text = clean(raw);
-    const notes = stream.timelineNotes || [];
-    if (!text) return {};
-    if (archiveEpoch !== null && notes.some((note) => note.archiveEpoch === archiveEpoch)) return {};
-    const last = notes.at(-1);
-    if (last && isEcho(last.text, text) && last.after === after
-      && (archiveEpoch === null || last.archiveEpoch === null)) {
-      if (archiveEpoch === null) return {};
-      return { timelineNotes: [...notes.slice(0, -1), { ...last, text, archiveEpoch }] };
+  const textKey = (stream, epoch = stream.textEpoch || 0) => JSON.stringify([stream.turnId || '', epoch]);
+
+  function recordText(stream, merged, payload, count, snapshotCount) {
+    const epoch = stream.textEpoch || 0;
+    const next = merged.textEpoch || 0;
+    const archived = payload?.textEpoch === next && next > 0 ? clean(payload.archivedText) : '';
+    let textParts = stream.textParts;
+    function retain(textEpoch, text, after) {
+      if (!clean(text)) return;
+      const existing = textParts?.find((part) => part.textEpoch === textEpoch);
+      if (!existing) textParts = [...(textParts || []), { textEpoch, text, after }].sort((a, b) => a.textEpoch - b.textEpoch);
+      else if (text.length > existing.text.length && text.includes(clean(existing.text))) {
+        textParts = textParts.map((part) => part === existing ? { ...part, text } : part);
+      }
     }
-    return {
-      timelineNotes: [...notes.slice(1 - limit), {
-        id: (last?.id || 0) + 1, text, after, archiveEpoch,
-      }],
-    };
+    if (next > epoch) retain(epoch, stream.text, stream.textAfter ?? count);
+    // A snapshot only carries the immediately preceding epoch. Keep observed boundaries;
+    // for unseen prose, leave room for the tool that may have caused the reset.
+    if (archived) {
+      const after = next === epoch ? Math.max(0, (stream.textAfter ?? Math.max(count, snapshotCount)) - 1)
+        : Math.max(count, snapshotCount - 1);
+      retain(next - 1, archived, after);
+    }
+    const textAfter = next === epoch && stream.textAfter != null ? stream.textAfter
+      : clean(merged.text) ? Math.max(count, snapshotCount) : undefined;
+    const notes = stream.timelineNotes;
+    const remaining = notes?.filter((note) =>
+      ![merged.text, archived, next > epoch && stream.text].some((text) => isEcho(note.text, text)));
+    return { textParts, textAfter, ...(remaining?.length !== notes?.length ? { timelineNotes: remaining } : {}) };
   }
 
-  function archive(stream, payload, nextEpoch, after) {
-    const epoch = stream.textEpoch || 0;
-    const authoritative = payload != null && Object.hasOwn(payload, 'archivedText');
-    if (nextEpoch < epoch || (!authoritative && nextEpoch === epoch) || nextEpoch === 0) return {};
-    if (nextEpoch === epoch) {
-      if (payload.textEpoch !== epoch) return {};
-      const current = stream.timelineNotes?.find((note) => note.archiveEpoch === epoch - 1);
-      if (!current) return appendNote(stream, payload.archivedText, after, epoch - 1);
-      if (!clean(payload.archivedText) || current.text === clean(payload.archivedText)) return {};
-      return { timelineNotes: stream.timelineNotes.map((note) => note === current
-        ? { ...note, text: clean(payload.archivedText) } : note) };
-    }
-    let patch = appendNote(stream, authoritative ? payload.archivedText : stream.text, after, epoch);
-    // A reconnect snapshot can skip epochs. Its archived text belongs to the immediately preceding epoch.
-    if (authoritative && nextEpoch > epoch + 1) {
-      patch = appendNote(stream, stream.text, after, epoch);
-      patch = { ...patch, ...appendNote({ ...stream, ...patch }, payload.archivedText, after, nextEpoch - 1) };
-    }
-    return patch;
+  function isRunawayHint(stream, label) {
+    return /^运行预算(?:告警|熔断)：/.test(clean(label)) || isAlertEcho(label, stream.runawayAlert);
   }
 
   function noteFromHint(stream, label, after) {
-    const last = stream.timelineNotes?.at(-1);
-    if (genericHint.test(label) || lifecycleHint.test(label) || /^运行预算(?:告警|熔断)：/.test(clean(label))
-      || isEcho(label, stream.text) || isAlertEcho(label, stream?.runawayAlert)
-      || (last?.archiveEpoch != null && isEcho(label, last.text))) return {};
-    return appendNote(stream, label, after);
+    const notes = stream.timelineNotes || [];
+    const last = notes.at(-1);
+    // Non-stepped events share a tool ordinal with both preceding and following prose.
+    const afterEpoch = clean(stream.text) ? stream.textEpoch || 0 : stream.textParts?.at(-1)?.textEpoch;
+    if (!clean(label) || genericHint.test(label) || lifecycleHint.test(label) || isEcho(label, stream.text)
+      || isRunawayHint(stream, label)
+      || stream.textParts?.some((part) => isEcho(label, part.text))
+      || (last?.after === after && last.afterEpoch === afterEpoch && isEcho(last.text, label))) return {};
+    return { timelineNotes: [...notes.slice(1 - limit), { id: (last?.id || 0) + 1, text: clean(label), after, afterEpoch }] };
   }
 
-  function entries(stream, count) {
+  function textRecords(stream, count, finalText) {
+    const records = (stream.textParts || []).map((part) =>
+      ({ ...part, key: part.key || textKey(stream, part.textEpoch) }));
+    const key = stream.finalTextKey || textKey(stream);
+    const text = finalText ?? stream.text;
+    if (clean(text) || finalText != null) {
+      const existing = records.find((part) => part.key === key);
+      if (existing) existing.text = text;
+      else records.push({ key, text, textEpoch: stream.textEpoch || 0, after: stream.textAfter ?? count });
+    }
+    return records;
+  }
+
+  function parts(stream, { completed = false, hint = '', finalText } = {}) {
     const notes = stream.timelineNotes || [];
     const tools = stream.tools || [];
+    const count = Math.max(stream.totalCount || 0, tools.length);
+    const finalKey = stream.finalTextKey || textKey(stream);
+    const texts = textRecords(stream, count, finalText);
+    const textOrder = new Map(texts.map(({ key }, index) => [key, index]));
     const rows = tools.map((step, index) => {
       const ordinal = step?.ordinal || count - tools.length + index + 1;
-      return { key: `tool:${ordinal}`, after: ordinal, ordinal, step };
+      return { key: `tool:${ordinal}`, after: ordinal, afterText: -1, ordinal, step };
     });
-    for (const note of notes) rows.push({ key: `note:${note.id}`, after: note.after, note });
-    // A note follows tools already known at its boundary and precedes the next call.
-    rows.sort((a, b) => a.after - b.after);
-    return {
-      rows: rows.slice(-limit),
-      omitted: rows.length > limit || notes[0]?.id > 1 || count > tools.length,
-    };
+    for (const note of notes) {
+      const key = note.afterTextKey ?? (note.afterEpoch == null ? null : textKey(stream, note.afterEpoch));
+      rows.push({ key: `note:${note.id}`, after: note.after, afterText: textOrder.get(key) ?? -1, note });
+    }
+    rows.sort((a, b) => a.after - b.after || a.afterText - b.afterText);
+    const output = [];
+    let previous;
+    let cursor = 0;
+    for (const [index, text] of [...texts, { after: count }].entries()) {
+      const from = Math.min(count, previous?.after ?? 0);
+      const through = Math.min(count, text.after);
+      const start = cursor;
+      while (cursor < rows.length && (rows[cursor].after < through
+        || (rows[cursor].after === through && rows[cursor].afterText < index))) cursor++;
+      const group = rows.slice(start, cursor);
+      if (through > from || group.length) {
+        const total = through - from;
+        const active = !completed && !text.key;
+        const current = active && !isRunawayHint(stream, hint) && !texts.some((part) => isEcho(hint, part.text)) ? hint : '';
+        output.push({
+          type: 'tool_group', key: `group:${previous?.key || 'start'}`, active, total,
+          rows: group.slice(-limit), hint: current,
+          omitted: group.length > limit || (!start && notes[0]?.id > 1)
+            || total > group.filter((entry) => entry.ordinal).length,
+        });
+      }
+      if (text.key) output.push({ ...text, type: 'text', final: text.key === finalKey,
+        active: !completed && text.key === finalKey });
+      previous = text;
+    }
+    return output;
   }
 
   function normalizeAlert(raw) {
@@ -113,7 +154,7 @@
     return chosen ? { runawayAlert: chosen } : {};
   }
 
-  function createCard() {
+  function createGroup() {
     const card = document.createElement('section');
     card.className = 'live-process-card';
     const disclosure = document.createElement('details');
@@ -123,11 +164,6 @@
     label.className = 'activity-trace-label';
     summary.appendChild(label);
     disclosure.appendChild(summary);
-    const alert = document.createElement('div');
-    alert.className = 'live-runaway-alert';
-    alert.dataset.liveRunawayAlert = '1';
-    alert.setAttribute('role', 'alert');
-    alert.hidden = true;
     const panel = document.createElement('div');
     panel.className = 'live-progress-feed';
     panel.dataset.liveProgressFeed = '1';
@@ -144,48 +180,66 @@
     const current = document.createElement('div');
     body.append(omitted, list, current);
     panel.appendChild(body);
-    card.append(disclosure, alert, panel);
-    card._process = { disclosure, summary, label, alert, panel, list, current, omitted, nodes: new Map() };
+    card.append(disclosure, panel);
+    const syncPanel = () => { panel.inert = card.classList.contains('is-completed') && !disclosure.open; };
+    card._process = { disclosure, label, list, current, omitted, syncPanel, nodes: new Map() };
+    disclosure.addEventListener('toggle', syncPanel);
     return card;
   }
 
-  function updateCard(card, stream, { completed = false, hint = '', title, count, appendInline, renderTool }) {
-    const process = card._process;
-    const { disclosure, label, alert, panel, list, current, omitted, nodes } = process;
-    const runaway = normalizeAlert(stream.runawayAlert);
-    if (isEcho(hint, stream.text) || isAlertEcho(hint, runaway)) hint = '';
-    const view = [stream.timelineNotes, stream.tools, completed, hint, title, count, runaway?.label || '', runaway?.severity || ''];
-    if (process.view && view.every((value, index) => value === process.view[index])) return;
-    process.view = view;
-    if (disclosure.title !== title) disclosure.title = title;
-    const heading = `${completed ? '处理完成' : '处理过程'} · ${title}`;
-    if (label.textContent !== heading) label.textContent = heading;
-    card.classList.toggle('is-completed', completed);
-    if (runaway) {
-      alert.hidden = false;
-      alert.dataset.severity = runaway.severity;
-      alert.classList.toggle('is-error', runaway.severity === 'error');
-      if (alert.textContent !== runaway.label) alert.textContent = runaway.label;
-    } else if (!alert.hidden) {
-      alert.hidden = true;
-      alert.textContent = '';
-      alert.classList.remove('is-error');
-      delete alert.dataset.severity;
+  function renderTool(node, { ordinal, step }, { text, time }) {
+    const signature = JSON.stringify([ordinal, time, text, step?.errorKind]);
+    if (node._stepSignature === signature) return;
+    node._stepSignature = signature;
+    node.value = ordinal;
+    node.classList.toggle('is-running', step?.status === 'running');
+    let number = node.querySelector('.trace-step-num');
+    let label = node.querySelector('.trace-step-text');
+    let stamp = node.querySelector('.trace-step-time');
+    if (!number) {
+      number = document.createElement('span');
+      number.className = 'trace-step-num';
+      number.setAttribute('aria-hidden', 'true');
+      number.textContent = `${ordinal}.`;
+      label = document.createElement('span');
+      label.className = 'trace-step-text';
+      node.append(number, label);
     }
-    const timeline = entries(stream, count);
+    if (time && !stamp) {
+      stamp = document.createElement('span');
+      stamp.className = 'trace-step-time';
+      label.before(stamp);
+    } else if (!time && stamp) {
+      stamp.remove();
+      stamp = null;
+    }
+    if (stamp && stamp.textContent !== time) stamp.textContent = time;
+    label.textContent = text;
+    globalThis.HubToolTelemetry?.decorateStep(label, step);
+  }
+
+  function updateGroup(card, part, { groupTitle, appendInline, describeTool }) {
+    const { disclosure, label, list, current, omitted, syncPanel, nodes } = card._process;
+    const title = groupTitle(part.total);
+    if (disclosure.title !== title) disclosure.title = title;
+    const heading = `${part.active ? '处理过程' : '处理完成'} · ${title}`;
+    if (label.textContent !== heading) label.textContent = heading;
+    card.classList.toggle('is-completed', !part.active);
+    const { rows, hint } = part;
     const scrollTop = list.scrollTop;
-    const keep = new Set(timeline.rows.map((row) => row.key));
+    const keep = new Set(rows.map((row) => row.key));
     for (const [key, node] of nodes) {
       if (keep.has(key)) continue;
       node.remove();
       nodes.delete(key);
     }
-    const hasTime = (stream.tools || []).some((step) => step?.at != null);
-    const active = hint && !completed ? timeline.rows.findLastIndex(({ step, note }) =>
+    const hasTime = rows.some(({ step }) => step?.at != null);
+    const active = hint ? rows.findLastIndex(({ step, note }) =>
       isEcho(hint, note?.text || (typeof step === 'string' ? step : step?.label))) : -1;
-    const running = completed ? -1 : timeline.rows.findLastIndex(({ step }) => step?.status === 'running');
+    const running = part.active ? rows.findLastIndex(({ step }) => step?.status === 'running') : -1;
+    const preview = running >= 0 ? running : active;
     let cursor = list.firstElementChild;
-    timeline.rows.forEach((entry, index) => {
+    rows.forEach((entry, index) => {
       let node = nodes.get(entry.key);
       if (!node) {
         node = document.createElement('li');
@@ -200,14 +254,15 @@
           node._text = entry.note.text;
         }
       } else {
-        renderTool(node, entry, hasTime);
+        renderTool(node, entry, describeTool(entry.step, hasTime));
       }
-      node.toggleAttribute('data-process-preview', index >= timeline.rows.length - 2 || index === (running >= 0 ? running : active));
+      node.toggleAttribute('data-process-preview', index === rows.length - 1
+        || index === (preview >= 0 && preview < rows.length - 1 ? preview : rows.length - 2));
       if (node === cursor) cursor = cursor.nextElementSibling;
       else list.insertBefore(node, cursor);
     });
     // Older workers can echo the archived text as the current status. Show it only once.
-    const currentText = active < 0 && !completed ? hint : '';
+    const currentText = active < 0 ? hint : '';
     if (current._text !== currentText) {
       current.textContent = '';
       appendInline(current, currentText);
@@ -215,13 +270,92 @@
     }
     current.hidden = !currentText;
     current.classList.toggle('live-progress-current', Boolean(currentText));
-    omitted.hidden = !timeline.omitted;
+    omitted.hidden = !part.omitted;
     if (scrollTop && list.scrollTop !== scrollTop) list.scrollTo({ top: scrollTop, behavior: 'instant' });
-    panel.inert = completed && !disclosure.open;
-    disclosure.ontoggle = () => { panel.inert = card.classList.contains('is-completed') && !disclosure.open; };
+    syncPanel();
+  }
+
+  function updateAlert(timeline, raw) {
+    const alert = normalizeAlert(raw);
+    let banner = timeline.querySelector(':scope > [data-live-runaway-alert]');
+    if (!alert) {
+      banner?.remove();
+      return;
+    }
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.className = 'live-runaway-alert';
+      banner.dataset.liveRunawayAlert = '1';
+      banner.setAttribute('role', 'alert');
+      timeline.appendChild(banner);
+    }
+    banner.dataset.severity = alert.severity;
+    banner.classList.toggle('is-error', alert.severity === 'error');
+    if (banner.textContent !== alert.label) banner.textContent = alert.label;
+  }
+
+  function adoptFinalContent(node, saved, rebind) {
+    const children = [...saved.childNodes];
+    if (node.childNodes.length !== children.length) {
+      node.replaceChildren(...children);
+      return;
+    }
+    children.forEach((next, index) => {
+      const child = node.childNodes[index];
+      // Equal markup does not carry the saved Markdown or quote button's event listeners.
+      if ((rebind && next.nodeName === 'BUTTON') || !child.isEqualNode(next)) {
+        const keepFocus = child === document.activeElement && next.nodeName === 'BUTTON';
+        child.replaceWith(next);
+        if (keepFocus) next.focus({ preventScroll: true });
+      } else if (rebind && next.querySelector?.('button')) adoptFinalContent(child, next, rebind);
+    });
+  }
+
+  function updateText(node, part, { finalBubble, finalContentKey, renderMarkdown }) {
+    node.toggleAttribute('data-live-stream-bubble', part.active);
+    const saved = part.final && finalBubble;
+    if (saved) {
+      if (node._saved !== saved) {
+        adoptFinalContent(node, saved, !node._saved || node._finalContentKey !== finalContentKey);
+        node._saved = saved;
+        node._finalContentKey = finalContentKey;
+      }
+    } else if (node._streamText !== part.text) {
+      const draft = document.createElement('div');
+      renderMarkdown(draft, part.text);
+      node.replaceChildren(...draft.childNodes);
+    }
+    node._streamText = part.text;
+  }
+
+  function update(timeline, stream, options) {
+    const nodes = new Map(Array.from(timeline.querySelectorAll(':scope > [data-timeline-key]'),
+      (node) => [node.dataset.timelineKey, node]));
+    let cursor = timeline.firstElementChild;
+    for (const part of parts(stream, options)) {
+      let node = nodes.get(part.key);
+      if (!node) {
+        node = part.type === 'text' ? document.createElement('div') : createGroup();
+        node.dataset.timelineKey = part.key;
+        node.dataset.timelinePart = part.type;
+        if (part.type === 'text') {
+          node.className = 'msg-bubble md-body';
+          node.dataset.textEpoch = String(part.textEpoch);
+        } else options.mountGroup(node, part.key);
+        timeline.insertBefore(node, cursor);
+      }
+      cursor = node.nextElementSibling;
+      nodes.delete(part.key);
+      if (part.type === 'text') updateText(node, part, options);
+      else updateGroup(node, part, options);
+    }
+    for (const node of nodes.values()) {
+      if (node.dataset.timelinePart === 'tool_group') node.remove();
+    }
+    updateAlert(timeline, stream.runawayAlert);
   }
 
   window.LiveStreamTimeline = Object.freeze({
-    archive, noteFromHint, entries, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts, createCard, updateCard,
+    recordText, noteFromHint, parts, textRecords, textKey, update, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts,
   });
 })();

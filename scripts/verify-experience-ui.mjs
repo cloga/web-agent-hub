@@ -136,7 +136,9 @@ export async function verifyExperienceUi(evaluate, viewport) {
         check(getComputedStyle(list.firstElementChild).color !== getComputedStyle(list.lastElementChild).color,
           'latest live step has stronger contrast');
         check(list.clientHeight <= 280 && list.scrollHeight > list.clientHeight, 'long trace scrolls internally');
-        check(traceStyle.overflowY === 'auto' && traceStyle.scrollBehavior === 'smooth', 'bounded smooth scroll');
+        const scrollBehavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        check(traceStyle.overflowY === 'auto' && traceStyle.scrollBehavior === scrollBehavior,
+          'bounded scrolling respects motion preference');
         for (const el of [banner, refreshBar, trace, list]) {
           check(el.scrollWidth <= el.clientWidth + 1, 'no horizontal overflow: ' + el.className);
         }
@@ -224,8 +226,11 @@ export async function verifyExperienceUi(evaluate, viewport) {
       polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.lastElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
         'late done event does not remove completed trace');
-      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').previousElementSibling
-        === polledList.closest('.msg-row'), 'completed trace precedes its owning final answer');
+      const polledReply = document.querySelector('[data-turn-id="' + pollTurn + '"].assistant');
+      const polledGroup = polledList.closest('[data-timeline-part="tool_group"]');
+      check(polledReply.contains(polledGroup) && polledGroup.nextElementSibling?.dataset.timelinePart === 'text'
+        && polledGroup.getBoundingClientRect().top < polledGroup.nextElementSibling.getBoundingClientRect().top,
+      'polled tool history sits before final text in the same reply');
       state.messages = [];
       state.completedExecutionTraces.clear();
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {

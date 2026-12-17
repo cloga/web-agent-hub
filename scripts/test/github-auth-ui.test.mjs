@@ -1786,7 +1786,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       });
       const status = page.locator('#messages [data-live-stream-status]');
       await status.getByText('排队中', { exact: true }).waitFor();
-      await page.locator('#messages .live-progress-current').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      await status.locator('[data-live-queue-reason]').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      assert.equal(await page.locator('#messages .live-process-card').count(), 0, 'a queue status is not a tool group');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
