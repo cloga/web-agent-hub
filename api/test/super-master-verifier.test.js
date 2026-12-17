@@ -1387,6 +1387,8 @@ test('failed verify-route waits without triage and records only safe host exclus
 const unavailableRoutes = (hosts) => hosts.map((host) => ({ ...host, readonlyCapable: false }));
 const verifierTurns = (f) => f.network.filter(({ envelope }) => envelope.type === 'turn.start'
   && envelope.sessionId.startsWith('sm_verify_'));
+const rescheduleWaiting = (store, now = Date.now()) => require('../src/lib/roomBatchReconciler')
+  .rescheduleWaitingVerifications(store, now, { deadlineAtMs: now + 4_000, trigger: sessions.triggerSuperMasterWorkOrderVerification });
 
 test('a verifier heartbeat expedites waiting work and a concurrent due sweep cannot duplicate its run', async (t) => {
   const f = await fixture(t);
@@ -1412,7 +1414,7 @@ test('a verifier heartbeat expedites waiting work and a concurrent due sweep can
   t.mock.timers.enable({ apis: ['Date'], now: due });
   for (const host of f.hosts) await f.store.upsertHost({ ...host, status: 'online' });
   await Promise.all([
-    sessions.rescheduleWaitingVerifications(f.store, due, { deadlineAtMs: due + 4_000 }),
+    rescheduleWaiting(f.store, due),
     sessions.reconcileAllExpiredRoomBatches(f.store, due),
   ]);
   const resumed = await f.store.getWorkOrder(roomId, second.workOrderId);
@@ -1445,7 +1447,7 @@ test('patrol advances a bounded wait even after an SLA handback and never loops 
   assert.equal(order.verificationRouteRetry.attempts, order.verificationRouteRetry.maxAttempts);
   assert.equal(order.verificationRouteRetry.nextRetryAt, null);
   assert.ok(order.verificationRouteRetry.excludedHosts.some(({ reason }) => reason === 'readonly_disabled'));
-  await sessions.rescheduleWaitingVerifications(f.store, Date.now(), { deadlineAtMs: Date.now() + 4_000 });
+  await rescheduleWaiting(f.store);
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationStatus, 'verification_route_unavailable');
   assert.equal(order.triageAttempts || 0, 0);
   assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start'), false);
@@ -1497,7 +1499,7 @@ test('rescheduling rescues only stranded unreviewed open PRs with exclusively tr
     } }),
   ];
   const retry = () => sessions.reconcileAllExpiredRoomBatches(f.store);
-  await Promise.all([retry(), sessions.rescheduleWaitingVerifications(f.store, Date.now(), { deadlineAtMs: Date.now() + 4_000 })]);
+  await Promise.all([retry(), rescheduleWaiting(f.store)]);
   await retry();
   assert.equal(verifierTurns(f).length, 2, JSON.stringify(verifierTurns(f).map(({ envelope }) => envelope.sessionId)));
   for (const old of [first, second]) {

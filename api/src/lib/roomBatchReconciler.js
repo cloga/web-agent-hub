@@ -1901,30 +1901,6 @@ function createRoomBatchReconciler({
     };
   }
 
-  async function rescheduleWaitingVerifications(store, nowMs, { deadlineAtMs }) {
-    // The event scan is best effort; the periodic, cursor-based sweep covers older rows and missed edges.
-    return withRoomSweepDeadline(deadlineAtMs, async (abortSignal) => {
-      const rooms = await store.listSessionsForMember('', true, { sweepAfterId: '', limit: 32, abortSignal });
-      let remaining = 6;
-      for (const room of rooms) {
-        if (room.kind !== 'room' && (!room.isSuperMaster || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) continue;
-        abortSignal.throwIfAborted();
-        const rows = await store.listWorkOrders(room.sessionId, 20, { sweepAfterId: '', abortSignal });
-        for (const order of rows) {
-          if (!canRescheduleVerifier(order, nowMs, true)) continue;
-          abortSignal.throwIfAborted();
-          try {
-            await triggerSuperMasterWorkOrderVerification(store, room.sessionId, order, { nowMs, hostRecovery: true });
-          } catch (error) {
-            abortSignal.throwIfAborted();
-            console.warn('[verifier-recovery] Work order could not be rescheduled.', order.workOrderId, error.code || 'RETRY_FAILED');
-          }
-          if (--remaining === 0) return;
-        }
-      }
-    });
-  }
-
   async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), { deadlineAtMs } = {}) {
     const previous = roomSweepState.get(store);
     if (previous?.running || previous?.nextAt > nowMs) return;
@@ -1973,9 +1949,34 @@ function createRoomBatchReconciler({
     getLeadSummaryDeadlineMs,
     reconcileRoomBatchTimeout,
     reconcileAllExpiredRoomBatches,
-    rescheduleWaitingVerifications,
     runRoomBatchSweepTick,
   };
+}
+
+async function rescheduleWaitingVerifications(store, nowMs, { deadlineAtMs, trigger }) {
+  // The event scan is best effort; the periodic, cursor-based sweep covers older rows and missed edges.
+  return withRoomSweepDeadline(deadlineAtMs, async (abortSignal) => {
+    const rooms = await store.listSessionsForMember('', true, { sweepAfterId: '', limit: 32, abortSignal });
+    let remaining = 6;
+    for (const room of rooms) {
+      if (room.kind !== 'room' && (!room.isSuperMaster || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) continue;
+      abortSignal.throwIfAborted();
+      const { orders } = await listWorkOrdersPageIsolated(store, room.sessionId, 20, {
+        abortSignal, onError: ({ roomId, stage }) => console.warn('[verifier-recovery] Ledger read failed.', roomId, stage),
+      });
+      for (const order of orders) {
+        if (!canRescheduleVerifier(order, nowMs, true)) continue;
+        abortSignal.throwIfAborted();
+        try {
+          await trigger(store, room.sessionId, order, { nowMs, hostRecovery: true });
+        } catch (error) {
+          abortSignal.throwIfAborted();
+          console.warn('[verifier-recovery] Work order could not be rescheduled.', order.workOrderId, error.code || 'RETRY_FAILED');
+        }
+        if (--remaining === 0) return;
+      }
+    }
+  });
 }
 
 module.exports = {
@@ -1987,4 +1988,5 @@ module.exports = {
   resolveLeadSummaryTimeoutMs,
   getLeadSummaryDeadlineMs,
   createRoomBatchReconciler,
+  rescheduleWaitingVerifications,
 };

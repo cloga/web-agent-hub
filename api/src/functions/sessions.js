@@ -222,7 +222,6 @@ const {
   getLeadSummaryDeadlineMs,
   reconcileRoomBatchTimeout,
   reconcileAllExpiredRoomBatches,
-  rescheduleWaitingVerifications,
   runRoomBatchSweepTick,
 } = createRoomBatchReconciler({
   getStore,
@@ -3626,7 +3625,6 @@ module.exports = {
   repairSuperMasterFinding,
   runSuperMasterAutomationTick,
   runRoomBatchSweepTick,
-  rescheduleWaitingVerifications,
   handleAppendWorkOrder,
   appendHumanDecisionRework,
   handleStopWorkOrder,

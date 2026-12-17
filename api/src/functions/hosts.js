@@ -29,6 +29,7 @@ const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, isHostExecutionHealthy, normalizeHost
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
+const { rescheduleWaitingVerifications } = require('../lib/roomBatchReconciler');
 const { getProductionRelease } = require('../lib/postDeployCanary');
 const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
 const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
@@ -641,7 +642,9 @@ async function handleHostHeartbeat(request) {
     hbState.verifierRecoveryNextAt = nowMs + VERIFIER_RECOVERY_SAMPLE_MS;
     hbState.verifierRecoveryInFlight = true;
     const deadlineAtMs = Math.min(nowMs + 3_000, maintenanceDeadlineAt - 250);
-    verifierRecovery = require('./sessions').rescheduleWaitingVerifications(store, nowMs, { deadlineAtMs })
+    verifierRecovery = rescheduleWaitingVerifications(store, nowMs, {
+      deadlineAtMs, trigger: require('./sessions').triggerSuperMasterWorkOrderVerification,
+    })
       .finally(() => { hbState.verifierRecoveryInFlight = false; });
     verifierRecovery = runWithTimeout(verifierRecovery, deadlineAtMs - nowMs, 'verifier recovery')
       .catch(() => console.warn('[hosts.heartbeat] Verifier recovery scan did not complete.'));
