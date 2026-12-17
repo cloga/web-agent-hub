@@ -34,6 +34,20 @@ const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
 const NATIVE_CONTEXT_RETRY_LIMIT = 1;
 const NATIVE_CONTEXT_RECOVERY_NOTICE = '上下文自动恢复未成功。请选择「继续刚才那条」重新建立上下文，或跳过该回合。';
 const FRESH_PAGE_CONTEXT_NOTICE = '原回合的页面上下文无法恢复。请跳过该回合，并带当前页面上下文重新提交。';
+
+function nativeRecoveryReceiptPatch(turnId, sourceMessageId, failurePhase, {
+  requireFreshPage, nativeContextRejection, dependencyWake, hiddenFollowup, hiddenTriageHandback, canReplayNativeSource,
+}) {
+  const recoveryMeta = { interruptedTurnId: turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true };
+  if (requireFreshPage) return { content: FRESH_PAGE_CONTEXT_NOTICE, recoveryMeta };
+  if (nativeContextRejection) {
+    const content = dependencyWake ? '上游依赖唤醒未能恢复上下文，本轮未执行。'
+      : hiddenFollowup ? '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。'
+      : hiddenTriageHandback ? '后台分诊接管未能恢复上下文，本轮未执行。系统将按重试策略重新接管。' : null;
+    if (content) return { hidden: true, content, recoveryMeta };
+  }
+  return canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {};
+}
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
 
 function isInteractiveHumanSession(session) {
@@ -1870,6 +1884,7 @@ module.exports = {
   PRE_START_RETRY_DELAYS_MS,
   NATIVE_CONTEXT_RECOVERY_NOTICE,
   FRESH_PAGE_CONTEXT_NOTICE,
+  nativeRecoveryReceiptPatch,
   needsFreshPageContext,
   isNativeReplaySource,
   nativeWakeRegistration,
