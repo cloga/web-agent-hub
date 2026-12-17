@@ -518,6 +518,75 @@ test('AC2: synthetic A->B with no new user message & browser closed wakes Super 
   });
 });
 
+test('PR follow-ups use canonical repository identity for registration, deduplication and evidence', () => {
+  const precondition = { kind: 'pr_merged', prNumber: 42, repo: 'cloga/web-agent-hub' };
+  const nextGoal = 'Run post-merge release check';
+  const expected = normalizeFollowupSpec({ precondition, nextGoal });
+  for (const repo of [
+    'https://github.com/CLOGA/Web-Agent-Hub.git/',
+    'git@github.com:CLOGA/Web-Agent-Hub.git',
+    'ssh://git@github.com/CLOGA/Web-Agent-Hub',
+  ]) {
+    const explicit = normalizeFollowupSpec({ precondition: { ...precondition, repo }, nextGoal });
+    const inferred = normalizeFollowupSpec({ precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal }, { boundRepo: repo });
+    assert.deepEqual(explicit, expected);
+    assert.deepEqual(inferred, expected);
+    assert.equal(hasTrustedPrMergedEvidence({
+      repo, prNumber: 42, merged: true, isDraft: false, state: 'merged', mergeCommitSha: 'deadbeef1234',
+    }, precondition), true);
+  }
+});
+
+test('PR follow-ups reject invalid explicit repository identities instead of falling back', () => {
+  const boundRepo = 'cloga/web-agent-hub';
+  const precondition = { kind: 'pr_merged', prNumber: 42, repo: boundRepo };
+  const spec = { nextGoal: 'Run post-merge release check' };
+  for (const repo of [
+    'https://user:example@github.com/cloga/web-agent-hub',
+    'cloga/web-agent-hub\n',
+    '../web-agent-hub',
+    'cloga/..',
+    'https://github.com/cloga/tmp/../web-agent-hub',
+    'https://github.com/cloga/web-agent-hub/pull/42',
+    'https://github.com/cloga/web-agent-hub?',
+    'https://github.com/cloga/web-agent-hub#',
+    'https://git.example.test/cloga/web-agent-hub',
+    'cloga/*',
+    false,
+  ]) {
+    assert.throws(() => normalizeFollowupSpec({ ...spec, precondition: { ...precondition, repo } }, { boundRepo }),
+      { status: 400, code: 'INVALID_FOLLOWUP_REPO' }, JSON.stringify(repo));
+    const evidence = { repo, prNumber: 42, merged: true, state: 'merged', mergeCommitSha: 'deadbeef1234' };
+    assert.equal(hasTrustedPrMergedEvidence(evidence, precondition), false);
+    assert.equal(hasTrustedPrMergedEvidence(evidence, { ...precondition, repo }), false);
+  }
+  assert.throws(() => normalizeFollowupSpec({
+    ...spec, precondition: { ...precondition, repo: 'ssh://git@github.com/Other/Web-Agent-Hub.git' },
+  }, { boundRepo }), { status: 400, code: 'FOLLOWUP_REPO_MISMATCH' });
+  assert.throws(() => normalizeFollowupSpec({ ...spec, precondition }, {
+    boundRepo: 'https://dev.azure.com/example/project/_git/web-agent-hub',
+  }), { status: 400, code: 'FOLLOWUP_REPO_MISMATCH' });
+});
+
+test('disposing a follow-up does not link two unrecognized repository identities', async () => {
+  const { store, sm, order } = await seedFixture();
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, { nextGoal: 'Check the successor' });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, (current) => ({
+    patch: { followupHook: { ...current.followupHook, projectRepo: 'cloga/..' } },
+  }));
+  const successor = await store.createWorkOrder(sm.sessionId, {
+    ...order, workOrderId: 'wo_bad_repo', configSnapshot: { projectRepo: { repo: 'cloga/..' } },
+  });
+  const attempted = await disposeWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    disposition: 'dispatched_successor',
+    successorWorkOrder: { roomId: sm.sessionId, workOrderId: successor.workOrderId },
+    verifySuccessorExists: true,
+  });
+  assert.equal(attempted.status, 403);
+  assert.equal(attempted.code, 'FOLLOWUP_REPO_MISMATCH');
+  assert.equal((await store.getWorkOrder(sm.sessionId, order.workOrderId)).followupHook.successorWorkOrder, null);
+});
+
 test('AC2 strict pr_merged gate: completed, Draft, green CI, verified-only, and cross-repo PR are never treated as merged', async () => {
   const precond = normalizeFollowupSpec({
     precondition: { kind: 'pr_merged', prNumber: 42, repo: 'cloga/web-agent-hub' },

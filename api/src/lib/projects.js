@@ -6,6 +6,7 @@ const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { hasSensitiveMemoryContent, sortSuperMasterMemory } = require('./superMasterMemory');
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
+const { normalizeGithubRepo } = require('./githubRepoAddress');
 
 const PROJECT_ID = /^proj_[a-z0-9-]{1,64}$/;
 const RESOURCE_ID = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -44,16 +45,12 @@ function optionalResourceId(id, field) {
 
 function normalizeRepo(value) {
   if (value && typeof value === 'object') value = value.repo;
-  if (typeof value !== 'string') return '';
-  const ado = parseAdoGitRepo(value);
-  if (ado) return ado.repo;
-  const repo = value.trim().toLowerCase();
-  return /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/.test(repo) && !/\/(?:\.|\.\.)$/.test(repo) ? repo : '';
+  return parseAdoGitRepo(value)?.repo || normalizeGithubRepo(value);
 }
 
 function readRepo(value) {
   const repo = typeof value === 'string' && normalizeRepo(value);
-  if (!repo) invalid('Use GitHub owner/name or an Azure DevOps Git repository address.');
+  if (!repo) invalid('Use owner/name, a full GitHub repository URL, or an Azure DevOps Git URL.');
   return repo;
 }
 

@@ -2497,7 +2497,7 @@
   }
 
   function getDraftRoomProjectRepo() {
-    const raw = els.roomRepoInput ? els.roomRepoInput.value.trim() : '';
+    const raw = els.roomRepoInput ? els.roomRepoInput.value : '';
     if (!raw) return null;
     const parsed = window.HubGitRepoInput.normalize(raw);
     if (!parsed || parsed.error) return parsed;
@@ -2505,13 +2505,15 @@
     return { ...parsed, ...(ref ? { ref } : {}) };
   }
 
-  function getDraftRoomToolkits({ forSave = false } = {}) {
+  function getDraftRoomToolkits({ forSave = false, onInvalid } = {}) {
     const out = [];
     const seen = new Set();
-    const rawCustom = els.roomToolkitCustomInput ? els.roomToolkitCustomInput.value.trim() : '';
-    for (const token of rawCustom.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)) {
-      const previous = roomExistingToolkits.find((item) => (item?.url || item?.repo) === token);
-      const parsed = previous || window.HubGitRepoInput.normalize(token);
+    const rawCustom = els.roomToolkitCustomInput?.value || '';
+    for (const raw of rawCustom.split(/[\n,;]+/)) {
+      const token = raw.trim();
+      const previous = token && roomExistingToolkits.find((item) => (item?.url || item?.repo) === token);
+      const parsed = window.HubGitRepoInput.normalize(raw);
+      if (parsed?.error) { onInvalid?.(parsed.error); continue; }
       if (parsed && !parsed.error && !seen.has(parsed.repo)) {
         seen.add(parsed.repo);
         const shorthand = !previous && token.toLowerCase().replace(/\.git$/, '') === parsed.repo;
@@ -9936,15 +9938,11 @@
   }
 
   function addCapabilityPackToDraft(rawRepo, rawRef) {
-    const repo = String(rawRepo || '').trim()
-      .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-      .replace(/^git@github\.com:/i, '')
-      .replace(/\.git$/i, '')
-      .replace(/^\/+|\/+$/g, '');
+    const repo = window.HubGitRepoInput.normalizeGithub(rawRepo);
     const ref = String(rawRef || '').trim() || 'main';
-    if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    if (!repo) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = '仓库格式无效，请输入 owner/repo。';
+        els.smPolicyError.textContent = '仓库格式无效，请输入 owner/repo 或完整 GitHub 仓库地址。';
         els.smPolicyError.classList.remove('hidden');
       }
       return false;
@@ -17115,15 +17113,16 @@
         : 5;
       const leadHostId = els.roomLeadSelect ? (els.roomLeadSelect.value || '') : '';
       const draftRepo = getDraftRoomProjectRepo();
-      if (draftRepo && draftRepo.error) {
+      let repoError = draftRepo?.error;
+      const toolkits = getDraftRoomToolkits({ forSave: true, onInvalid: (error) => { repoError ||= error; } });
+      if (repoError) {
         if (els.roomModalError) {
-          els.roomModalError.textContent = draftRepo.error;
+          els.roomModalError.textContent = repoError;
           els.roomModalError.classList.remove('hidden');
         }
         return;
       }
       const projectRepo = draftRepo ? { url: draftRepo.url, repo: draftRepo.repo, ...(draftRepo.ref ? { ref: draftRepo.ref } : {}) } : null;
-      const toolkits = getDraftRoomToolkits({ forSave: true });
       els.roomSaveBtn.disabled = true;
       try {
         if (state.editingRoomId) {

@@ -40,7 +40,7 @@ test('validates strict shape, normalized repos, lengths, and the shared credenti
     { createdAt: now }, { extra: '' }, { name: ' ' }, { name: 'n'.repeat(81) }, { name: 'a\nb' },
     { slug: 'Wrong' }, { slug: 's'.repeat(65) }, { archived: 'false' }, { instructions: 'x'.repeat(4001) },
     { description: 'd'.repeat(401) }, { defaultHostId: '../host' }, { additionalRepos: 'acme/docs' },
-    { primaryRepo: { repo: 'acme/platform' } }, { primaryRepo: 'https://github.com/acme/platform' },
+    { primaryRepo: { repo: 'acme/platform' } },
     { additionalRepos: ['ACME/Platform'] }, { additionalRepos: Array(6).fill('acme/extra') },
   ]) assert.throws(() => make(change), { status: 400, code: 'INVALID_PROJECT' });
   for (const part of ['ghp_', 'gho_', 'github_pat_', 'sk-', 'Bearer ', '-----BEGIN ' + 'PRIVATE KEY-----', 'DefaultEndpointsProtocol=']) {
@@ -48,6 +48,21 @@ test('validates strict shape, normalized repos, lengths, and the shared credenti
       assert.throws(() => make({ [field]: `${part}example` }), { code: 'PROJECT_SENSITIVE_CONTENT' });
     }
   }
+});
+
+test('Projects normalize GitHub clone and browser URLs before checking repository uniqueness', () => {
+  const project = make({
+    primaryRepo: 'https://github.com/Acme/Platform.git/',
+    additionalRepos: ['git@github.com:Acme/Docs.git', 'ssh://git@github.com/Acme/Tools', 'https://github.com/Acme/Extra/'],
+  });
+  assert.equal(project.primaryRepo, 'acme/platform');
+  assert.deepEqual(project.additionalRepos, ['acme/docs', 'acme/tools', 'acme/extra']);
+  assert.throws(() => make({ additionalRepos: ['https://github.com/ACME/Platform/'] }), /distinct/);
+  assert.throws(() => make({ additionalRepos: ['acme/docs', 'ssh://git@github.com/Acme/Docs.git'] }), /distinct/);
+  for (const primaryRepo of [
+    'https://user:fixture@github.com/acme/platform', 'https://github.com/acme/platform/issues/1',
+    'https://github.com/acme/../acme/platform', 'https://git.example/acme/platform',
+  ]) assert.throws(() => make({ primaryRepo }), { code: 'INVALID_PROJECT' });
 });
 
 test('Azure DevOps remotes share a Project identity, workspace and work orders', async () => {
@@ -402,7 +417,7 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
   assert.equal((await handleProjects(req('POST', 'member', input))).status, 403);
   const memory = (scope, title, content) => ({ scope, title, content, category: 'preference' });
   await saveSuperMasterMemory(store, 'owner', memory('repo:Acme/Platform', 'Project', 'Use focused tests'));
-  assert.equal((await store.listSuperMasterMemory('owner'))[0].scope, 'repo:Acme/Platform');
+  assert.equal((await store.listSuperMasterMemory('owner'))[0].scope, 'repo:acme/platform');
   await saveSuperMasterMemory(store, 'owner', memory('global', 'Global', 'Global reference'));
   await saveSuperMasterMemory(store, 'other', memory('repo:acme/platform', 'Private', 'Other owner private'));
   const parents = [];
