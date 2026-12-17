@@ -181,7 +181,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       [[repo, path.join(worktree, 'nested'), plain, path.join(repo, 'deleted')]]);
   });
 
-  test(`${adapterType} heartbeats carry cached load, opaque grouping and current queue depth`, async (t) => {
+  test(`${adapterType} heartbeats carry cached load, opaque grouping and capped queue depth`, async (t) => {
     const heartbeats = [];
     const machineGroupId = 'mg_' + 'e9'.repeat(16);
     const loadSummary = { cpuPct: 0, memoryPct: 70, diskFreePct: 3, diskFreeGb: 1.5, orphanWorktreesCount: 6,
@@ -191,6 +191,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const bridge = new WebAgentHubBridge({
       adapterType, hubUrl: 'https://hub.example', hostToken: 'fixture',
       runner: { getCopilotQuota: () => { quotaRead++; return copilotQuota; } },
+      maxConcurrentTurns: 1,
       getToolchains() {},
       githubAuthController: { getCached: () => ({ profiles: [] }), dispose() {} },
       azureAuthController: { getCached: () => ({}), dispose() {} },
