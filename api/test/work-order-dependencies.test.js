@@ -936,11 +936,11 @@ test('dequeue skips pushHealth=blocked preferred host and falls back via compare
     hostId: 'worker-a', displayName: 'Worker A', adapterType: 'copilot-cli', lastSeenAt: nowIso, online: true,
     workspaceTree: [{ workspaceId: 'ws_repo', title: 'web-agent-hub', path: '/workspace/a', git: { repo: 'example/project', pushHealth: 'blocked' } }],
   });
-  for (const [hid, activeTurnsCount] of [['worker-b', 2], ['worker-c', 0]]) {
+  for (const [hid, activeTurnsCount] of [['worker-b', 6], ['worker-c', 0]]) {
     await store.saveAgentNode({ agentId: hid, displayName: hid, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
     await store.upsertHost({
       hostId: hid, displayName: hid, adapterType: 'copilot-cli', lastSeenAt: nowIso, online: true,
-      activeTurnsCount, maxConcurrentTurns: 4,
+      activeTurnsCount, queuedTurnsCount: 0,
       workspaceTree: [{ workspaceId: `ws_${hid}`, title: 'web-agent-hub', path: `/workspace/${hid}`, git: { repo: 'example/project', pushHealth: 'ready', canCreatePr: true } }],
     });
   }

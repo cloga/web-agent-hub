@@ -175,7 +175,7 @@ export class WebAgentHubBridge {
     adapterType = 'dsh',
     version = '0.2.117',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
-    maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
+    maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
     machine = '',
@@ -279,8 +279,12 @@ export class WebAgentHubBridge {
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
-    this.maxConcurrentTurns = turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
-    this.maxInteractiveOverflowSlots = turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
+    this.maxConcurrentTurns = maxConcurrentTurns === undefined
+      ? Infinity
+      : turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
+    this.maxInteractiveOverflowSlots = this.maxConcurrentTurns === Infinity
+      ? 0
+      : turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
     this.maxQueuedTurns = turnLimit(maxQueuedTurns, 'WEB_AGENT_HUB_MAX_QUEUED_TURNS', 1, 128);
     this._occupiedTurnSlots = 0;
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
@@ -916,6 +920,7 @@ export class WebAgentHubBridge {
   }
 
   _canAdmitTurn(env) {
+    if (this.maxConcurrentTurns === Infinity) return true;
     const limit = env?.[TRUSTED_INTERACTIVE_START]
       ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
       : this.maxConcurrentTurns;
@@ -981,6 +986,10 @@ export class WebAgentHubBridge {
   }
 
   _fillTurnSlots() {
+    if (this.maxConcurrentTurns === Infinity) {
+      for (const queueKey of [...this.sessionQueues.keys()]) this._drainSessionQueue(queueKey);
+      return;
+    }
     const interactiveKeys = [];
     const backgroundKeys = [];
     for (const [queueKey, q] of this.sessionQueues.entries()) {
@@ -1041,10 +1050,15 @@ export class WebAgentHubBridge {
     }
     const queuePosition = this._enqueueTurn(env);
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    if (!mutesFollowupEvents(env.payload)) this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
-      queued: true, queuePosition,
-      ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
-    });
+    if (!mutesFollowupEvents(env.payload)) {
+      const label = this.maxConcurrentTurns === Infinity
+        ? '排队中（等待同会话前序任务完成）…'
+        : '排队中（等待宿主机空余执行名额）…';
+      this._publishToolProgress(env.sessionId, env.turnId, label, {
+        queued: true, queuePosition,
+        ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
+      });
+    }
     this._fillTurnSlots();
   }
 

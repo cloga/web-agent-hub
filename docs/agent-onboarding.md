@@ -562,14 +562,20 @@ checkouts and local `.git` directory or worktree-file markers can establish
 Git presence even when the binary cannot provide repository metadata.
 These warnings do not authorize login, cleanup, upgrades, or restarts.
 
-DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
-including preparation. Set `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (default `4`,
-range `1`–`64`) and `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`, range
-`1`–`128`) in the adapter process environment. The queue preserves each
-session/participant's ordering and supports Stop while waiting. On overflow,
-the adapter reports `HOST_CAPACITY_EXCEEDED` before running the turn; retry
-after capacity frees up. In-place Steer does not need another slot. This is not
-a machine-wide lock across distinct adapters or overlapping update generations.
+Concurrency guardrail (2026-12-17): DSH and Copilot do not cap cross-session
+turns by default. Hub still applies physical resource protection, including the
+memory-pressure taint at 90% RAM. To opt in to a cap per bridge runtime, set
+`WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (`1`–`64`) in the adapter environment.
+The cap includes preparation. Only when it is set can trusted interactive starts
+use `WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS` (default `1`, range `0`–`4`).
+Without a cap, heartbeat `queuedTurnsCount` is `0`; local session queues do not
+signal host congestion.
+
+Session/participant ordering and Stop while queued still apply. The adapter
+bounds its local queues with `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`,
+range `1`–`128`) and reports `HOST_CAPACITY_EXCEEDED` before running an overflow
+turn. In-place Steer does not need another slot. These settings are not
+machine-wide locks across adapters or overlapping update generations.
 
 Freshness guardrail (2026-12-16): The directory checks freshness after reading
 the heartbeats and tolerates a writer clock up to 5 seconds ahead without
