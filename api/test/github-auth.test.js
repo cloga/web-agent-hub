@@ -1142,6 +1142,56 @@ test('machine/profile mutex fences cross-instance operations and probes only onl
   assert.equal((await launch(machine)).status, 202);
 });
 
+test('uncertain machine dispatch stays recoverable for login, refresh and logout without releasing the slot early', async (t) => {
+  const { store, messages } = setup(t);
+  const machineGroupId = `mg_${'5'.repeat(32)}`;
+  const machine = { machineGroupId }, member = { hostId: 'other' };
+  for (const hostId of ['pc', 'other']) await store.upsertHost({ hostId, machineGroupId,
+    adapterType: hostId === 'pc' ? 'copilot-cli' : 'dsh', githubAuth: { deviceLoginConfigured: true, cliAvailable: true } });
+  const send = globalThis.fetch;
+  for (const action of ['login', 'refresh', 'logout']) {
+    const launch = (target) => (action === 'login' ? handlers.handleGithubLogin : handlers.handleGithubAction)(
+      request({ profileId: 'work', action }, 'owner', target));
+    globalThis.fetch = async () => {
+      if (action === 'refresh') return { ok: false, status: 503, text: async () => '' };
+      throw new Error('transport disconnected before a response');
+    };
+    const uncertain = await launch(member);
+    globalThis.fetch = send;
+    assert.equal(uncertain.status, 503);
+    assert.equal(uncertain.jsonBody.error, 'dispatch_failed');
+    const { operationId: opId, expiresAt } = uncertain.jsonBody;
+    assert.deepEqual(uncertain.jsonBody.activeOperation, { operationId: opId, action, status: 'pending', expiresAt,
+      representativeHostId: 'pc' });
+    const duplicate = await launch(machine);
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(duplicate.jsonBody.activeOperation, uncertain.jsonBody.activeOperation);
+    if (action === 'login') {
+      const lateCode = await handlers.handleUpdateGithubOperation(opRequest(opId, {
+        status: 'code_ready', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device',
+      }));
+      assert.equal(lateCode.status, 200);
+      assert.equal((await handlers.handleGetGithubOperation(request({}, 'owner', { opId }))).jsonBody.status, 'code_ready');
+    }
+    const cancel = (target) => handlers.handleCancelGithubOperation(request({}, 'owner', { ...target, opId }));
+    globalThis.fetch = async () => { throw new Error('cancel transport disconnected'); };
+    assert.equal((await cancel(machine)).status, 503);
+    globalThis.fetch = send;
+    const retried = await cancel(member);
+    assert.equal(retried.status, 202);
+    assert.equal(retried.jsonBody.awaitingHostCompletion, true);
+    assert.deepEqual([messages.at(-1).body.type, messages.at(-1).body.hostId], ['github.auth_cancel', 'pc']);
+    assert.equal((await launch(machine)).status, 409, 'must wait for the representative to stop, not just for delivery');
+    assert.equal((await handlers.handleUpdateGithubOperation(opRequest(opId, { status: 'cancelled' }))).status, 200);
+  }
+  globalThis.fetch = async () => ({ ok: false, status: 403, text: async () => '' });
+  const rejected = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', machine));
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.jsonBody.activeOperation, undefined, 'a definitive rejection must not leave the slot occupied');
+  globalThis.fetch = send;
+  assert.equal((await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', machine))).status, 202);
+});
+
 test('a session-bound legacy caller keeps its host identity when a sibling handles login', async (t) => {
   const { store, messages } = setup(t);
   const machineGroupId = `mg_${'4'.repeat(32)}`;

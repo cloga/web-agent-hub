@@ -80,14 +80,17 @@ async function broadcastStatusEnvelope(store, lease, envelope) {
   return delivery ?? 'superseded';
 }
 async function dispatch(record, type, payload, signal) {
-  const result = await sendToGroup({
+  return sendToGroup({
     group: hostGroup(record.hostId),
     signal,
     message: buildEnvelope(type, { ...payload, hostId: record.hostId }, {
       hostId: record.hostId, ...(record.sessionId ? { sessionId: record.sessionId } : {}),
     }),
   });
-  return result.sent === true;
+}
+function operationReference(record, machineGroupId) {
+  return { operationId: record.operationId, action: record.action, status: record.state?.status || 'pending',
+    expiresAt: record.expiresAt, ...(machineGroupId ? { representativeHostId: record.hostId } : {}) };
 }
 
 function resolveHubOauthClientId(config, env = process.env) {
@@ -259,25 +262,24 @@ async function startOperation(request, login) {
           ...(machineGroupId ? { machineGroupId } : {}),
           expiresAt: active.expiresAt,
           retryAfterSec,
-          activeOperation: {
-            operationId: active.operationId,
-            action: active.action,
-            status: active.state?.status || 'pending',
-            expiresAt: active.expiresAt,
-            ...(machineGroupId ? { representativeHostId: active.hostId } : {}),
-          },
+          activeOperation: operationReference(active, machineGroupId),
         }, { 'Retry-After': String(retryAfterSec) });
       }
     }
     return response(409, { error: 'profile_busy', ...(machineGroupId ? { machineGroupId } : {}) });
   }
-  let sent = false, uncertain = false;
-  try { sent = await dispatch(record, login ? EVENT_TYPES.GITHUB_AUTH_START : EVENT_TYPES.GITHUB_AUTH_ACTION, payload); }
-  catch { uncertain = true; }
-  if (!sent) {
+  let delivery, uncertain = false;
+  try {
+    delivery = await dispatch(record, login ? EVENT_TYPES.GITHUB_AUTH_START : EVENT_TYPES.GITHUB_AUTH_ACTION, payload,
+      machineGroupId ? AbortSignal.timeout(8000) : undefined);
+    uncertain = delivery.status === 408 || delivery.status >= 500;
+  } catch { uncertain = true; }
+  if (!delivery?.sent) {
+    // Unknown delivery is not a host result: keep accepting status and cancellation on the claimed slot.
+    if (machineGroupId && uncertain) return response(503, { error: 'dispatch_failed', operationId, expiresAt,
+      activeOperation: operationReference(record, machineGroupId) });
     await store.updateGithubOperation(operationId, (current) => finished(current) ? null : ({
       ...current, state: safeOperationStatus({ status: 'failed', error: 'operation_failed' }, current),
-      ...(machineGroupId && uncertain ? { awaitingHostCompletion: true } : {}),
     }));
     return response(503, { error: 'dispatch_failed', operationId, expiresAt });
   }
@@ -318,6 +320,10 @@ async function handleGetGithubOperation(request) {
   }
   return response(200, record.state);
 }
+function cancelResponse(record) {
+  return response(202, { operationId: record.operationId, cancelRequested: true, cancelDelivered: record.cancelDelivered === true,
+    ...(record.awaitingHostCompletion ? { awaitingHostCompletion: true } : {}) });
+}
 async function handleCancelGithubOperation(request) {
   const result = await ownerOperation(request);
   if (result.error) return result.error;
@@ -325,34 +331,34 @@ async function handleCancelGithubOperation(request) {
   const record = await expireOperation(store, result.record);
   const leaseId = crypto.randomUUID();
   const next = await store.updateGithubOperation(record.operationId, (current) => {
+    if (expired(current)) return null;
     const retry = current.state.status === 'cancelled' && current.cancelRequested;
     if (retry && (current.cancelDelivered || current.cancelLease?.expiresAt > Date.now())) return current;
-    if (!retry && finished(current)) return null;
+    if (!retry && TERMINAL.has(current.state.status)) return null;
     return { ...current, cancelRequested: true, cancelDelivered: false,
       ...(current.machineGroupId && !retry ? { awaitingHostCompletion: true } : {}),
       cancelLease: { id: leaseId, expiresAt: Date.now() + 30000 },
       state: retry ? current.state : safeOperationStatus({ status: 'cancelled' }, current) };
   });
   if (!next) return response(409, { error: 'operation_terminal' });
-  if (next.cancelLease?.id !== leaseId) return response(202, {
-    operationId: next.operationId, cancelRequested: true, cancelDelivered: next.cancelDelivered === true,
-  });
+  if (next.cancelLease?.id !== leaseId) return cancelResponse(next);
   let sent = false;
   try {
     const remaining = next.cancelLease.expiresAt - Date.now();
     if (remaining <= 1000) throw new Error('Cancellation delivery lease is expiring.');
-    sent = await dispatch(next, EVENT_TYPES.GITHUB_AUTH_CANCEL, {
+    const delivery = await dispatch(next, EVENT_TYPES.GITHUB_AUTH_CANCEL, {
       operationId: next.operationId, profileId: next.profileId, expiresAt: next.expiresAt,
       ...(next.sessionId ? { sessionId: next.sessionId } : {}), ...(next.repo ? { repo: next.repo } : {}),
     }, AbortSignal.timeout(Math.min(8000, remaining - 1000)));
+    sent = delivery.sent === true;
   } catch { /* Cancellation stays terminal; the caller can retry failed transport. */ }
-  await store.updateGithubOperation(next.operationId, (current) => {
+  const saved = await store.updateGithubOperation(next.operationId, (current) => {
     if (current.cancelLease?.id !== leaseId) return null;
     const { cancelLease, ...rest } = current;
     return { ...rest, cancelDelivered: sent };
   });
-  if (!sent) return response(503, { error: 'cancel_dispatch_failed', operationId: next.operationId });
-  return response(202, { operationId: next.operationId, cancelRequested: true, cancelDelivered: true });
+  if (!sent || !saved) return response(503, { error: 'cancel_dispatch_failed', operationId: next.operationId });
+  return cancelResponse(saved);
 }
 async function authenticatedHost(request) {
   const store = getStore(), auth = await authenticateHostRequestAsync(request, store);

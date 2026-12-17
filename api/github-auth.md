@@ -71,8 +71,12 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   eligible online representative, favoring healthy/idle agents, then Copilot and newer versions.
   The existing Azure Table transaction claims both the machine/profile and representative's
   host/profile slots. Concurrent operations return `409 profile_busy`; only the owning member
-  can see the existing operation ID. Group cancellation remains terminal to the caller but
-  does not release the slot until the host acknowledges completion or the original deadline.
+  can see the existing operation ID. Unknown PubSub delivery returns `503 dispatch_failed`
+  with an `activeOperation` reference: keep the slot and accept late host status or an owner
+  cancellation rather than starting another operation. Definitive rejection releases the slot.
+  Group cancellation remains terminal to the caller, but `awaitingHostCompletion` in its
+  response distinguishes delivery from release: the slot stays held until the host acknowledges
+  completion or the original deadline.
   Legacy callers still poll by operation ID and can cancel through their original host route;
   sessions remain bound to the requesting host. No machine ID means the original per-host path.
 - After a representative completes, the Hub sends `github.auth_probe` to online siblings. Both
