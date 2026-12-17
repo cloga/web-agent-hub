@@ -920,11 +920,8 @@ export class WebAgentHubBridge {
   }
 
   _canAdmitTurn(env) {
-    if (this.maxConcurrentTurns === Infinity) return true;
-    const limit = env?.[TRUSTED_INTERACTIVE_START]
-      ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
-      : this.maxConcurrentTurns;
-    return this._occupiedTurnSlots < limit;
+    const overflowSlots = env?.[TRUSTED_INTERACTIVE_START] ? this.maxInteractiveOverflowSlots : 0;
+    return this.maxConcurrentTurns === Infinity || this._occupiedTurnSlots < this.maxConcurrentTurns + overflowSlots;
   }
 
   _canDrainingBridgeHandleSteer(env) {
