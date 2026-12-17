@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { resolveGitExecutable } from '../../shared/gitExec.mjs';
+import { readWindowsPath, resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
@@ -847,6 +847,8 @@ test('SSH authentication cache separates workspaces with identical relative iden
 });
 
 test('healthy non-SSH workspaces reuse the shared TTL cache for repo metadata', async (t) => {
+  // Exercise TTL reuse without another fixture's background heartbeat invalidating this cache.
+  const { inspectGitWorkspace } = await import('../../shared/gitRepo.mjs?healthy-metadata-cache');
   const dir = temporary(t);
   const git = resolveGitExecutable();
   const run = (...args) => execFileSync(git, ['-C', dir, ...args], { stdio: 'ignore' });
@@ -981,7 +983,7 @@ test('managed clone passes resolved Git executable to asynchronous execution', a
           execFileSyncImpl(binary, args) {
             if (binary === 'gh') {
               if (missing) throw Object.assign(new Error('missing gh'), { code: 'ENOENT' });
-              return '';
+              throw Object.assign(new Error('not signed in'), { code: 1, stderr: 'You are not logged into any GitHub hosts.' });
             }
             const command = args.slice(2).join(' ');
             if (command === 'rev-parse --is-inside-work-tree') return 'true';
@@ -1198,6 +1200,78 @@ test('inspectGitWorkspace does not cache transient timeout errors and recovers o
   });
   assert.equal(recovered?.branch, 'main');
   assert.ok(calls >= 2);
+});
+
+test('HTTPS workspace auth retries timeouts, then caches verified or definitively negative results', async (t) => {
+  const dir = temporary(t);
+  const remote = 'https://github.com/probe-owner/project.git';
+  for (const negative of [null, { code: 1, stderr: 'You are not logged into any GitHub hosts.' }, { code: 'ENOENT' }]) {
+    let authCalls = 0;
+    const inspect = () => inspectGitWorkspace(dir, options);
+    const options = { execFileSyncImpl(binary, args, settings) {
+      if (binary === 'gh') {
+        assert.ok(settings.timeout >= 3000 && settings.timeout <= 5000);
+        authCalls++;
+        if (authCalls === 1) throw Object.assign(new Error('slow startup'), { code: 'ETIMEDOUT' });
+        if (authCalls === 2) throw Object.assign(new Error('killed'), { killed: true, stderr: 'Logged in to github.com account probe-owner' });
+        if (authCalls === 3) throw Object.assign(new Error('timeout'), { code: 1, stderr: 'context deadline exceeded' });
+        if (authCalls === 4) {
+          if (!negative) return 'Logged in to github.com account probe-owner';
+          throw Object.assign(new Error('auth unavailable'), negative);
+        }
+        assert.fail('cached auth result should prevent another CLI call');
+      }
+      if (args.includes('--is-inside-work-tree')) return 'true';
+      if (args.includes('symbolic-ref')) return 'refs/heads/main';
+      if (args.includes('--get-regexp') && args.includes('--null')) return `remote.origin.url\n${remote}\0`;
+      if (args.includes('get-url')) return `${remote}\n`;
+      if (args.at(-1) === 'remote') return 'origin';
+      return '';
+    } };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const result = await inspect();
+      assert.equal(result.pushHealthReason, 'github_etimedout');
+      assert.equal(result.ghUser, undefined);
+      assert.equal(result.canGitPush, false);
+      assert.equal(authCalls, attempt);
+    }
+    const recovered = await inspect();
+    assert.equal(recovered.canGitPush, !negative);
+    if (negative) assert.match(recovered.pushHealthReason, /未安装或未登录/);
+    assert.deepEqual(await inspect(), recovered);
+    assert.equal(authCalls, 4);
+  }
+});
+
+test('Windows registry PATH retries a timeout without using partial output and caches only completed reads', () => {
+  for (const failure of [{ code: 'ETIMEDOUT' }, { signal: 'SIGTERM' }]) {
+    const env = { SystemRoot: 'C:\\Windows', Base: 'C:\\local' };
+    if (failure.signal) env.WEB_AGENT_HUB_WINDOWS_PATH_PROBE_TIMEOUT_MS = '2500';
+    const timeoutMs = failure.signal ? 2500 : 2000;
+    const userDirs = failure.signal ? ['C:\\bin'] : [];
+    const unverified = 'C:\\other';
+    let calls = 0;
+    const diagnostics = [];
+    const options = { platform: 'win32',
+      logger: { warn: (_message, data) => diagnostics.push(data) },
+      execFileSyncImpl(binary, args, settings) {
+        calls++;
+        assert.equal(binary, path.win32.join(env.SystemRoot, 'System32', 'reg.exe'));
+        assert.equal(settings.timeout, timeoutMs);
+        if (args[1].startsWith('HKCU')) {
+          if (userDirs.length) return `    Path REG_SZ ${userDirs[0]}`;
+          throw Object.assign(new Error('no user PATH'), { status: 1 });
+        }
+        if (calls === 1) throw Object.assign(new Error('private command'), failure, { stdout: `    Path REG_SZ ${unverified}` });
+        return '    Path    REG_EXPAND_SZ    %Base%;%PATH%';
+      },
+    };
+    assert.deepEqual(readWindowsPath(env, options), userDirs);
+    assert.deepEqual(diagnostics, [{ probe: 'windows-path', code: 'ETIMEDOUT', timeoutMs }]);
+    assert.deepEqual(readWindowsPath(env, options), [env.Base, ...userDirs]);
+    assert.deepEqual(readWindowsPath(env, options), [env.Base, ...userDirs]);
+    assert.equal(calls, 4);
+  }
 });
 
 test('collectCopilotWorkspaceTree inspects workspaces concurrently after slicing maxWorkspaces and skips untracked dirs with Desktop DB', async (t) => {

@@ -2953,8 +2953,11 @@ test('gitRepo & bridge: validates repo URLs, inspects local git metadata without
     assert.equal(dirtyMeta.dirty, true);
 
     // Git/Push health detection: ok (matching ghUser), warning (mismatched ghUser), blocked (proxy remote / insteadOf)
-    const makeMockExec = ({ remoteUrl, insteadOf = '', ghOut = '' }) => (cmd, args) => {
-      if (cmd === 'gh') return ghOut;
+    const makeMockExec = ({ remoteUrl, insteadOf = '', ghOut }) => (cmd, args) => {
+      if (cmd === 'gh') {
+        if (ghOut === undefined) throw Object.assign(new Error('missing gh'), { code: 'ENOENT' });
+        return ghOut;
+      }
       if (args.includes('--is-inside-work-tree')) return 'true\n';
       if (args.includes('get-url')) return `${remoteUrl}\n`;
       if (args.includes('symbolic-ref')) return 'refs/heads/main\n';

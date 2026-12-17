@@ -53,12 +53,13 @@ the hook, the runner logs that schema compatibility is unavailable.
 
 Both adapters report `controlPlane.toolchains` through the shared bridge.
 Read-only probes run in a background worker, never on the heartbeat event loop,
-with an 800 ms maximum for most local version commands, 2,500 ms for `gh --version`
-and the Node pipe check, and a 3,000 ms per-command GitHub authentication budget
-(configurable up to 8,000 ms). After ten minutes, a normal refresh can retain the
+with a 4,000 ms default for local version commands (including `gh --version`),
+a 2,500 ms Node pipe check, and a separate per-profile GitHub authentication
+budget of up to 8,000 ms. After ten minutes, a normal refresh can retain the
 last healthy result for up to another 30 seconds if authentication is unchanged.
 An auth change or a failed refresh invalidates that result immediately. Failed
-pipe or GitHub checks are retried after 30 seconds; failed snapshots expire
+pipe or GitHub checks and timed-out version probes are retried after 30 seconds;
+failed snapshots expire
 after at most 60 seconds even if a retry has not succeeded. The first heartbeat
 may omit readiness until the worker finishes. Missing or older-host telemetry is
 unknown, not proof that tools are available.
@@ -77,10 +78,27 @@ CLI startup timeouts and permission errors are distinct from a missing
 executable. If a newer auth snapshot proves the CLI is present, even when
 signed out, stale `gh_unavailable` becomes `github_probe_pending` until rechecked.
 
+Host-side overrides (milliseconds; invalid values use the defaults):
+
+| Environment variable | Default | Upper limit |
+|---|---:|---:|
+| `WEB_AGENT_HUB_TOOLCHAIN_PROBE_TIMEOUT_MS` | 4,000 | 5,000 |
+| `WEB_AGENT_HUB_GH_AUTH_PROBE_TIMEOUT_MS` (HTTPS workspace inspection) | 4,000 | 8,000 |
+| `WEB_AGENT_HUB_WINDOWS_PATH_PROBE_TIMEOUT_MS` (per registry hive) | 2,000 | 5,000 |
+
+Toolchain and Windows PATH warnings log only the probe name, `ETIMEDOUT`,
+and its budget. An inconclusive workspace `gh auth` check uses
+`pushHealthReason: "github_etimedout"` and does not populate the two-minute auth
+cache. A partial registry scan can still yield a path from the completed hive,
+but is not cached; the next lookup retries. These diagnostics do not grant push
+or PR permission and do not change the stored heartbeat schema.
+
 Only major/minor versions and GitHub login state are published: `node`, `git`,
 `python`, `gh`, and optional `az`. Missing tools are `null`; installed GitHub CLI
 without a verified github.com login in the default or isolated profiles is
-`"unauth"`; otherwise `"auth:<login>"` prefers the default active login.
+`"unauth"` after a completed check; a timed-out auth check without a verified
+login reports `null` with probe diagnostics instead. `"auth:<login>"` prefers
+the default active login.
 `controlPlane.ghPrOwners` lists up to eight authenticated logins across profiles.
 The display cap does not stop the bounded scan of isolated profiles.
 PR readiness requires a github.com remote and a matching owner in the profile

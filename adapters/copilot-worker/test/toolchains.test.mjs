@@ -7,7 +7,11 @@ import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { probeGitHubApi, probeSpawnPipe, runTurnPreflight } from '../../shared/hostPreflight.mjs';
-import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains } from '../../shared/toolchains.mjs';
+import { clearToolchainsCache, getCachedHostToolchains, probeHostToolchains as probeToolchains } from '../../shared/toolchains.mjs';
+
+function probeHostToolchains(options) {
+  return probeToolchains({ env: {}, ...options });
+}
 
 function ghStatusJson(entries) {
   if (!entries || entries.length === 0) return '{"hosts":{}}';
@@ -67,7 +71,7 @@ test('toolchains probe publishes only compact versions and verified GitHub login
   assert.ok(Buffer.byteLength(JSON.stringify(result)) < 768);
   assert.equal(calls.some(({ binary }) => binary === 'node'), false);
   for (const { binary, args, options } of calls) {
-    const maxTimeout = binary === 'gh' ? (args[0] === 'auth' ? 8000 : 5000) : args[0] === '-e' ? 2500 : 800;
+    const maxTimeout = binary === 'gh' && args[0] === 'auth' ? 8000 : args[0] === '-e' ? 2500 : 5000;
     assert.ok(options.timeout <= maxTimeout);
     assert.equal(options.windowsHide, true);
     if (!['api', '-e'].includes(args[0])) assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
@@ -94,6 +98,59 @@ test('cold GitHub CLI version and API probes succeed within their bounded budget
   const count = calls.length;
   assert.equal(probeHostToolchains({ execFileSyncImpl: coldExec }), result);
   assert.equal(calls.length, count);
+});
+
+test('slow Git version detection retries within 30 seconds; confirmed absence keeps the normal TTL', (t) => {
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  const { exec } = fakeExec();
+  for (const code of ['ETIMEDOUT', 'ENOENT']) {
+    let elapsedMs = 4500;
+    const options = { playwrightSearchRoots: [], env: { WEB_AGENT_HUB_TOOLCHAIN_PROBE_TIMEOUT_MS: '3500' },
+      execFileSyncImpl(binary, args, settings) {
+        if (binary === resolveGitExecutable() && elapsedMs > settings.timeout) {
+          throw Object.assign(new Error('probe failed'), { code, stdout: 'git version 99.99.0' });
+        }
+        return exec(binary, args, settings);
+      },
+    };
+    const first = probeHostToolchains(options);
+    assert.equal(first.git, null);
+    assert.equal(first.probes.githubApi.ok, true);
+    assert.deepEqual(first.probes.timeouts, code === 'ETIMEDOUT'
+      ? [{ probe: 'git', code, timeoutMs: 3500 }] : undefined);
+    elapsedMs = 2500; // Would still exceed the old 800 ms cap.
+    now += 29999;
+    assert.equal(probeHostToolchains(options), first);
+    now += 1;
+    const next = probeHostToolchains(options);
+    if (code === 'ETIMEDOUT') {
+      assert.equal(next.git, '2.47');
+      assert.equal(next.probes.timeouts, undefined);
+    } else {
+      assert.equal(next, first);
+      now += 570000;
+      assert.equal(probeHostToolchains(options).git, '2.47');
+    }
+  }
+});
+
+test('killed gh auth probe does not report signed out or trust partial auth output', () => {
+  const { exec } = fakeExec();
+  const result = probeHostToolchains({
+    playwrightSearchRoots: [], cacheTtlMs: 0,
+    execFileSyncImpl(binary, args, settings) {
+      if (binary === 'gh' && args[0] === 'auth') {
+        throw Object.assign(new Error('killed'), { signal: 'SIGKILL', status: 1, stdout: ghStatusJson(['unverified']) });
+      }
+      return exec(binary, args, settings);
+    },
+  });
+  assert.equal(result.gh, null);
+  assert.deepEqual(result.ghPrOwners, []);
+  assert.deepEqual(result.ghActiveProfiles, {});
+  assert.equal(result.probes.githubApi.reason, 'github_etimedout');
+  assert.equal(result.probes.timeouts[0].probe, 'gh-auth');
 });
 
 test('Python falls back past Windows Store stubs and nonzero exits, accepting only successful version stdout', () => {
@@ -291,6 +348,34 @@ test('background readiness expires negative evidence and only serves healthy evi
   assert.equal(workers.length, 4, 'reads cannot extend grace or duplicate a pending probe');
 });
 
+test('a timed-out Git version does not linger in the background heartbeat cache', (t) => {
+  clearToolchainsCache();
+  t.after(clearToolchainsCache);
+  let now = 1000000;
+  t.mock.method(Date, 'now', () => now);
+  const workers = [];
+  const warnings = [];
+  class ProbeWorker extends EventEmitter {
+    constructor() { super(); workers.push(this); }
+    unref() {}
+  }
+  const read = () => getCachedHostToolchains({ warn: (...args) => warnings.push(args) }, { WorkerImpl: ProbeWorker });
+  assert.equal(read(), null);
+  const timeouts = [{ probe: 'git', code: 'ETIMEDOUT', timeoutMs: 4000 }];
+  workers[0].emit('message', { git: null, python: '3.12', probes: { githubApi: { ok: true }, timeouts } });
+  workers[0].emit('exit', 0);
+  assert.deepEqual(warnings[0][1], timeouts);
+  now += 30000;
+  assert.equal(read().git, null);
+  assert.equal(workers.length, 2);
+  now += 30000;
+  assert.equal(read().git, undefined, 'an overdue retry must not leave the timed-out null in heartbeats');
+  assert.equal(read().python, '3.12');
+  workers[1].emit('message', { git: '2.47', probes: { githubApi: { ok: true } } });
+  workers[1].emit('exit', 0);
+  assert.equal(read().git, '2.47');
+});
+
 test('toolchains cache respects TTL, disabled caching, executor isolation and explicit clearing', (t) => {
   clearToolchainsCache();
   t.after(clearToolchainsCache);
@@ -352,7 +437,7 @@ test('dotnet selects the newest installed SDK, falls back to version and rejects
     const result = probeHostToolchains({ cacheTtlMs: 0, playwrightSearchRoots: [],
       execFileSyncImpl(binary, args, options) {
         if (binary === 'dotnet') {
-          assert.ok(options.timeout <= 800);
+          assert.ok(options.timeout >= 3000 && options.timeout <= 5000);
           return args[0] === '--list-sdks' ? sdks : version;
         }
         return exec(binary, args, options);

@@ -5,7 +5,7 @@ import { isIPv6 } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
+import { boundedProbeTimeoutMs, isProbeTimeout, resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
@@ -184,15 +184,13 @@ export function normalizeGitRepoInput(raw) {
 
 const gitInspectCache = new Map(); // resolvedPath -> { ts, value }
 const gitInspectInflight = new Map(); // resolvedPath -> Promise
-let ghAuthCache = { ts: 0, value: null };
-let ghAuthInflight = null;
+let ghAuthCaches = new WeakMap();
 
 export function clearGitInspectCache(dirPath = '') {
   if (!dirPath) {
     gitInspectCache.clear();
     gitInspectInflight.clear();
-    ghAuthCache = { ts: 0, value: null };
-    ghAuthInflight = null;
+    ghAuthCaches = new WeakMap();
     return;
   }
   try {
@@ -257,49 +255,56 @@ function classifyPushUrl(url) {
   return /^[^/\\]*:/.test(url) ? 'unknown' : 'other';
 }
 
-async function detectGhAuthUser(execFileSyncImpl, { timeoutMs = 1000, cacheTtlMs = 120000 } = {}) {
-  const useSharedCache = execFileSyncImpl === execFileSync && cacheTtlMs > 0;
-  const now = Date.now();
-  if (useSharedCache && ghAuthCache.ts > 0 && (now - ghAuthCache.ts) < cacheTtlMs) {
-    return ghAuthCache.value;
-  }
-
-  if (useSharedCache && ghAuthInflight) {
-    return ghAuthInflight;
-  }
-  const ghBinary = execFileSyncImpl === execFileSync ? resolveGhExecutable().command : 'gh';
-  const task = (async () => {
-    let user = '';
-    try {
-      const out = String(
-        await runInspectionCommand(execFileSyncImpl, ghBinary, ['auth', 'status', '--no-refresh'], {
-          timeout: timeoutMs,
-          windowsHide: true,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, GH_PROMPT_DISABLED: '1' },
-        }) || '',
-      );
-      const m = /Logged in to github\.com account\s+([a-zA-Z0-9_.-]+)/i.exec(out)
-        || /Logged in to github\.com as\s+([a-zA-Z0-9_.-]+)/i.exec(out);
-      if (m) user = String(m[1] || '').trim().slice(0, 64);
-    } catch (err) {
-      const combined = `${err && err.stdout ? err.stdout : ''}\n${err && err.stderr ? err.stderr : ''}`;
-      const m = /Logged in to github\.com account\s+([a-zA-Z0-9_.-]+)/i.exec(combined)
-        || /Logged in to github\.com as\s+([a-zA-Z0-9_.-]+)/i.exec(combined);
-      if (m) user = String(m[1] || '').trim().slice(0, 64);
-    }
-    if (useSharedCache && ghAuthInflight === task) {
-      ghAuthCache = { ts: Date.now(), value: user };
-    }
-    return user;
-  })();
-  if (!useSharedCache) return task;
-  ghAuthInflight = task;
+async function probeGhAuthUser(execFileSyncImpl, timeoutMs) {
+  let pathTimedOut = false;
+  const ghBinary = execFileSyncImpl === execFileSync
+    ? resolveGhExecutable({ onPathProbeTimeout: () => { pathTimedOut = true; } }).command : 'gh';
+  let output;
   try {
-    return await task;
+    output = await runInspectionCommand(execFileSyncImpl, ghBinary, ['auth', 'status', '--no-refresh'], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GH_PROMPT_DISABLED: '1' },
+    });
+  } catch (error) {
+    if (isProbeTimeout(error) || (pathTimedOut && error.code === 'ENOENT')) {
+      return { user: '', reason: 'github_etimedout' };
+    }
+    if (error.code === 'ENOENT') return { user: '', reason: 'gh_unavailable' };
+    output = `${error.stdout || ''}\n${error.stderr || ''}`;
+    if (/\b(?:timed out|i\/o timeout|context deadline exceeded|Client\.Timeout)\b/i.test(output)) {
+      return { user: '', reason: 'github_etimedout' };
+    }
+  }
+  const user = /Logged in to github\.com (?:account|as)\s+([a-zA-Z0-9_.-]+)/i.exec(output || '')?.[1].slice(0, 64);
+  if (user) return { user };
+  const signedOut = /^You are not logged into any (?:GitHub hosts\b|accounts on github\.com\s*$)/m.test(output || '')
+    || (/Failed to log in to github\.com\b/i.test(output || '') && /\b(?:token\b[^\r\n]*\b(?:invalid|expired)|bad credentials)\b/i.test(output || ''));
+  return { user: '', reason: signedOut ? 'github_auth_required' : 'github_api_failed' };
+}
+
+async function detectGhAuthUser(execFileSyncImpl, timeoutMs) {
+  let cache = ghAuthCaches.get(execFileSyncImpl);
+  if (!cache) {
+    cache = {};
+    ghAuthCaches.set(execFileSyncImpl, cache);
+  }
+  if (cache.pending) return cache.pending;
+  if (cache.value && Date.now() - cache.ts < 120000) return cache.value;
+
+  const timeout = boundedProbeTimeoutMs(timeoutMs ?? process.env.WEB_AGENT_HUB_GH_AUTH_PROBE_TIMEOUT_MS, 4000, 8000);
+  cache.pending = probeGhAuthUser(execFileSyncImpl, timeout);
+  try {
+    const result = await cache.pending;
+    if (result.user || ['gh_unavailable', 'github_auth_required'].includes(result.reason)) {
+      cache.value = result;
+      cache.ts = Date.now();
+    }
+    return result;
   } finally {
-    if (ghAuthInflight === task) ghAuthInflight = null;
+    cache.pending = null;
   }
 }
 
@@ -469,6 +474,7 @@ async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
  */
 export async function inspectGitWorkspace(dirPath, {
   timeoutMs = 2000,
+  ghAuthTimeoutMs,
   cacheTtlMs = 60000,
   identityOnly = false,
   execFileSyncImpl = execFileSync,
@@ -604,9 +610,8 @@ export async function inspectGitWorkspace(dirPath, {
     const webPush = pushTransport === 'https' || pushTransport === 'http';
     const githubWebPush = webPush && (remoteHost === 'github.com'
       || pushUrls.some((url) => extractRemoteHost(url) === 'github.com'));
-    const ghUser = githubWebPush
-      ? await detectGhAuthUser(execFileSyncImpl, { timeoutMs: Math.min(timeoutMs, 1000) })
-      : '';
+    const ghAuth = githubWebPush ? await detectGhAuthUser(execFileSyncImpl, ghAuthTimeoutMs) : null;
+    const ghUser = ghAuth?.user;
 
     let pushHealth = 'unknown';
     let pushHealthReason = '';
@@ -629,7 +634,8 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealthReason = '无法确认推送远端可用性';
     } else if (githubWebPush && !ghUser) {
       pushHealth = 'warning';
-      pushHealthReason = GH_HTTPS_AUTH_WARNING;
+      pushHealthReason = ['gh_unavailable', 'github_auth_required'].includes(ghAuth.reason)
+        ? GH_HTTPS_AUTH_WARNING : ghAuth.reason;
     } else if (webPush && !githubWebPush && classifyPushUrl(remoteUrl) === 'ssh') {
       pushHealth = 'warning';
       pushHealthReason = '拉取使用 SSH，无法确认 HTTP(S) 推送凭据';
@@ -662,7 +668,7 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealth = 'ok';
     }
 
-    return storeCache({
+    const value = {
       ...(repo ? { repo } : {}),
       ...(branch ? { branch } : {}),
       ...(commit ? { commit } : {}),
@@ -675,7 +681,8 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealth,
       canGitPush: pushHealth === 'ok',
       ...(pushHealthReason ? { pushHealthReason: pushHealthReason.slice(0, 160) } : {}),
-    });
+    };
+    return ghAuth?.reason === 'github_etimedout' ? value : storeCache(value);
   })();
 
   if (!useSharedCache) return inspectTask;
