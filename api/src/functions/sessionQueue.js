@@ -17,6 +17,7 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
+const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
@@ -445,7 +446,7 @@ async function pendingWakeRegistration(store, session, record) {
   return registration;
 }
 
-async function filterQueuePendingTurns(store, records) {
+async function filterQueuePendingTurns(store, records, { forHostPoll = false } = {}) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
@@ -483,7 +484,7 @@ async function filterQueuePendingTurns(store, records) {
     if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
-    const managed = record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
+    const managed = fencedAppend || record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
     if (managed) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
@@ -511,12 +512,18 @@ async function filterQueuePendingTurns(store, records) {
         const queueActiveTurns = current.queueActiveTurns || {};
         if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
         if (fencedAppend) {
-          // Poll exposure and unsent withdrawal compete for the same session CAS.
           const activeTurn = queueActiveTurns[record.turnId];
           const pending = await store.getPendingTurn(record.hostId, record.turnId);
           if (!matchesAppendRegistration(activeTurn, record.hostId, record.dispatchLeaseSeq) || !pending
             || pendingTurnDigest(pending) !== pendingTurnDigest(record)) return { abort: true, result: 'stale' };
+          const rebound = await bindWorkOrderTurn(store, current, record.hostId, record.envelope);
+          if (!rebound?.append || appendDispatchLeaseSeq(rebound.append) !== record.dispatchLeaseSeq
+            || await findStoredAppendReceipt(store, rebound.order, rebound.append)) return { abort: true, result: 'stale' };
+          if (!forHostPoll) return { abort: true, result: { envelope: rebound.envelope } };
+          const envelope = await authorizeStoredHostEnvelope(store, rebound.envelope, record.hostId);
+          // Poll exposure and unsent withdrawal compete for the same session CAS.
           queueActiveTurns[record.turnId] = { ...activeTurn, deliveredAt: activeTurn.deliveredAt || new Date().toISOString() };
+          return { patch: { queueActiveTurns }, result: { envelope } };
         }
         return { patch: { queueActiveTurns }, result: true };
       });
@@ -536,6 +543,10 @@ async function filterQueuePendingTurns(store, records) {
         console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
         continue;
       }
+      if (fencedAppend) {
+        allowed.push({ ...record, envelope: authorized.envelope });
+        continue;
+      }
       if (bound.order) {
         bound = await bindWorkOrderTurn(store, await store.getSession(record.sessionId), record.hostId, record.envelope);
         if (!bound) {
@@ -543,7 +554,6 @@ async function filterQueuePendingTurns(store, records) {
           console.warn('[session.queue] Work-order binding changed during pending authorization.', record.sessionId, record.turnId);
           continue;
         }
-        if (fencedAppend && (!bound.append || appendDispatchLeaseSeq(bound.append) !== record.dispatchLeaseSeq)) continue;
         if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
       }
     }

@@ -23,12 +23,12 @@ const {
   fitHostRecordToBudget,
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
-const { handleAckPendingTurn, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAckPendingTurn, handleListPendingTurns, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, handleAppendWorkOrder, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
 const { returnVerifierRework } = require('../src/functions/workOrders');
 const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
-const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, executionReceiptId, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
@@ -686,7 +686,7 @@ test('a stale executor cannot publish a work order or release a newer claim for 
   }
 });
 
-test('deterministic verifier rework can retry a withdrawal but cannot roll back a host ACK', async (t) => {
+test('fenced verifier rework distinguishes withdrawal, host delivery and stale pending reads', async (t) => {
   const env = {
     HUB_HOST_TOKEN: 'append-rework-host-token',
     HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner' }]),
@@ -698,7 +698,10 @@ test('deterministic verifier rework can retry a withdrawal but cannot roll back 
     process.env[key] = value;
   }
   for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
-    for (const mode of ['withdraw and retry', 'poll wins', 'host ACK wins CAS', 'unproven ACK']) await t.test(`${name}: ${mode}`, async (t) => {
+    for (const mode of [
+      'withdraw and retry', 'heartbeat then withdraw', 'poll wins', 'host ACK wins CAS',
+      'receipt wins rollback', 'binding changes during poll', 'unproven ACK',
+    ]) await t.test(`${name}: ${mode}`, async (t) => {
       const store = create();
       resetStoreForTest(store);
       t.after(() => resetStoreForTest());
@@ -713,6 +716,12 @@ test('deterministic verifier rework can retry a withdrawal but cannot roll back 
       await store.createSession({ sessionId: 'room', hostId: 'lead', memberId: 'owner', isSuperMaster: true });
       await store.createSession({ sessionId: 'exec', hostId: 'worker', memberId: 'owner', workOrderRoomId: 'room', workOrderId: 'task' });
       const turnId = 'tr_run', appendId = 'app_run';
+      const headers = new Headers({ authorization: `Bearer ${env.HUB_HOST_TOKEN}`, 'x-hub-host-id': 'worker' });
+      const poll = async () => {
+        const response = await handleListPendingTurns({ headers });
+        assert.equal(response.status, 200);
+        return response.jsonBody.pendingTurns;
+      };
       await store.createWorkOrder('room', {
         workOrderId: 'task', title: 'Rework', status: 'completed', verificationStatus: 'rejected',
         dispatchedBySuperMasterSessionId: 'room', targetHostIds: ['worker'],
@@ -743,24 +752,55 @@ test('deterministic verifier rework can retry a withdrawal but cannot roll back 
           const change = await mutator(current);
           if (id !== 'exec' || !current.queueActiveTurns?.[turnId] || !change?.patch?.queueActiveTurns
             || change.patch.queueActiveTurns[turnId]) return change;
-          const ack = await handleAckPendingTurn({
-            headers: new Headers({ authorization: `Bearer ${env.HUB_HOST_TOKEN}`, 'x-hub-host-id': 'worker' }),
-            params: { turnId },
-          });
+          const ack = await handleAckPendingTurn({ headers, params: { turnId } });
           assert.equal(ack.jsonBody.acked, true);
           return change;
         }, options));
+      }
+      if (mode === 'receipt wins rollback') {
+        const ack = store.ackPendingTurn.bind(store);
+        t.mock.method(store, 'ackPendingTurn', async (hostId, id, options) => {
+          const retired = await ack(hostId, id, options);
+          assert.ok(retired && options?.retireUnsent);
+          // A terminal receipt commits after pending withdrawal but before order rollback.
+          await store.appendMessage('exec', {
+            messageId: executionReceiptId(turnId, true), turnId, role: 'assistant', status: 'completed', content: 'Done.',
+          }, { insertOnly: true });
+          return retired;
+        }, { times: 1 });
       }
       let firstPending;
       t.mock.method(store, 'enqueuePendingTurn', async (hostId, id, ...args) => {
         const pending = await enqueue(hostId, id, ...args);
         assert.equal(id, turnId);
         firstPending = pending;
-        if (mode === 'poll wins') assert.equal((await sessionQueue.filterQueuePendingTurns(store, [pending])).length, 1);
+        if (mode === 'poll wins') assert.deepEqual((await poll()).map((entry) => entry.turnId), [turnId]);
+        if (mode === 'heartbeat then withdraw') {
+          const getPending = t.mock.method(store, 'getPendingTurn');
+          await sessionQueue.recoverHostQueues(store, 'worker');
+          assert.ok(getPending.mock.calls.some(({ arguments: args }) => args[1] === turnId), 'Recovery inspected the pending append');
+          getPending.mock.restore();
+          assert.equal((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt, undefined);
+        }
+        if (mode === 'binding changes during poll') {
+          const getPending = store.getPendingTurn.bind(store);
+          const changeBinding = t.mock.method(store, 'getPendingTurn', async (...args) => {
+            const row = await getPending(...args);
+            await store.mutateWorkOrder('room', 'task', () => ({ patch: { stoppedAt: new Date().toISOString() } }));
+            return row;
+          }, { times: 1 });
+          assert.deepEqual(await poll(), []);
+          assert.equal(changeBinding.mock.callCount(), 1);
+          assert.equal(pendingTurnDigest(await getPending(hostId, id)), pendingTurnDigest(pending), 'The stale poll did not ACK the fenced row');
+          assert.equal((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt, undefined);
+          await store.mutateWorkOrder('room', 'task', () => ({ patch: { stoppedAt: '' } }));
+          assert.deepEqual((await poll()).map((entry) => entry.turnId), [turnId]);
+        }
         await store.updateSession('exec', { workspacePath: 'revoked-workspace' });
         return pending;
       }, { times: 1 });
-      if (mode === 'withdraw and retry') {
+      const retry = ['withdraw and retry', 'heartbeat then withdraw'].includes(mode);
+      if (retry) {
         const mutate = store.mutateWorkOrder.bind(store);
         const interrupted = new Error('Interrupted before recording the rework response');
         t.mock.method(store, 'mutateWorkOrder', (roomId, workOrderId, mutator, options) => mutate(roomId, workOrderId, async (order) => {
@@ -786,11 +826,12 @@ test('deterministic verifier rework can retry a withdrawal but cannot roll back 
       assert.equal(order.verificationStatus, 'pending_delivery');
       const deliveries = sent.filter((event) => event.type === 'turn.start' && event.turnId === turnId);
       const pending = await store.getPendingTurn('worker', turnId);
-      if (mode !== 'withdraw and retry') {
+      if (!retry) {
         assert.equal(deliveries.length, 0, 'No send after poll exposure or a host ACK');
-        if (mode === 'host ACK wins CAS') assert.equal(pending, null);
+        if (['host ACK wins CAS', 'receipt wins rollback'].includes(mode)) assert.equal(pending, null);
         else assert.equal(pendingTurnDigest(pending), pendingTurnDigest(firstPending));
-        assert.ok((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt);
+        if (mode === 'receipt wins rollback') assert.ok(await findStoredAppendReceipt(store, order, order.appends.at(-1)));
+        else assert.ok((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt);
       } else {
         assert.equal(deliveries.length, 1);
         assert.equal(pending.envelope.payload.workOrderAppendId, appendId);

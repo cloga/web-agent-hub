@@ -4085,8 +4085,8 @@ async function rollbackDeniedAppend(store, committed, { append, prior, resetFiel
       // The successor is already durably running/pending; normal liveness recovery can retry it.
       console.warn('[work-order] Successor dispatch deferred after denied append rollback.', committed.workOrderId, error.message);
     }
-    return result;
   }
+  return result;
 }
 
 async function markAppendDispatchQueued(store, workOrder, append) {

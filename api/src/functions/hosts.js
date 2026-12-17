@@ -707,8 +707,8 @@ async function handleListPendingTurns(request) {
   const pendingTurns = typeof store.listPendingTurns === 'function'
     ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 })
     : [];
-  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
-  const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => ({
+  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns, { forHostPoll: true });
+  const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => isFencedAppendPending(record) ? record : ({
     ...record, envelope: await authorizeStoredHostEnvelope(store, record.envelope, hostAuth.hostId),
   })));
   return {
