@@ -3,10 +3,42 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, hasAutonomyExhaustionSignal, parseUnresolvedTriage, planLeadTriage, recordLeadTriage,
-  wakeLeadTriage, canAccessLeadTriage } = require('../src/lib/leadTriage');
+  wakeLeadTriage, canAccessLeadTriage, isSingleHostInfraFailure, HOST_INFRA_RECOVERY } = require('../src/lib/leadTriage');
 const { classifyWorkOrder, countWorkOrderBuckets } = require('../src/lib/workOrderInbox');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 const { canAccessContinuation } = require('../src/lib/workOrderContinuation');
+
+test('single-host GitHub push and profile blockers use host recovery, not generic triage', () => {
+  const orderFor = (record) => ({ status: 'blocked', targetHostIds: ['worker'],
+    nodes: { worker: { status: 'blocked', ...record } } });
+  const report = '[WORK_ORDER_BLOCKED]\nLocal verification passed and a commit exists.\n';
+  for (const record of [
+    { resultPreview: `${report}git push failed: GitHub profile returned HTTP 401.` },
+    { resultPreview: `${report}The selected profile is github_unauthorized.` },
+    { error: `${report}Host push probe: github_profile_not_authenticated.` },
+    { error: `${report}GitHub profile authentication failed.` },
+    { resultPreview: `${report}身份校验失败：HTTP 401。` },
+    { error: 'fatal: git push failed with HTTP 401' },
+    { error: 'git push: The requested URL returned error: 401' },
+  ]) {
+    const order = orderFor(record);
+    assert.equal(isSingleHostInfraFailure(order), true, JSON.stringify(record));
+    const patch = planLeadTriage(order, { failureKey: 'execution', reason: 'Execution blocked.' });
+    assert.equal(patch.triageAttempts, 0);
+    assert.equal(patch.hostRestartRecoveryAttempts, 1);
+    assert.equal(patch.triageHistory[0].recoveryKind, HOST_INFRA_RECOVERY);
+  }
+  for (const record of [
+    { resultPreview: 'Tests pass: git push should return HTTP 401 for a revoked profile.' },
+    { resultPreview: `${report}Tests assert GitHub profile returns HTTP 401.\nBlocked by missing deployment approval.` },
+    { resultPreview: `${report}GitHub profile is ready. Our app endpoint returned HTTP 401.` },
+    { resultPreview: `${report}Our app endpoint returned HTTP 401.` },
+    { error: 'Unit test expected HTTP 401, received HTTP 200.' },
+  ]) assert.equal(isSingleHostInfraFailure(orderFor(record)), false, JSON.stringify(record));
+  const blocked = orderFor({ resultPreview: `${report}git push failed with HTTP 401` });
+  assert.equal(isSingleHostInfraFailure({ ...blocked, targetHostIds: ['worker', 'other'] }), false);
+  assert.equal(isSingleHostInfraFailure({ ...blocked, status: 'running' }), false);
+});
 
 test('delivery and additional failures do not replace completed investigations', () => {
   let order = { status: 'failed', roomId: 'sm', workOrderId: 'wo', targetHostIds: ['host-a'] };

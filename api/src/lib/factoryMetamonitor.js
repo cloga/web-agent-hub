@@ -8,6 +8,8 @@ const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
+const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
+const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { deliveryAppends, isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
@@ -18,6 +20,7 @@ const {
   TRIAGE_DEADLINE_MS,
   triageWakeOrdinal,
   hasExhaustedLeadTriage,
+  leadTriageFailureDetails,
   resolveLeadTriageParent,
   canAccessLeadTriage,
   needsLeadTriageHandback,
@@ -51,7 +54,21 @@ const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
 
-async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, content }, budget) {
+function formatLeadTriageClosureNotice(order) {
+  const title = ledgerExcerpt(String(order.title || '').replace(/^(?:\s*\[(?:自治改派|故障改派)\]\s*)+/, ''), 160) || '工单';
+  const pr = boundWorkOrderPr(order);
+  const repo = ledgerExcerpt(pr?.repo || workOrderGitProvider(order).repo, 160);
+  const anchor = [repo, pr && `PR #${pr.prNumber}`].filter(Boolean).join(' ');
+  const { summary, githubAuth } = leadTriageFailureDetails(order);
+  return [
+    `⚠️ 自动分诊已暂停：${title}${anchor ? `（${anchor}）` : ''}`,
+    summary || '自动分诊次数已用尽，未记录具体失败原因。',
+    githubAuth ? '请在决策收件箱核对工单，重新授权受影响节点的 GitHub profile，或人工改派。'
+      : '请在决策收件箱核对工单和节点报错，处理阻塞或人工改派。',
+  ].join('\n');
+}
+
+async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, formatContent }, budget) {
   if (!member || order.closureNotices?.[kind]?.deliveredAt) return;
   const parent = await resolveLeadTriageParent(store, order);
   if (!parent || parent.memberId !== member.memberId || !isInteractiveSuperMasterSession(parent)) return;
@@ -77,7 +94,7 @@ async function recordClosureNotice(store, order, member, nowMs, { kind, eligible
     if (!eligible(current) || owner?.sessionId !== sessionId || current.closureNotices?.[kind]?.leaseUntil !== leaseUntil
       || !await canAccessLeadTriage(store, member, owner, current, nodes)) return;
     const message = await store.appendMessage(sessionId, { messageId, role: 'system', senderType: 'system',
-      content: `[${kind}] ${roomId}/${workOrderId}: ${content}` }, { insertOnly: true });
+      content: formatContent(current) }, { insertOnly: true });
     await require('./webPubSub').sendToGroup({
       group: sessionGroup(sessionId),
       message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId }),
@@ -846,7 +863,7 @@ async function evaluateSchedulerFollowupPlane({
     }
   };
   const isExhausted = (order) => hasExhaustedLeadTriage(order) && !isSupersededOrClosedOrder(order)
-    && !hasLiveWork(order) && !order.continuationReservation;
+    && !hasLiveWork(order) && !order.continuationReservation && !order.followupHook?.successorWorkOrder;
   const stalledDependencyNotice = { kind: DEPENDENCY_STALL_WAKE };
 
   // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
@@ -869,7 +886,7 @@ async function evaluateSchedulerFollowupPlane({
       continue;
     }
     if (isExhausted(order)) await notify(order, { kind: 'lead_triage_exhausted', eligible: isExhausted,
-      content: '自治分诊次数已用尽。请在决策收件箱核对工单与授权，再决定下一步。' });
+      formatContent: formatLeadTriageClosureNotice });
     const roomOrders = ordersByRoom.get(order.roomId) || [order];
     const mergeCandidate = verifiedMergeCandidate(order, mergeOrders, nowMs);
     if (mergeCandidate) verifiedMergeCandidates.push(mergeCandidate);

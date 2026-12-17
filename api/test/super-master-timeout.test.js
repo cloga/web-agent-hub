@@ -160,6 +160,24 @@ test('descendant timeout cannot reset the root continuation or bounded pivot bud
   assert.equal(f.calls.length, 1);
 });
 
+test('descendant lead reassignment reports the lineage budget, not the timeout suggestion', async () => {
+  const f = await fixture();
+  await f.store.mutateWorkOrder('sm', 'original', () => ({ patch: {
+    leadTriageContinuation: { count: 1, source: f.workOrder.pivotRoot, state: 'dispatched' },
+  } }));
+  const child = await f.store.createWorkOrder('sm', { ...f.workOrder, workOrderId: 'descendant',
+    status: 'blocked', triageState: 'needs_lead_triage', verificationStatus: 'needs_lead_triage',
+    triageWakeSessionId: 'triage_child' });
+  for (const hosts of [f.hosts, []]) {
+    const result = await f.run({ workOrder: child, leadTriageSessionId: 'triage_child', hosts });
+    assert.deepEqual(result, {
+      handled: false, exhausted: true, boundary: 'lead_reassign_budget_exhausted',
+      reason: '自动改派额度已用尽（同一任务链已自动改派过 1 次），无法继续自动切换节点，请结合失败节点报错人工改派或处理。',
+    });
+  }
+  assert.equal(f.calls.length, 0);
+});
+
 test('pre-existing manual replacement suppresses redispatch and retires the old timeout', async () => {
   const f = await fixture();
   await f.store.createWorkOrder('sm', {

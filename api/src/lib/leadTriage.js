@@ -6,6 +6,7 @@ const { canMemberAccessSession } = require('./auth');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { redact } = require('./anomalyInbox');
+const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
@@ -25,7 +26,60 @@ const HANDBACK_RETRY_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const sameOrder = (a, b) => a?.roomId === b?.roomId && a?.workOrderId === b?.workOrderId;
 const HOST_RESTART_EXACT_RE = /(?:⚠️\s*)?宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启[，,]?\s*本轮执行被中断|上一回合因宿主机重启或中断未返回结果|进程重启中断|restarting\s+worker\s+to\s+load\s+updated\s+code/i;
 const HOST_RESTART_ERROR_RE = /宿主机(?:\s*Copilot\s*Worker|\s*进程)?\s*重启|进程重启中断|worker\s+(?:auto-?update\s+)?restart(?:ed|ing)?|host\s+restart(?:ed|ing)?/i;
-const HOST_INFRA_FAILURE_RE = /\b(?:INFRA_PREFLIGHT_FAILED|preflight_timeout|github_unauthorized|host[-_ ](?:offline|disconnected|crash(?:ed)?)|OOM(?:Killed)?)\b|Authorization error|heap out of memory|宿主机离线（超过|宿主机已不再运行此回合/i;
+const HOST_INFRA_FAILURE_RE = /\b(?:INFRA_PREFLIGHT_FAILED|preflight_timeout|host[-_ ](?:offline|disconnected|crash(?:ed)?)|OOM(?:Killed)?)\b|heap out of memory|宿主机离线（超过|宿主机已不再运行此回合/i;
+const FAILED_EXECUTION = new Set(['failed', 'error', 'offline', 'blocked', 'timed_out', 'interrupted']);
+const GITHUB_AUTH_CODE_RE = /\b(?:github_unauthorized|github_profile_not_authenticated|Authorization error)\b/i;
+const GITHUB_AUTH_SCOPE_RE = /\b(?:git\s+push|gh\s+auth|github\s+(?:profile|auth(?:entication|orization)?))\b|GitHub\s*(?:授权|认证|档案|账号|账户)|身份校验|推送/i;
+const GITHUB_AUTH_FAILURE_RE = /\b(?:HTTP(?:\/[\d.]+)?|returned error:)\s*401\b|\b401\s+Unauthorized\b|\b(?:bad credentials|not authenticated|authentication failed)\b|未授权|未登录|认证失败|身份校验[^\r\n]{0,80}\b401\b/i;
+const executionHostIdsOf = (order) => [...new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean))];
+
+function blockedReport(text) {
+  const sample = typeof text === 'string' ? text.slice(0, 2400) : '';
+  const marker = /^[ \t]*(?:\*\*)?\[WORK_ORDER_BLOCKED\](?:\*\*)?[ \t]*[:：-]?[ \t]*/im.exec(sample);
+  return marker ? sample.slice(marker.index + marker[0].length).trim() : '';
+}
+
+function githubAuthFailure(text) {
+  const sample = typeof text === 'string' ? text.slice(0, 2400) : '';
+  return sample.split(/\r?\n|[。；;!?]+|\.\s+/).find((clause) => (
+    !/\b(?:tests?\s+(?:assert|expect|pass)|assert(?:ion)?\b|expected\b)|测试(?:断言|预期)/i.test(clause)
+    && (GITHUB_AUTH_CODE_RE.test(clause) || (GITHUB_AUTH_SCOPE_RE.test(clause) && GITHUB_AUTH_FAILURE_RE.test(clause)))
+  ))?.trim();
+}
+
+function reportFailureDetail(record) {
+  const errorReport = blockedReport(record.error);
+  const report = blockedReport(record.resultPreview) || errorReport;
+  const unlock = /(?:最小解除条件(?:\s*[/／]\s*可选方案)?|解除条件|(?:minimum\s+)?unblock\s+condition)\s*[:：*]*[ \t]*(?:\r?\n[ \t]*)?([^\r\n]+)/i.exec(report);
+  return githubAuthFailure(record.error) || unlock?.[1] || githubAuthFailure(report)
+    || (!errorReport && record.error) || report.split(/\r?\n/, 1)[0];
+}
+
+function failureExcerpt(text, limit) {
+  const excerpt = ledgerExcerpt(text, limit + 1);
+  return excerpt.length <= limit ? excerpt : `${excerpt.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function leadTriageFailureDetails(order) {
+  const targets = executionHostIdsOf(order);
+  const append = order.appends?.at(-1);
+  const appendHost = append?.targetHostId || (targets.length === 1 ? targets[0] : '');
+  const failed = FAILED_EXECUTION.has(append?.status) && appendHost ? [[appendHost, append]]
+    : Object.entries(order.nodes || {}).filter(([, node]) => FAILED_EXECUTION.has(node?.status));
+  if (!failed.length && targets.length === 1 && FAILED_EXECUTION.has(order.status)) failed.push([targets[0], order]);
+  const nodeDetails = failed.slice(0, 3).map(([hostId, record]) => [
+    failureExcerpt(hostId, 48), failureExcerpt(reportFailureDetail(record), failed.length > 1 ? 72 : 220),
+  ]);
+  const hosts = nodeDetails.map(([hostId, detail]) => detail ? `${hostId}：${detail}` : hostId).join('；');
+  const reason = nodeDetails.some(([, detail]) => detail) ? '' : failureExcerpt(
+    reportFailureDetail(order) || order.triageHistory?.at(-1)?.handbackBoundary?.reason || order.triageReason, 220);
+  return {
+    summary: [hosts && `失败节点：${hosts}${failed.length > 3 ? ` 等 ${failed.length} 个节点` : ''}`, reason].filter(Boolean).join('。'),
+    githubAuth: [...failed.map(([, record]) => record), order].some((record) => (
+      githubAuthFailure(record.error) || githubAuthFailure(blockedReport(record.resultPreview))
+    )),
+  };
+}
 
 function isHostRestartInterruption(order, extraText = '') {
   if (!order || typeof order !== 'object') return false;
@@ -52,14 +106,15 @@ function isHostRestartInterruption(order, extraText = '') {
 function isSingleHostInfraFailure(order) {
   if (['running', 'queued', 'retrying'].includes(order.status)
     || order.appends?.some((append) => ['running', 'queued', 'retrying'].includes(append?.status))) return false;
-  const targets = new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean));
-  if (targets.size !== 1) return false;
+  if (executionHostIdsOf(order).length !== 1) return false;
   const append = order.appends?.at(-1);
   const records = append ? [append] : [order, ...Object.values(order.nodes || {})];
   return records.some((record) => {
-    if (!['failed', 'error', 'offline', 'blocked', 'timed_out'].includes(record?.status)) return false;
+    if (!FAILED_EXECUTION.has(record?.status)) return false;
     if (record.status === 'offline' || record.failureReason === ORPHAN_RUNNING_REASON) return true;
     return [record.failureReason, record.interruptionKind, record.error].some((value) => HOST_INFRA_FAILURE_RE.test(value || ''))
+      || [record.failureReason, record.interruptionKind].some((value) => GITHUB_AUTH_CODE_RE.test(value || ''))
+      || githubAuthFailure(record.error) || githubAuthFailure(blockedReport(record.resultPreview))
       || /^(?:\[WORK_ORDER_BLOCKED\]\s*)?(?:\[INFRA_PREFLIGHT_FAILED\]|Authorization error\b|github_unauthorized\b)/i.test(record.resultPreview || '');
   });
 }
@@ -187,7 +242,7 @@ function planLeadTriage(order, {
   const hostIds = [...new Set([
     ...(order.targetHostIds || Object.keys(order.nodes || {})), order.targetHostId, order.verifierHostId, ...attemptedHostIds,
   ].filter(Boolean))];
-  const executionHostIds = [...new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean))];
+  const executionHostIds = executionHostIdsOf(order);
   const completed = completedSessionId && order.triageState === LEAD_TRIAGE
     && order.triageWakeSessionId === completedSessionId && checkedControlPlanes.length > 0;
   if (order.triageState === LEAD_TRIAGE && !completed) return null;
@@ -816,7 +871,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 module.exports = {
   LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS, hasExhaustedLeadTriage,
   MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
-  HOST_INFRA_RECOVERY, hostRecoveryLimit, isSingleHostInfraFailure,
+  HOST_INFRA_RECOVERY, hostRecoveryLimit, isSingleHostInfraFailure, leadTriageFailureDetails,
   isHostRestartInterruption, triageWakeOrdinal, handbackAttempt, isActiveLeadTriageRun,
   hasAutonomyExhaustionSignal, parseUnresolvedTriage, normalizeHandbackRecord, parseHandbackTriage,
   parseLeadTriageDecision, leadContinuationAuthorized,

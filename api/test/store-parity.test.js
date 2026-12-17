@@ -2336,8 +2336,15 @@ for (const { name, create } of STORE_FACTORIES) {
     const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
       ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
       configSnapshot: { projectRepo: { repo } } };
-    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed',
-      verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 });
+    const exhausted = { ...scope, status: 'failed',
+      verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 };
+    await store.createWorkOrder(roomId, { ...exhausted, workOrderId: 'upstream',
+      title: '[自治改派] [故障改派] Publish the continuation',
+      targetHostIds: [hostId, 'healthy-host'], triageReason: 'Generic triage reason.',
+      nodes: {
+        [hostId]: { status: 'blocked', error: `git push failed with HTTP 401 (token=synthetic-secret ${'x'.repeat(600)})` },
+        'healthy-host': { status: 'completed', resultPreview: 'Successfully verified.' },
+      } });
     await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
       dependsOn: [{ kind: 'verified', roomId, repo, workOrderId: 'upstream' }] });
     assert.equal(classifyWorkOrder(await store.getWorkOrder(roomId, 'upstream')), 'needs_decision');
@@ -2350,8 +2357,54 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.equal(order.dependencyState.stalledAt, new Date(nowMs).toISOString());
     }
     const messages = await store.listMessages(roomId, 20);
-    assert.equal(messages.filter((message) => message.content.startsWith('[lead_triage_exhausted]')).length, 1);
+    const notices = messages.filter((message) => message.messageId.startsWith('m_closure_'));
+    assert.equal(notices.length, 1);
+    const [{ content, messageId }] = notices;
+    assert.match(content, /^⚠️ 自动分诊已暂停：Publish the continuation（example\/project）/);
+    assert.match(content, /worker.*git push failed with HTTP 401/);
+    assert.match(content, /token=\[redacted\]/);
+    assert.match(content, /决策收件箱/);
+    assert.match(content, /重新授权/);
+    assert.doesNotMatch(content, /lead_triage_exhausted|sm_closure\/upstream|synthetic-secret|healthy-host|Generic triage reason|x{250}/);
+    const ledger = (await store.getWorkOrder(roomId, 'upstream')).closureNotices.lead_triage_exhausted;
+    assert.deepEqual(ledger, { sessionId: roomId, deliveredAt: new Date(nowMs).toISOString() });
+    assert.equal((await store.getInsertedMessage(roomId, messageId)).content, content);
     assert.equal((await store.listPendingTurns(hostId)).filter((turn) => turn.sessionId === roomId).length, 1);
+  });
+
+  test(`store parity [${name}]: closure notice uses the reported unblock condition and skips linked successors`, async () => {
+    const store = create();
+    const roomId = 'sm_notice_successors';
+    const nowMs = Date.now();
+    const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+    await store.createSession({ sessionId: roomId, memberId: 'owner', hostId: 'worker', isSuperMaster: true });
+    const exhausted = { ownerKind: 'super_master', status: 'blocked', triageAttempts: 2,
+      verificationStatus: 'lead_triage_incomplete', targetHostIds: ['worker'], triageReason: 'Generic triage reason.',
+      nodes: { worker: { status: 'blocked', error: 'Local verification passed.',
+        resultPreview: '[WORK_ORDER_BLOCKED]\nLocal verification passed.\n'
+        + '③ 最小解除条件：重新授权 GitHub profile（HTTP 401）。' } } };
+    const replacement = { roomId, workOrderId: 'replacement' };
+    const successors = {
+      superseded: { supersededBy: replacement },
+      reserved: { continuationReservation: { replacement } },
+      followup: { followupHook: { status: 'enqueued', successorWorkOrder: replacement } },
+    };
+    for (const [workOrderId, patch] of Object.entries(successors)) {
+      await store.createWorkOrder(roomId, { workOrderId, ...exhausted, ...patch });
+    }
+    await runFactoryMetamonitor({ store, nowMs, members });
+    assert.equal((await store.listMessages(roomId, 20)).length, 0);
+    for (const workOrderId of Object.keys(successors)) {
+      assert.equal((await store.getWorkOrder(roomId, workOrderId)).closureNotices?.lead_triage_exhausted, undefined);
+    }
+    await store.createWorkOrder(roomId, { workOrderId: 'needs_help', title: 'Resume delivery', prNumber: 528,
+      ...exhausted, configSnapshot: { projectRepo: { repo: 'example/project' } } });
+    await runFactoryMetamonitor({ store, nowMs: nowMs + 60_000, members });
+    const [notice, ...rest] = await store.listMessages(roomId, 20);
+    assert.equal(rest.length, 0);
+    assert.match(notice.content, /Resume delivery（example\/project PR #528）/);
+    assert.match(notice.content, /worker.*重新授权 GitHub profile（HTTP 401）/);
+    assert.doesNotMatch(notice.content, /WORK_ORDER_BLOCKED|Local verification passed|Generic triage reason/);
   });
 
   test(`store parity [${name}]: group dependency stall wakes the dispatching member, not the room creator`, async (t) => {

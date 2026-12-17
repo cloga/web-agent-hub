@@ -4317,6 +4317,39 @@ test('a bound lead callback can reassign through the dispatch gate or hand back 
   }
 });
 
+test('lead reassignment cap hands back the real boundary and redacted failed-node detail', async (t) => {
+  const f = await fixture(t);
+  f.store.hosts.get('reviewer').workspaceTree = [{
+    workspaceId: 'repo', path: 'C:\\work\\repo', git: { repo: 'example/project', pushHealth: 'ok' },
+  }];
+  const started = await f.start();
+  const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
+  const root = { roomId: active.roomId, workOrderId: 'previous_order' };
+  await f.store.createWorkOrder(root.roomId, { ...root, status: 'failed',
+    leadTriageContinuation: { count: 1, source: root, state: 'dispatched' } });
+  await f.store.mutateWorkOrder(active.roomId, active.workOrderId, () => ({ patch: {
+    pivotRoot: root, status: 'blocked',
+    nodes: { worker: { status: 'blocked', error: 'git push failed with HTTP 401; token=synthetic-secret' } },
+  } }));
+  const child = await f.store.getSession(active.triageWakeSessionId);
+  const response = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+    params: { sessionId: child.sessionId },
+    body: { turnId: `t_${child.sessionId}`, role: 'assistant', status: 'completed', content: '[LEAD_TRIAGE_REASSIGN]' },
+  }));
+  assert.equal(response.status, 201);
+  const closed = await f.store.getWorkOrder(active.roomId, active.workOrderId);
+  assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+  const boundary = closed.triageHistory.at(-1).handbackBoundary;
+  assert.equal(boundary.boundary, 'lead_reassign_budget_exhausted');
+  assert.match(boundary.reason, /同一任务链已自动改派过 1 次/);
+  assert.match(boundary.failureSummary, /worker.*git push failed with HTTP 401/);
+  assert.doesNotMatch(boundary.failureSummary, /synthetic-secret/);
+  const turn = f.network.map(({ envelope }) => envelope).find(({ turnId }) => turnId?.startsWith('t_triage_handback_'));
+  assert.match(turn.payload.prompt, /lead_reassign_budget_exhausted/);
+  assert.doesNotMatch(turn.payload.prompt, /没有可用的授权同仓库节点|synthetic-secret/);
+});
+
 test('failed and repository-less lead callbacks hand back without a human decision', async (t) => {
   for (const [status, content, fault] of [
     ['failed', 'Runner stopped'], ['completed', '[LEAD_TRIAGE_REASSIGN]'],

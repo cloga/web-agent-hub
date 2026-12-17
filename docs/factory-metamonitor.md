@@ -51,6 +51,8 @@ Verified references: [Argo DAG dependencies](https://argo-workflows.readthedocs.
 
 ## Alert Deduplication, Ownership & Storage Reuse
 
+**Lead-triage closure (2026-12-17):** Owner chat notices show the order title, any bound repo/PR, redacted failure details, and a Decision Inbox action. The existing per-order ledger deduplicates notices; a reserved continuation, linked follow-up, or superseding order suppresses them. Lead reassignment reports the one-per-lineage cap separately from timeout continuation, and explicit single-host GitHub push/profile auth blockers use the host recovery budget before generic triage.
+
 - **Storage reuse**: Persists metamonitor heartbeats and deduplicated alerts under row key `!factory-metamonitor:state` in the existing `WebAgentHubSessions` table (via CAS-protected `getProtocolProbe` / `saveProtocolProbe`). Because `sanitizeId` strips `!`, this key cannot collide with any host probe.
 - **Deduplication**: Keyed per plane and state (`plane:<plane>:<state>`). Repeated checks increment `occurrences` and refresh `lastSeenAt` while preserving the original `alertId`, `firstSeenAt`, unique `owner`, `deadlineAt` (`firstSeenAt + 15m` for P0), and bounded read-only `nextAction`.
 - **SLA targets**: P0 detection `<= 5 min` with the 1-minute native timer; the best-effort 5-minute Managed SWA fallback adds heartbeat jitter and depends on a host being online. P0 first persistent disposition targets `<= 15 min`. `cadence` uses a `5m` grace window aligned with `HEARTBEAT_CADENCE_INTERVAL_MS` (`api/src/functions/hosts.js`).

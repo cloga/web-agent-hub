@@ -74,7 +74,8 @@ const { matchesSerialSource, serialDeliveryParts, serialSource,
 const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
-  handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, HOST_INFRA_RECOVERY } = require('./leadTriage');
+  handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, leadTriageFailureDetails,
+  HOST_INFRA_RECOVERY } = require('./leadTriage');
 const {
   isEligibleForHostRestartRecovery,
   isHealthyHostRecoveryRoute,
@@ -473,10 +474,6 @@ function createSuperMasterVerificationHandlers({
           matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
         }] : [];
     });
-    if (!hosts.length) {
-      return { handled: false, boundary: 'no_healthy_alternate_host',
-        reason: '安全改派受限：没有可用的授权同仓库健康备选节点，已回交父 Super Master 主会话。' };
-    }
     const res = await recoverTimedOutWorkOrder({ store, workOrder: order, ownerSession, member, hosts,
       dispatch: dispatchAutomaticWorkOrder, leadTriageSessionId: child.sessionId });
     return res.handled ? res : { ...res, boundary: res.boundary || 'reassign_gate_rejected' };
@@ -487,11 +484,13 @@ function createSuperMasterVerificationHandlers({
     const recovery = child ? await recoverLeadTriage(store, order, child) : { handled: false };
     if (recovery.pending && Date.now() - Date.parse(order.lastTriagedAt) < TRIAGE_DEADLINE_MS) return recovery.workOrder;
     const handbackReason = recovery.reason || '安全改派未能启动：没有可用的授权同仓库节点或派单门禁未通过。';
+    const failureSummary = leadTriageFailureDetails(order).summary;
     const result = recovery.handled && !recovery.pending
       ? recovery.workOrder
       : await closeAndHandBackTriage(store, order, handbackReason, {
         boundary: recovery.boundary || 'reassign_unavailable',
         reason: handbackReason,
+        ...(failureSummary ? { failureSummary } : {}),
         checkedControlPlanes: ['directory', 'work-order-ledger'],
         at: new Date().toISOString(),
       });
