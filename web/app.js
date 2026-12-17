@@ -6914,11 +6914,7 @@
     for (const section of orderSidebarSections({
       'super-master': smSec,
       favorites: renderFavoritesSection(isMachineViewActive ? activeSession : null),
-      projects: window.HubProjects?.section({ member: embedMode ? null : state.member, api, openSession: async (id) => {
-        await loadSessions('', { skipAutoSelect: true });
-        await selectSession(id, { expandTree: false });
-        toggleSidebar(false);
-      } }),
+      projects: window.HubProjects?.section({ member: embedMode ? null : state.member, api, loadSessions, selectSession, toggleSidebar }),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,

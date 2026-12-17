@@ -82,13 +82,18 @@
     if (view === current) renderList(current);
   }
 
-  function section({ member, api, openSession }) {
+  function section({ member, api, loadSessions, selectSession, toggleSidebar }) {
     if (member?.role !== 'owner') { reset(); return null; }
     if (view?.memberId !== member.memberId) {
       reset();
       const details = node('details', '', 'sidebar-section project-section');
       const dialog = node('dialog', '', 'project-dialog');
       dialog.setAttribute('aria-labelledby', 'project-dialog-title');
+      const openSession = async (id) => {
+        await loadSessions('', { skipAutoSelect: true });
+        await selectSession(id, { expandTree: false });
+        toggleSidebar(false);
+      };
       const current = { memberId: member.memberId, api, openSession, details, dialog, projects: [] };
       view = current;
       current.list = node('div', '', 'project-list');
