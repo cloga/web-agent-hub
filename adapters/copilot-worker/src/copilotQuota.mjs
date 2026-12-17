@@ -1,8 +1,21 @@
 import { withAbortSignal } from '../../shared/abortable.mjs';
+import { sanitizeRelayText } from './sanitize.mjs';
 
 const POLL_MS = 5 * 60_000;
 const POST_TURN_MS = 60_000;
-const TIMEOUT_MS = 5_000;
+const FETCH_TIMEOUT_MS = 25_000;
+const SHUTDOWN_TIMEOUT_MS = 5_000;
+
+function sdkFailureReason(error) {
+  // SDK messages can include credentials or raw response bodies. Log only known diagnostic fragments.
+  const message = sanitizeRelayText(error?.message ?? error, 500);
+  const reason = message.match(/\b(?:authentication required|not authenticated|no authentication|not signed in|not logged in|unauthorized|forbidden|method not found|not supported|invalid params|connection (?:closed|disposed|lost)|not connected|fetch failed|timed out|runtime exited)\b/i)?.[0];
+  const status = message.match(/(?:^|\b(?:HTTP|status(?: code)?)[: ]+)([45]\d\d)\b/i)?.[1];
+  const code = error?.code;
+  const knownCode = (Number.isInteger(code) && code >= -32768 && code <= -32000)
+    || (typeof code === 'string' && /^(?:EACCES|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|ENOTFOUND|ENOENT|EPIPE|ETIMEDOUT)$/.test(code));
+  return [reason, status && `HTTP ${status}`, knownCode && `code ${code}`].filter(Boolean).join(', ') || 'unclassified SDK error';
+}
 
 function snapshotFromSdk(raw) {
   const quotaSnapshots = {};
@@ -44,7 +57,7 @@ export function readCopilotUsageEvent(event) {
   return Object.keys(usage).length ? usage : null;
 }
 
-export function createCopilotQuotaCollector({ createClient, logger = console }) {
+export function createCopilotQuotaCollector({ createClient, onAvailable, logger = console }) {
   let latest = null;
   let running = false;
   let closed = false;
@@ -63,30 +76,50 @@ export function createCopilotQuotaCollector({ createClient, logger = console }) 
     lastAttemptAt = Date.now();
     controller = new AbortController();
     const { signal } = controller;
-    const timeout = setTimeout(() => controller.abort('timeout'), TIMEOUT_MS);
+    const timeout = setTimeout(() => controller.abort('timeout'), FETCH_TIMEOUT_MS);
     timeout.unref?.();
     let client;
+    let phase = 'create client';
+    const warnUnavailable = (reason) => logger.warn(`[copilot-worker] Copilot account quota unavailable (${phase}): ${reason}.`);
     inFlight = withAbortSignal(async () => {
       client = createClient();
+      phase = 'start';
       await client.start();
-      if (typeof client.rpc?.account?.getQuota !== 'function') return null;
       signal.throwIfAborted();
-      return client.rpc.account.getQuota({});
-    }, signal).then((quota) => {
-      if (!signal.aborted) latest = snapshotFromSdk(quota);
-    }).catch(() => {
-      if (!signal.aborted || signal.reason === 'timeout') {
-        latest = null;
-        logger.warn('[copilot-worker] Copilot account quota unavailable.');
+      phase = 'account.getQuota';
+      const account = client.rpc?.account;
+      if (typeof account?.getQuota !== 'function') {
+        warnUnavailable('RPC not supported by this SDK');
+        return;
       }
+      const quota = await account.getQuota({});
+      signal.throwIfAborted();
+      phase = 'snapshot';
+      const snapshot = snapshotFromSdk(quota);
+      if (!snapshot) {
+        warnUnavailable('empty quota snapshot');
+        return;
+      }
+      const becameAvailable = latest === null;
+      latest = snapshot;
+      if (becameAvailable && onAvailable) {
+        void Promise.resolve().then(() => {
+          if (!signal.aborted) return onAvailable();
+        }).catch((error) => {
+          logger.warn(`[copilot-worker] Quota heartbeat request failed: ${sdkFailureReason(error)}.`);
+        });
+      }
+    }, signal).catch((error) => {
+      if (!signal.aborted) warnUnavailable(sdkFailureReason(error));
+      else if (signal.reason === 'timeout') warnUnavailable(`timed out after ${FETCH_TIMEOUT_MS}ms`);
     }).finally(async () => {
       clearTimeout(timeout);
       // This disposable client owns no turn sessions. Close its connection even if the RPC never replied.
       try {
         if (typeof client?.forceStop === 'function') await client.forceStop();
         else await client?.stop?.();
-      } catch {
-        logger.warn('[copilot-worker] Failed to stop the quota SDK client.');
+      } catch (error) {
+        logger.warn(`[copilot-worker] Failed to stop the quota SDK client: ${sdkFailureReason(error)}.`);
       } finally {
         inFlight = undefined;
         controller = undefined;
@@ -140,7 +173,7 @@ export function createCopilotQuotaCollector({ createClient, logger = console }) 
       // Bound the caller's wait without releasing the retiring client's single-flight slot.
       const pending = inFlight;
       const shutdown = new AbortController();
-      const timeout = setTimeout(() => shutdown.abort('shutdown_timeout'), TIMEOUT_MS);
+      const timeout = setTimeout(() => shutdown.abort('shutdown_timeout'), SHUTDOWN_TIMEOUT_MS);
       timeout.unref?.();
       stopping = withAbortSignal(() => pending, shutdown.signal).catch((error) => {
         if (!shutdown.signal.aborted) throw error;

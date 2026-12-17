@@ -1208,6 +1208,7 @@ export function resolveCopilotLoginBin({
 
 export function createCopilotRunner({
   copilotBin = resolveLatestCopilotBin({ env: process.env }),
+  onQuotaAvailable,
   engine = process.env.COPILOT_WORKER_ENGINE || 'sdk', // 'sdk' (default, auto-fallback to 'acp') | 'acp' | 'cli'
   ownerOnly = process.env.COPILOT_WORKER_OWNER_ONLY !== '0',
   disableBuiltinMcps = resolveDisableBuiltinMcps({ ownerOnly, env: process.env }),
@@ -1954,6 +1955,7 @@ export function createCopilotRunner({
   let quotaSdk;
   const quota = createCopilotQuotaCollector({
     logger,
+    onAvailable: onQuotaAvailable,
     createClient: () => new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
       copilotBin,
       cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir }),

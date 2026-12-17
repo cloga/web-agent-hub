@@ -93,6 +93,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   let sdkAvailable = false;
   let lastHeartbeatSdkAvailable = null;
   let sdkHeartbeatPending = false;
+  let quotaHeartbeatPending = false;
   let bridge = null;
   const sdkLoader = async () => {
     const mod = await (overrides.sdkLoader || loadCopilotSdk)({
@@ -116,6 +117,11 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
 
   const runner = overrides.runner || createCopilotRunner({
     copilotBin: resolvedCopilotBin,
+    onQuotaAvailable: () => {
+      if (!bridge || bridge.stopped) return;
+      if (bridge._heartbeatInFlight) quotaHeartbeatPending = true;
+      else return bridge.sendHeartbeat();
+    },
     engine,
     sdkLoader,
     ownerOnly,
@@ -312,8 +318,10 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const origSendHeartbeat = bridge.sendHeartbeat.bind(bridge);
   bridge.sendHeartbeat = async (...args) => {
     await origSendHeartbeat(...args);
-    if (sdkHeartbeatPending && sdkAvailable && lastHeartbeatSdkAvailable !== true && !bridge.stopped && !bridge._heartbeatInFlight) {
+    while (!bridge.stopped && !bridge._heartbeatInFlight
+      && (quotaHeartbeatPending || (sdkHeartbeatPending && sdkAvailable && lastHeartbeatSdkAvailable !== true))) {
       sdkHeartbeatPending = false;
+      quotaHeartbeatPending = false;
       await origSendHeartbeat(...args);
     }
   };

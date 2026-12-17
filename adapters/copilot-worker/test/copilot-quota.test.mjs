@@ -85,10 +85,68 @@ test('auth invalidation clears a pending account and timeout tears down its dedi
   assert.equal(collector.getSnapshot(), null);
   t.mock.timers.tick(5_000);
   await setImmediate();
+  assert.equal(jobs[1].aborted, false, 'keep the probe alive beyond the previous deadline');
+  t.mock.timers.tick(20_000);
+  await setImmediate();
   assert.equal(jobs[1].aborted, true);
-  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings, ['[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 25000ms.']);
   assert.equal(collector.getSnapshot(), null);
   await collector.stop();
+});
+
+test('slow quota succeeds and transient refresh failures keep the last snapshot until auth invalidation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  let calls = 0;
+  let finish;
+  const available = [];
+  const warnings = [];
+  const collector = createCopilotQuotaCollector({
+    logger: { warn: (line) => warnings.push(line) },
+    onAvailable: () => { available.push(remaining(collector)); },
+    createClient: () => ({
+      async start() {},
+      async forceStop() {},
+      rpc: { account: { async getQuota() {
+        switch (++calls) {
+          case 1:
+          case 3: return new Promise((resolve) => { finish = resolve; });
+          case 2: throw Object.assign(new Error('fetch failed: Bearer short credential=private'), { code: 'ECONNRESET' });
+          default: return rpcResult(80);
+        }
+      } } },
+    }),
+  });
+  t.after(() => collector.stop());
+  collector.start();
+  await setImmediate();
+  t.mock.timers.tick(16_000);
+  finish(rpcResult(90));
+  await setImmediate();
+  const last = collector.getSnapshot();
+  assert.equal(remaining(collector), 90);
+  assert.deepEqual(available, [90]);
+
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.equal(collector.getSnapshot(), last);
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  t.mock.timers.tick(25_000);
+  await setImmediate();
+  assert.equal(collector.getSnapshot(), last);
+  assert.deepEqual(warnings, [
+    '[copilot-worker] Copilot account quota unavailable (account.getQuota): fetch failed, code ECONNRESET.',
+    '[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 25000ms.',
+  ]);
+  collector.invalidateAuth();
+  assert.equal(collector.getSnapshot(), null);
+  await setImmediate();
+  assert.deepEqual(available, [90, 80]);
+  assert.equal(remaining(collector), 80);
+
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.deepEqual(available, [90, 80], 'periodic successes do not request another heartbeat');
 });
 
 test('auth failure cancels a debounced refresh left by an earlier turn', async (t) => {
@@ -158,16 +216,21 @@ for (const elapsed of [30_000, 60_001]) {
   });
 }
 
-test('missing quota RPC and auth errors are unavailable without leaking exception details', async () => {
+test('missing quota RPC, invalid response, and startup auth errors are diagnosed without exception details', async () => {
   let attempt = 0;
   const warnings = [];
   const collector = createCopilotQuotaCollector({
     logger: { warn: (line) => warnings.push(line) },
-    createClient: () => ({
-      async start() {},
-      async stop() {},
-      ...(++attempt === 1 ? {} : { rpc: { account: { async getQuota() { throw new Error('401 Bearer secret'); } } } }),
-    }),
+    createClient: () => {
+      const current = ++attempt;
+      return {
+        async start() {
+          if (current === 3) throw new Error('401 Unauthorized Bearer secret\npassword=short');
+        },
+        async stop() {},
+        ...(current === 2 ? { rpc: { account: { async getQuota() { return { token: 'secret' }; } } } } : {}),
+      };
+    },
   });
   collector.start();
   await setImmediate();
@@ -175,7 +238,14 @@ test('missing quota RPC and auth errors are unavailable without leaking exceptio
   collector.invalidateAuth();
   await setImmediate();
   assert.equal(collector.getSnapshot(), null);
-  assert.ok(warnings.every((line) => !line.includes('secret')));
+  collector.invalidateAuth();
+  await setImmediate();
+  assert.equal(collector.getSnapshot(), null);
+  assert.deepEqual(warnings, [
+    '[copilot-worker] Copilot account quota unavailable (account.getQuota): RPC not supported by this SDK.',
+    '[copilot-worker] Copilot account quota unavailable (snapshot): empty quota snapshot.',
+    '[copilot-worker] Copilot account quota unavailable (start): Unauthorized, HTTP 401.',
+  ]);
   await collector.stop();
 });
 
