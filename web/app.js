@@ -1762,13 +1762,12 @@
         const updDetails = document.createElement('details');
         updDetails.className = 'ws-acl-details update-guide-details';
         const updSummary = document.createElement('summary');
-        const curVer = ag.version ? `v${ag.version}` : '旧版';
-        const recVer = ag.recommendedVersion ? `v${ag.recommendedVersion}` : '最新';
+        const { summary } = hostUpdateVersionLabels(ag);
         updSummary.textContent = ag.adapterType === 'dsh'
-          ? `宿主机需更新 DSH 插件（${curVer} → ${recVer}）`
+          ? `宿主机需更新 DSH 插件（${summary}）`
           : (ag.adapterType === 'copilot-cli'
-            ? `宿主机需更新 Copilot Worker（${curVer} → ${recVer}）`
-            : `宿主机节点需更新（${curVer} → ${recVer}）`);
+            ? `宿主机需更新 Copilot Worker（${summary}）`
+            : `宿主机节点需更新（${summary}）`);
         updDetails.appendChild(updSummary);
 
         const steps = document.createElement('ol');
@@ -3726,8 +3725,6 @@
   function openHostUpdateModal(host) {
     if (!host || !els.hostUpdateModal) return;
     const name = host.displayName || host.hostId;
-    const curVer = host.version ? `v${host.version}` : '旧版';
-    const recVer = host.recommendedVersion ? `v${host.recommendedVersion}` : '最新';
     const adapterLabel = host.adapterType === 'dsh'
       ? 'DSH 插件'
       : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : (host.adapterType || '适配器'));
@@ -3740,7 +3737,7 @@
         ...(host.machine ? [`物理机 ${host.machine}`] : []),
         `节点 ${host.hostId}`,
         adapterLabel,
-        `${curVer} → ${recVer}`,
+        hostUpdateVersionLabels(host).summary,
       ];
       els.hostUpdateModalMeta.textContent = metaParts.join(' · ');
     }
@@ -3767,6 +3764,22 @@
     if (els.hostUpdateModal) els.hostUpdateModal.classList.add('hidden');
   }
 
+  function hostUpdateVersionLabels(host) {
+    const current = String(host.version || '').trim().replace(/^v/, '');
+    const recommended = String(host.recommendedVersion || '').trim().replace(/^v/, '');
+    const target = recommended ? `v${recommended}` : '最新';
+    if (current && recommended && current.split('+', 1)[0] === recommended.split('+', 1)[0]) {
+      const build = `${target} 新构建${host.recommendedSha ? ` #${host.recommendedSha.slice(0, 7)}` : ''}`;
+      return { target: build, summary: build };
+    }
+    return { target, summary: `${current ? `v${current}` : '旧版'} → ${target}` };
+  }
+
+  function hostUpdateDismissKey(host) {
+    const versionKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+    return host.recommendedSha ? `${versionKey}:${host.recommendedSha}` : versionKey;
+  }
+
   function formatHostUpdateStatus(value) {
     const text = String(value || '').replace(/\s+/g, ' ').trim();
     const labels = {
@@ -3788,20 +3801,21 @@
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+    const dismissKey = hostUpdateDismissKey(host);
     if (state.dismissedHostUpdates.has(dismissKey)) {
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    const curVer = host.version ? `v${host.version}` : '旧版';
-    const recVer = host.recommendedVersion ? `v${host.recommendedVersion}` : '最新';
+    const { target, summary } = hostUpdateVersionLabels(host);
     const adapterLabel = host.adapterType === 'dsh'
       ? 'DSH 插件'
       : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : '适配器');
     const isOwner = Boolean(state.member && state.member.role === 'owner');
     const name = host.displayName || host.hostId;
     const updStatus = host.updateStatus && typeof host.updateStatus === 'object' ? host.updateStatus : null;
-    const quietAutoUpdate = host.controlPlane?.autoUpdateEnabled === true && !updStatus?.lastError;
+    const lastError = updStatus?.lastError;
+    const deferred = ['active-turns', 'busy-or-stopped', 'status-unavailable'].includes(lastError);
+    const quietAutoUpdate = host.controlPlane?.autoUpdateEnabled === true && !host.updateStale && (!lastError || deferred);
     els.hostUpdateBanner.classList.toggle('is-auto-update', quietAutoUpdate);
     const statusHint = updStatus
       ? (updStatus.lastError
@@ -3809,8 +3823,8 @@
         : (updStatus.managed ? ` · ${updStatus.mode === 'http' ? 'CDN 自动托管' : 'Supervisor 托管'}` : ' · 未由 supervisor 托管'))
       : '';
     els.hostUpdateText.textContent = isOwner
-      ? `「${name}」宿主机 ${adapterLabel} 可更新（${curVer} → ${recVer}）${statusHint}`
-      : `「${name}」宿主机 ${adapterLabel} 有新版本（${curVer} → ${recVer}），可提醒管理员升级`;
+      ? `「${name}」宿主机 ${adapterLabel} 可更新（${summary}）${statusHint}`
+      : `「${name}」宿主机 ${adapterLabel} 有新版本（${summary}），可提醒管理员升级`;
 
     const canRemoteUpdate = Boolean(
       isOwner
@@ -3840,13 +3854,22 @@
     if (els.hostUpdateGuideBtn) {
       els.hostUpdateGuideBtn.dataset.hostId = host.hostId;
       els.hostUpdateGuideBtn.textContent = quietAutoUpdate
-        ? `${updStatus?.lastResult === 'updating' ? '升级中' : '空闲自动升'} ${recVer}`
+        ? `${!deferred && updStatus?.lastResult === 'updating' ? '升级中' : '空闲自动升'} ${target}`
         : '升级指南';
-      els.hostUpdateGuideBtn.title = quietAutoUpdate ? `${els.hostUpdateText.textContent} · 点击查看详情` : '升级指南';
+      const tooltipStatus = !isOwner && deferred ? statusHint : '';
+      els.hostUpdateGuideBtn.title = quietAutoUpdate
+        ? `${els.hostUpdateText.textContent}${tooltipStatus} · 点击查看详情`
+        : '升级指南';
       els.hostUpdateGuideBtn.classList.toggle('hidden', !quietAutoUpdate && !isOwner);
     }
     els.hostUpdateBanner.dataset.dismissKey = dismissKey;
     els.hostUpdateBanner.classList.remove('hidden');
+  }
+
+  function showHostUpdateFromSidebar(host) {
+    state.dismissedHostUpdates.delete(hostUpdateDismissKey(host));
+    renderHostUpdateBanner(host);
+    toggleSidebar(false);
   }
 
   const savingComposerPreferences = new Set();
@@ -5958,12 +5981,7 @@
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
+                onSelect: () => showHostUpdateFromSidebar(host),
               });
             }
             if (reorderCtx && reorderCtx.enabled && Array.isArray(reorderCtx.visibleIds)) {
@@ -6140,12 +6158,7 @@
                       saveCollapsedMachines();
                       renderSessions();
                     }
-                    if (target) {
-                      const dismissKey = `${target.hostId}:${target.recommendedVersion || 'latest'}`;
-                      state.dismissedHostUpdates.delete(dismissKey);
-                      renderHostUpdateBanner(target);
-                      toggleSidebar(false);
-                    }
+                    if (target) showHostUpdateFromSidebar(target);
                   },
                 });
               }
@@ -6360,12 +6373,7 @@
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
+                onSelect: () => showHostUpdateFromSidebar(host),
               });
             }
             if (agentReorderCtx.enabled) {
