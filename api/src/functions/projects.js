@@ -9,10 +9,12 @@ const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
+const { MAX_REPO_MEMORY_ITEMS, memoryScope, saveSuperMasterMemory, sortSuperMasterMemory } = require('../lib/superMasterMemory');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const {
   applyProjectInput, buildProjectOverview, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator,
-  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectWorkspace, validateFields, validateProjectId,
+  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts, projectRepoScopes,
+  projectWorkspace, scopedProjectMemories, validateFields, validateProjectId,
 } = require('../lib/projects');
 
 const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId']);
@@ -35,7 +37,7 @@ function ownerRoute(handler) {
     try {
       return await handler(request, getStore(), member);
     } catch (error) {
-      if (typeof error.code === 'string' && /^(INVALID_PROJECT|PROJECT_)/.test(error.code)
+      if (typeof error.code === 'string' && /^(INVALID_PROJECT|PROJECT_|INVALID_MEMORY|MEMORY_)/.test(error.code)
         && error.status >= 400 && error.status < 500) {
         return reply(error.status, { error: error.message, code: error.code });
       }
@@ -101,6 +103,30 @@ const handleProject = ownerRoute(async (request, store, member) => {
   return reply(200, { project: await store.saveProject(member.memberId, project, { expected: existing }) });
 });
 
+const handleProjectHosts = ownerRoute(async (request, store, member) => {
+  const project = await getProject(request, store, member);
+  const { hosts } = await loadProjectHosts(store);
+  return reply(200, { matchingHosts: projectMatchingHosts(project, hosts, Date.now()) });
+});
+
+const handleProjectMemories = ownerRoute(async (request, store, member) => {
+  const project = await getProject(request, store, member);
+  if (request.method === 'GET') {
+    const all = await store.listSuperMasterMemory(member.memberId);
+    return reply(200, {
+      items: scopedProjectMemories(project, all).map((item) => ({ ...item, scope: memoryScope(item) })),
+      inherited: sortSuperMasterMemory(all.filter((item) => item.active !== false && memoryScope(item) === 'global')),
+      maxItemsPerRepo: MAX_REPO_MEMORY_ITEMS,
+    });
+  }
+  const creating = request.method === 'POST';
+  const memoryId = creating ? '' : request.params?.memoryId;
+  if (!creating && !memoryId) throw projectError(400, 'INVALID_MEMORY', 'memoryId is required.');
+  const body = request.method === 'DELETE' ? { active: false } : await readJson(request);
+  const item = await saveSuperMasterMemory(store, member.memberId, body, { memoryId, repoScopes: projectRepoScopes(project) });
+  return reply(creating ? 201 : 200, { item });
+});
+
 function ensureLinkable(session, project, hosts, nodeMap) {
   if (!session || session.memberId !== project.ownerMemberId) {
     throw projectError(404, 'PROJECT_SESSION_NOT_FOUND', 'Session not found.');
@@ -131,7 +157,8 @@ function coordinatorUnavailable() {
 }
 
 function coordinatorReply(project, session, requestedHostId) {
-  if (!matchesCoordinator(project, session) || (requestedHostId && requestedHostId !== session.hostId)) {
+  if (!matchesCoordinator(project, session) || session.archivedAt || session.hidden
+    || (requestedHostId && requestedHostId !== session.hostId)) {
     throw coordinatorBound();
   }
   return reply(200, { project, sessionId: session.sessionId });
@@ -153,7 +180,7 @@ async function reserveCoordinator(store, project, sessionId) {
   }
 }
 
-async function settleCoordinator(store, project, keepBinding) {
+async function settleCoordinator(store, project, keepBinding, previousId = '') {
   const { ownerMemberId, projectId, coordinatorSessionId } = project;
   for (let attempt = 0; ; attempt++) {
     const latest = await store.getProject(ownerMemberId, projectId);
@@ -161,7 +188,7 @@ async function settleCoordinator(store, project, keepBinding) {
     const { coordinatorPending, ...record } = latest;
     try {
       return await store.saveProject(ownerMemberId, {
-        ...record, coordinatorSessionId: keepBinding ? coordinatorSessionId : '', updatedAt: new Date().toISOString(),
+        ...record, coordinatorSessionId: keepBinding ? coordinatorSessionId : previousId, updatedAt: new Date().toISOString(),
       }, { expected: latest });
     } catch (error) {
       if (error.code !== 'PROJECT_CHANGED' || attempt >= 7) throw error;
@@ -181,13 +208,16 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   }
   const reservedId = project.coordinatorSessionId;
   const bound = reservedId && await store.getSession(reservedId);
-  if (project.coordinatorPending || bound) {
+  const inactive = matchesCoordinator(project, bound) && (bound.archivedAt || bound.hidden);
+  if (project.coordinatorPending || (bound && !inactive)) {
     if (requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
     return coordinatorReply(project, bound, requestedHostId);
   }
 
-  // A deleted coordinator is replaceable, but the CAS still expects the original Project record.
-  const generatedId = `s_proj_${createHash('sha256').update(`${member.memberId}:${project.projectId}`).digest('hex').slice(0, 40)}`;
+  // An archived row retains its transcript, so a replacement needs a different stable ID.
+  const bindingKey = `${member.memberId}:${project.projectId}${inactive ? `:replace:${reservedId}` : ''}`;
+  const generatedId = !bound && /^s_proj_[a-f0-9]{40}$/.test(reservedId)
+    ? reservedId : `s_proj_${createHash('sha256').update(bindingKey).digest('hex').slice(0, 40)}`;
   const sessionId = requestedSessionId || generatedId;
   const linking = Boolean(requestedSessionId);
   const { hosts, nodeMap } = await loadProjectHosts(store);
@@ -240,7 +270,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
     try {
       // The session write may have committed even if the storage call failed.
       current = await store.getSession(sessionId);
-      await settleCoordinator(store, project, matchesCoordinator(project, current));
+      await settleCoordinator(store, project, matchesCoordinator(project, current), reservedId);
     } catch (rollbackError) {
       throw new AggregateError([error, rollbackError], 'Could not settle the failed coordinator reservation.');
     }
@@ -259,5 +289,12 @@ app.http('projectItem', { methods: ['GET', 'PATCH', 'DELETE'], route: 'projects/
 app.http('projectCoordinator', {
   methods: ['POST'], route: 'projects/{projectId}/coordinator', authLevel: 'anonymous', handler: handleProjectCoordinator,
 });
+app.http('projectHosts', { methods: ['GET'], route: 'projects/{projectId}/hosts', authLevel: 'anonymous', handler: handleProjectHosts });
+app.http('projectMemories', {
+  methods: ['GET', 'POST'], route: 'projects/{projectId}/memories', authLevel: 'anonymous', handler: handleProjectMemories,
+});
+app.http('projectMemoryItem', {
+  methods: ['PATCH', 'DELETE'], route: 'projects/{projectId}/memories/{memoryId}', authLevel: 'anonymous', handler: handleProjectMemories,
+});
 
-module.exports = { handleProjects, handleProject, handleProjectCoordinator };
+module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories };

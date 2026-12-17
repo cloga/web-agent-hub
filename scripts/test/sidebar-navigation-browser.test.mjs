@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
@@ -208,40 +210,76 @@ async function checkSidebarLanguage(page, language) {
   assert.deepEqual(leaks, [], `${language}: unexpected language in the rendered sidebar, including accessible names and tooltips`);
 }
 
-for (const [width, touch] of [[1280, false], [360, true]]) {
-  test(`real browser: Projects create, edit, overview and direct coordinator at ${width}px`, { timeout: 60000 }, async (t) => {
+for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
+  test(`real browser: Project Lead workspace and scoped tools at ${width}px`, { timeout: 60000 }, async (t) => {
     const site = await serveLocalSite(); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: touch, isMobile: touch,
-      locale: 'zh-CN', reducedMotion: 'reduce' });
+      locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block' });
     page.setDefaultTimeout(8000);
-    let project;
+    const errors = [];
+    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('pageerror', (error) => errors.push(error.message));
+    page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}`));
+    page.on('response', (response) => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
+    let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'], projectId: 'proj_platform' };
     let session;
-    const counts = { active: 3, pendingVerification: 1, waitingOnYou: 1, queuedBlocked: 2, completedRecent: 4 };
-    const order = { title: '<img src=x> approval', workOrderId: 'o', status: 'blocked' };
+    let bindings = 0, scopedReads = 0, decisions = 0;
+    const items = [];
+    const order = { title: '<img src=x> approval', workOrderId: 'o', roomId: 'chief',
+      bucket: 'needs_decision', status: 'blocked', decisionAbandonEligible: true };
+    const capture = async (state) => {
+      if (!process.env.PROJECT_SCREENSHOT_DIR) return;
+      await mkdir(process.env.PROJECT_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.PROJECT_SCREENSHOT_DIR, `${width}-${state}.png`) });
+    };
     await page.route('**/api/**', (route) => {
-      const { pathname } = new URL(route.request().url());
+      const { pathname, searchParams } = new URL(route.request().url());
       const method = route.request().method();
       const json = (body) => route.fulfill({ json: body });
-      if (pathname === '/api/projects') {
-        if (method === 'GET') return json({ projects: project ? [project] : [] });
-        project = { ...route.request().postDataJSON(), projectId: 'proj_platform' };
+      if (pathname === '/api/projects') return json({ projects: [project] });
+      if (pathname === '/api/projects/proj_platform') {
+        assert.equal(method, 'PATCH', 'click does not load an overview');
+        project = { ...project, ...route.request().postDataJSON() };
         return json({ project });
       }
-      if (pathname === '/api/projects/proj_platform') {
-        if (method === 'PATCH') {
-          project = { ...project, ...route.request().postDataJSON() };
-          return json({ project });
-        }
-        return json({ project, coordinator: null, counts, workOrders: [order], waitingOnYou: [order],
-          recentCompleted: [], matchingHosts: [], scopedMemories: { count: 0, items: [] } });
-      }
       if (pathname === '/api/projects/proj_platform/coordinator') {
+        assert.equal(method, 'POST');
+        bindings++;
         session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
-          title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
-        return json({ sessionId: session.sessionId });
+          projectId: project.projectId, title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
+        project = { ...project, coordinatorSessionId: session.sessionId };
+        return json({ project, sessionId: session.sessionId });
       }
-      if (pathname === '/api/sessions') return json({ sessions: session ? [session] : [] });
+      if (pathname === '/api/super-master/work-orders') {
+        const scoped = searchParams.get('projectId') === project.projectId;
+        if (scoped) scopedReads++;
+        const workOrders = scoped ? [order] : [order, { ...order, workOrderId: 'unrelated', title: 'Unrelated approval' }];
+        return json({ workOrders, offset: 0, total: workOrders.length, hasMore: false });
+      }
+      if (pathname === '/api/super-master/work-orders/o/decision') {
+        const { roomId, action } = route.request().postDataJSON();
+        assert.deepEqual({ roomId, action }, { roomId: 'chief', action: 'resolve' });
+        decisions++;
+        Object.assign(order, { bucket: 'completed_digest', humanResolvedAt: new Date().toISOString() });
+        return json({ workOrder: order });
+      }
+      if (pathname === '/api/projects/proj_platform/hosts') {
+        return json({ matchingHosts: [{ hostId: 'host-0', displayName: 'Matching fixture host', online: true, executionHealthy: true }] });
+      }
+      if (pathname.startsWith('/api/projects/proj_platform/memories')) {
+        if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItemsPerRepo: 20,
+          inherited: [{ id: 'global', title: 'Global preference', content: 'Keep replies short.', scope: 'global' }] });
+        if (method === 'POST') {
+          const item = { ...route.request().postDataJSON(), id: 'repo-note' };
+          assert.equal(item.scope, 'repo:acme/docs');
+          items.push(item);
+        } else Object.assign(items[0], method === 'DELETE' ? { active: false } : route.request().postDataJSON());
+        return json({ item: items[0] });
+      }
+      if (pathname === '/api/sessions') return json({
+        sessions: session ? [session] : [], favorites: { memberId: 'probe', revision: 1, items: [] },
+      });
       if (pathname === '/api/sessions/s_coord/messages') return json({ session, messages: [] });
       if (pathname.endsWith('/queue')) return json({ queue: { items: [] } });
       return json({});
@@ -255,29 +293,66 @@ for (const [width, touch] of [[1280, false], [360, true]]) {
     });
     if (touch) await page.locator('#menu-btn').tap();
     const section = page.locator('.project-section');
-    assert.equal(await section.getAttribute('open'), null);
     await section.locator('summary').click();
-    await section.getByRole('button', { name: '新建项目' }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.locator('[name=name]').fill('Platform');
-    await dialog.locator('[name=slug]').fill('platform');
-    await dialog.locator('[name=primaryRepo]').fill('acme/platform');
-    assert.equal(await dialog.locator('[name=primaryRepo]').evaluate((el) => getComputedStyle(el).fontSize), '16px');
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await dialog.getByText('等待你处理', { exact: true }).first().waitFor();
-    assert.equal(await dialog.getByText(order.title, { exact: false }).count(), 2);
+    await section.getByRole('button', { name: /Platform.*acme\/platform/ }).click();
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_coord');
+    assert.equal(bindings, 1);
+    assert.equal(await page.locator('.project-dialog[open]').count(), 0);
+    assert.equal(await section.locator('[aria-current=true]').count(), 1);
+    await page.locator('#project-inbox-badge').getByText('1', { exact: true }).waitFor();
+    await capture('chat');
+    const dialog = page.locator('.project-dialog[open]');
+    const inBounds = () => dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1
+      && el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1);
+    await page.getByRole('button', { name: '项目决策收件箱' }).click();
+    await dialog.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();
+    await dialog.getByRole('tab', { name: /自动推进中/ }).waitFor();
+    await dialog.getByRole('tab', { name: /静默验收摘要/ }).waitFor();
+    assert.equal(await dialog.getByText('Unrelated approval').count(), 0);
     assert.equal(await dialog.locator('img').count(), 0);
-    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
-    await dialog.getByRole('button', { name: '编辑项目' }).click();
-    await dialog.locator('[name=name]').fill('Platform edited');
+    assert.equal(await dialog.locator('[data-bulk-resolve], .inbox-select').count(), 0);
+    assert.ok(scopedReads > 0 && await inBounds());
+    await capture('inbox');
+    await dialog.locator('[data-decision-action=resolve]').click();
+    await dialog.getByRole('tab', { name: /待你拍板.*0/ }).waitFor();
+    assert.equal(decisions, 1);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.getByRole('button', { name: '项目记忆' }).click();
+    await dialog.getByText('继承的全局记忆（只读）', { exact: true }).click();
+    await dialog.getByText('Global preference', { exact: true }).waitFor();
+    assert.equal(await dialog.locator('details button').count(), 0);
+    await dialog.locator('[name=scope]').selectOption('repo:acme/docs');
+    await dialog.locator('[name=title]').fill('Docs convention');
+    await dialog.locator('[name=content]').fill('Use examples.');
+    await dialog.getByRole('button', { name: '新增记忆' }).click();
+    await dialog.getByText('Docs convention', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: '编辑记忆' }).click();
+    await dialog.locator('[name=content]').fill('Use tested examples.');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await dialog.getByRole('heading', { name: /Platform edited/ }).waitFor();
-    await dialog.getByRole('button', { name: '创建项目助手' }).click();
+    await dialog.getByText('Use tested examples.', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: '置顶', exact: true }).click();
+    await dialog.getByRole('button', { name: '取消置顶', exact: true }).waitFor();
+    assert.ok(await inBounds());
+    await capture('memory');
+    await dialog.getByRole('button', { name: '归档', exact: true }).click();
+    await dialog.getByText('Docs convention', { exact: false }).waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await dialog.getByText('Matching fixture host', { exact: false }).waitFor();
+    assert.equal(await dialog.evaluate((el) => el.matches(':modal')), false);
+    await dialog.locator('[name=name]').fill('Platform edited');
+    assert.equal(await dialog.locator('[name=primaryRepo]').evaluate((el) => getComputedStyle(el).fontSize), '16px');
+    assert.ok(await inBounds());
+    await capture('settings');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 's_coord');
+    assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
   });
+}
 
+for (const [width, touch] of [[1280, false], [360, true]]) {
   test(`real browser: work-order execution stays out of the sidebar and opens by card or URL at ${width}px`, { timeout: 60000 }, async t => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());

@@ -18,7 +18,7 @@ Favorites are shortcuts to specific sessions, not durable repository boundaries.
 ## 2. Three tiers without a telephone chain
 
 1. **Personal Chief (Super Master):** Cross-project routing and overview, cluster health, global preferences, and genuine L3 escalations. Not an intermediary for ordinary project conversations.
-2. **Project Coordinator:** An owner-scoped Project (`primaryRepo` plus optional `additionalRepos`) and a dedicated `project_coordinator` direct session. The user talks to this session directly. It gets bounded project instructions and active `repo:<primaryRepo>` cloud memories as untrusted reference data below Hub policy and ACL. A zero-LLM Overview shows active work, pending verification, things waiting on the user, recent completions, and matching hosts with current health. Backlog blockers alone are not human escalations.
+2. **Project Coordinator:** An owner-scoped Project (`primaryRepo` plus optional `additionalRepos`) and a dedicated `project_coordinator` direct session. The user talks to this session directly. It gets bounded project instructions and scoped memories as untrusted reference data below Hub policy and ACL. Separate panels cover work requiring attention and matching host health. Backlog blockers alone are not human escalations.
 3. **Stateless execution workers:** Existing Copilot and DSH nodes work in isolated worktrees via Hub's unified work-order and pre-merge Critic pipeline. Results, verification evidence, and real blockers propagate upward; logs stay on the original work item.
 
 ## 3. Lossless rollout
@@ -31,4 +31,16 @@ Favorites are shortcuts to specific sessions, not durable repository boundaries.
 
 Phase 1 neither migrates nor rewrites Favorites, Groups, Super Master sessions, or Work Orders. Archiving a Project pauses coordinator context; deleting it leaves its private chat history intact. A bound Project's primary repository cannot be changed in place because the underlying chat is tied to a repository workspace. Existing direct chats can be linked only if the workspace matches and the chat was not shared or visible to other configured members; use a new coordinator on a shared host.
 
-The Super Master directory can reference a coordinator only for its current owner, and legacy dispatch recovery never projects a coordinator as a work order. Only the request that reserves the coordinator can bind it. Competing requests may reopen the completed binding but cannot change a pending binding. If a previously bound session is deleted, the owner can create a new coordinator from the Overview or link another eligible chat; the replacement uses the same conditional reservation. If the session write fails without binding the session, a conditional Project write releases the reservation without overwriting concurrent edits.
+The Super Master directory can reference a coordinator only for its current owner, and legacy dispatch recovery never projects a coordinator as a work order. Only the request that reserves the coordinator can bind it. Competing requests may reopen the completed binding but cannot change a pending binding. A deleted session can be replaced under the same conditional reservation. If the session write fails without binding the session, a conditional Project write releases the reservation without overwriting concurrent edits.
+
+## 4. Project Lead workspace and memory scopes (#535)
+
+- **verified_at:** 2026-12-18
+- **recheck_trigger:** Changes to ledger decision scope, prompt/entry quotas, or memory-store partitioning.
+- **related_assets:** `web/projects.js`, `api/src/lib/projects.js`, `api/src/lib/superMasterMemory.js`, and their API and viewport regressions.
+
+[GitHub inbox triage](https://docs.github.com/en/subscriptions-and-notifications/how-tos/viewing-and-triaging-notifications/managing-notifications-from-your-inbox) separates reading and dismissal from decisions. The sidebar now opens the bound Project Lead chat or reserves one directly; the top bar opens the shared Decision Inbox over the owner's coordinator and configured repositories. Individual decisions still use the current action validation; owner-wide bulk cleanup stays in Chief. Settings loads host health separately from the ledger.
+
+[Claude Code memory](https://code.claude.com/docs/en/memory) shares repository guidance between worktrees while bounding prompt growth. Chief injects `global` and `host:*`; Project Leads inherit active `global` read-only and inject the repositories in their Project, including additional repos. Repository memory is shared by Projects for the same owner and canonical repository. Chief still lists all scopes. Pins order entries within a scope; a full scope cannot use all of a Project Lead's prompt allocation.
+
+[Azure Table transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions) require one partition. The existing per-owner memory mutation checks both the saved and requested scopes and applies quota inside the same conditional write. Chief retains 40 active entries; each canonical repository gets 20. Legacy overflow remains editable and archivable; additions or reactivations must fit the applicable bucket. Project archive/delete does not delete memory. No migration, separate tables, vector service, or Chief relay is needed.

@@ -394,6 +394,22 @@
               <span class="topbar-btn-label">配置</span>
               <span id="sm-policy-badge" class="sm-topbar-badge hidden">0</span>
             </button>
+            <button id="project-inbox-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目决策收件箱">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+              </svg>
+              <span id="project-inbox-badge" class="sm-topbar-badge hidden">0</span>
+            </button>
+            <button id="project-memory-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目记忆">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 3v18m4-13h4m-4 4h4"/>
+              </svg>
+            </button>
+            <button id="project-settings-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目设置与宿主机">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="17" r="2" fill="currentColor"/>
+              </svg>
+            </button>
             <button id="room-members-btn" type="button" class="topbar-icon-btn hidden" title="管理 Group Chat 成员与接力上限" aria-label="管理群成员">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
@@ -1374,12 +1390,14 @@
           <div class="sm-settings-divider"></div>
           <details id="sm-memory-section" class="sm-memory-section">
             <summary>长期记忆（跨会话继承）</summary>
-            <p class="mcp-settings-hint">云端永久保存；仅作偏好与经验参考，不能覆盖 Hub 安全红线与 ACL。活跃记忆最多 40 条，回合参考区块最多 2400 字符。</p>
+            <p class="mcp-settings-hint">全局和宿主机记忆进入 Chief 回合（共 40 条，参考区块最多 2400 字符）。项目负责人继承全局记忆，并使用所属仓库的记忆；每仓库最多 20 条。记忆不能覆盖 Hub 安全红线与 ACL。</p>
             <p id="sm-memory-status" class="mcp-settings-hint" aria-live="polite"></p>
             <p id="sm-memory-error" class="error-text hidden" role="alert"></p>
             <button id="sm-memory-refresh" type="button" class="btn-ghost-sm">刷新记忆</button>
             <div id="sm-memory-list" class="sm-memory-list"></div>
             <form id="sm-memory-form" class="sm-memory-form">
+              <label for="sm-memory-scope">范围</label>
+              <input id="sm-memory-scope" type="text" maxlength="1029" required value="global" placeholder="global / host:host-id / repo:owner/name" />
               <label for="sm-memory-category">类别</label>
               <select id="sm-memory-category">
                 <option value="preference">用户偏好</option>
@@ -1394,6 +1412,7 @@
               <div class="sm-memory-actions">
                 <label><input id="sm-memory-pinned" type="checkbox" /> 置顶</label>
                 <button id="sm-memory-add" type="submit" class="btn-secondary">新增记忆</button>
+                <button id="sm-memory-cancel" type="button" class="btn-ghost-sm hidden">取消编辑</button>
               </div>
             </form>
           </details>

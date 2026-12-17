@@ -23,8 +23,11 @@ const { getStore } = require('../lib/store');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
-  saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
+  isChiefMemory, saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
+const {
+  isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, normalizeRepo: normalizeProjectRepo, validateProjectId,
+} = require('../lib/projects');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
 const { githubDirectorySummary, hubPremergeReadiness, isValidProfileId, normalizeRepo, sanitizeGithubAuth } = require('../lib/githubAuth');
@@ -404,7 +407,8 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
   const firstNode = nodes[firstNodeId] || {};
   const appends = Array.isArray(wo.appends) ? wo.appends : [];
   const latestAppend = appends.at(-1);
-  const ownerKind = ownerSession.isSuperMaster || wo.ownerKind === 'super_master' ? 'super_master' : 'room';
+  const ownerKind = isProjectCoordinator(ownerSession) ? 'project_coordinator'
+    : ownerSession.isSuperMaster || wo.ownerKind === 'super_master' ? 'super_master' : 'room';
   const validIso = (value) => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : '');
   const latestRunningStart = (items) => items
     .filter((item) => item?.status === 'running' && validIso(item.startedAt))
@@ -427,8 +431,8 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
     origin: wo.dispatchedBySuperMasterSessionId || ownerKind === 'super_master' ? 'super_master' : 'room',
     roomId: ownerSession.sessionId,
     roomTitle: ownerKind === 'room' ? (ownerSession.title || 'Group Chat') : '',
-    projectRepo: (wo.configSnapshot && wo.configSnapshot.projectRepo && wo.configSnapshot.projectRepo.repo)
-      || (ownerSession.projectRepo && ownerSession.projectRepo.repo) || '',
+    projectRepo: normalizeProjectRepo(wo.projectRepo) || normalizeProjectRepo(wo.configSnapshot?.projectRepo)
+      || normalizeProjectRepo(ownerSession.projectRepo) || '',
     workspaceTitle: firstNode.workspaceTitle || '',
     title: wo.title || '工单',
     status: wo.status || 'queued',
@@ -491,20 +495,25 @@ function sortWorkOrderSummaries(orders) {
     || String(a.roomId).localeCompare(String(b.roomId)));
 }
 
-async function readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt }) {
+async function readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt, project }) {
   const nowMs = Date.parse(generatedAt);
   const [nodes, sessions] = await Promise.all([
     store.listAgentNodes(), store.listSessionsForMember(member.memberId, member.role === 'owner'),
   ]);
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-  const owners = sessions.filter((session) => isVisibleWorkOrderOwner(member, session, nodeMap))
+  const owners = sessions.filter((session) => (!project || session.memberId === member.memberId)
+    && (isVisibleWorkOrderOwner(member, session, nodeMap)
+      || (project && !session.hidden && matchesCoordinator(project, session))))
     .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
   const scope = [
     [...(member.allowedHosts || [])].sort(),
     [...nodeMap].map(([id, node]) => [id, canMemberAccessAgentNode(member, id, node)]).sort(),
     owners.map(({ sessionId, isSuperMaster, title, projectRepo }) => [sessionId, isSuperMaster, title, projectRepo]),
+    ...(project ? [[project.projectId, project.coordinatorSessionId, project.primaryRepo, project.additionalRepos]] : []),
   ];
-  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket, 'active-v4'])).digest('hex');
+  const viewKey = crypto.createHash('sha256').update(JSON.stringify([
+    member.memberId, member.role, status, bucket, 'active-v5', project?.projectId,
+  ])).digest('hex');
   const slice = (snapshot) => ({ ...snapshot, orders: snapshot.orders.slice(offset, offset + limit) });
 
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -521,7 +530,9 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     const lists = await source.load();
     if (!lists) continue;
     const sources = owners.map((ownerSession, i) => ({ ownerSession, list: lists[i] }));
-    const records = projectInboxRecords(await loadInboxRecords(store, member, nodeMap, { sources }), nowMs);
+    const accessible = await loadInboxRecords(store, member, nodeMap, { sources });
+    const records = projectInboxRecords(accessible, nowMs).filter(({ order }) => !project
+      || ((!order.createdBy?.memberId || order.createdBy.memberId === member.memberId) && isProjectWorkOrder(project, order)));
     const orders = [];
     let expiresAt = null;
     for (const { ownerSession, order, projection } of records) {
@@ -559,6 +570,7 @@ async function handleSuperMasterWorkOrders(request, context) {
   const status = params.get('status') || 'all';
   const bucket = params.get('bucket') || 'all';
   const requestedSnapshotKey = params.get('snapshotKey') || '';
+  const projectId = params.get('projectId');
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
     || !Number.isSafeInteger(offset) || offset < 0
     || !['all', 'active', 'pending_verification', 'terminal'].includes(status)
@@ -569,7 +581,13 @@ async function handleSuperMasterWorkOrders(request, context) {
   const generatedAt = new Date().toISOString();
   try {
     const store = getStore();
-    const snapshot = await readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt });
+    let project;
+    if (projectId !== null) {
+      if (member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden', code: 'FORBIDDEN' } };
+      project = await store.getProject(member.memberId, validateProjectId(projectId));
+      if (!project) return { status: 404, jsonBody: { error: 'Project not found.', code: 'PROJECT_NOT_FOUND' } };
+    }
+    const snapshot = await readLedgerSnapshot(store, member, { status, bucket, requestedSnapshotKey, offset, limit, generatedAt, project });
     const workOrders = snapshot.orders;
     return {
       status: 200,
@@ -586,6 +604,7 @@ async function handleSuperMasterWorkOrders(request, context) {
       },
     };
   } catch (error) {
+    if (error.code === 'INVALID_PROJECT') return { status: 400, jsonBody: { error: error.message, code: error.code } };
     context?.error?.('Global work-order ledger unavailable', error);
     return {
       status: 503,
@@ -1074,6 +1093,14 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   };
 }
 
+async function canDecideInSession(store, member, session, nodeMap) {
+  if (!session || session.sessionRole === VERIFIER_ROLE || !canMemberAccessSessionRecord(member, session, nodeMap)) return false;
+  if (session.kind === 'room' || session.isSuperMaster) return true;
+  if (!isProjectCoordinator(session) || member.role !== ROLES.OWNER || session.hidden || session.archivedAt) return false;
+  const project = await store.getProject(member.memberId, session.projectId);
+  return Boolean(project && !project.archived && matchesCoordinator(project, session));
+}
+
 async function handleSuperMasterWorkOrderDecision(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
@@ -1091,9 +1118,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
     const store = getStore();
     const [session, nodes] = await Promise.all([store.getSession(body.roomId), store.listAgentNodes()]);
     const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-    if (!session || session.sessionRole === VERIFIER_ROLE
-      || !(session.kind === 'room' || session.isSuperMaster)
-      || !canMemberAccessSessionRecord(member, session, nodeMap)) {
+    if (!await canDecideInSession(store, member, session, nodeMap)) {
       return { status: 403, jsonBody: { error: 'Forbidden', code: 'FORBIDDEN' } };
     }
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
@@ -1104,8 +1129,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       if (latest.roomId !== body.roomId) return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' } } };
       const currentSession = await store.getSession(body.roomId);
       const currentNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-      if (!currentSession || currentSession.sessionRole === VERIFIER_ROLE
-        || !canMemberAccessSessionRecord(member, currentSession, currentNodes)
+      if (!await canDecideInSession(store, member, currentSession, currentNodes)
         || !canAccessWorkOrder(member, latest, currentNodes)) {
         return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Work-order execution node access is required.' } } };
       }
@@ -2675,6 +2699,7 @@ async function handleSuperMasterMemory(request) {
         (url.searchParams.get('includeArchived') === '1' || item.active !== false) && (!category || item.category === category)));
       return { status: 200, headers, jsonBody: {
         ok: true, items, activeCount: all.filter((item) => item.active !== false).length,
+        chiefActiveCount: all.filter((item) => item.active !== false && isChiefMemory(item)).length,
         maxItems: MAX_MEMORY_ITEMS, promptChars: formatSuperMasterMemoryBlock(all).length,
         maxPromptChars: MAX_MEMORY_PROMPT_CHARS,
       } };

@@ -3578,7 +3578,7 @@
       }
     }
     if (els.locateSessionBtn) els.locateSessionBtn.classList.toggle('hidden',
-      !hasSessionId || isSmActive || isWorkOrderExecutionSession(activeSession));
+      !hasSessionId || isSmActive || activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession));
     if (els.copySessionIdBtn) els.copySessionIdBtn.classList.toggle('hidden', !hasSessionId || isSmActive);
     if (els.roomMembersBtn) els.roomMembersBtn.classList.add('hidden');
     if (els.smLedgerBtn) els.smLedgerBtn.classList.toggle('hidden', !isSmActive);
@@ -5404,7 +5404,7 @@
     const isRoomActive = !isGameRoomActive && Boolean(activeSession && activeSession.kind === 'room');
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
-      && !isWorkOrderExecutionSession(activeSession);
+      && activeSession?.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(activeSession);
     const favoriteView = currentFavorites();
     const visibleFavorites = !embedMode && !favoriteView.collapsed && navigator.onLine !== false
       ? favoriteView.snapshot?.items || [] : [];
@@ -6863,7 +6863,12 @@
     for (const section of orderSidebarSections({
       'super-master': smSec,
       favorites: renderFavoritesSection(isMachineViewActive ? activeSession : null),
-      projects: window.HubProjects?.section({ member: embedMode ? null : state.member, api, loadSessions, selectSession, toggleSidebar }),
+      projects: window.HubProjects?.section({
+        member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
+        api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
+        readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
+        inboxOptions: projectInboxOptions,
+      }),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -9532,73 +9537,74 @@
     return smPanelState.policyLoadPromise;
   }
 
+  async function readWorkOrderLedger(scope = '', paused = () => false) {
+    const requestStartedAt = new Date().toISOString();
+    const deadline = Date.now() + 20000;
+    const pageLimit = 100;
+    for (const retryDelay of [150, 300, null]) {
+      const byId = new Map();
+      let generatedAt = requestStartedAt;
+      let offset = 0;
+      let total = null;
+      let snapshotKey;
+      let hasMore = true;
+      while (hasMore) {
+        if (paused()) return null;
+        const timeoutMs = deadline - Date.now();
+        const timeoutMessage = offset > 0
+          ? '大台账分页加载超时（20s），服务已响应但台账读取未完成。'
+          : '台账加载超时（20s），可能是记录较多或网络较慢（服务未必在冷启动或发布）。';
+        if (timeoutMs <= 0) {
+          const error = new Error(timeoutMessage);
+          error.code = 'TIMEOUT';
+          throw error;
+        }
+        const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
+        const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${scope}${snapshotParam}`,
+          { timeoutMs, timeoutMessage });
+        if (paused()) return null;
+        if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
+          || !Number.isSafeInteger(data.total) || data.total < 0
+          || data.workOrders.length > pageLimit
+          || (data.workOrders.length > 0 && offset + data.workOrders.length > data.total)
+          || typeof data.hasMore !== 'boolean'
+          || (data.hasMore && (data.workOrders.length === 0 || offset + data.workOrders.length >= data.total))
+          || (data.snapshotKey !== undefined && (typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)))) {
+          throw new Error('服务器台账响应格式异常。');
+        }
+        const pageById = new Map();
+        for (const order of data.workOrders) {
+          const key = JSON.stringify([order?.roomId, order?.workOrderId]);
+          if (typeof order?.workOrderId !== 'string' || !order.workOrderId.trim() || pageById.has(key)) {
+            throw new Error('服务器台账响应格式异常。');
+          }
+          pageById.set(key, order);
+        }
+        if ((total !== null && (total !== data.total || snapshotKey !== data.snapshotKey))
+          || [...pageById.keys()].some((key) => byId.has(key))) break;
+        total = data.total;
+        snapshotKey = data.snapshotKey;
+        if (offset === 0) generatedAt = data.generatedAt || requestStartedAt;
+        for (const [key, order] of pageById) byId.set(key, order);
+        offset += data.workOrders.length;
+        hasMore = data.hasMore;
+      }
+      if (!hasMore && byId.size === total) return { orders: [...byId.values()], generatedAt };
+      if (retryDelay === null) throw new Error('台账持续更新，暂时无法读取完整列表。');
+      await new Promise((resolve) => setTimeout(resolve, retryDelay));
+    }
+  }
+
   async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
     const pausedForBulk = () => smPanelState.inbox?.bulkPending && !afterBulk;
     if (pausedForBulk()) return;
     if (smPanelState.loading) return smPanelState.loadPromise;
     smPanelState.loading = true;
-    const requestStartedAt = new Date().toISOString();
-    const deadline = Date.now() + 20000;
     smPanelState.loadPromise = (async () => {
       try {
-        const pageLimit = 100;
-        const byId = new Map();
-        let generatedAt = requestStartedAt;
-        for (const retryDelay of [150, 300, null]) {
-          byId.clear();
-          let offset = 0;
-          let total = null;
-          let snapshotKey;
-          let hasMore = true;
-          while (hasMore) {
-            if (pausedForBulk()) return;
-            const timeoutMs = deadline - Date.now();
-            const ledgerTimeoutMessage = offset > 0
-              ? '大台账分页加载超时（20s），服务已响应但台账读取未完成。'
-              : '台账加载超时（20s），可能是记录较多或网络较慢（服务未必在冷启动或发布）。';
-            if (timeoutMs <= 0) {
-              const timeoutErr = new Error(ledgerTimeoutMessage);
-              timeoutErr.code = 'TIMEOUT';
-              throw timeoutErr;
-            }
-            const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
-            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${snapshotParam}`, {
-              timeoutMs,
-              timeoutMessage: ledgerTimeoutMessage,
-            });
-            if (pausedForBulk()) return;
-            if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
-              || !Number.isSafeInteger(data.total) || data.total < 0
-              || data.workOrders.length > pageLimit
-              || (data.workOrders.length > 0 && offset + data.workOrders.length > data.total)
-              || typeof data.hasMore !== 'boolean'
-              || (data.hasMore && (data.workOrders.length === 0 || offset + data.workOrders.length >= data.total))
-              || (data.snapshotKey !== undefined && (typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)))) {
-              throw new Error('服务器台账响应格式异常。');
-            }
-            const pageById = new Map();
-            for (const order of data.workOrders) {
-              if (typeof order?.workOrderId !== 'string' || !order.workOrderId.trim() || pageById.has(order.workOrderId)) {
-                throw new Error('服务器台账响应格式异常。');
-              }
-              pageById.set(order.workOrderId, order);
-            }
-            if ((total !== null && (total !== data.total || snapshotKey !== data.snapshotKey))
-              || [...pageById.keys()].some((id) => byId.has(id))) break;
-            total = data.total;
-            snapshotKey = data.snapshotKey;
-            if (offset === 0) generatedAt = data.generatedAt || requestStartedAt;
-            for (const [id, order] of pageById) byId.set(id, order);
-            offset += data.workOrders.length;
-            hasMore = data.hasMore;
-          }
-          if (!hasMore && byId.size === total) break;
-          if (retryDelay === null) {
-            throw new Error('台账持续更新，暂时无法读取完整列表。');
-          }
-          await new Promise((resolve) => setTimeout(resolve, retryDelay));
-        }
-        const orders = Array.from(byId.values());
+        const snapshot = await readWorkOrderLedger('', pausedForBulk);
+        if (!snapshot) return;
+        const { orders, generatedAt } = snapshot;
         smPanelState.activeWorkOrders = orders.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
         // A realtime order created during this request may not be present in its snapshot.
         for (const list of state.roomWorkOrders.values()) {
@@ -9650,7 +9656,7 @@
     }
     smPanelState.ledgerRefreshTimer = setTimeout(async () => {
       smPanelState.ledgerRefreshTimer = null;
-      await reloadSuperMasterPanelState();
+      await Promise.all([reloadSuperMasterPanelState(), window.HubProjects?.refreshLedger()]);
     }, 150);
   }
 
@@ -9666,7 +9672,7 @@
     smPanelState.lastSyncAt = Date.now();
     const sessionId = state.activeSessionId;
     try {
-      const tasks = embedMode ? [] : [loadSuperMasterPanelState()];
+      const tasks = embedMode ? [] : [loadSuperMasterPanelState(), window.HubProjects?.refreshLedger()];
       if (sessionId) {
         tasks.push(loadMessages(sessionId, { isPoll: true }));
         const session = state.sessions.find((item) => item.sessionId === sessionId);
@@ -9678,6 +9684,35 @@
     } finally {
       smPanelState.syncing = false;
     }
+  }
+
+  function projectInboxOptions(project, closeLedger, refresh) {
+    const writable = (session) => session?.sessionRole === 'project_coordinator'
+      && session.projectId === project.projectId && session.sessionId === project.coordinatorSessionId
+      && session.memberId === state.member?.memberId && !session.archivedAt && !session.hidden && !isReadonlyWatchSession(session);
+    return {
+      renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
+      copyText: (text) => copyRawText(text, { exact: true }),
+      ...window.DecisionInbox.createChatActions({
+        api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
+        getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
+        getActiveSession, getCurrentSuperMasterSession: () => state.sessions.find(writable),
+        isWritableSuperMasterSession: writable, selectSession, closeLedger, promptInput: els.promptInput,
+        saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+        chatLabel: 'Project Lead',
+      }),
+      navigate: async (sessionId, room = false) => {
+        closeLedger();
+        await selectSession(sessionId);
+        if (room) { state.roomActiveTab = 'workorders'; syncRoomSubviewUI(); }
+      },
+      stop: async (order) => {
+        await api(`/api/sessions/${encodeURIComponent(order.roomId)}/work-orders/${encodeURIComponent(order.workOrderId)}/stop`, {
+          method: 'POST', body: '{}',
+        });
+        await refresh();
+      },
+    };
   }
 
   function renderSuperMasterLedgerList(focusWorkOrderId = '') {
@@ -10013,6 +10048,8 @@
     status: document.getElementById('sm-memory-status'),
     error: document.getElementById('sm-memory-error'),
     add: document.getElementById('sm-memory-add'),
+    cancel: document.getElementById('sm-memory-cancel'),
+    scope: document.getElementById('sm-memory-scope'),
     category: document.getElementById('sm-memory-category'),
     title: document.getElementById('sm-memory-title'),
     content: document.getElementById('sm-memory-content'),
@@ -10021,6 +10058,14 @@
   };
   const smMemoryCategories = { preference: '用户偏好', decision: '长期决策', cluster_lesson: '集群经验', routing_rule: '路由规则' };
   let smMemoryLoadVersion = 0;
+  let smMemoryEditingId = '';
+
+  function resetSuperMasterMemoryForm() {
+    smMemoryEditingId = '';
+    smMemory.form.reset();
+    smMemory.add.textContent = '新增记忆';
+    smMemory.cancel.classList.add('hidden');
+  }
 
   function showSuperMasterMemoryError(error) {
     smMemory.error.textContent = error.message || '长期记忆操作失败，请重试。';
@@ -10035,7 +10080,7 @@
     try {
       const data = await api('/api/super-master/memory');
       if (version !== smMemoryLoadVersion) return;
-      smMemory.status.textContent = `${data.activeCount}/${data.maxItems} 条已生效 · 回合参考 ${data.promptChars}/${data.maxPromptChars} 字符`;
+      smMemory.status.textContent = `${data.chiefActiveCount ?? data.activeCount}/${data.maxItems} 条 Chief 活跃记忆 · 回合参考 ${data.promptChars}/${data.maxPromptChars} 字符`;
       for (const item of data.items) {
         const row = document.createElement('article');
         row.className = 'sm-memory-item';
@@ -10043,11 +10088,27 @@
         heading.textContent = `${item.pinned ? '★ ' : ''}${item.title}`;
         const category = document.createElement('span');
         category.className = 'sm-memory-category';
-        category.textContent = smMemoryCategories[item.category] || item.category;
+        category.textContent = `${smMemoryCategories[item.category] || item.category} · ${item.scope || 'global'}`;
         const preview = document.createElement('p');
         preview.textContent = item.content.length > 120 ? `${item.content.slice(0, 119)}…` : item.content;
         const actions = document.createElement('div');
         actions.className = 'sm-memory-actions';
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.className = 'btn-ghost-sm';
+        edit.textContent = '编辑';
+        edit.addEventListener('click', () => {
+          smMemoryEditingId = item.id;
+          smMemory.scope.value = item.scope || 'global';
+          smMemory.category.value = item.category;
+          smMemory.title.value = item.title;
+          smMemory.content.value = item.content;
+          smMemory.pinned.checked = Boolean(item.pinned);
+          smMemory.add.textContent = '保存记忆';
+          smMemory.cancel.classList.remove('hidden');
+          smMemory.title.focus();
+        });
+        actions.append(edit);
         for (const [label, method, body] of [
           [item.pinned ? '取消置顶' : '置顶', 'PATCH', { pinned: !item.pinned }],
           ['归档删除', 'DELETE', null],
@@ -10064,6 +10125,7 @@
               await api(`/api/super-master/memory/${encodeURIComponent(item.id)}`, {
                 method, ...(body ? { body: JSON.stringify(body) } : {}),
               });
+              if (method === 'DELETE' && smMemoryEditingId === item.id) resetSuperMasterMemoryForm();
               await loadSuperMasterMemory();
             } catch (error) { showSuperMasterMemoryError(error); }
             finally { button.disabled = false; }
@@ -10082,17 +10144,20 @@
   }
 
   if (smMemory.refresh) smMemory.refresh.addEventListener('click', loadSuperMasterMemory);
+  if (smMemory.cancel) smMemory.cancel.addEventListener('click', resetSuperMasterMemoryForm);
   if (smMemory.form) smMemory.form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (smMemory.add.disabled) return;
     smMemory.add.disabled = true;
     smMemory.error.classList.add('hidden');
     try {
-      await api('/api/super-master/memory', { method: 'POST', body: JSON.stringify({
+      const path = `/api/super-master/memory${smMemoryEditingId ? `/${encodeURIComponent(smMemoryEditingId)}` : ''}`;
+      await api(path, { method: smMemoryEditingId ? 'PATCH' : 'POST', body: JSON.stringify({
+        scope: smMemory.scope.value,
         category: smMemory.category.value, title: smMemory.title.value,
         content: smMemory.content.value, pinned: smMemory.pinned.checked,
       }) });
-      smMemory.form.reset();
+      resetSuperMasterMemoryForm();
       await loadSuperMasterMemory();
     } catch (error) { showSuperMasterMemoryError(error); }
     finally { smMemory.add.disabled = false; }
@@ -16424,7 +16489,8 @@
       els.copySessionIdBtn.classList.toggle('hidden', !hasSession || isSm);
     }
     if (els.locateSessionBtn) {
-      els.locateSessionBtn.classList.toggle('hidden', !hasSession || isSm || isWorkOrderExecutionSession(active));
+      els.locateSessionBtn.classList.toggle('hidden',
+        !hasSession || isSm || active?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(active));
     }
     if (els.roomRenameBtn && isSm) {
       els.roomRenameBtn.classList.add('hidden');

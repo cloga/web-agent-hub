@@ -68,6 +68,25 @@ test('repository memory scopes store a canonical GitHub identity from a URL', as
   })), { code: 'INVALID_MEMORY' });
 });
 
+test('repo quotas are independent and legacy overflow remains editable without feeding Chief', async () => {
+  const store = new MemoryStore();
+  const repo = 'repo:acme/platform';
+  const results = await Promise.allSettled(Array.from({ length: 22 }, () =>
+    saveSuperMasterMemory(store, 'owner', entry({ scope: repo }))));
+  assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 20);
+  assert.equal(results.filter(({ reason }) => reason?.code === 'MEMORY_CAPACITY_EXCEEDED').length, 2);
+  await store.mutateSuperMasterMemory('owner', () => ({ ...entry({ scope: repo }), id: 'legacy-overflow', active: true }));
+  await saveSuperMasterMemory(store, 'owner', { pinned: true, title: 'Legacy repo note' }, { memoryId: 'legacy-overflow' });
+  await saveSuperMasterMemory(store, 'owner', entry({ scope: 'repo:acme/docs', title: 'Docs note' }));
+  await saveSuperMasterMemory(store, 'owner', entry({ scope: 'global', title: 'Global preference' }));
+  await saveSuperMasterMemory(store, 'owner', entry({ scope: 'host:dsh', title: 'Host lesson' }));
+  const chief = await loadSuperMasterMemoryBlock(store, 'owner');
+  assert.match(chief, /Global preference/);
+  assert.match(chief, /Host lesson/);
+  assert.doesNotMatch(chief, /Legacy repo note|Docs note|repo:/);
+  assert.equal((await store.listSuperMasterMemory('owner')).length, 24);
+});
+
 test('formatter is bounded, sorted, readonly-reference labeled and resilient on read failure', async () => {
   const entries = Array.from({ length: 40 }, (_, i) => ({
     ...entry({ title: `item-${i}`, content: '记'.repeat(400) }), id: String(i),
@@ -137,6 +156,13 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
   assert.equal(lastSlot.filter((r) => r.status === 'fulfilled').length, 1);
   assert.equal(lastSlot.find((r) => r.status === 'rejected').reason.code, 'MEMORY_CAPACITY_EXCEEDED');
   assert.equal((await second.listSuperMasterMemory('owner')).length, 40);
+  const repo = 'repo:acme/platform';
+  for (let i = 0; i < 19; i++) await saveSuperMasterMemory(first, 'owner', entry({ scope: repo }));
+  const repoRace = await Promise.allSettled([first, second].map((store) =>
+    saveSuperMasterMemory(store, 'owner', entry({ scope: 'repo:https://github.com/Acme/Platform' }))));
+  assert.equal(repoRace.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(repoRace.find((result) => result.status === 'rejected').reason.code, 'MEMORY_CAPACITY_EXCEEDED');
+  assert.equal((await second.listSuperMasterMemory('owner')).filter((item) => item.scope === repo).length, 20);
   assert.deepEqual(await second.listSuperMasterMemory('other'), []);
   const id = (await first.listSuperMasterMemory('owner'))[0].id;
   await saveSuperMasterMemory(second, 'owner', { active: false }, { memoryId: id });

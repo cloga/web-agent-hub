@@ -9,7 +9,7 @@ const source = fs.readFileSync(new URL('../../web/decision-inbox.js', import.met
 const context = vm.createContext({});
 vm.runInContext(source, context);
 
-function makeInbox() {
+function makeInbox(options = {}) {
   class Element {
     children = [];
     dataset = {};
@@ -28,8 +28,25 @@ function makeInbox() {
   });
   vm.runInContext(source, browser);
   const list = new Element();
-  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list }), browser };
+  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list, ...options }), browser };
 }
+
+test('a project inbox retains individual actions but cannot invoke owner-wide bulk operations', async () => {
+  const requests = [];
+  const { inbox, list } = makeInbox({ allowBulk: false,
+    api: async (path) => { requests.push(path); return { workOrder: {} }; },
+    refresh: async () => {}, onUpdate: () => {}, confirm: () => true,
+  });
+  const order = { roomId: 'owner-ledger', workOrderId: 'decision', bucket: 'needs_decision',
+    status: 'failed', decisionAbandonEligible: true };
+  inbox.render([order]);
+  assert.equal(inbox.canSelectDecision(order), false);
+  assert.equal(list.children.find((card) => card.dataset.ledgerWoId === order.workOrderId)?.dataset.ledgerWoId, 'decision');
+  await inbox.bulkResolve();
+  await inbox.bulkResolve([order.workOrderId]);
+  await inbox.decide(order, 'resolve');
+  assert.deepEqual(requests, ['/api/super-master/work-orders/decision/decision']);
+});
 
 function openSection(parent, label) {
   const details = parent.children.find((child) => child.children[0]?.textContent === label);

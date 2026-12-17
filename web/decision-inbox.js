@@ -403,7 +403,7 @@
     static createChatActions({
       api, serverQueue, isQueueSnapshot, getSessions, getExecutionMode, getActiveSession, getCurrentSuperMasterSession,
       isWritableSuperMasterSession, selectSession, closeLedger, promptInput, saveDraft, autoResizePrompt,
-      syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+      syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError, chatLabel = 'Super Master',
     }) {
       function getTarget(order) {
         const sourceId = order.dispatchedBySuperMasterSessionId || order.roomId;
@@ -415,7 +415,7 @@
 
       function requireTarget(order) {
         const target = getTarget(order);
-        if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
+        if (!target) throw new Error(`未找到可用的 ${chatLabel} 会话，请先打开该会话后重试。`);
         return target.sessionId;
       }
 
@@ -450,16 +450,16 @@
             await selectChat(writableTarget.sessionId, '重检已提交');
           } else {
             closeLedger();
-            showTurnRailPreview('重检已提交', '未找到可打开的 Super Master 会话。', 4000, { tone: 'error' });
+            showTurnRailPreview('重检已提交', `未找到可打开的 ${chatLabel} 会话。`, 4000, { tone: 'error' });
           }
         },
         async chatRetry(order, prompt) {
           const sessionId = requireTarget(order);
-          await selectChat(sessionId, '切换 Super Master 失败');
+          await selectChat(sessionId, `切换 ${chatLabel} 失败`);
           const active = getActiveSession();
           if (active?.sessionId !== sessionId) return;
           if (!isWritableSuperMasterSession(active)) {
-            showTurnRailPreview('Super Master', '该阶段已不可写，请打开当前会话后重试。', 4000, { tone: 'error' });
+            showTurnRailPreview(chatLabel, '该阶段已不可写，请打开当前会话后重试。', 4000, { tone: 'error' });
             return;
           }
           const existing = promptInput.value;
@@ -474,9 +474,10 @@
 
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue,
       onBulkUpdate = (orders) => orders.forEach((order) => onUpdate(order)), onBulkSettled = () => {},
-      confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
+      confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText,
+      allowBulk = true, tabIdPrefix = 'inbox' }) {
       Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue, onBulkUpdate,
-        onBulkSettled, confirm, getMemberId, renderMarkdown, copyText });
+        onBulkSettled, confirm, getMemberId, renderMarkdown, copyText, allowBulk, tabIdPrefix });
       this.selected = '';
       this.bulkSelected = new Set();
       this.orders = [];
@@ -524,7 +525,7 @@
       TABS.forEach(([key, label, countKey], index) => {
         const button = element('button', `sm-ledger-filter-btn inbox-tab is-${key}`);
         button.type = 'button';
-        button.id = `inbox-tab-${key}`;
+        button.id = `${this.tabIdPrefix}-tab-${key}`;
         button.setAttribute('role', 'tab');
         button.setAttribute('aria-selected', String(this.selected === key));
         button.setAttribute('aria-controls', this.list.id);
@@ -543,7 +544,7 @@
         });
         this.tabs.append(button);
       });
-      this.list.setAttribute('aria-labelledby', `inbox-tab-${this.selected}`);
+      this.list.setAttribute('aria-labelledby', `${this.tabIdPrefix}-tab-${this.selected}`);
       this.list.textContent = '';
       const visible = orders.filter((order) => order.bucket === this.selected).sort((a, b) => (
         Number(Boolean(a.humanAckAt)) - Number(Boolean(b.humanAckAt))
@@ -558,7 +559,7 @@
       }
       const summary = cleanupSummaryFor(orders);
       const retryStale = this.bulkRequest?.scope === 'stale';
-      if (retryStale || (this.selected === 'completed_digest' && summary.eligibleCount > 0)) {
+      if (this.allowBulk && (retryStale || (this.selected === 'completed_digest' && summary.eligibleCount > 0))) {
         const cleanup = element('div', 'inbox-cleanup');
         const button = element('button', 'btn-secondary inbox-cleanup-button', '批量清理历史项');
         button.type = 'button'; button.dataset.bulkResolve = 'stale';
@@ -589,7 +590,7 @@
     }
 
     canSelectDecision(order) {
-      return order.bucket === 'needs_decision' && order.decisionAbandonEligible === true
+      return this.allowBulk && order.bucket === 'needs_decision' && order.decisionAbandonEligible === true
         && !this.pending.has(`${order.roomId}:${order.workOrderId}`);
     }
 
@@ -979,9 +980,10 @@
         navigation.append(button);
       };
       if (order.targetSessionId) nav('打开执行会话', () => this.navigate(order.targetSessionId));
-      if (order.ownerKind !== 'super_master' && order.roomTitle) nav('跳转项目群', () => this.navigate(order.roomId, true));
+      if (order.ownerKind === 'project_coordinator') nav('打开项目会话', () => this.navigate(order.roomId));
+      else if (order.ownerKind !== 'super_master' && order.roomTitle) nav('跳转项目群', () => this.navigate(order.roomId, true));
       if (this.openIssue && order.roomId) nav('GitHub Issue', () => this.openIssue(order));
-      if (['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)) {
+      if (order.ownerKind !== 'project_coordinator' && ['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)) {
         nav(order.status === 'queued_blocked' ? '取消排队' : '急停', () => this.stop(order));
       }
       if (navigation.children.length > 0) card.append(navigation);
@@ -1022,7 +1024,7 @@
     }
 
     async bulkResolve(workOrderIds = null, eligibleCount = 0) {
-      if (this.bulkPending) return;
+      if (!this.allowBulk || this.bulkPending) return;
       const scope = workOrderIds ? 'needs_decision' : 'stale';
       if (this.bulkRequest && this.bulkRequest.scope !== scope) return;
       if (workOrderIds && !workOrderIds.length) return;
