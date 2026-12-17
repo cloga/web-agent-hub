@@ -10,7 +10,7 @@ Module._load = function loadWithAzureStub(request) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore } = require('../src/lib/store');
-const { claimEligibleWorkOrdersForHost } = require('../src/lib/workOrderClaim');
+const { claimEligibleWorkOrdersForHost, scheduleWorkOrderClaim } = require('../src/lib/workOrderClaim');
 const { promoteQueuedBlockedWorkOrder } = require('../src/functions/workOrders');
 const { canAccessWorkOrderTargets } = require('../src/lib/workOrderContinuation');
 Module._load = originalLoad;
@@ -69,6 +69,57 @@ test('two hosts racing for one queued work order reserve and deliver exactly one
   for (const hostId of ['one', 'two']) {
     assert.equal((await store.listPendingTurns(hostId)).length, Number(stored.targetHostIds.includes(hostId)));
   }
+});
+
+test('a committed claim consumes the pass even if delivery fails', async (t) => {
+  for (const method of ['appendMessage', 'enqueuePendingTurn']) {
+    await t.test(method, async (t) => {
+      const { store, sessionId, order } = await fixture(t);
+      await order('wo_first');
+      await order('wo_second');
+      const original = store[method].bind(store);
+      let first = true;
+      t.mock.method(store, method, async (...args) => {
+        if (first) {
+          first = false;
+          assert.equal((await store.getWorkOrder(sessionId, 'wo_first')).status, 'running');
+          throw new Error('injected delivery failure');
+        }
+        return original(...args);
+      });
+      const result = await claimEligibleWorkOrdersForHost(store, 'one');
+      assert.equal((await store.getWorkOrder(sessionId, 'wo_second')).status, 'queued_blocked');
+      assert.deepEqual(result, { evaluated: 1, claimed: 1, blockers: { dispatch_failed: 1 } });
+      assert.deepEqual(await store.listPendingTurns('one'), []);
+    });
+  }
+});
+
+test('the per-host drain handles new transitions during later passes and deduplicates replay', async (t) => {
+  const { store } = await fixture(t);
+  const passes = Array.from({ length: 6 }, () => ({
+    entered: Promise.withResolvers(), release: Promise.withResolvers(),
+  }));
+  const triggers = ['uncordon', 'turn.done', 'heartbeat_recovery', 'turn.error', 'uncordon', 'turn.done'];
+  let scanned = 0;
+  const scans = t.mock.method(store, 'listQueuedClaimRefs', async () => {
+    const pass = passes[scanned++];
+    if (!pass) throw new Error('unexpected extra claim pass');
+    pass.entered.resolve(true);
+    await pass.release.promise;
+    return [];
+  });
+  const info = t.mock.method(console, 'info', () => {});
+  const run = scheduleWorkOrderClaim(store, 'one', triggers[0], 'edge-0');
+  for (let i = 0; i < passes.length; i++) {
+    assert.equal(await Promise.race([passes[i].entered.promise, run.then(() => false)]), true, `pass ${i + 1} was dropped`);
+    if (i + 1 < passes.length) scheduleWorkOrderClaim(store, 'one', triggers[i + 1], `edge-${i + 1}`);
+    scheduleWorkOrderClaim(store, 'one', triggers[i], `edge-${i}`);
+    passes[i].release.resolve();
+  }
+  await run;
+  assert.deepEqual(info.mock.calls.map(({ arguments: [, details] }) => details.trigger), triggers);
+  assert.equal(scans.mock.callCount(), triggers.length);
 });
 
 test('claim rechecks dependencies, repository conflict fences, target scope, write readiness and human approval', async (t) => {
@@ -180,6 +231,29 @@ test('only the creator or an owner with room access can manage an unassigned ord
   assert.equal(await canAccessWorkOrderTargets(store, guest, { ...unassigned, queuedDispatchSpec: { targetHostId: 'private' } }, nodes), false);
   await store.updateSession(sessionId, { hostId: 'private' });
   assert.equal(await canAccessWorkOrderTargets(store, guest, unassigned, nodes), false);
+});
+
+test('stopped and retired unassigned orders retain their ownership checks without becoming claimable', async (t) => {
+  const { store, sessionId, order } = await fixture(t);
+  const guest = { memberId: 'guest', role: 'family', allowedHosts: ['one'] };
+  const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  const orders = [];
+  for (const status of ['failed', 'blocked', 'cancelled']) {
+    const terminal = await order(`wo_${status}`, { status, createdBy: { memberId: 'guest' },
+      ...(status === 'failed' ? { stoppedAt: new Date().toISOString() } : {}),
+      ...(status === 'cancelled' ? { singleDeliveryExecutor: true, queuedDispatchSpec: null } : {}) });
+    orders.push(terminal);
+    assert.equal(await canAccessWorkOrderTargets(store, guest, terminal, nodes), true, status);
+    assert.equal(await canAccessWorkOrderTargets(store, { memberId: 'owner', role: 'owner' }, terminal, nodes), true);
+    assert.equal(await canAccessWorkOrderTargets(store, { ...guest, memberId: 'other' }, terminal, nodes), false);
+  }
+  const pinned = { ...orders[0], configSnapshot: { nodes: { private: { workspaceId: 'ws' } } } };
+  assert.equal(await canAccessWorkOrderTargets(store, guest, pinned, nodes), false);
+  await store.updateSession(sessionId, { hostId: 'private' });
+  for (const terminal of orders) assert.equal(await canAccessWorkOrderTargets(store, guest, terminal, nodes), false);
+  assert.deepEqual(await store.listQueuedClaimRefs('one', 12), []);
+  const unsupported = await order('wo_unrelated', { status: 'failed', queuedDispatchSpec: null, createdBy: { memberId: 'guest' } });
+  assert.equal(await canAccessWorkOrderTargets(store, { memberId: 'owner', role: 'owner' }, unsupported, nodes), false);
 });
 
 test('revoked host access, hidden workspaces and room membership fence queued claims', async (t) => {

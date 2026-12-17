@@ -41,10 +41,14 @@ function explicitContinuationAccess(order) {
 async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
   const spec = order.queuedDispatchSpec;
   const targets = new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}),
-    order.targetHostId, spec?.targetHostId].filter(Boolean));
+    ...Object.keys(order.configSnapshot?.nodes || {}), order.targetHostId, spec?.targetHostId].filter(Boolean));
   if (!targets.size) {
     // The shortlist is an execution scope, not an assignment or a grant to manage the order.
-    if (order.status !== 'queued_blocked' || !spec?.candidateHostIds?.length || !member) return false;
+    const lateBound = order.singleDeliveryExecutor === true
+      || (Array.isArray(spec?.candidateHostIds) && spec.candidateHostIds.length > 0);
+    const unassignedState = order.status === 'queued_blocked' || order.stoppedAt
+      || ['blocked', 'cancelled', 'canceled', 'stopped'].includes(order.status);
+    if (!member || order.dequeuedAt || !lateBound || !unassignedState) return false;
     const room = await store.getSession(order.roomId);
     return Boolean(room && (member.role === ROLES.OWNER || member.memberId === room.memberId
       || member.memberId === order.createdBy?.memberId)

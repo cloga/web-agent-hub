@@ -7,6 +7,7 @@ const { hasHostBacklog } = require('./workOrderDequeueRouting');
 
 const CLAIM_LIMIT = 12;
 const CLAIM_BUDGET_MS = 8_000;
+const CLAIM_PASSES_PER_BATCH = 4;
 const DEDUP_MS = 60_000;
 const MAX_RECENT_EVENTS = 512;
 const CLAIM_HOST_FIELDS = Array.from({ length: 8 }, (_, i) => `claimHost${i}`);
@@ -91,8 +92,9 @@ async function claimEligibleWorkOrdersForHost(store, hostId, { hostMap, nodeMap,
       const result = await promoteQueuedBlockedWorkOrder(store, ref.roomId, ref.workOrderId, {
         hostMap, nodeMap, machineLoads, claimHostId: hostId, abortSignal,
       });
-      if (result.state === 'dispatched') {
+      if (result.changed && result.hostId === hostId) {
         summary.claimed++;
+        if (result.state !== 'dispatched') note(result.state);
         break;
       }
       note(result.state);
@@ -115,32 +117,47 @@ function scheduleWorkOrderClaim(store, hostId, trigger, eventKey, { machineGroup
   if (state.recent.get(key) > now) return state.running.get(hostId)?.promise;
   state.recent.set(key, now + DEDUP_MS);
   if (state.recent.size > MAX_RECENT_EVENTS) state.recent.delete(state.recent.keys().next().value);
+  const recovery = machineGroupId ? { machineGroupId, trigger, key } : null;
   const active = state.running.get(hostId);
   if (active) {
-    active.next = { trigger, machineGroupId: machineGroupId || active.next?.machineGroupId };
+    active.next = { trigger, recovery: recovery || active.next?.recovery };
     return active.promise;
   }
-  const run = { next: null };
+  const run = { next: { trigger, recovery } };
   run.promise = Promise.resolve().then(async () => {
-    const reconcile = async ({ trigger: cause, machineGroupId: group }) => {
+    const reconcile = async ({ trigger: cause, recovery: machineRecovery }) => {
       const { loadNodeAndHostMaps } = require('./roomParticipants');
       const maps = await loadNodeAndHostMaps(store);
       const machineLoads = collectMachineLoads([...maps.hostMap.values()], Date.now());
       const summary = await claimEligibleWorkOrdersForHost(store, hostId, { ...maps, machineLoads });
       console.info('[cluster.claim]', { trigger: cause, hostId, ...summary });
+      const group = machineRecovery?.machineGroupId;
       if (group && maps.hostMap.get(hostId)?.machineGroupId === group) {
-        // A fresh below-threshold sample can unblock other runtimes sharing this machine.
         for (const host of [...maps.hostMap.values()].filter((h) => h.hostId !== hostId && h.machineGroupId === group).slice(0, 4)) {
-          scheduleWorkOrderClaim(store, host.hostId, cause, key);
+          scheduleWorkOrderClaim(store, host.hostId, machineRecovery.trigger, machineRecovery.key);
         }
       }
     };
-    await reconcile({ trigger, machineGroupId });
-    // Coalesce overlapping real transitions without a periodic timer.
-    if (run.next) await reconcile(run.next);
-  }).catch(() => {
-    console.warn('[cluster.claim]', { trigger, hostId, error: 'reconciliation_failed' });
-  }).finally(() => state.running.delete(hostId));
+    let passes = 0;
+    try {
+      while (run.next) {
+        const event = run.next;
+        run.next = null;
+        try {
+          await reconcile(event);
+        } catch {
+          console.warn('[cluster.claim]', { trigger: event.trigger, hostId, error: 'reconciliation_failed' });
+        }
+        if (++passes === CLAIM_PASSES_PER_BATCH && run.next) {
+          // Yield between bounded batches without dropping a pending edge or starting a poll.
+          passes = 0;
+          await new Promise(setImmediate);
+        }
+      }
+    } finally {
+      state.running.delete(hostId);
+    }
+  });
   state.running.set(hostId, run);
   return run.promise;
 }

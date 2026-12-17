@@ -4328,7 +4328,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const canCommitRoute = (latest) => !abortSignal?.aborted && latest?.dequeueLease?.token === leaseToken
     && (!controlled || latest.dequeueLease.expiresAt > Date.now()) && matchesQueuedDependencySnapshot(latest, wo);
 
-  let committed = false;
+  let assignment;
   let createdExecSessionId = '';
   try {
     const confirmed = await recheckDependencies({ includeConflicts: false });
@@ -4449,7 +4449,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
 
     if (promoted.result === 'phase_archived') return await persistEvaluation({ archivedPhase: true, leaseToken });
     if (promoted.result !== true) return noChange(promoted.result || 'lease_lost');
-    committed = true;
+    assignment = { changed: true, hostId: chosenHostId, workOrder: promoted.workOrder };
 
     const execPrompt = buildWorkOrderPrompt({
       workOrder: promoted.workOrder,
@@ -4500,7 +4500,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     if (wo.continuationOf && delivery && delivery.reason !== 'already_delivered') {
       await linkManualContinuation(store, promoted.workOrder, nowIso);
     }
-    if (accessFailure) return { changed: true, state: `continuation_${accessFailure}` };
+    if (accessFailure) return { ...assignment, state: `continuation_${accessFailure}` };
 
     await sendToGroup({
       group: sessionGroup(roomId),
@@ -4510,9 +4510,13 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       }, { sessionId: roomId }),
     }).catch(() => {});
 
-    return { changed: true, state: delivery ? 'dispatched' : 'dispatch_failed', hostId: chosenHostId, workOrder: promoted.workOrder };
+    return { ...assignment, state: delivery ? 'dispatched' : 'dispatch_failed' };
+  } catch (error) {
+    if (!assignment) throw error;
+    console.error('[work-order.dequeue] Post-commit delivery failed; assignment retained for recovery.', workOrderId);
+    return { ...assignment, state: 'dispatch_failed' };
   } finally {
-    if (!committed) {
+    if (!assignment) {
       if (createdExecSessionId) {
         await store.deleteSession(createdExecSessionId).catch(() => {
           console.warn('[work-order.dequeue] Could not remove unused execution session.', workOrderId);

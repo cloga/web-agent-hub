@@ -402,6 +402,18 @@ test('a late-bound dispatch keeps its executor reservation and honors only the a
   const linked = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the linked follow-up again' });
   assert.equal(linked.status, 200);
   assert.equal(linked.jsonBody.workOrder.workOrderId, successor.jsonBody.workOrder.workOrderId);
+  const successorRequest = (body = {}) => makeReq({ headers: { cookie },
+    params: { sessionId: session.sessionId, workOrderId: successor.jsonBody.workOrder.workOrderId }, body });
+  assert.equal((await handleUpsertWorkOrderFollowup(successorRequest({ precondition: { kind: 'verified' }, nextGoal: 'Review follow-up' }))).status, 201);
+  const stopped = await handleStopWorkOrder(successorRequest());
+  assert.equal(stopped.status, 200);
+  assert.ok(stopped.jsonBody.workOrder.stoppedAt);
+  const stoppedFollowup = await handleGetWorkOrderFollowup(successorRequest());
+  assert.equal(stoppedFollowup.status, 200);
+  assert.equal(stoppedFollowup.jsonBody.followup.status, 'cancelled');
+  const stoppedReplay = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the linked follow-up again' });
+  assert.equal(stoppedReplay.status, 200);
+  assert.equal(stoppedReplay.jsonBody.workOrder.workOrderId, successor.jsonBody.workOrder.workOrderId);
 });
 
 test('capacity edges claim late-bound orders without scanning a steady-state heartbeat', { timeout: 10_000 }, async (t) => {
