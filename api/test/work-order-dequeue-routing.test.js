@@ -208,3 +208,23 @@ test('candidate routing prefers healthy resources even over write readiness, but
   assert.equal(route({ load: { memoryPct: 90, diskFreeGb: 1.99 } }), 'hot');
   assert.equal(route({ load: { memoryPct: 90, sampledAtMs: nowMs - 60_001 }, candidates: ['hot', 'available'] }), 'hot');
 });
+
+test('scoped dequeue admits six active turns without backlog but still blocks on backlog or 90% RAM', () => {
+  const route = (queuedTurnsCount, memoryPct) => selectDequeueHost({
+    ...inputs, candidateHostIds: ['worker'],
+    hostMap: new Map([['worker', host({
+      workspaceTree: [workspace(repo, ready)],
+      controlPlane: { toolchains: { node: '22.14', git: '2.47' } },
+      activeTurnsCount: 6,
+      queuedTurnsCount,
+      loadSummary: { memoryPct, sampledAtMs: nowMs },
+    })]]),
+  });
+  assert.equal(route(0, 89).chosen.hostId, 'worker');
+  const backlogged = route(1, 89);
+  assert.equal(backlogged.chosen, null);
+  assert.deepEqual(backlogged.capacityBlockers, ['host_saturated']);
+  const hot = route(0, 90);
+  assert.equal(hot.chosen, null);
+  assert.deepEqual(hot.blockingTaintKeys, ['node.hub/memory-pressure']);
+});

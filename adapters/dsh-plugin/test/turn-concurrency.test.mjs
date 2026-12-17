@@ -69,7 +69,7 @@ function harness(t, adapterType, options = {}) {
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
-    const h = harness(t, adapterType);
+    const h = harness(t, adapterType, { maxQueuedTurns: 2 });
     const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);
     const running = ids.map((id) => h.start(id, '', {}, undefined, id));
     await until(() => h.calls.length + h.bridge.getActiveTurnDiagnostics().queuedTurns === ids.length);
@@ -79,13 +79,28 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual([heartbeat.activeTurnsCount, heartbeat.queuedTurnsCount], [6, 0]);
 
     await h.start('followup', '', {}, undefined, ids[0]);
+    await h.start('discard', '', {}, undefined, ids[0]);
     assert.equal(h.gates.has('followup'), false);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 2);
+    const interactive = h.start('interactive', '', {
+      foregroundInteractive: true, restartReplayEligible: true,
+    }, 'server', 'interactive-session');
+    await until(() => h.gates.has('interactive'));
+    await h.bridge.sendHeartbeat();
+    const withFollowup = h.requests.filter((r) => r.url.endsWith('/heartbeat')).at(-1).body;
+    assert.deepEqual([withFollowup.activeTurnsCount, withFollowup.queuedTurnsCount], [7, 0]);
+    assert.ok(withFollowup.activeTurnIds.includes('followup'));
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: ids[0], turnId: 'discard' });
     assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+
     let drained = 0;
     h.bridge.startDraining(() => drained++);
     assert.equal(drained, 0);
 
-    for (const id of ids) h.gates.get(id)();
+    for (const id of [...ids.slice(1), 'interactive']) h.gates.get(id)();
+    await Promise.all([...running.slice(1), interactive]);
+    assert.equal(h.gates.has('followup'), false, 'a different session finishing cannot release the queued turn');
+    h.gates.get(ids[0])();
     await Promise.all(running);
     await until(() => h.gates.has('followup'));
     assert.equal(drained, 0);
@@ -93,6 +108,15 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.gates.get('followup')();
     await until(() => drained === 1);
     assert.equal(h.bridge.hasActiveWork(), false);
+    assert.equal(h.gates.has('discard'), false);
+  });
+
+  test(`${adapterType}: interactive overflow settings apply only when the turn cap is set`, (t) => {
+    const options = { adapterType, maxInteractiveOverflowSlots: 'invalid' };
+    const bridge = new WebAgentHubBridge(options);
+    t.after(() => bridge.stop());
+    assert.throws(() => new WebAgentHubBridge({ ...options, maxConcurrentTurns: '1' }),
+      /WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS/);
   });
 
   test(`${adapterType}: bounded cross-session admission counts preparation and recovers after cancellation and failure`, async (t) => {

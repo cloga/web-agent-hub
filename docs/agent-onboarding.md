@@ -566,8 +566,8 @@ Concurrency guardrail (2026-12-17): DSH and Copilot do not cap cross-session
 turns by default. Hub still applies physical resource protection, including the
 memory-pressure taint at 90% RAM. To opt in to a cap per bridge runtime, set
 `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (`1`–`64`) in the adapter environment.
-The cap includes preparation and allows trusted interactive starts to use
-`WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS` (default `1`, range `0`–`4`).
+The cap includes preparation. Only when it is set can trusted interactive starts
+use `WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS` (default `1`, range `0`–`4`).
 Without a cap, heartbeat `queuedTurnsCount` is `0`; local session queues do not
 signal host congestion.
 

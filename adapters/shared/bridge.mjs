@@ -282,7 +282,9 @@ export class WebAgentHubBridge {
     this.maxConcurrentTurns = maxConcurrentTurns === undefined
       ? Infinity
       : turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
-    this.maxInteractiveOverflowSlots = turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
+    this.maxInteractiveOverflowSlots = this.maxConcurrentTurns === Infinity
+      ? 0
+      : turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
     this.maxQueuedTurns = turnLimit(maxQueuedTurns, 'WEB_AGENT_HUB_MAX_QUEUED_TURNS', 1, 128);
     this._occupiedTurnSlots = 0;
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
@@ -918,6 +920,7 @@ export class WebAgentHubBridge {
   }
 
   _canAdmitTurn(env) {
+    if (this.maxConcurrentTurns === Infinity) return true;
     const limit = env?.[TRUSTED_INTERACTIVE_START]
       ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
       : this.maxConcurrentTurns;
@@ -983,6 +986,10 @@ export class WebAgentHubBridge {
   }
 
   _fillTurnSlots() {
+    if (this.maxConcurrentTurns === Infinity) {
+      for (const queueKey of [...this.sessionQueues.keys()]) this._drainSessionQueue(queueKey);
+      return;
+    }
     const interactiveKeys = [];
     const backgroundKeys = [];
     for (const [queueKey, q] of this.sessionQueues.entries()) {
