@@ -87,7 +87,7 @@ test('focused inbox follows the backend bucket and never labels archived escalat
     const card = list.children.find((child) => child.dataset.ledgerWoId === base.workOrderId);
     assert.ok(card);
     assert.match(card.children[0].children[1].textContent, new RegExp(label));
-    const details = openSection(card, '查看验收详情');
+    const details = openSection(card, '查看详情');
     if (bucket !== 'needs_decision') assert.doesNotMatch(details.textContent, /为何需你拍板|需要拍板|需你介入/);
     else assert.match(details.textContent, /自动返工.*无法启动/);
   }
@@ -101,7 +101,7 @@ test('explicit stop and ordinary follow-up are not execution failure or rework',
   ]) {
     const order = { roomId: 'sm', workOrderId: verificationStatus, status, verificationStatus, bucket };
     inbox.render([order], { focusWorkOrderId: order.workOrderId });
-    const details = openSection(list.children[0], '查看验收详情');
+    const details = openSection(list.children[0], '查看详情');
     assert.match(details.textContent, expected);
     assert.doesNotMatch(details.textContent, unrelated);
   }
@@ -118,10 +118,10 @@ test('a later dispatch failure is not part of an older verifier round', () => {
     verificationEvidence: `${review}\n${failure}`,
     verificationHistory: [{ verdict: 'rejected', evidence: review, at, verificationRunId: 'example-run' }],
   }]);
-  const acceptance = openSection(list.children[0], '查看验收详情');
-  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
-  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(failure));
-  assert.doesNotMatch(openSection(rounds, '阅读最近一轮说明').textContent, new RegExp(failure));
+  const acceptance = openSection(list.children[0], '查看详情');
+  const rounds = acceptance.children.find((child) => child.className === 'inbox-review');
+  assert.match(acceptance.children.find((child) => child.className === 'inbox-retained').textContent, new RegExp(failure));
+  assert.doesNotMatch(rounds.textContent, new RegExp(failure));
 });
 
 test('retained evidence on a new delivery is not presented as the current round', () => {
@@ -131,11 +131,11 @@ test('retained evidence on a new delivery is not presented as the current round'
     roomId: 'sm', workOrderId: 'new-delivery', status: 'running', bucket: 'in_flight',
     verificationStatus: 'pending_delivery', verificationEvidence: evidence,
   }]);
-  const acceptance = openSection(list.children[0], '查看验收详情');
-  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
-  assert.match(rounds.textContent, /未确认.*属于哪一轮/);
-  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(evidence));
-  const raw = openSection(acceptance, '查看验收原文');
+  const acceptance = openSection(list.children[0], '查看详情');
+  const retained = acceptance.children.find((child) => child.className === 'inbox-retained');
+  assert.match(retained.textContent, /未确认.*属于哪一轮/);
+  assert.match(retained.textContent, new RegExp(evidence));
+  const raw = openSection(acceptance, '原始完整记录（含复制）');
   assert.match(raw.textContent, /留存验收说明上一版通过/);
   assert.doesNotMatch(raw.textContent, /当前验收说明/);
 });
@@ -229,10 +229,10 @@ test('release status renders verified evidence per stage and leaves missing stag
   inbox.render([{ ...partialOrder, releaseStatus }], { focusWorkOrderId: partialOrder.workOrderId });
   const card = list.children.find((child) => child.dataset.ledgerWoId === partialOrder.workOrderId);
   assert.ok(card);
-  const details = openSection(card, '查看验收详情');
+  const details = openSection(card, '查看详情');
   assert.match(details.textContent, /合并：已合并部署：已部署宿主更新：未确认/);
   assert.doesNotMatch(details.textContent, /abc1234|0\.2\.73/);
-  const sourceDetails = openSection(details, '查看验收原文');
+  const sourceDetails = openSection(details, '原始完整记录（含复制）');
   assert.match(sourceDetails.textContent, /"prNumber": 39/);
   assert.match(sourceDetails.textContent, /"version": "0\.2\.73"/);
   assert.match(sourceDetails.textContent, /"sha": "abc123456789"/);

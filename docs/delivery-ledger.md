@@ -33,3 +33,9 @@ The scope is one publicly readable GitHub.com repository (`ISSUE_PATROL_REPO`, d
 The directory, handover, task status, and Decision Inbox use the same supersession rules with only records visible to the caller. A contextual replacement does not resolve a pending approval. Merge and release receipts stay readable for audit, but cannot resolve a new delivery after an append or retry. Azure rebuilds old ledger checkpoints from Table rows and hydrates older Blob summaries before caching them; there is no manual migration.
 
 The existing paged room sweep (timer or host heartbeat) repairs closed human-decision flags as it encounters historical orders. It rechecks the order in the store's conditional mutation and leaves unchanged rows unwritten. It does not delete orders, alter decision receipts, touch follow-up audit trails, or grant approvals. A PR merged outside the Hub does not satisfy an outstanding Hub approval. Superseded roots still retain successor verdict receipts and verification budget counters without inheriting the successor's escalation state.
+
+## Decision cards and evidence
+
+Decision cards show the recorded PR, commit, CI counts, and latest review when available, followed by the blocker and the next human action. CI counts describe available check runs, not a declaration that all required checks ran. An approval authorizes the reviewed commit. GitHub pre-merge approval can request a merge; Azure DevOps completion remains manual. Neither approval confirms a merge. Closing or ignoring a card only archives the ledger entry. A chat retry opens a draft for review rather than sending or rerunning the task.
+
+Open **View details** once to read the latest review, delivery summary, evidence links, and separate merge, deployment, and host-update states. Criteria, earlier reviews, and the copyable retained source stay collapsed. The ledger displays bounded, redacted previews; missing evidence is not inferred from task prose.

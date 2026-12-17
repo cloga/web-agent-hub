@@ -9881,6 +9881,20 @@ button.queue-item-quote:hover {
 .inbox-card .sm-ledger-pill { max-width: 100%; white-space: normal; }
 .inbox-triage-badge { color: var(--text-muted); }
 .inbox-triage-summary { margin: 2px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+.inbox-status-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.inbox-status-chip {
+  display: inline-flex; align-items: center; min-width: 0; max-width: 100%; min-height: 24px;
+  padding: 2px 8px; border-radius: 6px; background: var(--surface-muted); color: var(--text);
+  font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums;
+}
+a.inbox-status-chip { min-height: 36px; color: var(--link); }
+.inbox-status-chip.is-attention { color: var(--text); box-shadow: inset 0 -2px var(--danger); }
+.inbox-decision-summary { display: grid; gap: 6px; min-width: 0; margin: 3px 0; font-size: 13px; line-height: 1.55; }
+.inbox-decision-summary strong { font-weight: 600; }
+.inbox-decision-outcome { color: var(--text-muted); }
+.inbox-blockers { margin: 0; padding-inline-start: 1.4em; }
+.inbox-blockers li + li { margin-top: 3px; }
+.inbox-action-hint { color: var(--text-muted); font-size: 12px; }
 .inbox-release-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; min-width: 0; }
 .inbox-release-pill { font-size: 11px; line-height: 1.4; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); max-width: 100%; overflow-wrap: anywhere; }
 .inbox-release-pill.is-confirmed { color: var(--text); border-color: var(--accent); }
@@ -9921,7 +9935,7 @@ button.queue-item-quote:hover {
 .inbox-source-message { font-size: 13px; color: var(--text-muted); }
 .inbox-evidence { max-width: 100%; min-width: 0; font: 13px/1.55 var(--font-mono); margin: 4px 0 0; }
 .inbox-note { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; min-height: 56px; resize: vertical; font: inherit; font-size: 14px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
-.inbox-actions { gap: 8px; }
+.inbox-actions { flex-wrap: wrap; gap: 8px; min-width: 0; }
 .inbox-card button, .inbox-anchors a { min-height: 36px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .inbox-anchors a { display: inline-flex; align-items: center; color: var(--link); }
 .inbox-feedback { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
