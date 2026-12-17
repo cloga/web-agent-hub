@@ -7,6 +7,8 @@ const { isMissedHandoffDue } = require('../missedHandoffs');
 const { isActiveAppend } = require('../workOrderAppendLifecycle');
 const { hasPendingMergeReceipt } = require('../workOrderInbox');
 const { serialDeliveryParts, hasPendingVerificationBaseRetry, canRetryVerificationBase } = require('../workOrderSerialVerification');
+const { VERIFIER_ROUTE_UNAVAILABLE, isWaitingForVerifier, isStrandedVerifierRecovery,
+  canRetryVerifierRoute, canRescheduleVerifier } = require('../verificationRouteRetry');
 const { detectBlockedWorkOrderReply } = require('../workOrders');
 
 const DEFAULT_P0_SLA_MS = 15 * 60 * 1000;
@@ -111,7 +113,7 @@ function isP0WorkOrder(order) {
 }
 
 function classifyWorkOrderSweepState(order) {
-  if (!order || typeof order !== 'object' || isClosedForSweep(order)) {
+  if (!order || typeof order !== 'object' || isClosedForSweep(order) || order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) {
     return WORK_ORDER_SWEEP_STATES.TERMINAL;
   }
   const status = String(order.status || '').toLowerCase();
@@ -149,7 +151,7 @@ function classifyWorkOrderSweepState(order) {
   if (status === 'queued'
     || status === 'queued_blocked'
     || appends.some((append) => String(append.status || '').toLowerCase() === 'queued')
-    || ['pending_delivery', 'pending_verification'].includes(verification)) {
+    || isWaitingForVerifier(order) || ['pending_delivery', 'pending_verification'].includes(verification)) {
     return WORK_ORDER_SWEEP_STATES.QUEUED;
   }
 
@@ -765,6 +767,18 @@ function classifyDueWorkOrder(order, nowMs, hostMap = null, isHostOnline = null,
   const genKey = workOrderGeneration(order).key;
   const curInc = order.inconclusiveState?.generationKey === genKey ? order.inconclusiveState : null;
   const curRec = order.slaRecovery?.generationKey === genKey ? order.slaRecovery : null;
+  if (isWaitingForVerifier(order) || isStrandedVerifierRecovery(order, nowMs)) {
+    const waiting = isWaitingForVerifier(order);
+    const eligible = waiting && Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')
+      && canRetryVerifierRoute(order);
+    const due = eligible && canRescheduleVerifier(order, nowMs);
+    return {
+      isPriorityDue: due, isTrackedPriority: eligible, priority, state,
+      dueAtMs: waiting ? order.verificationRouteRetry?.nextRetryAt ?? Infinity : Infinity,
+      slaBreached: false, hasActiveInconclusive: false, hostDisconnected: null, missingCallback: false,
+      reasons: due ? ['verification_route_retry_due'] : [],
+    };
+  }
   if (hasPendingVerificationBaseRetry(order)) {
     const dueAtMs = order.verificationBaseRetry.notBefore;
     const eligible = Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')

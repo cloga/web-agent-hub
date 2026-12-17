@@ -69,6 +69,8 @@ const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
   hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const { VERIFIER_ROUTE_UNAVAILABLE, isWaitingForVerifier, isStrandedVerifierRecovery,
+  canRescheduleVerifier, hasActiveVerifierReplacement } = require('./verificationRouteRetry');
 const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
@@ -202,12 +204,14 @@ function createSuperMasterVerificationHandlers({
 
   async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs) {
     const closed = await closeIncompleteLeadTriage(store, order, reason, null, handbackBoundary);
+    if (isStrandedVerifierRecovery(closed, nowMs)) return closed;
     return handbackIncompleteLeadTriage({ store, order: closed, reason, nowMs, ...handbackOptions(store) });
   }
 
   const wakeTriage = async (store, order, opts = {}) => {
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      if (isStrandedVerifierRecovery(order, nowMs)) return order;
       return handbackIncompleteLeadTriage({ store, order, nowMs, ...handbackOptions(store) });
     }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
@@ -524,10 +528,13 @@ function createSuperMasterVerificationHandlers({
     if (!workOrder || workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
     if (isExternallyMergedDelivery(workOrder)) return { workOrder };
     if (workOrder.verificationStatus === 'verified') return null;
+    const routeRetry = canRescheduleVerifier(workOrder, opts.nowMs, opts.hostRecovery);
+    if ((!routeRetry && (opts.hostRecovery || isWaitingForVerifier(workOrder)))
+      || workOrder.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) return { workOrder };
     const baseRetry = hasPendingVerificationBaseRetry(workOrder);
     if (baseRetry && !isVerificationBaseRetryDue(workOrder, opts.nowMs)) return { workOrder };
     const readonlyReview = isReadonlyReview(workOrder);
-    if (hasAutonomyExhaustionSignal(workOrder)) {
+    if (!routeRetry && hasAutonomyExhaustionSignal(workOrder)) {
       return { workOrder: await routeTriage(store, workOrder, 'autonomy-exhaustion',
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
         { evidence: workOrder.verificationEvidence || '前置自治恢复预算已用完。' }) };
@@ -543,17 +550,17 @@ function createSuperMasterVerificationHandlers({
     if (workOrder.triageState === LEAD_TRIAGE && workOrder.verificationStatus === LEAD_TRIAGE) {
       return { workOrder: await wakeTriage(store, workOrder) };
     }
-    if (!baseRetry && !readonlyReview && workOrder.verificationStatus === 'pending_verification'
+    if (!routeRetry && !baseRetry && !readonlyReview && workOrder.verificationStatus === 'pending_verification'
       && Date.parse(workOrder.verificationSerial?.deadlineAt || '') <= (opts.nowMs ?? Date.now())
       && workOrder.verificationSerial.deliveryKey === serialDeliveryParts(workOrder).join(':')) {
       return { workOrder: await reconcileSerialVerification(store, workOrder,
         workOrder.verificationSerial.sessionId, workOrder.verificationSerial.turnId) };
     }
-    if (isSingleHostInfraFailure(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
+    if (!routeRetry && isSingleHostInfraFailure(workOrder) && !workOrder.pendingHumanApproval && !workOrder.pendingApproval) {
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行节点基础设施或授权故障。',
         (latest) => isSingleHostInfraFailure(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (isWorkOrderTimeout(workOrder)) {
+    if (!routeRetry && isWorkOrderTimeout(workOrder)) {
       const ownerSession = await store.getSession(roomId);
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const projectRepo = workOrder.configSnapshot?.projectRepo;
@@ -627,20 +634,24 @@ function createSuperMasterVerificationHandlers({
       }
       return { workOrder: updated };
     }
-    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic) {
+    if (routeRetry || baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-      if (baseRetry) {
+      if (baseRetry || routeRetry) {
         const ownerRoom = await store.getSession(roomId);
         if ((ownerRoom?.kind === 'room' && ownerRoom.archivedAt)
           || !await canAccessLeadTriage(store, member, smSession, workOrder, nodeMap)) {
           throw new Error('Verification retry owner or work order scope is no longer authorized.');
         }
       }
+      if ((isStrandedVerifierRecovery(workOrder, opts.nowMs)
+        || (routeRetry && workOrder.verificationRouteRecoveryAttemptedAt))
+        && await hasActiveVerifierReplacement(store, workOrder, member.memberId)) return { workOrder };
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
       const result = await startIsolatedVerification({
         store, roomId, workOrder, smSession, policy, hosts, member,
+        nowMs: opts.nowMs, hostRecovery: opts.hostRecovery,
         dispatch: (s, h, envelope, options) => dispatchTurnStartReliably(s, h, envelope, { ...options, requireDurability: true }), send: sendToGroup,
         wakeTriage: (order) => wakeTriage(store, order),
         triggerRework: (order) => returnVerifierRework(store, order, {

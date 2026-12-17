@@ -18,17 +18,18 @@ const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../li
 const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
-const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
+const { isBackgroundWake, normalizeControlPlaneTelemetry, resolveReadonlyCapability, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
 const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, isHostExecutionHealthy, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
   projectHostTelemetry } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
+const { rescheduleWaitingVerifications } = require('../lib/roomBatchReconciler');
 const { getProductionRelease } = require('../lib/postDeployCanary');
 const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
 const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
@@ -44,6 +45,7 @@ const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const HEARTBEAT_PATROL_RETRY_MS = 30_000;
 const HOUR_MS = 60 * 60 * 1000;
+const VERIFIER_RECOVERY_SAMPLE_MS = 60_000;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -54,6 +56,8 @@ function getHeartbeatRuntimeState(store) {
       cadenceInFlight: new Set(),
       recoverInFlight: new Map(),
       patrols: new Map(),
+      verifierRecoveryNextAt: 0,
+      verifierRecoveryInFlight: false,
     };
     heartbeatRuntimeState.set(store, state);
   }
@@ -91,6 +95,20 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
   return runWithTimeout(work, budgetMs, name).catch((error) => {
     console.error(`[hosts.heartbeat] ${name} degraded; heartbeat continues.`, error.message);
   });
+}
+
+function mayRecoverVerifier(host) {
+  const capability = host && resolveReadonlyCapability(host);
+  return host?.adapterType === 'copilot-cli' && !host.draining && !['offline', 'unhealthy', 'failed'].includes(host.status)
+    && isHostExecutionHealthy(host, { requireSdk: true }) && capability.readonlyCapable === true
+    && host.capabilities?.github !== false && host.controlPlane?.probes?.githubApi?.ok !== false;
+}
+
+function verifierReadyEdge(previous, current, transition) {
+  if (transition || !mayRecoverVerifier(previous) || (previous.busy && !current.busy)) return true;
+  const readyProfiles = new Set((previous.githubAuth?.profiles || [])
+    .filter((profile) => profile.status === 'authenticated').map((profile) => profile.profileId));
+  return current.githubAuth?.profiles?.some((profile) => profile.status === 'authenticated' && !readyProfiles.has(profile.profileId));
 }
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
@@ -617,6 +635,20 @@ async function handleHostHeartbeat(request) {
   const nowMs = Date.now();
   const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
   const { hostId } = hostAuth;
+  let verifierRecovery;
+  if (maintenanceDeadlineAt - nowMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.verifierRecoveryInFlight
+    && mayRecoverVerifier(record) && (verifierReadyEdge(previous, record, transition) || nowMs >= hbState.verifierRecoveryNextAt)) {
+    // Sample stable heartbeats as well: the ledger's cooldown can expire without a telemetry edge.
+    hbState.verifierRecoveryNextAt = nowMs + VERIFIER_RECOVERY_SAMPLE_MS;
+    hbState.verifierRecoveryInFlight = true;
+    const deadlineAtMs = Math.min(nowMs + 3_000, maintenanceDeadlineAt - 250);
+    verifierRecovery = rescheduleWaitingVerifications(store, nowMs, {
+      deadlineAtMs, trigger: require('./sessions').triggerSuperMasterWorkOrderVerification,
+    })
+      .finally(() => { hbState.verifierRecoveryInFlight = false; });
+    verifierRecovery = runWithTimeout(verifierRecovery, deadlineAtMs - nowMs, 'verifier recovery')
+      .catch(() => console.warn('[hosts.heartbeat] Verifier recovery scan did not complete.'));
+  }
   const cadenceDue = nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
   const cadenceRunning = hbState.cadenceInFlight.has(hostId);
   const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
@@ -688,7 +720,7 @@ async function handleHostHeartbeat(request) {
       return [];
     })
     : [];
-  const [pendingTurns] = await Promise.all([pending, ...patrols]);
+  const [pendingTurns] = await Promise.all([pending, verifierRecovery, ...patrols]);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },

@@ -348,7 +348,7 @@ async function resolveSuperMasterReadCaller(request, store, options) {
   return canAccessAvailableHost(caller.member, hostId, node, heartbeat) ? caller : CALLER_HOST_FORBIDDEN;
 }
 
-const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'preparing', 'verifying']);
+const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'waiting_verifier', 'preparing', 'verifying']);
 
 async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { projection = 'full' } = {}) {
   const sessions = allSessions || await store.listSessionsForMember(member.memberId, member.role === 'owner');
@@ -1578,7 +1578,7 @@ async function handleSuperMasterDirectory(request) {
       ...(w.verificationStatus ? { verificationStatus: w.verificationStatus } : {}),
     }));
   const pendingVerifications = delegatedWorkOrders
-    .filter((w) => ['pending_verification', 'preparing', 'verifying'].includes(w.verificationStatus));
+    .filter((w) => PENDING_WORK_ORDER_VERIFICATIONS.has(w.verificationStatus));
 
   const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
     ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)

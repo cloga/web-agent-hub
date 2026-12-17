@@ -5,6 +5,7 @@ const { redact } = require('../anomalyInbox');
 const { hasHumanBoundary } = require('../humanBoundaryGate');
 const { roomSweepSignal, withRoomSweepDeadline } = require('../roomSweepDeadline');
 const { hasPendingVerificationBaseRetry } = require('../workOrderSerialVerification');
+const { isWaitingForVerifier } = require('../verificationRouteRetry');
 const {
   WORK_ORDER_SWEEP_STATES,
   INCONCLUSIVE_STATUSES,
@@ -924,8 +925,9 @@ async function collectDuePriorityCandidates({
 
   const inspectOrder = async (order) => {
     if (!order || !order.workOrderId || seenIds.has(order.workOrderId)) return;
+    const verificationRetry = hasPendingVerificationBaseRetry(order) || isWaitingForVerifier(order);
     if (!resolvedHostMap && typeof getHostMap === 'function' && isHighPriorityWorkOrder(order)
-      && !hasPendingVerificationBaseRetry(order) && !isClosedForSweep(order)) {
+      && !verificationRetry && !isClosedForSweep(order)) {
       resolvedHostMap = await getHostMap();
     }
     seenIds.add(order.workOrderId);
@@ -937,7 +939,7 @@ async function collectDuePriorityCandidates({
       dueById.set(order.workOrderId, { order, meta });
     }
     if (meta.isTrackedPriority) {
-      (hasPendingVerificationBaseRetry(order) ? trackedBaseRetryIds : trackedById).add(order.workOrderId);
+      (verificationRetry ? trackedBaseRetryIds : trackedById).add(order.workOrderId);
     }
   };
 

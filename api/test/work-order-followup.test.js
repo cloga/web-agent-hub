@@ -38,6 +38,7 @@ const {
   FOLLOWUP_MISSED_CHECK_MS,
   MAX_FOLLOWUP_WAKE_ATTEMPTS,
   normalizeFollowupSpec,
+  evaluateAuthoritativeTrigger,
   hasTrustedPrMergedEvidence,
   registerWorkOrderFollowup,
   cancelWorkOrderFollowup,
@@ -51,6 +52,20 @@ const {
   summarizeFollowupHook,
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+
+test('verifier route exhaustion hands back verification and merge hooks without satisfying them', () => {
+  const order = { status: 'completed', verificationStatus: 'waiting_verifier' };
+  for (const kind of ['verified', 'pr_merged']) {
+    const hook = { precondition: { kind } };
+    assert.equal(evaluateAuthoritativeTrigger(order, hook), null);
+    const exhausted = { ...order, verificationStatus: 'verification_route_unavailable' };
+    const event = evaluateAuthoritativeTrigger(exhausted, hook);
+    assert.equal(event?.preconditionSatisfied, false);
+    assert.equal(event.blocked, true);
+    assert.match(event.eventKey, /^verification_route_unavailable:/);
+    assert.equal(evaluateAuthoritativeTrigger(exhausted, { precondition: { kind: 'terminal' } }).preconditionSatisfied, true);
+  }
+});
 
 test('quiet follow-up assistant receipts are durable but do not replace the chat preview', async () => {
   const { store, sm } = await seedFixture();

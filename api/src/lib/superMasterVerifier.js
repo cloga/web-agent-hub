@@ -37,10 +37,14 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
   isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
-const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
+const { WORK_ORDER_BLOCKED_RE, PR_URL_RE, boundOperationCandidate, sameOperationBinding,
+  structuredDeliveryEvidence, normalizePrReadyEvidence, boundPrReady } = require('./workOrderDeliveryEvidence');
 const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const { VERIFIER_ROUTE_UNAVAILABLE, isWaitingForVerifier, isStrandedVerifierRecovery, canRetryVerifierRoute,
+  canRescheduleVerifier, verifierRouteRetryPatch } = require('./verificationRouteRetry');
+const { resolveTrustedBudgetLineage } = require('./blockedAsWork/state');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
@@ -49,8 +53,6 @@ const VERIFIER_ROLE = 'super_master_verifier';
 const MISSING_REVIEW_INPUTS_MARKER = '[CRITIC_MISSING_REQUIRED_INPUTS]';
 const CLOUD_REPO_INACCESSIBLE = 'cloud_github_repo_inaccessible';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
-const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][\w.-]*\/[a-z0-9][\w.-]*)\/pull\/([1-9]\d*)(?:\/.*)?$/i;
-const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const IN_FLIGHT_CI_STATUSES = new Set(['pending', 'queued', 'in_progress', 'running', 'waiting', 'requested', 'in_flight']);
 const FAILED_CI_STATUSES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -71,42 +73,8 @@ function normalizeFullSha(value) {
   return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
 }
 
-function normalizePrReadyEvidence(workOrder) {
-  const structured = structuredDeliveryEvidence(workOrder);
-  if (!structured) return null;
-  const prNumberRaw = Number(structured.prNumber);
-  const prNumber = Number.isSafeInteger(prNumberRaw) && prNumberRaw > 0 ? prNumberRaw : 0;
-  const prUrl = String(structured.prUrl || '').trim();
-  const prUrlMatch = PR_URL_RE.exec(prUrl);
-  const repoFromUrl = prUrlMatch ? prUrlMatch[1] : '';
-  const prNumberFromUrl = prUrlMatch ? Number(prUrlMatch[2]) : 0;
-  const boundRepo = normalizeRepo(workOrder?.configSnapshot?.projectRepo?.repo || workOrder?.projectRepo?.repo);
-  const repo = normalizeRepo(structured.repo || repoFromUrl);
-  const headSha = normalizeFullSha(structured.headSha || structured.commitSha || '');
-  const riskTierRaw = String(structured.riskTier || workOrder?.riskTier || '').trim().toUpperCase();
-  const riskTier = RISK_TIERS.has(riskTierRaw) ? riskTierRaw : '';
-  return {
-    state: String(structured.state || structured.status || '').trim().toLowerCase(),
-    prNumber,
-    prNumberFromUrl,
-    prUrl,
-    prUrlValid: Boolean(prUrlMatch),
-    repoFromUrl,
-    boundRepo,
-    repo,
-    headSha,
-    riskTier,
-    requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
-    ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
-  };
-}
-
 function boundPrCandidate(workOrder) {
-  const candidate = isUnifiedPremergeOrder(workOrder) && normalizePrReadyEvidence(workOrder);
-  if (!candidate || candidate.state !== 'pr_ready' || !candidate.boundRepo || candidate.repo !== candidate.boundRepo
-    || normalizeRepo(candidate.repoFromUrl) !== candidate.boundRepo || !candidate.prNumber
-    || candidate.prNumber !== candidate.prNumberFromUrl || !candidate.headSha) return null;
-  return candidate;
+  return isUnifiedPremergeOrder(workOrder) ? boundPrReady(workOrder) : null;
 }
 
 function samePrBinding(left, right) {
@@ -158,19 +126,6 @@ function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
   const hasBlockingFindings = counts.P0 > 0 || counts.P1 > 0;
   const advisoryOnlyP2 = !hasBlockingFindings && counts.P2 > 0;
   return { counts, hasBlockingFindings, advisoryOnlyP2 };
-}
-
-function structuredDeliveryEvidence(workOrder) {
-  const latest = latestDeliveryAppend(workOrder.appends);
-  if (latest) {
-    return latest.deliveryEvidence && typeof latest.deliveryEvidence === 'object' && !Array.isArray(latest.deliveryEvidence)
-      ? latest.deliveryEvidence
-      : null;
-  }
-  if (workOrder.deliveryEvidence && typeof workOrder.deliveryEvidence === 'object' && !Array.isArray(workOrder.deliveryEvidence)) {
-    return workOrder.deliveryEvidence;
-  }
-  return null;
 }
 
 const VERIFIER_BOUNDARY_NOTE = [
@@ -835,10 +790,16 @@ function hasAuthenticatedGithubMcp(host) {
     && server.authenticated === true && server.status === 'connected') ?? false;
 }
 
-function selectVerifierHost({ workOrder, hosts, preferredHostId, requiredHostId, inFlightCounts = new Map(), exclusions = [] }) {
+function selectVerifierHost({ workOrder, hosts, preferredHostId, requiredHostId, inFlightCounts = new Map(), exclusions = [],
+  recovery = false }) {
   const delegated = delegatedReviewBase(workOrder);
   // MCP connectivity does not identify the account or prove access to a private repo.
   const repoAccess = new Map(delegated ? hosts.map((host) => [host.hostId, verifierRepoAccess(host, delegated.repo)]) : []);
+  const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
+  const machines = new Set(hosts.filter((h) => executors.has(h.hostId) && h.machine).map((h) => h.machine.toLowerCase()));
+  const independent = (h) => !executors.has(h.hostId)
+    && (!h.machine || !machines.has(h.machine.toLowerCase()));
+  const cooldown = (h) => Date.parse(h.verifierNoVerdictAt) || 0;
   const eligible = hosts.filter((h) => {
     const reason = h.online !== true || h.status === 'offline' ? 'offline'
       : !isHostExecutionHealthy(h) || ['unhealthy', 'failed'].includes(h.status)
@@ -848,23 +809,21 @@ function selectVerifierHost({ workOrder, hosts, preferredHostId, requiredHostId,
       : (h.adapterType !== 'copilot-cli' && h.capabilities?.superMaster !== true)
         || resolveReadonlyCapability(h).readonlyCapable === false ? 'readonly_disabled'
       : h.capabilities?.github === false || (delegated && !repoAccess.get(h.hostId)) ? 'repo_access_missing'
+      : recovery && (h.adapterType !== 'copilot-cli' || !independent(h)) ? 'not_independent'
+      : recovery && (h.draining || cooldown(h)) ? 'verifier_cooldown'
+      : recovery && h.controlPlane?.probes?.githubApi?.ok === false ? 'github_unavailable'
       : requiredHostId !== undefined && h.hostId !== requiredHostId ? 'verification_run_bound'
       : '';
     if (reason) exclusions.push({ hostId: h.hostId, reason });
     return !reason;
   });
-  const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
-  const machines = new Set(hosts.filter((h) => executors.has(h.hostId) && h.machine).map((h) => h.machine.toLowerCase()));
-  const independent = (h) => !executors.has(h.hostId)
-    && (!h.machine || !machines.has(h.machine.toLowerCase()));
   const effectiveLoad = (host) => {
     const capacity = normalizeHostCapacity(host);
     const inFlight = inFlightCounts.get(host.hostId);
     return Math.max(capacity.activeTurnsCount ?? Number(capacity.busy), inFlight?.verifying || 0)
       + (inFlight?.preparing || 0);
   };
-  const cooldown = (h) => Date.parse(h.verifierNoVerdictAt) || 0;
-  // A cooldown affects preference only; every fallback still runs in an isolated verifier session.
+  // The initial route may fall back to an isolated session on a cooled host; recovery waits for a healthy independent host.
   return eligible.sort((a, b) => (
     Number(Boolean(cooldown(a))) - Number(Boolean(cooldown(b)))
     || Number(independent(b)) - Number(independent(a))
@@ -1072,10 +1031,19 @@ function baseRetryReadBudgetMs() {
 }
 
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
-  triggerRework, isAncestor, preparationGuard }) {
+  triggerRework, isAncestor, preparationGuard, nowMs = Date.now(), hostRecovery = false }) {
   if (isExternallyMergedDelivery(workOrder)) return { workOrder };
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
+  if (workOrder.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) return { workOrder };
+  const stranded = isStrandedVerifierRecovery(workOrder, nowMs);
+  const waiting = isWaitingForVerifier(workOrder);
+  const routeRecovery = waiting || stranded;
+  const recoveringLegacy = stranded || (waiting && Boolean(workOrder.verificationRouteRecoveryAttemptedAt));
+  const legacyCandidate = recoveringLegacy ? boundPrReady(workOrder) : null;
+  if (workOrder.verificationStatus === 'lead_triage_incomplete' && !stranded) return { workOrder };
+  if (routeRecovery && !canRescheduleVerifier(workOrder, nowMs, hostRecovery)) return { workOrder };
+  if (recoveringLegacy && (!legacyCandidate?.riskTier || legacyCandidate.live_e2e === null)) return { workOrder };
   if (workOrder.verificationBaseRetry?.notBefore > Date.now()) return { workOrder };
   const baseRetry = hasPendingVerificationBaseRetry(workOrder);
   if (baseRetry && (!isVerificationBaseRetryDue(workOrder) || baseRetryReadBudgetMs() < MIN_BASE_RETRY_READ_MS)) {
@@ -1092,15 +1060,22 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     return { hostId: id, online: h ? h.online : false, lastSeenAt: h?.lastSeenAt || '' };
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
-  const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
+  const recoveryExclusions = [];
+  const recoveryHost = routeRecovery && selectVerifierHost({ workOrder, hosts, recovery: true, exclusions: recoveryExclusions });
+  if ((stranded && !recoveryHost) || (waiting && !recoveryHost && workOrder.verificationRouteRetry.nextRetryAt > nowMs)) {
+    return { workOrder };
+  }
+  const prReady = recoveringLegacy ? boundPrReady : boundPrCandidate;
+  const candidate = legacyCandidate
+    || (workOrder.status === 'completed' && (!offlineExecution || routeRecovery) ? boundPrCandidate(workOrder) : null);
   const readBudgetMs = baseRetryReadBudgetMs();
   // Preflight can use up the sweep budget; don't start or charge a truncated read.
-  if (baseRetry && readBudgetMs < MIN_BASE_RETRY_READ_MS) return { workOrder };
-  const retryReadSignal = baseRetry && roomSweepSignal() ? AbortSignal.timeout(readBudgetMs) : null;
+  if ((baseRetry || (routeRecovery && recoveryHost)) && readBudgetMs < MIN_BASE_RETRY_READ_MS) return { workOrder };
+  const retryReadSignal = (baseRetry || routeRecovery) && roomSweepSignal() ? AbortSignal.timeout(readBudgetMs) : null;
   const issueReader = (repo) => createGitHubIssueReader(repo, {
     signal: roomSweepSignal(retryReadSignal || AbortSignal.timeout(GITHUB_VERIFICATION_READ_MS)),
   });
-  const githubVerification = candidate ? await issueReader(candidate.repo).verifyPremerge(candidate) : null;
+  const githubVerification = candidate && (!routeRecovery || recoveryHost) ? await issueReader(candidate.repo).verifyPremerge(candidate) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution
     ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
   const githubOperationVerification = operationCandidate
@@ -1108,8 +1083,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const deterministicOrder = isDeterministicDeliveryOrder(workOrder);
   const ancestryRepo = boundReviewRepo(workOrder);
   let observedPrNumber, observedHeadSha, observedReviewBase, observedDelegation, observedAncestry;
-  if (!offlineExecution && !deterministicOrder) {
-    const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot, githubVerification });
+  if ((!offlineExecution || routeRecovery) && (!routeRecovery || recoveryHost) && !deterministicOrder) {
+    const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot: routeRecovery ? [] : hostSnapshot, githubVerification });
     observedPrNumber = reviewPrNumber(workOrder, precheck, ancestryRepo);
     observedHeadSha = normalizeFullSha(precheck.headSha);
     observedReviewBase = observedPrNumber === undefined ? false : null;
@@ -1119,7 +1094,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (ancestryRepo && (precheck.passed || (!precheck.inFlight && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy })))) {
       const reader = issueReader(ancestryRepo);
       if (observedPrNumber && observedHeadSha) {
-        if (isUnifiedPremergeOrder(workOrder)) {
+        if (candidate) {
           observedReviewBase = githubVerification?.base || null;
         } else {
           const observation = await reader.readPullRequestBase(observedPrNumber, observedHeadSha, { allowMerged: true });
@@ -1156,12 +1131,19 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (hasPendingVerificationBaseRetry(latest) && !isVerificationBaseRetryDue(latest)) return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified' || isExternallyMergedDelivery(latest)) return { abort: true };
+    if (latest.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE
+      || (routeRecovery && (!canRescheduleVerifier(latest, nowMs, hostRecovery)
+        || latest.verificationStatus !== workOrder.verificationStatus
+        || latest.verificationRouteRetry?.attempts !== workOrder.verificationRouteRetry?.attempts))
+      || (!routeRecovery && (isWaitingForVerifier(latest) || latest.verificationStatus === 'lead_triage_incomplete'))) {
+      return { abort: true };
+    }
     const deterministic = isDeterministicDeliveryOrder(latest);
     if (deterministic && (hasHumanBoundary(latest) || latest.pendingApproval || latest.humanResolvedAt || latest.humanApprovedAt)) {
       return { abort: true };
     }
     const deliveryKey = `${Number(latest.batchAttempt || 1)}:${deliveryAppends(latest.appends).length}`;
-    const currentCandidate = latest.status === 'completed' && !offlineExecution ? boundPrCandidate(latest) : null;
+    const currentCandidate = latest.status === 'completed' && (!offlineExecution || routeRecovery) ? prReady(latest) : null;
     const currentOperation = latest.status === 'completed' && !offlineExecution
       ? boundOperationCandidate(latest, structuredDeliveryEvidence(latest)) : null;
     if (deliveryKey !== observedDeliveryKey || latest.verificationRunId !== workOrder.verificationRunId
@@ -1169,12 +1151,25 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       || ((operationCandidate || currentOperation) && !sameOperationBinding(operationCandidate, currentOperation))) {
       return { abort: true };
     }
-    if (latest.verificationDeliveryKey === deliveryKey) {
+    if (!routeRecovery && latest.verificationDeliveryKey === deliveryKey) {
       if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
     } else if (['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
     const recovering = latest.verificationDeliveryKey === deliveryKey && latest.verificationStatus === 'preparing';
-    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification });
-    if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
+    const deferRoute = (reason, exclusions, patch = {}) => {
+      if (waiting && latest.verificationRouteRetry.nextRetryAt > nowMs) return { abort: true };
+      return { patch: {
+        ...patch, ...verifierRouteRetryPatch(latest, { deliveryKey, reason, exclusions, nowMs, stranded }),
+      }, result: { routeDeferred: true } };
+    };
+    if (waiting && !recoveryHost) return deferRoute('verify-route', recoveryExclusions);
+    if (routeRecovery) {
+      const lineage = await resolveTrustedBudgetLineage(store, latest);
+      if (!lineage.trusted) throw new Error(`Verifier recovery blocked: ${lineage.reasonCode}`);
+    }
+    const precheck = runStage1DeterministicPrecheck(latest, {
+      hostSnapshot: routeRecovery ? [] : hostSnapshot, githubVerification, githubOperationVerification,
+    });
+    if (precheck.inFlight) return routeRecovery ? deferRoute('verification-input-pending', []) : { abort: true, result: { inFlight: true } };
     const latestRepo = boundReviewRepo(latest);
     const latestPrNumber = reviewPrNumber(latest, precheck, latestRepo);
     const sameDelivery = ancestryRepo === latestRepo && observedPrNumber === latestPrNumber
@@ -1190,11 +1185,21 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (scopedPrecheck.reviewBaseDelegated && !reviewBaseDelegated) return { abort: true };
     const lastReviewedBase = findLatestReviewedBase(latest.verificationHistory || []);
     const baseRetry = latest.verificationBaseRetry;
-    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
+    const priorBases = [lastReviewedBase, baseRetry?.previousBase, routeRecovery && latest.verificationPrecheck?.reviewBase].filter(Boolean);
     const targetRetargeted = Boolean(reviewBase && priorBases.some((base) => !samePrTargetRef(base, reviewBase)));
     const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
       && (retryScopeChanged(baseRetry, targetRetargeted) !== false || (baseRetry?.forceFull === true && !priorBases.length));
     const scopeApprovalPatch = scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {};
+    if (routeRecovery && (githubVerification?.retryable
+      || (precheck.passed && currentCandidate && hasPassingGitHubChecks(githubVerification) && !reviewBase?.mergeBaseSha))) {
+      return deferRoute('verification-base-unavailable', [], scopeApprovalPatch);
+    }
+    if (recoveringLegacy && (!precheck.passed || !hasPassingGitHubChecks(githubVerification) || !reviewBase?.mergeBaseSha)) {
+      return waiting ? deferRoute('verification-base-unavailable', []) : {
+        patch: { verificationRouteRecoveryAttemptedAt: now }, result: { routeDeferred: true },
+      };
+    }
+    if (hostRecovery && routeRecovery && !precheck.passed) return { abort: true };
     if (!recovering && latest.verificationStatus === 'pending_verification' && baseRetry
       && (githubVerification?.retryable
         || (precheck.passed && latestPrNumber !== undefined && !reviewBaseDelegated && !reviewBase?.mergeBaseSha))) {
@@ -1241,6 +1246,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verifierSessionId: '', verifierHostId: '', verifierHostName: '',
         verificationStartedAt: now, verificationLeaseUntil: '', verificationDeadlineAt: '',
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
+        verificationRouteRetry: null,
         verificationAlertPending: false, stage1ShortCircuited: false,
         verificationEvidence: evidence, verifiedAt: now, headSha: precheck.headSha,
         verificationHistory: [...(latest.verificationHistory || []), {
@@ -1255,7 +1261,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       };
     }
     const bypassStage1ForEligibleBottleneck = !deterministic && isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy });
-    if (!offlineExecution && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
+    if ((!offlineExecution || routeRecovery) && !precheck.passed && !bypassStage1ForEligibleBottleneck) {
       if (precheck.hostRestartInterrupted) {
         const prevRestart = latest.hostRestartRecovery || {};
         const maxRestarts = Number.isSafeInteger(prevRestart.maxCount) && prevRestart.maxCount > 0
@@ -1277,6 +1283,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
               verificationLeaseUntil: '',
               verificationDeadlineAt: '',
               verificationPrecheck: precheck,
+              ...(waiting ? { verificationRouteRetry: null } : {}),
               verificationHostSnapshot: hostSnapshot,
               stage1ShortCircuited: true,
               verificationAttempts: Number(latest.verificationAttempts || 0),
@@ -1327,6 +1334,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
           verificationLeaseUntil: '',
           verificationDeadlineAt: '',
           verificationPrecheck: precheck,
+          verificationRouteRetry: null,
           verificationHostSnapshot: hostSnapshot,
           stage1ShortCircuited: true,
           verificationAttempts: nextAttempts,
@@ -1354,10 +1362,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     }
     const scopedOrder = { ...latest, verificationPrecheck: scopedPrecheck };
     const exclusions = [];
-    const routeHost = offlineExecution ? null : recovering
+    const routeHost = offlineExecution && !routeRecovery ? null : recovering
       ? selectVerifierHost({ workOrder: scopedOrder, hosts, requiredHostId: latest.verifierHostId || null, exclusions })
-      : selectVerifierHost({ workOrder: scopedOrder, hosts, preferredHostId: smSession.hostId,
+      : selectVerifierHost({ workOrder: scopedOrder, hosts, preferredHostId: smSession.hostId, recovery: routeRecovery,
         inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions), exclusions });
+    if (!routeHost && !offlineExecution && !recovering && precheck.passed && canRetryVerifierRoute(latest)) {
+      return deferRoute('verify-route', exclusions, { verificationPrecheck: scopedPrecheck, ...scopeApprovalPatch });
+    }
+    if (routeRecovery && !routeHost) return stranded ? { abort: true } : deferRoute('verify-route', exclusions);
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : reviewBaseDelegated
       ? `No online readonly verifier host has GitHub read access to ${reviewBaseDelegated.repo}.`
       : '没有在线且具备授权的验收节点。';
@@ -1386,6 +1398,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeadlineAt: recovering && latest.verificationDeadlineAt
           ? latest.verificationDeadlineAt : new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: scopedPrecheck,
+        ...(waiting ? { verificationRouteRetry: null } : {}),
+        ...(stranded ? { verificationRouteRecoveryAttemptedAt: now } : {}),
         ...(reviewBaseDelegated ? { verificationBaseRetry: null } : {}),
         ...scopeApprovalPatch,
         verificationHostSnapshot: hostSnapshot,
@@ -1405,6 +1419,13 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     };
   });
   const claim = offlineExecution || deterministicOrder ? await claimVerification() : await withVerifierRoutingLock(store, claimVerification);
+  if (claim.result?.routeDeferred) {
+    await send({
+      group: sessionGroup(roomId),
+      message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: claim.workOrder }, { sessionId: roomId }),
+    });
+    return { workOrder: claim.workOrder };
+  }
   if (claim.result?.deferredBaseRetry) return { workOrder: claim.workOrder };
   if (claim.result?.exhaustedBaseRetry) {
     const updated = await wakeTriage?.(claim.workOrder);

@@ -812,6 +812,25 @@ test('unreachable triage or closed human decisions cascade across a cold depende
   }
 });
 
+test('monitor waits during verifier retry but records exhausted routes as dead prerequisites', async () => {
+  const past = '2026-12-15T00:00:00Z';
+  const root = lineageOrder('root', { verificationStatus: 'waiting_verifier', createdAt: past, updatedAt: past });
+  const evaluate = (kind) => {
+    const queued = lineageOrder('queued', { status: 'queued_blocked', createdAt: past, dependsOn: [lineageRef('root', kind)] });
+    return evaluateWorkOrderDependencies(queued, { roomOrders: [root, queued], nowMs: lineageDate, monitor: true });
+  };
+  const waiting = await evaluate('verified');
+  assert.equal(waiting.state, 'waiting');
+  assert.deepEqual(waiting.stallEvidence.deadPrerequisites, []);
+
+  root.verificationStatus = 'verification_route_unavailable';
+  for (const kind of ['verified', 'terminal']) {
+    const exhausted = await evaluate(kind);
+    assert.equal(exhausted.state, 'permanently_blocked', kind);
+    assert.deepEqual(exhausted.stallEvidence.deadPrerequisites, ['root'], kind);
+  }
+});
+
 test('a merged PR releases both conflict locks while the former writer is still running', async () => {
   const writer = lineageOrder('writer', { status: 'running', conflictPaths: ['api'], conflictScope: 'rollout' });
   const byPath = lineageOrder('path', { conflictPaths: ['api/src'] });

@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
+const { VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const {
   cancelledFollowupHook, isOrderStoppedOrSuperseded, retireReplacedWake, TERMINAL_FOLLOWUP_STATUSES,
@@ -337,7 +338,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
       }
       if (order.verificationStatus === 'verified') return resolved(order, 'verified');
       if (order.status === 'completed' && !isClosed(order)
-        && !['lead_triage_incomplete', 'needs_human_decision', 'escalated'].includes(order.verificationStatus)) {
+        && ![LEAD_TRIAGE_INCOMPLETE, 'needs_human_decision', 'escalated', VERIFIER_ROUTE_UNAVAILABLE].includes(order.verificationStatus)) {
         if (dep.kind === 'terminal') return resolved(order, 'terminal');
         if ((order.taskType || order.configSnapshot?.taskType) === 'review'
           && order.configSnapshot?.executionMode === 'readonly' && order.verificationStatus === '') {

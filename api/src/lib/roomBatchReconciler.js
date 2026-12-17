@@ -31,6 +31,11 @@ const {
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const { isWaitingForVerifier, isStrandedVerifierRecovery, canRescheduleVerifier,
+  isVerifierRecoveryOwner, VERIFIER_ROUTE_UNAVAILABLE } = require('./verificationRouteRetry');
+
+const isDueVerificationRetry = ({ reasons }) => reasons.includes('verification_base_retry_due')
+  || reasons.includes('verification_route_retry_due');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
@@ -1034,7 +1039,7 @@ function createRoomBatchReconciler({
         return;
       }
       queuePostMerge(wo);
-      const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs)
+      const verificationRetry = !appendOnly && (isVerificationBaseRetryDue(wo, nowMs) || canRescheduleVerifier(wo, nowMs))
         && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master');
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
       const woVersion = String(wo.updatedAt || '');
@@ -1045,7 +1050,12 @@ function createRoomBatchReconciler({
         return;
       }
       try {
-        if (baseRetry) {
+        if (wo.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) {
+          await runFollowupReconcile(wo);
+          failureMap.delete(failureKey);
+          return;
+        }
+        if (verificationRetry) {
           const result = await triggerSuperMasterWorkOrderVerification(store, room.sessionId, wo, { nowMs });
           const next = result?.workOrder;
           if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
@@ -1132,7 +1142,7 @@ function createRoomBatchReconciler({
         const safeError = redact(error?.message || String(error || 'work order reconciliation failed'), 240);
         const prevCount = priorFailure && priorFailure.updatedAt === woVersion ? priorFailure.failures : 0;
         const failures = prevCount + 1;
-        const exhausted = !baseRetry && failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
+        const exhausted = !verificationRetry && failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
         const backoffMs = Math.min(
           WORK_ORDER_RECONCILE_MAX_BACKOFF_MS,
           WORK_ORDER_RECONCILE_BACKOFF_BASE_MS * (2 ** (failures - 1)),
@@ -1366,9 +1376,9 @@ function createRoomBatchReconciler({
       // so overflow P0s never bypass Inconclusive / SLA safety gates via Phase 2 reconcileOrder.
       const allDueIds = new Set(discovery.dueCandidates.map((entry) => entry.order.workOrderId));
       const processedDueIds = new Set();
-      const firstBaseRetry = discovery.dueCandidates.find((entry) => entry.meta.reasons.includes('verification_base_retry_due'));
-      const dueSlice = firstBaseRetry
-        ? [firstBaseRetry, ...discovery.dueCandidates.filter((entry) => entry !== firstBaseRetry).slice(0, maxDuePerTick - 1)]
+      const firstVerificationRetry = discovery.dueCandidates.find((entry) => isDueVerificationRetry(entry.meta));
+      const dueSlice = firstVerificationRetry
+        ? [firstVerificationRetry, ...discovery.dueCandidates.filter((entry) => entry !== firstVerificationRetry).slice(0, maxDuePerTick - 1)]
         : discovery.dueCandidates.slice(0, maxDuePerTick);
       const safeCompensationExecutor = dueCfg.executeSafeCompensation || defaultSafeCompensationExecutor;
 
@@ -1377,7 +1387,7 @@ function createRoomBatchReconciler({
         processedDueIds.add(candidate.workOrderId);
         dueProcessed += 1;
         try {
-          if (meta.reasons.includes('verification_base_retry_due')) {
+          if (isDueVerificationRetry(meta)) {
             await reconcileOrder(room, candidate);
             if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
             continue;
@@ -1638,7 +1648,8 @@ function createRoomBatchReconciler({
           for (const order of orders) {
             checkDeadline();
             if (handoff.remaining <= 0) break;
-            if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
+            if (!allDueIds.has(order.workOrderId) && !isStrandedVerifierRecovery(order, nowMs)
+              && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
               await reconcileMissedHandoff({
                 store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
                 resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup,
@@ -1695,9 +1706,16 @@ function createRoomBatchReconciler({
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {
-            const baseRetry = hasPendingVerificationBaseRetry(order);
-            if (baseRetry && !isVerificationBaseRetryDue(order, nowMs)) continue;
-            if (!baseRetry && (isPausedByInconclusive(order) || isHandledBySlaRecovery(order))) {
+            if (order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) {
+              await reconcileOrder(room, order);
+              checkDeadline();
+              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+              continue;
+            }
+            if ((hasPendingVerificationBaseRetry(order) && !isVerificationBaseRetryDue(order, nowMs))
+              || (isWaitingForVerifier(order) && !canRescheduleVerifier(order, nowMs))) continue;
+            const verificationRetry = isVerificationBaseRetryDue(order, nowMs) || canRescheduleVerifier(order, nowMs);
+            if (!verificationRetry && (isPausedByInconclusive(order) || isHandledBySlaRecovery(order))) {
               if (canRecoverRunningAppend(order)) {
                 await reconcileOrder(room, order, { appendOnly: true });
               } else if (order.mergeState) {
@@ -1815,7 +1833,7 @@ function createRoomBatchReconciler({
                 store, room, nowMs, maxDiscoveryPages: 0, abortSignal, checkDeadline, onError: recordIsolatedError,
                 discoveryDeadlineAtMs: sliceDeadline(ROOM_SWEEP_DISCOVERY_MS),
               });
-              const retries = dueCandidates.filter(({ meta }) => meta.reasons.includes('verification_base_retry_due'));
+              const retries = dueCandidates.filter(({ meta }) => isDueVerificationRetry(meta));
               dueDiscovered += retries.length;
               for (const { order } of retries.slice(0, reservedDueCapacity)) {
                 checkDeadline();
@@ -1945,6 +1963,62 @@ function createRoomBatchReconciler({
   };
 }
 
+const verifierRecoveryCursors = new WeakMap();
+
+async function rescheduleWaitingVerifications(store, nowMs, { deadlineAtMs, trigger }) {
+  // Resume a bounded heartbeat scan where it yielded; the periodic sweep also covers missed edges.
+  const cursor = verifierRecoveryCursors.get(store) || { afterRoom: '', roomId: '', afterOrder: '' };
+  verifierRecoveryCursors.set(store, cursor);
+  return withRoomSweepDeadline(deadlineAtMs, async (abortSignal) => {
+    let remaining = 6;
+    for (;;) {
+      abortSignal?.throwIfAborted();
+      const afterRoom = cursor.afterRoom;
+      const rooms = await store.listSessionsForMember('', true, {
+        sweepAfterId: afterRoom, limit: 32, abortSignal,
+      });
+      for (const room of rooms) {
+        if (room.sessionId <= cursor.afterRoom) continue;
+        if (cursor.roomId !== room.sessionId) {
+          cursor.roomId = room.sessionId;
+          cursor.afterOrder = '';
+        }
+        if ((room.kind === 'room' && !room.archivedAt)
+          || (isVerifierRecoveryOwner(room) && (!room.archivedAt || room.nextSessionId))) {
+          for (;;) {
+            abortSignal?.throwIfAborted();
+            const page = await listWorkOrdersPageIsolated(store, room.sessionId, 20, {
+              sweepAfterId: cursor.afterOrder, abortSignal,
+              onError: ({ roomId, stage }) => console.warn('[verifier-recovery] Ledger read failed.', roomId, stage),
+            });
+            if (page.lastId <= cursor.afterOrder) break;
+            for (const order of page.orders) {
+              if (order.workOrderId <= cursor.afterOrder) continue;
+              cursor.afterOrder = order.workOrderId;
+              if (!canRescheduleVerifier(order, nowMs, true)) continue;
+              abortSignal?.throwIfAborted();
+              try {
+                await trigger(store, room.sessionId, order, { nowMs, hostRecovery: true });
+              } catch {
+                abortSignal?.throwIfAborted();
+                console.warn('[verifier-recovery] Work order could not be rescheduled.', order.workOrderId);
+              }
+              if (--remaining === 0) return;
+            }
+            cursor.afterOrder = page.lastId;
+            if (!page.hasMore) break;
+          }
+        }
+        cursor.afterRoom = room.sessionId;
+      }
+      if (rooms.length < 32 || cursor.afterRoom === afterRoom) {
+        verifierRecoveryCursors.delete(store);
+        return;
+      }
+    }
+  });
+}
+
 module.exports = {
   MAX_LEAD_SUMMARY_FAILOVERS,
   WORK_ORDER_RECONCILE_MAX_FAILURES,
@@ -1954,4 +2028,5 @@ module.exports = {
   resolveLeadSummaryTimeoutMs,
   getLeadSummaryDeadlineMs,
   createRoomBatchReconciler,
+  rescheduleWaitingVerifications,
 };

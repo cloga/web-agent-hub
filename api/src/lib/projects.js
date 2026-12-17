@@ -2,7 +2,7 @@
 
 const { isHostOnline, projectHostTelemetry } = require('./hostCapacity');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, WAITING_VERIFIER, VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { hasSensitiveMemoryContent, sortSuperMasterMemory } = require('./superMasterMemory');
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
@@ -13,7 +13,7 @@ const EDITABLE = new Set(['name', 'slug', 'description', 'primaryRepo', 'additio
 const CONTEXT_BUDGET = 4500;
 const RECENT_MS = 7 * 86400000;
 const ACTIVE = new Set(['running', 'retrying', 'queued', 'dispatching', 'reworking']);
-const VERIFYING = new Set(['pending_verification', 'preparing', 'verifying']);
+const VERIFYING = new Set(['pending_verification', WAITING_VERIFIER, 'preparing', 'verifying']);
 const BLOCKED = new Set(['queued_blocked', 'blocked']);
 const DONE = new Set(['done', 'completed']);
 const CLOSED = new Set(['closed', 'superseded', 'revoked', 'stopped', 'cancelled', 'canceled']);
@@ -226,7 +226,8 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
       || verificationStatus === 'needs_human_decision' || hasHumanBoundary(order) || order.pendingApproval === true);
     const pending = !closed && (VERIFYING.has(verificationStatus) || status === 'pending_verification');
     const completedAt = Date.parse(order.completedAt || order.finishedAt || orderTime(order));
-    const completed = !closed && !waiting && !pending && DONE.has(status) && completedAt <= nowMs && completedAt >= nowMs - RECENT_MS;
+    const completed = !closed && !waiting && !pending && verificationStatus !== VERIFIER_ROUTE_UNAVAILABLE
+      && DONE.has(status) && completedAt <= nowMs && completedAt >= nowMs - RECENT_MS;
     if (!closed && ACTIVE.has(status)) counts.active++;
     if (pending) counts.pendingVerification++;
     if (!closed && BLOCKED.has(status)) counts.queuedBlocked++;

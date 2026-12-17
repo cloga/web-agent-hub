@@ -226,6 +226,8 @@ function summarizeWorkOrder(workOrder) {
     ...(workOrder.dispatchedBySuperMasterSessionId ? { dispatchedBySuperMasterSessionId: workOrder.dispatchedBySuperMasterSessionId } : {}),
     ...(Array.isArray(workOrder.acceptanceCriteria) && workOrder.acceptanceCriteria.length > 0 ? { acceptanceCriteria: workOrder.acceptanceCriteria } : {}),
     ...(workOrder.verificationStatus ? { verificationStatus: workOrder.verificationStatus } : {}),
+    ...(['waiting_verifier', 'verification_route_unavailable'].includes(workOrder.verificationStatus)
+      && workOrder.verificationRouteRetry ? { verificationRouteRetry: workOrder.verificationRouteRetry } : {}),
     ...(Number.isFinite(Number(workOrder.verificationAttempts)) ? { verificationAttempts: Number(workOrder.verificationAttempts) } : {}),
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
     ...(workOrder.verificationFallbackReason ? { verificationFallbackReason: workOrder.verificationFallbackReason } : {}),

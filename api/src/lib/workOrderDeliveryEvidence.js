@@ -2,9 +2,11 @@
 
 const { normalizeRepo } = require('./githubAuth');
 const { parseLiveE2e } = require('./liveE2e');
-const { deliveryAppends } = require('./workOrders');
+const { deliveryAppends, latestDeliveryAppend } = require('./workOrders');
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
+const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][\w.-]*\/[a-z0-9][\w.-]*)\/pull\/([1-9]\d*)(?:\/.*)?$/i;
+const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
 const MAX_JSON_FENCES = 16;
 const MAX_JSON_FENCE_CHARS = 64 * 1024;
@@ -98,6 +100,43 @@ function boundWorkOrderPr(order) {
 
 function sameOperationBinding(candidate, observed) {
   return Boolean(candidate && observed && Object.keys(candidate).every((key) => candidate[key] === observed[key]));
+}
+
+function structuredDeliveryEvidence(order) {
+  const latest = latestDeliveryAppend(order.appends);
+  const evidence = latest ? latest.deliveryEvidence : order.deliveryEvidence;
+  return isObject(evidence) ? evidence : null;
+}
+
+function normalizePrReadyEvidence(order) {
+  const structured = structuredDeliveryEvidence(order);
+  if (!structured) return null;
+  const prNumber = Number(structured.prNumber);
+  const prUrl = String(structured.prUrl || '').trim();
+  const prUrlMatch = PR_URL_RE.exec(prUrl);
+  const repoFromUrl = prUrlMatch?.[1] || '';
+  const riskTierRaw = String(structured.riskTier || order.riskTier || '').trim().toUpperCase();
+  const riskTier = RISK_TIERS.has(riskTierRaw) ? riskTierRaw : '';
+  return {
+    state: String(structured.state || structured.status || '').trim().toLowerCase(),
+    prNumber: Number.isSafeInteger(prNumber) && prNumber > 0 ? prNumber : 0,
+    prNumberFromUrl: prUrlMatch ? Number(prUrlMatch[2]) : 0,
+    prUrl, prUrlValid: Boolean(prUrlMatch), repoFromUrl,
+    boundRepo: normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo),
+    repo: normalizeRepo(structured.repo || repoFromUrl),
+    headSha: sha(String(structured.headSha || structured.commitSha || '').trim()),
+    riskTier,
+    requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
+    ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
+  };
+}
+
+function boundPrReady(order) {
+  const candidate = normalizePrReadyEvidence(order);
+  if (!candidate || candidate.state !== 'pr_ready' || !candidate.boundRepo || candidate.repo !== candidate.boundRepo
+    || normalizeRepo(candidate.repoFromUrl) !== candidate.boundRepo || !candidate.prNumber
+    || candidate.prNumber !== candidate.prNumberFromUrl || !candidate.headSha) return null;
+  return candidate;
 }
 
 function matchesExecutionReceipt(receipt, order, sessionId, turnId) {
@@ -329,6 +368,7 @@ function combineEvidence(candidates, binding) {
 
 module.exports = {
   boundWorkOrderPr,
+  PR_URL_RE, structuredDeliveryEvidence, normalizePrReadyEvidence, boundPrReady,
   extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE,
   dispatchDeliveryContract, boundOperationCandidate, sameOperationBinding,
 };

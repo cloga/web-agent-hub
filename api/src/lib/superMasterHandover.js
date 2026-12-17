@@ -2,9 +2,9 @@
 
 const { randomUUID } = require('node:crypto');
 const { canMemberAccessSession, findMemberById } = require('./auth');
-const { HUMAN_TIER } = require('./humanBoundaryGate');
-const { isActiveWorkOrder, needsHumanDecision } = require('./workOrderInbox');
-const { buildEnvelope, EVENT_TYPES, hostGroup } = require('./protocol');
+const { HUMAN_TIER, isRetiredWorkOrder } = require('./humanBoundaryGate');
+const { isActiveWorkOrder, isInternalWorkOrder, needsHumanDecision } = require('./workOrderInbox');
+const { buildEnvelope, EVENT_TYPES, hostGroup, VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { HOST_ONLINE_TTL_MS, isHostExecutionHealthy } = require('./hostCapacity');
 const { sendToGroup } = require('./webPubSub');
 
@@ -16,7 +16,7 @@ const RECENT_LINE_BYTES = 400;
 const BRIEF_SECTIONS = ['当前主线', '已拍板方案', '已否决方向', '待办与阻塞'];
 const BRIEF_WINDOW_MS = 120_000;
 const BRIEF_RUN_MS = 35_000;
-const ACTIVE_TIERS = ['running', 'verifying', HUMAN_TIER, 'escalated', 'lead_triage_incomplete'];
+const ACTIVE_TIERS = ['running', 'verifying', HUMAN_TIER, 'escalated', 'lead_triage_incomplete', VERIFIER_ROUTE_UNAVAILABLE];
 const QUEUED_TIERS = ['queued_blocked', 'queued'];
 
 function boundHandoverText(value, maxBytes) {
@@ -94,14 +94,22 @@ function orderTier(order) {
   if (needsHumanDecision(order)) return HUMAN_TIER;
   if ([status, verification].includes('escalated')) return 'escalated';
   if ([status, verification, triageState].includes('lead_triage_incomplete')) return 'lead_triage_incomplete';
-  if (status === 'verifying' || ['verifying', 'pending_verification'].includes(verification)) return 'verifying';
+  if (verification === VERIFIER_ROUTE_UNAVAILABLE) return VERIFIER_ROUTE_UNAVAILABLE;
+  if (status === 'verifying' || ['verifying', 'pending_verification', 'waiting_verifier'].includes(verification)) return 'verifying';
   return status || 'queued';
+}
+
+function isHandoverWorkOrder(order) {
+  return isActiveWorkOrder(order) || (order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE
+    && !isInternalWorkOrder(order) && !isRetiredWorkOrder(order)
+    && !order.humanResolvedAt && !order.stoppedAt && !order.cancelledAt && !order.revokedAt
+    && !['stopped', 'canceled', 'cancelled'].includes(order.status));
 }
 
 function formatTieredWorkOrders(orders, budget) {
   const groups = new Map();
   for (const order of orders) {
-    if (!isActiveWorkOrder(order)) continue;
+    if (!isHandoverWorkOrder(order)) continue;
     const tier = orderTier(order);
     if (!groups.has(tier)) groups.set(tier, []);
     groups.get(tier).push(order);
@@ -431,5 +439,5 @@ module.exports = {
   formatUnfinishedHandover, formatTieredWorkOrders, buildPhaseSnapshot, buildSuperMasterRolloverSummary,
   buildSuperMasterHandoverContext, phaseLookupHint, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases,
   resolvePreviousPhase, normalizeBrief, selectPhaseHandover,
-  deliveryPatch, pendingBrief, dispatchHandoverBrief, recordBriefEvent,
+  deliveryPatch, pendingBrief, dispatchHandoverBrief, recordBriefEvent, isHandoverWorkOrder,
 };

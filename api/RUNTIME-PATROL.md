@@ -29,3 +29,37 @@ saved templates report `pending_host_installation`, not a fictitious running
 job. This backend foundation neither installs host jobs nor sends messages.
 Existing host `scheduledTasks` heartbeat telemetry remains the execution ledger.
 L1/L2 repairs must remain bounded and evidenced; L3 decisions stay with humans.
+
+## Independent verifier recovery (2026-12-17)
+
+An eligible completed delivery with no verifier route is `waiting_verifier`,
+not a human decision or a lead-triage round. The due sweep rechecks after
+2, 5, 10 and 15 minutes; five failures or 35 minutes without a usable route
+end the automatic retry in `verification_route_unavailable`. The receipt
+contains only bounded host IDs and reason codes. Healthy Copilot heartbeats
+can expedite review across paged room and work-order ledgers; scans that run
+out of budget resume on a later heartbeat. The due sweep covers missed edges.
+Patrol reconciles a stuck wait only once its retry deadline has passed.
+Exhausted verification and merge follow-ups are handed back without
+authorizing downstream work, and WatchBatches account for them as unresolved
+rather than reporting verification or merge success.
+Projects count verifier waits as pending verification and exclude both waits
+and exhaustion from recent completions. An exhausted route alone cannot
+satisfy a terminal or verified dependency; patrol records it as a dead
+prerequisite after the normal quiet period if no live replacement or valid
+delivery evidence exists.
+
+Old `lead_triage_incomplete` rows qualify for recovery only with matching
+transient triage provenance (including bound unresolved child results), zero
+review rounds, valid `pr_ready` evidence and no superseding or in-progress
+recovery. The Hub checks replacement links across the owner's Super Master
+sessions, including rolled-over phases, and rereads the open PR, CI and review
+base before dispatch. These rows do not wake lead triage. The original order
+and all review, pivot and approval budgets are preserved.
+
+The [Kubernetes controller pattern](https://kubernetes.io/docs/concepts/architecture/controller/)
+motivates sharing one deterministic reconciliation path across events and
+patrol. [Azure Table conditional updates](https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2)
+motivate reusing the work order's ETag and preparation lease instead of
+adding a queue or relying on a process-local lock. Recheck these guarantees
+if the work-order store or verifier dispatch lease changes.

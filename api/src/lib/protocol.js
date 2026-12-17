@@ -6,6 +6,8 @@ const EXECUTION_MODES = Object.freeze(['autopilot', 'hitl', 'readonly', 'no_tool
 const DEFAULT_EXECUTION_MODE = 'autopilot';
 const ROUTED_FOLLOWUP_ROLE = 'super_master_routed_followup';
 const PROJECT_COORDINATOR_ROLE = 'project_coordinator';
+const WAITING_VERIFIER = 'waiting_verifier';
+const VERIFIER_ROUTE_UNAVAILABLE = 'verification_route_unavailable';
 
 function resolveDefaultExecutionMode(env = process.env) {
   const raw = String((env && env.HUB_DEFAULT_EXECUTION_MODE) || '').trim().toLowerCase();
@@ -115,6 +117,8 @@ module.exports = {
   DEFAULT_EXECUTION_MODE,
   ROUTED_FOLLOWUP_ROLE,
   PROJECT_COORDINATOR_ROLE,
+  WAITING_VERIFIER,
+  VERIFIER_ROUTE_UNAVAILABLE,
   resolveDefaultExecutionMode,
   EVENT_TYPES,
   ROLES,
