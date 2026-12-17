@@ -52,7 +52,7 @@ const {
   delegatedReviewBase,
   evaluatePremergeFindings,
   checkLiveReviewBase,
-  samePrScope,
+  samePrTargetRef,
   sameReviewBase,
   retryPrReviewPatch,
   startIsolatedVerification,
@@ -1246,7 +1246,7 @@ function createSuperMasterVerificationHandlers({
         const currentBase = latest.verificationPrecheck.reviewBase;
         const observation = liveBase?.status === 'confirmed'
           && (!sameReviewBase(previousBase, currentBase) || existing.verificationPrecheck.headSha !== latest.verificationPrecheck.headSha)
-          ? { status: 'changed', scopeChanged: Boolean(currentBase && !samePrScope(previousBase, currentBase)) }
+          ? { status: 'changed', targetRetargeted: Boolean(currentBase && !samePrTargetRef(previousBase, currentBase)) }
           : liveBase || { status: 'unavailable' };
         if (observation.status !== 'confirmed') {
           return { patch: retryPrReviewPatch(latest, observation), result: { retryPrReview: true, liveBase: observation.status } };
