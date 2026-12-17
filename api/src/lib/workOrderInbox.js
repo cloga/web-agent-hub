@@ -45,7 +45,7 @@ function hasLiveWork(order) {
   if (order.humanResolvedAt || settled) return false;
   return Object.values(order.nodes || {}).some(active) || (order.targets || []).some(active)
     || order.verificationReworkPending === true
-    || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
+    || ['pending_verification', 'waiting_verifier', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
 }
 

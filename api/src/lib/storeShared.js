@@ -893,6 +893,8 @@ function buildWorkOrderListSummary(record) {
     ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
+    ...(['waiting_verifier', 'verification_route_unavailable'].includes(record.verificationStatus)
+      && record.verificationRouteRetry ? { verificationRouteRetry: record.verificationRouteRetry } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
     ...(record.verificationFallbackReason ? { verificationFallbackReason: record.verificationFallbackReason } : {}),
     ...(record.verificationAttempts !== undefined ? { verificationAttempts: record.verificationAttempts } : {}),

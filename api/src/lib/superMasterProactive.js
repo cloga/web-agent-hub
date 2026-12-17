@@ -252,7 +252,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       continue;
     }
     const verification = order.verificationAutoRestartPending === true
-      || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
+      || ['pending_verification', 'waiting_verifier', 'preparing', 'verifying'].includes(order.verificationStatus);
     if (verification) {
       const progress = verificationProgressAt(order, scope.verifierProgress.get(`${session.sessionId}/${order.workOrderId}`));
       if (order.verificationAutoRestartPending === true || (progress && nowMs - progress > 30 * 60000)) {
@@ -264,7 +264,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
               && !order.humanResolvedAt && order.escalationTier !== 'needs_human_decision'
               && !['running', 'queued', 'retrying'].includes(order.status)
               && (order.verificationAutoRestartPending === true
-                || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)),
+                || ['pending_verification', 'waiting_verifier', 'preparing', 'verifying'].includes(order.verificationStatus)),
             ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'verification_reconcile' },
           });
       }

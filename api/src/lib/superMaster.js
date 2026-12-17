@@ -881,7 +881,7 @@ function directoryWorkOrderPriority({ status, verificationStatus, needsHumanDeci
   const is = (...states) => states.includes(status) || states.includes(verificationStatus);
   if (needsHumanDecision) return 0;
   if (is('verifying', 'preparing')) return 1;
-  if (is('pending_verification')) return 2;
+  if (is('pending_verification') || is('waiting_verifier')) return 2;
   if (status === 'running') return 3;
   if (status === 'queued_blocked') return 4;
   return 5;

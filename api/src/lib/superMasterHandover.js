@@ -94,7 +94,7 @@ function orderTier(order) {
   if (needsHumanDecision(order)) return HUMAN_TIER;
   if ([status, verification].includes('escalated')) return 'escalated';
   if ([status, verification, triageState].includes('lead_triage_incomplete')) return 'lead_triage_incomplete';
-  if (status === 'verifying' || ['verifying', 'pending_verification'].includes(verification)) return 'verifying';
+  if (status === 'verifying' || ['verifying', 'pending_verification', 'waiting_verifier'].includes(verification)) return 'verifying';
   return status || 'queued';
 }
 
