@@ -45,7 +45,8 @@ import {
   toolPolicyPrompt,
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
-import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { buildCopilotClientOptions, loadCopilotSdk, sdkBuildIdentity } from './sdkLoader.mjs';
+import { classifyComputeFailure, computeConflict, createComputeCatalog } from './computeCatalog.mjs';
 import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import {
@@ -1237,6 +1238,7 @@ export function createCopilotRunner({
   autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
   spawnImpl = spawn,
   sdkLoader = null,
+  computeProfiles = [],
   logger = console,
 } = {}) {
   const autopilotMaxContinuesExplicit = autopilotMaxContinues !== undefined
@@ -1361,6 +1363,68 @@ export function createCopilotRunner({
       }
     }
     return headlessGitEnvironment(env);
+  };
+
+  const computeEnvironment = (ctx = {}) => Object.fromEntries(
+    Object.entries({ ...taskEnvironment(ctx), ...(configDir ? { COPILOT_HOME: configDir } : {}) }).filter(([key]) =>
+      !/^(?:COPILOT_GITHUB_TOKEN|COPILOT_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/i.test(key)),
+  );
+  const computeCatalog = createComputeCatalog({
+    profiles: computeProfiles,
+    logger,
+    withClient: async (run) => {
+      const mod = await (sdkLoader ? sdkLoader({ copilotBin }) : loadCopilotSdk({ logger, copilotBin }));
+      const client = new mod.CopilotClient(buildCopilotClientOptions(mod, {
+        copilotBin, cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps: true, configDir }), env: computeEnvironment(),
+      }));
+      const signal = AbortSignal.timeout(30_000);
+      try {
+        await withAbortSignal(async () => {
+          await client.start();
+          signal.throwIfAborted();
+          await run(client, sdkBuildIdentity(mod), signal);
+        }, signal);
+      } finally {
+        await stopClientSafely(client, true);
+      }
+    },
+  });
+  const computeBindings = new Map();
+  const computeBindingFile = (name) => path.join(`${sessionMapPath}.compute`, createHash('sha256').update(name).digest('hex'));
+  const computeBindingName = (sessionId, key) => JSON.stringify([sessionId, key]);
+  const readComputeBinding = (name) => {
+    if (!sessionMapPath) return computeBindings.get(name);
+    try {
+      return fs.readFileSync(computeBindingFile(name), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
+  const writeComputeBinding = (name, value) => {
+    if (!sessionMapPath) {
+      computeBindings.set(name, value);
+      return;
+    }
+    const file = computeBindingFile(name);
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      fs.writeFileSync(tmp, value, 'utf8');
+      fs.renameSync(tmp, file);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  };
+  const computeSessionOwner = (sid) => sid && readComputeBinding(`sdk:${sid}`);
+  const persistComputeSession = (hubId, sid, route) => {
+    const binding = computeBindingName(hubId, route.key);
+    const owner = computeSessionOwner(sid);
+    if (owner && owner !== binding) {
+      throw computeConflict('sdk_session_account', 'account', 'The SDK returned a session bound to another compute credential.');
+    }
+    if (!owner) writeComputeBinding(`sdk:${sid}`, binding);
+    if (readComputeBinding(binding) !== sid) writeComputeBinding(binding, sid);
   };
 
   async function runViaAcp({
@@ -1973,6 +2037,7 @@ export function createCopilotRunner({
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
+    const compute = ctx.computeRoute;
     const isolatedReport = ctx.watchBatchReport === true && ctx.executionMode === 'no_tools';
     const scoped = isAsk || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
     const persistentScope = scoped && !isAsk;
@@ -1990,7 +2055,7 @@ export function createCopilotRunner({
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
       const authFailure = isCopilotAuthError(sdkErr.message);
-      if (authFailure) quota.invalidateAuth(false);
+      if (!compute && authFailure) quota.invalidateAuth(false);
       sdkErr.zeroSideEffect ??= !authFailure;
       throw sdkErr;
     }
@@ -2007,12 +2072,15 @@ export function createCopilotRunner({
     const mcpConfigDir = path.resolve(configDir || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'));
     const mcpScope = scoped ? resolveAskMcpScope(ctx, mcpConfigDir, disabledMcpServers) : null;
     const scopedBuiltinGitHub = mcpScope?.isBuiltin && mcpScope.name === BUILTIN_GITHUB_MCP;
+    if (compute && scopedBuiltinGitHub) {
+      throw computeConflict('builtin_github_mcp', 'account', 'Scoped Copilot compute cannot share its credential with built-in GitHub MCP.');
+    }
     if (scoped && mcpScope?.isBuiltin && disableBuiltinMcps) {
       throw new Error(`Required built-in MCP "${mcpScope.name}" is disabled by host policy.`);
     }
-    const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
+    const effectiveDisableBuiltinMcps = Boolean(compute) || disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
     const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
-    const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
+    const env = compute ? computeEnvironment(ctx) : (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
       ? taskEnvironment(ctx)
       : undefined;
     const createClient = () => {
@@ -2021,7 +2089,7 @@ export function createCopilotRunner({
       }));
       if (persistentScope) {
         const scopeIdentity = createHash('sha256')
-          .update(JSON.stringify([mcpScope.key, mcpConfigDir, ctx.member?.memberId, ctx.member?.workspaceKey, ctx.githubConfigDir, ctx.azureConfigDir]))
+          .update(JSON.stringify([mcpScope.key, mcpConfigDir, ctx.member?.memberId, ctx.member?.workspaceKey, ctx.githubConfigDir, ctx.azureConfigDir, compute?.key]))
           .digest('hex');
         const configDirectory = path.join(path.dirname(sessionStateRoot), 'hub-scoped-sessions', scopeIdentity);
         fs.mkdirSync(configDirectory, { recursive: true });
@@ -2032,7 +2100,7 @@ export function createCopilotRunner({
     const envHash = env
       ? createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex')
       : 'default';
-    const safeModel = normalizeModelId(ctx.model || defaultModel);
+    const safeModel = compute?.model ?? normalizeModelId(ctx.model || defaultModel);
     const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
     const nativeModeManaged = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;
@@ -2041,7 +2109,7 @@ export function createCopilotRunner({
     const localEditPolicy = String(ctx.localEditPolicy || '').trim().toLowerCase();
     const restrictedLocalEdit = isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
     const rawReasoningEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+    const reasoningEffort = compute ? compute.reasoningEffort : ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
       ? rawReasoningEffort
       : (isAsk ? 'low' : '');
     const isNoTools = execMode === 'no_tools';
@@ -2077,7 +2145,7 @@ export function createCopilotRunner({
       || (readonlySuperMaster && !effectiveDisableBuiltinMcps && !githubDisabledInSettings);
     const sessionDisabledMcps = scoped ? mcpScope.disabledMcpServers : [...new Set([
       ...disabledMcpServers,
-      ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
+      ...(compute || (readonlySuperMaster && effectiveDisableBuiltinMcps) ? BUILTIN_MCP_NAMES
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
     const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
@@ -2091,22 +2159,26 @@ export function createCopilotRunner({
     ].filter(Boolean).join('\n\n');
     const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
     const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
-    const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+    const existingSid = isAsk || isolatedReport ? '' : compute
+      ? readComputeBinding(computeBindingName(ctx.sessionId, compute.key))
+      : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
-    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
+    const hasPostToolHooks = Boolean(compute || runawayGuard || interactiveWrap || superMasterMain);
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
       ctx.githubConfigDir, ctx.azureConfigDir, envHash,
+      compute?.profile, compute?.generation, compute?.key,
     ]) : '';
     const turnPoolKey = !isAsk ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, scoped ? mcpScope.key : '', persistentScope,
       ctx.workspaceDir || '', ctx.member?.memberId || '', ctx.member?.workspaceKey || '', ctx.member?.role || '',
       ctx.githubConfigDir || '', ctx.azureConfigDir || '', envHash,
+      compute?.profile, compute?.generation, compute?.key,
     ]) : '';
     const supportsAutopilotExecutionConfig = Boolean(
       mod?.RuntimeConnection?.forSpawnedStdio || mod?.default?.RuntimeConnection?.forSpawnedStdio,
@@ -2118,6 +2190,7 @@ export function createCopilotRunner({
     const warmSessionEligible = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
+      ...(compute ? { model: safeModel, reasoningEffort } : {}),
       execMode: isNoTools ? 'no_tools' : readonly ? 'readonly' : superMasterMain ? 'super_master' : policyExecMode,
       localEditPolicy,
       readonly,
@@ -2155,8 +2228,8 @@ export function createCopilotRunner({
     let sessionReused = Boolean(turnLease?.sessionReused && turnLease.warmSession);
     const lifecycleTimeoutMs = Math.min(Math.max(15000, turnTimeoutMs || 60000), 60000);
     const effectiveStartTimeoutMs = safeStartupTimeoutMs || lifecycleTimeoutMs;
-    const initialRawEffort = String(ctx.reasoningEffort || '').trim().toLowerCase();
-    const initialEffort = ['low', 'medium', 'high', 'xhigh'].includes(initialRawEffort)
+    const initialRawEffort = compute ? compute.reasoningEffort : String(ctx.reasoningEffort || '').trim().toLowerCase();
+    const initialEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(initialRawEffort)
       ? initialRawEffort
       : (isAsk ? 'low' : 'auto');
     const telemetry = createTurnTelemetryTracker(Date.now(), {
@@ -2173,6 +2246,11 @@ export function createCopilotRunner({
     let reconnect = false;
     let enteredSendAndWait = false;
     let turnAuthFailed = false;
+    let observingComputeAttempt = false;
+    let computeAttemptUsed = false;
+    let computeFailure = null;
+    let sdkWaitFulfilled = false;
+    let sdkAttemptEnded = false;
     let clientStartMs = 0;
     let sessionOpenMs = 0;
     const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
@@ -2224,7 +2302,8 @@ export function createCopilotRunner({
             });
             const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
             const authFailure = isCopilotAuthError(startErr && startErr.message ? startErr.message : rawDetail);
-            const canRetry = !abortedNow && !authFailure && attempt + 1 < maxStartAttempts;
+            const canRetry = !abortedNow && !authFailure && !(compute && classifyComputeFailure(startErr))
+              && attempt + 1 < maxStartAttempts;
             if (canRetry) {
               if (isAsk && !lease) {
                 await destroyScopedClient(handle, true);
@@ -2286,6 +2365,7 @@ export function createCopilotRunner({
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
       const wrapAtToolBoundary = (req = {}, failed = false) => {
+        computeAttemptUsed = true;
         const { toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
         if (toolCallId && outcome.outcomeHash) {
@@ -2301,10 +2381,13 @@ export function createCopilotRunner({
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
           ctx.signal?.throwIfAborted();
+          computeAttemptUsed = true;
           ctx.onToolInvocation?.();
           return spec.execute(args);
         }])),
         onUserInputRequest: hasUserInputHandler ? async (request) => {
+          ctx.signal?.throwIfAborted();
+          computeAttemptUsed = true;
           awaitingQuestionCount += 1;
           ctx.onToolInvocation?.();
           activity.touch();
@@ -2320,6 +2403,7 @@ export function createCopilotRunner({
           if (ctx.signal?.aborted) {
             return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
           }
+          computeAttemptUsed = true;
           ctx.onToolInvocation?.();
           activity.touch();
           const rawToolName = String(toolName || '').trim();
@@ -2393,6 +2477,7 @@ export function createCopilotRunner({
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
+          computeAttemptUsed = true;
           activity.touch();
           const reqToolName = String((req && req.toolName) || '').trim();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
@@ -2500,7 +2585,7 @@ export function createCopilotRunner({
                 } catch (switchErr) {
                   const switchMsg = switchErr?.message || String(switchErr || '');
                   if (isCopilotAuthError(switchMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(switchMsg))) throw switchErr;
-                  if (reasoningEffort && isReasoningEffortUnsupportedError(switchErr)) {
+                  if (!compute && reasoningEffort && isReasoningEffortUnsupportedError(switchErr)) {
                     usedEffortFallback = true;
                     telemetry.recordEffortFallback();
                     logger.warn(`[copilot-worker] Warm session setModel(${safeModel}) rejected reasoningEffort=${reasoningEffort}, retrying without reasoningEffort:`, switchMsg);
@@ -2532,7 +2617,7 @@ export function createCopilotRunner({
                 } catch (effortErr) {
                   const effortMsg = effortErr?.message || String(effortErr || '');
                   if (isCopilotAuthError(effortMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(effortMsg))) throw effortErr;
-                  if (isReasoningEffortUnsupportedError(effortErr)) {
+                  if (!compute && isReasoningEffortUnsupportedError(effortErr)) {
                     usedEffortFallback = true;
                     telemetry.recordEffortFallback();
                     logger.warn(`[copilot-worker] Warm session effort switch (${reasoningEffort}) rejected; continuing with current effort:`, effortMsg);
@@ -2590,6 +2675,7 @@ export function createCopilotRunner({
           },
         }));
         const sessionOpts = {
+          ...(compute ? { github: { token: compute.token }, policy: { allowedModels: [safeModel] } } : {}),
           ...(!isAsk ? { streaming: true } : {}),
           ...(nativeContextEligible ? {
             infiniteSessions: { enabled: true, backgroundCompactionThreshold: nativeCompactionRatio },
@@ -2682,6 +2768,7 @@ export function createCopilotRunner({
             } catch (err) {
               const errMsg = err && err.message ? err.message : String(err || '');
               if (abortSignal?.aborted || isCopilotAuthError(errMsg)
+                || (compute && classifyComputeFailure(err))
                 || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(errMsg))) {
                 throw err;
               }
@@ -2697,7 +2784,15 @@ export function createCopilotRunner({
                 currentOpts = nextOpts;
                 continue;
               }
-              if (currentOpts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
+              if (compute && /\b(?:reasoning(?:Effort)?|effort)\b/i.test(errMsg)) {
+                throw computeConflict('runtime_rejected_reasoning', 'reasoningEffort',
+                  'The runtime rejected the requested Copilot reasoning effort; it was not dropped.');
+              }
+              if (compute && (err?.data?.errorType === 'policy' || /\bmodel\b/i.test(errMsg))) {
+                throw computeConflict('runtime_rejected_model', 'model',
+                  'The runtime rejected the selected Copilot model; it was not substituted.');
+              }
+              if (!compute && currentOpts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
                 usedEffortFallback = true;
                 telemetry.recordEffortFallback();
                 logger.warn(`[copilot-worker] SDK ${label} rejected reasoningEffort=${currentOpts.reasoningEffort}, retrying without reasoningEffort:`, errMsg);
@@ -2730,6 +2825,7 @@ export function createCopilotRunner({
           } catch (resumeErr) {
             const resumeMsg = resumeErr && resumeErr.message ? resumeErr.message : String(resumeErr || '');
             if (ctx.signal?.aborted || isCopilotAuthError(resumeMsg) || nativeContextSessionId
+              || (compute && (resumeErr.computeConflict || classifyComputeFailure(resumeErr)))
               || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(resumeMsg))) {
               throw resumeErr;
             }
@@ -2918,7 +3014,13 @@ export function createCopilotRunner({
           }
         }
       }
-      if (!isAsk && !isolatedReport && session && session.sessionId) {
+      if (compute) {
+        if (!session?.sessionId) throw computeConflict('sdk_session_account', 'account', 'The SDK did not return a scoped session ID.');
+        if (!isAsk && !isolatedReport) persistComputeSession(ctx.sessionId, String(session.sessionId), compute);
+        else if (computeSessionOwner(session.sessionId)) {
+          throw computeConflict('sdk_session_account', 'account', 'The SDK returned an already bound compute session.');
+        }
+      } else if (!isAsk && !isolatedReport && session?.sessionId) {
         persistSessionId(ctx.sessionId, String(session.sessionId));
       }
 
@@ -3022,8 +3124,16 @@ export function createCopilotRunner({
       let assistantUsage = null;
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
-      let confirmAskAbort;
-      const askAborted = askLifecycle ? new Promise((resolve) => { confirmAskAbort = resolve; }) : null;
+      let askOutcome;
+      let observeAskTerminal = Boolean(askLifecycle);
+      let confirmAskTerminal;
+      const askTerminal = askLifecycle ? new Promise((resolve) => { confirmAskTerminal = resolve; }) : null;
+      const recordAskTerminal = (outcome) => {
+        if (!observeAskTerminal || askOutcome) return;
+        askOutcome = outcome;
+        askLifecycle.terminal(outcome);
+        confirmAskTerminal();
+      };
       const trackedCtx = {
         ...ctx,
         onDelta: (chunk) => {
@@ -3040,6 +3150,10 @@ export function createCopilotRunner({
             if (usage && evType === 'session.usage_info') contextUsage = usage;
             else if (usage) assistantUsage = usage;
           }
+          if (compute && enteredSendAndWait && !ev?.checkpoint) {
+            if (!ev?.agentId && evType === 'session.error') computeFailure ||= classifyComputeFailure(evData);
+            if (/^(?:assistant\.(?:message|reasoning)|tool\.execution_|mcp\.)/.test(evType)) computeAttemptUsed = true;
+          }
           if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
             if (evType === 'assistant.turn_start') {
@@ -3050,9 +3164,9 @@ export function createCopilotRunner({
               askTurnStarted = true;
               askLifecycle.started?.();
             }
-            if (askTurnStarted && evType === 'session.idle' && evData.aborted === true) {
-              askLifecycle.terminal('cancelled');
-              confirmAskAbort();
+            if (askTurnStarted && evType === 'session.idle') {
+              if (evData.aborted === true) recordAskTerminal('cancelled');
+              else if (state.errors.length) recordAskTerminal('failed');
             }
             if (evType === 'session.compaction_start') pendingCompactions.set(evData.compactionAttemptId || '', ev);
             if (evType === 'session.compaction_complete') {
@@ -3080,6 +3194,7 @@ export function createCopilotRunner({
           processCopilotJsonlEvent(ev, state, trackedCtx);
         })
         : null;
+      observingComputeAttempt = typeof unsub === 'function';
 
       let rejectWait = null;
       const guardPromise = new Promise((_, reject) => {
@@ -3103,11 +3218,15 @@ export function createCopilotRunner({
         onTimeout: triggerAbort,
         // Immediate may fall through to a new SDK turn; interactive wrapping stays in tool hooks.
         onSoftWrapUp: interactiveWrap || nativeAutopilotActive
-          ? undefined : (prompt) => session.send({ prompt, mode: 'immediate' }),
+          ? undefined : (prompt) => {
+            computeAttemptUsed = true;
+            return session.send({ prompt, mode: 'immediate' });
+          },
       });
 
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
+      let sdkWaitSettled = false;
       try {
         if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
@@ -3124,6 +3243,9 @@ export function createCopilotRunner({
         }
         if (nativeContextEligible) ctx.assertNativeContextBinding(session.sessionId);
         if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
+        if (compute && !computeCatalog.isCurrent(compute, ctx)) {
+          throw computeConflict('catalog_changed', 'account', 'Copilot account or catalog changed before dispatch; retry the turn.');
+        }
         ctx.onRuntimeTurnStart?.({
           externalSessionId: effectiveSdkSid,
           hasToolAdmissionGate: ctx.restartReplayEligible === true && softWrapUpMs === 0,
@@ -3141,17 +3263,23 @@ export function createCopilotRunner({
             // The supported SDK chunks long timers; Infinity leaves the activity lease in charge.
             leaseBudgets.maxTurnTimeoutMs || Infinity,
           ),
-        );
+        ).then(() => {
+          sdkWaitSettled = true;
+          sdkWaitFulfilled = true;
+          recordAskTerminal(state.errors.length ? 'failed' : 'completed');
+        }, (error) => {
+          sdkWaitSettled = true;
+          throw error;
+        });
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
         stopLease();
         interactiveWrap?.stop();
-        askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
-        const eventsModel = !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
+        const eventsModel = !compute && !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
           ? readCopilotSessionModel(effectiveSdkSid, { sessionStateRoot })
           : '';
         const observedModel = (state.observedModel && state.observedModel !== 'auto')
@@ -3173,9 +3301,10 @@ export function createCopilotRunner({
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
-        if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
+        sdkAttemptEnded = !aborted && sdkWaitSettled;
+        if (!enteredSendAndWait && (error?.failurePhase === 'native_context' || error?.computeConflict)) throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
-        turnAuthFailed = isCopilotAuthError(err.message);
+        turnAuthFailed = !compute && isCopilotAuthError(err.message);
         if (turnAuthFailed) quota.invalidateAuth(false);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
@@ -3191,15 +3320,16 @@ export function createCopilotRunner({
       } finally {
         if (enteredSendAndWait) {
           interactiveWrap?.stop();
-          if (!turnAuthFailed) quota.afterTurn();
+          if (!compute && !turnAuthFailed) quota.afterTurn();
         }
         stopLease();
-        if (askAborted && askTurnStarted && aborted) {
+        if (askTerminal && askTurnStarted && aborted && !askOutcome) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
-          await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
+          await withAbortSignal(() => askTerminal, AbortSignal.timeout(1200)).catch((error) => {
             if (error.name !== 'TimeoutError') throw error;
           });
         }
+        observeAskTerminal = false;
         activeSuperMasterAutopilot.delete(session);
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
@@ -3209,11 +3339,30 @@ export function createCopilotRunner({
       }
     } catch (error) {
       const disconnectedMsg = error?.message || '';
-      reconnect = isAsk
+      if (compute) {
+        const terminal = classifyComputeFailure(error);
+        const mcpFailure = error?.authRequired?.kind && error.authRequired.kind !== 'copilot';
+        computeFailure = mcpFailure ? null : terminal || computeFailure;
+        if (computeFailure && error && typeof error === 'object') {
+          computeCatalog.failure(compute, computeFailure);
+          error.computeFailure = computeFailure.status;
+          error.computeCanFailOver = !computeAttemptUsed && !error.partialText && !ctx.signal?.aborted
+            && !error.authRequired?.kind && !ctx.nativeContextSessionId && !error.timedOut
+            && (!enteredSendAndWait || (observingComputeAttempt && sdkAttemptEnded && (Boolean(terminal) || sdkWaitFulfilled)));
+          error.message = {
+            401: 'Copilot rejected the selected compute credential (401).',
+            402: 'The selected Copilot account cannot fund this request (402).',
+            429: 'The selected Copilot account is rate limited (429).',
+          }[computeFailure.status];
+        } else if (typeof error?.message === 'string') {
+          error.message = sanitizeRelayText(error.message.replaceAll(compute.token, '[redacted]'), 400);
+        }
+      }
+      reconnect = !computeFailure && (isAsk
         ? Boolean(retryDisconnected && lease?.reused && !askSession && !askSignal?.aborted
           && SDK_DISCONNECT_RE.test(disconnectedMsg))
         : Boolean(retryDisconnected && turnLease?.clientReused && !enteredSendAndWait && !ctx.signal?.aborted
-          && (SDK_DISCONNECT_RE.test(disconnectedMsg) || /Copilot SDK client ping timed out/i.test(disconnectedMsg)));
+          && (SDK_DISCONNECT_RE.test(disconnectedMsg) || /Copilot SDK client ping timed out/i.test(disconnectedMsg))));
       if (!reconnect) {
         if (error && typeof error === 'object') {
           if (!error.telemetry) {
@@ -3221,14 +3370,15 @@ export function createCopilotRunner({
           }
           const snap = error.telemetry;
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
-          const authFailure = isCopilotAuthError(error.message || '');
+          const authFailure = compute ? computeFailure?.status === 401 : isCopilotAuthError(error.message || '');
           if (authFailure) {
-            if (!turnAuthFailed) quota.invalidateAuth(false);
+            if (!compute && !turnAuthFailed) quota.invalidateAuth(false);
             healthy = false;
             error.authRequired = { kind: 'copilot' };
           }
           const abortedNow = Boolean(ctx.signal?.aborted || askSignal?.aborted);
           const isPreStartZeroSideEffect = !enteredSendAndWait
+            && !computeAttemptUsed
             && (!snap || Number(snap.toolCalls || 0) === 0)
             && !hasPartial
             && !abortedNow
@@ -3305,6 +3455,7 @@ export function createCopilotRunner({
 
   const detachWarmForMcp = async (opts) => {
     const sid = opts?.externalSessionId || (opts?.sessionId ? sessionMap.get(opts.sessionId) : '');
+    if (computeSessionOwner(sid)) throw computeConflict('external_session', 'account', 'MCP management cannot resume a scoped compute session.');
     if (sid) await turnPool.detachSession(sid).catch(() => {});
   };
 
@@ -3316,6 +3467,9 @@ export function createCopilotRunner({
       quota.start();
     },
     getCopilotQuota: quota.getSnapshot,
+    computeRoutingCapable: engine === 'sdk' && computeProfiles.length > 0,
+    startComputeCatalog: computeCatalog.start,
+    getComputeCatalog: computeCatalog.snapshot,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },
@@ -3366,16 +3520,17 @@ export function createCopilotRunner({
     },
     async invalidateAuthCache() {
       quota.invalidateAuth();
+      computeCatalog.authChanged();
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),
         turnPool.invalidateIdle().catch(() => {}),
       ]);
     },
     drainIdle() {
-      return Promise.all([quota.stop(), turnPool.drainIdle(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), computeCatalog.stop(), turnPool.drainIdle(), mcpController.disposeAll()]);
     },
     stop() {
-      return Promise.all([quota.stop(), askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), computeCatalog.stop(), askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
@@ -3435,33 +3590,104 @@ export function createCopilotRunner({
         }
       };
       const needsNativeResume = nativeEligible && Boolean(effectiveCtx.nativeContextSessionId);
+      const runSdkWithNativeContext = async (sdkCtx) => {
+        try {
+          const { nativeContextCheckpointRequired, ...result } = await runViaSdk(sdkCtx);
+          if (nativeEligible && result.nativeContext) {
+            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
+          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
+          return attachModel(result);
+        } catch (error) {
+          if (sdkCtx.signal?.aborted || error?.computeConflict || error?.computeFailure) throw error;
+          const message = error?.message || String(error || '');
+          const transientPreStart = error?.failurePhase === 'pre_start' && error.zeroSideEffect === true
+            && (SDK_DISCONNECT_RE.test(message) || message.startsWith('Copilot SDK 恢复会话超时'));
+          if (needsNativeResume && !transientPreStart) {
+            writeNativeBinding(bindingKey, '!checkpoint');
+            if (error?.zeroSideEffect === true && error.failurePhase !== 'mid_turn') {
+              throw nativeFailure(formatCopilotError(message, copilotBin));
+            }
+          }
+          if (nativeEligible && restricted && error?.isSdkUnavailable && error.zeroSideEffect === true) {
+            throw nativeFailure(formatCopilotError(message, copilotBin));
+          }
+          throw error;
+        }
+      };
+      if (effectiveCtx.computeSelection) {
+        if (engine !== 'sdk' || !computeProfiles.length) {
+          throw computeConflict('unsupported_runtime', 'account', 'This host does not support scoped Copilot compute routing.');
+        }
+        if (effectiveCtx.externalSessionId) {
+          throw computeConflict('external_session', 'account', 'An existing external Copilot session cannot change compute accounts.');
+        }
+        const askLifecycle = effectiveCtx.isSuperMasterAsk ? effectiveCtx.askLifecycle : null;
+        let askSubmitted = false;
+        let askOutcome;
+        // Stages describe the whole Ask, not each account attempt. A later submission supersedes
+        // earlier terminal evidence, while a pre-submission failure cannot erase it.
+        const deferredAskLifecycle = askLifecycle && {
+          submitted() {
+            askSubmitted = true;
+            askOutcome = undefined;
+            askLifecycle.submitted();
+          },
+          started: () => askLifecycle.started?.(),
+          terminal: (outcome) => { askOutcome = outcome; },
+        };
+        const runCompute = (computeRoute) => {
+          if (needsNativeResume && readComputeBinding(computeBindingName(bindingKey, computeRoute.key)) !== effectiveCtx.nativeContextSessionId) {
+            throw computeConflict('native_context_account', 'account', 'The native Copilot context belongs to a different compute credential; checkpoint before switching.');
+          }
+          return runSdkWithNativeContext({ ...effectiveCtx, computeRoute, askLifecycle: deferredAskLifecycle });
+        };
+        const selection = effectiveCtx.computeSelection;
+        let boundKey = '';
+        if (needsNativeResume) {
+          const owner = computeSessionOwner(effectiveCtx.nativeContextSessionId);
+          const [hubId, key] = owner ? JSON.parse(owner) : [];
+          if (hubId !== bindingKey || !key) {
+            throw computeConflict('native_context_account', 'account', 'The native Copilot context is not bound to scoped compute; checkpoint before switching.');
+          }
+          boundKey = key;
+        }
+        const primary = computeCatalog.select(selection, effectiveCtx, '', boundKey);
+        try {
+          try {
+            return await runCompute(primary);
+          } catch (error) {
+            if (selection.account === 'auto' && error.computeCanFailOver === true && !effectiveCtx.signal?.aborted
+              && (!askSubmitted || askOutcome === 'failed')) {
+              let alternate;
+              try {
+                alternate = computeCatalog.select(selection, effectiveCtx, primary.profile);
+              } catch (conflict) {
+                if (!conflict.computeConflict) throw conflict;
+              }
+              if (alternate) return await runCompute(alternate);
+            }
+            throw error;
+          }
+        } finally {
+          if (askOutcome) askLifecycle.terminal(askOutcome);
+        }
+      }
+      if (computeSessionOwner(effectiveCtx.nativeContextSessionId) || computeSessionOwner(effectiveCtx.externalSessionId)) {
+        throw computeConflict('native_context_account', 'account', 'The native Copilot context requires its scoped compute credential; checkpoint before changing routing mode.');
+      }
       if (needsNativeResume && engine !== 'sdk' && !restricted) {
         writeNativeBinding(bindingKey, '!checkpoint');
         throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
       }
       if (engine === 'sdk' || restricted) {
         try {
-          const { nativeContextCheckpointRequired, ...result } = await runViaSdk(effectiveCtx);
-          if (nativeEligible && result.nativeContext) {
-            if (!writeNativeBinding(bindingKey, result.externalSessionId)) delete result.nativeContext;
-          } else if (needsNativeResume || nativeContextCheckpointRequired) writeNativeBinding(bindingKey, '!checkpoint');
-          return attachModel(result);
+          return await runSdkWithNativeContext(effectiveCtx);
         } catch (err) {
           if (effectiveCtx.signal && effectiveCtx.signal.aborted) {
             throw err;
           }
           const msg = err && err.message ? err.message : String(err || '');
-          const transientPreStart = err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
-            && (SDK_DISCONNECT_RE.test(msg) || msg.startsWith('Copilot SDK 恢复会话超时'));
-          if (needsNativeResume && !transientPreStart) {
-            writeNativeBinding(bindingKey, '!checkpoint');
-            if (err?.zeroSideEffect === true && err.failurePhase !== 'mid_turn') {
-              throw nativeFailure(formatCopilotError(msg, copilotBin));
-            }
-          }
-          if (nativeEligible && restricted && err?.isSdkUnavailable && err.zeroSideEffect === true) {
-            throw nativeFailure(formatCopilotError(msg, copilotBin));
-          }
+          if (err?.failurePhase === 'native_context') throw err;
           if (isCopilotAuthError(msg)) {
             void askPool.invalidateIdle().catch(() => {});
             void turnPool.invalidateIdle().catch(() => {});

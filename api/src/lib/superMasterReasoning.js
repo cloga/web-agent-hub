@@ -275,6 +275,19 @@ function resolveDerivedRoleReasoningEffort(role, context = {}) {
   return requested || 'high';
 }
 
+function applyComputeReasoningFloor(selection, minimumReasoningEffort) {
+  const effort = selection.reasoningEffort;
+  if (effort !== 'auto' && minimumReasoningEffort
+    && EFFORT_RANK[effort] < EFFORT_RANK[minimumReasoningEffort]) {
+    return {
+      ok: false, status: 409, code: 'COPILOT_COMPUTE_CONFLICT',
+      axis: 'reasoningEffort', reason: 'role_reasoning_floor', minimumReasoningEffort,
+      error: `The selected reasoning effort is below the ${minimumReasoningEffort} role requirement.`,
+    };
+  }
+  return { ok: true, selection: { ...selection, ...(minimumReasoningEffort ? { minimumReasoningEffort } : {}) } };
+}
+
 function boundedInt(value, max = 86400000) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -556,6 +569,7 @@ module.exports = {
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  applyComputeReasoningFloor,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   summarizeReasoningTelemetry,

@@ -759,7 +759,7 @@ function normalizeControlPlaneTelemetry(raw) {
   }
   if (['http-release', 'local-checkout'].includes(raw.runtimeMode)) telemetry.runtimeMode = raw.runtimeMode;
   if (typeof raw.autoUpdateEnabled === 'boolean') telemetry.autoUpdateEnabled = raw.autoUpdateEnabled;
-  for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin']) {
+  for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin', 'copilotComputeRouting']) {
     if (typeof raw[key] === 'boolean') telemetry[key] = raw[key];
   }
   if (typeof raw.supervisorVersion === 'string' && /^\d+\.\d+\.\d+$/.test(raw.supervisorVersion)) {

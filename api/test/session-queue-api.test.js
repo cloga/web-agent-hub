@@ -71,6 +71,80 @@ test('queue endpoints enforce authentication, session ACL, host rejection and ma
   assert.equal((await handleSessionQueue(request({ body: { prompt: 'a' } }))).status, 400);
 });
 
+test('Super Master scoped steer and reasoning-floor conflicts leave the queue usable', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.upsertHost({ hostId: 'home-pc', adapterType: 'copilot-cli', lastSeen: new Date().toISOString(),
+    controlPlane: { copilotComputeRouting: true, sdkAvailable: true } });
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const body = { prompt: 'Investigate the security policy', clientItemId: 'compute', account: 'auto', reasoningEffort: 'low' };
+  const steer = await handleSubmitTurn(request({ body: { ...body, deliveryMode: 'Steer' } }));
+  assert.equal(steer.status, 409);
+  assert.equal(steer.jsonBody.reason, 'unsupported_turn');
+  assert.equal((await store.getSession('s')).queuedTurns?.length || 0, 0);
+
+  const queued = await handleSessionQueue(request({ body }));
+  assert.equal(queued.status, 201);
+  const [blocked] = queued.jsonBody.queuedTurns;
+  assert.match(blocked.computeBlocked, /role requirement/);
+  assert.equal((await store.getSession('s')).queueDispatch, null);
+  const retrySteer = await handleSessionQueue(request({ itemId: blocked.id }), { operation: 'STEER' });
+  assert.equal(retrySteer.status, 409);
+  assert.equal(retrySteer.jsonBody.code, 'COPILOT_COMPUTE_CONFLICT');
+  assert.equal((await handleSessionQueue(request({ body: {
+    prompt: 'Continue', clientItemId: 'next', account: 'auto', reasoningEffort: 'model-default',
+  } }))).status, 201);
+  const starts = events.filter(({ type }) => type === 'turn.start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].payload.computeSelection.reasoningEffort, 'auto');
+});
+
+test('POST /queue treats Web null axes as omitted and inherits scoped chat preferences', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.upsertHost({ hostId: 'home-pc', adapterType: 'copilot-cli',
+    controlPlane: { copilotComputeRouting: true } });
+  await store.updateSession('s', { chatPreferences: {
+    account: { revision: 1, value: { mode: 'pinned', id: 'a' } },
+    model: { revision: 1, value: { mode: 'pinned', id: 'preferred' } },
+    reasoning: { revision: 1, value: { mode: 'pinned', effort: 'high' } },
+  } });
+  const response = await handleSessionQueue(request({ body: {
+    prompt: 'Queued from Web', clientItemId: 'web-null-model', model: null, account: null, reasoningEffort: null,
+  } }));
+  assert.equal(response.status, 201);
+  assert.deepEqual(events.find(({ type }) => type === 'turn.start')?.payload.computeSelection,
+    { account: 'a', model: 'preferred', reasoningEffort: 'high' });
+});
+
+test('POST /turns accepts scoped model-default and records nested reasoning in the assistant message', async (t) => {
+  const { store, events } = await fixture(t, 'copilot-cli');
+  await store.upsertHost({ hostId: 'home-pc', adapterType: 'copilot-cli',
+    controlPlane: { copilotComputeRouting: true, sdkAvailable: true } });
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const start = () => events.filter(({ type }) => type === 'turn.start').at(-1);
+  const submit = (body) => handleSubmitTurn(request({ body: { prompt: 'Investigate the security policy', ...body } }));
+  const finish = (turnId) => handleAppendMessage(request({ host: 'home-pc', body: { turnId, content: 'Done' } }));
+
+  const auto = await submit({ account: 'a', reasoningEffort: 'model-default' });
+  assert.equal(auto.status, 202);
+  assert.deepEqual(start().payload.computeSelection,
+    { account: 'a', model: 'auto', reasoningEffort: 'auto', minimumReasoningEffort: 'xhigh' });
+  assert.equal((await finish(auto.jsonBody.turnId)).jsonBody.message.reasoningMeta.selectedMode, 'auto');
+
+  const locked = await submit({ account: null, model: 'shared', reasoningEffort: null,
+    computeSelection: { account: null, model: null, reasoningEffort: 'max' } });
+  assert.equal(locked.status, 202);
+  assert.deepEqual(start().payload.computeSelection,
+    { account: 'auto', model: 'shared', reasoningEffort: 'max', minimumReasoningEffort: 'xhigh' });
+  const { jsonBody: { message } } = await finish(locked.jsonBody.turnId);
+  assert.equal(message.reasoningMeta.selectedMode, 'max');
+  assert.equal(message.reasoningMeta.requestedEffort, 'max');
+
+  const conflict = await submit({ computeSelection: { reasoningEffort: 'low' } });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.jsonBody.reason, 'role_reasoning_floor');
+  assert.equal(conflict.jsonBody.minimumReasoningEffort, 'xhigh');
+});
+
 for (const adapterType of ['dsh', 'copilot-cli']) {
   test(`${adapterType}: only human Super Master send and queue envelopes carry the interactive budget`, async (t) => {
     const { store, events, destinations } = await fixture(t, adapterType);

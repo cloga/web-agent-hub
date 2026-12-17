@@ -920,11 +920,8 @@ export class WebAgentHubBridge {
   }
 
   _canAdmitTurn(env) {
-    if (this.maxConcurrentTurns === Infinity) return true;
-    const limit = env?.[TRUSTED_INTERACTIVE_START]
-      ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
-      : this.maxConcurrentTurns;
-    return this._occupiedTurnSlots < limit;
+    const overflowSlots = env?.[TRUSTED_INTERACTIVE_START] ? this.maxInteractiveOverflowSlots : 0;
+    return this.maxConcurrentTurns === Infinity || this._occupiedTurnSlots < this.maxConcurrentTurns + overflowSlots;
   }
 
   _canDrainingBridgeHandleSteer(env) {
@@ -1081,6 +1078,7 @@ export class WebAgentHubBridge {
 
   async _trySteerRunningTurn(env, queueKey, running, nativeSteer) {
     const { sessionId, turnId, payload = {} } = env;
+    if (payload.computeSelection || running.scopedCompute) return false;
     const controller = nativeSteer ? new AbortController() : null;
     if (controller) {
       // Keep ambiguous SDK delivery visible to heartbeat recovery until it resolves.
@@ -2845,8 +2843,8 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
-    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null,
-    deliveryBinding = { sessionId, turnId },
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry,
+    authRequired = null, computeConflict, computeFailure, deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
@@ -2874,6 +2872,8 @@ export class WebAgentHubBridge {
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(safeAuthRequired ? { authRequired: safeAuthRequired } : {}),
+      ...(computeConflict ? { computeConflict } : {}),
+      ...(computeFailure ? { computeFailure } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -3327,6 +3327,8 @@ export class WebAgentHubBridge {
           })
           : (prReadyTool ? [prReadyTool] : []));
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
+      const computeContext = await this._computeContext(payload, workspaceDir);
+      activeState.scopedCompute = Boolean(payload.computeSelection);
       activeState.githubProfileId = githubContext?.profileId || '';
       activeState.githubRepo = githubContext?.repo || '';
       const githubConfigDir = githubContext?.profileId !== 'default' ? githubContext?.configDir : '';
@@ -3405,6 +3407,7 @@ export class WebAgentHubBridge {
         autoApprove: executionMode === 'autopilot',
         member,
         workspaceDir,
+        ...computeContext,
         signal: abortController.signal,
         hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
         ...(interactiveWrap ? { interactiveWrap } : {}),
@@ -3669,6 +3672,8 @@ export class WebAgentHubBridge {
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       const authRequired = resolveTurnAuthRequired(err, msg);
+      const computeConflict = err?.code === 'COPILOT_COMPUTE_CONFLICT' ? err.computeConflict : null;
+      const computeFailure = [401, 402, 429].includes(err?.computeFailure) ? err.computeFailure : null;
       if (authRequired && activeState.githubProfileId && activeState.githubProfileId !== 'default') {
         void this._publishGitHubTurnAuthStatus({
           sessionId,
@@ -3685,6 +3690,8 @@ export class WebAgentHubBridge {
         failurePhase,
         zeroSideEffect,
         ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
+        ...(computeConflict ? { code: err.code, computeConflict } : {}),
+        ...(computeFailure ? { computeFailure } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
@@ -3701,6 +3708,7 @@ export class WebAgentHubBridge {
           failurePhase,
           zeroSideEffect,
           authRequired,
+          computeConflict, computeFailure,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
           deliveryBinding,

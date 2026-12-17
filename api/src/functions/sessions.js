@@ -11,7 +11,10 @@ const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
-  resolveDirectChatReasoning,
+  mergeComputeSelection,
+  supportsComputeSelection,
+  computeConflictMeta,
+  resolveTurnCompute,
 } = require('../lib/chatPreferences');
 const {
   isPlainObject,
@@ -60,8 +63,8 @@ const {
 } = require('../lib/superMasterSessions');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const {
-  SUPER_MASTER_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
+  applyComputeReasoningFloor,
   buildMessageReasoningMeta,
 } = require('../lib/superMasterReasoning');
 const { sanitizeToolEvents } = require('../lib/toolTelemetry');
@@ -696,6 +699,10 @@ async function updateSessionChatPreferences(store, sessionId, member, body) {
       || !await resolveQueueMember(store, member.memberId, latest)) {
       return { abort: true, result: 403 };
     }
+    if (edits.some(([field, edit]) => field === 'account' && edit.value)
+      && !supportsComputeSelection(await store.getHost(latest.hostId))) {
+      return { abort: true, result: 'unsupported_compute' };
+    }
     const chatPreferences = applyChatPreferenceEdits(latest.chatPreferences, edits);
     if (!chatPreferences) return { abort: true, result: 409 };
     return { patch: { chatPreferences } };
@@ -703,6 +710,8 @@ async function updateSessionChatPreferences(store, sessionId, member, body) {
 
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
   if (result === 403) return { status: 403, jsonBody: { error: 'Chat preferences require an editable direct session you own.' } };
+  if (result === 'unsupported_compute') return { status: 409, jsonBody: { code: 'COPILOT_COMPUTE_CONFLICT',
+    axis: 'account', reason: 'unsupported_runtime', error: 'This host cannot enforce scoped Copilot compute.' } };
   const headers = { 'Cache-Control': 'no-store' };
   if (result === 409) {
     return { status: 409, headers, jsonBody: {
@@ -1151,6 +1160,10 @@ async function handleAppendMessage(request, {
     ...(typeof body.timedOut === 'boolean' ? { timedOut: body.timedOut } : {}),
     ...(failurePhase ? { failurePhase } : {}),
     ...(authRequired ? { authRequired } : {}),
+    ...(body.role === 'system' && body.status === 'failed' && computeConflictMeta(body.computeConflict)
+      ? { computeConflict: computeConflictMeta(body.computeConflict) } : {}),
+    ...(body.role === 'system' && body.status === 'failed' && [401, 402, 429].includes(body.computeFailure)
+      ? { computeFailure: body.computeFailure } : {}),
     ...(body.role === 'system' && body.status === 'failed' && hostAuth?.hostId ? { senderHostId: hostAuth.hostId } : {}),
     ...(body.status === 'interrupted' || orphanRecovery ? { interruption: body.interruption } : {}),
     ...(typeof body.zeroSideEffect === 'boolean' ? { zeroSideEffect: body.zeroSideEffect } : {}),
@@ -2253,6 +2266,12 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     : (isProjectDiscussionRoom ? 'readonly' : resolveDefaultExecutionMode());
   const rawDelivery = String(body.deliveryMode || '').toLowerCase();
   const deliveryMode = ['queue', 'steer'].includes(rawDelivery) ? rawDelivery : 'normal';
+  const compute = mergeComputeSelection(body, session.chatPreferences, session.preferredModel);
+  if (!compute.ok) return { status: compute.status, jsonBody: { code: compute.code, error: compute.error, axis: compute.axis } };
+  if (compute.selection && (session.kind === 'room' || session.dshSessionId || deliveryMode === 'steer')) {
+    return { status: 409, jsonBody: { code: 'COPILOT_COMPUTE_CONFLICT',
+      axis: 'account', reason: 'unsupported_turn', error: 'Scoped compute requires a new turn in a Hub-managed Copilot conversation.' } };
+  }
   const memberPayload = {
     memberId: member.memberId,
     displayName: member.displayName,
@@ -2691,7 +2710,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         else if (capability.sdkAvailable === false) failoverReason = 'sdk_unavailable';
         else if (host?.readonlyCapable === false || host?.capabilities?.readonlyCapable === false
           || host?.controlPlane?.readonlyCapable === false) failoverReason = 'readonly_unavailable';
-        if (failoverReason) {
+        if (failoverReason && !compute.selection) {
           const failover = await failoverSuperMasterHost(store, target, member, hostMap, nodeMap, {
             reason: failoverReason, preparationOwner: options.preparationOwner,
           });
@@ -2779,62 +2798,14 @@ async function submitDirectTurn({
   const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
-  let directChatReasoningEffort = '';
-  const rawSuperMasterTurnReasoningOverride = isSuperMasterTurn && body.reasoningEffort !== undefined && body.reasoningEffort !== null
-    ? String(body.reasoningEffort).trim().toLowerCase()
-    : '';
-  if (isSuperMasterTurn && rawSuperMasterTurnReasoningOverride
-    && !SUPER_MASTER_REASONING_EFFORTS.includes(rawSuperMasterTurnReasoningOverride)) {
-    return {
-      status: 400,
-      jsonBody: {
-        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-        code: 'INVALID_REASONING_EFFORT',
-      },
-    };
+  const compute = resolveTurnCompute({ body, session, host: hostMap.get(session.hostId),
+    nodeAdapterType: nodeMap.get(session.hostId)?.adapterType, isDirectChatTurn, deliveryMode });
+  if (!compute.ok) {
+    const { ok, status, ...jsonBody } = compute;
+    return { status, jsonBody };
   }
-  if (isDirectChatTurn) {
-    const directHostAdapter = hostMap.get(session.hostId)?.adapterType
-      || nodeMap.get(session.hostId)?.adapterType
-      || session.agentType
-      || '';
-    const directResolved = resolveDirectChatReasoning({
-      session,
-      hostAdapterType: directHostAdapter,
-      bodyReasoningEffort: body.reasoningEffort,
-    });
-    if (!directResolved.ok) {
-      return {
-        status: directResolved.status,
-        jsonBody: {
-          error: directResolved.error,
-          code: directResolved.code,
-        },
-      };
-    }
-    directChatReasoningEffort = directResolved.reasoningEffort;
-  }
-
-  // The original request and a reclaiming heartbeat can both reach the first transcript write.
-  const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
-    ...messageIdentity,
-    turnId,
-    role: 'user',
-    content: prompt,
-    attachments,
-    ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
-    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
-    ...(executionMode ? { executionMode } : {}),
-    ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
-  }, { insertOnly: Boolean(inputOutboxId) });
-  if (inputOutboxId) options.onInputSaved?.(userMessage);
-
-  if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
-    const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
-    await store.updateSession(sessionId, {
-      title: nextTitle,
-    });
-  }
+  const { selection: requestedComputeSelection, superMasterTurnReasoningOverride, directChatReasoningEffort } = compute;
+  let computeSelection = requestedComputeSelection;
 
   let superMasterSystemPrompt = '';
   let superMasterCapabilityPacks = [];
@@ -2860,14 +2831,21 @@ async function submitDirectTurn({
     ));
     superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
       policyEffort: normPolicy.reasoningEffort,
-      turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
+      turnOverrideEffort: superMasterTurnReasoningOverride,
       prompt,
       attachments,
       historyCount: Array.isArray(history) ? history.length : 0,
       recentMessages: recentHistory,
       hasWorkOrderContext,
     });
-    if (superMasterReasoningRouting.selectedMode === 'auto') {
+    if (computeSelection) {
+      const bounded = applyComputeReasoningFloor(computeSelection, superMasterReasoningRouting.classifiedTier);
+      if (!bounded.ok) {
+        const { ok, status, ...jsonBody } = bounded;
+        return { status, jsonBody };
+      }
+      computeSelection = bounded.selection;
+    } else if (superMasterReasoningRouting.selectedMode === 'auto') {
       const effortResolved = resolveSuperMasterTurnEffort(normPolicy, {
         prompt: effectivePrompt,
         attachments,
@@ -2881,14 +2859,29 @@ async function submitDirectTurn({
         ? `adaptive:${superMasterReasoningRouting.classifierReason}`
         : (superMasterReasoningRouting.isOneTurnOverride ? 'turn_override' : 'policy');
     }
-    const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
-    effectiveSuperMasterModel = modelRes.effectiveModel;
-    if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
+    if (!computeSelection) {
+      const modelRes = resolveSuperMasterEffectiveModel(session.preferredModel || '', hostMap.get(session.hostId) || null);
+      effectiveSuperMasterModel = modelRes.effectiveModel;
+      if (modelRes.fallback) superMasterModelFallbackNotice = modelRes.reason;
+    }
+  }
+  const explicitTurnModel = computeSelection?.model || (body.model ? String(body.model).trim().slice(0, 80) : '');
+  // The original request and a reclaiming heartbeat can both reach the first transcript write.
+  const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
+    ...messageIdentity, turnId, role: 'user', content: prompt, attachments,
+    ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
+    ...(explicitTurnModel ? { requestedModel: explicitTurnModel } : {}),
+    ...(requestedComputeSelection ? { computeSelection: requestedComputeSelection } : {}),
+    ...(executionMode ? { executionMode } : {}),
+    ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
+  }, { insertOnly: Boolean(inputOutboxId) });
+  if (inputOutboxId) options.onInputSaved?.(userMessage);
+  if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
+    await store.updateSession(sessionId, { title: prompt.replace(/\s+/g, ' ').slice(0, 28) });
   }
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
-  const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
   const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
   const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
@@ -2904,9 +2897,10 @@ async function submitDirectTurn({
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
       model: resolvedTurnModel,
+      ...(computeSelection ? { computeSelection } : {}),
       executionMode: effectiveExecutionMode,
       deliveryMode,
-      ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && !session.sessionRole
+      ...(!computeSelection && !isSuperMasterTurn && !session.workOrderId && !session.hidden && !session.sessionRole
         && deliveryMode === 'normal' && !pageContext && !attachments.length && !replyToMessageId
         ? { restartReplayEligible: true } : {}),
       reportFailureToHub: true,
@@ -2970,7 +2964,7 @@ async function submitDirectTurn({
     dispatch = delivered.dispatch;
   }
   const systemMessages = compactNotice ? [compactNotice] : [];
-  if (isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
+  if (!computeSelection && isSuperMasterTurn && dispatch && !dispatch.sent && !['pubsub_not_configured', 'already_delivered'].includes(dispatch.reason)) {
     const currentHost = (await store.listHosts()).find((h) => h.hostId === session.hostId);
     if (!isHostOnline(currentHost) || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.status)
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {

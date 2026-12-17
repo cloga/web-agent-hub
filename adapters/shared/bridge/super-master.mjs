@@ -1395,6 +1395,7 @@ export const superMasterMethods = {
         reasoningEffort,
         member,
         workspaceDir,
+        ...await this._computeContext(payload, workspaceDir),
         signal: abortController.signal,
         ...(witness || reportUnboundStages ? {
           askLifecycle: {

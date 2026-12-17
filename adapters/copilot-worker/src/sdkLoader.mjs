@@ -17,6 +17,11 @@ const WORKER_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', imp
 const FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
 const installations = new Map();
 const failures = new Map();
+const sdkBuilds = new WeakMap();
+
+export function sdkBuildIdentity(mod) {
+  return sdkBuilds.get(mod) ?? mod.SDK_VERSION ?? 'unknown';
+}
 
 function failureTimestamp(file, workerVersion) {
   try {
@@ -332,6 +337,15 @@ export async function loadCopilotSdk({
   const importSdk = async (target) => {
     const mod = await importImpl(target);
     if (typeof mod?.CopilotClient !== 'function') throw new Error('Copilot SDK does not export a callable CopilotClient');
+    if (!sdkBuilds.has(mod)) {
+      try {
+        const resolved = target === SDK_PACKAGE ? import.meta.resolve(target) : target;
+        const { mtimeMs, size } = fs.statSync(new URL(resolved));
+        sdkBuilds.set(mod, createHash('sha256').update(JSON.stringify([resolved, mtimeMs, size])).digest('hex'));
+      } catch {
+        // Injected loaders need not resolve to an on-disk SDK entry.
+      }
+    }
     return mod;
   };
   for (const candidate of bundledSdkEntries({ copilotBin, env, platform, logger })) {

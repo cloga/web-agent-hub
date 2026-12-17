@@ -1,9 +1,32 @@
+import { realpathSync } from 'node:fs';
 import { materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
-import { clearGitInspectCache, mapWithConcurrency } from '../gitRepo.mjs';
+import { clearGitInspectCache, mapWithConcurrency, normalizeGitRepoInput } from '../gitRepo.mjs';
+import { hasGitWorkspace } from '../hostPreflight.mjs';
 import { hasWorkspaceGitMarker } from '../hostTelemetry.mjs';
 import { resolveMemberWorkspace } from '../policy.mjs';
 
 export const workspaceMethods = {
+  async _computeContext(payload, workspaceDir) {
+    if (!payload.computeSelection) return {};
+    if (this.adapterType !== 'copilot-cli' || this.runner?.computeRoutingCapable !== true) {
+      throw Object.assign(new Error('This host cannot enforce scoped Copilot compute.'), {
+        code: 'COPILOT_COMPUTE_CONFLICT', computeConflict: { axis: 'account', reason: 'unsupported_runtime' },
+        failurePhase: 'pre_start', zeroSideEffect: true,
+      });
+    }
+    const resolved = realpathSync(workspaceDir);
+    let computeRepo = null;
+    if (hasGitWorkspace(resolved)) {
+      const workspace = await this.inspectGitWorkspace(resolved, { cacheTtlMs: 0, probeSsh: async () => '' });
+      computeRepo = workspace?.remoteHost === 'github.com' && workspace?.repo
+        ? workspace.repo.toLowerCase() : undefined;
+    }
+    const requestedRepo = payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo;
+    if (requestedRepo && normalizeGitRepoInput(requestedRepo).repo?.toLowerCase() !== computeRepo) computeRepo = undefined;
+    return { computeSelection: payload.computeSelection, computeRepo, workspaceDir: resolved,
+      computeIsSuperMaster: payload.isSuperMaster === true };
+  },
+
   _invalidateWorkspaceTreeCache() {
     this._workspaceTreeCache = null;
   },

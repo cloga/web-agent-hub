@@ -19,6 +19,7 @@ const {
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { mergeComputeSelection } = require('./chatPreferences');
 const { classifyWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
@@ -445,9 +446,12 @@ async function retireCheckpointWakes(store, hostId, pending) {
   }
 }
 
-function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
+function sanitizeCarriedQueueTurns(items, targetSessionId, { memberId, chatPreferences, preferredModel }) {
   if (!Array.isArray(items) || !items.length) return [];
-  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, persistedQueueExecutionOptions, sanitizeQueuedReplyTo } = require('./sessionQueue');
+  const {
+    MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, persistedQueueExecutionOptions, sanitizeQueuedReplyTo,
+    normalizeQueuedComputeBlock, queuedInputSize,
+  } = require('./sessionQueue');
   const safeTargetId = sanitizeId(targetSessionId);
   const nowIso = new Date().toISOString();
   const seenIds = new Set();
@@ -480,22 +484,27 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
     }
     const rawEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
     const reasoningEffort = rawEffort && SUPER_MASTER_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
+    const compute = mergeComputeSelection(raw, chatPreferences, preferredModel);
+    const block = !compute.ok
+      ? normalizeQueuedComputeBlock(`${compute.error} Remove this draft and enqueue it again.`, compute)
+      : raw.computeBlocked ? normalizeQueuedComputeBlock(raw.computeBlocked, raw.computeBlockedMeta) : {};
     const candidate = {
       id,
       ...(safeTargetId ? { sessionId: safeTargetId } : {}),
       prompt,
       attachments,
       replyTo: sanitizeQueuedReplyTo(raw.replyTo),
-      model: String(raw.model || '').slice(0, 100),
+      ...(compute.selection ? { computeSelection: compute.selection } : compute.ok
+        ? { model: String(raw.model || '').slice(0, 100), ...(reasoningEffort ? { reasoningEffort } : {}) } : {}),
+      ...block,
       ...(pageContext ? { pageContext } : {}),
       ...persistedQueueExecutionOptions(raw),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(clientItemId ? { clientItemId } : {}),
-      createdBy: String(raw.createdBy || fallbackMemberId || '').slice(0, 80),
+      createdBy: String(raw.createdBy || memberId || '').slice(0, 80),
       createdAt: String(raw.createdAt || nowIso).slice(0, 40),
       updatedAt: nowIso,
     };
-    if (JSON.stringify([...carried, candidate]).length > MAX_QUEUE_CHARS) break;
+    if (queuedInputSize([...carried, candidate]) > MAX_QUEUE_CHARS) break;
     carried.push(candidate);
   }
   return carried;
@@ -552,7 +561,7 @@ async function resetSuperMaster(store, session, member, nodeMap, hostMap, { carr
     force: true,
     handoverRecentOffset: snapshot?.recentOffset,
     carryQueue: carryQueue !== false,
-    sanitizeCarriedTurns: (items, targetId) => sanitizeCarriedQueueTurns(items, targetId, member.memberId),
+    sanitizeCarriedTurns: sanitizeCarriedQueueTurns,
   });
   if (!authorized(result.session)) {
     return { status: 403, jsonBody: { error: 'Forbidden successor session.' } };

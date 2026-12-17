@@ -12,8 +12,8 @@ const {
 } = require('./superMaster');
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { deliveryPatch } = require('./superMasterHandover');
-const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { resolveDirectChatReasoning } = require('./chatPreferences');
+const { CONCRETE_REASONING_EFFORTS, SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { COMPUTE_AXES, computeConflictMeta, mergeComputeSelection, resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 
 const MAX_QUEUE_ITEMS = 20;
@@ -32,6 +32,8 @@ const OUTBOX_MAX_ATTEMPTS = 8;
 const PRE_START_MAX_AUTO_RETRIES = 2;
 const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
 const NATIVE_CONTEXT_RETRY_LIMIT = 1;
+const COMPUTE_CONFLICT = 'COPILOT_COMPUTE_CONFLICT';
+const INVALID_COMPUTE = 'INVALID_COMPUTE_SELECTION';
 const NATIVE_CONTEXT_RECOVERY_NOTICE = '上下文自动恢复未成功。请选择「继续刚才那条」重新建立上下文，或跳过该回合。';
 const FRESH_PAGE_CONTEXT_NOTICE = '原回合的页面上下文无法恢复。请跳过该回合，并带当前页面上下文重新提交。';
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
@@ -160,7 +162,7 @@ function buildRecoveredQueueItem(userMsg, {
     prompt,
     attachments,
     replyTo,
-    model,
+    ...(userMsg.computeSelection ? { computeSelection: userMsg.computeSelection } : { model }),
     ...(pageContext ? { pageContext } : {}),
     ...persistedQueueExecutionOptions(userMsg),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
@@ -172,11 +174,45 @@ function buildRecoveredQueueItem(userMsg, {
 }
 
 class QueueError extends Error {
-  constructor(status, message, code) {
+  constructor(status, message, code, { axis, reason, minimumReasoningEffort } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.axis = axis;
+    this.reason = reason;
+    this.minimumReasoningEffort = minimumReasoningEffort;
   }
+}
+
+function scopedTurnConflict() {
+  return new QueueError(409, 'Scoped compute requires a new turn in a Hub-managed Copilot conversation.',
+    'COPILOT_COMPUTE_CONFLICT', { axis: 'account', reason: 'unsupported_turn' });
+}
+
+function assertUnscopedSteer(item, session) {
+  const compute = mergeComputeSelection(item, session.chatPreferences, session.preferredModel);
+  if (compute.selection) throw scopedTurnConflict();
+  if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
+}
+
+function normalizeQueuedComputeBlock(message, metadata) {
+  const computeBlocked = (typeof message === 'string' && message.trim().slice(0, 300))
+    || 'Queued compute selection is blocked.';
+  const code = metadata?.code;
+  if (code !== COMPUTE_CONFLICT && code !== INVALID_COMPUTE) return { computeBlocked };
+  const axis = COMPUTE_AXES.includes(metadata.axis) ? metadata.axis : '';
+  const reason = computeConflictMeta(metadata)?.reason;
+  const minimumReasoningEffort = reason === 'role_reasoning_floor'
+    && CONCRETE_REASONING_EFFORTS.includes(metadata.minimumReasoningEffort) ? metadata.minimumReasoningEffort : '';
+  return { computeBlocked, computeBlockedMeta: {
+    code, ...(axis ? { axis } : {}), ...(reason ? { reason } : {}),
+    ...(minimumReasoningEffort ? { minimumReasoningEffort } : {}),
+  } };
+}
+
+function blockedQueueError(item) {
+  const { computeBlocked, computeBlockedMeta } = normalizeQueuedComputeBlock(item.computeBlocked, item.computeBlockedMeta);
+  return new QueueError(409, computeBlocked, computeBlockedMeta?.code || COMPUTE_CONFLICT, computeBlockedMeta);
 }
 
 function liveEditLock(session, now = Date.now()) {
@@ -194,7 +230,7 @@ function queueSnapshot(session) {
     editLock: liveEditLock(session),
     queueVersion: Number(session.queueVersion || 0),
     queueCollapsed: Boolean(session.queueCollapsed),
-    queueError: session.queueError || '',
+    queueError: session.queueError || session.queuedTurns?.find((item) => item.computeBlocked)?.computeBlocked || '',
     queuePaused: session.queuePaused || null,
     recoveredTurnIds: Array.isArray(session.queueRecoveredTurns) ? session.queueRecoveredTurns : [],
     recoveryResolutions: session.queueRecoveryResolutions || [],
@@ -220,17 +256,22 @@ function recoveryResolutionPatch(session, resolution) {
 }
 
 function queuePressureSnapshot(session) {
-  return { queuedTurns: (session.queuedTurns || []).length, queueVersion: Number(session.queueVersion || 0) };
+  return { queuedTurns: (session.queuedTurns || []).filter((item) => !item.computeBlocked).length,
+    queueVersion: Number(session.queueVersion || 0) };
+}
+
+function queuedInputSize(queue = []) {
+  // The bounded, server-generated rejection notice must not prevent releasing a full queue.
+  return JSON.stringify(queue.map(({ computeBlocked, computeBlockedMeta, ...item }) => item)).length;
 }
 
 function queuePatch(session, patch) {
   const result = { ...patch, queueVersion: Number(session.queueVersion || 0) + 1 };
-  const prevQueuedLen = JSON.stringify(session.queuedTurns || []).length;
-  const nextQueuedLen = JSON.stringify(
-    Object.prototype.hasOwnProperty.call(result, 'queuedTurns') ? (result.queuedTurns || []) : (session.queuedTurns || []),
-  ).length;
-  if (nextQueuedLen > prevQueuedLen && nextQueuedLen > MAX_QUEUE_CHARS) {
-    throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
+  if (result.queuedTurns) {
+    const nextQueuedLen = queuedInputSize(result.queuedTurns);
+    if (nextQueuedLen > MAX_QUEUE_CHARS && nextQueuedLen > queuedInputSize(session.queuedTurns || [])) {
+      throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
+    }
   }
   const prevSessionLen = JSON.stringify(session).length;
   const nextSessionLen = JSON.stringify({ ...session, ...result }).length;
@@ -350,7 +391,7 @@ function createQueueService({
     }
   }
 
-  async function mutate(sessionId, member, method, itemId, body = {}) {
+  async function mutate(sessionId, member, method, itemId, body = {}, { steer = false } = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
       if (isOrdinarySuperMaster(latest)) {
@@ -394,12 +435,17 @@ function createQueueService({
           throw new QueueError(400, 'Invalid execution mode.');
         }
         let reasoningEffort = '';
-        if (interactiveSuperMaster) {
+        const compute = mergeComputeSelection(body, latest.chatPreferences, latest.preferredModel);
+        if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
+        if (compute.selection && (latest.kind === 'room' || latest.dshSessionId || steer || body.deliveryMode === 'steer')) {
+          throw scopedTurnConflict();
+        }
+        if (interactiveSuperMaster && !compute.selection) {
           reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
           if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
             throw new QueueError(400, 'Invalid Super Master reasoning effort.');
           }
-        } else if (latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
+        } else if (!compute.selection && latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
           const hostRecord = typeof store.getHost === 'function'
             ? await store.getHost(latest.hostId).catch(() => null)
             : null;
@@ -422,7 +468,8 @@ function createQueueService({
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
+          replyTo: sanitizeQueuedReplyTo(body.replyTo),
+          ...(compute.selection ? { computeSelection: compute.selection } : { model: String(body.model || '').slice(0, 100) }),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -484,6 +531,11 @@ function createQueueService({
               throw new QueueError(409, 'Editing lease expired; acquire it again before saving.');
             }
             queue[index] = { ...queue[index], prompt: body.prompt, updatedAt: now };
+            // Text edits cannot repair an invalid saved compute binding.
+            if (queue[index].computeBlockedMeta?.code !== INVALID_COMPUTE) {
+              delete queue[index].computeBlocked;
+              delete queue[index].computeBlockedMeta;
+            }
             patch.queuedTurns = queue;
           }
           if (body.targetIndex !== undefined) {
@@ -512,7 +564,8 @@ function createQueueService({
       }
       return {
         patch: queuePatch(latest, patch),
-        result: { pressureChanged: patch.queuedTurns && patch.queuedTurns.length !== (latest.queuedTurns || []).length },
+        result: { pressureChanged: patch.queuedTurns
+          && queuePressureSnapshot(patch).queuedTurns !== queuePressureSnapshot(latest).queuedTurns },
       };
     });
     if (!session) throw new QueueError(404, 'Session not found.');
@@ -768,7 +821,7 @@ function createQueueService({
       const item = previous?.inputOutboxId
         ? { ...(await store.getQueueOutbox(sessionId, previous.inputOutboxId)).body, id: previous.itemId }
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
-        || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
+        || (!steerItemId && !previous ? (latest.queuedTurns || []).find((q) => !q.computeBlocked) : null);
       if (!item) {
         if (steerSuperMaster) return { abort: true };
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
@@ -781,6 +834,10 @@ function createQueueService({
       }
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
+      }
+      if (steerItemId) {
+        if (item.computeBlocked) throw blockedQueueError(item);
+        assertUnscopedSteer(item, latest);
       }
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
@@ -823,6 +880,12 @@ function createQueueService({
   }
 
   async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
+    const snapshot = await store.getSession(sessionId);
+    if (!snapshot) throw new QueueError(404, 'Session not found.');
+    const compute = mergeComputeSelection(body, snapshot.chatPreferences, snapshot.preferredModel);
+    if (!compute.ok) throw new QueueError(compute.status, compute.error, compute.code, compute);
+    if (compute.selection && body.deliveryMode === 'steer') throw scopedTurnConflict();
+    if (compute.selection) body = { ...body, computeSelection: compute.selection };
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
@@ -863,8 +926,10 @@ function createQueueService({
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
+      if (!claim.reservation.inputOutboxId && claim.item.computeBlocked) throw blockedQueueError(claim.item);
       prepared ||= await store.getQueueOutbox(sessionId, claim.reservation.outboxId);
       if (!prepared) {
+        if (claim.reservation.deliveryMode === 'steer') assertUnscopedSteer(claim.item, session);
         const envelopes = [];
         let completedDuringSubmit = false;
         const response = await submit(store, session, initiator, {
@@ -907,8 +972,10 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
-        if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
-          throw new QueueError(409, response.jsonBody.error);
+        const { code } = response.jsonBody || {};
+        if (response.status >= 400 && (code === COMPUTE_CONFLICT || code === INVALID_COMPUTE
+          || (claim.recoveredInput && session.isSuperMaster && response.status === 409))) {
+          throw new QueueError(response.status, response.jsonBody.error, code, response.jsonBody);
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
           const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
@@ -922,7 +989,7 @@ function createQueueService({
           }
           return response;
         }
-        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error);
+        if (response.status >= 400) throw new QueueError(response.status, response.jsonBody.error, response.jsonBody.code);
         if (!envelopes.length) throw new QueueError(409, 'No host dispatch was prepared; targets may be unavailable. Queued message retained for retry.');
         prepared = await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
           createdAt: new Date().toISOString(), memberId: claim.reservation.memberId, envelopes, response,
@@ -1009,6 +1076,9 @@ function createQueueService({
       const immediate = session.isSuperMaster && inputOutboxId;
       const inputConflict = immediate && error instanceof QueueError && error.status === 409;
       const denied = error instanceof QueueError && error.status === 403;
+      const computeRejected = error instanceof QueueError
+        && (error.code === COMPUTE_CONFLICT || error.code === INVALID_COMPUTE);
+      const keepDraft = computeRejected && !inputOutboxId && !claim.item.nativeReplayMessageId;
       // The insert may commit before updating session counters fails. Read its exact row, not the transcript.
       const message = immediate && !denied ? savedInput || await store.getInsertedMessage(sessionId, `m_${turnId}`) : null;
       const saved = message?.role === 'user' && message.turnId === turnId && message.messageId === `m_${turnId}`;
@@ -1018,18 +1088,25 @@ function createQueueService({
         return acceptedInput(turnId, message);
       }
       // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
-      const release = denied || (immediate && !saved && !claim.recoveredInput);
+      const release = computeRejected || denied || (immediate && !saved && !claim.recoveredInput);
+      const errorText = String(error.message).slice(0, 300);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
-        if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
+        if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
+          return { abort: true };
+        }
+        const parkDraft = keepDraft && claim.reservation.deliveryMode !== 'steer';
         return {
           patch: queuePatch(latest, {
             queueDispatch: release ? null : { ...latest.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
             ...(release ? {
-              queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
+              queuedTurns: parkDraft
+                ? (latest.queuedTurns || []).map((item) => item.id === claim.item.id
+                  ? { ...item, ...normalizeQueuedComputeBlock(errorText, error) } : item)
+                : keepDraft ? latest.queuedTurns : (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
             } : {}),
-            queueError: saved ? '' : String(error.message).slice(0, 300),
+            queueError: parkDraft || (saved && !computeRejected) ? '' : errorText,
           }),
           result: true,
         };
@@ -1041,13 +1118,19 @@ function createQueueService({
             completedOutboxIds: [claim.reservation.outboxId, claim.reservation.inputOutboxId],
           });
         }
+        if (keepDraft && claim.reservation.deliveryMode !== 'steer' && isInteractiveSuperMasterSession(failed)) {
+          await publishPressure?.(failed);
+        }
       }
       // A 409 restores the client's draft. A retained or already claimed input must not be resubmitted.
-      if (saved && ((failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
+      if (saved && ((changed && computeRejected)
+        || (failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
         || failed?.queueActiveTurns?.[turnId] || failed?.superMasterCompletedTurns?.[turnId]?.sourceMessageId === message.messageId)) {
         if (!inputConflict) console.error('[session.queue] Saved input retained after preparation failed.', sessionId, turnId, error.message);
         return acceptedInput(turnId, message);
       }
+      // The queued input already exists. Park deterministic conflicts without asking the client to resubmit it.
+      if (changed && computeRejected && !inputOutboxId) return null;
       throw error;
     }
   }
@@ -1110,7 +1193,7 @@ function createQueueService({
           nativeReplayMessageId: source.messageId,
           sourceTurnId: source.turnId,
           ...(queuedActive.autoRetryCount ? { autoRetryCount: queuedActive.autoRetryCount } : {}),
-          ...(active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
+          ...(!source.computeSelection && active.reasoning?.isOneTurnOverride ? { reasoningEffort: active.reasoning.selectedMode } : {}),
         },
       });
       // Retire the rejection and reserve the replay in the same CAS as the epoch rotation.
@@ -1196,7 +1279,7 @@ function createQueueService({
     const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
       && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
-    if (!siblingPaused && (isPreStartZero || restartReplay) && !requireNewPage
+    if (!siblingPaused && !originalUserMsg?.computeSelection && (isPreStartZero || restartReplay) && !requireNewPage
       && prevAutoRetryCount < preStartMaxAutoRetries && originalUserMsg) {
       const queue = [...(latest.queuedTurns || [])];
       if (queue.some((item) => item.retryOfTurnId === safeTurnId)) return null;
@@ -1241,8 +1324,8 @@ function createQueueService({
         queuePaused: null,
         queueRecoveryHandled: [...handled, safeTurnId].slice(-30),
       };
-      const prevQueuedLen = JSON.stringify(latest.queuedTurns || []).length;
-      const nextQueuedLen = JSON.stringify(queue).length;
+      const prevQueuedLen = queuedInputSize(latest.queuedTurns);
+      const nextQueuedLen = queuedInputSize(queue);
       const prevSessionLen = JSON.stringify(latest).length;
       const nextSessionLen = JSON.stringify({
         ...latest,
@@ -1828,6 +1911,8 @@ module.exports = {
   belongsToSuperMasterSteer,
   createQueueService,
   sanitizeQueuedReplyTo,
+  normalizeQueuedComputeBlock,
+  queuedInputSize,
   queueSnapshot,
   persistedQueueExecutionOptions,
   queuePressureSnapshot,

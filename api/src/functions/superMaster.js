@@ -43,8 +43,10 @@ const {
   ONLINE_TTL_MS,
 } = require('./hosts');
 const { matchWorkspaceForRepo } = require('../lib/groupChat');
+const { mergeComputeSelection, supportsComputeSelection } = require('../lib/chatPreferences');
 const {
   resolveDerivedRoleReasoningEffort,
+  applyComputeReasoningFloor,
   summarizeReasoningTelemetry,
 } = require('../lib/superMasterReasoning');
 const {
@@ -1900,10 +1902,21 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
 
-  const validated = validateSuperMasterAskPayload(body);
+  const compute = mergeComputeSelection(body);
+  if (!compute.ok) return { status: compute.status, jsonBody: { code: compute.code, error: compute.error, axis: compute.axis } };
+  const validated = validateSuperMasterAskPayload(compute.selection
+    ? { ...body, reasoningEffort: compute.selection.reasoningEffort } : body);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
+  const askReasoningContext = { question: validated.question, purpose: validated.purpose };
+  const boundedCompute = compute.selection && applyComputeReasoningFloor(compute.selection,
+    resolveDerivedRoleReasoningEffort('ask_agents', askReasoningContext));
+  if (boundedCompute && !boundedCompute.ok) {
+    const { ok, status, ...jsonBody } = boundedCompute;
+    return { status, jsonBody };
+  }
+  const computeSelection = boundedCompute?.selection;
   const deadline = startedAt + validated.timeoutMs;
 
   const member = auth.member;
@@ -1926,6 +1939,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   const scopeIdentity = [member.memberId, smSession.sessionId, validated.question, validated.requiredMcp];
   const requestKey = waitMode ? hashSourceValue(JSON.stringify([smSession.sessionId, auth.sourceMessageId,
     validated.question, [...validated.targets].sort(), validated.requiredMcp, validated.projectRepo, validated.workspaceId,
+    ...(computeSelection ? [computeSelection] : []),
     ...(validated.requireLocalWorkspace === false ? ['no_local_workspace'] : [])])) : '';
   const runId = waitMode
     ? `smr_${requestKey.slice(0, 60)}`
@@ -1959,6 +1973,13 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
         error: `Invalid target heartbeat: ${error.message || error}`,
         checkedAt: nowIso,
       }, { hostId: targetHostId }));
+      continue;
+    }
+    if (computeSelection && !supportsComputeSelection(merged)) {
+      results.push({
+        hostId: targetHostId, displayName: merged.displayName, status: 'failed', answer: '', sources: [],
+        error: 'Target host cannot enforce scoped Copilot compute.', checkedAt: nowIso,
+      });
       continue;
     }
     if (!merged.online) {
@@ -2064,8 +2085,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
 
   const resolvedAskEffort = resolveDerivedRoleReasoningEffort('ask_agents', {
     requestedEffort: validated.reasoningEffort || '',
-    question: validated.question,
-    purpose: validated.purpose,
+    ...askReasoningContext,
   });
   const deadlineAt = new Date(deadline).toISOString();
   const prompt = buildSuperMasterAskPrompt(validated);
@@ -2083,6 +2103,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       ...(waitMode ? { boundedAsk: true, answerReceiptTelemetry: true } : {}),
       ...(waitMode && !target.attempt ? { askLifecycleAcks: true } : {}),
       reasoningEffort: resolvedAskEffort,
+      ...(computeSelection ? { computeSelection } : {}),
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
       ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
