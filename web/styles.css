@@ -9939,6 +9939,19 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
 .inbox-card button, .inbox-anchors a { min-height: 36px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .inbox-anchors a { display: inline-flex; align-items: center; color: var(--link); }
 .inbox-feedback { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.inbox-action-feedback {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.inbox-action-feedback-error {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+}
+.inbox-action-feedback .inbox-feedback { margin: 0; }
+.inbox-action-feedback button { margin-top: 8px; }
 .inbox-card[aria-busy="true"] { opacity: 0.75; }
 @media (max-width: 768px) {
   .modal-card-sm-ledger { height: 100dvh; max-height: 100dvh; max-width: 100%; padding: 0; border: 0; border-radius: 0; }

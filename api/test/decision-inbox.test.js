@@ -1261,7 +1261,51 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal((await f.decide(body)).jsonBody.deduplicated, true);
     assert.equal((await f.store.getWorkOrder('sm', 'order')).appends.length, 1);
   });
+
+  test(`archived Super Master rework queues on the original execution session on ${adapterType}`, async (t) => {
+    const f = await fixture(t, adapterType);
+    await f.store.updateSession('sm', { archivedAt: new Date().toISOString(), rolloverTargetId: 'sm_current' });
+    await f.store.createSession({ sessionId: 'sm_current', hostId: 'worker', memberId: 'owner', isSuperMaster: true });
+
+    const body = f.payload('reject_rework');
+    const result = await f.decide(body);
+    assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.decision.status, 'applied');
+    assert.equal(result.jsonBody.workOrder.bucket, 'in_flight');
+    assert.deepEqual(result.jsonBody.workOrder.appends.map(({ content }) => content), [body.note]);
+    const turns = await f.store.listPendingTurns('worker');
+    assert.deepEqual(turns.map(({ sessionId, turnId }) => [sessionId, turnId]),
+      [['exec', result.jsonBody.workOrder.appends[0].turnId]]);
+  });
 }
+
+test('archived owners do not bypass rework authorization or the execution-session archive', async (t) => {
+  for (const scenario of ['regular room', 'no own active phase', 'archived execution', 'denied member']) {
+    await t.test(scenario, async (t) => {
+      const f = await fixture(t);
+      const archivedAt = new Date().toISOString();
+      await f.store.updateSession('sm', {
+        archivedAt,
+        ...(scenario === 'regular room' ? { isSuperMaster: false, kind: 'room', participants: ['worker'] } : {}),
+      });
+      await f.store.createSession({ sessionId: 'sm_current', hostId: 'worker', isSuperMaster: true,
+        memberId: scenario === 'no own active phase' ? 'kid' : 'owner' });
+      if (scenario === 'no own active phase') {
+        await f.store.createSession({ sessionId: 'sm_other_archive', hostId: 'worker', isSuperMaster: true, memberId: 'owner' });
+        await f.store.updateSession('sm_other_archive', { archivedAt });
+      }
+      if (scenario === 'archived execution') await f.store.updateSession('exec', { archivedAt });
+
+      const result = await f.decide(f.payload('reject_rework'),
+        scenario === 'denied member' ? { cookie: cookie('kid') } : undefined);
+      assert.equal(result.status, 403, JSON.stringify(result.jsonBody));
+      assert.equal(result.jsonBody.code, 'FORBIDDEN');
+      if (scenario !== 'denied member') assert.equal(result.jsonBody.continuation.required, true);
+      assert.equal((await f.store.getWorkOrder('sm', 'order')).appends?.length || 0, 0);
+      assert.equal((await f.store.listPendingTurns('worker')).length, 0);
+    });
+  }
+});
 
 test('nonappendable rework returns a durable structured continuation and remains in Needs Decision', async (t) => {
   const f = await fixture(t);

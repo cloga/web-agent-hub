@@ -10,7 +10,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     const list = document.getElementById('sm-ledger-list');
     const tabs = document.getElementById('sm-ledger-filters');
     const base = {
-      roomId: 'sm', ownerKind: 'super_master', title: '<img src=x onerror=alert(1)> Long decision title '.repeat(3),
+      roomId: 'sm', ownerKind: 'super_master', targetSessionId: 'exec', title: '<img src=x onerror=alert(1)> Long decision title '.repeat(3),
       projectRepo: 'example-owner/web-agent-hub', targetDisplayName: 'Very-long-node-name-without-spaces'.repeat(3),
       createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-12T00:00:00Z',
       headSha: 'a'.repeat(40), summary: 'Latest progress with a long anchor ' + 'x'.repeat(200),
@@ -151,7 +151,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     fail = 'defer';
     const pending = inbox.decide(orders[0], 'ack');
     await Promise.resolve();
-    check([...list.querySelectorAll('[data-ledger-wo-id="decision"] .inbox-actions button')].every((button) => button.disabled), 'prevent double-clicks');
+    const decisionActions = () => list.querySelector('[data-ledger-wo-id="decision"] .inbox-actions');
+    check([...decisionActions().querySelectorAll('button')].every((button) => button.disabled), 'prevent double-clicks');
+    check(decisionActions().nextElementSibling.querySelector('[role="status"]')?.textContent.includes('正在保存'), 'saving status appears by the actions');
     await inbox.decide(orders[0], 'ack');
     check(calls.length === 1, 'one in-flight request');
     release(); await pending;
@@ -174,7 +176,21 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     inbox.drafts.get('sm:decision').note = 'Preserve external APIs and refactor storage.';
     fail = 'continuation';
     await inbox.decide(decision, 'reject_rework');
-    check(list.textContent.includes('新建续跑工单'), 'nonappendable path is explicit');
+    const actions = decisionActions();
+    const feedback = actions.nextElementSibling;
+    const alert = feedback.querySelector('[role="alert"]');
+    const handoff = [...feedback.querySelectorAll('button')].find((button) => button.textContent.includes('新建续跑单'));
+    check(alert?.textContent.includes('新建续跑工单') && alert.textContent.includes('不会自动发送')
+      && handoff && handoff.getBoundingClientRect().height >= 36 && feedback.scrollWidth <= feedback.clientWidth + 1
+      && feedback.nextElementSibling.textContent.includes('打开执行会话')
+      && !feedback.parentElement.querySelector('.inbox-details').open,
+      'visible continuation alert and touch target are between the primary actions and folded details');
+    const continuationCard = feedback.parentElement.cloneNode(true);
+    const decisionCalls = calls.length;
+    handoff.click(); await Promise.resolve();
+    check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
+      && retryPrompts[0].prompt.includes('返工意见：Preserve external APIs and refactor storage.')
+      && calls.length === decisionCalls && rechecks.length === 1, 'one click drafts lineage and feedback without posting another decision or recheck');
     await inbox.decide(decision, 'reject_rework');
     check(DecisionInboxCounts(orders).inFlight === 2, 'successful rework immediately changes bucket/counts');
     const approval = orders.find((order) => order.workOrderId === 'approval');
@@ -228,10 +244,18 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     otherMember.selected = 'in_flight'; otherMember.render([stranded]);
     check(!list.querySelector('[data-decision-retry]') && list.textContent.includes('原操作成员'), 'only the original member can recover their idempotent request');
     orders = orders.filter((order) => order.workOrderId !== 'stranded');
-    window.inboxUiFixture = { inbox, orders, list, tabs, check, modal };
+    window.inboxUiFixture = { inbox, orders, list, tabs, check, modal, continuationCard };
     return { calls: calls.length };
   })()`);
   assert.equal(result.calls, 8, 'Four actions, failure retries and reload recovery, with no duplicate/empty-note submission');
+  await evaluate(`(() => {
+    const { list, tabs, continuationCard } = inboxUiFixture;
+    document.documentElement.dataset.theme = 'tech';
+    tabs.querySelector('[role="tab"]').click();
+    list.replaceChildren(continuationCard);
+    list.querySelector('.inbox-actions').scrollIntoView({ block: 'center' });
+  })()`);
+  await capture(`decision-inbox-continuation-${viewport}`);
   for (const theme of ['tech', 'business', 'playful']) {
     for (const bucket of ['needs_decision', 'in_flight', 'completed_digest']) {
       const metrics = await evaluate(`(() => {

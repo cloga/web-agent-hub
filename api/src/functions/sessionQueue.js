@@ -46,6 +46,7 @@ const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperM
 const {
   prepareSuperMasterHandover, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch,
 } = require('../lib/superMasterSessions');
+const { isPrimaryPhase, canReadPrimaryPhase } = require('../lib/superMasterHandover');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
@@ -244,9 +245,15 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       || (append.orphanRecoveryAttempts && (!canRecoverRunningAppend(workOrder)
         || session.workOrderId !== workOrder.workOrderId || session.workOrderRoomId !== workOrder.roomId))) return null;
     const room = await store.getSession(appendOrder.roomId);
-    if (!room || room.archivedAt || (room.kind !== 'room' && !room.isSuperMaster)
+    if (!room || (room.kind !== 'room' && !room.isSuperMaster)
       || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
       || await isReadonlyWatchSession(store, room)) return null;
+    if (room.archivedAt) {
+      if (!isPrimaryPhase(room)) return null;
+      const phases = await store.listSessionsForMember(member.memberId);
+      if (!phases.some((phase) => !phase.archivedAt && !phase.rolloverTargetId
+        && canReadPrimaryPhase(phase, member, nodeMap))) return null;
+    }
   }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
     const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);

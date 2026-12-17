@@ -14,11 +14,12 @@ function makeInbox(options = {}) {
     children = [];
     dataset = {};
     events = {};
+    attributes = {};
     classList = { add() {} };
     set textContent(value) { this.text = value; this.children = []; }
     get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
     append(...children) { this.children.push(...children); }
-    setAttribute() {}
+    setAttribute(name, value) { this.attributes[name] = value; }
     querySelectorAll() { return []; }
     addEventListener(event, callback) { this.events[event] = callback; }
   }
@@ -46,6 +47,46 @@ test('a project inbox retains individual actions but cannot invoke owner-wide bu
   await inbox.bulkResolve([order.workOrderId]);
   await inbox.decide(order, 'resolve');
   assert.deepEqual(requests, ['/api/super-master/work-orders/decision/decision']);
+});
+
+test('rework feedback sits by the actions and only a continuation error offers a draft handoff', async () => {
+  const prompts = [];
+  let continuation;
+  let chatFailed = true;
+  const { inbox, list } = makeInbox({
+    api: async () => { throw Object.assign(new Error('Append unavailable'), { status: 403, data: { continuation } }); },
+    chatRetry: async (order, prompt) => {
+      if (chatFailed) throw new Error('未找到可用的 Super Master');
+      prompts.push(prompt);
+    },
+  });
+  const order = { roomId: 'sm_previous', workOrderId: 'order', targetSessionId: 'exec',
+    bucket: 'needs_decision', status: 'failed' };
+  const key = 'sm_previous:order';
+  inbox.drafts.set(key, { note: '保留公开 API\n只重做存储层。', rework: true });
+  inbox.render([order]);
+  const inlineFeedback = () => {
+    const { children } = list.children.find((card) => card.dataset.ledgerWoId === 'order');
+    const actions = children.findIndex((node) => node.children.some((button) => button.dataset.decisionAction === 'reject_rework'));
+    assert.equal(children[actions + 2].children[0]?.textContent, '打开执行会话');
+    assert.equal(children[actions + 3].children[0]?.textContent, '查看详情');
+    const banner = children[actions + 1];
+    assert.equal(banner.children[0]?.attributes.role, 'alert');
+    return banner;
+  };
+  await inbox.decide(order, 'reject_rework');
+  assert.equal(inlineFeedback().children.length, 1);
+
+  continuation = { required: true };
+  await inbox.decide(order, 'reject_rework');
+  assert.match(inlineFeedback().textContent, /意见已保留.*不会自动发送/);
+  const handoff = () => inlineFeedback().children.find((child) => child.textContent === '发给 Super Master 新建续跑单');
+  await handoff().events.click();
+  assert.match(inlineFeedback().textContent, /打开聊天失败/);
+  chatFailed = false;
+  await handoff().events.click();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /continuationOf: sm_previous\/order\n返工意见：保留公开 API\n只重做存储层。/);
 });
 
 function openSection(parent, label) {
