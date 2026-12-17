@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('./anomalyInbox');
+const { isRetiredWorkOrder, reconcileClosedHumanBoundary } = require('./humanBoundaryGate');
 const {
   DUE_SWEEP_PAGE_SIZE,
   DEFAULT_RESERVED_DUE_CAPACITY,
@@ -1028,6 +1029,10 @@ function createRoomBatchReconciler({
     };
     async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      if (isRetiredWorkOrder(wo)) {
+        await runFollowupReconcile(wo);
+        return;
+      }
       queuePostMerge(wo);
       const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs)
         && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master');
@@ -1672,8 +1677,21 @@ function createRoomBatchReconciler({
       let regularActiveReconciled = 0;
       let reachedEndOfRoom = false;
       const processRegularBatch = async (orders) => {
-        for (const order of orders) {
+        for (let order of orders) {
           checkDeadline();
+          try {
+            const repaired = await reconcileClosedHumanBoundary(store, order);
+            if (repaired) {
+              order = repaired;
+              workOrdersReconciled += 1;
+            }
+          } catch (error) {
+            if (stopped()) throw error;
+            recordIsolatedError({
+              roomId: redact(room.sessionId, 100), workOrderId: redact(order.workOrderId, 100),
+              error: redact(error.message, 240),
+            });
+          }
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {

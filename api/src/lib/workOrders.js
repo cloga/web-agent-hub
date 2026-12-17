@@ -3,8 +3,8 @@
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { configuredPremergeRepos, normalizeRepo } = require('./githubAuth');
-const { hasPendingMergeReceipt, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
-const { summarizeFollowupHook, TERMINAL_FOLLOWUP_STATUSES } = require('./workOrderFollowup');
+const { isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
+const { summarizeFollowupHook } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
 const { sameOrder } = require('./workOrderContinuation');
@@ -246,17 +246,6 @@ function summarizeWorkOrder(workOrder) {
   };
 }
 
-function isActiveWorkOrderForStatus(wo) {
-  const status = String(wo.status || '').toLowerCase();
-  return !TERMINAL_STATUSES.has(status) || hasPendingMergeReceipt(wo)
-    || (!wo.humanResolvedAt && status !== 'stopped' && (wo.verificationReworkPending === true
-      || ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(wo.verificationStatus)))
-    || (Array.isArray(wo.appends) && wo.appends.some(
-      (append) => append && [WORK_ORDER_APPEND_STATUSES.QUEUED, WORK_ORDER_APPEND_STATUSES.RUNNING].includes(append.status),
-    ))
-    || Boolean(wo.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(wo.followupHook.status));
-}
-
 function appendResultOrdering(appends) {
   const turns = new Set(appends.map((append) => append.turnId).filter(Boolean));
   const completions = new Set(appends.map((append) => append.completedAt).filter(Boolean));
@@ -315,6 +304,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     ...(wo.followupHook ? { followup: summarizeFollowupHook(wo.followupHook) } : {}),
     ...(wo.pivotRoot ? { pivotRoot: ref(wo.pivotRoot) } : {}),
     summary: { ...summary, title, status, executionMode, acceptanceCriteriaCount: acceptanceCriteria?.length || 0 },
+    ...(needsHumanDecision(wo) ? { needsHumanDecision: true } : {}),
     appendCount: summary.appendCount,
     activeAppendCount: summary.activeAppendCount,
     latestAppendStatus: summary.latestAppendStatus,
@@ -952,7 +942,7 @@ module.exports = {
   compactWorkOrderForStatus,
   compactStoredWorkOrderForStatus,
   compactWorkOrderStatusList,
-  isActiveWorkOrderForStatus,
+  isActiveWorkOrderForStatus: isActiveWorkOrder,
   executionModeLabel,
   isWorkOrderDispatchMessage,
   buildWorkOrderPrompt,

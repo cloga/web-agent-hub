@@ -1544,7 +1544,7 @@ test('directory drops to minimal host cards when tier one has room for zero prio
     // At this size the larger cards leave 10 bytes for pointers.
     hubControlPlane: { padding: 'x'.repeat(15220) },
   };
-  assert.equal(compactSuperMasterDirectory(directory, new Set(['completed'])), true);
+  assert.equal(compactSuperMasterDirectory(directory), true);
   assert.ok(toolBytes(directory) < 16000);
   assert.ok(directory.activeWorkOrders.some(({ workOrderId }) => workOrderId === 'verify'),
     'must use minimal host cards instead of dropping every priority pointer');
@@ -1618,7 +1618,7 @@ test('seven-host directory prioritizes live and then blocked work under a 160+ o
   assert.ok(toolBytes(body) < 16000);
   assert.equal(body.directoryTelemetryCompacted, true);
   assert.equal(body.activeWorkOrdersTruncated, true);
-  assert.equal(body.activeWorkOrdersTotalCount, orders.length);
+  assert.equal(body.activeWorkOrdersTotalCount, highPriority.length + 160);
   assert.deepEqual(new Set(body.agents.map(({ hostId }) => hostId)), new Set(hosts));
   for (const agent of body.agents) {
     const i = hosts.indexOf(agent.hostId);
@@ -1823,6 +1823,60 @@ test('directory rolls up queued_blocked backlog before changing discovery cards 
   t.diagnostic(`${bytes} tool bytes; ${omitted}/${total} queue pointers rolled up`);
 });
 
+test('1,097 historical dirty orders do not crowd active work or routing out of the directory', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  const at = new Date().toISOString();
+  await store.upsertHost({
+    hostId: 'worker',
+    scheduledTasks: [{ taskId: 'nightly', title: 'Nightly verification', schedule: 'daily', lastSuccessAt: at }],
+    loadSummary: { cpuPct: 20, memoryPct: 40, sampledAtMs: Date.now() },
+  });
+  const closure = [
+    { status: 'completed', verificationStatus: 'verified', pendingHumanApproval: false, releaseStatus: { stage: 'deployed' } },
+    { status: 'blocked', verificationStatus: 'superseded', pendingHumanApproval: true },
+    { status: 'timed_out', archivedAt: at, pendingHumanApproval: true },
+  ];
+  for (let n = 0; n < 6; n += 1) {
+    const roomId = `historical_${n}`;
+    await store.createSession({
+      sessionId: roomId, hostId: n ? 'worker' : 'room', memberId: 'owner',
+      ...(n ? { isSuperMaster: true, archivedAt: at } : { kind: 'room' }),
+    });
+    for (let i = n; i < 1097; i += 6) {
+      await store.createWorkOrder(roomId, {
+        workOrderId: `dirty_${i}`, title: `Historical delivery ${i}`, ...closure[i % closure.length],
+        escalationTier: 'needs_human_decision', blockedAsWork: { state: 'awaiting_human_decision' },
+        followupHook: { status: ['received', 'wake_pending', 'blocked'][i % 3] },
+      });
+    }
+  }
+  await store.createWorkOrder(session.sessionId, { workOrderId: 'running', status: 'running' });
+  await store.createWorkOrder(session.sessionId, { workOrderId: 'l3', status: 'completed', pendingHumanApproval: true });
+
+  const response = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
+  assert.equal(response.status, 200);
+  const body = response.jsonBody;
+  assert.deepEqual(body.activeWorkOrders.map((order) => order.workOrderId).sort(), ['l3', 'running']);
+  assert.equal(body.activeWorkOrders.find((order) => order.workOrderId === 'l3').needsHumanDecision, true);
+  assert.equal(body.activeWorkOrdersTruncated, undefined);
+  assert.equal(body.groups.find((group) => group.sessionId === 'historical_0').activeWorkOrderCount, 0);
+  assert.ok(body.scheduledTasks.some((task) => task.taskId === 'nightly'));
+  assert.ok(body.referenceableSessions.some((ref) => ref.sessionId === 'historical_1'));
+  assert.equal(body.agents.find((agent) => agent.hostId === 'worker').loadSummary.cpuPct, 20);
+  assert.ok(toolBytes(body) <= 16000);
+  assert.equal(body.directoryMetadataTruncated, undefined);
+  assert.equal(body.scheduledTaskPreviewsTruncated, undefined);
+  const currentLedger = await handleSuperMasterWorkOrders(makeReq({
+    headers: { cookie }, url: 'http://localhost/api/super-master/work-orders?status=active',
+  }));
+  assert.deepEqual(currentLedger.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['l3', 'running']);
+  const historicalStatus = await handleListWorkOrders(makeReq({
+    headers: { cookie }, params: { sessionId: 'historical_0' }, query: new URLSearchParams('status=active&compact=true'),
+  }));
+  assert.equal(historicalStatus.status, 200);
+  assert.equal(historicalStatus.jsonBody.totalCount, 0);
+});
+
 test('directory reconciles only queued_blocked orders with durable closure evidence', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   const archivedRoom = 'previous_phase';
@@ -1926,9 +1980,9 @@ test('directory omits heavy work-order fields, preserves full task details, and 
   const result = await handleSuperMasterDirectory(makeReq({ headers: { cookie } }));
   assert.equal(result.status, 200);
   const { activeWorkOrders, delegatedWorkOrders, pendingVerifications } = result.jsonBody;
-  assert.ok(activeWorkOrders.length >= 3 && activeWorkOrders.length <= 18);
+  assert.equal(activeWorkOrders.length, 3);
   assert.equal(delegatedWorkOrders.length, activeWorkOrders.length);
-  assert.equal(result.jsonBody.workOrderHistoryTruncated, true);
+  assert.equal(result.jsonBody.activeWorkOrdersTruncated, undefined);
   assert.equal(pendingVerifications.length, 1);
   for (const order of activeWorkOrders) {
     for (const field of ['prompt', 'configSnapshot', 'acceptanceCriteria', 'verificationEvidence', 'appends', 'nodes']) {
@@ -2083,7 +2137,7 @@ test('work-order ledger filters execution and all pending verification phases be
   for (const sample of samples) await store.createWorkOrder(session.sessionId, sample);
   for (const [status, expected] of [
     ['all', samples.map((order) => order.workOrderId)],
-    ['active', ['live', 'queued']],
+    ['active', ['live', 'queued', 'pending_verification', 'preparing', 'verifying']],
     ['pending_verification', ['pending_verification', 'preparing', 'verifying']],
     ['terminal', ['done', 'failed']],
   ]) {
@@ -2150,7 +2204,7 @@ test('ledger view omits discovery and static text while retaining live and recen
     assert.equal(response.status, 200);
     assert.equal(response.headers['Cache-Control'], 'no-store');
     assert.equal(response.jsonBody.view, 'ledger');
-    assert.equal(response.jsonBody.activeWorkOrders.length, 20);
+    assert.equal(response.jsonBody.activeWorkOrders.length, 18);
     assert.deepEqual(response.jsonBody.referenceableSessions, []);
     assert.deepEqual(response.jsonBody.agents, []);
     assert.deepEqual(response.jsonBody.scheduledTasks, []);
@@ -4293,9 +4347,8 @@ test('Scenario 2 & Phase 1 delegation: Super Master can dispatch/append/stop wor
       { log() {} },
     );
     assert.equal(hostDirRes.status, 200);
-    const woEntry = hostDirRes.jsonBody.activeWorkOrders.find((w) => w.workOrderId === workOrderId);
-    assert.ok(woEntry, 'Host-authenticated Super Master directory should return latest work orders');
-    assert.ok(['failed', 'stopped', 'cancelled'].includes(woEntry.status));
+    assert.ok(!hostDirRes.jsonBody.activeWorkOrders.some((w) => w.workOrderId === workOrderId),
+      'Stopped orders remain in task history, not in the host-authenticated active directory');
 
     // 4b. Super Master can also dispatch to a Group whose leadHostId is the same host as Super Master
     const sameLeadRoom = await store.createSession({

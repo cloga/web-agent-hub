@@ -1,5 +1,6 @@
 'use strict';
 
+const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
 const projects = require('./projectStorage');
@@ -1971,6 +1972,7 @@ class AzureStorageStore {
       if (!outcome || outcome.abort) {
         return { workOrder: existing, result: outcome ? outcome.result : null };
       }
+      if (outcome.maintenance && entity.checkpointSessionId) return { workOrder: existing, result: null };
       if (entity.checkpointSessionId) await invalidateWakeCheckpoint(this, entity, outcome.checkpointGuard);
       if (outcome.checkpointGuard) {
         if (!entity.etag || entity.etag === '*') throw new Error('A checkpoint reservation requires a storage ETag.');
@@ -1984,7 +1986,9 @@ class AzureStorageStore {
         }
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
+      const nextOrder = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
+      Object.assign(nextOrder, closedHumanBoundaryPatch(nextOrder));
+      const updated = outcome.maintenance ? nextOrder : fitWorkOrderRecordToBudget(nextOrder);
       const payloadFields = await this._packWorkOrderPayload(updated);
       try {
         const next = {

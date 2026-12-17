@@ -15,11 +15,11 @@ const {
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const {
-  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch, retainsHandoverException,
+  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch,
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { classifyWorkOrder } = require('./workOrderInbox');
+const { isActiveWorkOrder } = require('./workOrderInbox');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
 const PHASE_MESSAGE_THRESHOLD = 200;
@@ -79,10 +79,8 @@ async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
     (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true }))
       .filter((order) => {
         const targets = order.targetHostIds || Object.keys(order.nodes || {});
-        return targets.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-          && (classifyWorkOrder(order) !== 'completed_digest'
-            || retainsHandoverException(order)
-            || (order.status === 'completed' && !order.verificationStatus));
+        return isActiveWorkOrder(order)
+          && targets.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null));
       }).map((order) => ({ ...order, roomId: owner.sessionId }))
   )));
   return lists.flat();

@@ -3022,13 +3022,13 @@ test('active work orders include archived owners and pending acceptance, excludi
   });
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
   const orders = await loadSuperMasterActiveWorkOrders(store, member, new Map());
-  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'escalation', 'incomplete', 'pending']);
+  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending']);
   const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages: [], activeWorkOrders: orders });
   assert.match(summary, /sm\/active \[running\]/);
   assert.match(summary, /sm\/pending \[verifying\]/);
   assert.match(summary, /sm\/decision \[needs_human_decision\]/);
-  assert.match(summary, /sm\/escalation \[escalated\]/);
-  assert.match(summary, /sm\/incomplete \[lead_triage_incomplete\]/);
+  assert.doesNotMatch(summary, /sm\/escalation/);
+  assert.doesNotMatch(summary, /sm\/incomplete/);
   const limited = { memberId: 'kid', role: 'member', allowedHosts: ['a'] };
   await store.createWorkOrder('sm', { workOrderId: 'hidden', status: 'running', targetHostIds: ['b'] });
   const nodes = new Map([['a', { allowedMembers: ['kid'] }], ['b', { allowedMembers: ['owner'] }]]);

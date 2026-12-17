@@ -15,7 +15,6 @@ const {
 } = require('../src/lib/workOrderDependencies');
 const { isClosedForSweep } = require('../src/lib/dueWorkOrderSweep');
 const { isActiveWorkOrderForStatus } = require('../src/lib/workOrders');
-const { TERMINAL_STATUSES } = require('../src/lib/workOrderInbox');
 const { compactSuperMasterDirectory } = require('../src/lib/superMaster');
 
 const originalLoad = Module._load;
@@ -372,7 +371,7 @@ test('permanently blocked queues retire even when dependencyState already record
     ...(order === sibling ? { summary: 'x'.repeat(16_000) } : {}),
   }));
   const directory = { agents: [], activeWorkOrders, delegatedWorkOrders: [], groups: [] };
-  assert.equal(compactSuperMasterDirectory(directory, TERMINAL_STATUSES,
+  assert.equal(compactSuperMasterDirectory(directory,
     new Map([[sibling.workOrderId, { tier: 0, createdAt: nowMs }]])), true);
   assert.equal(directory.queuedBlockedSummary.total, 1);
   assert.deepEqual(await promote(), { changed: false, state: 'skipped' });

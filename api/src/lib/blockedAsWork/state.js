@@ -3,7 +3,7 @@
 const { sha256Hex } = require('../auth');
 const { computeCriteriaDigest } = require('../criticAcceptance');
 const { normalizeRepo } = require('../githubAuth');
-const { evaluateHumanBoundaryGate, HUMAN_TIER } = require('../humanBoundaryGate');
+const { evaluateHumanBoundaryGate, hasHumanBoundary, HUMAN_TIER } = require('../humanBoundaryGate');
 const { sanitizeId } = require('../protocol');
 const { MAX_VERIFICATION_REJECTIONS, canUseBoundedPivot } = require('../superMaster');
 const { sameOrder } = require('../workOrderContinuation');
@@ -561,21 +561,8 @@ async function resolveTrustedBudgetLineage(store, workOrder, room = null) {
 }
 
 function hasActiveHumanDecisionGate(workOrder, state = null, rootOrder = null) {
-  const orders = [workOrder, rootOrder].filter(Boolean);
-  for (const ord of orders) {
-    if (ord.pendingHumanApproval === true
-      || ord.pendingApproval === true
-      || ord.escalationTier === HUMAN_TIER
-      || ord.blockedAsWork?.state === 'awaiting_human_decision'
-      || ord.blockedAsWork?.blockerType === 'l3_human_decision') {
-      return true;
-    }
-  }
-  return Boolean(
-    state?.state === 'awaiting_human_decision'
-    || state?.blockerType === 'l3_human_decision'
-    || state?.unblockAction?.requiresL3Approval === true,
-  );
+  return Boolean((workOrder && hasHumanBoundary(state ? { ...workOrder, blockedAsWork: state } : workOrder))
+    || (rootOrder && hasHumanBoundary(rootOrder)));
 }
 
 function hasActiveL3Boundary(workOrder, state = null, rootOrder = null) {

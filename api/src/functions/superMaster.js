@@ -76,10 +76,12 @@ const {
 } = require('../lib/superMasterCadence');
 const { CATEGORIES, summarizeAnomalies, recordAnomaly } = require('../lib/anomalyInbox');
 const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol');
+const { isCurrentMergedDelivery } = require('../lib/humanBoundaryGate');
 const {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets, summarizeStaleCleanupCandidates,
   workOrderInboxState, validateHumanDecision, humanDecisionStateError,
-  isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary, TERMINAL_STATUSES,
+  isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, hasLiveWork, hasHumanBoundary,
+  isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
   isFailedHistory, hasConfirmedMerge, inboxRepo,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 } = require('../lib/workOrderInbox');
@@ -366,10 +368,6 @@ async function resolveSuperMasterReadCaller(request, store, options) {
   return canAccessAvailableHost(caller.member, hostId, node, heartbeat) ? caller : CALLER_HOST_FORBIDDEN;
 }
 
-const TERMINAL_WORK_ORDER_STATUSES = new Set([
-  'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
-  'error', 'stopped', 'cancelled', 'canceled',
-]);
 const PENDING_WORK_ORDER_VERIFICATIONS = new Set(['pending_verification', 'preparing', 'verifying']);
 
 async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { projection = 'full' } = {}) {
@@ -538,7 +536,7 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     [...nodeMap].map(([id, node]) => [id, canMemberAccessAgentNode(member, id, node)]).sort(),
     owners.map(({ sessionId, isSuperMaster, title, projectRepo }) => [sessionId, isSuperMaster, title, projectRepo]),
   ];
-  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket])).digest('hex');
+  const viewKey = crypto.createHash('sha256').update(JSON.stringify([member.memberId, member.role, status, bucket, 'active-v2'])).digest('hex');
   const slice = (snapshot) => ({ ...snapshot, orders: snapshot.orders.slice(offset, offset + limit) });
 
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -560,10 +558,10 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     let expiresAt = null;
     for (const { ownerSession, order, projection } of records) {
       const pending = PENDING_WORK_ORDER_VERIFICATIONS.has(order.verificationStatus);
-      const terminal = TERMINAL_WORK_ORDER_STATUSES.has(String(order.status || 'queued').toLowerCase()) && !pending;
-      if (status === 'pending_verification' && !pending) continue;
-      if (status === 'terminal' && !terminal) continue;
-      if (status === 'active' && (terminal || pending)) continue;
+      const active = isActiveWorkOrder(projection);
+      if (status === 'pending_verification' && (!active || !pending)) continue;
+      if (status === 'terminal' && active) continue;
+      if (status === 'active' && !active) continue;
       if (bucket !== 'all' && projection.bucket !== bucket) continue;
       orders.push(summarizeWorkOrder(ownerSession, order, projection));
       if (!projection.autoArchivedReason) {
@@ -1573,26 +1571,15 @@ async function handleSuperMasterDirectory(request) {
 
   const seenWorkOrderIds = new Set();
   for (const { ownerSession, list } of workOrdersByOwner) {
-    const isRoomOwner = ownerSession.kind === 'room';
-    if (isRoomOwner) {
-      const activeCount = list.filter((w) => w && ['queued', 'running', 'retrying'].includes(String(w.status || '').toLowerCase())).length;
-      groups.push({
-        sessionId: ownerSession.sessionId,
-        title: ownerSession.title || 'Group Chat',
-        projectRepo: ownerSession.projectRepo || null,
-        participants: Array.isArray(ownerSession.participants) ? ownerSession.participants : [],
-        leadHostId: ownerSession.leadHostId || '',
-        stopped: Boolean(ownerSession.activeHopChain && ownerSession.activeHopChain.stopped),
-        updatedAt: ownerSession.updatedAt || ownerSession.createdAt || '',
-        activeWorkOrderCount: activeCount,
-        totalWorkOrderCount: list.length,
-      });
-    }
-
+    const activeBefore = activeWorkOrders.length;
     for (const wo of list) {
-      if (!wo || !wo.workOrderId) continue;
+      if (!wo?.workOrderId || !canAccessWorkOrder(member, wo, nodeMap)) continue;
       if (seenWorkOrderIds.has(wo.workOrderId)) continue;
       seenWorkOrderIds.add(wo.workOrderId);
+      if (!isActiveWorkOrder(wo)) {
+        if (wo.status === 'queued_blocked' && (isClosed(wo) || isCurrentMergedDelivery(wo))) queuedBlockedReconciled++;
+        continue;
+      }
       if (wo.status === 'queued_blocked' && !directoryQueueOrderProtected(wo)) {
         const replacement = wo.continuationReservation?.replacement;
         const source = { roomId: ownerSession.sessionId, workOrderId: wo.workOrderId };
@@ -1616,12 +1603,25 @@ async function handleSuperMasterDirectory(request) {
       ];
       const pointer = Object.fromEntries(pointerKeys.filter((key) => summary[key] !== undefined)
         .map((key) => [key, summary[key]]));
-      if (!wo.humanResolvedAt && hasHumanBoundary(wo)) pointer.needsHumanDecision = true;
+      if (needsHumanDecision(wo)) pointer.needsHumanDecision = true;
       if (isUnifiedPremergeOrder(wo)) pointer.verificationStrategy = wo.verificationStrategy;
       if (wo.mergeState?.status) pointer.mergeStatus = wo.mergeState.status;
       pointer.title = Array.from(summary.title).slice(0, 80).join('');
       if (summary.summary) pointer.summary = Array.from(summary.summary).slice(0, 60).join('');
       activeWorkOrders.push(pointer);
+    }
+    if (ownerSession.kind === 'room') {
+      groups.push({
+        sessionId: ownerSession.sessionId,
+        title: ownerSession.title || 'Group Chat',
+        projectRepo: ownerSession.projectRepo || null,
+        participants: Array.isArray(ownerSession.participants) ? ownerSession.participants : [],
+        leadHostId: ownerSession.leadHostId || '',
+        stopped: Boolean(ownerSession.activeHopChain && ownerSession.activeHopChain.stopped),
+        updatedAt: ownerSession.updatedAt || ownerSession.createdAt || '',
+        activeWorkOrderCount: activeWorkOrders.length - activeBefore,
+        totalWorkOrderCount: list.length,
+      });
     }
   }
 
@@ -1629,15 +1629,7 @@ async function handleSuperMasterDirectory(request) {
   agents.sort((a, b) => Number(b.online) - Number(a.online)
     || (a.online && b.online ? byLoad(a, b) : 0) || a.hostId.localeCompare(b.hostId));
   sortWorkOrderSummaries(activeWorkOrders);
-  const terminalStatuses = TERMINAL_WORK_ORDER_STATUSES;
-  let terminalCount = 0;
-  const directoryWorkOrders = activeWorkOrders.filter((w) => (
-    w.needsHumanDecision || w.verificationStatus === 'needs_human_decision'
-    || PENDING_WORK_ORDER_VERIFICATIONS.has(w.verificationStatus)
-    || !terminalStatuses.has(String(w.status).toLowerCase())
-    || terminalCount++ < 15
-  ));
-  const delegatedWorkOrders = directoryWorkOrders
+  const delegatedWorkOrders = activeWorkOrders
     .filter((w) => Boolean(w.dispatchedBySuperMasterSessionId) || w.ownerKind === 'super_master')
     .map((w) => ({
       workOrderId: w.workOrderId,
@@ -1688,15 +1680,14 @@ async function handleSuperMasterDirectory(request) {
     groups: ledgerView ? [] : groups,
     scheduledTasks: ledgerView ? [] : scheduledTasks,
     serverTasks: (await getSuperMasterCadence({ store, member })).tasks,
-    activeWorkOrders: directoryWorkOrders,
+    activeWorkOrders,
     delegatedWorkOrders,
     pendingVerifications,
     referenceableSessions,
     workOrderSummariesCompacted: true,
     ...(queuedBlockedReconciled ? { queuedBlockedReconciled } : {}),
-    ...(directoryWorkOrders.length < activeWorkOrders.length ? { workOrderHistoryTruncated: true } : {}),
   };
-  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities, activeWorkOrders.length)) {
+  if (!compactSuperMasterDirectory(jsonBody, queuePriorities)) {
     return {
       status: 413,
       headers: { 'Cache-Control': 'no-store' },

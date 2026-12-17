@@ -6,6 +6,7 @@ const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
 const { sanitizeCopilotQuota } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
 
@@ -919,10 +920,13 @@ function buildWorkOrderListSummary(record) {
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(hasBlockedHumanDecision(record.blockedAsWork) ? { blockedAsWork: { state: 'awaiting_human_decision' } } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
       ...compactPrIdentity(record.mergeState),
       mergedAt: record.mergeState.mergedAt,
+      ...(record.mergeState.reconciliation?.externalGeneration
+        ? { reconciliation: { externalGeneration: record.mergeState.reconciliation.externalGeneration } } : {}),
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
