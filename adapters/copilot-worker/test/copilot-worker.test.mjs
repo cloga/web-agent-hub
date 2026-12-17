@@ -1030,6 +1030,66 @@ test('SDK warmup resolving while initial heartbeat is in-flight queues an immedi
 
   assert.equal(heartbeats.length, 2);
   assert.equal(heartbeats[1].controlPlane.sdkAvailable, true);
+});
+
+test('first quota and auth-refresh quota are sent without waiting for the heartbeat interval', { timeout: 5000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-quota-heartbeat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(WebAgentHubBridge.prototype, 'start', function () { return this.sendHeartbeat(); });
+  const heartbeats = [];
+  const probes = [];
+  const quota = (remainingPercentage) => ({ quotaSnapshots: { chat: { remainingPercentage } } });
+  let holdNextHeartbeat = false;
+  let releaseHeartbeat;
+  const bridge = createCopilotHubBridge({
+    NODE_ENV: 'production',
+    COPILOT_HUB_URL: 'https://hub.example',
+    COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_WORKSPACES_ROOT: root,
+  }, {
+    getWorkspaceTree: () => [],
+    getToolchains: () => null,
+    getMcpServers: () => [],
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async stop() {}
+        rpc = { account: { getQuota: () => new Promise((resolve) => probes.push(resolve)) } };
+      },
+    }),
+    fetchImpl: async (url, opts) => {
+      heartbeats.push(JSON.parse(opts.body));
+      if (holdNextHeartbeat) {
+        holdNextHeartbeat = false;
+        await new Promise((resolve) => { releaseHeartbeat = resolve; });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  t.after(() => bridge.stop());
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await bridge.start();
+  await flush();
+  assert.equal(heartbeats.at(-1).controlPlane.sdkAvailable, true);
+  assert.equal(heartbeats.at(-1).copilotQuota, null);
+  const initialCount = heartbeats.length;
+  probes[0](quota(95));
+  await flush();
+  assert.equal(heartbeats.length, initialCount + 1);
+  assert.deepEqual(heartbeats.at(-1).copilotQuota.quotaSnapshots, quota(95).quotaSnapshots);
+
+  await bridge.runner.invalidateAuthCache();
+  holdNextHeartbeat = true;
+  const inFlight = bridge.sendHeartbeat();
+  await flush();
+  assert.equal(heartbeats.at(-1).copilotQuota, null);
+  probes[1](quota(72));
+  await flush();
+  assert.equal(heartbeats.at(-1).copilotQuota, null, 'do not overlap the current heartbeat');
+  releaseHeartbeat();
+  await inFlight;
+  assert.deepEqual(heartbeats.at(-1).copilotQuota.quotaSnapshots, quota(72).quotaSnapshots);
   assert.equal(heartbeats[1].controlPlane.readonlyCapable, true);
 });
 
