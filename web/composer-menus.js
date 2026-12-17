@@ -55,12 +55,12 @@
     });
   }
 
-  function createCopilotQuotaSection(group) {
+  function createCopilotQuotaSection({ group, menu, button }) {
     const arc = group.querySelector('.copilot-quota-arc');
     const details = group.querySelector('.copilot-quota-details');
     const usageBySession = new Map();
 
-    function render(context, menuOpen) {
+    function renderGroup(context, menuOpen) {
       group.classList.toggle('hidden', !context);
       details.replaceChildren();
       if (!context) {
@@ -122,6 +122,15 @@
       }
       if (Number.isFinite(updatedAt)) addLine(`更新于 ${new Date(updatedAt).toLocaleString()}`, 'copilot-quota-note');
       return alert;
+    }
+
+    function render(context, modeLabel) {
+      const alert = renderGroup(context, !menu.classList.contains('hidden'));
+      if (alert) button.dataset.quotaState = alert.status;
+      else delete button.dataset.quotaState;
+      const label = `更多 · ${modeLabel}${alert ? ` · ${alert.label}` : ''}`;
+      button.title = label;
+      button.setAttribute('aria-label', label);
     }
 
     function remember(key, raw, at) {

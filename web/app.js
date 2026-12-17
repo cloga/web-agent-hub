@@ -12644,7 +12644,9 @@
   };
 
   const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection } = window.HubComposerMenus;
-  const quotaSection = createCopilotQuotaSection(els.copilotQuotaGroup);
+  const quotaSection = createCopilotQuotaSection({
+    group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
+  });
 
   function copilotQuotaContext(session) {
     if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
@@ -12656,13 +12658,7 @@
 
   function renderCopilotQuota() {
     const context = state.gameRoom?.active ? null : copilotQuotaContext(getActiveSession());
-    const alert = quotaSection.render(context, !els.composerMoreMenu.classList.contains('hidden'));
-    const button = els.composerMoreBtn;
-    if (alert) button.dataset.quotaState = alert.status;
-    else delete button.dataset.quotaState;
-    const label = `更多 · ${els.composerModeStatus.textContent}${alert ? ` · ${alert.label}` : ''}`;
-    button.title = label;
-    button.setAttribute('aria-label', label);
+    quotaSection.render(context, els.composerModeStatus.textContent);
   }
 
   function renderExecutionModes() {
