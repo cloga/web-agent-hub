@@ -641,6 +641,20 @@ async function submitSessionTurn(store, sessionId, member, body, options) {
   }
 }
 
+async function submitInteractiveSessionTurn(store, session, member, body) {
+  const { submitTurnForMember } = require('./sessions');
+  const response = await submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
+  if (response.status === 202 && response.jsonBody.queued) {
+    const { sessionId } = response.jsonBody;
+    try {
+      await drainSessionQueue(store, sessionId);
+    } catch (error) {
+      console.error('[session.queue] Accepted input retained for heartbeat drain.', sessionId, error.message);
+    }
+  }
+  return response;
+}
+
 const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
 
 function resolveActiveTurnCreatedMs(turnId, turn) {
@@ -1373,7 +1387,7 @@ app.http('sessionQueueRecover', {
 });
 
 module.exports = {
-  handleSessionQueue, enqueueSessionTurn, submitSessionTurn, drainSessionQueue, flushSessionOutbox, settleSessionQueue, recoverHostQueues,
+  handleSessionQueue, enqueueSessionTurn, submitSessionTurn, submitInteractiveSessionTurn, drainSessionQueue, flushSessionOutbox, settleSessionQueue, recoverHostQueues,
   filterQueuePendingTurns, resolveQueueMember, recoverNativeContextTurn, continueNativeContextReplay,
   broadcastSessionQueue: (session) => (session ? broadcastQueue(queueSnapshot(session)) : Promise.resolve()),
 };

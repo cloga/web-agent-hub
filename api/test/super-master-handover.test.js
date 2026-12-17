@@ -888,13 +888,13 @@ test('Super Master: a later receipt cannot settle an acknowledged sibling on eit
   for (const adapterType of ['copilot-cli', 'dsh']) {
     await store.saveAgentNode({ ...await store.getAgentNode('a'), adapterType });
     await store.upsertHost({ hostId: 'a', adapterType });
+    const later = await submit('A later instruction');
     const older = `t_followup_batch_${adapterType}`;
     await registerBackgroundTurn(store, older);
-    const active = (await store.getSession('sm')).queueActiveTurns[older];
-    await store.updateSession('sm', { queueActiveTurns: { [older]: {
-      ...active, deliveredAt: new Date(Date.now() - 120000).toISOString(),
+    const { queueActiveTurns } = await store.getSession('sm');
+    await store.updateSession('sm', { queueActiveTurns: { ...queueActiveTurns, [older]: {
+      ...queueActiveTurns[older], deliveredAt: new Date(Date.now() - 120000).toISOString(),
     } } });
-    const later = await submit('A later instruction');
     const tail = `Waiting on ${adapterType}`;
     await handleSessionQueue(req({ prompt: tail, clientItemId: adapterType }, headers, { sessionId: 'sm' }), { operation: 'POST' });
     assert.equal((await reply(later.jsonBody.turnId)).status, 201);
@@ -1264,14 +1264,15 @@ async function prepareHiddenWake(store, {
 }
 
 async function enqueueHiddenWake(store, { batch = false, resumePending = false, ack = true, live = false } = {}) {
-  const epoch = (await store.getSession('sm')).runnerEpoch || 1;
+  const { runnerEpoch: epoch = 1, lastHumanActivityAt } = await store.getSession('sm');
+  const nowMs = Math.max(Date.now(), (Date.parse(lastHumanActivityAt) || 0) + 45000);
   const { orders, wakeOptions } = await prepareHiddenWake(store, { batch, interrupt: resumePending, live });
   if (batch) {
     await store.upsertHost({ hostId: 'a', modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.3-astra'] });
-    const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders });
+    const result = await flushCoalescedFollowupBatches({ ...wakeOptions, orders, nowMs });
     assert.equal(result.dispatchedItems, 2);
   } else {
-    await wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0] });
+    await wakeWorkOrderFollowup({ ...wakeOptions, order: orders[0], nowMs });
   }
   const currentOrders = await Promise.all(orders.map((order) => store.getWorkOrder('sm', order.workOrderId)));
   const { wakeTurnId, wakeMessageId } = currentOrders[0].followupHook;
@@ -1341,6 +1342,7 @@ test('native context: a room sweep retries an interrupted single wake before bat
   const replay = sent.filter((event) => event.type === 'turn.start').at(-1);
   assert.equal(replay.payload.sourceMessageId, user.message.messageId);
   await reply(replay.turnId);
+  t.mock.timers.tick(45000);
   await reconcileAllExpiredRoomBatches(store);
   const [batch] = await poll();
   assert.match(batch.turnId, /^t_followup_batch_/);
@@ -1673,7 +1675,9 @@ for (const cleanup of ['poll', 'checkpoint']) {
     const active = Object.keys((await store.getSession('sm')).superMasterActiveTurns);
     assert.equal(active.length, 1);
     assert.equal((await reply(active[0])).status, 201);
-    const retried = await wakeWorkOrderFollowup({ ...wakeOptions, order, dispatch: dispatchTurnStartReliably });
+    const retried = await wakeWorkOrderFollowup({
+      ...wakeOptions, order, dispatch: dispatchTurnStartReliably, nowMs: Date.now() + 45000,
+    });
     assert.equal(retried.followupHook.wakeTurnId, pending.turnId);
     assert.equal(retried.followupHook.wakeAttempts, 1);
   });
@@ -1723,6 +1727,7 @@ test('native context: a delayed user preparation rebuilds on the checkpointed ru
     [user.jsonBody.message.messageId]);
   assert.deepEqual((await store.getSession('sm')).activeRunner, { hostId: 'a', runnerEpoch: 2 });
   assert.equal((await reply(user.jsonBody.turnId)).status, 201);
+  t.mock.timers.tick(45000);
   assert.equal((await wake()).followupHook.wakeAttempts, 1);
   const retry = await store.getPendingTurn('a', pending.turnId);
   assert.equal(retry.envelope.payload.runnerEpoch, 2);
@@ -2120,12 +2125,12 @@ test('a polled background wake keeps readonly authorization without queue pressu
   const { store, sent, headers } = await fixture(t);
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false, live: true });
   assert.ok(!sent.some((event) => event.type === 'turn.start' && event.turnId === wakeTurnId));
+  const [polled] = await filterQueuePendingTurns(store, [pending], { forHostPoll: true });
 
   await handleSessionQueue(req({ prompt: 'New user message', clientItemId: 'queued-behind-wake' }, headers, { sessionId: 'sm' }),
     { operation: 'POST' });
   assert.deepEqual((await store.getSession('sm')).queuedTurns.map((item) => item.prompt), ['New user message']);
   assert.equal(sent.some((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId), false);
-  const [polled] = await filterQueuePendingTurns(store, [pending]);
   assert.equal(polled.envelope.payload.executionMode, 'readonly');
   assert.equal(polled.envelope.payload.autoApprove, false);
   assert.equal(polled.envelope.payload.queuePressure, undefined);
@@ -2277,7 +2282,12 @@ test('Super Master: an idle split native replay cannot strand Continue or consum
   const { turnId, wakeTurnId, order } = await splitNativeWake(env);
   t.mock.method(store, 'ackPendingTurn', async () => { throw new Error('Lost after ACK'); }, { times: 1 });
   await assert.rejects(ackWake(turnId), /Lost after ACK/);
+  // Recreate legacy overlap; normal intake now queues behind this replay.
+  const { superMasterActiveTurns: split } = await store.getSession('sm');
+  await store.updateSession('sm', { superMasterActiveTurns: {} });
   const user = (await submit('Interrupted user instruction')).jsonBody;
+  const { superMasterActiveTurns: foreground } = await store.getSession('sm');
+  await store.updateSession('sm', { superMasterActiveTurns: { ...split, ...foreground } });
   const queued = await queueTwoUserMessages(store, headers);
   await reply(user.turnId, 'a', 'Checkpoint required', 'sm', nativeContextLoss);
   const paused = (await store.getSession('sm')).queuePaused;
@@ -3484,7 +3494,7 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
     configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
     nodes: { b: { hostId: 'b', status: 'completed', resultPreview: 'Done' } },
   });
-  const now0 = Date.now();
+  const now0 = Date.now() + 45000;
   await registerWorkOrderFollowup(store, 'sm', crashedOrder.workOrderId, {
     precondition: { kind: 'verified' },
     nextGoal: 'Recover lost ACKed wake cleanly',

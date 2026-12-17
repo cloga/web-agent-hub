@@ -1348,7 +1348,10 @@ test('real browser: live activity announces its source without moving or clippin
               }
               assert.equal(await status.textContent(), expected, fixture);
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
-                scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+                mode === 'room' && scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+              if (mode !== 'room' && scenario === 'anchored') {
+                assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+              }
               assert.ok(await status.evaluate((el) => {
                 const range = document.createRange();
                 range.selectNodeContents(el);
@@ -1362,8 +1365,12 @@ test('real browser: live activity announces its source without moving or clippin
                 const live = await row.elementHandle();
                 await page.evaluate(() => window.uxFixture.loadEarlierMessages());
                 assert.equal(await status.textContent(), '进行中 · 1 项运行中', fixture);
-                assert.ok(await live.evaluate((el) => el.isConnected && el.previousElementSibling?.dataset.messageId === 'earlier'),
-                  `${fixture}: loading the prompt reanchors the same live row`);
+                assert.ok(await live.evaluate((el, expected) => el.isConnected
+                  && el.previousElementSibling?.dataset.messageId === expected, mode === 'room' ? 'earlier' : 'latest'),
+                `${fixture}: loading the prompt keeps the same room anchor or direct bottom position`);
+                if (mode !== 'room') {
+                  assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+                }
                 await live.dispose();
               }
             }

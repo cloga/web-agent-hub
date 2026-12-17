@@ -588,6 +588,12 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     // Clear the in-flight verification turn on `s` so single-flight permits the terminal follow-up wake on the next sweep.
     await store.updateSession('s', { queueActiveTurns: {}, superMasterActiveTurns: {} });
     await reconcileAllExpiredRoomBatches(store);
+    if (mode !== 'registration failure') {
+      assert.equal((await store.getWorkOrder('s', orderId)).followupHook.wakeAttempts, 0,
+        'the completed foreground turns still protect the human cooldown');
+    }
+    t.mock.timers.tick(45000);
+    await reconcileAllExpiredRoomBatches(store);
     const terminal = await store.getWorkOrder('s', orderId);
     assert.equal(terminal.status, 'completed');
     if (mode === 'registration failure') {
