@@ -1,6 +1,6 @@
 {
-  "name": "Web Agent Hub",
-  "short_name": "Agent Hub",
+  "name": "Manifest",
+  "short_name": "Manifest",
   "description": "Mobile-first Web Chat hub for remotely controlling local Copilot & DSH agents",
   "start_url": "/",
   "display": "standalone",

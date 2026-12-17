@@ -37,7 +37,34 @@ const {
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
 } = require('./storeShared');
 
+const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' };
+
 class AzureStorageStore {
+  async getBrandingSettings() {
+    await this._ensureInit();
+    try {
+      const { etag, payloadJson } = await this.sessionsTable.getEntity(BRANDING_ROW.partitionKey, BRANDING_ROW.rowKey);
+      if (!etag || etag === '*') throw new Error('Branding settings require a storage ETag.');
+      return { etag, value: JSON.parse(payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveBrandingSettings(expectedEtag, value) {
+    await this._ensureInit();
+    const row = { ...BRANDING_ROW, payloadJson: JSON.stringify(value) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
+      throw error;
+    }
+  }
+
   async getWatchBatchSet(sessionId) {
     await this._ensureInit();
     try {

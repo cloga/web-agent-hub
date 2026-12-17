@@ -145,6 +145,22 @@ An authorized human retry (or an otherwise valid human append) starts a new
 execution and clears the stop marker atomically; old turn receipts cannot finish
 that new execution. Automatic rework remains fenced at dispatch boundaries.
 
+## Branding and role labels
+
+The Hub owner can change the product name, optional subtitle, and English and
+Chinese labels for Chief, Lead, Builder, and Reviewer in **Settings → Appearance
+→ Branding & role labels**. Preview changes before saving, or use **Reset to
+defaults** to restore Manifest / 妄想成真. Saving updates the current page
+immediately; other clients see the new labels on their next load. The installed
+PWA name remains Manifest; chat history, access roles, and adapter protocols are
+not changed.
+
+Signed-in members can `GET /api/settings/branding`. Owners can `PATCH` it with a
+partial `{ "brand": { "en": "New name" }, "roles": { "chief": { "en": "Guide" } } }`
+or `{ "reset": true }`. Set `brand.subtitle` to `""` to hide it. The login page
+receives only the public `brand` fields through `/api/auth/me`; role overrides
+are returned only to signed-in members.
+
 ## Queued Messages
 
 The browser-only queue supports drag handles and move up/down/to-top buttons within

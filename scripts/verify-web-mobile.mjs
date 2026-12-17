@@ -43,6 +43,7 @@ const projectsJs = fs.readFileSync(path.join(root, 'web', 'projects.js'), 'utf8'
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
 const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
 const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
+const brandingJs = fs.readFileSync(path.join(root, 'web', 'branding.js'), 'utf8');
 const qrJs = fs.readFileSync(qrJsPath, 'utf8');
 const queueJs = fs.readFileSync(queueJsPath, 'utf8');
 const azureJs = fs.readFileSync(azureJsPath, 'utf8');
@@ -123,6 +124,7 @@ for (const [name, src] of [
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
+  ['web/branding.js', brandingJs],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
   ['web/azure-auth.js', azureJs],
@@ -396,7 +398,7 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
@@ -476,7 +478,7 @@ if (!staticOnly) {
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
-    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs);
+    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs);
     await evaluate(`(async () => {
       const frame = document.createElement('iframe');
       frame.style.border = '0';

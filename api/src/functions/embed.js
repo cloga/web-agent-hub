@@ -5,6 +5,7 @@ const { authenticateMemberRequest, toPublicMember } = require('../lib/auth');
 const { buildEmbedSitePayload, loadEmbedSites } = require('../lib/embed');
 const { ROLES, resolveDefaultExecutionMode, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { loadBootstrapBranding } = require('../lib/branding');
 const { mergeAgentWithHeartbeat, loadGithubReadinessBindings } = require('./hosts');
 const { handleListSessions } = require('./sessions');
 
@@ -29,7 +30,7 @@ function extractSiteQueryParam(request) {
   return '';
 }
 
-async function handleGetEmbedConfig(request) {
+async function handleGetEmbedConfig(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) {
     return {
@@ -78,11 +79,12 @@ async function handleGetEmbedConfig(request) {
 
   const store = getStore();
   const now = Date.now();
-  const [heartbeats, agentNodes, sessionResponse, githubConfig] = await Promise.all([
+  const [heartbeats, agentNodes, sessionResponse, githubConfig, branding] = await Promise.all([
     store.listHosts(),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
     handleListSessions(request),
     loadGithubReadinessBindings(store, member),
+    loadBootstrapBranding(() => store, true, context),
   ]);
   if (sessionResponse.status !== 200) return sessionResponse;
 
@@ -106,6 +108,7 @@ async function handleGetEmbedConfig(request) {
       ...payload,
       member: toPublicMember(member),
       defaultExecutionMode: resolveDefaultExecutionMode(),
+      branding,
     },
   };
 }

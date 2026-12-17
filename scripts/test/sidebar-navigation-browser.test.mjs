@@ -3,6 +3,132 @@ import { test } from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
 
+for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
+  test(`real browser: owner previews, saves and resets Hub branding at ${width}px`, { timeout: 60_000 }, async t => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale, reducedMotion: 'reduce',
+      hasTouch: width === 360, isMobile: width === 360 });
+    page.setDefaultTimeout(8000);
+    const isEnglish = locale === 'en';
+    const defaults = {
+      brand: { en: 'Manifest', zh: '妄想成真', subtitle: '画饼输入，现实输出' },
+      roles: { chief: { en: 'Chief', zh: '幕僚长' }, lead: { en: 'Lead', zh: '项目经理' },
+        builder: { en: 'Builder', zh: '牛马' }, reviewer: { en: 'Reviewer', zh: '审校员' } },
+    };
+    const brandPatch = { en: 'Orbit & Co', zh: '轨道', subtitle: '' };
+    const roles = { chief: { en: 'Pilot', zh: '领航员' }, lead: { en: 'Captain', zh: '队长' },
+      builder: { en: 'Maker', zh: '创作者' }, reviewer: { en: 'Auditor', zh: '核查员' } };
+    let settings = defaults;
+    let account = 'owner';
+    const writes = [];
+    const updatedAt = new Date().toISOString();
+    const sessions = [
+      { sessionId: 'room', title: 'Preserved project name', kind: 'room', participants: ['host'], leadHostId: 'host', updatedAt },
+      { sessionId: 'chief', title: 'Super Master', isSuperMaster: true, sessionRole: 'super_master', hostId: 'host', updatedAt },
+      { sessionId: 'build', title: 'Build task', hostId: 'host', workOrderId: 'order', workOrderRoomId: 'room', updatedAt },
+      { sessionId: 'review', title: 'Review task', hostId: 'host', isSuperMaster: true, sessionRole: 'super_master_verifier', updatedAt },
+    ];
+    await page.route('**/api/**', route => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const json = (body, status = 200) => route.fulfill({ json: body, status });
+      if (pathname === '/api/auth/me') return account
+        ? json({ authenticated: true, member: { memberId: account, role: account }, branding: settings })
+        : json({ authenticated: false, branding: { brand: settings.brand } });
+      if (pathname === '/api/settings/branding') {
+        assert.equal(request.method(), 'PATCH');
+        const patch = request.postDataJSON();
+        writes.push(patch);
+        if (patch.brand?.en?.includes('<')) return json({ error: 'Use plain text.' }, 400);
+        settings = patch.reset ? defaults : { brand: brandPatch, roles };
+        return json({ branding: settings });
+      }
+      if (pathname === '/api/hosts') return json({ hosts: [{ hostId: 'host', displayName: 'Test agent', adapterType: 'dsh', online: true }] });
+      if (pathname === '/api/sessions') return json({ sessions });
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
+      const [, id] = pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/) || [];
+      if (id) return json({ session: sessions.find(item => item.sessionId === id), messages: [] });
+      return json({});
+    });
+    const goto = async (session = 'room') => {
+      await page.goto(`${site.url}/?session=${session}`);
+      await page.locator('#app-view').waitFor();
+    };
+    const openSettings = async () => {
+      if (!isEnglish) await page.locator('#menu-btn').click();
+      await page.locator('#devices-btn').click();
+      await page.locator('#admin-modal').waitFor();
+    };
+    const language = isEnglish ? 'en' : 'zh';
+    const editor = page.locator('#branding-settings');
+    const input = name => editor.locator(`input[name="${name}"]`);
+    const save = editor.locator('button[type=submit]');
+    const status = editor.getByRole('status');
+    const sidebarBrand = page.locator('#brand-title');
+
+    await goto();
+    await openSettings();
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
+    assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
+    await input('brand.en').fill('<b>Not markup</b>');
+    assert.match(await editor.locator('.branding-preview strong').textContent(), /<b>Not markup<\/b>/);
+    assert.equal(await editor.locator('.branding-preview b').count(), 0);
+    await save.click();
+    await status.getByText(/Use plain text/).waitFor();
+    assert.deepEqual(writes[0], { brand: { en: '<b>Not markup</b>' } });
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language], 'a failed save does not change the active brand');
+
+    for (const [key, value] of Object.entries(brandPatch)) await input(`brand.${key}`).fill(value);
+    for (const [role, labels] of Object.entries(roles)) {
+      for (const [key, value] of Object.entries(labels)) await input(`roles.${role}.${key}`).fill(value);
+    }
+    assert.equal(await editor.locator('.branding-preview p').isVisible(), false);
+    assert.deepEqual(await editor.locator('.branding-preview li').allTextContents(),
+      Object.values(roles).map(({ en, zh }) => `${en} · ${zh}`));
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language], 'draft stays in the preview until saved');
+    await save.click();
+    await status.getByText(isEnglish ? 'Saved.' : '已保存。', { exact: true }).waitFor();
+    assert.deepEqual(writes[1], { brand: brandPatch, roles });
+    assert.equal(await sidebarBrand.textContent(), brandPatch[language]);
+    assert.ok((await page.title()).startsWith(brandPatch[language]));
+    assert.equal(await page.locator('.sm-entry-label').textContent(), roles.chief[language]);
+    assert.equal(await page.locator('#host-status-text [data-hub-role="lead"]').textContent(), roles.lead[language]);
+    assert.equal(await page.locator('#chat-title').textContent(), 'Preserved project name');
+    assert.equal(await page.locator('#login-brand-title').textContent(), brandPatch[language]);
+    assert.equal(await page.locator('#login-brand-subtitle').evaluate(el => el.hidden), true);
+    assert.ok(await editor.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'editor must fit the settings dialog');
+    assert.ok((await save.boundingBox()).height >= 36);
+
+    if (isEnglish) {
+      for (const [id, expected] of [['build', roles.builder.en], ['review', roles.reviewer.en]]) {
+        await goto(id);
+        const badge = page.locator('#chat-role-badge');
+        await badge.waitFor();
+        assert.equal(await badge.textContent(), expected);
+      }
+      account = 'family';
+      await goto();
+      await openSettings();
+      assert.equal(await editor.isVisible(), false);
+      account = null;
+      await page.goto(site.url);
+      await page.locator('#login-view').waitFor();
+      assert.equal(await page.locator('#login-brand-title').textContent(), brandPatch.en);
+      assert.equal(await page.locator('#login-brand-subtitle').isVisible(), false);
+      account = 'owner';
+      await goto();
+      await openSettings();
+    }
+    await editor.locator('[data-branding-reset]').click();
+    await status.getByText(isEnglish ? 'Defaults restored.' : '已恢复默认。', { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1), { reset: true });
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
+    assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
+    assert.equal(await input('brand.subtitle').inputValue(), defaults.brand.subtitle);
+  });
+}
+
 const copy = {
   'zh-CN': { heads: ['收藏', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
