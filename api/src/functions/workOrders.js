@@ -3982,8 +3982,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   if (!updatedWo) {
     return { status: 404, jsonBody: { error: '派单记录不存在。', code: 'NOT_FOUND' } };
   }
-  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, mutRes.appendIndex, member,
-    { clearDeniedDispatch: false });
+  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, mutRes.appendIndex, member);
   if (dispatch.accessDenied) {
     await rollbackDeniedAppend(store, updatedWo, mutRes, claim?.key ? { ...claim, repo } : null);
     return appendAccessDenied();
@@ -4058,10 +4057,7 @@ async function rollbackDeniedAppend(store, committed, { append, prior, resetFiel
     };
   });
   if (result?.staleExecutor) throw new Error('Could not roll back the denied append executor reservation.');
-  if (result?.rolledBack) {
-    if (claim) await releaseFeatureExecutor(store, committed.roomId, claim, committed.workOrderId);
-    await clearWorkOrderTurnDispatch(store, { hostId, execSessionId: sessionId, turnId: append.turnId });
-  }
+  if (result?.rolledBack && claim) await releaseFeatureExecutor(store, committed.roomId, claim, committed.workOrderId);
 }
 
 async function markAppendDispatchQueued(store, workOrder, append) {
@@ -4087,7 +4083,7 @@ async function hasAppendDispatch(store, hostId, sessionId, append) {
       && pending.envelope?.payload?.workOrderAppendId === append.appendId));
 }
 
-async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member, { clearDeniedDispatch = true } = {}) {
+async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member) {
   const snap = workOrder.configSnapshot || {};
   const { hostId: targetHostId, sessionId } = appendTarget(workOrder, append);
   const node = workOrder.nodes?.[targetHostId];
@@ -4114,7 +4110,11 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       && entry.dispatchStatus === 'pending' && appendTarget(latest, entry).sessionId === sessionId)) return false;
     if (!await canDeliverWorkOrderAppend(store, latest, current, member.memberId)) {
       accessDenied = true;
-      if (clearDeniedDispatch) await clearWorkOrderTurnDispatch(store, target);
+      // Withdraw delivery before rollback permits a retry to reuse a deterministic rework turn ID.
+      const execution = await store.getSession(sessionId);
+      if (!execution?.queueActiveTurns?.[append.turnId]?.deliveredAt && !await findStoredAppendReceipt(store, latest, current)) {
+        await clearWorkOrderTurnDispatch(store, target);
+      }
       return false;
     }
     return true;
@@ -4122,10 +4122,10 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   if (!node?.execSessionId || node.execSessionId !== sessionId || append.requestedBy?.memberId !== member.memberId) {
     return { workOrder, accessDenied: true };
   }
-  if (!await authorizeDispatch()) return readLatest();
   if (await hasAppendDispatch(store, targetHostId, sessionId, append)) {
     return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
   }
+  if (!await authorizeDispatch()) return readLatest();
   const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const nodeSnap = (snap.nodes && snap.nodes[targetHostId]) || {
     workspacePath: node.workspacePath || '',
