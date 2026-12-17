@@ -43,7 +43,6 @@ const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
   resolveSuperMasterTurnEffort,
-  normalizeSuperMasterPolicy,
   resolveSuperMasterEffectiveModel,
   superMasterRunnerPayload,
   advanceHostWatermark,
@@ -59,6 +58,7 @@ const {
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
   recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
+const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
@@ -2845,14 +2845,9 @@ async function submitDirectTurn({
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
-    const rawTurnReasoningOverride = rawSuperMasterTurnReasoningOverride;
-    const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
-      ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
-      : null;
-    const normPolicy = normalizeSuperMasterPolicy(rawPolicy);
-    if (superMasterOrchestrateOnly && normPolicy.localEditPolicy === 'allow_edit') {
-      normPolicy.localEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
-    }
+    const normPolicy = await loadSuperMasterPolicy(store, member, {
+      orchestrateOnly: superMasterOrchestrateOnly, fallbackOnReadError: !superMasterOrchestrateOnly,
+    });
     superMasterSystemPrompt = buildSuperMasterSystemPrompt(normPolicy,
       await loadSuperMasterMemoryBlock(store, session.memberId));
     superMasterCapabilityPacks = Array.isArray(normPolicy.capabilityPacks)
@@ -2865,7 +2860,7 @@ async function submitDirectTurn({
     ));
     superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
       policyEffort: normPolicy.reasoningEffort,
-      turnOverrideEffort: rawTurnReasoningOverride,
+      turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
       prompt,
       attachments,
       historyCount: Array.isArray(history) ? history.length : 0,
