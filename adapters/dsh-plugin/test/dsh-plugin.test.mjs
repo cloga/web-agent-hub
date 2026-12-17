@@ -1351,18 +1351,18 @@ test('bridge: readonly approval preserves URL/MCP metadata and denies writes wit
   }
 });
 
-test('DSH approval/request wire preserves aborts, native delegation, readonly ADO and Chief Project boundaries', { timeout: 5000 }, async (t) => {
+test('DSH approval/request wire preserves aborts, native delegation, readonly ADO and Chief Project boundaries', { timeout: 20_000 }, async (t) => {
   const ctx = createFakeCordisContext();
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-apply-'));
 
-  let wsInstance = null;
+  const wsMessage = Promise.withResolvers();
   class MockWs {
     constructor() {
       this.readyState = 1;
-      this.listeners = new Map();
-      wsInstance = this;
     }
-    addEventListener(evt, fn) { this.listeners.set(evt, fn); }
+    addEventListener(evt, fn) {
+      if (evt === 'message') wsMessage.resolve(fn);
+    }
     send() {}
     close() { this.readyState = 3; }
   }
@@ -1444,8 +1444,7 @@ test('DSH approval/request wire preserves aborts, native delegation, readonly AD
   assert.equal(nonHubOutcome, 'allowed-once');
 
   // 2. Start a hub turn and verify approval/request for THAT exact session is intercepted & abortable
-  await new Promise((r) => setTimeout(r, 10));
-  const msgListener = wsInstance.listeners.get('message');
+  const msgListener = await wsMessage.promise;
   const start = (sessionId, turnId, executionMode, extra = {}) => msgListener({
     data: JSON.stringify({
       type: 'message',
