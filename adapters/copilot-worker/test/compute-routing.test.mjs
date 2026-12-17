@@ -122,6 +122,32 @@ function fixture(t, { alternateGrant = true, protocolVersion = 4, onSend, onOpen
   return { Client, profiles, ctx, events, accounts, runner, turn, setVersion: (v) => { version = v; } };
 }
 
+test('bridge scopes compute to the locally verified repo and rejects unsupported hosts', async (t) => {
+  const { ctx, runner } = fixture(t);
+  fs.mkdirSync(path.join(ctx.workspaceDir, '.git'));
+  const bridge = Object.assign(Object.create(WebAgentHubBridge.prototype), {
+    adapterType: 'copilot-cli',
+    runner,
+    inspectGitWorkspace: async () => ({ remoteHost: 'github.com', repo: 'Org/Repo' }),
+  });
+  const payload = { computeSelection: choice(), projectRepo: { repo: 'org/repo' }, isSuperMaster: true };
+  assert.deepEqual(await bridge._computeContext(payload, ctx.workspaceDir), {
+    computeSelection: payload.computeSelection,
+    computeRepo: 'org/repo',
+    workspaceDir: fs.realpathSync(ctx.workspaceDir),
+    computeIsSuperMaster: true,
+  });
+  const mismatched = await bridge._computeContext({ ...payload, projectRepo: { repo: 'org/other' } }, ctx.workspaceDir);
+  assert.equal(mismatched.computeRepo, undefined);
+  bridge.adapterType = 'dsh';
+  await assert.rejects(bridge._computeContext(payload, ctx.workspaceDir), {
+    code: 'COPILOT_COMPUTE_CONFLICT',
+    computeConflict: { axis: 'account', reason: 'unsupported_runtime' },
+    failurePhase: 'pre_start',
+    zeroSideEffect: true,
+  });
+});
+
 test('background SDK catalog is account-scoped, single-flight, TTL-bound and preserves unknown quota and entitlement', async (t) => {
   const { Client, profiles, ctx, events, accounts, setVersion } = fixture(t);
   let time = 0;

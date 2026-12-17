@@ -1609,27 +1609,6 @@ export class WebAgentHubBridge {
     return { profileId, configDir, ...(repo ? { repo } : {}), ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
-  async _computeContext(payload, workspaceDir) {
-    if (!payload.computeSelection) return {};
-    if (this.adapterType !== 'copilot-cli' || this.runner?.computeRoutingCapable !== true) {
-      throw Object.assign(new Error('This host cannot enforce scoped Copilot compute.'), {
-        code: 'COPILOT_COMPUTE_CONFLICT', computeConflict: { axis: 'account', reason: 'unsupported_runtime' },
-        failurePhase: 'pre_start', zeroSideEffect: true,
-      });
-    }
-    const resolved = fs.realpathSync(workspaceDir);
-    let computeRepo = null;
-    if (hasGitWorkspace(resolved)) {
-      const workspace = await this.inspectGitWorkspace(resolved, { cacheTtlMs: 0, probeSsh: async () => '' });
-      computeRepo = workspace?.remoteHost === 'github.com' && workspace?.repo
-        ? workspace.repo.toLowerCase() : undefined;
-    }
-    const requestedRepo = payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo;
-    if (requestedRepo && normalizeGitRepoInput(requestedRepo).repo?.toLowerCase() !== computeRepo) computeRepo = undefined;
-    return { computeSelection: payload.computeSelection, computeRepo, workspaceDir: resolved,
-      computeIsSuperMaster: payload.isSuperMaster === true };
-  }
-
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
     if (env.type === 'host.protocol_probe') {
