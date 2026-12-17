@@ -150,16 +150,20 @@ function contextPressure(session, messages, { nativeContext = false } = {}) {
   return count >= maxMessages || bytes >= maxBytes;
 }
 
+function isSuperMasterHostCapable(host, { requireConfirmedSdk = false } = {}) {
+  const unhealthy = ['unhealthy', 'failed', 'offline', 'unreachable', 'error'];
+  if (host?.adapterType !== 'copilot-cli' || !isHostExecutionHealthy(host, { requireSdk: true })
+    || unhealthy.includes(host.health) || unhealthy.includes(host.status)) return false;
+  const { sdkAvailable, readonlyCapable } = resolveReadonlyCapability(host);
+  // Legacy interactive hosts can omit telemetry; scoped reroutes must confirm it.
+  return requireConfirmedSdk ? sdkAvailable === true && readonlyCapable === true
+    : sdkAvailable !== false && readonlyCapable !== false;
+}
+
 function selectSuperMasterHost(hosts, excludedIds = []) {
   const excluded = new Set(excludedIds);
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true));
-  return hosts.filter((host) => !excluded.has(host.hostId) && host.online === true
-    && host.adapterType === 'copilot-cli'
-    && isHostExecutionHealthy(host, { requireSdk: true })
-    && !['unhealthy', 'failed', 'offline', 'unreachable', 'error'].includes(host.health)
-    && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(host.status)
-    && resolveReadonlyCapability(host).readonlyCapable !== false
-    && resolveReadonlyCapability(host).sdkAvailable !== false)
+  return hosts.filter((host) => !excluded.has(host.hostId) && host.online === true && isSuperMasterHostCapable(host))
     .sort((a, b) => byLoad(a, b) || a.hostId.localeCompare(b.hostId))[0] || null;
 }
 
@@ -1717,6 +1721,7 @@ module.exports = {
   unfinishedSuperMasterMessages,
   buildSuperMasterHandoverContext,
   buildSuperMasterRolloverSummary,
+  isSuperMasterHostCapable,
   selectSuperMasterHost,
   LOSSLESS_INTERNAL_REFACTOR_POLICY,
   readInternalDesignReview,

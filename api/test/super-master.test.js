@@ -29,6 +29,7 @@ const {
   ESCALATION_BLOCKER_CATEGORIES,
   normalizeEscalationMeta,
   normalizeControlPlaneTelemetry,
+  isSuperMasterHostCapable,
   resolveReadonlyCapability,
   loadReadonlyCapabilityFailures,
 } = require('../src/lib/superMaster');
@@ -79,6 +80,30 @@ function makeAuthCookie(memberId) {
 function toolBytes(body) {
   return Buffer.byteLength(JSON.stringify({ ok: true, httpStatus: 200, ...body }));
 }
+
+test('Super Master capability rejects unhealthy, non-Copilot and explicitly incompatible hosts', () => {
+  const capable = { adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } };
+  assert.equal(isSuperMasterHostCapable(capable), true);
+  assert.equal(isSuperMasterHostCapable(undefined), false);
+  assert.equal(isSuperMasterHostCapable({ ...capable, adapterType: 'dsh' }), false);
+  assert.equal(isSuperMasterHostCapable({ ...capable, sdkAvailable: false }), false);
+  assert.equal(isSuperMasterHostCapable({ ...capable, capabilities: { readonlyCapable: false } }), false);
+  assert.equal(isSuperMasterHostCapable({ ...capable, controlPlane: { sdkStatus: ' Missing ' } }), false);
+  for (const field of ['health', 'status']) {
+    for (const value of ['unhealthy', 'failed', 'offline', 'unreachable', 'error']) {
+      assert.equal(isSuperMasterHostCapable({ ...capable, [field]: value }), false, `${field}=${value}`);
+    }
+  }
+});
+
+test('scoped reroutes require confirmed SDK capability, unlike legacy Super Master host selection', () => {
+  const legacy = { adapterType: 'copilot-cli', readonlyCapable: true };
+  const scoped = { requireConfirmedSdk: true };
+  assert.equal(isSuperMasterHostCapable(legacy), true);
+  assert.equal(isSuperMasterHostCapable(legacy, scoped), false);
+  assert.equal(isSuperMasterHostCapable({ ...legacy, sdkAvailable: false }, scoped), false);
+  assert.equal(isSuperMasterHostCapable({ ...legacy, sdkAvailable: true }, scoped), true);
+});
 
 test('superMaster pure helpers: validates readonly, cross-domain, and sensitive content guardrails', () => {
   const ok = validateSuperMasterAskPayload({

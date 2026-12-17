@@ -44,6 +44,7 @@ const {
   disposeWorkOrderFollowup,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
+  authorizeFollowupWake,
   reconcileFollowupTurnCompleted,
   reconcileWorkOrderFollowup,
   resolveFollowupOwnerSession,
@@ -207,13 +208,29 @@ test('routed follow-up HTTP actions keep durable ownership and do not expose the
     prompt: 'Continue the bound work order', executionMode: 'readonly', followup: { nextGoal: 'Check C after B' },
     followupOf: { workOrderId: order.workOrderId } };
 
-  await t.test('polling rechecks SDK capability before exposing an already queued wake', async (t) => {
+  await t.test('polling rechecks host health and capability before exposing an already queued wake', async (t) => {
     const pending = await store.getPendingTurn('host_routed', envelope.turnId);
     const poll = () => filterQueuePendingTurns(store, [pending]);
-    assert.equal((await poll()).length, 1);
-    t.after(() => store.upsertHost({ hostId: 'host_routed', controlPlane: { sdkAvailable: true } }));
-    await store.upsertHost({ hostId: 'host_routed', controlPlane: { sdkAvailable: false } });
-    assert.equal((await poll()).length, 0);
+    const runner = await store.getSession(runnerId);
+    const source = await store.getMessage(runnerId, bound.sourceMessageId);
+    const authorize = () => authorizeFollowupWake(store, runner, { memberId: 'owner', role: 'owner' },
+      new Map(), source, envelope.turnId);
+    const eligible = { hostId: 'host_routed', adapterType: 'copilot-cli', status: 'idle',
+      controlPlane: { sdkAvailable: true } };
+    for (const [name, overrides] of [
+      ['DSH adapter', { adapterType: 'dsh' }],
+      ['SDK unavailable', { controlPlane: { sdkAvailable: false } }],
+      ['SDK unconfirmed', { controlPlane: {} }],
+      ['read-only disabled', { controlPlane: { sdkAvailable: true, readonlyCapable: false } }],
+      ['unhealthy status', { status: 'error' }],
+    ]) await t.test(name, async (t) => {
+      t.after(() => store.upsertHost(eligible));
+      assert.equal(await authorize(), true);
+      assert.equal((await poll()).length, 1);
+      await store.upsertHost({ ...eligible, ...overrides });
+      assert.equal(await authorize(), false);
+      assert.equal((await poll()).length, 0);
+    });
   });
 
   await t.test('member session listings and direct history omit the hidden runner', async () => {

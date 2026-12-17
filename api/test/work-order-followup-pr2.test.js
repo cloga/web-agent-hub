@@ -180,7 +180,43 @@ test('high-risk coalesced wakes dispatch through the authorized live model host 
   assert.equal(owner.preferredModel, sm.preferredModel);
 });
 
-test('a routed wake loses no attempt when SDK capability disappears before transport', async () => {
+test('high-risk coalesced wakes stay pending when only ineligible hosts have the required live model', async () => {
+  const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+  const nowMs = Date.now();
+  await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'live' });
+  for (const [hostId, overrides] of [
+    ['dsh', { adapterType: 'dsh' }],
+    ['no-sdk', { controlPlane: { sdkAvailable: false } }],
+    ['unknown-sdk', { controlPlane: {} }],
+    ['no-readonly', { controlPlane: { sdkAvailable: true, readonlyCapable: false } }],
+    ['error-health', { health: 'error' }],
+    ['unreachable-status', { status: 'unreachable' }],
+  ]) {
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true },
+      modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL], ...overrides });
+  }
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Reconcile verification', wakeOnTerminal: true,
+    ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 1 } }));
+  const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+  const sent = [];
+  const result = await flushCoalescedFollowupBatches({
+    store, orders: [await read()], nowMs, immediateBacklog: true,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+    dispatch: makeDispatchRecorder(store, sent),
+  });
+  assert.equal(result.dispatchedBatches, 0);
+  assert.equal(sent.length, 0);
+  const { followupHook } = await read();
+  assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+  assert.equal(followupHook.wakeAttempts, 0);
+  assert.equal(followupHook.modelRouting.code, 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE');
+});
+
+async function assertUnchargedReroute(hostUpdate) {
   const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
   const nowMs = Date.now();
   await store.upsertHost({ hostId: sm.hostId, modelsSource: 'static' });
@@ -200,26 +236,32 @@ test('a routed wake loses no attempt when SDK capability disappears before trans
     authorizeRunner: async () => true,
     buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
   });
-  let deniedTurnId;
+  let deniedWake;
   await flush((s, hostId, envelope, opts) => dispatch(s, hostId, envelope, {
     ...opts,
     authorizeTransport: async () => {
       assert.equal(hostId, 'first');
-      deniedTurnId = envelope.turnId;
-      await s.upsertHost({ hostId, controlPlane: { sdkAvailable: false } });
+      deniedWake = envelope;
+      await s.upsertHost({ hostId, ...hostUpdate });
       return opts.authorizeTransport();
     },
   }));
-  assert.ok(deniedTurnId);
+  assert.ok(deniedWake);
   assert.equal(sent.length, 0);
-  assert.equal(await store.getPendingTurn('first', deniedTurnId), null);
+  assert.equal(await store.getPendingTurn('first', deniedWake.turnId), null);
   const { followupHook } = await read();
   assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
   assert.equal(followupHook.wakeAttempts, 0);
 
   await flush(dispatch);
   assert.deepEqual(sent.map(({ hostId }) => hostId), ['second']);
+  assert.notEqual(sent[0].envelope.sessionId, deniedWake.sessionId);
   assert.equal((await read()).followupHook.wakeAttempts, 1);
+}
+
+test('a routed wake loses no attempt when the runner becomes ineligible before transport', async (t) => {
+  await t.test('SDK disappears', () => assertUnchargedReroute({ controlPlane: { sdkAvailable: false } }));
+  await t.test('status becomes unhealthy', () => assertUnchargedReroute({ status: 'unreachable' }));
 });
 
 test('a concurrent merge change fences the whole prepared batch, including a non-first item', async (t) => {

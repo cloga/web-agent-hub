@@ -80,13 +80,16 @@ test('Azure WatchBatch writes a bounded existing-table entity and rejects stale 
 });
 
 test('automatic routing only suggests SDK-capable live-entitled hosts for high-risk and locked wakes', () => {
-  const eligible = { adapterType: 'copilot-cli', online: true, lastSeenAt: new Date().toISOString(),
+  const eligible = { adapterType: 'copilot-cli', online: true,
     controlPlane: { sdkAvailable: true }, modelsSource: 'live', models: ['gpt-6.3-astra', 'locked'] };
   const candidateHosts = [
     { ...eligible, hostId: 'static', modelsSource: 'fallback' },
     { ...eligible, hostId: 'offline', online: false },
     { ...eligible, hostId: 'dsh', adapterType: 'dsh' },
     { ...eligible, hostId: 'no-sdk', controlPlane: { sdkAvailable: true, sdkStatus: 'missing' } },
+    { ...eligible, hostId: 'unknown-sdk', controlPlane: {} },
+    { ...eligible, hostId: 'no-readonly', controlPlane: { sdkAvailable: true, readonlyCapable: false } },
+    { ...eligible, hostId: 'unreachable', status: 'unreachable' },
     { ...eligible, hostId: 'target' },
   ];
   const options = { riskClass: 'high', hostRecord: { hostId: 'primary' }, candidateHosts };

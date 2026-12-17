@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
 const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
+const { isHostOnline } = require('./hostCapacity');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const {
   LEAD_TRIAGE,
@@ -14,7 +15,7 @@ const {
 } = require('./leadTriage');
 const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
-  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
+  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint, isSuperMasterHostCapable,
   nativeWakeOutboxId: wakePacketId } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
@@ -1011,7 +1012,7 @@ async function authorizeFollowupReplay(store, session, member, nodeMap, source, 
 }
 
 async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
-  const { ROUTED_FOLLOWUP_ROLE, isFollowupRerouteHost, liveEntitledModelsOf } = require('./workOrderFollowupBatch');
+  const { ROUTED_FOLLOWUP_ROLE, liveEntitledModelsOf } = require('./workOrderFollowupBatch');
   const routed = session.sessionRole === ROUTED_FOLLOWUP_ROLE && session.hidden && !session.archivedAt
     && source?.superMasterVerificationMeta?.routedOwnerSessionId === session.parentSuperMasterSessionId;
   if (!isFollowupWakeMessage(source) || (!routed && !isInteractiveSuperMasterSession(session))) return false;
@@ -1029,7 +1030,7 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
       || !await canAccessLeadTriage(store, member, session, order, nodeMap)) return false;
     if (routed) {
       const host = (await store.listHosts()).find((entry) => entry.hostId === session.hostId);
-      if (!isFollowupRerouteHost(host)
+      if (!isHostOnline(host) || !isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
         || !liveEntitledModelsOf(host).includes(hook.modelRouting?.confirmedModel)
         || !await canAccessLeadTriage(store, member, owner, order, nodeMap)) return false;
     }

@@ -4,9 +4,9 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
-const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, resolveReadonlyCapability } = require('./superMaster');
+const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, isSuperMasterHostCapable } = require('./superMaster');
 const { queueRoutingBinding } = require('./sessionQueue');
-const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
+const { isHostOnline } = require('./hostCapacity');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -76,12 +76,6 @@ function findLiveEntitledModel(liveModels, target) {
   return liveModels.find((m) => m.endsWith(suffix)) || '';
 }
 
-function isFollowupRerouteHost(host, nowMs = Date.now()) {
-  if (host?.adapterType !== 'copilot-cli' || !isHostOnline(host, nowMs) || !isHostExecutionHealthy(host)) return false;
-  const { sdkAvailable, readonlyCapable } = resolveReadonlyCapability(host);
-  return sdkAvailable === true && readonlyCapable === true;
-}
-
 function resolveAutoWakeModelRouting({
   riskClass = 'low',
   hostRecord = null,
@@ -98,7 +92,8 @@ function resolveAutoWakeModelRouting({
   ).trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
-      && host.online === true && isFollowupRerouteHost(host) && findLiveEntitledModel(liveEntitledModelsOf(host), model));
+      && host.online === true && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
+      && findLiveEntitledModel(liveEntitledModelsOf(host), model));
     return candidate ? { rerouteHostId: candidate.hostId } : {};
   };
 
@@ -293,7 +288,8 @@ async function dispatchBatchBucket({
     && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
   if (!modelRouting.allowed) {
-    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId && isFollowupRerouteHost(host, nowMs)
+    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId
+      && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
       && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)))
       .map((host) => ({ host, routing: resolveAutoWakeModelRouting({ ...routingOptions, hostRecord: host }) }))
       .filter(({ routing }) => routing.allowed)
@@ -386,7 +382,7 @@ async function dispatchBatchBucket({
       || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
     if (reroutedHost) {
       const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
-      if (!isFollowupRerouteHost(currentHost)
+      if (!isHostOnline(currentHost) || !isSuperMasterHostCapable(currentHost, { requireConfirmedSdk: true })
         || !liveEntitledModelsOf(currentHost).includes(modelRouting.confirmedModel)
         || !(await Promise.all(expected.map((order) => authorizeRunner(destination, order)))).every(Boolean)) return false;
     }
@@ -773,7 +769,6 @@ module.exports = {
   ROUTED_FOLLOWUP_ROLE,
   isUrgentFollowupTrigger,
   classifyFollowupRiskClass,
-  isFollowupRerouteHost,
   liveEntitledModelsOf,
   resolveAutoWakeModelRouting,
   computeFollowupQuietNotificationPolicy,
