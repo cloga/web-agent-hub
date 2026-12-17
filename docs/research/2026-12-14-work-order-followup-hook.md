@@ -17,6 +17,7 @@
   - **真实队列唤醒**：复用 `resolveFollowupOwnerSession`（支持压缩/换代 `nextSessionId` 链）、`withSuperMasterLease`、`recordSuperMasterDelivery(..., { registerQueueActive: true })` 与 `dispatchTurnStartReliably(..., { requireDurability: true })`，无新用户消息且浏览器关闭时仍真实产生 Super Master 新回合。
   - **严格门禁与防重**：
     - `pr_merged` 前置条件严格校验 `hasTrustedPrMergedEvidence`（同仓、`prNumber` 匹配、`merged === true`、`isDraft !== true`、`state === 'merged'` 且含 `mergeCommitSha` 或 `mergedAt`）。
+    - `precondition.repo` 和合并证据的 `repo` 支持 `owner/repo`、GitHub HTTPS 和 SSH 仓库地址，按小写 `owner/repo` 比较。省略前者可继承工单仓库；无效或跨仓地址明确拒绝，不回退。
     - 后继派单通过 `dispatch_task(followupOf)` 原子关联并基于 `followupId` 去重，重复派单为零。
     - `#33 leadTriage` 活跃或 `hasLeadTriageHandbackIntent` 待回交时自动退让，绝不双唤醒。
     - 15 分钟漏接/已收到未处置检查（`FOLLOWUP_MISSED_CHECK_MS`）与 60 秒短窗口合并（`FOLLOWUP_COALESCE_WINDOW_MS`），最多 3 次有界重试（`MAX_FOLLOWUP_WAKE_ATTEMPTS`），耗尽转 `blocked` 明确保留未解决，不刷屏、不重置返工或分诊预算。

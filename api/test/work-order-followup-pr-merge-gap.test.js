@@ -107,18 +107,25 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
     });
 
     // 1. Dispatch synthetic work order A with explicit pr_merged follow-up for PR #777
-    const resA = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const dispatchA = {
       targetHostId: 'host_worker',
       projectRepo: 'cloga/synthetic-repo',
       title: 'Synthetic Order A (PR #777)',
       prompt: 'Implement A and open PR #777',
       acceptanceCriteria: ['PR #777 opened and unit tests pass'],
       followup: {
-        precondition: { kind: 'pr_merged', prNumber: 777, repo: 'cloga/synthetic-repo' },
+        precondition: { kind: 'pr_merged', prNumber: 777, repo: 'https://github.com/CLOGA/Synthetic-Repo.git/' },
         nextGoal: 'Run Synthetic Order B after PR #777 merges',
         dedupeKey: 'syn-a-pr777-to-b',
       },
+    };
+    const invalidPrecondition = { ...dispatchA.followup.precondition, repo: 'https://github.com/cloga/synthetic-repo/issues/1' };
+    const invalidDispatch = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+      ...dispatchA, followup: { ...dispatchA.followup, precondition: invalidPrecondition },
     }));
+    assert.equal(invalidDispatch.status, 400);
+    assert.equal(invalidDispatch.jsonBody.code, 'INVALID_FOLLOWUP_REPO');
+    const resA = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, dispatchA));
     assert.equal(resA.status, 201);
     const woAId = resA.jsonBody.workOrder.workOrderId;
     const fuId = resA.jsonBody.workOrder.followupHook.followupId;
@@ -128,6 +135,19 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
     assert.equal(receiptA.registered, true);
     assert.equal(receiptA.persisted, true);
     assert.equal(receiptA.followupId, fuId);
+    assert.equal(resA.jsonBody.workOrder.followupHook.precondition.repo, 'cloga/synthetic-repo');
+    const upsert = (precondition) => handleUpsertWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woAId }, {
+      ...dispatchA.followup, precondition,
+    }));
+    const crossRepo = await upsert({ ...dispatchA.followup.precondition, repo: 'git@github.com:cloga/other.git' });
+    assert.equal(crossRepo.status, 400);
+    assert.equal(crossRepo.jsonBody.code, 'FOLLOWUP_REPO_MISMATCH');
+    const invalidUpsert = await upsert(invalidPrecondition);
+    assert.equal(invalidUpsert.status, 400);
+    assert.equal(invalidUpsert.jsonBody.code, 'INVALID_FOLLOWUP_REPO');
+    const repeated = await upsert({ ...dispatchA.followup.precondition, repo: 'ssh://git@github.com/CLOGA/Synthetic-Repo.git' });
+    assert.equal(repeated.status, 200);
+    assert.equal(repeated.jsonBody.followup.followupId, fuId);
 
     // 2. A finishes execution AND verification while PR #777 is STILL Draft
     await store.mutateWorkOrder(sm.sessionId, woAId, () => ({
@@ -207,7 +227,7 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
       mergeCommitSha: 'abcdef1234567890',
       mergedAt: new Date(t0 + 12 * 60 * 1000).toISOString(),
     };
-    currentPrState = mergedEvidence;
+    currentPrState = { ...mergedEvidence, repo: 'https://github.com/CLOGA/Synthetic-Repo.git/' };
 
     const rMerged = await reconcileWorkOrderFollowup({
       store,
@@ -220,6 +240,7 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
     });
     assert.equal(rMerged.followupHook.preconditionSatisfied, true);
     assert.equal(rMerged.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+    assert.equal(rMerged.followupHook.prMergedEvidence.repo, 'cloga/synthetic-repo');
     assert.equal(dispatched.length, 1, 'PR transition to MERGED must re-drive real Super Master wake with no 2nd terminal event');
     assert.ok(await store.getPendingTurn('host_sm', rMerged.followupHook.wakeTurnId));
 
@@ -236,6 +257,20 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
     assert.equal(dispatched.length, 1, 'Duplicate notification / restart replay must not double-wake');
     assert.equal(rReplay.followupHook.wakeTurnId, rMerged.followupHook.wakeTurnId);
 
+    const wrongRepoB = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+      targetHostId: 'host_worker',
+      projectRepo: 'cloga/synthetic-repo',
+      title: 'Successor with mismatched PR evidence',
+      prompt: 'Check the successor boundary',
+      acceptanceCriteria: ['Reject cross-repo evidence'],
+      followupOf: {
+        roomId: sm.sessionId, workOrderId: woAId, followupId: fuId,
+        prMergedEvidence: { ...mergedEvidence, repo: 'git@github.com:cloga/other.git' },
+      },
+    }));
+    assert.equal(wrongRepoB.status, 409);
+    assert.equal(wrongRepoB.jsonBody.code, 'FOLLOWUP_PRECONDITION_UNMET');
+
     // 5. Suppose B was ALREADY independently dispatched earlier -> link existing B (do NOT create a 2nd B!)
     const independentB = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
       targetHostId: 'host_worker',
@@ -247,16 +282,21 @@ test('Append #3 core gap: A finishes & verifies while PR #777 is Draft/OPEN; lat
     assert.equal(independentB.status, 201);
     const existingBId = independentB.jsonBody.workOrder.workOrderId;
 
-    const linkRes = await handleUpsertWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woAId }, {
+    const link = (repo) => handleUpsertWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woAId }, {
       action: 'dispose',
       disposition: 'dispatched_successor',
       successorWorkOrder: { roomId: sm.sessionId, workOrderId: existingBId },
-      prMergedEvidence: mergedEvidence,
+      prMergedEvidence: { ...mergedEvidence, repo },
       note: 'Linked already-dispatched independent work order B',
     }));
+    const invalidLink = await link('https://github.com/cloga/synthetic-repo#');
+    assert.equal(invalidLink.status, 409);
+    assert.equal(invalidLink.jsonBody.code, 'FOLLOWUP_PRECONDITION_UNMET');
+    const linkRes = await link('ssh://git@github.com/CLOGA/Synthetic-Repo.git');
     assert.equal(linkRes.status, 200);
     assert.equal(linkRes.jsonBody.followup.status, FOLLOWUP_STATUSES.DISPOSED);
     assert.equal(linkRes.jsonBody.followup.successorWorkOrder.workOrderId, existingBId);
+    assert.equal(linkRes.jsonBody.followup.prMergedEvidence.repo, 'cloga/synthetic-repo');
 
     // Subsequent dispatch_task(followupOf) returns the SAME existing B (200 deduplicated) -> zero 2nd B created!
     const dupB = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {

@@ -2035,12 +2035,14 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const code = predHook.status === FOLLOWUP_STATUSES.CANCELLED ? 'FOLLOWUP_CANCELLED' : 'FOLLOWUP_ALREADY_TERMINAL';
       return { status: 409, jsonBody: { code, error: `Follow-up hook is already ${predHook.status}; cannot dispatch successor.` } };
     }
-    if (!existingFollowupSuccessorResponse && predHook.projectRepo && normalizeRepo(effectiveProjectRepo?.repo) !== normalizeRepo(predHook.projectRepo)) {
+    const boundFollowupRepo = normalizeRepo(predHook.projectRepo);
+    if (!existingFollowupSuccessorResponse && predHook.projectRepo
+      && (!boundFollowupRepo || normalizeRepo(effectiveProjectRepo?.repo) !== boundFollowupRepo)) {
       return {
         status: 403,
         jsonBody: {
           code: 'FOLLOWUP_REPO_MISMATCH',
-          error: `Follow-up successor repo (${effectiveProjectRepo?.repo || 'none'}) must match bound repo (${predHook.projectRepo}).`,
+          error: 'Follow-up successor repo must match the bound follow-up GitHub repo.',
         },
       };
     }

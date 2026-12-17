@@ -7,6 +7,7 @@ const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
 const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
+const { normalizeGithubRepo } = require('./githubRepoAddress');
 const {
   LEAD_TRIAGE,
   LEAD_TRIAGE_ROLE,
@@ -53,11 +54,6 @@ function appendAudit(trail, entry) {
   return list;
 }
 
-function normalizeRepo(value) {
-  const trimmed = String(value || '').trim();
-  return /^[\w.-]+\/[\w.-]+$/.test(trimmed) ? trimmed.toLowerCase() : '';
-}
-
 function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     const err = new Error('Follow-up registration requires a structured object with precondition and nextGoal.');
@@ -72,7 +68,7 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
     err.code = 'INVALID_FOLLOWUP_GOAL';
     throw err;
   }
-  const normBoundRepo = normalizeRepo(boundRepo);
+  const normBoundRepo = normalizeGithubRepo(boundRepo);
   const rawPre = typeof input.precondition === 'string'
     ? { kind: input.precondition }
     : (input.precondition && typeof input.precondition === 'object' && !Array.isArray(input.precondition)
@@ -94,7 +90,13 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
       err.code = 'INVALID_FOLLOWUP_PR_NUMBER';
       throw err;
     }
-    const requestedRepo = normalizeRepo(rawPre.repo);
+    const requestedRepo = normalizeGithubRepo(rawPre.repo);
+    if (rawPre.repo != null && rawPre.repo !== '' && !requestedRepo) {
+      const err = new Error('precondition.repo must be a GitHub repository address (owner/repo, HTTPS, or SSH).');
+      err.status = 400;
+      err.code = 'INVALID_FOLLOWUP_REPO';
+      throw err;
+    }
     const repo = requestedRepo || normBoundRepo;
     if (!repo) {
       const err = new Error('precondition.repo (or bound work-order projectRepo) is required for pr_merged.');
@@ -102,8 +104,8 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
       err.code = 'FOLLOWUP_REPO_REQUIRED';
       throw err;
     }
-    if (normBoundRepo && requestedRepo && requestedRepo !== normBoundRepo) {
-      const err = new Error(`Follow-up PR repo (${requestedRepo}) must match bound work-order repo (${normBoundRepo}).`);
+    if (boundRepo && requestedRepo && requestedRepo !== normBoundRepo) {
+      const err = new Error('Follow-up PR repo must match the bound work-order GitHub repo.');
       err.status = 400;
       err.code = 'FOLLOWUP_REPO_MISMATCH';
       throw err;
@@ -123,20 +125,21 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
   };
 }
 
-function hasTrustedPrMergedEvidence(evidence, precondition) {
-  if (!precondition || precondition.kind !== 'pr_merged') return true;
-  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
-  if (evidence.merged !== true) return false;
-  if (evidence.isDraft === true || evidence.draft === true) return false;
-  if (String(evidence.state || '').trim().toLowerCase() !== 'merged') return false;
-  const evRepo = normalizeRepo(evidence.repo);
-  const targetRepo = normalizeRepo(precondition.repo);
-  if (!evRepo || !targetRepo || evRepo !== targetRepo) return false;
-  if (Number(evidence.prNumber) !== Number(precondition.prNumber)) return false;
+function trustedPrMergedRepo(evidence, precondition) {
+  if (precondition?.kind !== 'pr_merged' || !evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return '';
+  if (evidence.merged !== true || evidence.isDraft === true || evidence.draft === true) return '';
+  if (String(evidence.state || '').trim().toLowerCase() !== 'merged') return '';
+  const evRepo = normalizeGithubRepo(evidence.repo);
+  if (!evRepo || evRepo !== normalizeGithubRepo(precondition.repo)) return '';
+  if (Number(evidence.prNumber) !== Number(precondition.prNumber)) return '';
   const sha = String(evidence.mergeCommitSha || '').trim();
   const hasSha = /^[0-9a-f]{7,64}$/i.test(sha);
   const hasMergedAt = Number.isFinite(Date.parse(String(evidence.mergedAt || '')));
-  return hasSha || hasMergedAt;
+  return hasSha || hasMergedAt ? evRepo : '';
+}
+
+function hasTrustedPrMergedEvidence(evidence, precondition) {
+  return precondition?.kind !== 'pr_merged' || Boolean(trustedPrMergedRepo(evidence, precondition));
 }
 
 function prMergeEventKey(precondition, evidence) {
@@ -176,8 +179,8 @@ function shouldDeferToLeadTriage(order, nowMs = Date.now()) {
 function mergeForHook(order, hook) {
   const merge = order.mergeState;
   const pre = hook?.precondition;
-  return merge && pre?.kind === 'pr_merged' && merge.repo === pre.repo && merge.prNumber === pre.prNumber
-    && normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo) === merge.repo
+  return merge?.repo && pre?.kind === 'pr_merged' && merge.repo === pre.repo && merge.prNumber === pre.prNumber
+    && normalizeGithubRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo) === merge.repo
     && (!merge.verificationRunId || merge.verificationRunId === order.verificationRunId) ? merge : null;
 }
 
@@ -293,7 +296,7 @@ function buildInitialFollowupHook(order, spec, {
       || order.dispatchedBySuperMasterSessionId
       || (order.ownerKind === 'super_master' ? order.roomId : ''),
     ),
-    projectRepo: spec.projectRepo || normalizeRepo(order.configSnapshot?.projectRepo?.repo),
+    projectRepo: spec.projectRepo || normalizeGithubRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo),
     source: {
       originKind: redact(source.originKind || 'api', 40),
       sourceMessageId: sanitizeId(source.sourceMessageId || order.sourceMessageId || ''),
@@ -580,23 +583,24 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
       }
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up hook is already disposed.', followup: prev } };
     }
-    if (existingSuccessorRecord && prev.projectRepo
-      && normalizeRepo(existingSuccessorRecord.configSnapshot?.projectRepo?.repo) !== normalizeRepo(prev.projectRepo)) {
+    const boundRepo = normalizeGithubRepo(prev.projectRepo);
+    const successorRepo = normalizeGithubRepo(existingSuccessorRecord?.configSnapshot?.projectRepo?.repo || existingSuccessorRecord?.projectRepo?.repo);
+    if (existingSuccessorRecord && prev.projectRepo && (!boundRepo || successorRepo !== boundRepo)) {
       return {
         abort: true,
         result: {
           ok: false,
           status: 403,
           code: 'FOLLOWUP_REPO_MISMATCH',
-          error: `Successor work order repo does not match bound follow-up repo (${prev.projectRepo}).`,
+          error: 'Successor work order repo must match the bound follow-up GitHub repo.',
           followup: prev,
         },
       };
     }
     const mergedEvidence = prMergedEvidence || prev.prMergedEvidence || latest.prMergedEvidence || null;
+    const mergedRepo = trustedPrMergedRepo(mergedEvidence, prev.precondition);
     const isAdvancing = normDisp === 'dispatched_successor' || Boolean(successorWorkOrder);
-    if (isAdvancing && prev.precondition?.kind === 'pr_merged'
-      && !hasTrustedPrMergedEvidence(mergedEvidence, prev.precondition)) {
+    if (isAdvancing && prev.precondition?.kind === 'pr_merged' && !mergedRepo) {
       return {
         abort: true,
         result: {
@@ -617,8 +621,7 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
       status: nextStatus,
       wakeLeaseUntil: 0,
       successorReservation: null,
-      ...(mergedEvidence && hasTrustedPrMergedEvidence(mergedEvidence, prev.precondition)
-        ? { prMergedEvidence: mergedEvidence, preconditionSatisfied: true } : {}),
+      ...(mergedRepo ? { prMergedEvidence: { ...mergedEvidence, repo: mergedRepo }, preconditionSatisfied: true } : {}),
       successorWorkOrder: linked || null,
       disposition: {
         status: normDisp,
@@ -800,17 +803,18 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
     if (prev.status === FOLLOWUP_STATUSES.ENQUEUED && prev.wakeEventKey === effEventKey) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
     }
-    const mergeEvidence = evaluated?.prMergedEvidence || prMergedEvidence;
+    const suppliedEvidence = evaluated?.prMergedEvidence || prMergedEvidence;
+    const mergedRepo = trustedPrMergedRepo(suppliedEvidence, prev.precondition);
     const next = {
       ...prev,
       status: FOLLOWUP_STATUSES.WAKE_PENDING,
-      ...(mergeEvidence && prev.wakeEventKey !== effEventKey ? { wakeLeaseUntil: 0 } : {}),
+      ...(mergedRepo && prev.wakeEventKey !== effEventKey ? { wakeLeaseUntil: 0 } : {}),
       wakeQueuedAtMs: Number(prev.wakeQueuedAtMs) > 0 && prev.status === FOLLOWUP_STATUSES.WAKE_PENDING ? prev.wakeQueuedAtMs : nowMs,
       wakeEventKey: effEventKey,
       wakeTrigger: effTrigger,
       wakeReason: redact(reason || evaluated?.reason || '', 400),
       preconditionSatisfied: Boolean(evaluated?.preconditionSatisfied),
-      ...(mergeEvidence ? { prMergedEvidence: mergeEvidence } : {}),
+      ...(mergedRepo ? { prMergedEvidence: { ...suppliedEvidence, repo: mergedRepo } } : {}),
       updatedAt: nowIso,
       auditTrail: appendAudit(prev.auditTrail, { state: FOLLOWUP_STATUSES.WAKE_PENDING, at: nowIso, reason: effTrigger }),
     };
@@ -1623,7 +1627,7 @@ module.exports = {
   FOLLOWUP_MISSED_CHECK_MS,
   FOLLOWUP_COALESCE_WINDOW_MS,
   MAX_FOLLOWUP_WAKE_ATTEMPTS,
-  normalizeRepo,
+  normalizeRepo: normalizeGithubRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
   prMergeEventKey,
