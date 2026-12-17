@@ -27,7 +27,7 @@ const {
   latestDeliveryAppend,
   pendingAppendEvidence,
 } = require('./workOrders');
-const { isExternallyMergedDelivery, deliveryKey: workOrderDeliveryKey } = require('./workOrderMergeState');
+const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const {
   EXHAUSTIVE_PASS_CATEGORIES,
   normalizeRepoRelativePath,
@@ -2043,7 +2043,6 @@ function confirmedMergePatch(order, { mergeCommitSha, mergedAt, verifiedAt, sour
     },
     releaseStatus: {
       ...releaseStatus,
-      deliveryKey: workOrderDeliveryKey(order),
       ...mergedReleaseFields(order.verificationPrecheck?.prReady?.live_e2e?.track),
       merged: { status: 'confirmed', prNumber: merge.prNumber, sha: mergeCommitSha, verifiedAt },
     },

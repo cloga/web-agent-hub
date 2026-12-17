@@ -66,7 +66,7 @@ function isCurrentMergedDelivery(order) {
   if (!['', 'verified', 'merged_externally'].includes(order.verificationStatus || '')
     || (merge?.verificationRunId && merge.verificationRunId !== order.verificationRunId)) return false;
   const key = deliveryKey(order);
-  const receiptKey = merge?.deliveryKey || release?.deliveryKey;
+  const receiptKey = merge?.deliveryKey;
   if (receiptKey ? receiptKey !== key : key !== '1:0' && !merge?.verificationRunId) return false;
   return merge?.status === 'merged' || release?.merged?.status === 'confirmed'
     || release?.deployed?.status === 'confirmed' || release?.hostUpdated?.status === 'confirmed'
