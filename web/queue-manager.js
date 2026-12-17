@@ -168,6 +168,26 @@
     return { quote, text, editAttachments: count ? `${count} 个附件（保持不变）` : '' };
   }
 
+  function renderQuote(content, quote, jumpToMessage) {
+    const existing = content.querySelector('.queue-item-quote');
+    if (!quote) {
+      existing?.remove();
+      return;
+    }
+    if (existing?.title === quote.text && (existing.dataset.messageId || '') === quote.messageId) return;
+    const chip = content.ownerDocument.createElement(quote.messageId ? 'button' : 'span');
+    chip.className = 'queue-item-quote';
+    chip.textContent = chip.title = quote.text;
+    if (quote.messageId) {
+      chip.type = 'button';
+      chip.dataset.messageId = quote.messageId;
+      chip.setAttribute('aria-label', `定位原消息：${quote.text}`);
+      chip.addEventListener('click', () => jumpToMessage(quote.messageId));
+    }
+    if (existing) existing.replaceWith(chip);
+    else content.prepend(chip);
+  }
+
   return {
     moveQueuedTurn,
     editQueuedTurn,
@@ -176,6 +196,7 @@
     createServerQueue,
     compactQuoteExcerpt,
     summarizeQueuedTurn,
+    renderQuote,
     formatQueuePausedReason,
     upsertTurnErrorMessage,
   };

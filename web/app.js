@@ -13236,26 +13236,8 @@
     const summaries = list.map((item) => QueueManager.summarizeQueuedTurn(item, (messageId) =>
       buildReplyQuoteTarget(state.messages.find((message) => message?.messageId === messageId), activeSession)));
 
-    function renderQuote(content, quote) {
-      const existing = content.querySelector('.queue-item-quote');
-      if (!quote) {
-        existing?.remove();
-        return;
-      }
-      if (existing?.title === quote.text && (existing.dataset.messageId || '') === quote.messageId) return;
-      const chip = document.createElement(quote.messageId ? 'button' : 'span');
-      chip.className = 'queue-item-quote';
-      chip.textContent = chip.title = quote.text;
-      if (quote.messageId) {
-        chip.type = 'button';
-        chip.dataset.messageId = quote.messageId;
-        chip.setAttribute('aria-label', `定位原消息：${quote.text}`);
-        chip.addEventListener('click', () => {
-          if (!jumpToMessageById(quote.messageId)) showMsgActionToast('原消息不在当前时间线中');
-        });
-      }
-      if (existing) existing.replaceWith(chip);
-      else content.prepend(chip);
+    function jumpToQueueQuote(messageId) {
+      if (!jumpToMessageById(messageId)) showMsgActionToast('原消息不在当前时间线中');
     }
 
     function button(label, title, action) {
@@ -13447,7 +13429,7 @@
           addQueueSorting(preservedRow, preservedRow.querySelector('.queue-item-actions'), item, idx);
         }
         preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
-        renderQuote(preservedRow.querySelector('.queue-item-content'), quote);
+        QueueManager.renderQuote(preservedRow.querySelector('.queue-item-content'), quote, jumpToQueueQuote);
         oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
         preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
           btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
@@ -13473,7 +13455,7 @@
       const content = document.createElement('div');
       content.className = 'queue-item-content';
       content.appendChild(text);
-      renderQuote(content, quote);
+      QueueManager.renderQuote(content, quote, jumpToQueueQuote);
 
       const actions = document.createElement('div');
       actions.className = 'queue-item-actions';
