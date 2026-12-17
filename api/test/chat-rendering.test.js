@@ -550,14 +550,16 @@ test('direct-chat replay keeps a queued prompt and its live trace together despi
   ctx.state = { messages: [previous, final, active] };
   const rows = merge(ctx.state.messages, reconcile([native], true), directReplay);
   assert.deepEqual(replayIds(rows), ['previous', 'unkeyed', 'final', 'queued']);
-  const { entries } = order(rows, [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
-  assert.deepEqual(replayIds(entries), ['previous', 'final', 'unkeyed', 'queued', 'live']);
+  const { entries, replyContexts } = order(rows,
+    [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
+  assert.deepEqual(replayIds(entries), ['previous', 'unkeyed', 'final', 'queued', 'live']);
+  assert.equal(replyContexts.get(entries[2]).messageId, previous.messageId);
   const before = { ...native, messageId: 'before-start', createdAt: replayAt(41) };
   const progress = { role: 'assistant', messageId: 'progress', content: 'Working.', createdAt: replayAt(43) };
   const lateReplay = merge(rows, reconcile([before, progress], true), directReplay);
   const stream = { turnId: active.turnId, traceStartedAt: Date.parse(replayAt(42)), text: '' };
   assert.deepEqual(replayIds(order(lateReplay, [stream], false, {}).entries),
-    ['previous', 'final', 'unkeyed', 'before-start', 'queued', 'progress', 'live']);
+    ['previous', 'unkeyed', 'final', 'before-start', 'queued', 'progress', 'live']);
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
