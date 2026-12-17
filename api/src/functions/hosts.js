@@ -15,6 +15,7 @@ const {
 } = require('../lib/auth');
 const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
+const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
@@ -732,10 +733,13 @@ async function handleAckPendingTurn(request) {
     && observed.envelope?.turnId === turnId && observed.envelope.sessionId === observed.sessionId ? observed : null;
   const wakeAck = isBackgroundWake(turnId);
   const expectedDigest = pending ? pendingTurnDigest(pending) : undefined;
+  const fencedAppend = isFencedAppendPending(pending);
+  let canAck = !fencedAppend;
   if (pending?.sessionId) {
     // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
-    await store.mutateSession(pending.sessionId, async (latest) => {
+    const { result } = await store.mutateSession(pending.sessionId, async (latest) => {
       const active = latest.queueActiveTurns?.[turnId];
+      if (fencedAppend && !matchesAppendRegistration(active, hostAuth.hostId, pending.dispatchLeaseSeq)) return { abort: true };
       const deliveredAt = new Date().toISOString();
       const patch = {};
       if (active?.hostId === hostAuth.hostId && !active.deliveredAt
@@ -751,12 +755,13 @@ async function handleAckPendingTurn(request) {
           ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt, pendingAckDigest: expectedDigest },
         };
       }
-      if (!Object.keys(patch).length) return { abort: true };
+      if (!Object.keys(patch).length) return { abort: true, result: fencedAppend && Boolean(active.deliveredAt) };
       const current = await store.getPendingTurn(hostAuth.hostId, turnId);
-      return current && pendingTurnDigest(current) === expectedDigest ? { patch } : { abort: true };
+      return current && pendingTurnDigest(current) === expectedDigest ? { patch, result: true } : { abort: true };
     });
+    canAck ||= result === true;
   }
-  const acked = pending && typeof store.ackPendingTurn === 'function'
+  const acked = canAck && pending && typeof store.ackPendingTurn === 'function'
     ? await store.ackPendingTurn(hostAuth.hostId, turnId, { expectedDigest })
     : false;
   return {

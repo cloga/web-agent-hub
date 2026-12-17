@@ -26,6 +26,7 @@ const {
 const { handleAckPendingTurn, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, handleAppendWorkOrder, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
+const { returnVerifierRework } = require('../src/functions/workOrders');
 const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
 const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
@@ -682,6 +683,120 @@ test('a stale executor cannot publish a work order or release a newer claim for 
     for (const opts of [{ includeAll: true }, { sweepAfterId: '' }]) {
       assert.deepEqual((await store.listWorkOrders('room', 1, opts)).map((o) => o.workOrderId), ['task']);
     }
+  }
+});
+
+test('deterministic verifier rework can retry a withdrawal but cannot roll back a host ACK', async (t) => {
+  const env = {
+    HUB_HOST_TOKEN: 'append-rework-host-token',
+    HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner' }]),
+    WEB_PUBSUB_CONNECTION_STRING: 'Endpoint=https://pubsub.example.test;AccessKey=test-key',
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    for (const mode of ['withdraw and retry', 'poll wins', 'host ACK wins CAS', 'unproven ACK']) await t.test(`${name}: ${mode}`, async (t) => {
+      const store = create();
+      resetStoreForTest(store);
+      t.after(() => resetStoreForTest());
+      const sent = [];
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(new URL(url).hostname, 'pubsub.example.test');
+        sent.push(JSON.parse(options.body));
+        return { ok: true, status: 202 };
+      });
+      await store.upsertHost({ hostId: 'worker' });
+      await store.saveAgentNode({ agentId: 'worker', allowedMembers: ['owner'], tokenHash: `sha256:${sha256Hex(env.HUB_HOST_TOKEN)}` });
+      await store.createSession({ sessionId: 'room', hostId: 'lead', memberId: 'owner', isSuperMaster: true });
+      await store.createSession({ sessionId: 'exec', hostId: 'worker', memberId: 'owner', workOrderRoomId: 'room', workOrderId: 'task' });
+      const turnId = 'tr_run', appendId = 'app_run';
+      await store.createWorkOrder('room', {
+        workOrderId: 'task', title: 'Rework', status: 'completed', verificationStatus: 'rejected',
+        dispatchedBySuperMasterSessionId: 'room', targetHostIds: ['worker'],
+        nodes: { worker: { hostId: 'worker', execSessionId: 'exec', status: 'completed' } },
+        verificationRunId: 'run', verificationReworkRunId: 'run', verificationReworkPending: true,
+        verificationReworkAppendId: appendId, verificationReworkTurnId: turnId,
+        verificationReworkEvidence: 'Repair the result.', appends: [{ appendId: 'prior', status: 'completed' }],
+      });
+      const load = () => store.getWorkOrder('room', 'task');
+      const before = await load();
+      const rework = () => returnVerifierRework(store, before, {
+        ok: true, actorType: 'host', hostId: 'lead', dispatchSource: 'lead_auto', delegatedBySuperMaster: true,
+        member: { memberId: 'owner', role: 'owner' },
+      });
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      if (mode === 'unproven ACK') {
+        await enqueue('worker', turnId, { sessionId: 'exec', turnId, payload: {} }, { dispatchLeaseSeq: 2 });
+        assert.equal(await store.ackPendingTurn('worker', turnId), true);
+        await assert.rejects(rework(), /acknowledg/i);
+        assert.equal((await load()).appends.at(-1).dispatchStatus, 'pending');
+        assert.equal(sent.filter((event) => event.turnId === turnId).length, 0);
+        return;
+      }
+
+      if (mode === 'host ACK wins CAS') {
+        const mutate = store.mutateSession.bind(store);
+        t.mock.method(store, 'mutateSession', (id, mutator, options) => mutate(id, async (current) => {
+          const change = await mutator(current);
+          if (id !== 'exec' || !current.queueActiveTurns?.[turnId] || !change?.patch?.queueActiveTurns
+            || change.patch.queueActiveTurns[turnId]) return change;
+          const ack = await handleAckPendingTurn({
+            headers: new Headers({ authorization: `Bearer ${env.HUB_HOST_TOKEN}`, 'x-hub-host-id': 'worker' }),
+            params: { turnId },
+          });
+          assert.equal(ack.jsonBody.acked, true);
+          return change;
+        }, options));
+      }
+      let firstPending;
+      t.mock.method(store, 'enqueuePendingTurn', async (hostId, id, ...args) => {
+        const pending = await enqueue(hostId, id, ...args);
+        assert.equal(id, turnId);
+        firstPending = pending;
+        if (mode === 'poll wins') assert.equal((await sessionQueue.filterQueuePendingTurns(store, [pending])).length, 1);
+        await store.updateSession('exec', { workspacePath: 'revoked-workspace' });
+        return pending;
+      }, { times: 1 });
+      if (mode === 'withdraw and retry') {
+        const mutate = store.mutateWorkOrder.bind(store);
+        const interrupted = new Error('Interrupted before recording the rework response');
+        t.mock.method(store, 'mutateWorkOrder', (roomId, workOrderId, mutator, options) => mutate(roomId, workOrderId, async (order) => {
+          const change = await mutator(order);
+          if (change?.patch?.verificationReworkPending === false && order.appends.length === before.appends.length) throw interrupted;
+          return change;
+        }, options));
+        await assert.rejects(rework(), interrupted);
+        assert.deepEqual({ ...await load(), updatedAt: before.updatedAt }, before);
+        assert.equal(await store.getPendingTurn('worker', turnId), null);
+        assert.equal((await store.getSession('exec')).queueActiveTurns?.[turnId], undefined);
+        assert.equal(sent.filter((event) => event.turnId === turnId).length, 0);
+        assert.equal(await enqueue('worker', turnId, firstPending.envelope, {
+          dispatchLeaseSeq: firstPending.dispatchLeaseSeq, reportAcknowledged: true,
+        }), null, 'A stale producer cannot reclaim or acknowledge a withdrawn fence');
+        await store.updateSession('exec', { workspacePath: '' });
+      }
+      const order = await rework();
+      assert.equal(order.verificationReworkPending, false);
+      assert.deepEqual(order.appends.slice(0, -1), before.appends);
+      assert.equal(order.appends.at(-1).appendId, appendId);
+      assert.equal(order.appends.at(-1).dispatchStatus, 'queued');
+      assert.equal(order.verificationStatus, 'pending_delivery');
+      const deliveries = sent.filter((event) => event.type === 'turn.start' && event.turnId === turnId);
+      const pending = await store.getPendingTurn('worker', turnId);
+      if (mode !== 'withdraw and retry') {
+        assert.equal(deliveries.length, 0, 'No send after poll exposure or a host ACK');
+        if (mode === 'host ACK wins CAS') assert.equal(pending, null);
+        else assert.equal(pendingTurnDigest(pending), pendingTurnDigest(firstPending));
+        assert.ok((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt);
+      } else {
+        assert.equal(deliveries.length, 1);
+        assert.equal(pending.envelope.payload.workOrderAppendId, appendId);
+        assert.ok(pending.dispatchLeaseSeq > firstPending.dispatchLeaseSeq);
+      }
+    });
   }
 });
 

@@ -4,7 +4,10 @@ const { isStalledTurnActivity, reportedTurnState } = require('../lib/turnLivenes
 
 const { isDeepStrictEqual } = require('node:util');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
-const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const {
+  appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
+  isFencedAppendPending, matchesAppendRegistration, persistExecutionReceipt,
+} = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 const { scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
@@ -14,7 +17,7 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
-const { getStore } = require('../lib/store');
+const { getStore, pendingTurnDigest } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
@@ -446,6 +449,7 @@ async function filterQueuePendingTurns(store, records) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
+    const fencedAppend = isFencedAppendPending(record);
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
     const retired = checkpointRetirement(session, record);
     if (retired) {
@@ -461,10 +465,11 @@ async function filterQueuePendingTurns(store, records) {
     }
     let bound = await bindWorkOrderTurn(store, session, record.hostId, record.envelope);
     if (!bound || (bound.order && record.turnId !== bound.envelope.turnId)) {
-      await store.ackPendingTurn(record.hostId, record.turnId);
+      if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId);
       console.warn('[session.queue] Pending turn excluded by invalid or inactive work-order binding.', record.sessionId, record.turnId);
       continue;
     }
+    if (fencedAppend && (!bound.append || appendDispatchLeaseSeq(bound.append) !== record.dispatchLeaseSeq)) continue;
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
       if (isLeadTriageHandbackMessage(source)) {
@@ -505,12 +510,21 @@ async function filterQueuePendingTurns(store, records) {
         if (!permitted) return { abort: true };
         const queueActiveTurns = current.queueActiveTurns || {};
         if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
+        if (fencedAppend) {
+          // Poll exposure and unsent withdrawal compete for the same session CAS.
+          const activeTurn = queueActiveTurns[record.turnId];
+          const pending = await store.getPendingTurn(record.hostId, record.turnId);
+          if (!matchesAppendRegistration(activeTurn, record.hostId, record.dispatchLeaseSeq) || !pending
+            || pendingTurnDigest(pending) !== pendingTurnDigest(record)) return { abort: true, result: 'stale' };
+          queueActiveTurns[record.turnId] = { ...activeTurn, deliveredAt: activeTurn.deliveredAt || new Date().toISOString() };
+        }
         return { patch: { queueActiveTurns }, result: true };
       });
       if (authorized === 'stale') continue;
       if (!authorized) {
+        if (fencedAppend && bound.append?.dispatchStatus === 'pending') continue;
         if (isInternalHandbackTurn(record.turnId)) {
-          await store.ackPendingTurn(record.hostId, record.turnId);
+          if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId);
           if (!await store.getPendingTurn(record.hostId, record.turnId)) {
             await settleSilentHandbackTurn(store, record.sessionId, record.hostId, record.turnId);
           }
@@ -529,6 +543,7 @@ async function filterQueuePendingTurns(store, records) {
           console.warn('[session.queue] Work-order binding changed during pending authorization.', record.sessionId, record.turnId);
           continue;
         }
+        if (fencedAppend && (!bound.append || appendDispatchLeaseSeq(bound.append) !== record.dispatchLeaseSeq)) continue;
         if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
       }
     }

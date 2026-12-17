@@ -301,7 +301,7 @@ class MemoryStore {
       if (current) {
         const cmp = pendingLeaseCompare(current, fence);
         if (current.ackedAt && !canReclaimUnsentTurn(current, fence)) {
-          return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+          return reportAcknowledged && cmp === 0 && !current.retiredUnsent ? { acknowledged: true } : null;
         }
         if (cmp > 0) return null;
         if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);

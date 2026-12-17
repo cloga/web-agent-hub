@@ -59,6 +59,7 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
             ...latest.queueActiveTurns?.[turnId],
             hostId: safeHostId,
             createdAt: latest.queueActiveTurns?.[turnId]?.createdAt || new Date().toISOString(),
+            ...(fenced && envelope.payload.workOrderAppendId ? { workOrderAppendLeaseSeq: dispatchLeaseSeq } : {}),
             ...(serverVerifierRunId ? { serverVerifierRunId } : {}),
           },
         } }, result: true };

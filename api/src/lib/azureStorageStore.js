@@ -746,7 +746,7 @@ class AzureStorageStore {
             .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
         }
         if (current && pendingLeaseCompare(current, fence) === 0) {
-          if (current.ackedAt) return reportAcknowledged ? { acknowledged: true } : null;
+          if (current.ackedAt) return reportAcknowledged && !current.retiredUnsent ? { acknowledged: true } : null;
           const committed = await this._readPendingTurnEntity(current);
           if (committed) return committed;
         }
@@ -766,7 +766,9 @@ class AzureStorageStore {
         .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
     }
     const latestFence = pendingLeaseCompare(latestEntity, fence);
-    if (latestEntity?.ackedAt) return reportAcknowledged && latestFence === 0 ? { acknowledged: true } : null;
+    if (latestEntity?.ackedAt) {
+      return reportAcknowledged && latestFence === 0 && !latestEntity.retiredUnsent ? { acknowledged: true } : null;
+    }
     if (leaseExpired() || latestFence > 0) return null;
     if (matchedLease && latestFence === 0) {
       const committed = await this._readPendingTurnEntity(latestEntity);

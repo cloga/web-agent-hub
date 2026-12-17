@@ -3646,6 +3646,22 @@ test('a lead-triage packet can append to its bound work order without a serial v
   assert.equal(result.jsonBody.append.dispatchStatus, 'queued');
 });
 
+test('serial verification messages with legacy metadata still require a matching delivery key', () => {
+  const { serialSource, matchesSerialSource } = require('../src/lib/workOrderSerialVerification');
+  const actor = { superMasterSessionId: 'lead', sourceMessage: {
+    role: 'system', messageId: 'm_verify_legacy', superMasterVerificationMeta: {
+      roomId: 'room', workOrderId: 'order',
+    },
+  } };
+  const order = {
+    roomId: 'room', workOrderId: 'order', verificationNotifiedDeliveryKey: '1:0',
+    verificationSerial: { sessionId: 'lead', turnId: 't_verify_legacy', deliveryKey: '1:0', deadlineAt: new Date(Date.now() + 60_000).toISOString() },
+  };
+  assert.equal(serialSource(actor), actor.sourceMessage);
+  assert.equal(matchesSerialSource(order, actor, serialSource(actor)), false);
+  assert.equal(serialSource({ ...actor, sourceMessage: { ...actor.sourceMessage, messageId: 'packet_triage' } }), null);
+});
+
 test('forbidden append delivery preserves the work order and its handback authorization', async (t) => {
   const { handbackDelivery } = require('../src/lib/leadTriage');
   for (const phase of ['before commit', 'after commit', 'after enqueue']) await t.test(phase, async (t) => {
@@ -3759,6 +3775,7 @@ test('denied append rollback hands off an accepted successor without bypassing t
         secondSaved.resolve(saved.result.append);
         await resumeSecond.promise;
       }
+      if (saved.result?.rolledBack && mode !== 'workspace still revoked') worker.workspaceTree = [workspace];
       return saved;
     });
     const firstResponse = submit('First requirement');
@@ -3789,11 +3806,6 @@ test('denied append rollback hands off an accepted successor without bypassing t
         assert.equal(later.status, 200);
         third = later.jsonBody.append;
       }
-      const ack = f.store.ackPendingTurn.bind(f.store);
-      t.mock.method(f.store, 'ackPendingTurn', (hostId, turnId, ...args) => {
-        if (turnId === first.turnId && mode !== 'workspace still revoked') worker.workspaceTree = [workspace];
-        return ack(hostId, turnId, ...args);
-      });
       if (mode === 'enqueue interrupted') {
         t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('injected successor enqueue failure'); }, { times: 1 });
       }

@@ -26,7 +26,7 @@ function isVerificationBaseRetryDue(order, nowMs = Date.now()) {
 function serialSource(actor) {
   const source = actor.sourceMessage;
   return !actor.verifierSession && !actor.reworkIntent && source?.role === 'system'
-    && source.messageId?.startsWith('m_verify_') && source.superMasterVerificationMeta?.deliveryKey
+    && source.messageId?.startsWith('m_verify_') && Boolean(source.superMasterVerificationMeta)
     ? source : null;
 }
 
