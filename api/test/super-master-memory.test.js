@@ -155,6 +155,10 @@ test('Hub Memory rereads bound facts once and never resets a spent turn across a
   assert.ok(pointRead.mock.calls.every(({ arguments: args }) => args[0] === 'owner' && args[1] === fact.id));
   now = expiry - 1;
   await store.updateSession('session', { hostId: 'copilot', runnerEpoch: 2, queueActiveTurns: { [lastTurn.turnId]: { hostId: 'copilot' } } });
+  const stale = await prepareMemoryTurn(store, 'copilot', { ...lastTurn.envelope, payload: {
+    ...lastTurn.envelope.payload, runnerEpoch: 1,
+  } });
+  assert.equal(stale.payload.superMasterSystemPrompt, undefined);
   const retry = await prepareMemoryTurn(store, 'copilot', lastTurn.envelope);
   assert.equal(retry.payload.hubMemoryRecall, undefined);
   assert.match(await readMemoryTurn(store, 'copilot', 'session', lastTurn.turnId, [lastTurn.handle]), /unavailable/);
@@ -262,6 +266,12 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
       const partition = /^PartitionKey eq '([^']+)'/.exec(queryOptions.filter)[1];
       for (const value of [...entities.values()]) if (value.partitionKey === partition) yield structuredClone(value);
     },
+    async updateEntity(entity, mode, { etag }) {
+      assert.equal(mode, 'Replace');
+      const key = `${entity.partitionKey}/${entity.rowKey}`;
+      if (entities.get(key)?.etag !== etag) throw Object.assign(new Error('conflict'), { statusCode: 412 });
+      entities.set(key, { ...structuredClone(entity), etag: String(++revision) });
+    },
     async submitTransaction(actions) {
       const [op, guard, mode, options] = actions[0];
       const current = entities.get(`${guard.partitionKey}/${guard.rowKey}`);
@@ -314,6 +324,37 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
   const replacement = await saveSuperMasterMemory(second, 'owner', entry({ supersedes: previous.id, memoryKind: 'decision' }));
   assert.equal((await first.getHubMemory('owner', previous.id)).supersededBy, replacement.id);
   assert.equal((await first.listSuperMasterMemory('owner')).filter((row) => row.id === replacement.id).length, 1);
+  const config = { indexed: process.env.HUB_MEMORY_INDEXED_RECALL, members: process.env.HUB_MEMBERS_JSON };
+  process.env.HUB_MEMORY_INDEXED_RECALL = '1';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', role: 'owner' }]);
+  try {
+    const { prepareMemoryTurn, readMemoryTurn } = require('../src/lib/hubMemoryTurns');
+    const sessionId = 'azure-session';
+    const turnId = 'azure-turn';
+    const hostId = 'copilot';
+    entities.set(`session/${sessionId}`, {
+      partitionKey: 'session', rowKey: sessionId, etag: String(++revision),
+      payloadJson: JSON.stringify({ sessionId, memberId: 'owner', hostId, isSuperMaster: true, kind: 'direct',
+        queueActiveTurns: { [turnId]: { hostId } } }),
+    });
+    for (const store of [first, second]) {
+      store.getHost = async () => ({ capabilities: { hubMemoryRecall: true } });
+      store.getAgentNode = async () => ({ agentId: hostId });
+    }
+    const prepared = await prepareMemoryTurn(first, hostId, { sessionId, turnId, payload: {
+      isSuperMaster: true, hubMemoryContext: true,
+    } });
+    const ids = [prepared.payload.superMasterSystemPrompt.match(/^\[(h\w+)\] /m)[1]];
+    assert.doesNotMatch(JSON.stringify(await first.getSession(sessionId)), /bindings|hubMemorypayloadJson/);
+    const concurrent = await Promise.all([first, second].map((store) => readMemoryTurn(store, hostId, sessionId, turnId, ids)));
+    assert.equal(concurrent.filter((body) => body.includes('Keep replies short.')).length, 1);
+    assert.equal(concurrent.filter((body) => body.includes('unavailable')).length, 1);
+  } finally {
+    for (const [key, value] of [['HUB_MEMORY_INDEXED_RECALL', config.indexed], ['HUB_MEMBERS_JSON', config.members]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   table.getEntity = async () => { throw Object.assign(new Error('storage failure'), { statusCode: 500 }); };
   await assert.rejects(saveSuperMasterMemory(first, 'owner', entry()), /storage failure/);
 });

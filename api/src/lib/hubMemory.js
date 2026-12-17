@@ -286,7 +286,7 @@ function formatFallback(active, maxChars = MAX_MEMORY_PROMPT_CHARS) {
   const budget = Math.min(MAX_MEMORY_PROMPT_CHARS, Math.floor(maxChars));
   if (!active.length || budget < PREFIX.length) return '';
   let block = PREFIX;
-  for (const entry of sortHubMemory(active)) {
+  for (const entry of sortHubMemory(active).slice(0, MAX_MEMORY_ITEMS)) {
     const line = `\n- ${entry.pinned ? '* ' : ''}[${entry.category}; ${quote(memoryScope(entry))}] ${quote(entry.title)}: ${quote(entry.content)}`;
     const candidate = block + line;
     if (candidate.length > budget || Buffer.byteLength(candidate) > MAX_MEMORY_BASE_BYTES) {

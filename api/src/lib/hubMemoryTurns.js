@@ -48,10 +48,11 @@ async function prepareMemoryTurn(store, hostId, envelope) {
   const { payload, sessionId, turnId } = envelope;
   if (!payload?.hubMemoryContext || !turnId || !sessionId) return envelope;
   const { hubMemoryContext, ...next } = payload;
+  const matchesEpoch = (session) => payload.runnerEpoch === undefined || payload.runnerEpoch === runnerEpoch(session);
   let view;
   try {
     const session = await store.getSession(sessionId);
-    if (session?.hostId !== hostId || session.archivedAt) return { ...envelope, payload: next };
+    if (session?.hostId !== hostId || session.archivedAt || !matchesEpoch(session)) return { ...envelope, payload: next };
     const nowMs = Date.now();
     const entries = await store.listSuperMasterMemory(session.memberId);
     if (!entries.length) return { ...envelope, payload: next };
@@ -64,7 +65,8 @@ async function prepareMemoryTurn(store, hostId, envelope) {
       if (accepts) view = projectMemory(entries, { accepts, nowMs, indexed: false });
     } else {
       ({ result: view } = await store.mutateSession(sessionId, async (latest, records) => {
-        if (latest.hostId !== hostId || latest.memberId !== session.memberId || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
+        if (latest.hostId !== hostId || latest.memberId !== session.memberId || !matchesEpoch(latest)
+          || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
         const accepts = await turnAccess(store, latest, hostId, hasHostEntries);
         if (!accepts) return { abort: true };
         const previous = Object.hasOwn(records, turnId) ? records[turnId] : null;
