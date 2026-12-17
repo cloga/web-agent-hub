@@ -140,7 +140,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await start('overflow', job('overflow'));
     assert.equal(h.calls.length, 0);
     assert.equal(preflights, 1);
-    assert.ok(h.events.some((e) => e.turnId === 'throws' && e.payload.queued === true));
+    assert.ok(h.events.some((e) => e.turnId === 'cancel-queued' && e.payload.queued === true));
+    assert.ok(!h.events.some((e) => e.turnId === 'throws' && e.type === 'turn.tool'));
     assert.ok(h.events.some((e) => e.turnId === 'overflow' && e.payload.code === 'HOST_CAPACITY_EXCEEDED'
       && e.payload.retryable === true && e.payload.zeroSideEffect === true));
     assert.ok(h.requests.some((r) => r.url.endsWith('/sessions/overflow/messages') && r.body?.failurePhase === 'pre_start'

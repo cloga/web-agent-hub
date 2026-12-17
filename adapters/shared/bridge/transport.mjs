@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
@@ -758,6 +759,28 @@ export const transportMethods = {
         payload: payload || {},
       },
     });
+  },
+
+  async _syncSession({ sessionId, payload }) {
+    const dshSessionId = String(payload?.dshSessionId || '');
+    if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
+    if (!this.draining && dshSessionId && this.onSessionBound) {
+      this.onSessionBound(dshSessionId, String(sessionId));
+    }
+    // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
+    if (!this._publishActiveTurnStates(sessionId) && !this.draining
+      && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
+      this.publishToSession(sessionId, 'turn.state', '', { active: false });
+    }
+    if (!this.readSessionHistory) return;
+    const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
+    if (!Array.isArray(messages) || (!messages.length && !dshSessionId)
+      || (this.draining && !this._hasSessionWork(sessionId))) return;
+    const history = messages.slice(-60);
+    const historyRevision = createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');
+    if (historyRevision !== payload?.knownHistoryRevision) {
+      this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages: history, historyRevision });
+    }
   },
 
   async _handlePubSubMessage(frame) {

@@ -1931,34 +1931,7 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'session.sync') {
-      const { sessionId } = env;
-      const dshSessionId = String(env.payload?.dshSessionId || '');
-      if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
-      if (!this.draining && dshSessionId && this.onSessionBound) {
-        this.onSessionBound(dshSessionId, String(sessionId));
-      }
-      // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
-      if (!this._publishActiveTurnStates(sessionId) && !this.draining
-        && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
-        this.publishToSession(sessionId, 'turn.state', '', { active: false });
-      }
-      if (this.readSessionHistory) {
-        const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
-        if (Array.isArray(messages) && (messages.length > 0 || dshSessionId)
-          && (!this.draining || this._hasSessionWork(sessionId))) {
-          const history = messages.slice(-60);
-          const historyRevision = crypto.createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');
-          if (historyRevision === env.payload?.knownHistoryRevision) return;
-          this.publishToSession(sessionId, 'session.history', '', {
-            dshSessionId,
-            messages: history,
-            historyRevision,
-          });
-        }
-      }
-      return;
-    }
+    if (env.type === 'session.sync') return this._syncSession(env);
 
     const nativeSuperMasterSteer = (running) => Boolean(running && env[TRUSTED_SUPER_MASTER_START]
       && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
