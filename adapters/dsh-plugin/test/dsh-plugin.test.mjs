@@ -1089,6 +1089,39 @@ test('Super Master shared reads omit nullable optional query arguments', async (
   ]);
 });
 
+test('Chief Project tools bind the source and surface a duplicate Project without replay', async () => {
+  const calls = [];
+  const existingProject = { projectId: 'proj_existing', name: 'Platform', primaryRepo: 'acme/platform' };
+  const conflict = { ok: false, code: 'PROJECT_PRIMARY_REPO_EXISTS', error: 'Active Project already exists.', existingProject };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url, opts) => {
+      calls.push({ url: new URL(url), opts });
+      return opts.method === 'GET' ? Response.json({ ok: true, projects: [existingProject] })
+        : Response.json(conflict, { status: 409 });
+    },
+  });
+  const tools = bridge.buildSuperMasterToolSpecs({ sessionId: 'chief', sourceMessageId: 'message-1', includeProjectTools: true });
+  const list = tools.find(({ name }) => name === 'list_projects');
+  const create = tools.find(({ name }) => name === 'create_project');
+  assert.ok(list && create);
+  for (const { name } of [list, create]) assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'orchestrate_only'), true);
+  assert.deepEqual(await list.execute({ includeArchived: false, repo: 'acme/platform' }),
+    { ok: true, httpStatus: 200, projects: [existingProject] });
+  const project = { name: 'Platform', primaryRepo: 'Acme/Platform', defaultHostId: 'fixture' };
+  assert.deepEqual(await create.execute(project), { ...conflict, httpStatus: 409 });
+  assert.deepEqual(calls.map(({ url, opts }) => ({
+    path: url.pathname, query: Object.fromEntries(url.searchParams), method: opts.method, body: opts.body,
+  })), [
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1', includeArchived: 'false', repo: 'acme/platform',
+    }, method: 'GET', body: undefined },
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1',
+    }, method: 'POST', body: JSON.stringify(project) },
+  ]);
+});
+
 for (const mode of [
   { executionMode: 'readonly' },
   { executionMode: 'autopilot', localEditPolicy: 'orchestrate_only' },
@@ -4116,10 +4149,12 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
       [
         'append_task',
         'ask_agents',
+        'create_project',
         'dispatch_task',
         'get_github_auth_status',
         'get_global_directory',
         'get_task_status',
+        'list_projects',
         'list_repo_pull_requests',
         'manage_task_followup',
         'manage_watch_batch',

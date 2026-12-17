@@ -466,6 +466,30 @@ On Copilot, the restricted main session and a targeted GitHub ask request
 only named read tools. A targeted ask fails before prompting if PR, Issue,
 or Actions capabilities are missing or an unapproved tool is present.
 
+### Super Master Project tools
+
+On both adapters, the Owner's active Chief can use `list_projects` and
+`create_project`. `GET` and `POST /api/super-master/projects` require the
+bound host credentials and `superMasterSessionId` and `sourceMessageId` query
+parameters pointing to the Chief session and its human input. Other sessions,
+including Project Lead, cannot use these tools. The source must still be
+bound to an active turn on that host.
+
+`list_projects` excludes archived Projects unless `includeArchived: true` is
+set. `repo` matches a normalized primary or additional repository.
+`create_project` takes `name` and `primaryRepo`, plus optional
+`additionalRepos`, `defaultHostId`, `description`, and `instructions`. It
+creates a sidebar Project but does not provision a repository or a coordinator.
+If an active Project already has that primary repo, the API returns
+`409 PROJECT_PRIMARY_REPO_EXISTS` and the existing Project summary; an
+archived Project with the same repo does not prevent creation.
+
+Maintenance (verified 2026-12-18): Keep the duplicate check inside the
+[Azure Table partition transaction](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions)
+and its MemoryStore equivalent. If writes or
+[tool schemas](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+change, run the concurrent-write and adapter registration regressions.
+
 ### Super Master work-order delivery evidence
 
 Work-order execution sessions are omitted from the main sidebar. Open them from

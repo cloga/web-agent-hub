@@ -251,6 +251,8 @@ test('onPreToolUse fails closed on dangerous tools and Hub orchestration tools i
     'get_global_directory',
     'list_repo_pull_requests',
     'get_github_auth_status',
+    'list_projects',
+    'create_project',
     'PowerShell',
     'bash',
     'shell',
