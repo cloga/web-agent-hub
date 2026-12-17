@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomUUID, createHash } = require('node:crypto');
-const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { canMemberAccessSession, findMemberById, toPublicMember } = require('./auth');
 const { isInteractiveSuperMasterSession, shouldDeferBackgroundWake, superMasterRunnerPayload } = require('./superMaster');
 const { withSuperMasterLease } = require('./superMasterSessions');
@@ -114,7 +114,8 @@ function classifyWatchItem(order, item, target, nowMs = Date.now()) {
     ? { ...merge, merged: true, state: 'merged' } : null;
   const terminal = TERMINAL.has(order.status)
     && !(order.appends || []).some((append) => ['queued', 'running', 'retrying'].includes(append.status));
-  const failed = incomplete || (terminal && ['failed', 'blocked', 'stopped'].includes(order.status));
+  const routeExhausted = status === VERIFIER_ROUTE_UNAVAILABLE && target !== 'terminal';
+  const failed = incomplete || routeExhausted || (terminal && ['failed', 'blocked', 'stopped'].includes(order.status));
   const satisfied = target === 'verified' ? status === 'verified'
     : target === 'terminal' ? terminal
       : prNumber > 0 && Boolean(repo) && [receipt, order.prMergedEvidence].some((evidence) =>
@@ -122,7 +123,8 @@ function classifyWatchItem(order, item, target, nowMs = Date.now()) {
         && (!binding?.headSha || evidence.headSha === binding.headSha));
   if (failed && !order.humanResolvedAt) {
     return { ...result, itemState: 'accounted', blockerKey: keyFor(order.roomId, order.workOrderId,
-      incomplete ? 'triage_incomplete' : order.status, order.verificationRunId || '', order.batchAttempt || 1) };
+      incomplete ? 'triage_incomplete' : routeExhausted ? status : order.status, order.verificationRunId || '',
+      (routeExhausted && order.verificationRouteRetry?.deliveryKey) || order.batchAttempt || 1) };
   }
   return { ...result, itemState: satisfied ? 'satisfied' : failed ? 'accounted' : 'pending', blockerKey: '' };
 }

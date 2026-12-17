@@ -37,15 +37,20 @@ not a human decision or a lead-triage round. The due sweep rechecks after
 2, 5, 10 and 15 minutes; five failures or 35 minutes without a usable route
 end the automatic retry in `verification_route_unavailable`. The receipt
 contains only bounded host IDs and reason codes. Healthy Copilot heartbeats
-can expedite review; missed heartbeat edges are covered by the cursor-based
-sweep. Retried routing requires a healthy independent host and never moves an
-already-claimed verifier run to another host.
+can expedite review across paged room and work-order ledgers; scans that run
+out of budget resume on a later heartbeat. The due sweep covers missed edges.
+Patrol reconciles a stuck wait only once its retry deadline has passed.
+Exhausted verification and merge follow-ups are handed back without
+authorizing downstream work, and WatchBatches account for them as unresolved
+rather than reporting verification or merge success.
 
 Old `lead_triage_incomplete` rows qualify for recovery only with matching
-transient triage provenance, zero review rounds, valid `pr_ready` evidence and
-no superseding or in-progress recovery. The Hub rereads the open PR, CI and
-review base before dispatch. The original order and all review, pivot and
-approval budgets are preserved.
+transient triage provenance (including bound unresolved child results), zero
+review rounds, valid `pr_ready` evidence and no superseding or in-progress
+recovery. The Hub checks replacement links across the owner's Super Master
+sessions, including rolled-over phases, and rereads the open PR, CI and review
+base before dispatch. These rows do not wake lead triage. The original order
+and all review, pivot and approval budgets are preserved.
 
 The [Kubernetes controller pattern](https://kubernetes.io/docs/concepts/architecture/controller/)
 motivates sharing one deterministic reconciliation path across events and

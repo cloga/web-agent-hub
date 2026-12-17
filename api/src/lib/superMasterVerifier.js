@@ -37,7 +37,8 @@ const {
   isEligibleIsolatedBottleneckBlockedDelivery,
   isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
-const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
+const { WORK_ORDER_BLOCKED_RE, PR_URL_RE, boundOperationCandidate, sameOperationBinding,
+  structuredDeliveryEvidence, normalizePrReadyEvidence, boundPrReady } = require('./workOrderDeliveryEvidence');
 const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
@@ -52,8 +53,6 @@ const VERIFIER_ROLE = 'super_master_verifier';
 const MISSING_REVIEW_INPUTS_MARKER = '[CRITIC_MISSING_REQUIRED_INPUTS]';
 const CLOUD_REPO_INACCESSIBLE = 'cloud_github_repo_inaccessible';
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
-const PR_URL_RE = /^https:\/\/github\.com\/([a-z0-9][\w.-]*\/[a-z0-9][\w.-]*)\/pull\/([1-9]\d*)(?:\/.*)?$/i;
-const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const IN_FLIGHT_CI_STATUSES = new Set(['pending', 'queued', 'in_progress', 'running', 'waiting', 'requested', 'in_flight']);
 const FAILED_CI_STATUSES = new Set(['failure', 'failed', 'error', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -72,44 +71,6 @@ const verifierRoutingQueue = new WeakMap();
 function normalizeFullSha(value) {
   const raw = String(value || '').trim();
   return FULL_SHA_RE.test(raw) ? raw.toLowerCase() : '';
-}
-
-function normalizePrReadyEvidence(workOrder) {
-  const structured = structuredDeliveryEvidence(workOrder);
-  if (!structured) return null;
-  const prNumberRaw = Number(structured.prNumber);
-  const prNumber = Number.isSafeInteger(prNumberRaw) && prNumberRaw > 0 ? prNumberRaw : 0;
-  const prUrl = String(structured.prUrl || '').trim();
-  const prUrlMatch = PR_URL_RE.exec(prUrl);
-  const repoFromUrl = prUrlMatch ? prUrlMatch[1] : '';
-  const prNumberFromUrl = prUrlMatch ? Number(prUrlMatch[2]) : 0;
-  const boundRepo = normalizeRepo(workOrder?.configSnapshot?.projectRepo?.repo || workOrder?.projectRepo?.repo);
-  const repo = normalizeRepo(structured.repo || repoFromUrl);
-  const headSha = normalizeFullSha(structured.headSha || structured.commitSha || '');
-  const riskTierRaw = String(structured.riskTier || workOrder?.riskTier || '').trim().toUpperCase();
-  const riskTier = RISK_TIERS.has(riskTierRaw) ? riskTierRaw : '';
-  return {
-    state: String(structured.state || structured.status || '').trim().toLowerCase(),
-    prNumber,
-    prNumberFromUrl,
-    prUrl,
-    prUrlValid: Boolean(prUrlMatch),
-    repoFromUrl,
-    boundRepo,
-    repo,
-    headSha,
-    riskTier,
-    requiresHumanApproval: structured.requiresHumanApproval === true || riskTier === 'L3',
-    ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
-  };
-}
-
-function boundPrReady(workOrder) {
-  const candidate = normalizePrReadyEvidence(workOrder);
-  if (!candidate || candidate.state !== 'pr_ready' || !candidate.boundRepo || candidate.repo !== candidate.boundRepo
-    || normalizeRepo(candidate.repoFromUrl) !== candidate.boundRepo || !candidate.prNumber
-    || candidate.prNumber !== candidate.prNumberFromUrl || !candidate.headSha) return null;
-  return candidate;
 }
 
 function boundPrCandidate(workOrder) {
@@ -165,19 +126,6 @@ function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
   const hasBlockingFindings = counts.P0 > 0 || counts.P1 > 0;
   const advisoryOnlyP2 = !hasBlockingFindings && counts.P2 > 0;
   return { counts, hasBlockingFindings, advisoryOnlyP2 };
-}
-
-function structuredDeliveryEvidence(workOrder) {
-  const latest = latestDeliveryAppend(workOrder.appends);
-  if (latest) {
-    return latest.deliveryEvidence && typeof latest.deliveryEvidence === 'object' && !Array.isArray(latest.deliveryEvidence)
-      ? latest.deliveryEvidence
-      : null;
-  }
-  if (workOrder.deliveryEvidence && typeof workOrder.deliveryEvidence === 'object' && !Array.isArray(workOrder.deliveryEvidence)) {
-    return workOrder.deliveryEvidence;
-  }
-  return null;
 }
 
 const VERIFIER_BOUNDARY_NOTE = [
@@ -1298,6 +1246,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verifierSessionId: '', verifierHostId: '', verifierHostName: '',
         verificationStartedAt: now, verificationLeaseUntil: '', verificationDeadlineAt: '',
         verificationPrecheck: precheck, verificationHostSnapshot: hostSnapshot,
+        verificationRouteRetry: null,
         verificationAlertPending: false, stage1ShortCircuited: false,
         verificationEvidence: evidence, verifiedAt: now, headSha: precheck.headSha,
         verificationHistory: [...(latest.verificationHistory || []), {
@@ -1385,6 +1334,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
           verificationLeaseUntil: '',
           verificationDeadlineAt: '',
           verificationPrecheck: precheck,
+          verificationRouteRetry: null,
           verificationHostSnapshot: hostSnapshot,
           stage1ShortCircuited: true,
           verificationAttempts: nextAttempts,

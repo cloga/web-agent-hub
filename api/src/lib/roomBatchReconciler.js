@@ -32,7 +32,7 @@ const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissed
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
 const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { isWaitingForVerifier, isStrandedVerifierRecovery, canRescheduleVerifier,
-  VERIFIER_ROUTE_UNAVAILABLE } = require('./verificationRouteRetry');
+  isVerifierRecoveryOwner, VERIFIER_ROUTE_UNAVAILABLE } = require('./verificationRouteRetry');
 
 const isDueVerificationRetry = ({ reasons }) => reasons.includes('verification_base_retry_due')
   || reasons.includes('verification_route_retry_due');
@@ -1050,6 +1050,11 @@ function createRoomBatchReconciler({
         return;
       }
       try {
+        if (wo.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) {
+          await runFollowupReconcile(wo);
+          failureMap.delete(failureKey);
+          return;
+        }
         if (verificationRetry) {
           const result = await triggerSuperMasterWorkOrderVerification(store, room.sessionId, wo, { nowMs });
           const next = result?.workOrder;
@@ -1701,7 +1706,12 @@ function createRoomBatchReconciler({
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {
-            if (order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) continue;
+            if (order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE) {
+              await reconcileOrder(room, order);
+              checkDeadline();
+              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+              continue;
+            }
             if ((hasPendingVerificationBaseRetry(order) && !isVerificationBaseRetryDue(order, nowMs))
               || (isWaitingForVerifier(order) && !canRescheduleVerifier(order, nowMs))) continue;
             const verificationRetry = isVerificationBaseRetryDue(order, nowMs) || canRescheduleVerifier(order, nowMs);
@@ -1953,27 +1963,57 @@ function createRoomBatchReconciler({
   };
 }
 
+const verifierRecoveryCursors = new WeakMap();
+
 async function rescheduleWaitingVerifications(store, nowMs, { deadlineAtMs, trigger }) {
-  // The event scan is best effort; the periodic, cursor-based sweep covers older rows and missed edges.
+  // Resume a bounded heartbeat scan where it yielded; the periodic sweep also covers missed edges.
+  const cursor = verifierRecoveryCursors.get(store) || { afterRoom: '', roomId: '', afterOrder: '' };
+  verifierRecoveryCursors.set(store, cursor);
   return withRoomSweepDeadline(deadlineAtMs, async (abortSignal) => {
-    const rooms = await store.listSessionsForMember('', true, { sweepAfterId: '', limit: 32, abortSignal });
     let remaining = 6;
-    for (const room of rooms) {
-      if (room.kind !== 'room' && (!room.isSuperMaster || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) continue;
-      abortSignal.throwIfAborted();
-      const { orders } = await listWorkOrdersPageIsolated(store, room.sessionId, 20, {
-        abortSignal, onError: ({ roomId, stage }) => console.warn('[verifier-recovery] Ledger read failed.', roomId, stage),
+    for (;;) {
+      abortSignal?.throwIfAborted();
+      const afterRoom = cursor.afterRoom;
+      const rooms = await store.listSessionsForMember('', true, {
+        sweepAfterId: afterRoom, limit: 32, abortSignal,
       });
-      for (const order of orders) {
-        if (!canRescheduleVerifier(order, nowMs, true)) continue;
-        abortSignal.throwIfAborted();
-        try {
-          await trigger(store, room.sessionId, order, { nowMs, hostRecovery: true });
-        } catch (error) {
-          abortSignal.throwIfAborted();
-          console.warn('[verifier-recovery] Work order could not be rescheduled.', order.workOrderId, error.code || 'RETRY_FAILED');
+      for (const room of rooms) {
+        if (room.sessionId <= cursor.afterRoom) continue;
+        if (cursor.roomId !== room.sessionId) {
+          cursor.roomId = room.sessionId;
+          cursor.afterOrder = '';
         }
-        if (--remaining === 0) return;
+        if ((room.kind === 'room' && !room.archivedAt)
+          || (isVerifierRecoveryOwner(room) && (!room.archivedAt || room.nextSessionId))) {
+          for (;;) {
+            abortSignal?.throwIfAborted();
+            const page = await listWorkOrdersPageIsolated(store, room.sessionId, 20, {
+              sweepAfterId: cursor.afterOrder, abortSignal,
+              onError: ({ roomId, stage }) => console.warn('[verifier-recovery] Ledger read failed.', roomId, stage),
+            });
+            if (page.lastId <= cursor.afterOrder) break;
+            for (const order of page.orders) {
+              if (order.workOrderId <= cursor.afterOrder) continue;
+              cursor.afterOrder = order.workOrderId;
+              if (!canRescheduleVerifier(order, nowMs, true)) continue;
+              abortSignal?.throwIfAborted();
+              try {
+                await trigger(store, room.sessionId, order, { nowMs, hostRecovery: true });
+              } catch {
+                abortSignal?.throwIfAborted();
+                console.warn('[verifier-recovery] Work order could not be rescheduled.', order.workOrderId);
+              }
+              if (--remaining === 0) return;
+            }
+            cursor.afterOrder = page.lastId;
+            if (!page.hasMore) break;
+          }
+        }
+        cursor.afterRoom = room.sessionId;
+      }
+      if (rooms.length < 32 || cursor.afterRoom === afterRoom) {
+        verifierRecoveryCursors.delete(store);
+        return;
       }
     }
   });

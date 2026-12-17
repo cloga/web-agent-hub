@@ -32,6 +32,19 @@ test('lineage requires both a valid continuation and fresh ACL at every hop', as
   assert.equal(await resolveWatchItem(store, item, async () => true), null);
 });
 
+test('an exhausted verifier route accounts for verification and merge barriers but does not erase execution completion', () => {
+  const order = { roomId: 'room', workOrderId: 'order', status: 'completed', verificationStatus: 'waiting_verifier' };
+  const item = { repo: 'cloga/web-agent-hub', prNumber: 23 };
+  for (const target of ['verified', 'pr_merged']) {
+    assert.equal(classifyWatchItem(order, item, target).itemState, 'pending');
+    const exhausted = { ...order, verificationStatus: 'verification_route_unavailable' };
+    const observed = classifyWatchItem(exhausted, item, target);
+    assert.equal(observed.itemState, 'accounted');
+    assert.ok(observed.blockerKey);
+    assert.equal(classifyWatchItem(exhausted, item, 'terminal').itemState, 'satisfied');
+  }
+});
+
 test('WatchBatch store uses CAS and only active partitions are swept', async () => {
   const store = new MemoryStore();
   const batch = { ownerSuperMasterSessionId: 'owner', ownerMemberId: 'alice', batchId: 'wb_x', status: 'active' };

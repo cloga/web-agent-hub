@@ -1104,6 +1104,75 @@ test('room sweep keyset pages agree across stores despite inserts, deletes and r
   }
 });
 
+test('verifier host recovery scans beyond the first session and work-order pages in both stores', async () => {
+  const { rescheduleWaitingVerifications } = require('../src/lib/roomBatchReconciler');
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const now = Date.now();
+    const retry = { deliveryKey: '1:0', nextRetryAt: now + 120_000 };
+    for (let i = 0; i < 35; i += 1) {
+      await store.createSession({ sessionId: `chat_${i}`, memberId: 'owner' });
+    }
+    for (const roomId of ['room_late', 'sm_late']) {
+      await store.createSession({
+        sessionId: roomId, memberId: 'owner', ...(roomId === 'room_late' ? { kind: 'room' } : { isSuperMaster: true }),
+      });
+      for (let i = 0; i < 42; i += 1) {
+        await store.createWorkOrder(roomId, { workOrderId: `old_${i}`, status: 'completed', verificationStatus: 'verified' });
+      }
+      await store.createWorkOrder(roomId, {
+        workOrderId: 'waiting', status: 'completed', verificationStatus: 'waiting_verifier',
+        verificationRouteRetry: retry,
+      });
+    }
+    for (let i = 0; i < 6; i += 1) {
+      await store.createWorkOrder('room_late', {
+        workOrderId: `retry_${i}`, status: 'completed', verificationStatus: 'waiting_verifier',
+        verificationRouteRetry: retry,
+      });
+    }
+    const seen = [];
+    const scan = () => rescheduleWaitingVerifications(store, now, {
+      deadlineAtMs: now + 4_000,
+      trigger: async (_store, roomId, order, opts) => {
+        assert.equal(opts.hostRecovery, true);
+        seen.push(`${roomId}/${order.workOrderId}`);
+      },
+    });
+    await scan();
+    assert.deepEqual(seen, Array.from({ length: 6 }, (_, i) => `room_late/retry_${i}`));
+    await scan();
+    assert.deepEqual(seen.slice(6), ['room_late/waiting', 'sm_late/waiting']);
+  }
+});
+
+test('verifier replacement exclusion follows both lineage links in paged Memory and Azure ledgers', async () => {
+  const { hasActiveVerifierReplacement } = require('../src/lib/verificationRouteRetry');
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const roomId = 'source';
+    const order = await store.createWorkOrder(roomId, { workOrderId: 'original', status: 'completed',
+      pivotRoot: { roomId, workOrderId: 'original' } });
+    for (let i = 0; i < 33; i += 1) {
+      await store.createSession({ sessionId: `chat_${i}`, memberId: 'owner' });
+    }
+    const replacementRoom = 'sm_archived';
+    await store.createSession({ sessionId: replacementRoom, memberId: 'owner', isSuperMaster: true, archivedAt: new Date().toISOString() });
+    await store.createSession({ sessionId: 'sm_other', memberId: 'other', isSuperMaster: true });
+    await store.createWorkOrder('sm_other', { workOrderId: 'foreign', status: 'running',
+      continuationOf: { roomId, workOrderId: order.workOrderId } });
+    for (let i = 0; i < 33; i += 1) {
+      await store.createWorkOrder(replacementRoom, { workOrderId: `old_${i}`, status: 'completed' });
+    }
+    assert.equal(await hasActiveVerifierReplacement(store, order, 'owner'), false);
+    for (const field of ['continuationOf', 'pivotRoot']) {
+      await store.createWorkOrder(replacementRoom, { workOrderId: `replacement_${field}`, status: 'running',
+        [field]: { roomId, workOrderId: order.workOrderId } });
+      assert.equal(await hasActiveVerifierReplacement(store, order, 'owner'), true, field);
+      await store.mutateWorkOrder(replacementRoom, `replacement_${field}`, () => ({ patch: { status: 'stopped' } }));
+      assert.equal(await hasActiveVerifierReplacement(store, order, 'owner'), false);
+    }
+  }
+});
+
 function prReady(headSha = 'a'.repeat(40)) {
   return {
     state: 'pr_ready', repo: 'cloga/web-agent-hub', prNumber: 145,

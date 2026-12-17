@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
+const { sanitizeId, ROUTED_FOLLOWUP_ROLE, WAITING_VERIFIER, VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
 const { sanitizeCopilotQuota } = require('./copilotQuota');
@@ -893,7 +893,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
-    ...(['waiting_verifier', 'verification_route_unavailable'].includes(record.verificationStatus)
+    ...([WAITING_VERIFIER, VERIFIER_ROUTE_UNAVAILABLE].includes(record.verificationStatus)
       && record.verificationRouteRetry ? { verificationRouteRetry: record.verificationRouteRetry } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),
     ...(record.verificationFallbackReason ? { verificationFallbackReason: record.verificationFallbackReason } : {}),

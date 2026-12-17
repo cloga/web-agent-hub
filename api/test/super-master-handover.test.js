@@ -3011,6 +3011,8 @@ test('active work orders include archived owners and pending acceptance, excludi
     ['active', 'running', 'pending_delivery'], ['pending', 'completed', 'pending_verification'],
     ['decision', 'blocked', 'escalated'], ['obsolete', 'blocked', 'escalated'], ['done', 'completed', 'verified'],
     ['incomplete', 'blocked', 'lead_triage_incomplete'], ['resolved', 'blocked', 'lead_triage_incomplete'],
+    ['route-exhausted', 'completed', 'verification_route_unavailable'],
+    ['route-resolved', 'completed', 'verification_route_unavailable'],
     ['escalation', 'blocked', 'escalated'],
   ]) await store.createWorkOrder('sm', {
     workOrderId, status, verificationStatus, targetHostIds: ['a'],
@@ -3018,17 +3020,18 @@ test('active work orders include archived owners and pending acceptance, excludi
       escalationTier: 'needs_human_decision', escalationMeta: { blockerCategory: 'interactive_auth' },
     } : {}),
     ...(workOrderId === 'escalation' ? { escalationMeta: { blockerCategory: 'verification_failed' } } : {}),
-    ...(workOrderId === 'resolved' ? { humanResolvedAt: new Date().toISOString() } : {}),
+    ...(['resolved', 'route-resolved'].includes(workOrderId) ? { humanResolvedAt: new Date().toISOString() } : {}),
   });
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
   const orders = await loadSuperMasterActiveWorkOrders(store, member, new Map());
-  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending']);
+  assert.deepEqual(orders.map((o) => o.workOrderId).sort(), ['active', 'decision', 'pending', 'route-exhausted']);
   const summary = buildSuperMasterRolloverSummary({ session: { sessionId: 'sm' }, messages: [], activeWorkOrders: orders });
   assert.match(summary, /sm\/active \[running\]/);
   assert.match(summary, /sm\/pending \[verifying\]/);
   assert.match(summary, /sm\/decision \[needs_human_decision\]/);
   assert.doesNotMatch(summary, /sm\/escalation/);
   assert.doesNotMatch(summary, /sm\/incomplete/);
+  assert.match(summary, /sm\/route-exhausted \[verification_route_unavailable\]/);
   const limited = { memberId: 'kid', role: 'member', allowedHosts: ['a'] };
   await store.createWorkOrder('sm', { workOrderId: 'hidden', status: 'running', targetHostIds: ['b'] });
   const nodes = new Map([['a', { allowedMembers: ['kid'] }], ['b', { allowedMembers: ['owner'] }]]);

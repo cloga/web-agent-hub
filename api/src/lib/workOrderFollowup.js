@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, VERIFIER_ROUTE_UNAVAILABLE } = require('./protocol');
 const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
@@ -254,6 +254,15 @@ function evaluateAuthoritativeTrigger(order, hook, nowMs = Date.now()) {
       blocked: true,
       reason: '前置工单分诊未完成，交回核查且不自动放行后续动作。',
       eventKey: `triage_incomplete:${Number(order.triageAttempts || 1)}:${dk}`,
+    };
+  }
+  if (order.verificationStatus === VERIFIER_ROUTE_UNAVAILABLE && ['verified', 'pr_merged'].includes(hook.precondition?.kind)) {
+    return {
+      trigger: 'blocked_handback',
+      preconditionSatisfied: false,
+      blocked: true,
+      reason: '未找到可用的独立验收节点且重试已耗尽，不自动放行后续动作。',
+      eventKey: `${VERIFIER_ROUTE_UNAVAILABLE}:${dk}`,
     };
   }
   if (hook.precondition?.kind === 'terminal' && isOrderTerminal(order)) {

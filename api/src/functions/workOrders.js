@@ -17,6 +17,8 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
+const { VERIFIER_ROUTE_UNAVAILABLE, isWaitingForVerifier, isStrandedVerifierRecovery,
+  isVerifierRouteRetryStalled } = require('../lib/verificationRouteRetry');
 const { isHostOnline } = require('../lib/hostCapacity');
 const { reportedTurnState } = require('../lib/turnLiveness');
 const { evaluateDequeueHostCandidate, selectDequeueHost } = require('../lib/workOrderDequeueRouting');
@@ -3050,7 +3052,7 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
     && (['preparing', 'verifying'].includes(order?.verificationStatus) || restartingTarget)
     && (finding.targetHostId === order?.verifierHostId || restartingTarget);
   const resolvedVerifierTarget = finding.defect === 'stalled_verification'
-    && (order?.verificationStatus === 'verified' || Boolean(order?.supersededBy))
+    && (['verified', VERIFIER_ROUTE_UNAVAILABLE].includes(order?.verificationStatus) || Boolean(order?.supersededBy))
     && finding.targetHostId === order?.verifierHostId;
   const verifierSession = verifierTarget && await store.getSession(
     restartingTarget ? order.verificationRestartSessionId : order.verifierSessionId,
@@ -3086,6 +3088,9 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
       || !await canAccessLeadTriage(store, member, parent, order, nodeMap)) {
       return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Authorized parent Super Master access is required.' } };
     }
+    if (isStrandedVerifierRecovery(order, nowMs)) {
+      return { status: 200, jsonBody: { workOrder: order, deferred: true } };
+    }
     if (Number(order.triageParentHandbackLeaseUntil || 0) > 0 && Number(order.triageParentHandbackLeaseUntil) <= nowMs) {
       const cleared = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => (
         Number(latest.triageParentHandbackLeaseUntil || 0) > 0 && Number(latest.triageParentHandbackLeaseUntil) <= nowMs
@@ -3117,8 +3122,17 @@ async function repairSuperMasterFinding({ store, finding, member, nowMs = Date.n
     } };
   }
   if (finding.defect === 'stalled_verification') {
-    if (order.verificationStatus === 'verified' || order.supersededBy) {
+    if (['verified', VERIFIER_ROUTE_UNAVAILABLE].includes(order.verificationStatus) || order.supersededBy) {
       return { status: 200, jsonBody: { workOrder: order, alreadyResolved: true } };
+    }
+    if (isWaitingForVerifier(order)) {
+      if (!isVerifierRouteRetryStalled(order, nowMs)) {
+        return { status: 200, jsonBody: { workOrder: order, deferred: true } };
+      }
+      const result = await triggerSuperMasterWorkOrderVerification(store, order.roomId, order, { nowMs });
+      const updated = result?.workOrder || await store.getWorkOrder(order.roomId, order.workOrderId);
+      if (updated) return { status: 200, jsonBody: { workOrder: updated, deferred: isWaitingForVerifier(updated) } };
+      return { status: 404, jsonBody: { code: 'WORK_ORDER_NOT_FOUND', error: 'The verification repair target no longer exists.' } };
     }
     if (order.verificationStatus === 'pending_verification' && !order.verificationAutoRestartPending
       && !order.pendingHumanApproval && !order.pendingApproval
@@ -3419,6 +3433,7 @@ async function handleRetryWorkOrder(request) {
         ...resetHumanDecisionState(),
         verificationStatus: latest.dispatchedBySuperMasterSessionId ? 'pending_delivery' : '',
         verificationPrecheck: null,
+        verificationRouteRetry: null, verificationRouteRecoveryAttemptedAt: null,
         ...(allTerminal ? { summaryAttempt: nextBatchAttempt } : {}),
       },
       result: { allTerminal },
@@ -3959,6 +3974,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       ...(serialTrigger ? { verificationSerialRework: null } : {}),
       verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
       verificationPrecheck: null,
+      verificationRouteRetry: null, verificationRouteRecoveryAttemptedAt: null,
     };
     return {
       patch: { appends: latestAppends, status: nextStatus, ...reset },

@@ -9,6 +9,7 @@ const { SOURCE_REPO, DEPLOY_REPO, POST_MERGE_DEPLOY_SOURCE, sha } = require('./p
 const { CONTROL_PLANES, BOUNDED_NEXT_ACTIONS, readFactoryMetamonitorHeartbeat } = require('./factoryMetamonitor');
 const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, hasLeadTriageHandbackIntent,
   resolveLeadTriageParent, canAccessLeadTriage } = require('./leadTriage');
+const { isStrandedVerifierRecovery, isWaitingForVerifier, isVerifierRouteRetryStalled } = require('./verificationRouteRetry');
 
 const DAY_MS = 86400000;
 const HIGH_ORPHAN_WORKTREE_COUNT = 5;
@@ -230,6 +231,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
         } });
     }
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      if (isStrandedVerifierRecovery(order, nowMs)) continue;
       const ageFrom = time(order.lastTriagedAt) || time(order.updatedAt);
       if (needsLeadTriageHandback(order) && ageFrom && nowMs - ageFrom > 10 * 60000
         && !replacementRefs.has(`${session.sessionId}/${order.workOrderId}`)) {
@@ -251,8 +253,18 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       }
       continue;
     }
+    if (isWaitingForVerifier(order)) {
+      if (isVerifierRouteRetryStalled(order, nowMs)) {
+        add('stalled_verification', (order.targetHostIds || Object.keys(order.nodes || {}))[0],
+          'stalled_verification', 'The verifier route is still waiting after its retry deadline.',
+          'Reconcile the existing verifier route retry without restarting verification or waking triage.',
+          { project, scopeId: `${project}:${session.sessionId}:${order.workOrderId}`, autoFixable: true,
+            ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'verification_reconcile' } });
+      }
+      continue;
+    }
     const verification = order.verificationAutoRestartPending === true
-      || ['pending_verification', 'waiting_verifier', 'preparing', 'verifying'].includes(order.verificationStatus);
+      || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
     if (verification) {
       const progress = verificationProgressAt(order, scope.verifierProgress.get(`${session.sessionId}/${order.workOrderId}`));
       if (order.verificationAutoRestartPending === true || (progress && nowMs - progress > 30 * 60000)) {
@@ -264,7 +276,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
               && !order.humanResolvedAt && order.escalationTier !== 'needs_human_decision'
               && !['running', 'queued', 'retrying'].includes(order.status)
               && (order.verificationAutoRestartPending === true
-                || ['pending_verification', 'waiting_verifier', 'preparing', 'verifying'].includes(order.verificationStatus)),
+                || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)),
             ref: { roomId: session.sessionId, workOrderId: order.workOrderId, operation: 'verification_reconcile' },
           });
       }

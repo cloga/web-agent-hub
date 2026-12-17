@@ -70,7 +70,7 @@ const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
   hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { VERIFIER_ROUTE_UNAVAILABLE, isWaitingForVerifier, isStrandedVerifierRecovery,
-  canRescheduleVerifier } = require('./verificationRouteRetry');
+  canRescheduleVerifier, hasActiveVerifierReplacement } = require('./verificationRouteRetry');
 const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
@@ -204,12 +204,14 @@ function createSuperMasterVerificationHandlers({
 
   async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs) {
     const closed = await closeIncompleteLeadTriage(store, order, reason, null, handbackBoundary);
+    if (isStrandedVerifierRecovery(closed, nowMs)) return closed;
     return handbackIncompleteLeadTriage({ store, order: closed, reason, nowMs, ...handbackOptions(store) });
   }
 
   const wakeTriage = async (store, order, opts = {}) => {
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      if (isStrandedVerifierRecovery(order, nowMs)) return order;
       return handbackIncompleteLeadTriage({ store, order, nowMs, ...handbackOptions(store) });
     }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
@@ -641,14 +643,9 @@ function createSuperMasterVerificationHandlers({
           throw new Error('Verification retry owner or work order scope is no longer authorized.');
         }
       }
-      if (isStrandedVerifierRecovery(workOrder, opts.nowMs)) {
-        const orders = await store.listWorkOrders(roomId, 200, { includeAll: true });
-        if (orders.some((order) => order.continuationOf?.roomId === roomId
-          && order.continuationOf.workOrderId === workOrder.workOrderId
-          && !order.stoppedAt && !order.supersededBy && !['failed', 'stopped', 'superseded'].includes(order.status))) {
-          return { workOrder };
-        }
-      }
+      if ((isStrandedVerifierRecovery(workOrder, opts.nowMs)
+        || (routeRetry && workOrder.verificationRouteRecoveryAttemptedAt))
+        && await hasActiveVerifierReplacement(store, workOrder, member.memberId)) return { workOrder };
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));

@@ -1483,8 +1483,37 @@ test('rescheduling rescues only stranded unreviewed open PRs with exclusively tr
   const routeFailure = 'verify-route:1:0';
   const baseFailure = 'verification-base-unavailable:1::old_run';
   const first = await seed('wo_stranded_route', routeFailure);
-  const second = await seed('wo_stranded_base', baseFailure);
+  const { planLeadTriage, leadTriageFailureKey, closeIncompleteLeadTriage } = require('../src/lib/leadTriage');
+  const legacyOrigin = await seed('wo_stranded_base', baseFailure);
+  const child = 'sm_triage_old';
+  const resultKey = leadTriageFailureKey(legacyOrigin, `lead-result:${child}`);
+  const unresolved = planLeadTriage({
+    ...legacyOrigin, triageState: 'needs_lead_triage', triageWakeSessionId: child, triageAttempts: 1,
+  }, {
+    failureKey: resultKey, reason: 'No verifier route was available.',
+    checkedControlPlanes: ['directory', 'work-order-ledger'], completedSessionId: child,
+  });
+  const { workOrder: unresolvedOrder } = await f.store.mutateWorkOrder(roomId, legacyOrigin.workOrderId, () => ({ patch: unresolved }));
+  const second = await closeIncompleteLeadTriage(f.store, unresolvedOrder, 'Legacy triage ended before recovery.');
+  assert.equal(second.verificationStatus, 'lead_triage_incomplete');
+  assert.equal(second.triageHistory.at(-1).failureKey, 'lead-result:sm_triage_old:1::old_run');
+  const replaced = await Promise.all(['continuationOf', 'pivotRoot'].map((field) => seed(`wo_old_${field}`, routeFailure)));
+  await f.store.createSession({
+    sessionId: 'sm_rolled_over', memberId: 'owner', hostId: 'sm-host', isSuperMaster: true,
+    archivedAt: new Date().toISOString(),
+  });
+  for (const [index, field] of ['continuationOf', 'pivotRoot'].entries()) {
+    await f.store.createWorkOrder('sm_rolled_over', {
+      workOrderId: `replacement_${field}`, status: 'running',
+      [field]: { roomId, workOrderId: replaced[index].workOrderId },
+    });
+  }
   const others = [
+    ...replaced,
+    await seed('wo_unlinked_result', baseFailure, { triageHistory: second.triageHistory.map((entry, index) => ({
+      ...entry, workOrderId: 'wo_unlinked_result', ...(index === 0 ? { completedSessionId: 'other_child' } : {}),
+    })) }),
+    await seed('wo_stage1_rejection', routeFailure, { verificationHistory: [{ verdict: 'rejected', stage1ShortCircuit: true }] }),
     await seed('wo_reviewed', routeFailure, { reviewMetrics: { reviewRounds: 1 } }),
     await seed('wo_superseded', baseFailure, { supersededBy: { roomId, workOrderId: 'replacement' } }),
     await seed('wo_bad_provenance', 'stage1:1:0'),
@@ -1514,6 +1543,61 @@ test('rescheduling rescues only stranded unreviewed open PRs with exclusively tr
     assert.equal(order.mergeState, undefined);
   }
   for (const old of others) assert.equal((await f.store.getWorkOrder(roomId, old.workOrderId)).verificationStatus, 'lead_triage_incomplete');
+});
+
+test('patrol delegates verifier-route waits to their own deadline and retries without triage', async (t) => {
+  const f = await fixture(t);
+  const now = Date.now();
+  const member = auth.loadMembers().find((m) => m.memberId === 'owner');
+  const unavailable = unavailableRoutes(f.hosts);
+  for (const host of unavailable) await f.store.upsertHost({ ...host, status: 'online', capabilities: { readonly: false } });
+  const { workOrder } = await f.start({ hosts: unavailable, nowMs: now - 32 * 60_000 });
+  const { roomId, workOrderId, verificationRouteRetry: retry } = workOrder;
+  const finding = { roomId, workOrderId, targetHostId: 'worker', defect: 'stalled_verification' };
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { verificationStartedAt: new Date(now - 32 * 60_000).toISOString(),
+      verificationRouteRetry: { ...retry, lastFailedAt: now - 60_000, nextRetryAt: retry.deadlineAt } },
+  }));
+  const legacy = await f.store.createWorkOrder(roomId, {
+    ...f.workOrder, workOrderId: 'wo_transient_legacy', verificationStatus: 'lead_triage_incomplete',
+    deliveryEvidence: { state: 'pr_ready', prNumber: 123, prUrl: 'https://github.com/example/project/pull/123', headSha: SHA, riskTier: 'L2' },
+    triageParentHandbackLeaseUntil: 0, triageAttempts: 1, lastTriagedAt: new Date(now - 32 * 60_000).toISOString(),
+    triageHistory: [{ roomId, workOrderId: 'wo_transient_legacy', failureKey: 'verify-route:1:0' }],
+  });
+  const { scanSuperMasterProactive } = require('../src/lib/superMasterProactive');
+  const { repairSuperMasterFinding } = require('../src/functions/workOrders');
+  const before = await scanSuperMasterProactive({ store: f.store, member, nowMs: now });
+  assert.ok(!before.findings.some((signal) => [workOrderId, legacy.workOrderId].includes(signal.workOrderId)), JSON.stringify(before.findings));
+  const stale = await repairSuperMasterFinding({ store: f.store, member, finding, nowMs: now });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.jsonBody.workOrder.verificationStatus, 'waiting_verifier');
+  const handback = await repairSuperMasterFinding({ store: f.store, member, nowMs: now, finding: {
+    roomId, workOrderId: legacy.workOrderId, targetHostId: 'sm-host', defect: 'lead_triage_incomplete',
+  } });
+  assert.equal(handback.status, 200);
+  const after = await scanSuperMasterProactive({ store: f.store, member, nowMs: retry.deadlineAt });
+  assert.ok(after.findings.some((signal) => signal.workOrderId === workOrderId && signal.autoFixable));
+  const repaired = await repairSuperMasterFinding({ store: f.store, member, finding, nowMs: retry.deadlineAt });
+  assert.equal(repaired.status, 200);
+  assert.equal(repaired.jsonBody.workOrder.verificationStatus, 'verification_route_unavailable');
+  assert.equal(f.network.some(({ envelope }) => envelope.type === 'turn.start'), false);
+});
+
+test('periodic reconciliation hands back an existing exhausted route without opening triage', async (t) => {
+  const f = await fixture(t);
+  const { roomId, workOrderId } = f.workOrder;
+  const hook = await registerWorkOrderFollowup(f.store, roomId, workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Only continue after verification.',
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: roomId,
+  });
+  assert.equal(hook.followup.status, 'registered');
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({ patch: { verificationStatus: 'verification_route_unavailable' } }));
+  await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now() + FOLLOWUP_BATCH_WINDOW_MS);
+  const order = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(order.followupHook.wakeTrigger, 'blocked_handback');
+  assert.equal(order.followupHook.preconditionSatisfied, false);
+  assert.equal(order.triageAttempts || 0, 0);
+  assert.equal((await f.store.listSessionsForMember('owner')).some((session) => session.sessionRole === 'super_master_lead_triage'), false);
 });
 
 test('legacy verifier terminal sign-in errors are considered for routing', async (t) => {
@@ -3810,9 +3894,11 @@ test('forbidden append delivery preserves the work order and its handback author
     f.store.hosts.get('worker').workspaceTree = [workspace];
     f.store.hosts.get('reviewer').workspaceTree = [workspace];
     await f.store.updateSession(f.execution.sessionId, { workspaceId, workspacePath, workOrderRoomId: roomId, workOrderId });
+    const recoveryAttemptedAt = new Date().toISOString();
     const prepared = (await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
       configSnapshot: { ...order.configSnapshot, nodes: { worker: { workspaceId, workspacePath } } },
       appends: [{ appendId: 'prior', status: 'failed', isolatedFailure: true }],
+      verificationRouteRecoveryAttemptedAt: recoveryAttemptedAt,
     } }))).workOrder;
     const active = (await f.verify(await f.start({ workOrder: prepared }), {
       verdict: 'escalated', evidence: 'Ordinary acceptance failure.',
@@ -3825,6 +3911,7 @@ test('forbidden append delivery preserves the work order and its handback author
     }));
     const before = await f.store.getWorkOrder(roomId, workOrderId);
     assert.equal(before.verificationStatus, 'lead_triage_incomplete');
+    assert.equal(before.verificationRouteRecoveryAttemptedAt, recoveryAttemptedAt);
     const wake = f.network.find(({ envelope }) => envelope.turnId?.startsWith('t_triage_handback_')).envelope;
     const credentials = { superMasterSessionId: wake.sessionId, sourceMessageId: wake.payload.sourceMessageId };
     const headers = { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': wake.hostId };
@@ -3840,6 +3927,7 @@ test('forbidden append delivery preserves the work order and its handback author
       const saved = await mutate(...args);
       if (saved.result?.append && !saved.result.deduplicated) {
         committedAppend = saved.result.append;
+        assert.equal(saved.workOrder.verificationRouteRecoveryAttemptedAt, null);
         if (phase === 'after commit') revokeWorkspace();
       }
       return saved;

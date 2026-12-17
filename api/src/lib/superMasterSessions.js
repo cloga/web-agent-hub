@@ -15,11 +15,11 @@ const {
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const {
-  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch,
+  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch, isHandoverWorkOrder,
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { createWorkOrderInboxProjector, isActiveWorkOrder, normalizeContextualOrder } = require('./workOrderInbox');
+const { createWorkOrderInboxProjector, normalizeContextualOrder } = require('./workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('./workOrderVisibility');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
@@ -81,7 +81,7 @@ async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
       .filter((order) => canAccessWorkOrder(member, order, nodeMap))
       .map((order) => normalizeContextualOrder(owner, order))
   )));
-  return createWorkOrderInboxProjector(lists.flat(), { includeBrief: false }).projectAll().filter(isActiveWorkOrder);
+  return createWorkOrderInboxProjector(lists.flat(), { includeBrief: false }).projectAll().filter(isHandoverWorkOrder);
 }
 
 async function postSuperMasterNotice(store, session, content, metadata = {}) {
