@@ -376,7 +376,7 @@ test('briefs use safe Chinese complete sentences for every kind, never raw evide
     [{ escalationMeta: { blockerCategory: 'host_offline_unreachable' } }, 'host_offline'],
     [{ escalationMeta: { blockerCategory: 'self_heal_exhausted' } }, 'manual_review'],
   ]) {
-    const brief = inbox.buildDecisionBrief({ ...old, ...patch, error: 'wo_secret aaaaaaa RAW_VERIFIER_LOG', escalationEvidence: 'unsafe' });
+    const brief = inbox.buildDecisionBrief({ ...old, ...patch, verificationEvidence: 'wo_secret aaaaaaa RAW_VERIFIER_LOG' });
     assert.equal(brief.decisionKind, kind);
     for (const key of ['badgeLabel', 'whatHappened', 'whyNeedYou', 'whatToDo', 'recommendedAction']) assert.equal(typeof brief[key], 'string');
     assert.doesNotMatch(JSON.stringify(brief), /wo_|aaaaaaa|RAW_VERIFIER_LOG/);
@@ -393,6 +393,121 @@ test('briefs use safe Chinese complete sentences for every kind, never raw evide
   assert.doesNotMatch(scopeChoice.whatToDo, /批准|放行/);
   assert.match(scopeChoice.whatToDo, /方向|范围/);
   assert.match(inbox.buildDecisionBrief({ pendingHumanApproval: true }).whatToDo, /批准/);
+});
+
+test('ledger projects actionable approval, latest blocking review and incomplete triage without leaking secrets', async (t) => {
+  const f = await fixture(t);
+  const headSha = 'a'.repeat(40);
+  const at = new Date(NOW).toISOString();
+  const repo = 'example-owner/web-agent-hub';
+  const prUrl = `https://github.com/${repo}/pull/497`;
+  const secret = 'synthetic-secret-value';
+  const prReady = { repo, prNumber: 497, prUrl, headSha, riskTier: 'L3', requiresHumanApproval: true };
+  await f.create({
+    workOrderId: 'approval-ledger', verificationStrategy: 'hub_unified_premerge', pendingHumanApproval: true,
+    mergeState: { status: 'awaiting_l3_approval', prNumber: 497, reviewedHeadSha: headSha, reviewerVerified: true },
+    verificationPrecheck: { prReady, githubVerification: {
+      headSha, repo, prNumber: 497,
+      checkRuns: ['api', 'web', 'adapters', 'auth', 'browser'].map((name) => ({ name, status: 'completed', conclusion: 'success' })),
+    } },
+    configSnapshot: { detectedHighRiskActions: [`更新生产授权; token="${secret}"`, ...Array(9).fill('X'.repeat(90))] },
+    escalationMeta: { blockerCategory: 'l3_human_approval', whyNotSelfHealable: '生产权限变更需要明确授权。' },
+    verificationHistory: [{ verdict: 'verified', at, awaitingL3Approval: true }],
+  });
+  const adoRepo = 'dev.azure.com/org/project/repo';
+  const adoUrl = 'https://dev.azure.com/org/project/_git/repo/pullrequest/43';
+  const adoPr = { ...prReady, provider: 'ado', repo: adoRepo, prUrl: adoUrl, prNumber: 43 };
+  const mergeSha = 'b'.repeat(40);
+  const adoRun = { status: 'completed', conclusion: 'success' };
+  await f.create({
+    workOrderId: 'ado-approval-ledger', verificationStrategy: 'hub_unified_premerge', pendingHumanApproval: true,
+    configSnapshot: { projectRepo: { repo: adoRepo } },
+    mergeState: { status: 'awaiting_l3_approval', provider: 'ado', prNumber: 43, reviewedHeadSha: headSha, reviewerVerified: true },
+    verificationPrecheck: { prReady: adoPr, adoVerification: {
+      ...adoPr, mergeSha, checkRuns: [
+        { ...adoRun, name: 'Source build', sourceSha: headSha },
+        { ...adoRun, name: 'PR validation', sourceSha: mergeSha, sourceRef: 'refs/pull/43/merge' },
+        { ...adoRun, name: 'Other PR', sourceSha: mergeSha, sourceRef: 'refs/pull/44/merge' },
+      ],
+    } },
+  });
+  const blockers = [
+    { severity: 'P1', category: 'regression', message: `\`web/inbox.js:17\` breaks PR #497; password="${secret} extra" wo_private` },
+    { severity: 'P2', category: 'style', message: 'Advisory only' },
+    { severity: 'P0', category: 'correctness', message: `Rollback corrupts the ledger. Bearer ${secret}` },
+    { severity: 'P1', category: 'testing', message: 'X'.repeat(400) },
+    { severity: 'P1', category: 'testing', message: 'Fourth blocker' },
+  ];
+  await f.create({
+    workOrderId: 'breaker-ledger', verificationEvidence: `log authorization=Bearer ${secret}`,
+    verificationHistory: [{ verdict: 'verified', at: '2026-12-11T00:00:00Z' },
+      { verdict: 'escalated', rawVerdict: 'rejected', at, findingCounts: { P0: 1, P1: 3, P2: 1 }, blockingFindings: blockers }],
+  });
+  await f.create({
+    workOrderId: 'triage-ledger', status: 'lead_triage_incomplete', verificationStatus: 'lead_triage_incomplete',
+    triageState: 'lead_triage_incomplete', triageReason: 'runner-west is offline; diagnostics could not finish.',
+  });
+  await f.create({
+    workOrderId: 'auth-ledger', status: 'blocked', escalationMeta: { blockerCategory: 'interactive_auth' },
+    triageReason: 'gh auth login on runner-west requires the owner.', error: `sig=${secret}`,
+  });
+  const response = await f.ledger();
+  assert.equal(response.status, 200);
+  const byId = Object.fromEntries(response.jsonBody.workOrders.map((order) => [order.workOrderId, order]));
+  const approval = byId['approval-ledger'];
+  assert.equal(approval.bucket, 'needs_decision');
+  assert.equal(approval.approvalStartsMerge, true);
+  assert.deepEqual(approval.deliverySummary, { ...prReady, checksPassed: 5, checksTotal: 5, checksFailed: 0 });
+  assert.deepEqual(approval.latestReview, { verdict: 'verified', at, awaitingL3Approval: true, blockingFindings: [] });
+  assert.match(approval.decisionBrief.whatHappened, /PR #497.*L3/);
+  assert.match(approval.decisionBrief.whyNeedYou, /生产权限变更.*更新生产授权/);
+  assert.equal(approval.detectedHighRiskActions.length, 5);
+  assert.equal(approval.detectedHighRiskActions[1].length, 72);
+  assert.equal(byId['ado-approval-ledger'].approvalStartsMerge, false, 'Azure DevOps approval leaves completion to the human');
+  const { provider, ...adoDelivery } = adoPr;
+  assert.deepEqual(byId['ado-approval-ledger'].deliverySummary, { ...adoDelivery, checksPassed: 2, checksTotal: 2, checksFailed: 0 });
+  const breaker = byId['breaker-ledger'];
+  assert.equal(breaker.latestReview.verdict, 'rejected');
+  assert.deepEqual(breaker.latestReview.findingCounts, { P0: 1, P1: 3, P2: 1 });
+  assert.deepEqual(breaker.latestReview.blockingFindings.map(({ severity }) => severity), ['P0', 'P1', 'P1']);
+  assert.match(breaker.latestReview.blockingFindings[1].message, /web\/inbox\.js:17 breaks PR #497/);
+  assert.equal(breaker.latestReview.blockingFindings[2].message.length, 320);
+  assert.match(breaker.decisionBrief.whatHappened, /1 个 P0、3 个 P1/);
+  assert.match(breaker.decisionBrief.whyNeedYou, /Rollback corrupts the ledger/);
+  assert.equal(byId['triage-ledger'].bucket, 'in_flight');
+  assert.match(byId['triage-ledger'].triageReason, /runner-west is offline/);
+  assert.equal(byId['auth-ledger'].bucket, 'needs_decision');
+  assert.match(byId['auth-ledger'].decisionBrief.whyNeedYou, /gh auth login on runner-west/);
+  assert.doesNotMatch(JSON.stringify(byId), new RegExp(`${secret}|wo_private`));
+});
+
+test('ledger projection rejects conflicting or unsafe PR evidence and does not infer a green build', () => {
+  const { ledgerEvidenceFor } = require('../src/lib/workOrderLedgerEvidence');
+  const headSha = 'a'.repeat(40);
+  const source = {
+    prNumber: 42, prUrl: 'https://dev.azure.com/org/Example%20Project/_git/repo/pullrequest/42', headSha,
+    checkRuns: [
+      { name: 'API', status: 'completed', conclusion: 'success' },
+      { name: 'Web', status: 'completed', conclusion: 'failure' },
+      { name: 'Browser', status: 'in_progress' },
+      { name: 'Stale', status: 'completed', conclusion: 'success', headSha: 'b'.repeat(40) },
+    ],
+  };
+  assert.deepEqual(ledgerEvidenceFor({ deliveryEvidence: source }).deliverySummary, {
+    prNumber: 42, prUrl: source.prUrl, repo: 'dev.azure.com/org/example%20project/repo', headSha,
+    checksPassed: 1, checksTotal: 3, checksFailed: 1,
+  });
+  for (const prUrl of [
+    'https://github.com.attacker.test/org/repo/pull/42', 'https://name:password@github.com/org/repo/pull/42',
+    'https://github.com/org/repo/pull/42?token=synthetic', 'https://github.com/org/../pull/42',
+    'https://github.com/org/repo/pull/43', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/43',
+  ]) {
+    assert.equal(ledgerEvidenceFor({ deliveryEvidence: { ...source, prUrl } }).deliverySummary, null, prUrl);
+  }
+  assert.deepEqual(ledgerEvidenceFor({ headSha: 'b'.repeat(40), acceptedDelivery: source }).deliverySummary, { headSha: 'b'.repeat(40) });
+  assert.equal(ledgerEvidenceFor({ acceptedDelivery: source, verificationStatus: 'pending_delivery' }).deliverySummary, null);
+  assert.deepEqual(ledgerEvidenceFor({ releaseStatus: { merged: { status: 'confirmed', prNumber: 42, sha: headSha } } }).deliverySummary,
+    { prNumber: 42 }, 'merge SHA is not assumed to be the PR head');
 });
 
 test('bulk resolve authenticates, preflights all ids, archives only eligible stopped work and is idempotent', async (t) => {

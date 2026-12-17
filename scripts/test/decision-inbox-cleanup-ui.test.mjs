@@ -3,6 +3,103 @@ import test from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
+test('Decision Inbox shows reviewer evidence and decision consequences before and after one click', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const headSha = 'ab01234567'.repeat(4);
+  const base = { roomId: 'sm', ownerKind: 'super_master', status: 'completed', bucket: 'needs_decision', verificationStatus: 'escalated' };
+  const delivery = { prNumber: 497, prUrl: 'https://github.com/example-owner/work/pull/497', repo: 'example-owner/work',
+    headSha, riskTier: 'L3', checksPassed: 5, checksTotal: 5, checksFailed: 0 };
+  const orders = [
+    { ...base, workOrderId: 'approval-summary', title: 'Production policy update', pendingHumanApproval: true, approvalStartsMerge: true,
+      deliverySummary: delivery, latestReview: { verdict: 'verified', blockingFindings: [] }, detectedHighRiskActions: ['更新生产授权'] },
+    { ...base, workOrderId: 'ado-approval-summary', title: 'Azure DevOps policy update', pendingHumanApproval: true, approvalStartsMerge: false,
+      deliverySummary: { ...delivery, prNumber: 43, prUrl: 'https://dev.azure.com/org/project/_git/repo/pullrequest/43',
+        repo: 'dev.azure.com/org/project/repo' } },
+    { ...base, workOrderId: 'critic-summary', title: 'Preserve route contract', verificationAttempts: 2,
+      deliverySummary: { ...delivery, prNumber: 498, prUrl: 'javascript:alert(1)', riskTier: 'L2', checksPassed: 4, checksFailed: 1 },
+      latestReview: { verdict: 'rejected', findingCounts: { P1: 2 }, blockingFindings: [
+        { severity: 'P1', message: '<img src=x onerror=alert(1)> PR #498: web/app.js:17; token=synthetic-secret wo_machine' },
+        { severity: 'P1', message: '缺少回归测试。' },
+      ] },
+      verificationHistory: [{ verdict: 'verified', evidence: 'Earlier verdict.' }, { verdict: 'escalated', evidence: '**Rollback lacks a migration.**' }],
+      summary: '**Delivery preview** (no release yet).', acceptanceCriteria: ['Preserve API contract.'],
+      releaseStatus: { merged: { status: 'pending' }, deployed: { status: 'unconfirmed' }, hostUpdated: { status: 'not_applicable' } },
+    },
+    { ...base, workOrderId: 'auth-summary', title: 'Resume access', status: 'blocked',
+      escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: 'Interactive login on runner-west.' } },
+    { ...base, workOrderId: 'timeout-summary', title: 'Resume execution', status: 'timed_out', error: 'Timed out after 2400s on runner-west.' },
+    { ...base, workOrderId: 'triage-summary', title: 'Internal recovery', bucket: 'in_flight',
+      triageState: 'lead_triage_incomplete', status: 'lead_triage_incomplete', triageReason: 'runner-west is offline.' },
+    { ...base, workOrderId: 'queued-summary', title: 'Dependent delivery', bucket: 'in_flight', status: 'queued_blocked',
+      dependencyState: { status: 'waiting', reason: 'Waiting for PR #499 to merge.' } },
+    { ...base, workOrderId: 'digest-summary', bucket: 'completed_digest', title: 'Verified delivery', deliverySummary: delivery },
+  ];
+  for (const width of [360, 390, 1280]) {
+    await t.test(`${width}px`, async (caseTest) => {
+      const mobile = width < 768;
+      const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+      caseTest.after(() => context.close());
+      const page = await context.newPage();
+      await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+      await page.route('**/api/super-master/work-orders?*', (route) => route.fulfill({
+        json: { workOrders: orders, offset: 0, total: orders.length, hasMore: false },
+      }));
+      await page.goto(site.url);
+      await page.evaluate(renderLocalState, 'idle');
+      await page.evaluate(() => document.querySelector('#sm-ledger-btn').classList.remove('hidden'));
+      await page.locator('#sm-ledger-btn').click();
+      const card = (id) => page.locator(`[data-ledger-wo-id="${id}-summary"]`);
+      const approval = card('approval');
+      await approval.waitFor();
+      const content = async (id, pattern) => {
+        const fixture = card(id);
+        const summary = fixture.locator('.inbox-decision-summary');
+        assert.ok(await summary.isVisible());
+        assert.match(await summary.innerText(), pattern);
+        assert.equal(await fixture.locator('details[open]').count(), 0);
+        assert.ok(await summary.evaluate((node) =>
+          node.getBoundingClientRect().bottom <= node.parentElement.querySelector('.inbox-actions').getBoundingClientRect().top + 1));
+      };
+      await content('approval', /PR #497.*Commit ab01234.*L3 需审批.*CI 5\/5 通过.*最近审校：通过.*更新生产授权.*只归档/s);
+      assert.equal(await approval.getByRole('link', { name: 'PR #497' }).getAttribute('href'), delivery.prUrl);
+      assert.equal(await approval.getByRole('link', { name: 'Commit ab01234' }).getAttribute('href'), `https://github.com/example-owner/work/commit/${headSha}`);
+      assert.ok(await approval.getByRole('button', { name: '批准合入 PR #497' }).isVisible());
+      await content('ado-approval', /PR #43.*CI 5\/5 通过.*仍需在 Azure DevOps 完成合并/s);
+      assert.ok(await card('ado-approval').getByRole('button', { name: '批准放行' }).isVisible());
+      assert.equal(await card('ado-approval').getByRole('link', { name: 'Commit ab01234' }).getAttribute('href'),
+        `https://dev.azure.com/org/project/_git/repo/commit/${headSha}`);
+      await content('critic', /CI 1\/5 失败.*审校拦下 2 个 P1.*web\/app\.js:17.*需要你做什么/s);
+      await content('auth', /Interactive login on runner-west.*重检会提交一次状态检查/s);
+      await content('timeout', /Timed out after 2400s.*只填入草稿/s);
+      const critic = card('critic');
+      assert.doesNotMatch(await critic.innerText(), /synthetic-secret|wo_machine/);
+      assert.equal(await critic.locator('img, [href^="javascript:"]').count(), 0);
+      const toggle = critic.locator('.inbox-details > summary');
+      if (mobile) await toggle.tap(); else await toggle.press('Enter');
+      const details = critic.locator('.inbox-details[open]');
+      await details.getByText('Rollback lacks a migration.').waitFor();
+      assert.ok(await details.getByText('Delivery preview', { exact: true }).isVisible());
+      assert.ok(await details.getByText('合并：待合并').isVisible());
+      assert.ok(await details.locator('.inbox-latest-review .inbox-blockers').isVisible());
+      assert.ok(await details.getByRole('link', { name: '提交 ab01234' }).isVisible());
+      assert.equal(await details.locator('details[open]').count(), 0);
+      assert.ok(await page.locator('#sm-ledger-modal').evaluate((modal) =>
+        document.documentElement.scrollWidth <= innerWidth
+        && [...modal.querySelectorAll('.inbox-card, .inbox-status-strip, .inbox-actions, .inbox-details')]
+          .every((node) => node.scrollWidth <= node.clientWidth + 1)));
+      await page.locator('#inbox-tab-in_flight').click();
+      assert.match(await card('triage').innerText(), /自动排查未完成.*runner-west is offline/s);
+      assert.equal(await card('triage').locator('[data-decision-action]').count(), 0);
+      assert.match(await card('queued').innerText(), /Waiting for PR #499 to merge/);
+      await page.locator('#inbox-tab-completed_digest').click();
+      assert.ok(await card('digest').getByRole('link', { name: 'PR #497' }).isVisible());
+    });
+  }
+});
+
 test('Decision Inbox recheck and chat retry only use a writable Super Master', async (t) => {
   const site = await serveLocalSite();
   t.after(() => site.close());
