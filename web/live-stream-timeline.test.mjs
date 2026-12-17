@@ -68,6 +68,37 @@ test('late steps and repeated resets update their original parts without losing 
   assert.equal(sequence[1].rows[0].step.status, 'success');
 });
 
+test('non-stepped progress stays between the observed prose epochs at the same tool count', () => {
+  let stream = { turnId: 'live', text: '', tools: [] };
+  const delta = (textEpoch, text) => {
+    stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, { textEpoch, delta: text }) };
+  };
+  const note = (label, metadata = {}) => {
+    stream = { ...stream, ...scope.appendExecutionStep(stream, label, { traceRevision: 0, ...metadata }) };
+  };
+  const order = (value, options) => Array.from(parts(value, options), (part) => part.type === 'text' ? part.text
+    : [part.active, ...Array.from(part.rows, (row) => row.note?.text || row.step?.label)]);
+  note('Initial intent');
+  delta(0, 'First prose');
+  note('Continuing');
+  assert.deepEqual(order(stream), [[false, 'Initial intent'], 'First prose', [true, 'Continuing']]);
+  delta(1, '');
+  note('Subagent started');
+  delta(1, 'Second prose');
+  note('Subagent started');
+  note('Steering accepted', { steeredTurnId: 'steer', steerRevision: 1 });
+  const expected = [[false, 'Initial intent'], 'First prose', [false, 'Continuing', 'Subagent started'],
+    'Second prose', [true, 'Subagent started', 'Steering accepted']];
+  assert.deepEqual(order(stream), expected);
+
+  const next = { turnId: 'next', text: 'Final prose', tools: [],
+    ...noteFromHint({ turnId: 'next' }, 'Next fragment intent', 0) };
+  assert.deepEqual(order(scope.combineExecutionTraces([stream, next], next.turnId),
+    { completed: true, finalText: next.text }), [
+    ...expected.slice(0, -1), [false, 'Subagent started', 'Steering accepted', 'Next fragment intent'], 'Final prose',
+  ]);
+});
+
 test('a multi-epoch reconnect preserves observed epochs and recovers only evidenced unseen prose', () => {
   let stream = { turnId: 'live', text: '', tools: [] };
   const update = (payload, snapshot) => {
@@ -128,7 +159,7 @@ test('runaway alert events update only the banner, even before the stream observ
     // Both 1:1 handlers calculate the banner and timeline patches from the old stream.
     stream = { ...stream, ...patchAlert(stream, payload),
       ...scope.appendExecutionStep(stream, payload.label, payload) };
-    assert.equal(entries(stream, 0).rows.length, 0, code);
+    assert.equal(parts(stream, { hint: stream.tool }).length, 0, code);
     assert.equal(stream.tool, progress, code);
     assert.equal(scope.snapshotToolHint(stream, { tool: payload.label, runawayAlert }), progress, code);
     if (severity === 'error') assert.equal(stream.runawayAlert.label, label);
@@ -145,7 +176,7 @@ test('a genuine progress hint or trace step is not dropped just because an alert
     runawayAlert, traceRevision: 1, totalCount: 1,
     step: { ordinal: 1, revision: 1, status: 'running', label: 'Read file' },
   }) };
-  assert.deepEqual(Array.from(entries(stream, 1).rows, (row) => row.note?.text || row.step.label),
+  assert.deepEqual(Array.from(parts(stream)[0].rows, (row) => row.note?.text || row.step.label),
     [progress, 'Read file']);
 });
 

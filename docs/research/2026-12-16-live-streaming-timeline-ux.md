@@ -12,6 +12,6 @@
 **Executable guardrails**
 
 1. **Order and identity:** assert two narration-to-tool transitions, unchanged text nodes, increasing vertical bounds and no overflow at 360, 390, and 1280 px in business, tech, and playful.
-2. **Retention:** exercise reconnect gaps, steered ordinal offsets, late step updates, and legacy hint echoes. Bound tool rows and signal missing rows without evicting observed narration.
+2. **Retention:** exercise reconnect gaps, steered ordinal offsets, late step updates, and legacy hint echoes. Non-stepped progress uses the last observed prose epoch to break ties at the same tool ordinal. Bound tool rows and signal missing rows without evicting observed narration.
 3. **Safety:** use the existing safe Markdown renderer and telemetry decoration; raw HTML and unsafe links stay inert.
-4. **Handoff:** the live row and final text survive `turn.done` and delayed history. Closed groups become single-line summaries with inert panels; explicitly opened groups, selections, and reduced-motion preferences survive. A plain reply has no tool group. A runtime budget alert appears once per turn after the timeline parts, not inside a tool group.
+4. **Handoff:** the live row and final text survive `turn.done` and delayed history. Saved Markdown controls adopt the final attachment and sender context without moving surrounding prose. Closed live previews stay accessible; only collapsed completed panels become inert. Explicitly opened groups, selections, and reduced-motion preferences survive. A plain reply has no tool group. A runtime budget alert appears once per turn after the timeline parts, not inside a tool group.

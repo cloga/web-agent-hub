@@ -1588,7 +1588,7 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         const cards = timeline.locator('.live-process-card');
         const assertOrder = async (sequence) => {
           const parts = timeline.locator(':scope > [data-timeline-part]');
-          await parts.nth(sequence.length - 1).waitFor();
+          await parts.nth(sequence.length - 1).waitFor({ timeout: 5000 });
           assert.deepEqual(await parts.evaluateAll((nodes) => nodes.map((node) =>
             node.dataset.textEpoch ?? node.dataset.timelinePart)), sequence);
           assert.ok(await parts.evaluateAll((nodes) => nodes.every((node, i) =>
@@ -1623,6 +1623,9 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         }, first);
         await assertOrder(['0', 'tool_group']);
         assert.equal(await cards.first().locator('li:visible').count(), 2, 'two contiguous calls share the live preview');
+        assert.equal(await cards.first().locator('.live-progress-feed').evaluate((node) => node.inert), false,
+          'closed disclosure must not disable its visible live preview');
+        assert.match(await cards.first().ariaSnapshot(), /Search/, 'visible tool preview is exposed with disclosure closed');
         assert.equal(await cards.first().locator('.live-progress-note').count(), 0, 'legacy echo is not another note');
         assert.equal(await cards.first().locator('.tool-telemetry-badge').count(), 1);
         assert.equal(await text(0).locator('strong').innerText(), 'Read #334');
@@ -1633,12 +1636,20 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         await cards.first().locator('.live-progress-feed').waitFor({ state: 'hidden' });
         await text(1).evaluate((node) => window.originalParts.push([node, node.parentElement, node.firstChild, node.textContent]));
         await page.evaluate(() => {
+          window.emitTimeline('turn.tool', { label: 'Reviewing [work log](https://example.test/work-log)', traceRevision: 2, totalCount: 2 });
+        });
+        await assertOrder(['0', 'tool_group', '1', 'tool_group']);
+        const note = cards.nth(1).getByRole('link', { name: 'work log' });
+        await note.focus();
+        assert.ok(await note.evaluate((node) => document.activeElement === node), 'visible live preview supports interaction');
+        assert.equal(await cards.nth(1).locator('details').getAttribute('open'), null);
+        await page.evaluate(() => {
           const label = '运行预算告警：本轮已达到告警阈值。';
           window.emitTimeline('turn.tool', { label, runawayAlert: { code: 'budget_warn', severity: 'warning', label } });
         });
         const alert = timeline.locator('[data-live-runaway-alert]');
         await alert.waitFor({ state: 'visible' });
-        await assertOrder(['0', 'tool_group', '1']);
+        await assertOrder(['0', 'tool_group', '1', 'tool_group']);
         const selected = text(0).locator('code').filter({ hasText: '#334' });
         await selected.evaluate((node) => window.getSelection().selectAllChildren(node));
         await page.evaluate((second) => {
@@ -1672,6 +1683,10 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         assert.deepEqual(await page.evaluate(() => window.timelineViolations), [], 'no text node emptied, replaced or moved');
         assert.equal(await final.getByText(saved.content, { exact: true }).count(), 1);
         assert.equal(await cards.nth(1).locator('details').getAttribute('open'), '');
+        await cards.nth(1).locator('summary').press('Enter');
+        const closedFeed = cards.nth(1).locator('.live-progress-feed');
+        await closedFeed.waitFor({ state: 'hidden', timeout: 5000 });
+        assert.ok(await closedFeed.evaluate((node) => node.inert));
 
         await page.reload();
         await page.evaluate(renderLocalState, 'idle');
@@ -1692,6 +1707,87 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
     }
     assert.deepEqual(site.unexpected, []);
   } finally {
+    await browser.close();
+    await site.close();
+  }
+});
+
+test('real browser: final timeline buttons use saved attachments and sender even with identical markup', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  const persisted = Promise.withResolvers();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 }, serviceWorkers: 'block' });
+    const prompt = { messageId: 'u-file', turnId: 't-file', role: 'user', content: 'Send the files', seq: 1 };
+    const saved = { messageId: 'a-file', turnId: 't-file', role: 'assistant', senderId: 'host-1', seq: 2,
+      content: 'Files: [Report](report.md) and [Logs](logs.txt)',
+      attachments: [{ filename: 'report.md', url: '/api/attachments/report' }] };
+    const commands = [];
+    await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+    await page.route('**/api/pubsub/command', async (route) => {
+      const command = route.request().postDataJSON();
+      commands.push(command);
+      await route.fulfill({ json: {} });
+      await page.evaluate(({ payload }) => window.emitTimeline('file.ready', {
+        requestId: payload.requestId, attachment: { filename: 'logs.txt', url: '/api/attachments/logs' },
+      }), command);
+    });
+    await page.route('**/api/sessions/chat/messages?limit=60', async (route) => {
+      await persisted.promise;
+      await route.fulfill({ json: { messages: [prompt, saved] } });
+    });
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.evaluate(({ prompt, saved }) => {
+      const { state, handleHubEvent } = window.uxFixture;
+      state.messages = [prompt];
+      state.wsConnected = true;
+      window.downloads = [];
+      document.addEventListener('click', (event) => {
+        if (event.target.matches('a[download]')) {
+          event.preventDefault();
+          window.downloads.push(event.target.getAttribute('href'));
+        }
+      });
+      window.emitTimeline = (type, payload) => handleHubEvent({
+        type, sessionId: 'chat', turnId: prompt.turnId, hostId: 'host-1', ts: new Date().toISOString(), payload,
+      });
+      window.emitTimeline('turn.delta', { delta: saved.content, textEpoch: 0, textEnd: saved.content.length });
+    }, { prompt, saved });
+    const bubble = page.locator('.turn-timeline .msg-bubble');
+    const report = bubble.getByRole('button', { name: /Report/ });
+    await report.evaluate((button) => { window.liveFile = [button, button.parentElement, button.previousSibling]; });
+    await page.evaluate((length) => window.emitTimeline('turn.done', { length }), saved.content.length);
+    persisted.resolve();
+    await page.locator('[data-message-id="a-file"]').waitFor();
+    assert.deepEqual(await report.evaluate((button) => [
+      button.isEqualNode(window.liveFile[0]), button !== window.liveFile[0],
+      button.parentElement === window.liveFile[1], button.previousSibling === window.liveFile[2],
+    ]), [true, true, true, true], 'adopt the saved button, preserving surrounding prose');
+    await report.click();
+    assert.deepEqual(await page.evaluate(() => window.downloads), ['/api/attachments/report']);
+    assert.equal(commands.length, 0, 'pre-uploaded attachment does not contact a host');
+    await bubble.getByRole('button', { name: /Logs/ }).click();
+    await page.waitForFunction(() => window.downloads.includes('/api/attachments/logs'));
+    assert.deepEqual(commands.map(({ type, hostId, payload }) => [type, hostId, payload.path]), [
+      ['file.fetch', 'host-1', 'logs.txt'],
+    ]);
+    await page.evaluate((messageId) => {
+      const { state, renderMessages } = window.uxFixture;
+      state.messages = state.messages.map((msg) => msg.messageId !== messageId ? msg : {
+        ...msg, attachments: [{ filename: 'report.md', url: '/api/attachments/report-updated' }],
+      });
+      renderMessages();
+    }, saved.messageId);
+    await report.click();
+    assert.deepEqual(await page.evaluate(() => window.downloads), [
+      '/api/attachments/report', '/api/attachments/logs', '/api/attachments/report-updated',
+    ], 'same-markup history corrections update attachment bindings');
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    persisted.resolve();
     await browser.close();
     await site.close();
   }

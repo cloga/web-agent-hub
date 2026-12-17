@@ -88,15 +88,12 @@
   }
 
   function appendExecutionStep(stream, label, payload = {}) {
-    const cleanLabel = String(label || '').trim();
-    const alertEcho = payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(cleanLabel, payload.runawayAlert);
-    const hintPatch = alertEcho ? {} : { tool: label };
-    const notePatch = alertEcho || payload.step || payload.queued
-      ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
-    if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
-      return { ...hintPatch, ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
-    }
-    return { ...hintPatch, ...notePatch, tools: stream.tools };
+    const trace = Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)
+      ? mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) : { tools: stream.tools };
+    if (window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert)) return trace;
+    const note = payload.step || payload.queued ? {} : window.LiveStreamTimeline.noteFromHint(
+      stream, label, trace.totalCount ?? traceCount(stream));
+    return { ...trace, tool: label, ...note };
   }
 
   function snapshotToolHint(stream, payload, fallback = '') {
@@ -207,6 +204,7 @@
   function updateTurnTimeline(row, timeline, stream, { completed = false, hint = '', finalBubble, finalText } = {}) {
     window.LiveStreamTimeline.update(timeline, stream, {
       completed, hint, finalBubble, finalText,
+      finalContentKey: finalBubble && JSON.stringify([row._renderSignature, state.selectedHostId]),
       renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
       mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
       groupTitle: (count) => executionTraceTitle(stream, count),
@@ -227,7 +225,9 @@
         tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
       });
       for (const note of part.timelineNotes || []) {
-        timelineNotes.push({ ...note, after: totalCount + note.after, id: timelineNotes.length + 1 });
+        const afterTextKey = note.afterTextKey ?? (note.afterEpoch == null ? textParts.at(-1)?.key
+          : window.LiveStreamTimeline.textKey(part, note.afterEpoch));
+        timelineNotes.push({ ...note, after: totalCount + note.after, afterTextKey, id: timelineNotes.length + 1 });
       }
       if (part.text || part.textParts?.length) {
         for (const text of window.LiveStreamTimeline.textRecords(part, count)) {

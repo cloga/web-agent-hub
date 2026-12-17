@@ -59,11 +59,13 @@
   function noteFromHint(stream, label, after) {
     const notes = stream.timelineNotes || [];
     const last = notes.at(-1);
+    // Non-stepped events share a tool ordinal with both preceding and following prose.
+    const afterEpoch = clean(stream.text) ? stream.textEpoch || 0 : stream.textParts?.at(-1)?.textEpoch;
     if (!clean(label) || genericHint.test(label) || lifecycleHint.test(label) || isEcho(label, stream.text)
       || isRunawayHint(stream, label)
       || stream.textParts?.some((part) => isEcho(label, part.text))
-      || (last?.after === after && isEcho(last.text, label))) return {};
-    return { timelineNotes: [...notes.slice(1 - limit), { id: (last?.id || 0) + 1, text: clean(label), after }] };
+      || (last?.after === after && last.afterEpoch === afterEpoch && isEcho(last.text, label))) return {};
+    return { timelineNotes: [...notes.slice(1 - limit), { id: (last?.id || 0) + 1, text: clean(label), after, afterEpoch }] };
   }
 
   function textRecords(stream, count, finalText) {
@@ -85,20 +87,25 @@
     const count = Math.max(stream.totalCount || 0, tools.length);
     const finalKey = stream.finalTextKey || textKey(stream);
     const texts = textRecords(stream, count, finalText);
+    const textOrder = new Map(texts.map(({ key }, index) => [key, index]));
     const rows = tools.map((step, index) => {
       const ordinal = step?.ordinal || count - tools.length + index + 1;
-      return { key: `tool:${ordinal}`, after: ordinal, ordinal, step };
+      return { key: `tool:${ordinal}`, after: ordinal, afterText: -1, ordinal, step };
     });
-    for (const note of notes) rows.push({ key: `note:${note.id}`, after: note.after, note });
-    rows.sort((a, b) => a.after - b.after);
+    for (const note of notes) {
+      const key = note.afterTextKey ?? (note.afterEpoch == null ? null : textKey(stream, note.afterEpoch));
+      rows.push({ key: `note:${note.id}`, after: note.after, afterText: textOrder.get(key) ?? -1, note });
+    }
+    rows.sort((a, b) => a.after - b.after || a.afterText - b.afterText);
     const output = [];
     let previous;
     let cursor = 0;
-    for (const text of [...texts, { after: count }]) {
+    for (const [index, text] of [...texts, { after: count }].entries()) {
       const from = Math.min(count, previous?.after ?? 0);
       const through = Math.min(count, text.after);
       const start = cursor;
-      while (cursor < rows.length && rows[cursor].after <= through) cursor++;
+      while (cursor < rows.length && (rows[cursor].after < through
+        || (rows[cursor].after === through && rows[cursor].afterText < index))) cursor++;
       const group = rows.slice(start, cursor);
       if (through > from || group.length) {
         const total = through - from;
@@ -174,9 +181,9 @@
     body.append(omitted, list, current);
     panel.appendChild(body);
     card.append(disclosure, panel);
-    card._process = { disclosure, label, panel, list, current, omitted, nodes: new Map() };
-    panel.inert = true;
-    disclosure.ontoggle = () => { panel.inert = !disclosure.open; };
+    const syncPanel = () => { panel.inert = card.classList.contains('is-completed') && !disclosure.open; };
+    card._process = { disclosure, label, list, current, omitted, syncPanel, nodes: new Map() };
+    disclosure.addEventListener('toggle', syncPanel);
     return card;
   }
 
@@ -212,7 +219,7 @@
   }
 
   function updateGroup(card, part, { groupTitle, appendInline, describeTool }) {
-    const { disclosure, label, panel, list, current, omitted, nodes } = card._process;
+    const { disclosure, label, list, current, omitted, syncPanel, nodes } = card._process;
     const title = groupTitle(part.total);
     if (disclosure.title !== title) disclosure.title = title;
     const heading = `${part.active ? '处理过程' : '处理完成'} · ${title}`;
@@ -265,7 +272,7 @@
     current.classList.toggle('live-progress-current', Boolean(currentText));
     omitted.hidden = !part.omitted;
     if (scrollTop && list.scrollTop !== scrollTop) list.scrollTo({ top: scrollTop, behavior: 'instant' });
-    panel.inert = !disclosure.open;
+    syncPanel();
   }
 
   function updateAlert(timeline, raw) {
@@ -287,16 +294,31 @@
     if (banner.textContent !== alert.label) banner.textContent = alert.label;
   }
 
-  function updateText(node, part, { finalBubble, renderMarkdown }) {
+  function adoptFinalContent(node, saved, rebind) {
+    const children = [...saved.childNodes];
+    if (node.childNodes.length !== children.length) {
+      node.replaceChildren(...children);
+      return;
+    }
+    children.forEach((next, index) => {
+      const child = node.childNodes[index];
+      // Equal markup does not carry the saved Markdown or quote button's event listeners.
+      if ((rebind && next.nodeName === 'BUTTON') || !child.isEqualNode(next)) {
+        const keepFocus = child === document.activeElement && next.nodeName === 'BUTTON';
+        child.replaceWith(next);
+        if (keepFocus) next.focus({ preventScroll: true });
+      } else if (rebind && next.querySelector?.('button')) adoptFinalContent(child, next, rebind);
+    });
+  }
+
+  function updateText(node, part, { finalBubble, finalContentKey, renderMarkdown }) {
     node.toggleAttribute('data-live-stream-bubble', part.active);
     const saved = part.final && finalBubble;
     if (saved) {
       if (node._saved !== saved) {
-        if (node.childNodes.length !== saved.childNodes.length
-          || Array.from(node.childNodes).some((child, index) => !child.isEqualNode(saved.childNodes[index]))) {
-          node.replaceChildren(...saved.childNodes);
-        }
+        adoptFinalContent(node, saved, !node._saved || node._finalContentKey !== finalContentKey);
         node._saved = saved;
+        node._finalContentKey = finalContentKey;
       }
     } else if (node._streamText !== part.text) {
       const draft = document.createElement('div');
