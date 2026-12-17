@@ -9219,6 +9219,7 @@
   }
 
   function orderChatMessages(messages, streams, inRoom, paging, directHistory = !inRoom) {
+    if (directHistory) messages = orderDirectHistoryBySequence(messages, streams[0]);
     const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
@@ -15894,6 +15895,9 @@
   // without changing render signatures or mutating the received message objects.
   const confirmedNativeMessageIds = new WeakMap();
   const nativeAssistantPrompts = new WeakMap();
+  const { directUserTiming, matchLegacyDirectSteer, orderDirectHistoryBySequence, recordNativeAssistantPrompts } =
+    window.HubDirectHistory({ getMessageTimestampMs, normalizeUserTextForMatch, isTurnTerminalMessage,
+      sameDirectUserId, nativeAssistantPrompts });
 
   function sameDirectUserId(a, b) {
     return (a.messageId && a.messageId === b.messageId) || (a.turnId && a.turnId === b.turnId)
@@ -15919,16 +15923,6 @@
     // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
     const promptsWithReplies = new Set([...existing, ...incoming].map((row) => nativeAssistantPrompts.get(row)));
-    const timing = (hub, native, hubRows) => {
-      const hubAt = getMessageTimestampMs(hub);
-      const nativeAt = getMessageTimestampMs(native);
-      const replyAt = hub.turnId ? getMessageTimestampMs(hubRows
-        .find((row) => row.role === 'assistant' && row.turnId === hub.turnId)) : 0;
-      const tooEarly = hubAt && nativeAt && nativeAt < hubAt - 5000;
-      const tooLate = hubAt && replyAt && nativeAt && nativeAt > replyAt + 5000;
-      return { hubAt, nativeAt, eligible: !tooEarly && !tooLate,
-        distance: hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER };
-    };
     for (const i of userIndexes) {
       if (matches.has(i)) continue;
       const current = incoming[i];
@@ -15960,13 +15954,13 @@
         if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
         const hubRows = previous._nativeHistory ? incoming : existing;
         const nativeRows = previous._nativeHistory ? existing : incoming;
-        const { hubAt, nativeAt, eligible, distance } = timing(hub, native, hubRows);
+        const { hubAt, nativeAt, eligible, distance } = directUserTiming(hub, native, hubRows);
         if (!eligible) continue;
         if (!sameText && previous._nativeHistory && userIndexes.some((index) => {
           const other = incoming[index];
           return index !== i && !matches.has(index) && !other._nativeHistory
             && (!native.turnId || !other.turnId || native.turnId === other.turnId)
-            && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
+            && directUserTiming(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
         })) continue;
         // Do not let an ambiguous prompt alias hide a separate assistant reply.
         if (nativeAt && hubAt && nativeRows.some((other, index) => {
@@ -15979,7 +15973,7 @@
           if (otherAt <= nativeAt) return true;
           // Keep the legacy exact-time user echo only if no assistant history is at stake.
           const competingReply = promptsWithReplies.has(native) || promptsWithReplies.has(other);
-          return (nativeAt !== hubAt || competingReply) && timing(hub, other, hubRows).eligible;
+          return (nativeAt !== hubAt || competingReply) && directUserTiming(hub, other, hubRows).eligible;
         })) continue;
         if (!sameText) prefixMatches++;
         if ((sameText && !exact) || distance < bestDistance) {
@@ -15993,12 +15987,13 @@
     return matches;
   }
 
-  function matchDirectAssistantMessage(existing, candidate, userTimes) {
+  function matchDirectAssistantMessage(existing, candidate, hubRows, userTimes) {
     const content = normalizeAssistantTextForMatch(candidate.content);
-    if (!content) return -1;
+    if (!content) return { index: -1 };
     const at = getMessageTimestampMs(candidate);
     let best = -1;
     let bestDistance = Infinity;
+    let bestSteer = '';
     for (const [index, previous] of existing.entries()) {
       if (previous.role !== 'assistant' || previous.superMasterRun
         || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
@@ -16006,22 +16001,30 @@
       const native = candidate._nativeHistory ? candidate : previous;
       if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
       const aliases = confirmedNativeMessageIds.get(hub);
-      if (aliases?.has(native.messageId)) return index;
+      const knownAlias = aliases?.has(native.messageId);
       const previousContent = normalizeAssistantTextForMatch(previous.content);
       const nativeContent = candidate._nativeHistory ? content : previousContent;
       const hubContent = candidate._nativeHistory ? previousContent : content;
       if (!nativeContent || (hubContent !== nativeContent
-        && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) continue;
-      if (hub.turnId && hub.turnId === native.turnId) return index;
-      if (aliases) continue;
+        && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) {
+        if (knownAlias) return { index };
+        continue;
+      }
+      if (hub.turnId && hub.turnId === native.turnId) return { index };
+      if (aliases && !knownAlias) continue;
       const prompt = nativeAssistantPrompts.get(native);
+      let legacySteer = '';
       if (prompt) {
         // Prompt identity is stronger than comparing host time with Hub write time.
         if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
           && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
-          && sameDirectUserId(row, prompt))) return index;
-        continue;
+          && sameDirectUserId(row, prompt))) return { index };
+        if (!native.contentTruncated && hubContent === nativeContent) {
+          legacySteer = matchLegacyDirectSteer(hub, native, prompt, existing, hubRows);
+        }
+        if (!legacySteer && !knownAlias) continue;
       }
+      if (knownAlias) return { index, legacySteer };
       const previousAt = getMessageTimestampMs(previous);
       const distance = Math.abs(previousAt - at);
       // Unkeyed native timestamps can be slightly ahead of or behind Hub persistence,
@@ -16031,11 +16034,12 @@
       if (distance < bestDistance) {
         best = index;
         bestDistance = distance;
+        bestSteer = legacySteer;
       } else if (distance === bestDistance) {
         best = -1;
       }
     }
-    return best;
+    return { index: best, legacySteer: bestSteer };
   }
 
   function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
@@ -16044,20 +16048,21 @@
     const merged = existing.filter((row) => !row._provisionalFinal
       || !terminalFailures.some((message) => matchesProvisionalFinal(row, message)));
     const userMatches = directHistory ? matchDirectUserMessages(merged, incoming) : null;
-    const userTimes = directHistory ? [...existing, ...incoming]
-      .filter((message) => message.role === 'user').map(getMessageTimestampMs) : [];
+    const historyRows = directHistory ? [...existing, ...incoming] : [];
+    const userTimes = historyRows.filter((message) => message.role === 'user').map(getMessageTimestampMs);
     for (const [i, message] of incoming.entries()) {
       const directUser = directHistory && message.role === 'user';
       const directAssistant = directHistory && message.role === 'assistant' && !message.superMasterRun;
       let index = message.role === 'assistant' && !message._nativeHistory
         ? merged.findIndex((previous) => previous._provisionalFinal && matchesProvisionalFinal(previous, message)) : -1;
+      let legacySteer;
       if (index < 0 && directUser) {
         index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
       } else if (index < 0 && directAssistant) {
         index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
           && (previous.messageId && message.messageId ? previous.messageId === message.messageId
             : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
-        if (index < 0) index = matchDirectAssistantMessage(merged, message, userTimes);
+        if (index < 0) ({ index, legacySteer } = matchDirectAssistantMessage(merged, message, historyRows, userTimes));
       } else if (index < 0) {
         index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
           ? isSameMessage(previous, message)
@@ -16077,6 +16082,11 @@
       } else {
         merged[index] = mergeAttachmentFields(message, previous);
       }
+      if (previous && directAssistant && !merged[index]._nativeHistory && !merged[index].steeredTurnIds?.length) {
+        const steers = legacySteer ? [legacySteer]
+          : !previous._nativeHistory && previous.turnId === merged[index].turnId && previous.steeredTurnIds;
+        if (steers?.length) merged[index] = { ...merged[index], steeredTurnIds: steers };
+      }
       if (previous?._finalHandoffKey) merged[index] = { ...merged[index], _finalHandoffKey: previous._finalHandoffKey };
       if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
         const ids = new Set(confirmedNativeMessageIds.get(previous));
@@ -16089,6 +16099,8 @@
         if (prompt) nativeAssistantPrompts.set(merged[index], prompt);
       }
     }
+    const ordered = directHistory ? orderDirectHistoryBySequence(merged) : merged;
+    if (ordered !== merged) return ordered;
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
     return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
   }
@@ -16117,13 +16129,7 @@
       if (index < 0) return { ...message, _nativeHistory: true };
       return mergeAttachmentFields(available.splice(index, 1)[0], message);
     }).reverse();
-    if (directHistory) {
-      let prompt;
-      for (const message of reconciled) {
-        if (message.role === 'user') prompt = message;
-        if (prompt && message.role === 'assistant' && message._nativeHistory) nativeAssistantPrompts.set(message, prompt);
-      }
-    }
+    if (directHistory) recordNativeAssistantPrompts(reconciled);
     return reconciled;
   }
 

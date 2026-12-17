@@ -8,6 +8,7 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+const directHistorySource = fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8');
 
 const traceHelpers = `const EXECUTION_TRACE_LIMIT = 80;${source.slice(
   source.indexOf('  function executionStepLabel('),
@@ -248,14 +249,17 @@ function directHistoryFunctions() {
     getHostInfo: () => ({ displayName: 'Host', adapterType: 'copilot-cli' }),
     isRoomSession: (session) => session.kind === 'room',
     EXECUTION_TRACE_LIMIT: 80,
+    window: {},
   });
-  const functions = vm.runInContext(`${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+  const functions = vm.runInContext(`${directHistorySource}
+    ${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+    ${slice('function coveredAssistantProgress(', 'function updateLiveStreamRowInPlace(')}
     ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
     ${slice('function isTurnTerminalMessage(', 'function pruneCompletedRoomStreams(')}
     ${slice('const provisionalFinals', 'function handleHubEvent(')}
     ${slice('const confirmedNativeMessageIds', 'function mergePendingSuperMasterRuns(')}
     ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages,
-       stageCompletedReply, getProvisionalFinals, discardProvisionalFinal })`, ctx);
+       stageCompletedReply, getProvisionalFinals, discardProvisionalFinal, order: orderChatMessages })`, ctx);
   return { ctx, ...functions };
 }
 
@@ -458,6 +462,100 @@ test('direct-chat distinguishes matching clipped prompts from competing same-tex
     const echoes = repeated.map((row, index) => native(row, [11, 14, 27, 34][index]));
     assert.deepEqual(Array.from(replay(repeated, echoes)), repeated, 'confirmed earlier matches do not block later turns');
   }
+});
+
+const replayAt = (seconds) => new Date(Date.UTC(2026, 11, 17, 0, 0, seconds)).toISOString();
+const replayRow = (role, id, seq, seconds, content, turnId = id) => ({
+  role, messageId: id, turnId, seq, content, createdAt: replayAt(seconds),
+});
+const replayEcho = (row, seconds, fields = {}) => ({
+  role: row.role, messageId: `native-${row.messageId}`, content: row.content, createdAt: replayAt(seconds), ...fields,
+});
+const directReplay = { directHistory: true };
+const replayIds = (rows) => Array.from(rows, (row) => row.messageId || 'live');
+
+test('direct-chat steering replay keeps one reply on the steer for stored and legacy Hub rows', () => {
+  for (const arrival of ['hub', 'history', 'mirror']) {
+    for (const storedSteer of [false, true]) {
+      const { ctx, reconcile, merge, order } = directHistoryFunctions();
+      const root = replayRow('user', 'root', 1, 10, 'Check the logs');
+      const steer = replayRow('user', 'steer', 2, 20, 'Check the worker too');
+      const final = {
+        ...replayRow('assistant', 'final', 3, 42, 'Done.', root.turnId), toolCallCount: 2,
+        ...(storedSteer ? { steeredTurnIds: [steer.turnId] } : {}),
+      };
+      const queued = replayRow('user', 'queued', 4, 25, 'Next request');
+      const distinct = { ...replayEcho(final, 44), messageId: 'distinct-final' };
+      const stored = [root, steer, final, queued];
+      // The parent prompt may already be outside the worker's bounded history page.
+      const history = [replayEcho(steer, 21, { delivery: 'steering', interactionId: 'one' }),
+        replayEcho(final, 40), replayEcho(queued, 43, { delivery: 'idle', interactionId: 'two' }), distinct];
+      ctx.state = { messages: arrival === 'history' ? [] : stored };
+      if (arrival === 'mirror') {
+        ctx.state.messages = merge(stored, [{ ...history[1], _nativeHistory: true }], directReplay);
+        assert.deepEqual(replayIds(ctx.state.messages), replayIds(stored), 'the standalone mirror already bound the reply ID');
+      }
+      const echoes = reconcile(history, true);
+      ctx.state.messages = arrival === 'history' ? merge(echoes, stored, directReplay)
+        : merge(ctx.state.messages, echoes, directReplay);
+      ctx.state.messages = merge(ctx.state.messages, stored.map((row) => ({ ...row })), directReplay);
+      ctx.state.messages = merge(ctx.state.messages, reconcile(history, true), directReplay);
+      const { entries, roots } = order(ctx.state.messages, [], false, {});
+      assert.deepEqual(replayIds(entries), ['root', 'steer', 'final', 'queued', 'distinct-final']);
+      assert.equal(roots.get(entries[2]), steer.turnId);
+      assert.equal(entries[2].toolCallCount, 2);
+    }
+  }
+});
+
+test('direct-chat interrupted identical resume prompts bind separately, with or without the terminal notice', () => {
+  for (const nativeFirst of [false, true]) {
+    for (const terminalVisible of [false, true]) {
+      const { ctx, reconcile, merge } = directHistoryFunctions();
+      const content = '【续跑提示】继续执行上一轮任务。';
+      const first = replayRow('user', 'first', 1, 10, content);
+      const stopped = { ...replayRow('system', 'interrupted', 2, 35, 'Interrupted', first.turnId), status: 'interrupted' };
+      const second = replayRow('user', 'second', 3, 1900, content);
+      const final = replayRow('assistant', 'resumed', 4, 1920, 'Resumed and finished.', second.turnId);
+      const stored = [first, ...(terminalVisible ? [stopped] : []), second, final];
+      ctx.state = { messages: nativeFirst ? [] : stored };
+      const history = reconcile([replayEcho(first, 11), replayEcho(second, 1901), replayEcho(final, 1919)], true);
+      const rows = nativeFirst ? merge(history, stored, directReplay) : merge(stored, history, directReplay);
+      assert.deepEqual(replayIds(rows), replayIds(stored));
+    }
+  }
+});
+
+test('direct-chat legacy steering does not borrow a known different interaction', () => {
+  const { ctx, reconcile, merge } = directHistoryFunctions();
+  const root = replayRow('user', 'root', 1, 10, 'Check the logs');
+  const steer = replayRow('user', 'steer', 2, 20, 'Check the worker too');
+  const final = replayRow('assistant', 'final', 3, 42, 'Done.', root.turnId);
+  const nativeRoot = replayRow('user', 'other', 0, 15, 'A separate local interaction');
+  ctx.state = { messages: [root, steer, final] };
+  const history = reconcile([replayEcho(nativeRoot, 15, { delivery: 'idle', interactionId: 'other' }),
+    replayEcho(steer, 21, { delivery: 'steering', interactionId: 'other' }), replayEcho(final, 40)], true);
+  assert.deepEqual(replayIds(merge(ctx.state.messages, history, directReplay)),
+    ['root', 'native-other', 'steer', 'native-final', 'final']);
+});
+
+test('direct-chat replay keeps a queued prompt and its live trace together despite the earlier enqueue timestamp', () => {
+  const { ctx, reconcile, merge, order } = directHistoryFunctions();
+  const previous = replayRow('user', 'previous', 1, 10, 'Earlier request');
+  const final = replayRow('assistant', 'final', 2, 40, 'Done', previous.turnId);
+  const active = replayRow('user', 'queued', 3, 20, 'Queued request');
+  const native = { role: 'user', messageId: 'unkeyed', content: 'Separate replayed prompt', createdAt: replayAt(30) };
+  ctx.state = { messages: [previous, final, active] };
+  const rows = merge(ctx.state.messages, reconcile([native], true), directReplay);
+  assert.deepEqual(replayIds(rows), ['previous', 'unkeyed', 'final', 'queued']);
+  const { entries } = order(rows, [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
+  assert.deepEqual(replayIds(entries), ['previous', 'final', 'unkeyed', 'queued', 'live']);
+  const before = { ...native, messageId: 'before-start', createdAt: replayAt(41) };
+  const progress = { role: 'assistant', messageId: 'progress', content: 'Working.', createdAt: replayAt(43) };
+  const lateReplay = merge(rows, reconcile([before, progress], true), directReplay);
+  const stream = { turnId: active.turnId, traceStartedAt: Date.parse(replayAt(42)), text: '' };
+  assert.deepEqual(replayIds(order(lateReplay, [stream], false, {}).entries),
+    ['previous', 'final', 'unkeyed', 'before-start', 'queued', 'progress', 'live']);
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {

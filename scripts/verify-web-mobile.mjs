@@ -119,6 +119,7 @@ for (const [name, src] of [
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
   ['web/projects.js', projectsJs],
+  ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],

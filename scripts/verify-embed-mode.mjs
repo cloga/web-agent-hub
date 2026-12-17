@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs) {
   const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
+  const directHistoryJs = readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -109,6 +110,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(timelineJs)});
       win.eval(${JSON.stringify(composerMenusJs)});
+      win.eval(${JSON.stringify(directHistoryJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

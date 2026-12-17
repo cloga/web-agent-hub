@@ -1014,6 +1014,33 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(events.filter((e) => e.type === 'turn.start' && e.payload.prompt === 'queued C').length, 0);
   });
 
+  test(`${adapterType}: direct assistant receipt persists only same-host steers bound to its parent`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    const { jsonBody: { turnId: parent } } = await handleSubmitTurn(request({ body: { prompt: 'Running' } }));
+    const { jsonBody: { turnId: steer } } = await handleSubmitTurn(request({
+      body: { prompt: 'Redirect', deliveryMode: 'steer' },
+    }));
+    const session = await store.getSession('s');
+    assert.deepEqual(session.queueActiveTurns[steer].parentTurnIds, [parent]);
+    await store.updateSession('s', { queueActiveTurns: {
+      ...session.queueActiveTurns,
+      unbound: { hostId: 'home-pc', parentTurnIds: ['another-parent'] },
+      foreign: { hostId: 'another-host', parentTurnIds: [parent] },
+    } });
+    const append = (steeredTurnIds) => handleAppendMessage(request({ host: 'home-pc', body: {
+      messageId: 'direct-final', role: 'assistant', turnId: parent, content: 'Done', steeredTurnIds,
+    } }));
+    const result = await append(['unknown', 'foreign', steer, 'unbound', steer]);
+    assert.equal(result.status, 201);
+    assert.deepEqual(result.jsonBody.message.steeredTurnIds, [steer]);
+    const active = (await store.getSession('s')).queueActiveTurns;
+    assert.ok(!active[steer] && active.unbound && active.foreign);
+    const replay = await append(['unbound']);
+    assert.equal(replay.status, 201);
+    const { jsonBody: { messages } } = await handleListMessages(request({ method: 'GET' }));
+    assert.deepEqual(messages.find((message) => message.messageId === 'direct-final').steeredTurnIds, [steer]);
+  });
+
   test(`${adapterType}: pending Steer keeps actor authorization after Outbox cleanup`, async (t) => {
     const { store } = await fixture(t, adapterType);
     await handleSubmitTurn(request({ body: { prompt: 'running' } }));

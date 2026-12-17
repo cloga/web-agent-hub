@@ -2087,6 +2087,16 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
   assert.deepEqual(ids(...steps), ['u1'], 'an in-flight turn does not expose pending text');
   assert.deepEqual(ids(...steps, final, summary, idle), ['u1', 'final']);
   assert.deepEqual(ids(...steps, summary, idle), ['u1', 'summary']);
+  const steered = history(
+    event('user.message', 'root', { content: 'Start', delivery: 'idle', interactionId: 'interaction-1' }),
+    event('user.message', 'steer', { content: 'Redirect', delivery: 'steering', interactionId: 'interaction-1' }),
+    event('assistant.message', 'scratch', { content: 'I can check.' }),
+    event('tool.execution_start', 'read', { toolName: 'Read' }),
+    summary, idle,
+  );
+  assert.deepEqual(steered.map(({ messageId, delivery, interactionId }) => [messageId, delivery, interactionId]), [
+    ['root', 'idle', 'interaction-1'], ['steer', 'steering', 'interaction-1'], ['summary', undefined, undefined],
+  ]);
   const resume = event('assistant.turn_start', 'resumed');
   assert.deepEqual(ids(...steps, idle, resume), ['u1']);
   assert.deepEqual(ids(...steps, idle, resume, final, idle), ['u1', 'final']);

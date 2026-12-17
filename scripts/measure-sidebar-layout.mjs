@@ -104,6 +104,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
   const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
+  const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
@@ -219,6 +220,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (inboxJs) await evaluate(inboxJs);
     await evaluate(composerMenusJs);
     await evaluate(timelineJs);
+    await evaluate(directHistoryJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
