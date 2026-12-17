@@ -1189,6 +1189,7 @@ async function handleListWorkOrders(request) {
     requireSourceMessage: false,
     allowProjectHistory: true,
     nodeMap,
+    verifierAction: 'read',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };

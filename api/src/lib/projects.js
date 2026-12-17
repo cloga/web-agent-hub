@@ -274,7 +274,8 @@ const orderTime = (order) => order.updatedAt || order.createdAt || '';
 
 function isProjectWorkOrder(project, order, ownerSession) {
   if (isProjectCoordinator(ownerSession)) {
-    return matchesProjectPhase(project, ownerSession) && projectLedgerContainsOrder(project, ownerSession, order);
+    return matchesProjectPhase(project, ownerSession)
+      && (!order.projectId || projectOwnsOrder(project, order, ownerSession.sessionId));
   }
   if (order.projectId) return order.projectId === project.projectId;
   const repo = normalizeRepo(order.projectRepo) || normalizeRepo(order.configSnapshot?.projectRepo);

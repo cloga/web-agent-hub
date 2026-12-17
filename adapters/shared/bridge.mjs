@@ -3306,7 +3306,7 @@ export class WebAgentHubBridge {
           ...this.buildSuperMasterToolSpecs({
             sessionId,
             ...(scopedFollowupRunner ? { ownerSessionId: payload.routedOwnerSessionId } : {}),
-            includeProjectTools: payload.member?.role === 'owner' && Boolean(payload.sourceMessageId)
+            includeProjectTools: payload.member?.role === 'owner' && Boolean(sourceMessageId)
               && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId
               && payload.turnProfile !== 'super_master_background'
               && (!payload.sessionRole || payload.sessionRole === 'super_master'),
@@ -3323,7 +3323,7 @@ export class WebAgentHubBridge {
             })
             : []),
         ]
-        : (payload.sessionRole === 'project_coordinator' && projectId && sourceMessageId
+        : (isProjectLeadTurn && member.role === 'owner' && projectId && sourceMessageId
           ? this.buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool: emitTool })
           : (payload.isRoom && payload.isRoomLead)
           ? this.buildMasterToolSpecs({

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
+const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal, withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
@@ -350,7 +351,6 @@ for (const [adapterType, outcome] of [
     let smSession = f.smSession;
     if (projectId) {
       const { applyProjectInput } = require('../src/lib/projects');
-      const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
       const project = applyProjectInput({ name: 'ADO review', slug: 'ado-review', primaryRepo: projectRepo.repo, additionalRepos: [ADO_REPO] },
         { projectId, ownerMemberId: 'owner', nowMs: Date.now() });
       await f.store.saveProject('owner', { ...project, coordinatorSessionId: smSession.sessionId });
@@ -1528,6 +1528,25 @@ test('concurrent Critic starts across members spread before heartbeats update', 
       member: { memberId: 'reader', role: 'family' } }),
   ]);
   assert.deepEqual(results.map(({ workOrder }) => workOrder.verifierHostId).sort(), ['reviewer', 'reviewer-b']);
+});
+
+test('Project Lead verifier load counts preparing orders before a verifier session exists', async (t) => {
+  const f = await fixture(t);
+  const reviewer = f.hosts.find((host) => host.hostId === 'reviewer');
+  const idle = { ...reviewer, hostId: 'reviewer-b' };
+  for (const [host, archivedAt] of [[reviewer, ''], [idle, new Date(0).toISOString()]]) {
+    const lead = await f.store.createSession({
+      sessionId: `lead_${host.hostId}`, hostId: f.smSession.hostId, memberId: 'owner',
+      sessionRole: PROJECT_COORDINATOR_ROLE, projectId: `proj_${host.hostId}`, projectRepo: 'example/project',
+    });
+    if (archivedAt) await f.store.updateSession(lead.sessionId, { archivedAt });
+    await f.store.createWorkOrder(lead.sessionId, delivery({
+      ownerKind: PROJECT_COORDINATOR_ROLE, projectId: lead.projectId,
+      verificationStatus: 'preparing', verifierHostId: host.hostId,
+    }));
+  }
+  const { workOrder } = await f.start({ hosts: [...f.hosts, idle] });
+  assert.equal(workOrder.verifierHostId, idle.hostId);
 });
 
 test('host selection uses in-flight verifying load without double-counting heartbeat turns', () => {

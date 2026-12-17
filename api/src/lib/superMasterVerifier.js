@@ -5,7 +5,7 @@ const { canMemberAccessAgentNode, findMemberById } = require('./auth');
 const { compareHostCapacity, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { matchWorkspaceForRepo } = require('./groupChat');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, sessionGroup, hostGroup } = require('./protocol');
+const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, PROJECT_COORDINATOR_ROLE, sessionGroup, hostGroup } = require('./protocol');
 const {
   LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
@@ -955,7 +955,8 @@ async function loadInFlightVerifierCounts(store, roomId, sessions) {
   for (const session of sessions) {
     if (session.sessionRole === VERIFIER_ROLE) {
       if (session.targetWorkOrderRoomId && !session.archivedAt) rooms.add(session.targetWorkOrderRoomId);
-    } else if (session.kind === 'room' || session.isSuperMaster) {
+    } else if (session.kind === 'room' || session.isSuperMaster
+      || (session.sessionRole === PROJECT_COORDINATOR_ROLE && !session.archivedAt && !session.hidden)) {
       rooms.add(session.sessionId);
     }
   }

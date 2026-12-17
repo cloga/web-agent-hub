@@ -1219,6 +1219,11 @@ test('Project Lead switches matching hosts, fails over, then hands off to a priv
   });
   assert.equal(ledger.status, 200);
   assert.deepEqual(ledger.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
+  const listArchived = await routes.get('sessionWorkOrdersList').handler({
+    ...req('GET', 'owner'), params: { sessionId }, url: 'http://localhost/?compact=true',
+  });
+  assert.equal(listArchived.status, 200, JSON.stringify(listArchived.jsonBody));
+  assert.deepEqual(listArchived.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
   assert.notEqual(next.jsonBody.session.sessionId, sessionId);
   const send = (target) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'New phase prompt' }), params: { sessionId: target } });
   assert.equal((await send(sessionId)).status, 409);
@@ -1267,7 +1272,7 @@ for (const kind of ['memory', 'azure']) {
   });
 }
 
-test('Project Lead directory and lifecycle stay in the owner ledger for GitHub and ADO', async (t) => {
+test('Project Lead list, directory, and lifecycle stay in the owner ledger for GitHub and ADO', async (t) => {
   const store = await fixture(t, [...ownerMembers, { memberId: 'other', role: 'owner' }, { memberId: 'guest', role: 'family' }]);
   const ado = 'dev.azure.com/acme/evaluations/sydney';
   process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh', copilot: 'fixture-copilot' });
@@ -1293,9 +1298,9 @@ test('Project Lead directory and lifecycle stay in the owner ledger for GitHub a
   const human = await store.appendMessage(sessionId, { role: 'user', senderType: 'member', senderId: 'owner', content: 'Implement the task' });
   const hostHeaders = { 'x-hub-host-id': 'dsh', 'x-hub-host-token': 'fixture-dsh' };
   const caller = { projectCoordinatorSessionId: sessionId, sourceMessageId: human.messageId };
-  const request = (method, body, { roomId = sessionId, workOrderId, headers = hostHeaders, id = projectId } = {}) => ({
+  const request = (method, body, { roomId = sessionId, workOrderId, headers = hostHeaders, id = projectId, query = {} } = {}) => ({
     method, headers, params: { sessionId: roomId, workOrderId, projectId: id },
-    url: `http://localhost/?${new URLSearchParams(caller)}`,
+    url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
     json: async () => ({ ...caller, ...body }),
   });
   const route = (name) => routes.get(name).handler;
@@ -1330,6 +1335,14 @@ test('Project Lead directory and lifecycle stay in the owner ledger for GitHub a
   const key = { workOrderId: azureOrder.workOrderId };
   assert.equal((await read(request('GET', {}, key))).status, 200);
   assert.equal((await read(request('GET', {}, { ...key, roomId: otherRoomId }))).status, 403);
+  const list = (roomId) => route('sessionWorkOrdersList')(request('GET', {}, { roomId, query: { compact: 'true' } }));
+  const foreignList = await list(otherRoomId);
+  assert.equal(foreignList.status, 403);
+  assert.equal(foreignList.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+  const ownList = await list(sessionId);
+  assert.equal(ownList.status, 200, JSON.stringify(ownList.jsonBody));
+  assert.deepEqual(ownList.jsonBody.workOrders.map(({ workOrderId }) => workOrderId).sort(),
+    [azureOrder.workOrderId, githubOrder.workOrderId].sort());
   assert.equal((await followup(request('POST', { action: 'dispose', disposition: 'dispatched_successor',
     successorWorkOrder: { roomId: otherRoomId, workOrderId: 'wo_other' } }, key))).status, 403);
   const registered = await followup(request('POST', { nextGoal: 'Check results', precondition: { kind: 'terminal' } },
