@@ -1280,13 +1280,16 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
 }
 
 test('archived owners do not bypass rework authorization or the execution-session archive', async (t) => {
-  for (const scenario of ['regular room', 'no own active phase', 'archived execution', 'denied member']) {
+  for (const scenario of ['regular room', 'no own active phase', 'other member owns archive',
+    'linked archive', 'archived execution', 'denied member', 'legacy execution without continuation access']) {
     await t.test(scenario, async (t) => {
       const f = await fixture(t);
       const archivedAt = new Date().toISOString();
       await f.store.updateSession('sm', {
         archivedAt,
         ...(scenario === 'regular room' ? { isSuperMaster: false, kind: 'room', participants: ['worker'] } : {}),
+        ...(scenario === 'other member owns archive' ? { memberId: 'kid' } : {}),
+        ...(scenario === 'linked archive' ? { workOrderRoomId: 'another_room' } : {}),
       });
       await f.store.createSession({ sessionId: 'sm_current', hostId: 'worker', isSuperMaster: true,
         memberId: scenario === 'no own active phase' ? 'kid' : 'owner' });
@@ -1295,8 +1298,17 @@ test('archived owners do not bypass rework authorization or the execution-sessio
         await f.store.updateSession('sm_other_archive', { archivedAt });
       }
       if (scenario === 'archived execution') await f.store.updateSession('exec', { archivedAt });
+      if (scenario === 'legacy execution without continuation access') {
+        await f.store.mutateWorkOrder('sm', 'order', (latest) => ({
+          patch: {
+            continuationOf: { roomId: 'absent_room', workOrderId: 'absent_order' },
+            configSnapshot: { ...latest.configSnapshot, nodes: { worker: {} } },
+          },
+        }));
+      }
 
-      const result = await f.decide(f.payload('reject_rework'),
+      const { updatedAt } = await f.store.getWorkOrder('sm', 'order');
+      const result = await f.decide(f.payload('reject_rework', { expectedUpdatedAt: updatedAt }),
         scenario === 'denied member' ? { cookie: cookie('kid') } : undefined);
       assert.equal(result.status, 403, JSON.stringify(result.jsonBody));
       assert.equal(result.jsonBody.code, 'FORBIDDEN');

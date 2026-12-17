@@ -881,6 +881,48 @@ async function memberOrphanAppendFixture(t) {
   };
 }
 
+test('archived primary phase append recovery keeps the original member and the same execution binding', async (t) => {
+  for (const scenario of ['promote', 'retry pending dispatch', 'recover orphan', 'retry reserved orphan',
+    'archive replacement before recovery']) {
+    await t.test(scenario, async (t) => {
+      const { store, smSession, execSession, load, reconcile, finish, appends } = await orphanAppendFixture(t, { restarted: true });
+      const { session: current } = await store.rolloverSuperMasterSession(smSession.sessionId, 'Previous phase');
+      const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+      const pending = scenario === 'retry pending dispatch' || scenario === 'archive replacement before recovery';
+      const orphanRetry = scenario === 'retry reserved orphan';
+      const expected = appends[scenario === 'promote' ? 1 : 0];
+      if (pending || orphanRetry || scenario === 'promote') {
+        await store.mutateWorkOrder(smSession.sessionId, (await load()).workOrderId, (latest) => ({
+          patch: { appends: latest.appends.map((append) => append.appendId !== expected.appendId ? append : {
+            ...append, dispatchStatus: 'pending', ...(orphanRetry ? { orphanRecoveryAttempts: 1 } : {}),
+          }) },
+        }));
+      }
+      if (scenario === 'archive replacement before recovery') {
+        await store.updateSession(current.sessionId, { archivedAt: new Date().toISOString() });
+      }
+
+      if (scenario === 'promote') assert.equal((await finish(appends[0].turnId)).status, 201);
+      else await reconcile();
+      const append = (await load()).appends.find(({ appendId }) => appendId === expected.appendId);
+      const turns = await filterQueuePendingTurns(store, await store.listPendingTurns('worker'));
+      if (scenario === 'archive replacement before recovery') {
+        assert.equal(append.status, 'failed');
+        assert.match(append.error, /no longer authorized/);
+        assert.deepEqual(turns, []);
+        return;
+      }
+      assert.equal(append.status, 'running', append.error);
+      assert.equal(append.dispatchStatus, 'queued');
+      if (scenario === 'recover orphan') assert.notEqual(append.turnId, expected.turnId);
+      else assert.equal(append.turnId, expected.turnId);
+      assert.equal(append.orphanRecoveryAttempts || 0, Number(orphanRetry || scenario === 'recover orphan'));
+      assert.deepEqual(turns.map(({ sessionId, turnId, envelope }) => [sessionId, turnId, envelope.payload.member.memberId]),
+        [[execSession.sessionId, append.turnId, 'owner']]);
+    });
+  }
+});
+
 test('orphan append cannot resume after its requester loses room access but retains worker access', async (t) => {
   const { store, execSession, revokeRoom, reconcile, appends } = await memberOrphanAppendFixture(t);
   await revokeRoom();
