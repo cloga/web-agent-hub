@@ -51,10 +51,23 @@ export const GITHUB_MCP_READ_TOOLS = Object.freeze([
   'actions_get', 'actions_list', 'get_job_logs',
 ]);
 const GITHUB_MCP_READ_TOOL_SET = new Set(GITHUB_MCP_READ_TOOLS);
+const ADO_MCP_PREFIX_RE = /^(?:(?:ado|azure-devops)[-_.]|mcp__(?:ado|azure-devops)__)/;
+const ADO_MCP_READ_TOOLS = new Set([
+  'repo_repository', 'repo_get_repo_by_name_or_id',
+  'repo_pull_request', 'repo_get_pull_request_by_id', 'repo_list_pull_request_policy_evaluations',
+  'repo_list_pull_request_iterations', 'repo_list_pull_request_iteration_changes',
+  'repo_file', 'repo_get_file_content', 'repo_list_directory',
+  'pipelines_build', 'pipelines_list_builds', 'pipelines_get_build_status',
+  'pipelines_run', 'pipelines_get_run',
+]);
 const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|[-_.:/])/i;
 
 export function isGitHubMcpTool(name) {
   return GITHUB_TOOL_PREFIX_RE.test(name);
+}
+
+export function isAdoMcpTool(name) {
+  return ADO_MCP_PREFIX_RE.test(name);
 }
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
@@ -90,6 +103,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { s
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
+  if (isAdoMcpTool(name)) return ADO_MCP_READ_TOOLS.has(name.replace(ADO_MCP_PREFIX_RE, ''));
   return isGitHubMcpTool(name) && GITHUB_MCP_READ_TOOL_SET.has(name.replace(GITHUB_TOOL_PREFIX_RE, ''));
 }
 
@@ -127,6 +141,9 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
       return isToolAllowedUnderLocalEditPolicy(isGitHubMcpTool(name) ? name : `${serverName}-${name}`, 'readonly');
     }
     const qualifiedName = serverName && serverName !== name ? `${serverName}-${name}` : name;
+    if (serverName === 'ado' || serverName === 'azure-devops' || isAdoMcpTool(name)) {
+      return isToolAllowedUnderLocalEditPolicy(isAdoMcpTool(name) ? name : qualifiedName, 'readonly');
+    }
     if (isGitHubMcpTool(qualifiedName) || isGitHubMcpTool(name) || name.startsWith('actions_')) {
       return isToolAllowedUnderLocalEditPolicy(qualifiedName, 'readonly');
     }

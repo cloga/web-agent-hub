@@ -3089,6 +3089,12 @@ async function recordExplicitL3Approval({
   };
 
   const mutated = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+    if (latest.mergeState?.provider === 'ado' && latest.mergeState.status === 'awaiting_l3_approval') {
+      return { abort: true, result: {
+        ok: false, status: 409, code: 'ADO_DECISION_INBOX_REQUIRED',
+        error: 'Approve the exact reviewed Azure DevOps PR head through the Decision Inbox.',
+      } };
+    }
     const state = ensureBlockedAsWorkState(latest, lineage.root, room);
     const nextState = {
       ...state,

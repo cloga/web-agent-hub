@@ -3,6 +3,7 @@
 const { normalizeRepo } = require('./githubAuth');
 const { parseLiveE2e } = require('./liveE2e');
 const { deliveryAppends } = require('./workOrders');
+const { parseAdoPrUrl, workOrderGitProvider } = require('./workOrderGitProvider');
 
 const PR_URL = /^https:\/\/github\.com\/([a-z\d][a-z\d-]*\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#]\S*)?$/i;
 const WORK_ORDER_BLOCKED_RE = /\[WORK_ORDER_BLOCKED\]/i;
@@ -220,31 +221,49 @@ function textEvidence(sources, state) {
   return evidence;
 }
 
-function normalizeEvidence(value, boundRepo, contract) {
+function normalizeAdoPr(value, boundRepo) {
+  const url = parseAdoPrUrl(value?.prUrl);
+  const headSha = sha(value?.headSha);
+  if (!url || !headSha || !boundRepo || url.repo !== boundRepo || value.prNumber !== url.prNumber
+    || (hasValue(value.repo) && normalized(value.repo) !== boundRepo)
+    || (hasValue(value.provider) && value.provider !== 'ado')) return null;
+  return { ...url, headSha };
+}
+
+function normalizeEvidence(value, target, contract) {
+  const { provider, repo: boundRepo } = target;
   const outcomes = {
     ...(text(value?.ciStatus) ? { ciStatus: normalized(value.ciStatus) } : {}),
     ...(typeof value?.tests?.passed === 'boolean' ? { tests: { passed: value.tests.passed } } : {}),
   };
   if (contract) {
-    const operation = normalizeOperation(value, contract, boundRepo);
+    const operation = provider === 'github' && normalizeOperation(value, contract, boundRepo);
     return operation && { ...operation, ...outcomes, requiredChecks: [], checkRuns: [] };
   }
   if (!hasDeliveryState(value, 'pr_ready') || (hasValue(value.state) && value.state !== 'pr_ready')
     || (hasValue(value.status) && value.status !== 'pr_ready')) return null;
   const { prNumber } = value;
   const headSha = sha(value.headSha);
-  const url = PR_URL.exec(text(value.prUrl));
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !url || Number(url[2]) !== prNumber) return null;
-  const repo = url[1].toLowerCase();
-  if (['.', '..'].includes(repo.split('/')[1])
-    || (hasValue(value.repo) && normalized(value.repo) !== repo) || (boundRepo && boundRepo !== repo)) return null;
+  let binding;
+  if (provider === 'ado') {
+    binding = normalizeAdoPr(value, boundRepo);
+    if (!binding) return null;
+  } else {
+    const url = PR_URL.exec(text(value.prUrl));
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !url || Number(url[2]) !== prNumber) return null;
+    const repo = url[1].toLowerCase();
+    if (['.', '..'].includes(repo.split('/')[1])
+      || (hasValue(value.provider) && value.provider !== 'github')
+      || (hasValue(value.repo) && normalized(value.repo) !== repo) || (boundRepo && boundRepo !== repo)) return null;
+    binding = { repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha };
+  }
 
   const runs = Array.isArray(value.checkRuns) ? value.checkRuns : Array.isArray(value.checks) ? value.checks : [];
   const riskTier = text(value.riskTier).toUpperCase();
   const declaration = parseLiveE2e(value);
   if (declaration === null) return null;
   return {
-    state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${url[1]}/pull/${prNumber}`, headSha,
+    state: 'pr_ready', ...binding,
     ...(declaration ? { live_e2e: declaration } : {}),
     ...(['L1', 'L2', 'L3'].includes(riskTier) ? { riskTier } : {}),
     ...(value.requiresHumanApproval === true || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
@@ -266,7 +285,8 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
     || hasValue(receipt.error) || hasValue(receipt.executionError)
     || hasValue(receipt.backgroundWait) || receipt.workOrderWait === true
     || phases.some((phase) => hasValue(phase) && phase !== 'has_result')) return null;
-  const boundRepo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
+  const target = workOrderGitProvider(order);
+  if (target.provider === 'github') target.repo = normalized(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo);
   const binding = receipt.deliveryBinding;
   const sources = [receipt.result, receipt.content].filter((source) => typeof source === 'string');
   if (sources.some((source) => WORK_ORDER_BLOCKED_RE.test(source))) return null;
@@ -279,14 +299,17 @@ function extractWorkOrderDeliveryEvidence(receipt, order, { sessionId, turnId })
   // An opted-in receipt must never disappear into the legacy text-only
   // fallback. The failure marker contains no usable PR or acceptance evidence.
   const invalid = raw.some(value => isObject(value) && Object.hasOwn(value, 'live_e2e'))
-    ? { deliveryEvidenceError: 'invalid_live_e2e' } : null;
-  if (!fromText || (legacyCompletion && (!boundRepo || !fromText.length))) return invalid;
-  return combineEvidence(raw.map(value => normalizeEvidence(value, boundRepo, contract)), binding) || invalid;
+    ? { deliveryEvidenceError: 'invalid_live_e2e' }
+    : target.provider === 'ado' && (raw.length || !fromText) ? { deliveryEvidenceError: 'invalid_ado_pr_ready' } : null;
+  if (!fromText || (legacyCompletion && (!target.repo || !fromText.length))) return invalid;
+  return combineEvidence(raw.map(value => normalizeEvidence(value, target, contract)), binding) || invalid;
 }
 
 function combineEvidence(candidates, binding) {
   const [first] = candidates;
   if (!first || (hasValue(binding?.repo) && normalized(binding.repo) !== first.repo)
+    || (first.provider === 'ado' && hasValue(binding?.prUrl)
+      && !normalizeAdoPr({ ...first, prUrl: binding.prUrl }, first.repo))
     || (hasValue(binding?.prNumber) && binding.prNumber !== first.prNumber)
     || (hasValue(binding?.headSha) && sha(binding.headSha) !== first.headSha)
     || candidates.some((next) => !next || next.repo !== first.repo || next.state !== first.state
@@ -329,6 +352,7 @@ function combineEvidence(candidates, binding) {
 
 module.exports = {
   boundWorkOrderPr,
+  normalizeAdoPr,
   extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt, WORK_ORDER_BLOCKED_RE,
   dispatchDeliveryContract, boundOperationCandidate, sameOperationBinding,
 };

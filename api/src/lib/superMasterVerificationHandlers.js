@@ -49,6 +49,7 @@ const {
   isDeterministicDeliveryOrder,
   runStage1DeterministicPrecheck,
   verifiedPremergePr,
+  bindAdoVerification,
   delegatedReviewBase,
   evaluatePremergeFindings,
   checkLiveReviewBase,
@@ -67,6 +68,7 @@ const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence, isReadOnlyWorkOrder } = require('./workOrders');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
+const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
   hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
@@ -627,7 +629,8 @@ function createSuperMasterVerificationHandlers({
       }
       return { workOrder: updated };
     }
-    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic) {
+    const adoPremerge = isUnifiedPremergeOrder(workOrder) && workOrderGitProvider(workOrder).provider === 'ado';
+    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic || adoPremerge) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       if (baseRetry) {
         const ownerRoom = await store.getSession(roomId);
@@ -1162,6 +1165,7 @@ function createSuperMasterVerificationHandlers({
     const needsBaseConfirmation = (order) => {
       const precheck = order.verificationPrecheck;
       return actor.verifierSession && rawVerdict === 'verified' && !delegatedReviewBase(order)
+        && workOrderGitProvider(order).provider !== 'ado'
         && (precheck?.reviewBaseDelegated || (precheck?.reviewBase !== undefined && precheck.reviewBase !== false));
     };
     const liveBase = needsBaseConfirmation(existing) && !staleIsolatedRun(existing)
@@ -1293,7 +1297,16 @@ function createSuperMasterVerificationHandlers({
         return { abort: true, result: { strictGate: { allowed: false, ...staleSerialTrigger } } };
       }
       const reviewedSha = normalizeFullSha(verdictOrder.headSha || verdictOrder.verificationPrecheck?.headSha || '');
-      const prReady = unifiedOrder ? verifiedPremergePr(latest) : null;
+      const ado = workOrderGitProvider(latest).provider === 'ado';
+      const adoPrecheck = ado && unifiedOrder && rawVerdict === 'verified' && actor.verifierSession
+        ? bindAdoVerification(latest, body.adoReview) : null;
+      if (ado && rawVerdict === 'verified' && !isReadOnlyWorkOrder(latest, latest.configSnapshot?.executionMode) && !adoPrecheck) {
+        return { abort: true, result: { strictGate: {
+          allowed: false, status: 409, code: 'ADO_PREMERGE_UNVERIFIED',
+          error: 'The current delivery requires an isolated Critic receipt matching the Azure DevOps PR, exact head, diff and required checks.',
+        } } };
+      }
+      const prReady = unifiedOrder ? (ado ? adoPrecheck?.prReady : verifiedPremergePr(latest)) : null;
       if (unifiedOrder && rawVerdict === 'verified' && !prReady) {
         return { abort: true, result: { strictGate: {
           allowed: false, status: 409, code: 'GITHUB_PREMERGE_UNVERIFIED',
@@ -1492,7 +1505,8 @@ function createSuperMasterVerificationHandlers({
       }
       const unifiedMergeState = unifiedOrder && rawVerdict === 'verified' && prReady && reviewedSha
         ? {
-          status: unifiedNeedsL3Approval ? 'awaiting_l3_approval' : 'merge_eligible',
+          status: unifiedNeedsL3Approval ? 'awaiting_l3_approval' : ado ? 'awaiting_ado_completion' : 'merge_eligible',
+          ...(ado ? { provider: 'ado' } : {}),
           repo: prReady.repo || '',
           prNumber: prReady.prNumber || 0,
           prUrl: prReady.prUrl || '',
@@ -1562,9 +1576,9 @@ function createSuperMasterVerificationHandlers({
       const finalPivot = rootPivot;
       const finalVerdict = effectiveVerdict;
       const finalBreaker = escalatedByCircuitBreaker;
-      const mergedPrecheck = finalVerdict === 'verified' && (githubMergeReceipt || liveBase?.reusedReviewBase)
+      const mergedPrecheck = adoPrecheck || (finalVerdict === 'verified' && (githubMergeReceipt || liveBase?.reusedReviewBase)
         ? { ...latest.verificationPrecheck, ...(githubMergeReceipt ? { githubMergeReceipt } : {}),
-          ...(liveBase?.reusedReviewBase ? { reviewBase: liveBase.reusedReviewBase } : {}) } : null;
+          ...(liveBase?.reusedReviewBase ? { reviewBase: liveBase.reusedReviewBase } : {}) } : null);
       return {
         patch: {
           verificationStatus: finalVerdict,

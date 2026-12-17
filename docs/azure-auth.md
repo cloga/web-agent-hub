@@ -38,8 +38,31 @@ remote with a non-interactive Git dry run. This checks access to the push endpoi
 without updating refs or proving branch-specific permissions or policies. Azure
 CLI profile bindings do not supply Git credentials: configure a non-interactive
 Git credential helper for HTTPS or a trusted host key and usable SSH key for SSH.
-Hub's automated PR creation and verification remain GitHub-only, so ADO workspaces
-report Git push readiness independently and never report automated PR readiness.
+ADO workspaces report Git push readiness independently. Automated PR creation
+and deterministic merge commands remain GitHub-only.
+
+## Azure DevOps PR review
+
+For a Super Master implementation bound to an ADO repository, submit a structured
+`pr_ready` receipt with its browser PR URL (`dev.azure.com` or `*.visualstudio.com`),
+PR number, 40-character source SHA, risk tier and check evidence. The Hub rejects
+cross-repository or conflicting receipts; prose is not proof.
+
+The Hub routes an isolated read-only Critic to an updated DSH or Copilot host
+advertising a connected, authenticated `ado` or `azure-devops` MCP. That MCP must
+be able to read the full PR diff (iteration changes and exact commit file contents),
+policy evaluations and Pipeline builds. The Critic checks the exact source SHA
+(or its current server-generated PR validation merge commit), all required checks,
+and each acceptance criterion. Missing tools, incomplete diffs and inconclusive
+policies/checks cannot pass. An installed `az` CLI alone is not a verifier capability:
+these turns do not open a shell or invoke unrestricted CLI commands.
+
+ADO pre-merge passes require an Owner Decision Inbox approval bound to the reviewed
+SHA by default. `WAH_ADO_PR_NO_APPROVAL_REPOS` may list exact comma-separated canonical
+ADO repo keys to waive that provider default; an explicit L3 or another human
+boundary still requires approval. Review and approval do not complete the PR.
+An authorized human completes it in ADO after confirming the approved head and
+current branch policies; the Hub neither bypasses policy nor reports a merge receipt.
 
 ## Remote operations
 
