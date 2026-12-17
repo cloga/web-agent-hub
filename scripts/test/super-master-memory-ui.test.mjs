@@ -13,7 +13,7 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
     const cases = [360, 390, 1280].flatMap((width) =>
       ['tech', 'business', 'playful'].map((theme) => ({ width, theme })));
     await Promise.all(cases.map(({ width, theme }) => t.test(`${width}px/${theme}`, async () => {
-      const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, locale: 'zh-CN', serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
         const runtimeErrors = [];
