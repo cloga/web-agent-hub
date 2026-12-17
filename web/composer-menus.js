@@ -11,12 +11,13 @@
     if (restoreFocus) button.focus();
   }
 
-  function bindComposerMenu(button, menu) {
+  function bindComposerMenu(button, menu, onOpen) {
     const items = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((item) => item.getClientRects().length);
     const open = (last = false) => {
       if (button.getAttribute('aria-disabled') === 'true') return;
       menu.classList.remove('hidden');
       button.setAttribute('aria-expanded', 'true');
+      onOpen?.();
       const visible = items();
       visible.at(last ? -1 : 0)?.focus();
     };
@@ -54,28 +55,20 @@
     });
   }
 
-  function createCopilotQuotaPicker({ picker, button, panel }) {
-    const arc = button.querySelector('.copilot-quota-arc');
+  function createCopilotQuotaSection({ group, menu, button }) {
+    const arc = group.querySelector('.copilot-quota-arc');
+    const details = group.querySelector('.copilot-quota-details');
     const usageBySession = new Map();
-    let active = null;
-    button.addEventListener('click', () => {
-      const open = !panel.classList.toggle('hidden');
-      button.setAttribute('aria-expanded', String(open));
-      if (open) render(active);
-    });
-    document.addEventListener('click', (event) => {
-      if (!picker.contains(event.target)) closeComposerMenu(button, panel);
-    });
 
-    function render(context) {
-      picker.classList.toggle('hidden', !context);
-      if (active?.key !== context?.key) {
-        closeComposerMenu(button, panel);
-        panel.replaceChildren();
+    function renderGroup(context, menuOpen) {
+      group.classList.toggle('hidden', !context);
+      details.replaceChildren();
+      if (!context) {
+        delete group.dataset.quotaState;
+        arc.setAttribute('stroke-dasharray', '0 100');
+        return null;
       }
-      active = context;
-      if (!active) return;
-      const { host, key } = active;
+      const { host, key } = context;
       const quota = host?.copilotQuota;
       const snapshots = quota?.quotaSnapshots || {};
       const buckets = Object.keys(labels);
@@ -89,24 +82,21 @@
       const status = !host?.online ? 'offline' : !Number.isFinite(updatedAt) ? 'unknown'
         : Date.now() - updatedAt > 10 * 60_000 ? 'stale' : primary?.isUnlimitedEntitlement ? 'unlimited'
           : used === null ? 'unknown' : used >= 95 ? 'critical' : used >= 80 ? 'warning' : 'normal';
-      const usedLabel = used === null ? '' : `已用 ${number.format(used)}%`;
-      const label = notices[status] || (status === 'unlimited' ? '不限量' : status === 'critical' ? `即将用尽 · ${usedLabel}`
-        : status === 'warning' ? `接近限额 · ${usedLabel}` : usedLabel);
-      button.dataset.quotaState = status;
-      button.title = `Copilot 配额：${label}`;
-      button.setAttribute('aria-label', button.title);
+      const alert = status === 'warning' || status === 'critical' ? {
+        status,
+        label: `Copilot 配额：${status === 'critical' ? '即将用尽' : '接近限额'} · 已用 ${number.format(used)}%`,
+      } : null;
+      group.dataset.quotaState = status;
       const progress = notices[status] ? 0 : status === 'unlimited' ? 100 : used;
       arc.setAttribute('stroke-dasharray', `${progress} 100`);
-      if (panel.classList.contains('hidden')) return;
+      if (!menuOpen) return alert;
 
-      panel.replaceChildren();
       const addLine = (text, className = '') => {
         const line = document.createElement('div');
         if (className) line.className = className;
         line.textContent = text;
-        panel.appendChild(line);
+        details.appendChild(line);
       };
-      addLine('Copilot 配额 · 宿主默认账号', 'copilot-quota-heading');
       if (notices[status]) addLine(notices[status], 'copilot-quota-note');
       for (const [bucket, name] of Object.entries(labels)) {
         const entry = snapshots[bucket];
@@ -131,6 +121,16 @@
         addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
       }
       if (Number.isFinite(updatedAt)) addLine(`更新于 ${new Date(updatedAt).toLocaleString()}`, 'copilot-quota-note');
+      return alert;
+    }
+
+    function render(context, modeLabel) {
+      const alert = renderGroup(context, !menu.classList.contains('hidden'));
+      if (alert) button.dataset.quotaState = alert.status;
+      else delete button.dataset.quotaState;
+      const label = `更多 · ${modeLabel}${alert ? ` · ${alert.label}` : ''}`;
+      button.title = label;
+      button.setAttribute('aria-label', label);
     }
 
     function remember(key, raw, at) {
@@ -150,5 +150,5 @@
     return { render, remember };
   }
 
-  window.HubComposerMenus = { bindComposerMenu, closeComposerMenu, createCopilotQuotaPicker };
+  window.HubComposerMenus = { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection };
 })();
