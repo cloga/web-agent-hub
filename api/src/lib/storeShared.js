@@ -1132,8 +1132,8 @@ function dispatchAddress(roomId, dispatchKey, leaseId) {
 }
 
 function currentExecutor(record, orderId, lease) {
-  return record?.workOrderId === orderId && record.leaseId === lease.leaseId && !record.committed
-    && Date.now() <= lease.expiresAt;
+  return record?.workOrderId === orderId && record.leaseId === lease.leaseId
+    && (lease.release ? record.committed === true : !record.committed && Date.now() <= lease.expiresAt);
 }
 
 function sweepMemoryPage(records, idField, afterId, limit) {

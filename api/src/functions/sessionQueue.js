@@ -4,7 +4,10 @@ const { isStalledTurnActivity, reportedTurnState } = require('../lib/turnLivenes
 
 const { isDeepStrictEqual } = require('node:util');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
-const { bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend, persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const {
+  appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
+  isFencedAppendPending, matchesAppendRegistration, persistExecutionReceipt,
+} = require('../lib/workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt } = require('../lib/workOrderDeliveryEvidence');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 const { scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
@@ -14,7 +17,8 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
-const { getStore } = require('../lib/store');
+const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
+const { getStore, pendingTurnDigest } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const {
@@ -185,7 +189,7 @@ async function isReadonlyWatchSession(store, session) {
     (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
 }
 
-async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false) {
+async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false, appendCandidate = null) {
   if (await isReadonlyWatchSession(store, session)) return null;
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
     leadContinuationAuthorized, isLeadTriageHandbackMessage, isIncompleteForHandback,
@@ -227,7 +231,10 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   // require the envelope to match an actual append in the referenced ledger.
   const appendOrder = workOrder || (appendId && targetHostId && envelope.payload.workOrderRoomId
     && envelope.payload.workOrderId && await store.getWorkOrder(envelope.payload.workOrderRoomId, envelope.payload.workOrderId));
-  const append = appendOrder && findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId);
+  // Only the pre-commit ACL probe supplies a candidate; delivery must resolve a persisted append.
+  const append = appendOrder && (findBoundAppend(appendOrder, targetHostId, session.sessionId, envelope?.turnId)
+    || (appendCandidate && appendCandidate.turnId === envelope?.turnId && appendCandidate.targetHostId === targetHostId
+      && appendCandidate.execSessionId === session.sessionId ? appendCandidate : null));
   if (append || appendId) {
     if (!isActiveAppend(append) || (appendId && append.appendId !== appendId)
       || ((append.requestedBy?.memberId || append.orphanRecoveryAttempts)
@@ -439,10 +446,11 @@ async function pendingWakeRegistration(store, session, record) {
   return registration;
 }
 
-async function filterQueuePendingTurns(store, records) {
+async function filterQueuePendingTurns(store, records, { forHostPoll = false } = {}) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
   const allowed = [];
   for (const record of records) {
+    const fencedAppend = isFencedAppendPending(record);
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
     const retired = checkpointRetirement(session, record);
     if (retired) {
@@ -458,10 +466,11 @@ async function filterQueuePendingTurns(store, records) {
     }
     let bound = await bindWorkOrderTurn(store, session, record.hostId, record.envelope);
     if (!bound || (bound.order && record.turnId !== bound.envelope.turnId)) {
-      await store.ackPendingTurn(record.hostId, record.turnId);
+      if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId);
       console.warn('[session.queue] Pending turn excluded by invalid or inactive work-order binding.', record.sessionId, record.turnId);
       continue;
     }
+    if (fencedAppend && (!bound.append || appendDispatchLeaseSeq(bound.append) !== record.dispatchLeaseSeq)) continue;
     if (session && record.turnId?.startsWith('t_triage_handback_')) {
       const source = await store.getMessage(session.sessionId, record.envelope?.payload?.sourceMessageId);
       if (isLeadTriageHandbackMessage(source)) {
@@ -475,7 +484,7 @@ async function filterQueuePendingTurns(store, records) {
     if (bound.node && (bound.node.backgroundWait || await getMainReceipt(store, record.sessionId, record.turnId))) continue;
     const ref = session?.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
     const active = session?.queueActiveTurns?.[record.turnId]?.hostId === record.hostId;
-    const managed = record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
+    const managed = fencedAppend || record.envelope?.payload?.queueManaged || ref || active || isBackgroundWake(record.turnId);
     if (managed) {
       const { result: authorized } = await store.mutateSession(record.sessionId, async (current) => {
         const currentRef = current.queueOutbox?.find((item) => item.turnId === record.turnId && item.hostId === record.hostId);
@@ -502,12 +511,27 @@ async function filterQueuePendingTurns(store, records) {
         if (!permitted) return { abort: true };
         const queueActiveTurns = current.queueActiveTurns || {};
         if (restored && !currentActive) queueActiveTurns[record.turnId] = restored;
+        if (fencedAppend) {
+          const activeTurn = queueActiveTurns[record.turnId];
+          const pending = await store.getPendingTurn(record.hostId, record.turnId);
+          if (!matchesAppendRegistration(activeTurn, record.hostId, record.dispatchLeaseSeq) || !pending
+            || pendingTurnDigest(pending) !== pendingTurnDigest(record)) return { abort: true, result: 'stale' };
+          const rebound = await bindWorkOrderTurn(store, current, record.hostId, record.envelope);
+          if (!rebound?.append || appendDispatchLeaseSeq(rebound.append) !== record.dispatchLeaseSeq
+            || await findStoredAppendReceipt(store, rebound.order, rebound.append)) return { abort: true, result: 'stale' };
+          if (!forHostPoll) return { abort: true, result: { envelope: rebound.envelope } };
+          const envelope = await authorizeStoredHostEnvelope(store, rebound.envelope, record.hostId);
+          // Poll exposure and unsent withdrawal compete for the same session CAS.
+          queueActiveTurns[record.turnId] = { ...activeTurn, deliveredAt: activeTurn.deliveredAt || new Date().toISOString() };
+          return { patch: { queueActiveTurns }, result: { envelope } };
+        }
         return { patch: { queueActiveTurns }, result: true };
       });
       if (authorized === 'stale') continue;
       if (!authorized) {
+        if (fencedAppend && bound.append?.dispatchStatus === 'pending') continue;
         if (isInternalHandbackTurn(record.turnId)) {
-          await store.ackPendingTurn(record.hostId, record.turnId);
+          if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId);
           if (!await store.getPendingTurn(record.hostId, record.turnId)) {
             await settleSilentHandbackTurn(store, record.sessionId, record.hostId, record.turnId);
           }
@@ -517,6 +541,10 @@ async function filterQueuePendingTurns(store, records) {
         await serviceFor(store).denyPending(record.sessionId, record.hostId, record.turnId,
           ref?.memberId || record.envelope?.payload?.member?.memberId);
         console.warn('[session.queue] Pending delivery excluded by current authorization.', record.sessionId, record.turnId);
+        continue;
+      }
+      if (fencedAppend) {
+        allowed.push({ ...record, envelope: authorized.envelope });
         continue;
       }
       if (bound.order) {

@@ -301,7 +301,7 @@ class MemoryStore {
       if (current) {
         const cmp = pendingLeaseCompare(current, fence);
         if (current.ackedAt && !canReclaimUnsentTurn(current, fence)) {
-          return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+          return reportAcknowledged && cmp === 0 && !current.retiredUnsent ? { acknowledged: true } : null;
         }
         if (cmp > 0) return null;
         if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);
@@ -570,7 +570,7 @@ class MemoryStore {
     const id = JSON.stringify([roomId, lease.key]);
     const record = this.workOrderDispatches.get(id);
     if (!currentExecutor(record, orderId, lease)) return false;
-    this.workOrderDispatches.set(id, { ...record, committed: !lease.temporary });
+    this.workOrderDispatches.set(id, { ...record, committed: !lease.temporary && !lease.release });
     return true;
   }
 
@@ -952,7 +952,8 @@ class MemoryStore {
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
-      if (executor && !this._commitExecutor(rid, wid, executor)) {
+      const claim = outcome.releaseExecutor ? { ...outcome.releaseExecutor, release: true } : executor;
+      if (claim && !this._commitExecutor(rid, wid, claim)) {
         return { workOrder: structuredClone(existing), result: { staleExecutor: true } };
       }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
