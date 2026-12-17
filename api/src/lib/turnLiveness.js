@@ -1,9 +1,46 @@
 'use strict';
 
-const { isHostOnline } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, isHostOnline } = require('./hostCapacity');
 
 // Backstop for hosts that still report a turn after their local watchdog stopped responding.
 const STALE_TURN_ACTIVITY_MS = 90 * 60_000;
+const ORPHAN_RUNNING_MIN_AGE_MS = 180_000;
+const ORPHAN_RUNNING_REASON = 'orphan_running_turn_lost';
+const ORPHAN_RUNNING_SAMPLES = 3;
+const MAX_INVENTORY_TURNS = 64;
+
+function nextTurnInventory(host, previous, now) {
+  const ids = host.activeTurnIds;
+  if (!Number.isFinite(Date.parse(host.startedAt)) || !Array.isArray(ids) || ids.length > MAX_INVENTORY_TURNS
+    || host.draining || (host.busy === true && !ids.length)) return null;
+  const prior = previous.startedAt === host.startedAt && Array.isArray(previous.turnInventory)
+    ? previous.turnInventory : [];
+  const last = prior.at(-1);
+  if (last?.at >= now) return null;
+  return [
+    ...(last && now - last.at < HOST_ONLINE_TTL_MS ? prior.slice(1 - ORPHAN_RUNNING_SAMPLES) : []),
+    { at: now, ids },
+  ];
+}
+
+function isWorkOrderTurnOrphaned(host, node, now) {
+  const startedAt = Date.parse(node?.startedAt);
+  const latestActivity = Math.max(startedAt, Date.parse(node?.lastActivityAt || '') || 0);
+  const inventory = host?.turnInventory;
+  if (!Array.isArray(inventory) || inventory.length !== ORPHAN_RUNNING_SAMPLES) return false;
+  const newest = inventory.at(-1).at;
+  return Boolean(node?.turnId && !node.backgroundWait && !node.completedAt && !node.resultPreview
+    && node.status === 'running' && isHostOnline(host, now) && !host.draining
+    && newest === Date.parse(host.lastSeenAt)
+    && now >= newest && newest - latestActivity >= ORPHAN_RUNNING_MIN_AGE_MS
+    && inventory.every(({ at, ids }) => at > latestActivity && !ids.includes(node.turnId)));
+}
+
+function hasRecentWorkOrderTurnActivity(messages, turnId, now, limit) {
+  const cutoff = now - ORPHAN_RUNNING_MIN_AGE_MS;
+  return (messages.length >= limit && Date.parse(messages[0]?.createdAt) > cutoff)
+    || messages.some((message) => message.turnId === turnId && message.role !== 'user' && Date.parse(message.createdAt) > cutoff);
+}
 
 function normalizeTurnActivity(input, activeTurnIds, now) {
   if (!Array.isArray(input) || !activeTurnIds) return null;
@@ -29,4 +66,7 @@ function reportedTurnState(host, turnId, now) {
   return isStalledTurnActivity(sample, now) ? 'stalled' : 'active';
 }
 
-module.exports = { normalizeTurnActivity, isStalledTurnActivity, reportedTurnState };
+module.exports = {
+  normalizeTurnActivity, isStalledTurnActivity, reportedTurnState, nextTurnInventory, isWorkOrderTurnOrphaned,
+  hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+};

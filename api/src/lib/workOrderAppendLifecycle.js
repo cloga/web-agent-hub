@@ -303,6 +303,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 }
 
 module.exports = {
+  findBoundMainNode,
   appendDispatchLeaseSeq, appendTarget, findBoundAppend, findStoredAppendReceipt,
   isActiveAppend, isFencedAppendPending, matchesAppendRegistration,
   bindWorkOrderTurn, executionReceiptId, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt,

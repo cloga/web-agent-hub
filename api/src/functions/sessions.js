@@ -68,6 +68,7 @@ const {
 const { sanitizeToolEvents } = require('../lib/toolTelemetry');
 const { VERIFIER_ROLE, reconcileVerificationRun } = require('../lib/superMasterVerifier');
 const { isFollowupWakeMessage, reconcileFollowupTurnCompleted } = require('../lib/workOrderFollowup');
+const { isDependencyStallWakeMessage } = require('../lib/workOrderDependencyWake');
 const {
   MAX_ALL_FANOUT,
   advanceParticipantReadCursor,
@@ -1214,13 +1215,15 @@ async function handleAppendMessage(request, {
       }
       const activeTurn = latest.superMasterActiveTurns?.[body.turnId];
       const sourceMessageId = activeTurn?.sourceMessageId;
-      const { belongsToSuperMasterSteer, isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext, FRESH_PAGE_CONTEXT_NOTICE,
-        NATIVE_CONTEXT_RECOVERY_NOTICE } = require('../lib/sessionQueue');
+      const { belongsToSuperMasterSteer, isNativeReplaySource, nativeWakeRegistration, needsFreshPageContext,
+        nativeRecoveryReceiptPatch } = require('../lib/sessionQueue');
       const needsPageProof = needsFreshPageContext(latest, entry, latest.queueActiveTurns?.[body.turnId]);
       const source = (nativeContextRejection || needsPageProof || isBackgroundWake(body.turnId)) && !completed && sourceMessageId
         ? await store.getMessage(sessionId, sourceMessageId) : null;
       const visibleRecoverySource = isNativeReplaySource(source);
       const hiddenFollowup = source?.hidden === true && isFollowupWakeMessage(source);
+      const followupWakeTurnId = queuedTurn?.followupWakeTurnId || nativeWakeRegistration(latest, body.turnId)?.followupWakeTurnId;
+      const dependencyWake = isDependencyStallWakeMessage(source, followupWakeTurnId || body.turnId);
       const watchWake = isWatchBatchWake(source);
       const quietPolicy = source?.superMasterVerificationMeta?.quietPolicy;
       const watchMember = watchWake && loadMembers().find((member) => member.memberId === latest.memberId);
@@ -1232,9 +1235,9 @@ async function handleAppendMessage(request, {
           || ['failed', 'timed_out', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)
           || !await isCurrentWatchBatchWake(store, source, sessionId, body.turnId, {
             authorize: (order) => canWatchOrder(store, latest, watchMember, order, watchNodes),
-          })));
+          }))) || (dependencyWake && ['failed', 'timed_out', 'cancelled', 'stopped', 'interrupted'].includes(entry.status));
       const hiddenTriageHandback = isLeadTriageHandbackMessage(source);
-      const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup);
+      const canReplayNativeSource = nativeContextRejection && (visibleRecoverySource || hiddenFollowup || dependencyWake);
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
         if (replay) {
@@ -1252,8 +1255,6 @@ async function handleAppendMessage(request, {
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;
-      const followupWakeTurnId = queuedTurn?.followupWakeTurnId || nativeWakeRegistration(latest, body.turnId)?.followupWakeTurnId;
-      const requireFreshPage = visibleRecoverySource && needsPageProof;
       const boundSteers = steeredTurnIds.filter((id) => belongsToSuperMasterSteer(latest, hostAuth.hostId, id, body.turnId));
       const entryToSave = {
         ...entry,
@@ -1261,18 +1262,10 @@ async function handleAppendMessage(request, {
         ...(hiddenReceipt ? { hidden: true } : {}),
         ...(boundSteers.length ? { steeredTurnIds: boundSteers } : {}),
         ...(orphanRecovery ? { createdAt: body.createdAt } : {}),
-        ...(requireFreshPage ? {
-          content: FRESH_PAGE_CONTEXT_NOTICE,
-          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
-        } : (hiddenFollowup && nativeContextRejection ? {
-          hidden: true,
-          content: '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。',
-          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
-        } : (hiddenTriageHandback && nativeContextRejection ? {
-          hidden: true,
-          content: '后台分诊接管未能恢复上下文，本轮未执行。系统将按重试策略重新接管。',
-          recoveryMeta: { interruptedTurnId: body.turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true },
-        } : (canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {})))),
+        ...nativeRecoveryReceiptPatch(body.turnId, sourceMessageId, failurePhase, {
+          requireFreshPage: visibleRecoverySource && needsPageProof, nativeContextRejection,
+          dependencyWake, hiddenFollowup, hiddenTriageHandback, canReplayNativeSource,
+        }),
         ...(reasoningMeta ? { reasoningMeta } : {}),
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
@@ -1359,7 +1352,8 @@ async function handleAppendMessage(request, {
             EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId, turnId: body.turnId },
           ) });
         }
-      } else if (ref?.roomId && ref.workOrderId && !isLeadTriageHandbackMessage(sourceMessage)) {
+      } else if (ref?.roomId && ref.workOrderId
+        && !isLeadTriageHandbackMessage(sourceMessage) && !isDependencyStallWakeMessage(sourceMessage)) {
         if (isFollowupWakeMessage(sourceMessage)) {
           const order = await reconcileFollowupTurnCompleted(
             store, ref, sessionId, persisted.followupWakeTurnId || body.turnId, message, { retireActiveTurn: false },

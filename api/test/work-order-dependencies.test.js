@@ -94,6 +94,77 @@ async function createDependencyFixture(t) {
   return { store, smSession, sent };
 }
 
+test('queued and immediate continuations inherit the durable hook unless replaced or cancelled', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const sessionId = smSession.sessionId;
+  const repo = 'example/project';
+  const parentHook = { status: 'registered', followupId: 'fu_parent', ownerMemberId: 'owner',
+    ownerSuperMasterSessionId: sessionId, precondition: { kind: 'pr_merged', repo, prNumber: 17 },
+    nextGoal: 'Confirm rollout after the merge', dedupeKey: 'parent', wakeOnTerminal: true };
+  for (const [suffix, options, status] of [
+    ['queued', { dependsOn: ['gate'] }, 'registered'],
+    ['immediate', {}, 'registered'],
+    ['explicit', { followup: { precondition: 'terminal', nextGoal: 'Use a new goal' } }, 'registered'],
+    ['cancelled', {}, 'cancelled'],
+    ['disposed', {}, 'disposed'],
+    ['foreign_hook', {}, 'registered'],
+  ]) {
+    const workOrderId = `parent_${suffix}`;
+    const base = { createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' } };
+    await store.createWorkOrder(sessionId, { ...base, workOrderId, status: 'failed', targetHostIds: ['worker-a'],
+      nodes: { 'worker-a': { status: 'failed' } }, followupHook: { ...parentHook, status,
+        ...(suffix === 'foreign_hook' ? { ownerMemberId: 'another-member' } : {}) } });
+    if (suffix === 'queued') await store.createWorkOrder(sessionId, { ...base, workOrderId: 'gate', status: 'running' });
+    const response = await sessions.handleCreateWorkOrder(makeReq({
+      params: { sessionId }, headers: { cookie: ownerCookie() },
+      body: { projectRepo: repo, targetHostId: 'worker-a', title: suffix, prompt: `Continue ${suffix}`,
+        acceptanceCriteria: ['Verify completion'], executionMode: 'hitl', continuationOf: { roomId: sessionId, workOrderId }, ...options },
+    }));
+    assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+    const hook = (await store.getWorkOrder(sessionId, response.jsonBody.workOrder.workOrderId)).followupHook;
+    if (['cancelled', 'disposed', 'foreign_hook'].includes(suffix)) {
+      assert.equal(hook, undefined);
+    } else if (suffix === 'explicit') {
+      assert.equal(hook.nextGoal, 'Use a new goal');
+    } else {
+      for (const key of ['ownerSuperMasterSessionId', 'precondition', 'nextGoal', 'wakeOnTerminal']) {
+        assert.deepEqual(hook?.[key], parentHook[key], `${suffix}: ${key}`);
+      }
+      assert.notEqual(hook.dedupeKey, parentHook.dedupeKey);
+    }
+  }
+});
+
+test('a shared Group continuation cannot inherit another member’s private follow-up', async (t) => {
+  const { store } = await createDependencyFixture(t);
+  const previousMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    ...JSON.parse(previousMembers), { memberId: 'guest', role: 'family', allowedHosts: ['*'] },
+  ]);
+  t.after(() => { process.env.HUB_MEMBERS_JSON = previousMembers; });
+  const roomId = 'group_shared_hook';
+  const hostId = 'worker-a';
+  const repo = 'example/project';
+  await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner', 'guest'] });
+  await store.createSession({ sessionId: roomId, memberId: 'owner', kind: 'room', participants: [hostId] });
+  await store.createSession({ sessionId: 'sm_guest', memberId: 'guest', hostId, isSuperMaster: true });
+  const goal = 'Private follow-up for the original member';
+  await store.createWorkOrder(roomId, { workOrderId: 'failed', status: 'failed', createdBy: { memberId: 'guest' },
+    targetHostIds: [hostId], nodes: { [hostId]: { status: 'failed' } },
+    configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' },
+    followupHook: { status: 'registered', followupId: 'fu_guest', ownerMemberId: 'guest',
+      ownerSuperMasterSessionId: 'sm_guest', precondition: { kind: 'terminal' }, nextGoal: goal, wakeOnTerminal: true },
+  });
+  const response = await sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId: roomId }, headers: { cookie: ownerCookie() },
+    body: { projectRepo: repo, targetHostId: hostId, title: 'Retry', prompt: 'Continue the shared work',
+      acceptanceCriteria: ['Verify completion'], executionMode: 'hitl', continuationOf: { roomId, workOrderId: 'failed' } },
+  }));
+  assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+  assert.ok(!JSON.stringify(response.jsonBody).includes(goal));
+  assert.equal((await store.getWorkOrder(roomId, response.jsonBody.workOrder.workOrderId)).followupHook, undefined);
+});
+
 test('scheduler and monitor leave a recovered order waiting on its host without rewriting it', async (t) => {
   const { store, smSession, sent } = await createDependencyFixture(t);
   const roomId = smSession.sessionId;
@@ -669,6 +740,63 @@ const lineageRef = (workOrderId, kind = 'verified') => ({ kind, workOrderId, roo
 const lineageOrder = (workOrderId, patch = {}) => ({
   workOrderId, roomId: 'room', createdBy: { memberId: 'owner' }, projectRepo: { repo: 'example/project' },
   status: 'completed', ...patch,
+});
+
+test('explicit PR stalls require authoritative PR state and no live recovery in the latest tracked lineage', async () => {
+  const repo = 'example/project';
+  const pr = { kind: 'pr_merged', repo, prNumber: 27 };
+  const early = lineageOrder('early', { status: 'running', prNumber: 27, createdAt: '2026-12-15T00:00:00Z' });
+  const latest = lineageOrder('latest', { status: 'blocked', prNumber: 27, createdAt: '2026-12-16T00:00:00Z' });
+  const successor = lineageOrder('recovery', { status: 'running', continuationOf: lineageRef('latest') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [pr] });
+  const evaluate = (state, orders = [early, latest], dependsOn = [pr]) => evaluateWorkOrderDependencies(
+    { ...queue, dependsOn }, { roomOrders: orders, prReader: async () => state, monitor: true },
+  );
+  const open = { state: 'open', merged: false };
+  assert.equal((await evaluate(open)).stallReason, `pr:${repo}#27:blocked`);
+  assert.equal((await evaluate(open, [early, latest, successor])).stallReason, undefined);
+  assert.equal((await evaluate(open, [early, { ...latest, continuationOf: lineageRef('early') }])).stallReason, undefined);
+  assert.equal((await evaluate({ state: 'closed', merged: false })).stallReason, `pr:${repo}#27:closed_unmerged`);
+  assert.equal((await evaluate({ unavailable: true })).stallReason, undefined);
+  assert.equal((await evaluate({ state: 'closed', merged: true })).state, 'ready');
+  const failed = { ...latest, status: 'failed', prNumber: undefined };
+  assert.equal((await evaluate(null, [failed], [lineageRef('latest')])).stallReason, 'work_order:latest:failed');
+  assert.equal((await evaluate(null, [failed, successor], [lineageRef('latest')])).stallReason, undefined);
+});
+
+test('young PR-bound work-order dependencies surface a failed continuation without waiting for the quiet-window scan', async () => {
+  const nowMs = Date.parse('2026-12-17T08:00:00Z');
+  const createdAt = new Date(nowMs - 1000).toISOString();
+  const root = lineageOrder('root', { status: 'timed_out', createdAt, prNumber: 27 });
+  const child = lineageOrder('child', { status: 'failed', createdAt, prNumber: 27, continuationOf: lineageRef('root') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', createdAt, dependsOn: [lineageRef('root')] });
+  const assess = (replacement, pr) => evaluateWorkOrderDependencies(queue, {
+    roomOrders: [root, replacement, queue], nowMs, monitor: true, prReader: async () => pr,
+  });
+  assert.equal((await assess(child, { state: 'open', merged: false })).stallReason, 'work_order:child:failed');
+  assert.equal((await assess({ ...child, status: 'running' }, { state: 'open' })).stallReason, undefined);
+  assert.equal((await assess(child, { state: 'closed', merged: true })).state, 'ready');
+});
+
+test('a failed old continuation cannot mask active recovery on the dependency root', async () => {
+  const nowMs = Date.parse('2026-12-17T08:00:00Z');
+  const child = lineageOrder('child', { status: 'failed', prNumber: 27, continuationOf: lineageRef('root') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('root')] });
+  let reads = 0;
+  for (const phase of [
+    { status: 'running' },
+    { status: 'completed', verificationStatus: 'verifying' },
+    { status: 'failed', verificationReworkPending: true },
+    { status: 'failed', verificationStatus: 'lead_triage_incomplete', triageAttempts: 1, maxTriageAttempts: 2 },
+    { status: 'failed', verificationStatus: 'needs_lead_triage' },
+  ]) {
+    const root = lineageOrder('root', { prNumber: 27, createdAt: new Date(nowMs - 60 * 60_000).toISOString(), ...phase });
+    const result = await evaluateWorkOrderDependencies(queue, {
+      roomOrders: [root, child, queue], nowMs, monitor: true, prReader: async () => { reads++; return { state: 'open' }; },
+    });
+    assert.equal(result.stallReason, undefined, JSON.stringify(phase));
+    assert.equal(reads, 0, 'active recovery must retain the PR quiet window');
+  }
 });
 
 test('dependencies follow explicit, reverse, pivot and bound PR lineage to the actual live successor', async () => {

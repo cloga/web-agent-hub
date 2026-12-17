@@ -12,6 +12,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
@@ -203,6 +204,7 @@ class MemoryStore {
       ...normalizeHostCapacity(host),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
+      turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)

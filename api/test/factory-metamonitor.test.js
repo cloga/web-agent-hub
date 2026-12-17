@@ -95,6 +95,57 @@ async function seedHealthyFactory(nowMs = BASE_MS) {
   return { store, sm };
 }
 
+test('closure budget skips unreachable and deferred wakes; stall-only writes are not read-only', async (t) => {
+  const nowMs = Math.ceil(Date.now() / (9 * MINUTE_MS)) * 9 * MINUTE_MS;
+  t.mock.method(Date, 'now', () => nowMs);
+  const { store, sm } = await seedHealthyFactory(nowMs);
+  await store.upsertHost({ hostId: 'h1' });
+  await store.createSession({ sessionId: 'sm_busy', memberId: 'owner', hostId: 'h1', isSuperMaster: true });
+  await store.updateSession('sm_busy', { superMasterActiveTurns: { busy: { hostId: 'h1' } } });
+  for (let index = 0; index < 9; index++) {
+    const runner = index === 8 ? sm.sessionId : index % 2 ? 'sm_busy' : 'sm_unreachable';
+    await store.createWorkOrder(sm.sessionId, { workOrderId: `stall_${index}`, ownerKind: 'super_master',
+      createdBy: { memberId: 'owner' }, targetHostIds: ['h1'], dispatchedBySuperMasterSessionId: runner,
+      createdAt: new Date(nowMs - index).toISOString(), archivedAt: new Date(nowMs).toISOString(), status: 'blocked',
+      closedReason: 'dependency_permanently_blocked',
+      dependencyState: { stalled: true, stallReason: 'work_order:failed:failed', stalledAt: new Date(nowMs).toISOString() },
+    });
+  }
+  const first = await runFactoryMetamonitor({ store, nowMs, members: MEMBERS });
+  assert.equal(first.sideEffectsDispatched, 1);
+  assert.match((await store.listPendingTurns('h1'))[0]?.envelope.payload.prompt || '', /stall_8/);
+  const scope = { createdBy: { memberId: 'owner' }, targetHostIds: ['h1'] };
+  await store.createWorkOrder(sm.sessionId, { ...scope, workOrderId: 'failure', status: 'failed' });
+  await store.createWorkOrder(sm.sessionId, { ...scope, workOrderId: 'waiting', status: 'queued_blocked',
+    dispatchedBySuperMasterSessionId: 'sm_busy',
+    dependsOn: [{ kind: 'verified', roomId: sm.sessionId, workOrderId: 'failure' }] });
+  const second = await runFactoryMetamonitor({ store, nowMs: nowMs + 1, members: MEMBERS });
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'waiting')).dependencyState.stalled, true);
+  assert.equal(second.sideEffectsDispatched, 0, 'runner is still busy');
+  assert.equal(second.readOnly, false, 'persisting only the stall is still a business write');
+});
+
+test('an exhausted factory snapshot CAS never dispatches notices from the report-only fallback', async (t) => {
+  const { store, sm } = await seedHealthyFactory();
+  let attempts = 0;
+  const save = store.saveProtocolProbe.bind(store);
+  t.mock.method(store, 'saveProtocolProbe', async (key, ...args) => {
+    if (key !== METAMONITOR_STATE_KEY) return save(key, ...args);
+    if (++attempts === 6) await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'late_exhaustion', status: 'failed', ownerKind: 'super_master',
+      createdBy: { memberId: 'owner' }, targetHostIds: ['h1'],
+      verificationStatus: 'lead_triage_incomplete', triageAttempts: 2,
+    });
+    return false;
+  });
+  const result = await runFactoryMetamonitor({ store, nowMs: BASE_MS, members: MEMBERS, recordAnomalies: false });
+  assert.equal(result.persisted, false);
+  assert.match(result.persistError, /CAS retries/);
+  assert.equal(result.readOnly, true);
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'late_exhaustion')).closureNotices, undefined);
+  assert.deepEqual(await store.listMessages(sm.sessionId), []);
+});
+
 test('scheduled factory checks share a durable five-minute lease and only signal persistent P0s', async (t) => {
   const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
   const { store } = await seedHealthyFactory();

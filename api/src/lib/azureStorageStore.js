@@ -11,6 +11,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const messageIndex = require('./messageTableIndex');
@@ -421,6 +422,7 @@ class AzureStorageStore {
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
+        turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
