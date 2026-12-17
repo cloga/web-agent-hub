@@ -4027,7 +4027,7 @@ async function canDeliverWorkOrderAppend(store, workOrder, append, memberId, { b
 
 async function rollbackDeniedAppend(store, committed, { append, prior, resetFields }, claim) {
   const { hostId, sessionId } = appendTarget(committed, append);
-  const { result } = await store.mutateWorkOrder(committed.roomId, committed.workOrderId, async (latest) => {
+  const { workOrder, result } = await store.mutateWorkOrder(committed.roomId, committed.workOrderId, async (latest) => {
     const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
     if (current?.appendId !== append.appendId || current.createdAt !== append.createdAt
       || current.requestedBy?.memberId !== append.requestedBy.memberId
@@ -4038,10 +4038,15 @@ async function rollbackDeniedAppend(store, committed, { append, prior, resetFiel
     }
 
     const appends = latest.appends.filter((entry) => entry !== current);
+    const node = latest.nodes?.[hostId];
+    const sameGeneration = !isStoppedWorkOrder(latest) && latest.batchAttempt === prior.batchAttempt;
+    const successor = sameGeneration && current.status === WORK_ORDER_APPEND_STATUSES.RUNNING
+      && node?.execSessionId === sessionId && node.status !== WORK_ORDER_NODE_STATUSES.RUNNING
+      ? promoteQueuedAppend(latest, appends, hostId, sessionId, new Date().toISOString()) : null;
     const sameAppends = isDeepStrictEqual(appends, prior.appends || []);
     const patch = { appends: sameAppends ? prior.appends : appends };
     // Keep a newer delivery, verification result or stop instead of restoring a stale snapshot.
-    if (!isStoppedWorkOrder(latest) && latest.batchAttempt === prior.batchAttempt) {
+    if (sameGeneration) {
       if (latest.status === committed.status) {
         const sameTargets = isDeepStrictEqual(latest.nodes, prior.nodes) && isDeepStrictEqual(latest.targetHostIds, prior.targetHostIds);
         patch.status = sameAppends && sameTargets ? prior.status : deriveWorkOrderStatus(latest.nodes, latest.targetHostIds, appends);
@@ -4052,12 +4057,20 @@ async function rollbackDeniedAppend(store, committed, { append, prior, resetFiel
       }
     }
     return {
-      patch, result: { rolledBack: true },
+      patch, result: { rolledBack: true, resumeSuccessor: successor?.dispatchStatus === 'pending' },
       ...(claim && !ownsFeatureSource({ ...latest, ...patch }, append.sourceMessageId, claim.repo) ? { releaseExecutor: claim } : {}),
     };
   });
   if (result?.staleExecutor) throw new Error('Could not roll back the denied append executor reservation.');
   if (result?.rolledBack && claim) await releaseFeatureExecutor(store, committed.roomId, claim, committed.workOrderId);
+  if (result?.resumeSuccessor) {
+    try {
+      await resumePendingAppendDispatch(store, workOrder, hostId, sessionId);
+    } catch (error) {
+      // The successor is already durably running/pending; normal liveness recovery can retry it.
+      console.warn('[work-order] Successor dispatch deferred after denied append rollback.', committed.workOrderId, error.message);
+    }
+  }
 }
 
 async function markAppendDispatchQueued(store, workOrder, append) {
@@ -4102,6 +4115,8 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       accessDenied = true;
       return false;
     }
+    // Promotion reissues dispatch with the current queue position, not the original queued snapshot.
+    if (append.status === WORK_ORDER_APPEND_STATUSES.QUEUED && current.status === WORK_ORDER_APPEND_STATUSES.RUNNING) return false;
     if (current.dispatchStatus !== 'pending'
       || (append.orphanRecoveryAttempts && !canRecoverRunningAppend(latest))
       || (append.rework && latest.verificationRunId !== workOrder.verificationRunId)) return false;

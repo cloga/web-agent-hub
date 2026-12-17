@@ -3724,6 +3724,134 @@ test('forbidden append delivery preserves the work order and its handback author
   });
 });
 
+test('denied append rollback hands off an accepted successor without bypassing the queue or its ACL', async (t) => {
+  for (const mode of ['idle', 'successor racing dispatch', 'enqueue interrupted', 'main running', 'workspace still revoked']) await t.test(mode, async (t) => {
+    const f = await fixture(t, mode === 'idle' ? 'dsh' : 'copilot-cli');
+    const { roomId, workOrderId } = f.workOrder;
+    const worker = f.store.hosts.get('worker');
+    const workspace = { workspaceId: 'repo', path: 'C:\\work\\repo' };
+    worker.workspaceTree = [workspace];
+    await f.store.updateSession(f.execution.sessionId, {
+      workOrderRoomId: roomId, workOrderId, workspaceId: workspace.workspaceId, workspacePath: workspace.path,
+    });
+    const mutate = f.store.mutateWorkOrder.bind(f.store);
+    await mutate(roomId, workOrderId, (order) => ({ patch: {
+      configSnapshot: { ...order.configSnapshot, nodes: { worker: { workspaceId: workspace.workspaceId, workspacePath: workspace.path } } },
+      ...(mode === 'main running' ? { status: 'running', nodes: { worker: {
+        ...order.nodes.worker, status: 'running', turnId: 'primary',
+      } } } : {}),
+    } }));
+    const submit = (content) => sessions.handleAppendWorkOrder(request({
+      headers: { cookie: cookie() }, params: { sessionId: roomId, workOrderId }, body: { content },
+    }));
+    const firstSaved = Promise.withResolvers(), resumeFirst = Promise.withResolvers();
+    const secondSaved = Promise.withResolvers(), resumeSecond = Promise.withResolvers();
+    const enqueueStarted = Promise.withResolvers(), resumeEnqueue = Promise.withResolvers();
+    let enqueueAttempts = 0;
+    const racing = mode === 'successor racing dispatch';
+    t.mock.method(f.store, 'mutateWorkOrder', async (...args) => {
+      const saved = await mutate(...args);
+      if (saved.result?.append?.content === 'First requirement' && !saved.result.deduplicated) {
+        firstSaved.resolve(saved.result.append);
+        await resumeFirst.promise;
+      }
+      if (racing && saved.result?.append?.content === 'Second requirement' && !saved.result.deduplicated) {
+        secondSaved.resolve(saved.result.append);
+        await resumeSecond.promise;
+      }
+      return saved;
+    });
+    const firstResponse = submit('First requirement');
+    const first = await Promise.race([firstSaved.promise, firstResponse.then(() => assert.fail('Expected first append to commit'))]);
+    let second, third, secondResponse;
+    try {
+      secondResponse = submit('Second requirement');
+      if (racing) {
+        second = await Promise.race([secondSaved.promise, secondResponse.then(() => assert.fail('Expected second append to commit'))]);
+        const enqueue = f.store.enqueuePendingTurn.bind(f.store);
+        t.mock.method(f.store, 'enqueuePendingTurn', async (hostId, turnId, ...args) => {
+          if (turnId === second.turnId && ++enqueueAttempts === 1) {
+            enqueueStarted.resolve();
+            await resumeEnqueue.promise;
+          }
+          return enqueue(hostId, turnId, ...args);
+        });
+      } else {
+        const response = await secondResponse;
+        assert.equal(response.status, 200);
+        second = response.jsonBody.append;
+      }
+      assert.equal(second.status, 'queued');
+      assert.equal(second.dispatchStatus, 'pending');
+      assert.equal(await f.store.getPendingTurn('worker', second.turnId), null);
+      if (mode === 'idle') {
+        const later = await submit('Third requirement');
+        assert.equal(later.status, 200);
+        third = later.jsonBody.append;
+      }
+      const ack = f.store.ackPendingTurn.bind(f.store);
+      t.mock.method(f.store, 'ackPendingTurn', (hostId, turnId, ...args) => {
+        if (turnId === first.turnId && mode !== 'workspace still revoked') worker.workspaceTree = [workspace];
+        return ack(hostId, turnId, ...args);
+      });
+      if (mode === 'enqueue interrupted') {
+        t.mock.method(f.store, 'enqueuePendingTurn', async () => { throw new Error('injected successor enqueue failure'); }, { times: 1 });
+      }
+      worker.workspaceTree = [];
+    } finally {
+      resumeFirst.resolve();
+    }
+
+    if (racing) {
+      try {
+        await Promise.race([enqueueStarted.promise, firstResponse.then(() => assert.fail('Expected successor dispatch'))]);
+        resumeSecond.resolve();
+        assert.equal((await secondResponse).status, 200);
+        assert.equal(enqueueAttempts, 1, 'A stale queued request must not race the promoted dispatcher');
+      } finally {
+        resumeSecond.resolve();
+        resumeEnqueue.resolve();
+      }
+    }
+    const denied = await firstResponse;
+    assert.equal(denied.status, 403);
+    assert.equal(denied.jsonBody.code, 'FORBIDDEN');
+    const load = () => f.store.getWorkOrder(roomId, workOrderId);
+    const complete = async (turnId) => assert.equal((await sessions.handleAppendMessage(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
+      params: { sessionId: f.execution.sessionId },
+      body: { role: 'assistant', status: 'completed', turnId, content: 'Done.' },
+    }))).status, 201);
+    let order = await load();
+    assert.deepEqual(order.appends.map(({ appendId }) => appendId), third ? [second.appendId, third.appendId] : [second.appendId]);
+    assert.equal(await f.store.getPendingTurn('worker', first.turnId), null);
+    if (mode === 'workspace still revoked') {
+      assert.equal(order.appends[0].status, 'failed');
+      assert.notEqual(order.status, 'running');
+      assert.equal(await f.store.getPendingTurn('worker', second.turnId), null);
+      return;
+    }
+    if (mode === 'main running') {
+      assert.equal(order.appends[0].status, 'queued');
+      assert.equal(await f.store.getPendingTurn('worker', second.turnId), null);
+      await complete('primary');
+    } else if (mode === 'enqueue interrupted') {
+      assert.equal(order.appends[0].status, 'running', 'Promotion survives a failed queue write');
+      assert.equal(order.appends[0].dispatchStatus, 'pending');
+      await sessions.reconcileWorkOrderLiveness(f.store, roomId, order, Date.now(), { appendOnly: true });
+    }
+    order = await load();
+    assert.equal(order.appends[0].status, 'running');
+    assert.equal(order.appends[0].dispatchStatus, 'queued');
+    assert.equal((await f.store.getPendingTurn('worker', second.turnId))?.envelope.payload.workOrderAppendId, second.appendId);
+    if (third) {
+      assert.equal(await f.store.getPendingTurn('worker', third.turnId), null);
+      await complete(second.turnId);
+      assert.equal((await f.store.getPendingTurn('worker', third.turnId))?.envelope.payload.workOrderAppendId, third.appendId);
+    }
+  });
+});
+
 test('denied direct append releases its executor claim without reverting a concurrent update', async (t) => {
   const f = await fixture(t);
   const { roomId, workOrderId } = f.workOrder;
