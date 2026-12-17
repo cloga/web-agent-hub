@@ -35,8 +35,13 @@ function escapeXmlText(value) {
   return String(value ?? '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 }
 
+function isHandoverMessage(message) {
+  // Keep the wake in the transcript, but replay it only through its policy-bound queue entry.
+  return message && !message.hidden && message.superMasterOrchestrateOnly !== true;
+}
+
 function superMasterConversation(messages) {
-  return (messages || []).filter((m) => m && !m.hidden && ['user', 'assistant'].includes(m.role)
+  return (messages || []).filter((m) => isHandoverMessage(m) && ['user', 'assistant'].includes(m.role)
     && (String(m.content || '').trim() || m.attachments?.length));
 }
 
@@ -238,7 +243,7 @@ function buildSuperMasterHandoverContext({
   const index = messages.findIndex((m) => m.messageId === watermarkId);
   const sameEpoch = Number.isSafeInteger(session.runnerEpoch) && watermark && typeof watermark === 'object'
     && watermark.epoch === session.runnerEpoch;
-  const delta = index >= 0 ? messages.slice(index + 1).filter((message) => !message.hidden) : [];
+  const delta = index >= 0 ? messages.slice(index + 1).filter(isHandoverMessage) : [];
   const deltaText = escapeXmlText(delta.map((m) => formatHandoverMessage(m, HANDOVER_BYTES)).join('\n'));
   const deltaBytes = delta.reduce((sum, m) => sum + Buffer.byteLength(m.role === 'system'
     && (m.dispatchMeta?.workOrderId || m.superMasterVerificationMeta?.workOrderId)

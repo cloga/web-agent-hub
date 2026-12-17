@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
-const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
 const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
 const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
@@ -447,7 +447,7 @@ async function retireCheckpointWakes(store, hostId, pending) {
 
 function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
   if (!Array.isArray(items) || !items.length) return [];
-  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, sanitizeQueuedReplyTo } = require('./sessionQueue');
+  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, persistedQueueExecutionOptions, sanitizeQueuedReplyTo } = require('./sessionQueue');
   const safeTargetId = sanitizeId(targetSessionId);
   const nowIso = new Date().toISOString();
   const seenIds = new Set();
@@ -478,8 +478,6 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
         pageContext = undefined;
       }
     }
-    const executionMode = typeof raw.executionMode === 'string' && EXECUTION_MODES.includes(raw.executionMode)
-      ? raw.executionMode : '';
     const rawEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
     const reasoningEffort = rawEffort && SUPER_MASTER_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
     const candidate = {
@@ -490,7 +488,7 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
       replyTo: sanitizeQueuedReplyTo(raw.replyTo),
       model: String(raw.model || '').slice(0, 100),
       ...(pageContext ? { pageContext } : {}),
-      ...(executionMode ? { executionMode } : {}),
+      ...persistedQueueExecutionOptions(raw),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(clientItemId ? { clientItemId } : {}),
       createdBy: String(raw.createdBy || fallbackMemberId || '').slice(0, 80),
