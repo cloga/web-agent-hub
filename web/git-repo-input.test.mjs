@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
-import groupChat from '../../api/src/lib/groupChat.js';
-import githubAuth from '../../api/src/lib/githubAuth.js';
-import azureAuth from '../../api/src/lib/azureAuth.js';
-import { normalizeGitRepoInput } from '../../adapters/shared/gitRepo.mjs';
+import groupChat from '../api/src/lib/groupChat.js';
+import githubAuth from '../api/src/lib/githubAuth.js';
+import azureAuth from '../api/src/lib/azureAuth.js';
+import { normalizeGitRepoInput } from '../adapters/shared/gitRepo.mjs';
 
 const window = {};
-vm.runInNewContext(readFileSync(new URL('../../web/git-repo-input.js', import.meta.url), 'utf8'), { window, URL });
+vm.runInNewContext(readFileSync(new URL('./git-repo-input.js', import.meta.url), 'utf8'), { window, URL });
 const web = window.HubGitRepoInput;
 
 test('Web and API agree on GitHub repository identity and preserve clone transport', () => {

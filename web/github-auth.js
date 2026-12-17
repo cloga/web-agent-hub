@@ -716,7 +716,10 @@
       this.bindingSummary.tabIndex = -1;
       this.bindingList = node('div');
       const form = node('form', '', 'azure-form github-auth-form auth-binding-form');
-      const repo = input(form, 'GitHub 仓库地址（或 owner/*）', 1024);
+      const repo = input(form, '仓库 owner/repo 或 owner/*', 1024);
+      const repoHint = node('p', '也支持完整 GitHub 仓库地址（HTTPS 或 SSH）。', 'settings-hint');
+      repoHint.id = 'github-binding-repo-hint';
+      repo.setAttribute('aria-describedby', repoHint.id);
       const profile = input(form, '绑定 profile', 48, PROFILE.source);
       repo.placeholder = 'https://github.com/owner/repo';
       profile.placeholder = '如 example-owner';
@@ -743,7 +746,7 @@
         this.buildOauthForm(), this.panelError, this.slots, this.hostList, node('h4', '仓库 → GitHub profile'),
         node('p', '登录后可在账号旁一键绑定同名个人仓。组织仓或跨账号映射需手动添加，可逐条绑定多个仓库。', 'settings-hint'),
         node('p', '精确规则 owner/repo 优先于通配规则 owner/*。', 'settings-hint'),
-        this.bindingSummary, this.bindingList, form);
+        this.bindingSummary, this.bindingList, repoHint, form);
       this.buildDialog();
     }
     buildOauthForm() {

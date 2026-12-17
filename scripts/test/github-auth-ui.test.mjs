@@ -561,7 +561,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.equal(await page.locator('#azure-auth-panel').count(), 1);
       const suggestions = panel.locator('#github-binding-profile-options option');
       assert.deepEqual(await suggestions.allTextContents(), [PROFILE_ID]);
-      await panel.getByLabel('GitHub 仓库地址（或 owner/*）').fill('example-org/*');
+      await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/*');
       await panel.getByLabel('绑定 profile').fill(PROFILE_ID);
       await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
       await panel.getByText(`example-org/* → ${PROFILE_ID}`, { exact: true }).waitFor();
@@ -684,7 +684,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           path: '/api/github-auth/hosts/host-0/personal-binding', method: 'POST',
           body: { repo, profileId: 'personal-slot' },
         }]);
-        await panel.getByLabel('GitHub 仓库地址（或 owner/*）').fill('ssh://git@github.com/Example-Org/Repo.git');
+        await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/repo');
         await panel.getByLabel('绑定 profile').fill('manual');
         await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
         await panel.getByText('已保存 2 条绑定', { exact: true }).waitFor();
@@ -889,7 +889,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await page.evaluate(() => document.getElementById('devices-btn').click());
         await page.locator('#tab-btn-agents').click();
         const panel = page.locator('#github-auth-panel');
-        await panel.getByLabel('GitHub 仓库地址（或 owner/*）').fill('example-org/*');
+        await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/*');
         await panel.getByLabel('绑定 profile').fill(profileId);
         await panel.getByRole('button', { name: '添加绑定', exact: true }).click();
         await panel.getByText(`example-org/* → ${profileId}`, { exact: true }).waitFor();
