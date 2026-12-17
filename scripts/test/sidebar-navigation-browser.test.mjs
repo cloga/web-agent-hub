@@ -333,6 +333,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.getByRole('button', { name: '置顶', exact: true }).click();
     await dialog.getByRole('button', { name: '取消置顶', exact: true }).waitFor();
     assert.ok(await inBounds());
+    assert.ok(await dialog.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.querySelector('header button').getBoundingClientRect().top >= el.getBoundingClientRect().top;
+    }), 'the close button remains reachable after scrolling the memory panel');
     await capture('memory');
     await dialog.getByRole('button', { name: '归档', exact: true }).click();
     await dialog.getByText('Docs convention', { exact: false }).waitFor({ state: 'hidden' });
