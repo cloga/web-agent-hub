@@ -1,5 +1,6 @@
 import { materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
-import { clearGitInspectCache } from '../gitRepo.mjs';
+import { clearGitInspectCache, mapWithConcurrency } from '../gitRepo.mjs';
+import { hasWorkspaceGitMarker } from '../hostTelemetry.mjs';
 import { resolveMemberWorkspace } from '../policy.mjs';
 
 export const workspaceMethods = {
@@ -20,8 +21,16 @@ export const workspaceMethods = {
     }
     const promise = Promise.resolve()
       .then(() => fn())
-      .then((tree) => {
-        const list = Array.isArray(tree) ? tree : [];
+      .then(async (tree) => {
+        const list = await mapWithConcurrency(tree, 4, async (ws) => {
+          if (!ws?.path || ws.git || ws.managed === true) return ws;
+          try {
+            return await hasWorkspaceGitMarker(ws.path) ? { ...ws, gitWorkspace: true } : ws;
+          } catch {
+            this.logger.warn('[web-agent-hub] Could not check a workspace Git marker.');
+            return ws;
+          }
+        });
         if (this.getWorkspaceTree === fn && ttl > 0) {
           this._workspaceTreeCache = { fn, at: Date.now(), value: list };
         }

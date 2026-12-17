@@ -152,11 +152,12 @@ function selectDequeueHost({
     const byLoad = createHostLoadComparator(loadHosts.values(), nowMs);
     const preferredAdapter = nodeMap.get(preferredHostId)?.adapterType || hostMap.get(preferredHostId)?.adapterType;
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
-    const loadRank = (a, b) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId));
-    candidates.sort((a, b) => Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace))
-      || a.scorePenalty - b.scorePenalty
-      || (candidateScope ? loadRank(a, b) || adapterRank(b) - adapterRank(a)
-        : adapterRank(b) - adapterRank(a) || loadRank(a, b))
+    const priorityRank = (a, b) => Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace))
+      || a.scorePenalty - b.scorePenalty;
+    const loadRank = (a, b, priority) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId), priority);
+    candidates.sort((a, b) => (candidateScope
+      ? loadRank(a, b, () => priorityRank(a, b)) || adapterRank(b) - adapterRank(a)
+      : priorityRank(a, b) || adapterRank(b) - adapterRank(a) || loadRank(a, b))
       || a.hostId.localeCompare(b.hostId));
     chosen = candidates[0] || null;
   }

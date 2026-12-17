@@ -49,6 +49,11 @@ function stateOf(session) {
   for (const def of DEFINITIONS) {
     tasks[def.taskId] = { enabled: true, ...(previous.tasks?.[def.taskId] || {}) };
   }
+  const daily = tasks.daily_proactive;
+  if (daily.lastFailureCode === ACTION_ABANDONED && daily.lastSuccessAt && daily.lastFailureAt === daily.lastSuccessAt) {
+    delete daily.lastFailureAt;
+    delete daily.lastFailureCode;
+  }
   return { ...previous, version: 2, tasks, actions: { ...(previous.actions || {}) } };
 }
 
@@ -295,7 +300,7 @@ async function finishAction(store, ownerSession, def, taskToken, reservation, no
     if (!record || record.doneAt || task.claimToken !== taskToken || record.token !== reservation.record.token
       || record.dispatchKey !== reservation.record.dispatchKey) return { abort: true, result: false };
     settleAction(state, reservation.key, record, nowMs, abandoned);
-    if (abandoned) markFailure(task, ACTION_ABANDONED, nowMs);
+    if (abandoned && def.taskId !== 'daily_proactive') markFailure(task, ACTION_ABANDONED, nowMs);
     if (baseline) task.pendingTelemetryBaseline = baseline;
     return { patch: patchFor(state), result: true };
   });
@@ -373,7 +378,7 @@ async function collectPendingActions({ store, ownerSession, def, token, nowMs, s
     const task = state.tasks[def.taskId];
     if (task.claimToken !== token) return { abort: true };
     const pending = [];
-    let abandoned = false;
+    let abandoned = 0;
     for (const [key, record] of Object.entries(state.actions)) {
       if (record.doneAt || actionTaskId(record) !== def.taskId || actionLeaseActive(record, nowMs)) continue;
       const inScope = record.finding && (record.body ? hasPinnedRoute(scope, record.body) : repairTarget(scope, record.finding));
@@ -381,18 +386,18 @@ async function collectPendingActions({ store, ownerSession, def, token, nowMs, s
       const telemetryInScope = !visibility || visibility === flywheel?.baselineScope.visibilityAt(record.startedAt);
       if (!inScope || !telemetryInScope || actionAttempts(record) >= MAX_ATTEMPTS) {
         settleAction(state, key, record, nowMs, true);
-        abandoned = true;
+        abandoned++;
       } else {
         pending.push({ finding: record.finding, pendingKey: key });
       }
     }
-    if (abandoned) markFailure(task, ACTION_ABANDONED, nowMs);
+    if (abandoned && def.taskId !== 'daily_proactive') markFailure(task, ACTION_ABANDONED, nowMs);
     const result = { pending, abandoned };
     return abandoned ? { patch: patchFor(state), result } : { abort: true, result };
   });
   if (!session || !result) throw new Error('Cadence action reconciliation lost its persistent CAS fence.');
   if (result.abandoned) await reportTaskFailure(store, ownerSession, def, ACTION_ABANDONED);
-  return result.pending;
+  return result;
 }
 
 async function runClaimedTask({
@@ -400,7 +405,7 @@ async function runClaimedTask({
 }) {
   const daily = def.taskId === 'daily_proactive';
   const flywheel = daily ? null : await loadTelemetryFlywheel({ store, member, nowMs });
-  const pending = pendingTelemetryBaseline ? []
+  const { pending, abandoned } = pendingTelemetryBaseline ? { pending: [], abandoned: 0 }
     : await collectPendingActions({ store, ownerSession, def, token, nowMs, scope, flywheel });
   const deferredUnroutable = [];
   const fresh = daily ? scan.findings.filter((f) => {
@@ -419,6 +424,7 @@ async function runClaimedTask({
     await persistTelemetryBaseline(store, flywheel.baselineScope, pendingTelemetryBaseline);
     actions++;
   }
+  let abandonedActions = abandoned;
   let attempts = 0;
   let capacityDeferred = 0;
   for (const { finding, pendingKey } of candidates) {
@@ -428,6 +434,7 @@ async function runClaimedTask({
     });
     if (action === 'capacityDeferred') { capacityDeferred++; continue; }
     if (action) attempts++;
+    if (action === 'abandoned') abandonedActions++;
     if (action === 'dispatched' || action === 'repaired') { outcome[action]++; actions++; }
   }
   if (!daily && !actions) throw new Error('Weekly Dreaming did not dispatch a durable readonly work order.');
@@ -435,6 +442,7 @@ async function runClaimedTask({
   const result = {
     generatedAt: scan.generatedAt, findings: scan.findings.slice(0, 8),
     totalFindings: scan.findings.length, truncated: scan.findings.length > 8, actions,
+    ...(abandonedActions ? { abandonedActions } : {}),
     ...(capacityDeferred ? { capacityDeferred } : {}),
     ...(deferredUnroutable.length ? { deferredUnroutable: deferredUnroutable.slice(0, 8) } : {}),
   };

@@ -11,6 +11,8 @@ const { LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, needsLeadTriageHandback, hasLe
   resolveLeadTriageParent, canAccessLeadTriage } = require('./leadTriage');
 
 const DAY_MS = 86400000;
+const HIGH_ORPHAN_WORKTREE_COUNT = 5;
+const AUTH_PUSH_WARNINGS = ['github_unauthorized', 'github_profile_not_authenticated'];
 const time = (value) => Date.parse(value || '') || 0;
 const recent = (at, nowMs) => at > nowMs - DAY_MS && at <= nowMs;
 const deployRunUrl = new RegExp(`^https://github\\.com/${DEPLOY_REPO}/actions/runs/[1-9]\\d*/attempts/[1-9]\\d*$`);
@@ -120,7 +122,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
   const findings = [];
   const signalKeys = new Set();
   const add = (category, hostId, defect, summary, suggestedAction, {
-    severity = 'warning', project = '', scopeId = '', autoFixable = false, ref, investigation,
+    severity = 'warning', project = '', scopeId = '', autoFixable = false, ref, investigation, hostHealth,
   } = {}) => {
     if (category === 'unhealthy_host' && scope.hostMap.get(hostId)?.mutedDefects?.includes(defect)) return;
     const key = dedupeKey(member.memberId, hostId, defect, scopeId || project);
@@ -139,6 +141,7 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       ...(project ? { projectRepo: project } : {}),
       ...(ref ? { roomId: ref.roomId, workOrderId: ref.workOrderId, repairOperation: ref.operation } : {}),
       ...(investigation ? { investigation } : {}),
+      ...(hostHealth ? { hostHealth } : {}),
     });
   };
   for (const host of scope.hosts.filter((h) => h.online)) {
@@ -148,12 +151,30 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
       ...scope.accessibleSessions.filter((s) => s.hostId === id).map((s) => repoOf(s.projectRepo)),
     ].filter(Boolean))];
     if (!projects.length) projects.push('');
-    const addHost = (defect, summary, suggestedAction) => {
-      for (const project of projects) add('unhealthy_host', id, defect, summary, suggestedAction, { project });
+    const addHost = (defect, summary, suggestedAction, options = {}) => {
+      for (const project of projects) add('unhealthy_host', id, defect, summary, suggestedAction, { ...options, project });
     };
     if (host.updateAvailable && host.controlPlane?.autoUpdateEnabled !== true) {
       addHost('host_update', 'Host update is available; automatic updates are not confirmed enabled.',
         'Review the host update policy; do not upgrade or restart automatically.');
+    }
+    if (host.updateStale) {
+      addHost('host_update_stale', 'The host has not converged to the recommended adapter release for more than 24 hours.',
+        'Inspect the updater status, release manifest and drain state; do not upgrade or restart automatically.',
+        { hostHealth: {
+          updateAvailableSince: host.updateAvailableSince, updateLagHours: host.updateLagHours, updateStale: true,
+        } });
+    }
+    const { memoryPct, diskFreePct, diskFreeGb, orphanWorktreesCount } = host.loadSummary;
+    if (host.resourcePressure !== 'none') {
+      addHost('resource_pressure', 'Fresh host telemetry shows high memory usage or low workspace disk space.',
+        'Prefer a healthier work-order target; inspect memory and disk use without stopping work or deleting files.',
+        { hostHealth: { resourcePressure: host.resourcePressure, memoryPct, diskFreePct, diskFreeGb } });
+    }
+    if (orphanWorktreesCount >= HIGH_ORPHAN_WORKTREE_COUNT) {
+      addHost('orphan_worktrees', 'At least five prunable Git worktrees were detected in the monitored roots.',
+        'Review prunable entries locally and confirm ownership before any cleanup.',
+        { hostHealth: { orphanWorktreesCount } });
     }
     if (host.adapterType === 'copilot-cli' && resolveReadonlyCapability(host).sdkAvailable === false) {
       addHost('sdk_unavailable', 'Copilot SDK is unavailable.',
@@ -164,10 +185,23 @@ async function scanSuperMasterProactive({ store, member, nowMs = Date.now(), sco
         'Inspect sanitized MCP health read-only; do not authenticate, reconnect or restart automatically.');
     }
     for (const ws of host.workspaceTree || []) {
+      const project = repoOf(ws.git?.repo);
+      if (host.controlPlane?.toolchains?.git === null && (ws.git || ws.managed === true || ws.gitWorkspace === true)) {
+        add('unhealthy_host', id, 'git_unavailable', 'The Git toolchain probe failed on a host with a visible Git workspace.',
+          'Check Git discovery and PATH in the adapter runtime; do not install or change configuration automatically.',
+          { project });
+      }
       if (ws.git?.pushHealth === 'blocked') {
         add('unhealthy_host', id, 'push_blocked', 'A visible project workspace reports blocked push health.',
           'Diagnose the matching repository read-only; do not change remotes, credentials or permissions.',
-          { project: repoOf(ws.git.repo) });
+          { project });
+      } else if (ws.git?.pushHealth === 'warning') {
+        const reasons = (ws.git.pushHealthReason || '').split('; ');
+        for (const defect of AUTH_PUSH_WARNINGS.filter((reason) => reasons.includes(reason))) {
+          add('unhealthy_host', id, defect, 'A visible workspace reports a GitHub authentication warning for pushes.',
+            'Check the repository-bound GitHub profile read-only; do not authenticate or modify credentials automatically.',
+            { project });
+        }
       }
     }
   }

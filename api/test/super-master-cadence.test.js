@@ -114,6 +114,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   const nowMs = Date.now();
   Object.assign(store.hosts.get('h1'), {
     lastSeenAt: new Date(nowMs).toISOString(), mcpServers: [{ status: 'error' }],
+    version: '0.1.0', updateAvailableSince: new Date(nowMs - 90_000_000).toISOString(),
   });
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   await store.recordAnomaly({
@@ -126,6 +127,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   assert.deepEqual(outcome, { completed: 1, dispatched: 0, repaired: 0, mode: 'active' });
   const daily = (await store.getSession('sm_a')).superMasterCadence.tasks.daily_proactive;
   assert.equal(daily.lastSuccessAt, new Date(nowMs).toISOString());
+  assert.equal(daily.result.findings.find((finding) => finding.defect === 'host_update_stale').hostHealth.updateLagHours, 25);
 });
 
 test('daily cadence targets corroborated inbox and failed deployment evidence without leaking samples', async () => {
@@ -252,7 +254,7 @@ test('scan failure propagates and a later tick recovers without marking failed a
   assert.equal(recovered.completed, 2);
 });
 
-test('daily cadence abandons an expired invalid backlog even when the reservation table was full', async () => {
+test('daily scan success at the exact abandonment timestamp is not recorded as a scan failure', async () => {
   const store = await fixture();
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   const expiredAt = new Date(NOW - 1).toISOString();
@@ -266,12 +268,31 @@ test('daily cadence abandons an expired invalid backlog even when the reservatio
   const outcome = await tick({ store, nowMs: NOW, members: [member], dispatch: () => assert.fail('Out-of-scope route') });
   assert.equal(outcome.completed, 1);
   const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, new Date(NOW).toISOString());
+  assert.equal(daily.lastFailureAt, null);
+  assert.equal(daily.lastFailureCode, null);
   assert.equal(daily.nextDueAt, new Date(NOW + 86_400_000).toISOString());
-  const ledger = (await store.getSession('sm_a')).superMasterCadence.actions;
-  assert.ok(Object.values(ledger).every((record) => record.doneAt));
+  const stored = (await store.getSession('sm_a')).superMasterCadence;
+  assert.equal(stored.tasks.daily_proactive.lastFailureCode, undefined);
+  assert.equal(stored.tasks.daily_proactive.result.abandonedActions, 8);
+  assert.ok(Object.values(stored.actions).every((record) => record.abandoned && record.doneAt === daily.lastSuccessAt));
   const anomalies = await store.listAnomalies();
   assert.ok(anomalies.some((row) => row.category === 'cadence_failure' && /ACTION_ABANDONED/.test(row.message)));
   assert.doesNotMatch(JSON.stringify(anomalies), /PRIVATE_|missing_/);
+});
+
+test('already persisted same-timestamp abandonment does not appear as a daily scan failure', async () => {
+  const store = await fixture();
+  const at = new Date(NOW).toISOString();
+  await store.updateSession('sm_a', {
+    superMasterCadence: { tasks: { daily_proactive: {
+      lastSuccessAt: at, lastFailureAt: at, lastFailureCode: 'CADENCE_ACTION_ABANDONED',
+    } } },
+  });
+  const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, at);
+  assert.equal(daily.lastFailureAt, null);
+  assert.equal(daily.lastFailureCode, null);
 });
 
 test('repeated dispatch failure abandons the reservation after two attempts without changing its dispatch key', async () => {
@@ -286,7 +307,10 @@ test('repeated dispatch failure abandons the reservation after two attempts with
   assert.equal((await tick({ store, nowMs: retryAt, members: [member], dispatch })).completed, 1);
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
-  assert.equal((await getSuperMasterCadence({ store, member })).tasks[0].lastSuccessAt, new Date(retryAt).toISOString());
+  const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, new Date(retryAt).toISOString());
+  assert.equal(daily.lastFailureAt, new Date(NOW).toISOString());
+  assert.equal(daily.lastFailureCode, 'CADENCE_FAILED');
   assert.doesNotMatch(JSON.stringify(await store.listAnomalies()), /PRIVATE_DISPATCH_ERROR/);
 });
 

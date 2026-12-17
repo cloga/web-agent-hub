@@ -188,3 +188,23 @@ test('automatic dequeue excludes cordoned and shared-memory-pressure hosts; an e
   const stale = selectDequeueHost({ ...inputs, hostMap, nowMs: nowMs + 60_001, ...tainted });
   assert.equal(stale.chosen.hostId, 'sibling');
 });
+
+test('candidate routing prefers healthy resources even over write readiness, but explicit work can stay pinned', () => {
+  const group = 'mg_' + 'a'.repeat(32);
+  const measured = { cpuPct: 0, memoryPct: 10, sampledAtMs: nowMs };
+  const route = ({ load, candidates, preferredHostId = 'hot' }) => {
+    const hostMap = new Map([
+      ['hot', host({ machineGroupId: group, workspaceTree: [workspace(repo, ready)], loadSummary: { ...measured, ...load } })],
+      ['sibling', host({ machineGroupId: group, workspaceTree: [workspace(repo, ready)], loadSummary: measured })],
+      ['available', host({ activeTurnsCount: 3, loadSummary: measured })],
+    ]);
+    return selectDequeueHost({ ...inputs, isWriteTask: false, hostMap,
+      preferredHostId, candidateHostIds: candidates }).chosen.hostId;
+  };
+  assert.equal(route({ load: { memoryPct: 90 }, candidates: ['hot', 'sibling', 'available'] }), 'available');
+  assert.equal(route({ load: { diskFreePct: 5 }, candidates: ['hot', 'available'] }), 'available');
+  assert.equal(route({ load: { diskFreeGb: 1.99 }, candidates: ['hot', 'sibling', 'available'] }), 'sibling');
+  assert.equal(route({ load: { diskFreeGb: 1.99 }, candidates: ['hot'] }), 'hot');
+  assert.equal(route({ load: { memoryPct: 90, diskFreeGb: 1.99 } }), 'hot');
+  assert.equal(route({ load: { memoryPct: 90, sampledAtMs: nowMs - 60_001 }, candidates: ['hot', 'available'] }), 'hot');
+});

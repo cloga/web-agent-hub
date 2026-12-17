@@ -524,17 +524,26 @@ including the adapter wrapper.
 
 Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
 is a non-negative integer or `null` for missing, invalid or offline readings.
-`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`)
-and `freshness` of `"fresh"` when at least one metric is valid, otherwise
-`"unknown"`. Offline hosts and samples older than 60 seconds have unknown
-load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
-origin; it neither grants host access nor reports other members of the group.
+`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`).
+It also reports `diskFreePct` and `diskFreeGb` (GiB available to the adapter on
+the first measurable workspace volume, falling back to the home volume), and
+`orphanWorktreesCount`, a bounded count of Git-prunable entries in the managed
+and Copilot worktree roots. The worktree probe is read-only and does not
+report local paths. These three measurements
+are `null` when unavailable. `freshness` is `"fresh"` when at least one
+measurement is valid; offline hosts and samples older than 60 seconds have
+unknown load. The optional `machineGroupId` is an opaque identifier scoped to
+this Hub origin; it neither grants host access nor reports other members.
 
 For new direct implementation/refactor orders, Super Master can pass
 `projectRepo` and up to eight `candidateHostIds` with the task-specific tools
 already checked. The Hub filters by host/workspace ACLs, toolchain and
 execution readiness, same-repo verified push and PR capability, then ranks by
-physical-machine pressure. It counts active and queued work across visible
+physical-machine pressure. Fresh memory usage at or above 90% yields
+`memory_high`; disk at or below 5% free or below 2 GiB free yields `disk_low`.
+Both yield `critical`; otherwise pressure is `none`. Candidate work orders
+prefer a non-saturated eligible node; an explicit `targetHostId` can still
+reach a saturated host for diagnostics. The Hub counts active and queued work across visible
 sibling nodes but takes the maximum fresh CPU and memory sample per machine
 instead of adding them. Missing/stale load and missing queue depth are not
 idle observations. Placement uses the latest heartbeat; it does not promise
@@ -542,6 +551,16 @@ atomic coordination between concurrent dispatches. On one machine, stagger
 heavy work. Explicit host targets still use `targetHostId`. A timeout
 continuation may keep its original host for a host-recorded, unpushed
 checkpoint only when capability checks and readiness ranking still permit it.
+
+The Hub records `updateAvailableSince` on the first heartbeat below the
+recommended release and clears it on convergence (including the bundle digest
+when reported). The directory and Daily Proactive show `updateLagHours` and
+flag `updateStale` after 24 hours. Daily Proactive also reports sustained update
+lag, resource pressure, five or more detected orphan worktrees, failed Git
+discovery on visible Git workspaces, and push warnings from GitHub auth. Managed
+checkouts and local `.git` directory or worktree-file markers can establish
+Git presence even when the binary cannot provide repository metadata.
+These warnings do not authorize login, cleanup, upgrades, or restarts.
 
 DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
 including preparation. Set `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (default `4`,

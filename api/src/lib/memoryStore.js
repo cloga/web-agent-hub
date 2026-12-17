@@ -15,7 +15,7 @@ const { toolTelemetryProjection } = require('./toolTelemetry');
 const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, superMasterMemoryPartition,
+  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, updateHostLag, superMasterMemoryPartition,
   MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
@@ -176,7 +176,7 @@ class MemoryStore {
     this._ledgerRevision += 1;
   }
 
-  async upsertHost(host, { onCommitted } = {}) {
+  async upsertHost(host, { onCommitted, isUpdateAvailable } = {}) {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
@@ -202,6 +202,7 @@ class MemoryStore {
       updatedAt: now,
       lastSeenAt: now,
     };
+    updateHostLag(merged, existing, isUpdateAvailable);
     const record = { ...fitHostRecordToBudget(omitLegacyHostLimits(merged)), ...readHostCordon(existing) };
     this.hosts.set(host.hostId, record);
     onCommitted?.(existing.hostId ? existing : null);

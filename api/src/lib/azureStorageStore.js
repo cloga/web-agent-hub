@@ -20,7 +20,7 @@ const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, sanitizeHostCapabilities,
+  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
   messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
@@ -343,7 +343,7 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
-  async upsertHost(host, { maxRetries = 8, onCommitted } = {}) {
+  async upsertHost(host, { maxRetries = 8, onCommitted, isUpdateAvailable } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
@@ -383,7 +383,7 @@ class AzureStorageStore {
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
       const askRuntimeId = Object.hasOwn(host, 'askRuntimeId') ? host.askRuntimeId : parsed.askRuntimeId;
-      const record = fitHostRecordToBudget({
+      const merged = {
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
         adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
@@ -409,9 +409,12 @@ class AzureStorageStore {
         ...(askRuntimeId ? { askRuntimeId } : {}),
         ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
+        ...(Object.hasOwn(parsed, 'updateAvailableSince') ? { updateAvailableSince: parsed.updateAvailableSince } : {}),
         lastSeenAt: now,
         updatedAt: now,
-      });
+      };
+      updateHostLag(merged, parsed, isUpdateAvailable);
+      const record = fitHostRecordToBudget(merged);
       return {
         record: { ...record, ...cordon },
         previous: existing ? { ...parsed, ...cordon } : null,

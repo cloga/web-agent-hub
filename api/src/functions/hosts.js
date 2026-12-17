@@ -21,7 +21,8 @@ const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = requir
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
+  projectHostTelemetry } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
@@ -39,6 +40,7 @@ const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const HEARTBEAT_PATROL_RETRY_MS = 30_000;
+const HOUR_MS = 60 * 60 * 1000;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -201,6 +203,7 @@ function sanitizeWorkspaceTree(raw) {
       title,
       path: wsPath,
       ...(ws.managed ? { managed: true } : {}),
+      ...(ws.gitWorkspace === true ? { gitWorkspace: true } : {}),
       ...(git ? { git } : {}),
       sessions,
     });
@@ -366,6 +369,9 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
   const version = (hb && hb.version) || '';
   const recommended = recommendedAdapterRelease(adapterType);
+  const updateAvailable = isHostUpdateAvailable(adapterType, hb, recommended);
+  const updateSinceMs = updateAvailable ? Date.parse(hb.updateAvailableSince) : NaN;
+  const updateLagMs = Number.isFinite(updateSinceMs) ? Math.max(0, now - updateSinceMs) : null;
   const anySessionBusy = filteredTree.some((ws) => Array.isArray(ws.sessions) && ws.sessions.some((s) => Boolean(s && s.busy)));
   const capacity = normalizeHostCapacity(hb || {}, { legacyBusy: anySessionBusy });
   const mcpServers = (hb && Array.isArray(hb.mcpServers)) ? hb.mcpServers : [];
@@ -380,6 +386,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     managed: Boolean(node),
     online,
     ...capacity,
+    ...projectHostTelemetry(hb, now),
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '',
@@ -405,7 +412,10 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     version,
     recommendedVersion: recommended.version,
     ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
-    updateAvailable: isHostUpdateAvailable(adapterType, hb, recommended),
+    updateAvailable,
+    updateAvailableSince: updateLagMs === null ? null : new Date(updateSinceMs).toISOString(),
+    updateLagHours: updateLagMs === null ? null : updateLagMs / HOUR_MS,
+    updateStale: updateLagMs !== null && updateLagMs > 24 * HOUR_MS,
     updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
     createdAt: (node && node.createdAt) || null,
     tokenRotatedAt: (node && node.tokenRotatedAt) || null,
@@ -579,7 +589,10 @@ async function handleHostHeartbeat(request) {
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
-  }, { onCommitted: (prior) => { previous = prior; } });
+  }, {
+    onCommitted: (prior) => { previous = prior; },
+    isUpdateAvailable: (host) => isHostUpdateAvailable(node?.adapterType || host.adapterType, host),
+  });
   if (!record) {
     return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
   }
