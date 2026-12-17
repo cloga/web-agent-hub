@@ -59,6 +59,15 @@ test('memory upserts, archives and enforces concurrent owner capacity', async ()
   await assert.rejects(saveSuperMasterMemory(store, 'owner', { active: true }, { memoryId: saved.id }), { status: 400 });
 });
 
+test('repository memory scopes store a canonical GitHub identity from a URL', async () => {
+  const store = new MemoryStore();
+  const saved = await saveSuperMasterMemory(store, 'owner', entry({ scope: 'repo:ssh://git@github.com/Acme/Hub.git' }));
+  assert.equal(saved.scope, 'repo:acme/hub');
+  await assert.rejects(saveSuperMasterMemory(store, 'owner', entry({
+    scope: 'repo:https://user:fixture@github.com/acme/hub',
+  })), { code: 'INVALID_MEMORY' });
+});
+
 test('formatter is bounded, sorted, readonly-reference labeled and resilient on read failure', async () => {
   const entries = Array.from({ length: 40 }, (_, i) => ({
     ...entry({ title: `item-${i}`, content: '记'.repeat(400) }), id: String(i),

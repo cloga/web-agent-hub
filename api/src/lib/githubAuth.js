@@ -2,6 +2,7 @@
 
 const { isObject, uuid, display } = require('./azureAuth');
 const { opaqueMachineGroupId, normalizeHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
+const { normalizeGithubRepo: normalizeRepo } = require('./githubRepoAddress');
 
 const PROFILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
@@ -135,19 +136,10 @@ function githubDirectorySummary(raw) {
     profileId, status, login, checkedAt, refreshable, tokenExpiresAt, lastRefreshedAt, lastReason, lastTransitionAt, consecutiveFailures,
   })) };
 }
-function normalizeRepo(raw, wildcard = false) {
-  if (typeof raw !== 'string' || raw.length > 140) return '';
-  const value = raw.toLowerCase();
-  const parts = value.split('/');
-  if (parts.length !== 2 || !/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(parts[0])) return '';
-  if (wildcard && parts[1] === '*') return value;
-  return /^[a-z0-9._-]{1,100}$/.test(parts[1]) && !['.', '..'].includes(parts[1])
-    && !parts[1].endsWith('.git') ? value : '';
-}
 function configuredPremergeRepos(env = process.env) {
   const raw = env.HUB_GITHUB_PREMERGE_READ_REPO;
   return new Set(typeof raw === 'string'
-    ? raw.split(',').map((entry) => normalizeRepo(entry.trim())).filter(Boolean) : []);
+    ? raw.split(',').map((entry) => normalizeRepo(entry)).filter(Boolean) : []);
 }
 function premergeReadTokenForRepo(repo, env = process.env) {
   return configuredPremergeRepos(env).has(normalizeRepo(repo))

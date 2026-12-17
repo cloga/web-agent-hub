@@ -394,20 +394,20 @@ test('login dispatches only the authoritative client ID and only to capable host
 test('bindings normalize names, prefer exact repositories and prohibit paths/native isolation escapes', async (t) => {
   const { store } = setup(t);
   const result = await handlers.handlePutGithubBindings(request({ bindings: {
-    'Acme/*': { profileId: 'work', token: 'SECRET' }, 'ACME/Repo': { profileId: 'personal' },
+    'Acme/*': { profileId: 'work', token: 'SECRET' }, 'ssh://git@github.com/ACME/Repo.git': { profileId: 'personal' },
   } }));
   assert.equal(result.status, 200);
   assert.deepEqual(result.jsonBody.bindings, { 'acme/*': { profileId: 'work' }, 'acme/repo': { profileId: 'personal' } });
   assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'ACME/REPO'), { profileId: 'personal' });
   assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'acme/other'), { profileId: 'work' });
-  for (const name of ['../repo', 'acme/..', 'acme/.', 'https://github.com/acme/repo', 'acme/repo.git']) {
+  for (const name of ['../repo', 'acme/..', 'acme/.', 'https://github.com/acme/*', 'https://github.example/acme/repo']) {
     assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { [name]: { profileId: 'work' } } }))).status, 400);
   }
   for (const profileId of ['../work', 'default', 'native', '..', 'a/b', 'a'.repeat(49)]) {
     assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'acme/repo': { profileId } } }))).status, 400);
     assert.equal((await start(store, { profileId })).status, 400);
   }
-  assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'ACME/repo': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
+  assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'https://github.com/ACME/repo.git/': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
 });
 
 test('one-click personal binding uses verified profile login and never overwrites an explicit wildcard', async (t) => {

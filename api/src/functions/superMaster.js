@@ -28,6 +28,7 @@ const {
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
 const { githubDirectorySummary, hubPremergeReadiness, isValidProfileId, normalizeRepo, sanitizeGithubAuth } = require('../lib/githubAuth');
+const { REPO_CONTROL } = require('../lib/githubRepoAddress');
 const { readFactoryMetamonitorHeartbeat } = require('../lib/factoryMetamonitor');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
 const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
@@ -47,6 +48,7 @@ const {
   summarizeReasoningTelemetry,
 } = require('../lib/superMasterReasoning');
 const {
+  MAX_CAPABILITY_PACKS,
   SUPER_MASTER_POLICY_ACTIONS,
   buildCollabRunSummary,
   buildSuperMasterAskPrompt,
@@ -1875,7 +1877,12 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
   }
 
-  const validated = validateSuperMasterAskPayload(body);
+  const projectRepo = typeof body?.projectRepo === 'string' ? body.projectRepo : body?.projectRepo?.repo;
+  const canonicalRepo = normalizeRepo(projectRepo);
+  if (typeof projectRepo === 'string' && (REPO_CONTROL.test(projectRepo) || (!canonicalRepo && projectRepo.includes('/')))) {
+    return { status: 400, jsonBody: { code: 'INVALID_PROJECT_REPO', error: '请使用仓库名、owner/repo 或完整 GitHub 仓库地址。' } };
+  }
+  const validated = validateSuperMasterAskPayload(canonicalRepo ? { ...body, projectRepo: canonicalRepo } : body);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }
@@ -2574,7 +2581,16 @@ async function handleSuperMasterPolicyPut(request) {
   if (!caller.ok) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
-  const validated = validateSuperMasterPolicyInput(body);
+  const packs = body?.capabilityPacks;
+  const policyInput = Array.isArray(packs) && packs.length <= MAX_CAPABILITY_PACKS ? {
+    ...body,
+    capabilityPacks: packs.map((pack) => {
+      if (!pack || typeof pack !== 'object' || Array.isArray(pack)) return pack;
+      const { repo, url, ...settings } = pack;
+      return { ...settings, repo: normalizeRepo(repo || url) };
+    }),
+  } : body;
+  const validated = validateSuperMasterPolicyInput(policyInput);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
   }

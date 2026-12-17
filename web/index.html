@@ -987,7 +987,7 @@
                 type="text"
                 maxlength="1024"
                 class="text-input"
-                placeholder="GitHub owner/repo 或 Azure DevOps Git 地址"
+                placeholder="owner/repo 或完整 Git 仓库地址"
               />
               <input
                 id="room-repo-ref-input"
@@ -1012,7 +1012,7 @@
                 type="text"
                 maxlength="300"
                 class="text-input"
-                placeholder="其他工具箱仓库（可选，逗号分隔 owner/repo）"
+                placeholder="其他仓库（可选，逗号分隔 owner/repo 或完整地址）"
               />
             </div>
           </details>
@@ -1365,7 +1365,7 @@
             </div>
             <p class="mcp-settings-hint">挂载 GitHub 能力仓库后，任意宿主承载 Super Master 时都会只读同步到隔离目录 <code>.hub-capabilities/</code> 并加载按需 Skill 索引，不污染本机全局配置。</p>
             <div class="sm-cap-add-row">
-              <input id="sm-cap-repo-input" type="text" maxlength="120" placeholder="GitHub 仓库，如 org/repo" />
+              <input id="sm-cap-repo-input" type="text" maxlength="1024" placeholder="owner/repo 或完整 GitHub 仓库地址" />
               <input id="sm-cap-ref-input" type="text" maxlength="80" placeholder="分支或 SHA（默认 main）" value="main" />
               <button id="sm-cap-add-btn" type="button" class="btn-secondary">添加</button>
             </div>

@@ -7,7 +7,9 @@
     empty: ['No projects yet.', '还没有项目。'], loading: ['Loading…', '正在加载…'],
     name: ['Name', '名称'], slug: ['Slug', '短标识'], primaryRepo: ['Primary repository', '主仓库'],
     additionalRepos: ['Additional repositories (one per line)', '附加仓库（每行一个）'],
-    repoPlaceholder: ['GitHub owner/name or Azure DevOps Git URL', 'GitHub owner/name 或 Azure DevOps Git 地址'],
+    repoPlaceholder: ['e.g. https://github.com/owner/name', '例如 https://github.com/owner/name'],
+    repoHelp: ['Use owner/name or a full GitHub or Azure DevOps Git URL.', '支持 owner/name 或完整的 GitHub、Azure DevOps Git 地址。'],
+    slugHelp: ['1–64 lowercase letters, digits or hyphens.', '1–64 个小写字母、数字或连字符。'],
     description: ['Description', '描述'], instructions: ['Project instructions (do not enter credentials)', '项目规则（请勿输入凭据）'],
     defaultHostId: ['Preferred host ID (optional)', '首选宿主机 ID（可选）'],
     archived: ['Archived', '已归档'], save: ['Save', '保存'], remove: ['Delete project', '删除项目'],
@@ -208,13 +210,32 @@
       field.maxLength = max;
       field.required = required;
       if (long) field.rows = key === 'instructions' ? 4 : 2;
-      if (key === 'slug') field.pattern = '[a-z0-9\\-]{1,64}';
-      if (key === 'primaryRepo') { field.placeholder = label('repoPlaceholder'); field.readOnly = Boolean(project?.coordinatorSessionId); }
+      if (key === 'slug') {
+        field.pattern = '[a-z0-9\\-]{1,64}';
+        field.placeholder = 'my-project';
+      }
+      if (key === 'primaryRepo' || key === 'additionalRepos') field.placeholder = label('repoPlaceholder');
+      if (key === 'primaryRepo') field.readOnly = Boolean(project?.coordinatorSessionId);
       field.value = key === 'additionalRepos' ? (project?.additionalRepos || []).join('\n') : project?.[key] || '';
       fields[key] = field;
       const row = node('label', label(key));
       row.append(field);
+      if (key === 'slug' || key === 'primaryRepo') {
+        const hint = node('small', label(key === 'slug' ? 'slugHelp' : 'repoHelp'));
+        hint.id = `project-${key}-help`;
+        field.setAttribute('aria-describedby', hint.id);
+        row.append(hint);
+      }
+      if (key === 'additionalRepos') field.setAttribute('aria-describedby', 'project-primaryRepo-help');
       form.append(row);
+    }
+    if (!project) {
+      let suggestSlug = true;
+      fields.slug.addEventListener('input', () => { suggestSlug = false; });
+      fields.name.addEventListener('input', () => {
+        if (suggestSlug) fields.slug.value = fields.name.value.normalize('NFKD').replace(/\p{M}/gu, '')
+          .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, 64).replace(/-$/, '');
+      });
     }
     const archive = node('input');
     archive.type = 'checkbox';
@@ -246,7 +267,7 @@
       line.textContent = label('loading');
       try {
         const input = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
-        input.additionalRepos = input.additionalRepos.split('\n').map((repo) => repo.trim()).filter(Boolean);
+        input.additionalRepos = input.additionalRepos.split('\n').filter((repo) => repo.trim());
         input.archived = archive.checked;
         const data = await current.api(endpoint(project?.projectId), {
           method: deleting ? 'DELETE' : project ? 'PATCH' : 'POST',

@@ -2612,7 +2612,10 @@ test('source attempts bind the exact target and accept only claimed, host-confir
     if (['super_master.ask', 'super_master.ask_bound'].includes(event.type)) deliveries.set(event.hostId, event);
     return { ok: true, status: 202 };
   });
-  const res = await ask({ targets: ['legacy', 'worker'], async: true, overallTimeoutMs: 75000, projectRepo: 'sample/example',
+  const invalidRepo = await ask({ projectRepo: 'https://user:fixture@github.com/sample/example' });
+  assert.equal(invalidRepo.jsonBody.code, 'INVALID_PROJECT_REPO');
+  assert.equal(deliveries.size, 0);
+  const res = await ask({ targets: ['legacy', 'worker'], async: true, overallTimeoutMs: 75000, projectRepo: 'ssh://git@github.com/Sample/Example.git',
     workspaceId: 'ws', question: 'Synthetic question does not belong in the snapshot',
     askRuntimeId: otherRuntime, sourceAttempts: [{ hostId: 'sm' }] });
   assert.equal(res.status, 200);
@@ -5383,7 +5386,8 @@ test('Super Master preferredModel cross-host fallback & capabilityPacks policy v
       headers: { cookie },
       body: {
         capabilityPacks: [
-          { repo: 'https://github.com/alice/engineering-toolkit.git', ref: 'main', enabled: true },
+          { repo: 'ssh://git@github.com/Alice/Engineering-Toolkit.git', ref: 'main', enabled: true },
+          { repo: 'https://github.com/alice/engineering-toolkit.git/', ref: 'main', enabled: true },
         ],
       },
     }));

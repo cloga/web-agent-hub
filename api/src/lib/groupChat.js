@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
 const { isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
+const { REPO_CONTROL, parseGithubRepo } = require('./githubRepoAddress');
 
 const MAX_ROOM_PARTICIPANTS = 8;
 const MAX_ALL_FANOUT = MAX_ROOM_PARTICIPANTS;
@@ -24,7 +25,7 @@ const MAX_ROOM_TOOLKITS = 5;
 
 const SAFE_REPO_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const GITHUB_REPO_SHORTHAND_RE = /^([a-zA-Z0-9][a-zA-Z0-9._-]{0,99})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,99})(?:\.git)?$/;
-const SAFE_REPO_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
+const SAFE_REPO_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const SAFE_GIT_REF_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
 
 function getPresetToolkits(env = process.env) {
@@ -110,72 +111,41 @@ function normalizeGitRepoSpec(raw) {
     const ref = validateGitRef(rawRef);
     return { repo: ado.repo, url: ado.url, ...(ref ? { ref } : {}) };
   }
-  const hasControl = /[\x00-\x1f\x7f-\x9f]/.test(rawUrl);
+  const invalidAddress = rawUrl.length > 1024 || REPO_CONTROL.test(rawUrl);
   rawUrl = rawUrl.trim();
-  if (!rawUrl) return null;
-  if (hasControl || /[\s"'`$|;&<>()\\]/.test(rawUrl) || rawUrl.startsWith('-')
-    || /\/(?:\.|%2e){1,2}(?=\/|$)/i.test(rawUrl.split(/[?#]/, 1)[0])) {
+  if (!rawUrl && !invalidAddress) return null;
+  if (invalidAddress || /[\s"'`$|;&<>()\\?#]/.test(rawUrl)) {
     throw new Error('仓库地址包含非法字符或格式不受支持。');
   }
 
-  let host = '';
-  let owner = '';
-  let name = '';
-  let cloneUrl = '';
-
-  const shorthandMatch = GITHUB_REPO_SHORTHAND_RE.exec(rawUrl);
-  if (shorthandMatch) {
-    host = 'github.com';
-    owner = assertSafeRepoSegment(shorthandMatch[1], 'Owner');
-    name = assertSafeRepoSegment(shorthandMatch[2].replace(/\.git$/i, ''), '名称');
-    cloneUrl = `https://github.com/${owner}/${name}.git`;
-  } else if (/^git@([^:/]+):([^/]+)\/(.+)$/.test(rawUrl)) {
-    const m = /^git@([^:/]+):([^/]+)\/(.+)$/.exec(rawUrl);
-    host = String(m[1] || '').toLowerCase();
-    if (!SAFE_REPO_HOST_RE.test(host) || isAdoGitHost(host)) {
-      throw new Error(`非法的 Git 远端主机名：${host}`);
-    }
-    const rawName = String(m[3] || '').replace(/\/+$/, '').replace(/\.git$/i, '');
-    if (rawName.includes('/')) {
-      throw new Error('仅支持两段式仓库路径（owner/repo）。');
-    }
-    owner = assertSafeRepoSegment(m[2], 'Owner');
-    name = assertSafeRepoSegment(rawName, '名称');
-    cloneUrl = `git@${host}:${owner}/${name}.git`;
-  } else {
-    let parsed;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      throw new Error('仓库地址格式无效，请使用 owner/repo、https:// 或 git@host:owner/repo 格式。');
-    }
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') {
-      throw new Error(`仅允许 https:// 或 ssh:// 协议的 Git 仓库（不支持 ${parsed.protocol}）。`);
-    }
-    host = String(parsed.hostname || '').toLowerCase();
-    if (!SAFE_REPO_HOST_RE.test(host) || isAdoGitHost(host)) {
-      throw new Error(`非法的 Git 远端主机名：${host}`);
-    }
-    const parts = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
-    if (parts.length !== 2) {
-      throw new Error('仓库地址需包含完整的 owner/repo 路径。');
-    }
-    owner = assertSafeRepoSegment(parts[0], 'Owner');
-    name = assertSafeRepoSegment(parts[1].replace(/\.git$/i, ''), '名称');
-    cloneUrl = parsed.protocol === 'ssh:'
-      ? `ssh://git@${host}${parsed.port ? `:${parsed.port}` : ''}/${owner}/${name}.git`
-      : `https://${host}${parsed.port ? `:${parsed.port}` : ''}/${owner}/${name}.git`;
+  const ref = validateGitRef(rawRef);
+  const refField = ref ? { ref } : {};
+  const github = parseGithubRepo(rawUrl);
+  if (github) {
+    assertSafeRepoSegment(github.repo.split('/')[1], '名称');
+    return { ...github, ...refField };
   }
 
-  const ref = validateGitRef(rawRef);
-  const canonicalRepo = host === 'github.com'
-    ? `${owner.toLowerCase()}/${name.toLowerCase()}`
-    : `${host}/${owner.toLowerCase()}/${name.toLowerCase()}`;
-
+  const scp = /^git@([a-z0-9.-]+):(.+)$/i.exec(rawUrl);
+  const remote = /^(https:\/\/|ssh:\/\/(?:git@)?)([a-z0-9.-]+)(?::(\d{1,5}))?\/(.+)$/i.exec(rawUrl);
+  const host = (scp?.[1] || remote?.[2] || '').toLowerCase();
+  if (!host) throw new Error('仓库地址格式无效，请使用 owner/repo、https:// 或 SSH Git 地址。');
+  if (host.length > 122 || !SAFE_REPO_HOST_RE.test(host) || isAdoGitHost(host)
+    || host === 'github.com' || host === 'www.github.com') {
+    throw new Error('Git 远端主机名或仓库地址格式无效。');
+  }
+  const port = remote?.[3] ? Number(remote[3]) : undefined;
+  if (port !== undefined && (port < 1 || port > 65535)) throw new Error('Git 远端端口无效。');
+  const parts = (scp?.[2] || remote[4]).replace(/\/$/, '').split('/');
+  if (parts.length !== 2) throw new Error('仓库地址需包含完整的 owner/repo 路径。');
+  const owner = assertSafeRepoSegment(parts[0], 'Owner');
+  const name = assertSafeRepoSegment(parts[1].replace(/\.git$/i, ''), '名称');
+  const transport = scp ? `git@${host}:` : remote[1].toLowerCase().startsWith('ssh:')
+    ? `ssh://git@${host}${port ? `:${port}` : ''}/` : `https://${host}${port && port !== 443 ? `:${port}` : ''}/`;
   return {
-    repo: canonicalRepo,
-    url: cloneUrl,
-    ...(ref ? { ref } : {}),
+    repo: `${host}/${owner}/${name}`.toLowerCase(),
+    url: `${transport}${owner}/${name}.git`,
+    ...refField,
   };
 }
 
@@ -203,6 +173,7 @@ function normalizeToolkits(rawToolkits, env = process.env) {
     let rawId = '';
     let rawName = '';
     if (typeof item === 'string') {
+      if (REPO_CONTROL.test(item)) throw new Error('仓库地址包含非法字符或格式不受支持。');
       const trimmed = item.trim();
       if (!trimmed) continue;
       if (trimmed.includes('/')) {
@@ -252,7 +223,8 @@ function matchWorkspaceForRepo(workspaceTree, targetRepo, {
   preferredWorkspaceId = '',
   hiddenWorkspaceIds = [],
 } = {}) {
-  const repoKeyFor = (value) => parseAdoGitRepo(value)?.repo || String(value || '').trim().toLowerCase();
+  const repoKeyFor = (value) => parseAdoGitRepo(value)?.repo || parseGithubRepo(value)?.repo
+    || String(value || '').trim().toLowerCase();
   const repoKey = repoKeyFor(targetRepo);
   if (!repoKey) return { status: 'none', matched: null, candidates: [] };
   const hiddenSet = new Set((Array.isArray(hiddenWorkspaceIds) ? hiddenWorkspaceIds : []).map(String));

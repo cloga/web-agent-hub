@@ -26,7 +26,9 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 
 - Owner-only config/bindings/login/action/cancel/poll; host tokens must match route hosts.
   Sessions must belong to the current owner and exact host; disabled nodes fail closed.
-- Bindings normalize `owner/repo` or `owner/*`, exact wins; `default`/`native` are reserved.
+- Bindings accept `owner/repo` or a full GitHub repository address (HTTPS, `git@github.com:owner/repo`, or `ssh://git@github.com/owner/repo`, with optional `.git` or trailing slash). They store lowercase `owner/repo`; exact matches win over shorthand `owner/*`. `default`/`native` are reserved. Do not paste credentials, issue/branch links, queries, or fragments.
+
+  Address forms verified 2026-12-17 against [GitHub remote repositories](https://docs.github.com/en/get-started/git-basics/about-remote-repositories), [Git transport syntax](https://git-scm.com/book/en/v2/Git-on-the-Server-The-Protocols), and [Azure Repos cloning](https://learn.microsoft.com/en-us/azure/devops/repos/git/clone?view=azure-devops). Recheck the Web/API parity tests if a provider or transport is added. Projects, rooms and Azure bindings retain their existing Azure DevOps support; GitHub-only bindings and capability packs do not accept other providers.
 - After GitHub.com login, owner settings offer one-click personal bindings from the online host's
   authenticated profile inventory. `POST /api/github-auth/hosts/{hostId}/personal-binding`
   accepts `{repo,profileId}` only if `repo` is the case-insensitive `<login>/*` and the target

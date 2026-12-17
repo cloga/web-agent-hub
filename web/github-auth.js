@@ -716,9 +716,9 @@
       this.bindingSummary.tabIndex = -1;
       this.bindingList = node('div');
       const form = node('form', '', 'azure-form github-auth-form auth-binding-form');
-      const repo = input(form, '仓库 owner/repo 或 owner/*', 140);
+      const repo = input(form, 'GitHub 仓库地址（或 owner/*）', 1024);
       const profile = input(form, '绑定 profile', 48, PROFILE.source);
-      repo.placeholder = 'example-owner/* 或 example-owner/web-agent-hub';
+      repo.placeholder = 'https://github.com/owner/repo';
       profile.placeholder = '如 example-owner';
       this.profileOptions = node('datalist');
       this.profileOptions.id = 'github-binding-profile-options';
@@ -730,8 +730,13 @@
       form.append(this.profileOptions, actions);
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
+        const key = window.HubGitRepoInput.normalizeGithub(repo.value, true);
+        if (!key) {
+          this.panelError.textContent = '请输入 owner/repo、完整 GitHub 仓库地址或 owner/*。';
+          return;
+        }
         save.disabled = true;
-        if (await this.saveBindings({ ...this.bindings, [repo.value.trim().toLowerCase()]: { profileId: profile.value.trim() } })) form.reset();
+        if (await this.saveBindings({ ...this.bindings, [key]: { profileId: profile.value.trim() } })) form.reset();
         save.disabled = false;
       });
       this.root.append(heading, node('p', '凭据仅保留在宿主机隔离 profile。', 'settings-hint'),

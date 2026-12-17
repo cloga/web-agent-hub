@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { REPO_CONTROL, normalizeGithubRepo } = require('./githubRepoAddress');
 
 const MAX_MEMORY_ITEMS = 40;
 const MAX_MEMORY_PROMPT_CHARS = 2400;
@@ -13,6 +14,13 @@ const FIELDS = new Set(['id', 'dedupeKey', 'category', 'title', 'content', 'scop
 
 function memoryError(status, code, message) {
   return Object.assign(new Error(message), { status, code });
+}
+
+function normalizeScope(scope) {
+  if (typeof scope !== 'string' || REPO_CONTROL.test(scope)) return '';
+  if (/^(global|host:[a-zA-Z0-9_-]{1,80})$/.test(scope)) return scope;
+  const repo = scope.startsWith('repo:') && normalizeGithubRepo(scope.slice(5));
+  return repo ? `repo:${repo}` : '';
 }
 
 function validateInput(input) {
@@ -36,9 +44,8 @@ function validateInput(input) {
   }
   if (Object.hasOwn(input, 'category') && !MEMORY_CATEGORIES.includes(input.category)) bad('Invalid category.');
   if (Object.hasOwn(input, 'source') && !SOURCES.includes(input.source)) bad('Invalid source.');
-  if (Object.hasOwn(input, 'scope') && (typeof input.scope !== 'string'
-    || !/^(global|repo:[a-zA-Z0-9_.-]{1,100}\/[a-zA-Z0-9_.-]{1,100}|host:[a-zA-Z0-9_-]{1,80})$/.test(input.scope))) {
-    bad('scope must be global, repo:<owner/name> or host:<hostId>.');
+  if (Object.hasOwn(input, 'scope') && !normalizeScope(input.scope)) {
+    bad('scope must be global, repo:<owner/name or GitHub URL> or host:<hostId>.');
   }
   for (const field of ['pinned', 'active']) {
     if (Object.hasOwn(input, field) && typeof input[field] !== 'boolean') bad(`${field} must be boolean.`);
@@ -74,6 +81,7 @@ async function saveSuperMasterMemory(store, memberId, input, { memoryId = '' } =
       ...existing, ...fields, id, createdAt: existing ? existing.createdAt : now, updatedAt: now,
     };
     validateInput(Object.fromEntries(Object.entries(next).filter(([key]) => FIELDS.has(key))));
+    next.scope = normalizeScope(next.scope);
     if (!next.category || !next.title || !next.content) {
       throw memoryError(400, 'INVALID_MEMORY', 'category, title and content are required.');
     }

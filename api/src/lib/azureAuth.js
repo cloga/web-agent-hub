@@ -1,11 +1,11 @@
 'use strict';
 
 const { parseAdoGitRepo } = require('./adoGit.cjs');
+const { normalizeGithubRepo } = require('./githubRepoAddress');
 
 // Credentials stay on hosts. Only bounded display metadata and bindings cross this boundary.
 const PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const REPO_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]{1,100}$/;
 const MAX_PROFILES = 16;
 const ERROR_CODES = new Set([
   'cli_unavailable', 'auth_required', 'login_failed', 'timeout', 'cancelled',
@@ -91,11 +91,7 @@ function azureDirectorySummary(raw) {
   };
 }
 function normalizeRepo(raw) {
-  const ado = parseAdoGitRepo(raw);
-  if (ado) return ado.repo;
-  if (typeof raw !== 'string' || raw.length > 140) return '';
-  const repo = raw.toLowerCase();
-  return REPO_RE.test(repo) && !repo.split('/').some((part) => part === '.' || part === '..' || part.endsWith('.git')) ? repo : '';
+  return parseAdoGitRepo(raw)?.repo || normalizeGithubRepo(raw);
 }
 function invalidInput() {
   return Object.assign(new Error('Invalid Azure configuration.'), { code: 'invalid_azure_config' });
