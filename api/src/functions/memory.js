@@ -11,6 +11,7 @@ const {
   projectMemory, projectRepoScopes, saveHubMemory, sortHubMemory,
 } = require('../lib/hubMemory');
 const { readMemoryTurn, validBatch } = require('../lib/hubMemoryTurns');
+const { listDreamingProposals, reviewDreamingProposal } = require('../lib/hubMemoryProposals');
 
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 const failure = (status, code, error) => reply(status, { ok: false, code, error });
@@ -163,10 +164,37 @@ async function handleReadMemoryTurn(request) {
   }
 }
 
+async function handleMemoryProposals(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return failure(401, 'UNAUTHORIZED', 'Member authentication required.');
+  if (member.role !== ROLES.OWNER) return failure(403, 'DREAMING_OWNER_REQUIRED', 'Only the memory owner can review proposals.');
+  const store = getStore();
+  try {
+    if (request.method === 'GET') return reply(200, await listDreamingProposals(store, member));
+    if (request.method !== 'POST') return failure(405, 'INVALID_DREAMING_REVIEW', 'Method not allowed.');
+    const body = await json(request);
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'revision')) {
+      return failure(400, 'INVALID_DREAMING_REVIEW', 'Supply the reviewed proposal revision.');
+    }
+    const { proposalId, action } = request.params || {};
+    return reply(200, { proposal: await reviewDreamingProposal(store, member, proposalId, action, body.revision) });
+  } catch (error) {
+    if ([400, 403, 404, 409, 410].includes(error.status)) return failure(error.status, error.code, error.message);
+    console.warn('[hub-memory] Dreaming review storage unavailable.');
+    return failure(503, 'MEMORY_UNAVAILABLE', 'Memory storage unavailable. Retry later.');
+  }
+}
+
 const handleSuperMasterMemory = (request) => handleMemory(request, { legacy: true });
 const handleProjectMemories = (request) => handleMemory(request, { projectPath: true });
 app.http('hubMemory', {
   methods: ['GET', 'POST'], authLevel: 'anonymous', route: 'memory', handler: (request) => handleMemory(request),
+});
+app.http('hubMemoryProposals', {
+  methods: ['GET'], authLevel: 'anonymous', route: 'memory/proposals', handler: handleMemoryProposals,
+});
+app.http('hubMemoryProposalReview', {
+  methods: ['POST'], authLevel: 'anonymous', route: 'memory/proposals/{proposalId}/{action}', handler: handleMemoryProposals,
 });
 app.http('hubMemoryItem', {
   methods: ['GET', 'PATCH', 'DELETE'], authLevel: 'anonymous', route: 'memory/{memoryId}', handler: (request) => handleMemory(request),
@@ -175,4 +203,4 @@ app.http('hubMemoryTurnBatch', {
   methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/turns/{turnId}/memory', handler: handleReadMemoryTurn,
 });
 
-module.exports = { handleMemory, handleReadMemoryTurn, handleSuperMasterMemory, handleProjectMemories };
+module.exports = { handleMemory, handleReadMemoryTurn, handleMemoryProposals, handleSuperMasterMemory, handleProjectMemories };

@@ -1745,14 +1745,22 @@ class AzureStorageStore {
   }
 
   async listSuperMasterMemory(memberId) {
+    return this._listMemoryRows(memberId, 'item');
+  }
+
+  async listHubMemoryProposals(memberId) {
+    return this._listMemoryRows(memberId, 'proposal');
+  }
+
+  async _listMemoryRows(memberId, prefix) {
     await this._ensureInit();
     const partition = superMasterMemoryPartition(memberId);
     const items = [];
     for await (const entity of this.sessionsTable.listEntities({
-      queryOptions: { filter: `PartitionKey eq '${partition}'` },
+      queryOptions: { filter: `PartitionKey eq '${partition}' and RowKey ge '${prefix}:' and RowKey lt '${prefix};'` },
     })) {
-      if (entity.rowKey.startsWith('item:')) {
-        const record = this._parseMemoryRow(entity);
+      if (entity.rowKey.startsWith(`${prefix}:`)) {
+        const record = this._parseMemoryRow(entity, prefix);
         if (record) items.push(record);
       }
     }
@@ -1760,10 +1768,10 @@ class AzureStorageStore {
     return items;
   }
 
-  _parseMemoryRow(entity) {
+  _parseMemoryRow(entity, prefix = 'item') {
     try {
       const entry = JSON.parse(entity.payloadJson);
-      if (entry && `item:${entry.id}` === entity.rowKey) return entry;
+      if (entry && `${prefix}:${entry.id}` === entity.rowKey) return entry;
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
     }
@@ -1787,26 +1795,54 @@ class AzureStorageStore {
   deleteProject(memberId, projectId, options) { return projects.deleteAzureProject(this, memberId, projectId, options); }
 
   async mutateSuperMasterMemory(memberId, mutator) {
+    return this._mutateMemoryPartition(memberId, (items) => {
+      const next = mutator(items);
+      return { items: Array.isArray(next) ? next : [next], result: Array.isArray(next) ? next[0] : next };
+    });
+  }
+
+  async mutateHubMemoryProposals(memberId, runId, mutator) {
+    return this._mutateMemoryPartition(memberId, mutator, { proposals: true, runId });
+  }
+
+  async _mutateMemoryPartition(memberId, mutator, { proposals = false, runId } = {}) {
     await this._ensureInit();
     const partitionKey = superMasterMemoryPartition(memberId);
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      let guard = null;
-      try {
-        guard = await this.sessionsTable.getEntity(partitionKey, 'guard');
-      } catch (error) {
-        if (error.statusCode !== 404) throw error;
+    const get = async (rowKey) => {
+      try { return await this.sessionsTable.getEntity(partitionKey, rowKey); }
+      catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
       }
-      const next = mutator(await this.listSuperMasterMemory(memberId));
-      const writes = Array.isArray(next) ? next : [next];
+    };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const guard = await get('guard');
+      const receipt = runId ? await get(`dream_run:${runId}`) : null;
+      const next = await mutator(await this.listSuperMasterMemory(memberId),
+        proposals ? await this.listHubMemoryProposals(memberId) : [], receipt ? JSON.parse(receipt.payloadJson) : null);
+      const action = (prefix, item, method = 'upsert') => {
+        const entity = { partitionKey, rowKey: `${prefix}:${item.id}`, payloadJson: JSON.stringify(item) };
+        return method === 'create' ? ['create', entity] : ['upsert', entity, 'Replace'];
+      };
+      const writes = [
+        ...(next.items || []).map((item) => action('item', item)),
+        ...(next.proposals || []).map((item) => action('proposal', item)),
+        ...(next.receipt ? [action('dream_run', { ...next.receipt, id: runId }, 'create')] : []),
+      ];
+      if (!writes.length) return next.result;
       const guardEntity = { partitionKey, rowKey: 'guard', revision: crypto.randomUUID() };
       const actions = [
         guard ? ['update', guardEntity, 'Replace', { etag: guard.etag }] : ['create', guardEntity],
-        ...writes.map((item) => ['upsert', { partitionKey, rowKey: `item:${item.id}`, payloadJson: JSON.stringify(item) }, 'Replace']),
+        ...writes,
       ];
       try {
         // The partition guard serializes creates, edits and reactivation across Function instances.
-        await this.sessionsTable.submitTransaction(actions);
-        return writes[0];
+        const response = await this.sessionsTable.submitTransaction(actions);
+        const failure = response.subResponses.find(({ status }) => status < 200 || status >= 300);
+        if (failure || response.subResponses.length !== actions.length) {
+          throw Object.assign(new Error('Memory transaction did not confirm every write.'), { statusCode: failure?.status });
+        }
+        return next.result;
       } catch (error) {
         if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
       }

@@ -10043,7 +10043,9 @@
   }
 
   const smMemorySection = document.getElementById('sm-memory-section');
-  const smMemory = smMemorySection && window.HubMemory?.mount(smMemorySection, { api });
+  const smMemory = smMemorySection && window.HubMemory?.mount(smMemorySection, {
+    api, canReview: () => state.member?.role === 'owner',
+  });
 
   async function openSuperMasterPolicyModal() {
     if (!els.smPolicyModal) return;

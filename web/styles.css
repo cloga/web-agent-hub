@@ -64,6 +64,7 @@
 .sm-memory-list { display: grid; gap: 8px; margin: 8px 0; }
 .sm-memory-item { min-width: 0; padding: 8px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .sm-memory-item strong { font-size: 14px; }
+.sm-memory-diff { margin: 6px 0; font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
 .sm-memory-category { margin-left: 8px; font-size: 12px; color: var(--text-muted); }
 .sm-memory-item p {
   margin: 6px 0; font-size: 13px; line-height: 1.5; white-space: pre-wrap;

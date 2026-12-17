@@ -17,6 +17,15 @@
     none: ['No memories.', '暂无长期记忆。'], loading: ['Loading cloud memory…', '正在读取云端记忆…'],
     error: ['Could not read cloud memory.', '云端记忆读取失败'],
     fallback: ['Index unavailable for this scope: shorten or unpin entries, or archive old entries.', '此范围已回退为旧版参考区块：请缩短或取消置顶，或归档旧条目。'],
+    dreaming: ['Weekly Dreaming proposals', '每周 Dreaming 提案'], pending: ['pending', '待审'],
+    queueFull: ['Queue is full. New candidates may be skipped.', '队列已满，新建议可能被跳过。'],
+    noProposals: ['No proposals to review or undo.', '暂无可审阅或撤销的提案。'],
+    evidence: ['Work order evidence', '工单证据'], before: ['Before', '变更前'], after: ['After', '变更后'],
+    empty: ['No entry', '无条目'], replacement: ['Replace fact', '替代事实'],
+    apply: ['Apply', '应用'], ignore: ['Ignore', '忽略'], undo: ['Undo', '撤销'],
+    proposalAdd: ['Add', '新增'], proposalUpdate: ['Update', '更新'], applied: ['Applied', '已应用'],
+    reviewBy: ['Review by', '审阅截止'], tags: ['Tags', '标签'],
+    reviewError: ['Could not load Dreaming proposals.', 'Dreaming 提案读取失败'],
   };
   const label = (key) => copy[key]?.[window.SidebarI18n?.getLanguage() === 'en' ? 0 : 1] || key;
 
@@ -27,7 +36,7 @@
     return element;
   }
 
-  function mount(panel, { api, project, prefix = 'sm-memory' }) {
+  function mount(panel, { api, project, prefix = 'sm-memory', canReview = () => false }) {
     let editing = null;
     let version = 0;
     const projectQuery = project ? `?projectId=${encodeURIComponent(project.projectId)}` : '';
@@ -50,6 +59,13 @@
     }
     const inherited = section('inherited');
     const inheritedHosts = section('inheritedHosts');
+    const reviewQueue = section('dreaming');
+    const reviewStatus = node('p', '', 'mcp-settings-hint');
+    const reviewError = node('p', '', 'error-text hidden');
+    reviewQueue.container.id = `${prefix}-proposals`;
+    reviewStatus.setAttribute('aria-live', 'polite');
+    reviewError.setAttribute('role', 'alert');
+    reviewQueue.rows.before(reviewStatus, reviewError);
     const scope = field(form, project ? 'select' : 'input', 'scope');
     if (project) {
       for (const repo of [project.primaryRepo, ...project.additionalRepos]) scope.add(new Option(repo, `repo:${repo}`));
@@ -86,7 +102,7 @@
     for (const [name, element] of Object.entries({ status, error, list, refresh, add: save, cancel })) element.id = `${prefix}-${name}`;
     status.setAttribute('aria-live', 'polite');
     error.setAttribute('role', 'alert');
-    panel.append(filter ? filterForm : refresh, status, error, list, inherited.container, inheritedHosts.container, form);
+    panel.append(filter ? filterForm : refresh, status, error, list, inherited.container, inheritedHosts.container, form, reviewQueue.container);
     kind.addEventListener('change', updateExpiry);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -179,8 +195,75 @@
       error.classList.remove('hidden');
     }
 
+    function proposalCard(proposal) {
+      const { id, revision, mode, evidenceRef, reason, before, after, scope, reviewBy } = proposal;
+      const row = node('article', '', 'sm-memory-item');
+      const operation = { add: 'proposalAdd', update: 'proposalUpdate', archive: 'archive', replace: 'replacement' }[mode];
+      row.append(node('strong', `${label(operation)} · ${scope}`));
+      row.append(node('div', `${label('evidence')}: ${evidenceRef.roomId} / ${evidenceRef.workOrderId}`, 'sm-memory-diff'));
+      row.append(node('div', reason, 'sm-memory-diff'));
+      for (const [name, item] of [['before', before], ['after', after]]) {
+        const block = node('div', '', 'sm-memory-diff');
+        block.append(node('strong', label(name)));
+        if (item) {
+          const details = [item.category && label(item.category), item.memoryKind && label(item.memoryKind),
+            item.expiresAt && new Date(item.expiresAt).toLocaleString(),
+            item.tags?.length && `${label('tags')}: ${item.tags.join(', ')}`,
+            item.active === false && label('archive')].filter(Boolean);
+          block.append(node('div', item.title), node('div', item.content), node('div', details.join(' · '), 'mcp-settings-hint'));
+        } else block.append(node('div', label('empty')));
+        row.append(block);
+      }
+      const applied = proposal.status === 'applied';
+      row.append(node('div', applied ? label('applied') : `${label('reviewBy')}: ${new Date(reviewBy).toLocaleString()}`, 'mcp-settings-hint'));
+      const controls = node('div', '', 'sm-memory-actions');
+      const actionError = node('div', '', 'error-text hidden');
+      actionError.setAttribute('role', 'alert');
+      const actions = (applied ? ['undo'] : ['apply', 'ignore']).map((action) => button(action, async () => {
+        if (!canReview()) return;
+        for (const control of actions) control.disabled = true;
+        actionError.classList.add('hidden');
+        try {
+          await api(`/api/memory/proposals/${encodeURIComponent(id)}/${action}`, {
+            method: 'POST', body: JSON.stringify({ revision }),
+          });
+          await load();
+        } catch (failure) {
+          actionError.textContent = failure.message || label('reviewError');
+          actionError.classList.remove('hidden');
+        } finally {
+          for (const control of actions) control.disabled = false;
+        }
+      }));
+      controls.append(...actions);
+      row.append(controls, actionError);
+      return row;
+    }
+
+    async function loadProposals(request) {
+      const allowed = canReview();
+      reviewQueue.container.hidden = !allowed;
+      reviewQueue.rows.replaceChildren();
+      reviewError.classList.add('hidden');
+      if (!allowed) return;
+      reviewStatus.textContent = label('loading');
+      try {
+        const data = await api('/api/memory/proposals');
+        if (version !== request || !panel.isConnected || !canReview()) return;
+        reviewStatus.textContent = `${data.pendingCount}/${data.maxPending} ${label('pending')}`
+          + (data.pendingCount >= data.maxPending ? ` · ${label('queueFull')}` : '');
+        reviewQueue.rows.replaceChildren(...(data.proposals.length ? data.proposals.map(proposalCard) : [node('p', label('noProposals'))]));
+      } catch (failure) {
+        if (version !== request || !canReview()) return;
+        reviewStatus.textContent = '';
+        reviewError.textContent = failure.message || label('reviewError');
+        reviewError.classList.remove('hidden');
+      }
+    }
+
     async function load() {
       const request = ++version;
+      void loadProposals(request);
       const params = new URLSearchParams(projectQuery);
       const filtered = filter?.value.trim();
       if (filtered) params.set('scope', filtered);

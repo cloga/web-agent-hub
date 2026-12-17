@@ -3,7 +3,7 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { loadMembers, canMemberAccessAgentNode } = require('./auth');
 const { compareHostCapacity } = require('./hostCapacity');
-const { sanitizeId } = require('./protocol');
+const { ROLES, sanitizeId } = require('./protocol');
 const { scanSuperMasterProactive, loadProactiveScope, DAY_MS } = require('./superMasterProactive');
 const { resolveReadonlyCapability } = require('./superMaster');
 const { compactReasoningTelemetryForDreaming } = require('./superMasterReasoning');
@@ -12,6 +12,9 @@ const {
 } = require('./telemetryFlywheel');
 const { recordAnomaly } = require('./anomalyInbox');
 const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { eligibleMemory, hasSensitiveMemoryContent, memoryScope, normalizeScope } = require('./hubMemory');
+const { dreamingEvidenceInputs, evidenceKey, readDreamingReceipt } = require('./hubMemoryDreamingEvidence');
+const { queueDreamingProposals } = require('./hubMemoryProposals');
 
 const LEASE_MS = 5 * 60000;
 const MAX_ACTIONS = 3;
@@ -76,6 +79,7 @@ function publicState(session) {
         nextDueAt: task.lastSuccessAt
           ? new Date(Date.parse(task.lastSuccessAt) + def.intervalMs).toISOString() : null,
         lastFailureAt: task.lastFailureAt || null, lastFailureCode: task.lastFailureCode || null,
+        ...(task.proposalReceipt ? { proposalReceipt: task.proposalReceipt } : {}),
       };
     }),
   };
@@ -101,7 +105,15 @@ async function setSuperMasterCadence({ store, member, settings }) {
   }
   const updated = await store.mutateSession(session.sessionId, (latest) => {
     const state = stateOf(latest);
-    for (const [id, enabled] of Object.entries(settings)) state.tasks[id].enabled = enabled;
+    for (const [id, enabled] of Object.entries(settings)) {
+      state.tasks[id].enabled = enabled;
+      if (id === 'weekly_dreaming' && !enabled) {
+        delete state.tasks[id].dreamingRun;
+        for (const record of Object.values(state.actions)) {
+          if (actionTaskId(record) === id) delete record.dreamingEvidence;
+        }
+      }
+    }
     return { patch: patchFor(state) };
   });
   if (!updated.session) throw new Error('Cadence owner disappeared during settings update.');
@@ -192,7 +204,7 @@ function hasReadonlyRoute(scope, project = '') {
   }
 }
 
-function dreamingPrompt({ report, dreamingSessions }) {
+function dreamingPrompt({ report, dreamingSessions, proposalInputs, memories }, scope) {
   const { slowTools, failingTools, repeatCategories, deltaVsLastBaseline, ...core } = compactFlywheelForDreaming(report);
   const reasoningTelemetry = compactReasoningTelemetryForDreaming(report.reasoning);
   // The core contains only fixed metric/plane identifiers and scalar aggregates. Admit variable labels by byte size.
@@ -209,7 +221,26 @@ function dreamingPrompt({ report, dreamingSessions }) {
   const append = (list, value) => {
     list.push(value);
     if (!fits()) list.pop();
+    return list.at(-1) === value;
   };
+  const evidence = {};
+  const inputs = proposalInputs.filter((item) => item.scope === scope).slice(0, 3);
+  if (inputs.length) {
+    const review = {
+      instruction: 'Optionally end with one fenced json object {state:"weekly_dreaming",candidates:[{op,targetMemoryId,evidenceRef,reason,draft?}]}. Max 5. Add uses null ID; update/archive use a target ID. Copy only listed evidence refs. Reason max 240 chars. Add/update draft: scope,category (preference/decision/cluster_lesson/routing_rule), memoryKind (preference/decision/rule/fact), title (80), content (400), optional tags/expiresAt. Archive has no draft. No secrets, evidence quotes, or live status in memory.',
+      scope, evidence: [], targets: [],
+    };
+    metadata.memoryReview = review;
+    for (const { ref, summary, fingerprint } of inputs) {
+      if (append(review.evidence, { ref, ...summary })) evidence[evidenceKey(ref)] = fingerprint;
+    }
+    if (!review.evidence.length) delete metadata.memoryReview;
+    else {
+      for (const item of memories.filter((item) => memoryScope(item) === scope).slice(0, 5)) {
+        append(review.targets, { id: item.id, title: item.title, kind: item.memoryKind || item.category });
+      }
+    }
+  }
   const lists = [[digest.slowTools, slowTools], [digest.failingTools, failingTools], [digest.repeatCategories, repeatCategories]];
   for (const [target, rows] of lists) if (rows.length) append(target, rows[0]);
   if (deltaVsLastBaseline) {
@@ -223,7 +254,7 @@ function dreamingPrompt({ report, dreamingSessions }) {
   }
   for (const [target, rows] of lists) for (const row of rows.slice(1)) append(target, row);
   for (const session of dreamingSessions) append(metadata.sessions, session);
-  return render();
+  return { prompt: render(), evidence };
 }
 
 function readonlyBody(scope, finding, flywheel = null) {
@@ -234,11 +265,12 @@ function readonlyBody(scope, finding, flywheel = null) {
     ...(finding.investigation ? { evidence: finding.investigation, nextCheck: finding.suggestedAction } : {}),
   };
   const dreaming = Boolean(flywheel);
-  const prompt = dreaming ? dreamingPrompt(flywheel) : `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}`;
+  const { prompt, evidence } = dreaming ? dreamingPrompt(flywheel, normalizeScope(`repo:${route.projectRepo.repo}`))
+    : { prompt: `${READONLY_BOUNDARY}\n${JSON.stringify(metadata)}` };
   if (!dreaming && prompt.length > MAX_PROMPT_BYTES) {
     throw new Error('Readonly cadence prompt exceeds its bounded metadata budget.');
   }
-  return {
+  return { evidence, body: {
     title: dreaming ? 'Weekly readonly Dreaming' : `Readonly diagnosis: ${finding.defect}`,
     prompt, targetHostId: route.hostId, projectRepo: route.projectRepo,
     executionMode: 'readonly', taskType: 'readonly',
@@ -251,7 +283,7 @@ function readonlyBody(scope, finding, flywheel = null) {
       operation: dreaming ? 'dreaming' : 'diagnosis', dedupeKey: finding.dedupeKey,
       subjectHostId: finding.targetHostId, readiness: route.readiness,
     },
-  };
+  } };
 }
 
 async function reserveAction(store, ownerSession, def, taskToken, finding, body, nowMs, pendingKey, telemetryBaseline) {
@@ -268,10 +300,12 @@ async function reserveAction(store, ownerSession, def, taskToken, finding, body,
     if (!old && Object.keys(state.actions).length >= MAX_RECORDS) {
       return { abort: true, result: { capacityDeferred: true } };
     }
+    const prepared = !old && typeof body === 'function' ? body() : null;
     const record = old || {
       dispatchKey: `sm_auto_${hash([ownerSession.sessionId, key, token])}`,
-      taskId: def.taskId, finding, body: typeof body === 'function' ? body() : body || null,
+      taskId: def.taskId, finding, body: prepared?.body || null,
       startedAt: new Date(nowMs).toISOString(),
+      ...(prepared?.evidence && Object.keys(prepared.evidence).length ? { dreamingEvidence: prepared.evidence } : {}),
       ...(telemetryBaseline ? { telemetryBaseline } : {}),
     };
     record.token = token;
@@ -292,7 +326,7 @@ function settleAction(state, key, record, nowMs, abandoned) {
   };
 }
 
-async function finishAction(store, ownerSession, def, taskToken, reservation, nowMs, { abandoned = false, baseline } = {}) {
+async function finishAction(store, ownerSession, def, taskToken, reservation, nowMs, { abandoned = false, baseline, execution } = {}) {
   const { session, result } = await store.mutateSession(ownerSession.sessionId, (latest) => {
     const state = stateOf(latest);
     const record = state.actions[reservation.key];
@@ -302,6 +336,14 @@ async function finishAction(store, ownerSession, def, taskToken, reservation, no
     settleAction(state, reservation.key, record, nowMs, abandoned);
     if (abandoned && def.taskId !== 'daily_proactive') markFailure(task, ACTION_ABANDONED, nowMs);
     if (baseline) task.pendingTelemetryBaseline = baseline;
+    if (!abandoned && task.enabled !== false && record.dreamingEvidence) {
+      if (execution) {
+        task.dreamingRun = {
+          runId: record.dispatchKey, ...execution, hostId: record.body.targetHostId, startedAt: record.startedAt,
+          scope: normalizeScope(`repo:${record.body.projectRepo.repo}`), evidence: record.dreamingEvidence,
+        };
+      } else task.proposalReceipt = { status: 'unavailable' };
+    }
     return { patch: patchFor(state), result: true };
   });
   if (!session || !result) throw new Error('Cadence action completion lost its persistent CAS fence.');
@@ -328,6 +370,9 @@ async function runReservedAction({ store, ownerSession, member, scope, planned, 
       error.status = response?.status;
       throw error;
     }
+    const { workOrderId, nodes } = response.jsonBody.workOrder;
+    const { execSessionId, turnId } = nodes?.[planned.body.targetHostId] || {};
+    return execSessionId && turnId ? { workOrderId, execSessionId, turnId } : null;
   } else {
     if (typeof repair !== 'function') throw new Error('An idempotent backend repair callback is required for safe recovery.');
     const current = repairTarget(scope, planned.finding);
@@ -356,8 +401,9 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
   if (!reservation) return null;
   if (reservation.capacityDeferred) return 'capacityDeferred';
   const planned = reservation.record;
+  let execution;
   try {
-    await runReservedAction({ store, ownerSession, member, scope, planned, dispatch, repair });
+    execution = await runReservedAction({ store, ownerSession, member, scope, planned, dispatch, repair });
   } catch (error) {
     roomSweepSignal()?.throwIfAborted();
     if (actionAttempts(planned) < MAX_ATTEMPTS) throw error;
@@ -367,7 +413,7 @@ async function executeAction({ store, ownerSession, member, def, token, finding,
   }
   const confirmedBaseline = planned.telemetryBaseline || baseline;
   // Save the confirmed dispatch and pending capture together; a storage retry must not redispatch.
-  await finishAction(store, ownerSession, def, token, reservation, nowMs, { baseline: confirmedBaseline });
+  await finishAction(store, ownerSession, def, token, reservation, nowMs, { baseline: confirmedBaseline, execution });
   if (confirmedBaseline) await persistTelemetryBaseline(store, flywheel.baselineScope, confirmedBaseline);
   return planned.body ? 'dispatched' : 'repaired';
 }
@@ -405,6 +451,12 @@ async function runClaimedTask({
 }) {
   const daily = def.taskId === 'daily_proactive';
   const flywheel = daily ? null : await loadTelemetryFlywheel({ store, member, nowMs });
+  if (flywheel) {
+    flywheel.proposalInputs = dreamingEvidenceInputs(scope.orders, member, nowMs);
+    flywheel.memories = flywheel.proposalInputs.length
+      ? eligibleMemory(await store.listSuperMasterMemory(member.memberId), nowMs)
+        .filter((item) => !item.pinned && ![item.id, item.title].some(hasSensitiveMemoryContent)) : [];
+  }
   const { pending, abandoned } = pendingTelemetryBaseline ? { pending: [], abandoned: 0 }
     : await collectPendingActions({ store, ownerSession, def, token, nowMs, scope, flywheel });
   const deferredUnroutable = [];
@@ -449,6 +501,46 @@ async function runClaimedTask({
   if (await completeTask(store, ownerSession, def, token, result, nowMs)) outcome.completed++;
 }
 
+async function reconcileDreamingRun(store, member, ownerSession, nowMs) {
+  const taskOf = (session) => stateOf(session).tasks.weekly_dreaming;
+  const snapshot = taskOf(ownerSession);
+  const run = snapshot.dreamingRun;
+  if (member.role !== ROLES.OWNER || snapshot.enabled === false || !run || (run.nextPollMs || 0) > nowMs) return;
+  roomSweepSignal()?.throwIfAborted();
+  const { result: claimed } = await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const task = state.tasks.weekly_dreaming;
+    const current = task.dreamingRun;
+    if (task.enabled === false || current?.runId !== run.runId || (current.nextPollMs || 0) > nowMs) return { abort: true };
+    // Back off for queued/slow turns without adding another watcher or scanning any history.
+    current.nextPollMs = Math.min(Date.parse(current.startedAt) + DAY_MS,
+      nowMs + 60000 * (2 ** (current.polls || 0)));
+    current.polls = (current.polls || 0) + 1;
+    return { patch: patchFor(state), result: true };
+  }, { preserveUpdatedAt: true });
+  if (!claimed) return;
+  const receipt = nowMs >= Date.parse(run.startedAt) + DAY_MS
+    ? { status: 'expired' } : await readDreamingReceipt(store, member, ownerSession.sessionId, run);
+  if (receipt.status === 'running') return;
+  const isCurrent = async () => {
+    const latest = await store.getSession(ownerSession.sessionId);
+    roomSweepSignal()?.throwIfAborted();
+    const current = taskOf(latest);
+    return latest?.memberId === member.memberId && !latest.hidden && !latest.archivedAt
+      && current.enabled !== false && current.dreamingRun?.runId === run.runId;
+  };
+  const proposalReceipt = receipt.status === 'completed'
+    ? await queueDreamingProposals(store, member, run, receipt.content, nowMs, isCurrent) : { status: receipt.status };
+  await store.mutateSession(ownerSession.sessionId, (latest) => {
+    const state = stateOf(latest);
+    const current = state.tasks.weekly_dreaming;
+    if (current.dreamingRun?.runId !== run.runId) return { abort: true };
+    current.proposalReceipt = proposalReceipt;
+    delete current.dreamingRun;
+    return { patch: patchFor(state) };
+  }, { preserveUpdatedAt: true });
+}
+
 async function runSuperMasterCadence({
   store, nowMs = Date.now(), dispatch, repair, members = loadMembers(), triggerHostId,
 }) {
@@ -466,6 +558,7 @@ async function runSuperMasterCadence({
         && !s.hidden && !['super_master_verifier', 'super_master_lead_triage'].includes(s.sessionRole) && s.hostId === triggerHostId))) continue;
     const ownerSession = await authoritativeSession(store, member, sessions);
     if (!ownerSession) continue;
+    await reconcileDreamingRun(store, member, ownerSession, nowMs);
     let scope;
     let scan;
     for (const def of DEFINITIONS) {
