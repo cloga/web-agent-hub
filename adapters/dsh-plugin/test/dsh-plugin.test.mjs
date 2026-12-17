@@ -996,6 +996,7 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'lookup_document', readOnly: true },
       { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents' },
       { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents' },
+      { kind: 'custom-tool', toolName: 'create_project' },
       ...[...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS].map((toolName) => ({ kind: 'mcp', toolName })),
     ]) {
       assert.equal(isPermissionAllowedUnderLocalEditPolicy(req, policy), true, JSON.stringify(req));
@@ -1010,6 +1011,8 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'dispatch_task', serverName: 'untrusted' },
       { kind: 'mcp', toolName: 'list_repo_pull_requests', serverName: 'untrusted', readOnly: true },
       { kind: 'mcp', toolName: 'get_github_auth_status', serverName: 'untrusted', readOnly: true },
+      { kind: 'mcp', toolName: 'create_project', serverName: 'untrusted', readOnly: true },
+      { kind: 'custom-tool', toolName: 'create_project', readOnly: false },
       { kind: 'url', managedApprovalRequired: true }, { kind: 'read', requestSandboxBypass: true },
       { kind: 'hook' }, { kind: 'memory' }, {},
     ]) {
