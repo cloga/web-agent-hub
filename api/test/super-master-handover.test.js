@@ -1116,11 +1116,13 @@ test('native context: a room sweep retries an interrupted single wake before bat
     interrupted = await enqueue(...args);
     throw new Error('Interrupted before wake activation');
   }, { times: 1 });
-  await assert.rejects(reconcileAllExpiredRoomBatches(store), /Interrupted before wake activation/);
+  const deferred = await reconcileAllExpiredRoomBatches(store);
+  assert.equal(deferred.interrupted, false);
+  assert.equal(deferred.cursor.followupBackoffs.length, 1);
   t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
   await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
   await prepareHiddenWake(store, { ids: ['wake_b', 'wake_c'] });
-  await reconcileAllExpiredRoomBatches(store);
+  await reconcileAllExpiredRoomBatches(store, Date.now(), { cursor: deferred.cursor });
   const poll = async () => filterQueuePendingTurns(store, await store.listPendingTurns('a', { sessionId: 'sm' }));
   assert.deepEqual((await poll()).map((row) => row.turnId), [interrupted.turnId]);
   assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 1);
@@ -1274,18 +1276,19 @@ for (const reason of ['foreground deferral', 'checkpoint after interruption']) {
       await store.updateSession('sm', { queuedTurns: [{ id: 'user' }] });
       return interrupted;
     }, { times: 1 });
+    const deferred = await reconcileAllExpiredRoomBatches(store);
     if (reason === 'checkpoint after interruption') {
-      await assert.rejects(reconcileAllExpiredRoomBatches(store), /Interrupted after enqueue/);
+      assert.equal(deferred.interrupted, false);
+      assert.equal(deferred.cursor.followupBackoffs.length, 1);
       t.mock.timers.tick(FOLLOWUP_LEASE_MS + 1);
       await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
       await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
     } else {
-      await reconcileAllExpiredRoomBatches(store);
       assert.equal(await store.getPendingTurn('a', interrupted.turnId), null);
       await store.updateSession('sm', { queuedTurns: [] });
     }
     assert.equal((await store.getWorkOrder('sm', 'wake_a')).followupHook.wakeAttempts, 0);
-    await reconcileAllExpiredRoomBatches(store);
+    await reconcileAllExpiredRoomBatches(store, Date.now(), { cursor: deferred.cursor });
     const deliveries = await filterQueuePendingTurns(store, await store.listPendingTurns('a'));
     assert.deepEqual(deliveries.map((d) => [d.turnId, d.envelope.payload.runnerEpoch]),
       [[interrupted.turnId, reason === 'checkpoint after interruption' ? 2 : 1]]);
