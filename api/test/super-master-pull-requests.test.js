@@ -5,7 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
-const { createGitHubIssueReader } = require('../src/lib/githubIssueEvidence');
+const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { handleSuperMasterPullRequests } = require('../src/functions/superMaster');
 
 const repo = 'example/repo';
@@ -41,16 +41,73 @@ test('pre-merge PR 404 is ambiguous without repository-scoped cloud read credent
     await t.test(label, async (t) => {
       setEnv(t, { HUB_GITHUB_PREMERGE_READ_REPO: configuredRepo, HUB_GITHUB_PREMERGE_READ_TOKEN: token });
       const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
-        assert.equal(url, `https://api.github.com/repos/${repo}/pulls/1`);
         assert.equal(options.headers.Authorization, usesToken ? `Bearer ${token}` : undefined);
+        if (new URL(url).pathname.endsWith('/actions/workflows/ci.yml/runs')) return new Response(null, { status: 503 });
+        assert.equal(url, `https://api.github.com/repos/${repo}/pulls/1`);
         return new Response(null, { status: 404 });
       });
       const result = await createGitHubIssueReader(repo).verifyPremerge(binding);
-      assert.equal(fetch.mock.callCount(), 1);
+      assert.equal(fetch.mock.calls.filter(({ arguments: [url] }) => url.endsWith('/pulls/1')).length, 1);
       assert.equal(result.status, 'blocked');
       assert.match(result.reason, reason);
     });
   }
+});
+
+test('pre-merge parallel reads still require the bound suite, unchanged head and live base tip', async (t) => {
+  const headSha = sha(2);
+  for (const [scenario, reason] of [
+    ['valid'], ['missing suite', /No GitHub CI workflow run is bound/],
+    ['wrong check head', /exact head SHA/], ['advanced head', /PR changed/], ['draft', /PR changed/],
+    ['wrong base ref', /base branch tip could not be verified/],
+  ]) await t.test(scenario, async () => {
+    const calls = [];
+    const initialPr = Promise.withResolvers();
+    const reader = createGitHubIssueReader(repo, { fetchImpl: (input) => {
+      const { pathname, searchParams } = new URL(input);
+      calls.push(pathname);
+      if (pathname.endsWith('/pulls/2')) {
+        const pull = pr(2);
+        pull.base.sha = sha(3);
+        if (calls.length === 1) return initialPr.promise.then(() => Response.json(pull));
+        if (scenario === 'advanced head') pull.head.sha = sha(4);
+        if (scenario === 'draft') pull.draft = true;
+        return Response.json(pull);
+      }
+      if (pathname.endsWith('/actions/workflows/ci.yml/runs')) {
+        assert.equal(searchParams.get('head_sha'), headSha);
+        return Response.json({ total_count: 1, workflow_runs: [{
+          id: 8, check_suite_id: scenario === 'missing suite' ? null : 9, path: '.github/workflows/ci.yml',
+          event: 'pull_request', head_sha: headSha, status: 'completed', conclusion: 'success',
+          pull_requests: [{ number: 2, head: { sha: headSha } }],
+        }] });
+      }
+      if (pathname.endsWith('/check-suites/9/check-runs')) return Response.json({
+        total_count: PREMERGE_REQUIRED_CHECKS.length,
+        check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+          name, head_sha: scenario === 'wrong check head' ? sha(4) : headSha,
+          status: 'completed', conclusion: 'success', app: { id: 15368 },
+        })),
+      });
+      assert.ok(pathname.endsWith('/git/ref/heads/main'), pathname);
+      return Response.json({
+        ref: scenario === 'wrong base ref' ? 'refs/heads/release' : 'refs/heads/main',
+        object: { type: 'commit', sha: sha(5) },
+      });
+    } });
+    const pending = reader.verifyPremerge({ prNumber: 2, headSha });
+    const workflowStartedBeforePrResponse = calls.some((path) => path.endsWith('/actions/workflows/ci.yml/runs'));
+    initialPr.resolve();
+    const result = await pending;
+    if (reason) {
+      assert.equal(result.status, 'blocked');
+      assert.match(result.reason, reason);
+    } else {
+      assert.equal(workflowStartedBeforePrResponse, true);
+      assert.equal(result.status, 'passed');
+      assert.equal(result.base.sha, sha(5), 'Use the live tip, not the cached PR base SHA');
+    }
+  });
 });
 
 test('PR snapshot bounds pagination and head checks, deduplicates SHAs, and projects only snapshot fields', async (t) => {

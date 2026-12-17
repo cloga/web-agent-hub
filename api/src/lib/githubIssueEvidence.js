@@ -8,7 +8,7 @@ const ISSUE_PATROL_LABELS = Object.freeze(['p0', 'delivery-tracked']);
 const DEPLOYMENT_LIMIT = 4;
 const MAX_SNAPSHOT_PRS = 30;
 const MAX_SNAPSHOT_CHECKED_PRS = 15;
-const COMPARE_TIMEOUT_MS = 3000;
+const COMPARE_TIMEOUT_MS = 5_500;
 const MAX_INCREMENTAL_COMMITS = 25;
 const MAX_PR_FILES = 100;
 const COMPARE_FILE_CAP = 300;
@@ -475,7 +475,10 @@ function createGitHubIssueReader(rawRepo, {
       return blocked('Invalid PR number or head SHA.');
     }
     const accessToken = repoReadToken();
-    const prPage = await getPullRequest(prNumber, accessToken);
+    const [prPage, workflowPage] = await Promise.all([
+      getPullRequest(prNumber, accessToken),
+      read(`/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`, accessToken),
+    ]);
     const { value: pr, unavailable, httpStatus } = prPage;
     if (httpStatus === 404 && !accessToken) {
       return blocked('GitHub returned 404 without Hub cloud read credentials for this repository. The repository may be private, or the PR may not exist.', prPage);
@@ -484,9 +487,6 @@ function createGitHubIssueReader(rawRepo, {
     if (pr.state !== 'open' || pr.draft !== false) return blocked('GitHub PR is not open and non-draft.');
     if (pr.head?.sha !== headSha) return blocked('GitHub PR head SHA does not match the delivery.');
 
-    const workflowPage = await read(
-      `/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${headSha}&per_page=100`, accessToken,
-    );
     const { value: workflows, hasNext } = workflowPage;
     if (hasNext || !Array.isArray(workflows?.workflow_runs) || workflows.total_count !== workflows.workflow_runs.length) {
       return blocked('GitHub CI workflow data is unavailable or incomplete.', workflowPage);

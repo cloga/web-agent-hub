@@ -6034,12 +6034,17 @@ test('exhausted PR binding retries stop dispatch and preserve unresolved scope a
           verificationBaseRetry: { notBefore: nowMs, forceFull: true, previousBase: PR_BASE, scopeChanged },
         },
       }));
-      const first = await f.start({ workOrder });
-      assert.equal(first.workOrder.verificationStatus, 'pending_verification');
-      assert.equal(first.workOrder.verificationBaseRetry.forceFull, true);
-      assert.equal(first.workOrder.verificationBaseRetry.scopeChanged, scopeChanged);
-      t.mock.timers.setTime(first.workOrder.verificationBaseRetry.notBefore);
-      const last = await f.start({ workOrder: first.workOrder });
+      let current = workOrder;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const result = await f.start({ workOrder: current });
+        current = result.workOrder;
+        assert.equal(current.verificationStatus, 'pending_verification');
+        assert.equal(current.verificationBaseRetry.readAttempts, attempt);
+        assert.equal(current.verificationBaseRetry.forceFull, true);
+        assert.equal(current.verificationBaseRetry.scopeChanged, scopeChanged);
+        t.mock.timers.setTime(current.verificationBaseRetry.notBefore);
+      }
+      const last = await f.start({ workOrder: current });
       assert.equal(last.workOrder.verificationStatus, 'needs_lead_triage');
       assert.equal(last.workOrder.verificationBaseRetry, null);
       assert.equal(Boolean(last.workOrder.verificationScopeRequiresApproval), scopeChanged !== false);
@@ -6058,7 +6063,7 @@ test('a second due base retry at the sweep deadline keeps its last read attempt 
   }));
   const later = await f.store.createWorkOrder(roomId, {
     ...f.workOrder, workOrderId: 'wo_later',
-    verificationBaseRetry: { notBefore: now + 1, forceFull: true, readAttempts: 1 },
+    verificationBaseRetry: { notBefore: now + 1, forceFull: true, readAttempts: 4 },
   });
   t.mock.timers.setTime(now + 1);
   const transport = globalThis.fetch;
@@ -6067,15 +6072,15 @@ test('a second due base retry at the sweep deadline keeps its last read attempt 
   t.mock.method(globalThis, 'fetch', (url, options) => {
     const { hostname, pathname } = new URL(url);
     if (hostname === 'api.github.com' && firstSweep) {
-      if (Date.now() === now + 4_151) {
+      if (Date.now() === now + 6_501) {
         githubReadsAfterFirst += 1;
         return new Response(null, { status: 503 });
       }
-      if (pathname.startsWith(`/repos/${PR_BASE.repo}/compare/`)) t.mock.timers.setTime(now + 4_151);
+      if (pathname.startsWith(`/repos/${PR_BASE.repo}/compare/`)) t.mock.timers.setTime(now + 6_501);
     }
     return transport(url, options);
   });
-  const sweep = () => sessions.reconcileAllExpiredRoomBatches(f.store, Date.now(), { deadlineAtMs: Date.now() + 4_500 });
+  const sweep = () => sessions.reconcileAllExpiredRoomBatches(f.store, Date.now(), { deadlineAtMs: Date.now() + 10_000 });
   const result = await sweep();
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationStatus, 'verifying');
   const deferred = await f.store.getWorkOrder(roomId, later.workOrderId);
@@ -6103,13 +6108,13 @@ test('base retry preflight can exhaust the sweep read budget without consuming a
   }));
   const listSessions = f.store.listSessionsForMember.bind(f.store);
   t.mock.method(f.store, 'listSessionsForMember', (...args) => {
-    t.mock.timers.setTime(now + 4_200);
+    t.mock.timers.setTime(now + 6_500);
     return listSessions(...args);
   }, { times: 1 });
   const transport = globalThis.fetch;
   const fetch = t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
     ? new Response(null, { status: 503 }) : transport(url, options));
-  await withRoomSweepDeadline(now + 4_500, () => f.start({ workOrder }));
+  await withRoomSweepDeadline(now + 10_000, () => f.start({ workOrder }));
   const current = await f.store.getWorkOrder(roomId, workOrderId);
   assert.deepEqual(current.verificationBaseRetry, workOrder.verificationBaseRetry);
   assert.equal(fetch.mock.callCount(), 0);
@@ -6127,7 +6132,7 @@ test('a slow GitHub base read uses a bounded slice and persists the read attempt
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (new URL(url).hostname !== 'api.github.com') return transport(url, options);
     const { signal } = options;
-    const timer = setTimeout(() => {}, 2_500);
+    const timer = setTimeout(() => {}, 10_000);
     try {
       await waitForRoomSweepAbort(signal);
     } finally {
@@ -6135,7 +6140,7 @@ test('a slow GitHub base read uses a bounded slice and persists the read attempt
       aborted = signal.aborted;
     }
   });
-  const sweep = await sessions.reconcileAllExpiredRoomBatches(f.store, now, { deadlineAtMs: now + 2_500 });
+  const sweep = await sessions.reconcileAllExpiredRoomBatches(f.store, now, { deadlineAtMs: now + 10_000 });
   assert.equal(sweep.interrupted, false);
   assert.equal(aborted, true);
   const pending = await f.store.getWorkOrder(roomId, workOrderId);
@@ -6192,6 +6197,106 @@ test('a legacy Critic verdict cannot cite a different PR at the reviewed head', 
   const result = await f.verify(started, { prNumber: PR_BASE.prNumber + 1, headSha: SHA });
   assert.equal(result.jsonBody.code, 'PR_BINDING_MISMATCH');
   assert.equal((await f.store.getWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId)).verificationStatus, 'verifying');
+});
+
+test('L3 Critic PASS is recorded before approval only for proven disjoint base drift', async (t) => {
+  for (const scenario of ['disjoint', 'overlap', 'retarget', 'changed merge base', 'unavailable']) {
+    await t.test(scenario, async (t) => {
+      const f = await fixture(t);
+      const { roomId, workOrderId } = f.workOrder;
+      const { repo, prNumber, ref } = PR_BASE;
+      const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
+      const advancedSha = 'd'.repeat(40);
+      const prFiles = [{ filename: 'api/pr.js', status: 'modified' }];
+      let liveSha = PR_BASE.sha, liveRef = ref, verdictChecks = false, overlap = scenario === 'overlap';
+      const transport = globalThis.fetch;
+      t.mock.method(globalThis, 'fetch', (url, options) => {
+        const { origin, pathname } = new URL(url);
+        if (origin !== 'https://api.github.com') return transport(url, options);
+        if (pathname.endsWith(`/pulls/${prNumber}`)) return Response.json({
+          number: prNumber, html_url: prUrl, state: 'open', draft: false, head: { sha: SHA },
+          base: { ref: liveRef, sha: PR_BASE.sha, repo: { full_name: repo } },
+          changed_files: prFiles.length,
+        });
+        if (pathname.endsWith(`/git/ref/heads/${ref}`)) {
+          return Response.json({ ref: `refs/heads/${ref}`, object: { type: 'commit', sha: liveSha } });
+        }
+        if (pathname.endsWith('/actions/workflows/ci.yml/runs')) return Response.json({
+          total_count: 1, workflow_runs: [{
+            id: 1, check_suite_id: 2, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: SHA,
+            status: 'completed', conclusion: 'success', pull_requests: [{ number: prNumber, head: { sha: SHA } }],
+          }],
+        });
+        if (pathname.endsWith('/check-suites/2/check-runs')) return Response.json({
+          total_count: PREMERGE_REQUIRED_CHECKS.length,
+          check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+            name, head_sha: SHA, app: { id: 15368 }, status: 'completed', conclusion: 'success',
+          })),
+        });
+        assert.notEqual(liveRef, 'release', 'Never prove drift across target refs');
+        if (pathname.endsWith('/files')) return Response.json(prFiles);
+        const [from, to] = pathname.split('/').at(-1).split('...');
+        if (to === liveSha && verdictChecks) {
+          if (scenario === 'unavailable') return new Response(null, { status: 503 });
+          return Response.json({
+            status: 'ahead', behind_by: 0, total_commits: 1, commits: [{ sha: liveSha }],
+            merge_base_commit: { sha: from },
+            files: overlap ? prFiles : [{ filename: 'docs/unrelated.md', status: 'added' }],
+          });
+        }
+        assert.equal(to, SHA);
+        return Response.json({
+          total_commits: 1, commits: [{ sha: SHA }], files: prFiles,
+          merge_base_commit: { sha: verdictChecks && scenario === 'changed merge base' ? liveSha : PR_BASE.mergeBaseSha },
+        });
+      });
+      const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+        patch: { verificationStrategy: 'hub_unified_premerge',
+          deliveryEvidence: { state: 'pr_ready', repo, prNumber, prUrl, headSha: SHA, riskTier: 'L3' } },
+      }));
+      const started = await f.start({ workOrder });
+      assert.deepEqual(started.workOrder.verificationPrecheck.reviewBase, PR_BASE);
+      liveSha = advancedSha;
+      liveRef = scenario === 'retarget' ? 'release' : ref;
+      verdictChecks = true;
+      const result = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}` });
+      const saved = await f.store.getWorkOrder(roomId, workOrderId);
+      assert.equal(f.network.some(({ envelope }) => envelope.type === 'work_order.merge_pr'), false);
+      if (scenario !== 'disjoint') {
+        assert.equal(result.status, 409);
+        assert.equal(result.jsonBody.code, 'STALE_VERIFICATION_BASE');
+        assert.equal(saved.verificationStatus, 'pending_verification');
+        assert.equal(saved.verificationBaseRetry.scopeChanged, scenario === 'retarget');
+        assert.equal(saved.verificationHistory?.some(({ verdict }) => verdict === 'verified') ?? false, false);
+        return;
+      }
+      assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+      assert.equal(saved.mergeState.status, 'awaiting_l3_approval');
+      assert.equal(saved.mergeState.reviewedHeadSha, SHA);
+      assert.equal(saved.verificationHistory.at(-1).verdict, 'verified');
+      assert.deepEqual(saved.verificationHistory.at(-1).reviewedBase, PR_BASE);
+      assert.deepEqual(saved.verificationPrecheck.reviewBase, {
+        ...PR_BASE, sha: advancedSha, originalReviewedBaseSha: PR_BASE.sha, tier1BaseDriftReused: true, fileOverlap: false,
+      });
+      assert.equal(verifier.planHostPrMerge(saved).reason, 'awaiting_l3_approval');
+
+      const { workOrder: approved } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+        patch: { humanApprovedAt: new Date().toISOString(), approvedHeadSha: SHA },
+      }));
+      const hosts = [{
+        ...f.hosts[1], controlPlane: { unifiedPremerge: true, unifiedPremergeContractVersion: 3 },
+        workspaceTree: [{ workspaceId: 'project', path: '/repos/project', git: { repo, pushHealth: 'ok', canCreatePr: true, canGitPush: true } }],
+      }];
+      liveSha = 'e'.repeat(40);
+      overlap = true;
+      const merge = await verifier.dispatchHostPrMerge({
+        store: f.store, workOrder: approved, hosts,
+        sendToUser: () => assert.fail('L3 approval cannot authorize a merge after overlapping base drift'),
+      });
+      assert.equal(merge.reason, 'stale_review_base');
+      assert.equal(merge.workOrder.verificationStatus, 'pending_verification');
+    });
+  }
 });
 
 test('a slow GitHub failure cannot reset a newer active base retry', async (t) => {
