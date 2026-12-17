@@ -136,6 +136,13 @@ function mutesFollowupEvents(payload) {
     || payload?.quietPolicy?.hidden === true || payload?.quietPolicy?.redDotAllowed === false;
 }
 
+function suppressesTurnStream({ payload, sessionId }) {
+  return isHiddenInternalStreamTurn(payload, sessionId) || mutesFollowupEvents(payload)
+    || (payload?.foregroundInteractive !== true && Boolean(
+      payload?.workOrderId || payload?.workOrderRoomId || String(sessionId || '').startsWith('exec_'),
+    ));
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -217,8 +224,8 @@ export class WebAgentHubBridge {
     staleTurnCancelGraceMs = undefined,
     runawayBudgets = {},
     fallbackPollIntervalMs = 5000,
-    wsLivenessCheckIntervalMs = 30000,
-    wsSilentTimeoutMs = 60000,
+    wsLivenessCheckIntervalMs = 60000,
+    wsSilentTimeoutMs = 300000,
     wsPingTimeoutMs = 10000,
     quotaReconnectDelaysMs = [60000, 120000, 300000],
     fastCloseReconnectDelaysMs = [10000, 30000, 60000],
@@ -305,8 +312,8 @@ export class WebAgentHubBridge {
         ? defaultCancelGraceMs
         : Math.max(10, Number(staleTurnCancelGraceMs) || defaultCancelGraceMs));
     this.fallbackPollIntervalMs = Math.max(200, Number(fallbackPollIntervalMs) || 5000);
-    this.wsLivenessCheckIntervalMs = wsLivenessCheckIntervalMs === 0 ? 0 : Math.max(50, Number(wsLivenessCheckIntervalMs) || 30000);
-    this.wsSilentTimeoutMs = Math.max(50, Number(wsSilentTimeoutMs) || 60000);
+    this.wsLivenessCheckIntervalMs = wsLivenessCheckIntervalMs === 0 ? 0 : Math.max(50, Number(wsLivenessCheckIntervalMs) || 60000);
+    this.wsSilentTimeoutMs = Math.max(50, Number(wsSilentTimeoutMs) || 300000);
     this.wsPingTimeoutMs = Math.max(50, Number(wsPingTimeoutMs) || 10000);
     this.quotaReconnectDelaysMs = Array.isArray(quotaReconnectDelaysMs) && quotaReconnectDelaysMs.length > 0
       ? quotaReconnectDelaysMs.map((n) => Math.max(50, Number(n) || 60000))
@@ -1050,7 +1057,7 @@ export class WebAgentHubBridge {
     }
     const queuePosition = this._enqueueTurn(env);
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    if (!mutesFollowupEvents(env.payload)) {
+    if (!suppressesTurnStream(env)) {
       const label = this.maxConcurrentTurns === Infinity
         ? '排队中（等待同会话前序任务完成）…'
         : '排队中（等待宿主机空余执行名额）…';
@@ -1066,7 +1073,7 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
     const queuePosition = this._enqueueTurn(env, { interrupt });
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    if (!interrupt && env.turnId) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
+    if (!interrupt && env.turnId && !suppressesTurnStream(env)) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
       queued: true,
       queuePosition,
       ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
@@ -1610,6 +1617,13 @@ export class WebAgentHubBridge {
 
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'turn.pending') {
+      if (!fromHub || !serverFrame || this.draining || env.hostId !== this.hostId
+        || typeof env.sessionId !== 'string' || !env.sessionId || typeof env.turnId !== 'string' || !env.turnId) return;
+      if (this._pullPendingInFlight) this._pullPendingAgain = true;
+      else await this.pullPendingTurns();
+      return;
+    }
     if (env.type === 'host.protocol_probe') {
       // HTTP pending-turn fallback is also Hub-authenticated but must never stand in for a live WS delivery.
       if (!fromHub || !serverFrame || env.hostId !== this.hostId) return;
@@ -1919,10 +1933,10 @@ export class WebAgentHubBridge {
 
     if (env.type === 'session.sync') {
       const { sessionId } = env;
-      const dshSessionId = env.payload?.dshSessionId;
+      const dshSessionId = String(env.payload?.dshSessionId || '');
       if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
       if (!this.draining && dshSessionId && this.onSessionBound) {
-        this.onSessionBound(String(dshSessionId), String(sessionId));
+        this.onSessionBound(dshSessionId, String(sessionId));
       }
       // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
       if (!this._publishActiveTurnStates(sessionId) && !this.draining
@@ -1930,12 +1944,16 @@ export class WebAgentHubBridge {
         this.publishToSession(sessionId, 'turn.state', '', { active: false });
       }
       if (this.readSessionHistory) {
-        const messages = await this.readSessionHistory(String(dshSessionId || ''), String(sessionId));
+        const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
         if (Array.isArray(messages) && (messages.length > 0 || dshSessionId)
           && (!this.draining || this._hasSessionWork(sessionId))) {
+          const history = messages.slice(-60);
+          const historyRevision = crypto.createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');
+          if (historyRevision === env.payload?.knownHistoryRevision) return;
           this.publishToSession(sessionId, 'session.history', '', {
-            dshSessionId: String(dshSessionId || ''),
-            messages: messages.slice(-60),
+            dshSessionId,
+            messages: history,
+            historyRevision,
           });
         }
       }
@@ -2134,7 +2152,7 @@ export class WebAgentHubBridge {
         });
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this._publishToolProgress(sid, env.turnId, '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…', {
@@ -2162,7 +2180,7 @@ export class WebAgentHubBridge {
         // Queue behind running turn in FIFO order
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId && env.turnId !== running.turnId) {
           this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${queuePosition} 条任务）…`, {
@@ -2179,7 +2197,7 @@ export class WebAgentHubBridge {
       if (sid && this._reapingSessionLocks.has(queueKey)) {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this.publishToSession(sid, 'turn.tool', env.turnId, {
@@ -2961,7 +2979,7 @@ export class WebAgentHubBridge {
       text: '',
       tool: '',
       muteFollowupEvents: mutesFollowupEvents(env.payload),
-      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId) || mutesFollowupEvents(env.payload),
+      suppressStreamPublish: suppressesTurnStream(env),
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true

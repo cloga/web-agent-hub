@@ -1253,11 +1253,11 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(saved.verificationStatus, 'pending_delivery');
     assert.equal(saved.verificationEvidence, f.order.verificationEvidence);
     assert.equal(classifyWorkOrder(saved), 'in_flight');
-    assert.equal((await f.store.listPendingTurns('worker')).length, 1);
-    const turns = f.events.filter(({ message }) => message.type === 'turn.start');
-    assert.ok(turns.length >= 1);
-    assert.equal(new Set(turns.map(({ message }) => message.turnId)).size, 1);
-    assert.equal(turns[0].message.payload.executionMode, 'autopilot');
+    const turns = await f.store.listPendingTurns('worker');
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].turnId, saved.appends[0].turnId);
+    assert.equal(turns[0].envelope.payload.executionMode, 'autopilot');
+    assert.ok(!f.events.some(({ message }) => message.type === 'turn.start'));
     assert.equal((await f.decide(body)).jsonBody.deduplicated, true);
     assert.equal((await f.store.getWorkOrder('sm', 'order')).appends.length, 1);
   });

@@ -952,7 +952,7 @@ test('fenced verifier rework distinguishes withdrawal, host delivery and stale p
         if (mode === 'receipt wins rollback') assert.ok(await findStoredAppendReceipt(store, order, order.appends.at(-1)));
         else assert.ok((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt);
       } else {
-        assert.equal(deliveries.length, 1);
+        assert.equal(deliveries.length, 0, 'Reclaimed background dispatch is HTTP-only');
         assert.equal(pending.envelope.payload.workOrderAppendId, appendId);
         assert.ok(pending.dispatchLeaseSeq > firstPending.dispatchLeaseSeq);
       }
@@ -2057,6 +2057,7 @@ for (const { name, create } of STORE_FACTORIES) {
       capabilities: {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       },
       controlPlane: {
         autoUpdateEnabled: true,
@@ -2110,6 +2111,7 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       });
       assert.equal(record.controlPlane?.canCreatePr, true);
       assert.equal(record.controlPlane?.toolchains?.gh, 'auth:cloga');
@@ -2124,6 +2126,7 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.deepEqual(mergedView.capabilities, {
       unifiedPremerge: true,
       unifiedPremergeContractVersion: 1,
+      pendingTurnWakeup: true,
     });
 
     // Subsequent partial heartbeat omitting capabilities/controlPlane/workspaceTree must retain persisted fields
@@ -2142,6 +2145,7 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       });
       assert.equal(record.controlPlane?.toolchains?.gh, 'auth:cloga');
       assert.equal(record.workspaceTree.length, 1);

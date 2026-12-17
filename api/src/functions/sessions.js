@@ -924,9 +924,13 @@ async function handleListMessages(request) {
   let liveSyncRequested = false;
   if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster && session.hostId) {
     const hostOnline = Boolean(hostMap && isHostOnline(hostMap.get(session.hostId)));
+    const knownHistoryRevision = params.get('knownHistoryRevision') || '';
     const syncEnv = buildEnvelope(
       'session.sync',
-      { dshSessionId: session.dshSessionId || '' },
+      {
+        dshSessionId: session.dshSessionId || '',
+        ...(/^[a-f0-9]{64}$/.test(knownHistoryRevision) ? { knownHistoryRevision } : {}),
+      },
       { sessionId, hostId: session.hostId, sessionGroup: sessionGroup(sessionId) },
     );
     const dispatch = await sendToGroup({

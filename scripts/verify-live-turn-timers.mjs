@@ -62,6 +62,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; } } });
         let roomSnapshot;
         let loadedHistory = [prompt, orphan];
+        const messageRequests = [];
         const ackTurn = sessionId + '-acked';
         const ackRoot = room ? sessionId + '-ack-prompt' : ackTurn;
         window.fetch = async (url, options) => {
@@ -77,13 +78,25 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               ...(room ? { turns: [{ turnId: ackTurn, replyToTurnId: ackRoot, hostId: 'host-0', participantId: 'host-0' }] } : {}),
             }) };
           }
-          if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
+          if (!url.startsWith('/api/sessions/' + sessionId + '/messages?limit=60')) throw new Error('Unexpected request: ' + url);
+          messageRequests.push(url);
           return { ok: true, json: async () => ({ messages: structuredClone(loadedHistory), ...(roomSnapshot ? { session: roomSnapshot } : {}) }) };
         };
         try {
           await loadMessages(sessionId);
           check(bubble(orphan.content) && !duration(bubble(orphan.content)) && !copyTurn(orphan.messageId) && !copyTurn(prompt.messageId),
             'initial history does not give a different turn the visible prompt, duration, or copy bundle');
+          if (mode === 'single') {
+            const revision = 'a'.repeat(64);
+            const local = { role: 'assistant', messageId: 'native-only', content: 'Native-only transcript',
+              createdAt: at(-7000) };
+            event('session.history', { messages: [local], historyRevision: revision }, '');
+            await loadMessages(sessionId, { isPoll: true });
+            check(messageRequests.at(-1).endsWith('&knownHistoryRevision=' + revision) && bubble(local.content),
+              'poll acknowledges loaded native history without removing the native-only message');
+            await loadMessages(sessionId);
+            check(!messageRequests.at(-1).includes('knownHistoryRevision'), 'explicit refresh can always request native replay');
+          }
           loadedHistory = [];
           if (room) {
             for (const [id, participant, displayName] of [[turnId, 'host-0', 'agent-a'], [otherTurn, 'agent-b', 'agent-b']]) {

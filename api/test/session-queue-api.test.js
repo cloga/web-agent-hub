@@ -59,6 +59,94 @@ async function fixture(t, adapterType = 'dsh') {
   return { store, events, destinations };
 }
 
+test('durable background dispatch skips PubSub only after its dispatch and transport guards pass', async (t) => {
+  const { store, events } = await fixture(t);
+  const cases = [
+    { workOrderId: 'wo_background' },
+    { sessionRole: 'super_master_verifier' },
+    { sessionRole: 'super_master_lead_triage' },
+    { watchBatchReport: true },
+    { scopedFollowupRunner: true },
+    { quietPolicy: { hidden: true } },
+    {},
+  ];
+  for (const [i, payload] of cases.entries()) {
+    const turnId = Object.keys(payload).length ? `t_background_${i}` : 't_followup_background';
+    const guards = [];
+    const result = await dispatchTurnStartReliably(store, 'home-pc', {
+      type: 'turn.start', sessionId: 's', hostId: 'home-pc', turnId, payload,
+    }, {
+      authorizeDispatch: () => { guards.push('dispatch'); return true; },
+      beforeSend: () => { guards.push('before'); return true; },
+      authorizeTransport: async () => {
+        assert.ok(await store.getPendingTurn('home-pc', turnId));
+        guards.push('transport');
+        return true;
+      },
+    });
+    assert.deepEqual(result, { sent: true, transport: 'http_pending_queue' });
+    assert.deepEqual(guards.slice(-3), ['dispatch', 'before', 'transport']);
+  }
+  assert.deepEqual(events, []);
+
+  const envelope = { type: 'turn.start', sessionId: 's', hostId: 'home-pc', turnId: 't_veto',
+    payload: { quietPolicy: { hidden: true } } };
+  assert.deepEqual(await dispatchTurnStartReliably(store, 'home-pc', envelope, {
+    authorizeTransport: () => false,
+  }), { sent: false, reason: 'already_delivered' });
+  assert.deepEqual(events, []);
+  await dispatchTurnStartReliably(store, 'home-pc', { ...envelope, turnId: 't_foreground',
+    payload: { ...envelope.payload, foregroundInteractive: true } });
+  assert.equal(events.at(-1)?.type, 'turn.start');
+
+  t.mock.method(store, 'enqueuePendingTurn', async () => null);
+  await dispatchTurnStartReliably(store, 'home-pc', { ...envelope, turnId: 't_no_pending' });
+  assert.equal(events.at(-1)?.turnId, 't_no_pending');
+  assert.equal(events.at(-1)?.type, 'turn.start');
+});
+
+test('large foreground starts wake capable hosts by user and keep the original HTTP envelope', async (t) => {
+  const { store, events, destinations } = await fixture(t);
+  const prompt = '\u6d4b'.repeat(650);
+  const send = (turnId, payload) => dispatchTurnStartReliably(store, 'home-pc', {
+    type: 'turn.start', sessionId: 's', hostId: 'home-pc', turnId,
+    payload: { foregroundInteractive: true, member: { memberId: 'owner' }, ...payload },
+  });
+  await send('t_legacy', { prompt });
+  assert.equal(events.at(-1)?.type, 'turn.start');
+  assert.equal(events.at(-1)?.payload?.prompt, prompt);
+
+  const heartbeat = await handleHostHeartbeat(request({ host: 'home-pc', body: {
+    adapterType: 'dsh', capabilities: { pendingTurnWakeup: true },
+  } }));
+  assert.equal(heartbeat.status, 200);
+  await send('t_small', { prompt: 'Hello' });
+  assert.equal(events.at(-1)?.type, 'turn.start');
+  await send('t_large', { prompt });
+  const wake = events.at(-1);
+  assert.deepEqual(wake, { type: 'turn.pending', hostId: 'home-pc', sessionId: 's', turnId: 't_large' });
+  assert.ok(Buffer.byteLength(JSON.stringify(wake)) < 300);
+  assert.match(destinations.get(wake), /\/users\/host%3Ahome-pc\/:send$/);
+  const pending = await handleListPendingTurns(request({ host: 'home-pc' }));
+  assert.equal(pending.jsonBody.pendingTurns.find((item) => item.turnId === wake.turnId)?.envelope.payload.prompt, prompt);
+  await send('t_steer', { prompt, deliveryMode: 'steer' });
+  assert.equal(events.at(-1)?.type, 'turn.start', 'steer must reach the draining session owner directly');
+});
+
+test('message list forwards only a valid native history revision while leaving history sync enabled', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', { dshSessionId: 'local-session' });
+  const revision = 'a'.repeat(64);
+  for (const hint of [revision, 'invalid']) {
+    const response = await handleListMessages({ ...request(), url: `http://localhost/messages?knownHistoryRevision=${hint}` });
+    assert.equal(response.status, 200);
+    assert.equal(response.jsonBody.syncRequested, true);
+    assert.deepEqual(events.at(-1)?.payload, {
+      dshSessionId: 'local-session', ...(hint === revision ? { knownHistoryRevision: revision } : {}),
+    });
+  }
+});
+
 test('queue endpoints enforce authentication, session ACL, host rejection and malformed bodies', async (t) => {
   const { store } = await fixture(t);
   assert.equal((await handleSessionQueue(request({ member: '' }))).status, 401);
@@ -132,7 +220,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       ...request(), params: { sessionId: 's', workOrderId: orderId },
     });
     assert.equal(readback.jsonBody.receipt.persisted, true);
-    const workerStart = starts().at(-1);
+    const [{ envelope: workerStart }] = await store.listPendingTurns('researcher');
     assert.equal(workerStart.hostId, 'researcher');
     assert.equal(workerStart.payload.turnProfile, undefined);
     assert.equal(workerStart.payload.superMasterNativeAutopilot, undefined);
@@ -155,8 +243,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal((await store.getSession('s')).queueActiveTurns[c.turnId].parentTurnIds, undefined);
     assert.match(c.payload.prompt, /\n?C$/);
     assert.equal((await finish(c)).status, 201);
-    assert.equal(starts().length, 5);
-    assert.equal(new Set(starts().map((event) => event.turnId)).size, 5);
+    assert.equal(starts().length, 4);
+    assert.equal(new Set([...starts(), workerStart].map((event) => event.turnId)).size, 5);
     assert.equal((await store.getWorkOrder('s', orderId)).status, 'running');
 
     assert.equal((await send({ prompt: 'Standalone no-tools steer', deliveryMode: 'steer', executionMode: 'no_tools' })).status, 202);
@@ -176,7 +264,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       await store.updateSession('s', { sessionRole: role });
       assert.equal((await send({ prompt: 'Internal', turnProfile: 'super_master_interactive' })).status, 403);
     }
-    assert.equal(starts().length, 6);
+    assert.equal(starts().length, 5);
   });
 }
 
@@ -359,7 +447,9 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     await deliver(c);
     assert.deepEqual(timeline, ['start A', 'finish A', 'start B', 'finish B', 'start C', 'finish C'], turnError);
     assert.deepEqual(transportCalls, { probe: 1, dispatch: mode === 'dispatch' ? 2 : 0, register: mode === 'dispatch' ? 0 : 1 });
-    assert.equal(starts('researcher').length, 1);
+    assert.equal(starts('researcher').length, 0);
+    const workerPending = await store.listPendingTurns('researcher');
+    assert.equal(workerPending.length, 1);
     const inFlight = await store.getWorkOrder('s', orderId);
     assert.equal(inFlight.status, 'running');
     const messages = await store.listMessages('s', 50);
@@ -376,7 +466,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
       assert.equal(inFlight.followupHook.status, 'registered');
     }
     assert.equal(messages.find((msg) => msg.role === 'assistant' && msg.turnId === b.turnId).reasoningMeta.queueWaitMs, 1000);
-    const worker = starts('researcher')[0];
+    const [{ envelope: worker }] = workerPending;
     assert.equal((await finish(worker, 'Research completed with evidence')).status, 201);
     await reconcileAllExpiredRoomBatches(store);
     // Clear the in-flight verification turn on `s` so single-flight permits the terminal follow-up wake on the next sweep.
@@ -391,7 +481,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
         hook: terminal.followupHook, verificationStatus: terminal.verificationStatus,
       }));
       const wake = terminal.followupHook.wakeTurnId;
-      assert.equal(starts('home-pc').filter((event) => event.turnId === wake).length, 1);
+      assert.equal(starts('home-pc').filter((event) => event.turnId === wake).length, 0);
       assert.ok(await store.getPendingTurn('home-pc', wake));
     }
   });
@@ -566,7 +656,7 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
   });
   assert.equal(append.status, 200);
   assert.equal(append.jsonBody.append.execSessionId, executor);
-  const starts = events.filter((event) => event.type === 'turn.start');
+  const starts = (await store.listPendingTurns('worker')).map(({ envelope }) => envelope);
   assert.ok(starts.length > 0 && starts.every((event) => event.sessionId === executor
     && event.payload.verificationStrategy === 'hub_unified_premerge'));
   assert.equal((await store.listWorkOrders('s', 50)).length, 1);
@@ -590,15 +680,14 @@ test('a direct single-repo feature keeps one executor and leaves Critic and merg
     sourceMessageId: next.messageId, prompt: 'Track a feature.', acceptanceCriteria: ['deliveryContract: issue_created Feature'],
   });
   assert.equal(issue.status, 201);
-  const issueTurn = events.find((event) => event.type === 'turn.start'
-    && event.sessionId === issue.jsonBody.workOrder.nodes.worker.execSessionId);
+  const { envelope: issueTurn } = await store.getPendingTurn('worker', issue.jsonBody.workOrder.nodes.worker.turnId);
   assert.equal(issueTurn.payload.verificationStrategy, undefined);
   assert.doesNotMatch(issueTurn.payload.prompt, /submit_pr_ready/);
   assert.equal((await dispatch({ sourceMessageId: next.messageId })).status, 201);
 });
 
 test('a continuation executes with its negotiated strategy after Hub repo config disappears', async (t) => {
-  const { store, dispatch, events } = await singleRepoFixture(t);
+  const { store, dispatch } = await singleRepoFixture(t);
   const original = await dispatch();
   assert.equal(original.status, 201);
   const predecessor = original.jsonBody.workOrder;
@@ -615,14 +704,14 @@ test('a continuation executes with its negotiated strategy after Hub repo config
   const order = resumed.jsonBody.workOrder;
   assert.equal(order.verificationStrategy, 'legacy_dual');
   assert.equal(order.verificationFallbackReason, 'premerge_repo_unconfigured');
-  const { payload } = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === order.workOrderId);
+  const { envelope: { payload } } = await store.getPendingTurn('worker', order.nodes.worker.turnId);
   assert.equal(payload.verificationStrategy, undefined);
   assert.match(payload.prompt, /legacy_dual.*You own PR closeout/);
   assert.doesNotMatch(payload.prompt, /不要自行合入 PR|submit_pr_ready/);
 });
 
 test('native dependencies renegotiate and replace the persisted fallback reason on promotion', async (t) => {
-  const { store, dispatch, events } = await singleRepoFixture(t);
+  const { store, dispatch } = await singleRepoFixture(t);
   for (const [projectRepo, strategy, initialReason, promotedReason] of [
     ['sample/first', 'hub_unified_premerge', 'premerge_repo_unconfigured', null],
     ['sample/other', 'legacy_dual', null, 'repo_out_of_scope'],
@@ -644,7 +733,7 @@ test('native dependencies renegotiate and replace the persisted fallback reason 
     assert.equal(promoted.state, 'dispatched');
     assert.equal(promoted.workOrder.verificationStrategy, strategy);
     assert.equal((await store.getWorkOrder('s', queued.workOrderId)).verificationFallbackReason, promotedReason);
-    const payload = events.find((event) => event.type === 'turn.start' && event.payload.workOrderId === queued.workOrderId).payload;
+    const { envelope: { payload } } = await store.getPendingTurn('worker', promoted.workOrder.nodes.worker.turnId);
     assert.equal(payload.verificationStrategy, strategy === 'hub_unified_premerge' ? strategy : undefined);
     assert.equal(payload.reasoningEffort, 'high');
     assert.equal((await dispatch({ dependsOn, projectRepo, prompt: 'Another ready dependency.' })).status, 201);
@@ -734,7 +823,9 @@ for (const boundary of ['createSession', 'createWorkOrder']) {
       release.resolve();
     }
     assert.equal((await original).jsonBody.code, 'STALE_EXECUTOR_RESERVATION');
-    assert.deepEqual(events.filter((event) => event.type === 'turn.start').map((event) => event.hostId), ['legacy']);
+    assert.ok(!events.some((event) => event.type === 'turn.start'));
+    assert.equal((await store.listPendingTurns('worker')).length, 0);
+    assert.equal((await store.listPendingTurns('legacy')).length, 1);
     assert.equal((await store.listWorkOrders('s')).length, 1);
     assert.equal((await store.listSessionsForMember('owner')).filter((session) => session.workOrderId).length, 1);
   });

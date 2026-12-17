@@ -5039,6 +5039,111 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
   }
 });
 
+test('WebAgentHubBridge: default watchdog waits five minutes before probing', async (t) => {
+  const joins = [];
+  let onTick;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(globalThis, 'setInterval', (tick, period) => {
+    assert.equal(period, 60000);
+    onTick = tick;
+    return 0;
+  });
+  class Socket {
+    readyState = 1;
+    listeners = {};
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    send(frame) { joins.push(JSON.parse(frame)); }
+    close() { this.readyState = 3; }
+  }
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test',
+    runner: {}, WebSocketImpl: Socket,
+    logger: { info() {}, warn() {}, error() {} },
+    fetchImpl: async (url) => ({ ok: true, json: async () => url.includes('/negotiate')
+      ? { mode: 'webpubsub', url: 'wss://host.example.test' } : { pendingTurns: [] } }),
+  });
+  try {
+    await bridge._connect();
+    bridge.ws.listeners.open();
+    assert.equal(joins.length, 1);
+    t.mock.timers.tick(299999);
+    onTick();
+    assert.equal(joins.length, 1);
+    t.mock.timers.tick(1);
+    onTick();
+    assert.equal(joins.length, 2);
+    assert.equal(joins.at(-1).type, 'joinGroup');
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('WebAgentHubBridge: trusted pending notifications pull immediately and again if a poll is in flight', async () => {
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  let polls = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test',
+    runner: {},
+    async fetchImpl(url) {
+      assert.equal(new URL(url).pathname, '/api/hosts/pending-turns');
+      if (++polls === 1) await first;
+      return { ok: true, json: async () => ({ pendingTurns: [] }) };
+    },
+  });
+  const data = { type: 'turn.pending', sessionId: 'session', turnId: 'turn', hostId: 'worker' };
+  const notify = (overrides = {}) => bridge._handlePubSubMessage({
+    type: 'message', from: 'server', dataType: 'json', data, ...overrides,
+  });
+  try {
+    await notify({ from: 'group', group: 'host:worker' });
+    await notify({ data: { ...data, hostId: 'other' } });
+    assert.equal(polls, 0);
+    const running = notify();
+    await Promise.resolve();
+    assert.equal(polls, 1);
+    await notify();
+    releaseFirst();
+    await running;
+    assert.equal(polls, 2);
+  } finally {
+    releaseFirst();
+    bridge.stop();
+  }
+});
+
+test('WebAgentHubBridge: skips unchanged native history replay only when the browser has that revision', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let messages = [{ role: 'assistant', content: 'Native-only transcript. '.repeat(400) }];
+    const published = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType, hostId: 'worker', runner: {}, readSessionHistory: async () => messages,
+    });
+    bridge.publishToSession = (_id, type, _turnId, payload) => published.push({ type, payload });
+    const sync = (knownHistoryRevision) => bridge.handleEnvelope({
+      type: 'session.sync', sessionId: 'session',
+      payload: { dshSessionId: 'native-session', knownHistoryRevision },
+    });
+    try {
+      await sync();
+      const { payload } = published.at(-1);
+      assert.match(payload.historyRevision, /^[a-f0-9]{64}$/);
+      assert.deepEqual(payload.messages, messages);
+      published.length = 0;
+      await sync(payload.historyRevision);
+      assert.deepEqual(published.map(({ type }) => type), ['turn.state']);
+      messages = [...messages, { role: 'user', content: 'New local message' }];
+      await sync(payload.historyRevision);
+      assert.deepEqual(published.at(-1).payload.messages, messages);
+      assert.notEqual(published.at(-1).payload.historyRevision, payload.historyRevision);
+      await sync(); // A second browser or old browser still needs the full local transcript.
+      assert.deepEqual(published.at(-1).payload.messages, messages);
+    } finally {
+      bridge.stop();
+    }
+  }
+});
+
 test('WebAgentHubBridge: reapStaleTurns persists terminal timeout to cloud, waits cancel grace, and prevents late turn from releasing successor lock', async () => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reap-persist-'));
   const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reap-lock-'));
@@ -5769,6 +5874,23 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
     assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);
+
+    for (const [turnId, extra, visible] of [
+      ['t_order', { workOrderId: 'wo_1' }, false],
+      ['t_order_room', { workOrderRoomId: 'room_1' }, false],
+      ['t_order_foreground', { workOrderId: 'wo_1', foregroundInteractive: true }, true],
+    ]) {
+      await bridge.handleEnvelope({
+        type: 'turn.start', sessionId: `exec_${turnId}`, hostId: 'sm-host', turnId,
+        payload: { prompt: 'Execute', executionMode: 'readonly', reportFailureToHub: true,
+          member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...extra },
+      }, { fromHub: true });
+      const types = published.filter((e) => e.turnId === turnId).map((e) => e.type);
+      assert.equal(types.includes('turn.delta'), visible, turnId);
+      assert.equal(types.includes('turn.tool'), visible, turnId);
+      assert.ok(types.includes('turn.done'), turnId);
+      assert.equal(persisted.at(-1).turnId, turnId);
+    }
 
     // 3. Visible interactive session: normal turn.delta and turn.tool streaming unchanged
     await bridge.handleEnvelope({

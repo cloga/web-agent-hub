@@ -904,18 +904,17 @@ test('a recovered append already enqueued is not returned by polling after room 
   assert.equal(await store.getPendingTurn('worker', first.turnId), null);
 });
 
-test('realtime recovery rechecks the room ACL at transport time', async (t) => {
+test('HTTP-only recovery rechecks the room ACL after durable enqueue', async (t) => {
   const { store, revokeRoom, reconcile } = await memberOrphanAppendFixture(t);
-  const routing = require('../src/lib/authRouting');
-  const prepare = routing.prepareHostEnvelope;
+  const enqueue = store.enqueuePendingTurn.bind(store);
   let checkedTransport = false;
-  t.mock.method(routing, 'prepareHostEnvelope', async (store, hostId, envelope) => {
-    if (envelope.type === 'turn.start' && envelope.payload.workOrderAppendId === 'append_1'
-      && await store.getPendingTurn(hostId, envelope.turnId)) {
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    const pending = await enqueue(...args);
+    if (pending?.envelope.payload.workOrderAppendId === 'append_1') {
       await revokeRoom();
       checkedTransport = true;
     }
-    return prepare(store, hostId, envelope);
+    return pending;
   });
   const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
   const first = (await reconcile()).appends[0];
@@ -1076,7 +1075,7 @@ test('failed durable enqueue reuses the reserved append attempt without spending
   assert.equal(messages.filter((m) => m.turnId === reserved.turnId && m.role === 'user').length, 1);
 });
 
-test('concurrent sweeps only send one copy of a reserved recovery turn', async (t) => {
+test('concurrent sweeps expose only one pending copy of a reserved recovery turn', async (t) => {
   const { store, load, reconcile } = await orphanAppendFixture(t);
   const enqueue = t.mock.method(store, 'enqueuePendingTurn', async () => { throw new Error('Injected enqueue failure'); });
   await assert.rejects(reconcile(), /Injected enqueue failure/);
@@ -1092,7 +1091,10 @@ test('concurrent sweeps only send one copy of a reserved recovery turn', async (
   });
 
   await Promise.all(Array.from({ length: 4 }, () => sessions.reconcileWorkOrderLiveness(store, order.roomId, order)));
-  assert.deepEqual(sent, [reserved.turnId]);
+  assert.deepEqual(sent, []);
+  const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+  const polled = await filterQueuePendingTurns(store, await store.listPendingTurns('worker'), { forHostPoll: true });
+  assert.deepEqual(polled.map(({ turnId }) => turnId), [reserved.turnId]);
   assert.equal((await load()).appends[0].dispatchStatus, 'queued');
 });
 
