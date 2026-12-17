@@ -255,6 +255,8 @@ async function evaluateWorkOrderDependencies(workOrder, {
   nowMs = Date.now(),
   context = null,
   monitor = false,
+  conflictOrders,
+  claimFencesAt = 0,
 } = {}) {
   const { room, lineage } = context?.roomId === workOrder.roomId && context
     ? context : createWorkOrderDependencyContext(workOrder.roomId, roomOrders);
@@ -448,7 +450,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
     }
   }
 
-  for (const c of findActiveConflicts(workOrder, room)) {
+  for (const c of findActiveConflicts(workOrder, conflictOrders ?? room, { claimFencesAt })) {
     waiting.push({
       ...c,
       reason: c.kind === 'conflict_scope'
@@ -473,7 +475,7 @@ function queuedDependencyBasis(order) {
   return [
     dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery, queuedDispatchSpec, targetHostIds,
     configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
-    order.roomId, order.projectRepo, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
+    order.roomId, order.projectRepo, order.targetHostId, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
     order.pendingApproval, order.pendingHumanApproval, order.escalationTier, order.escalationMeta?.blockerCategory,
     order.riskTier, order.verificationScopeRequiresApproval, order.dispatchSource, order.prompt, configSnapshot?.detectedHighRiskActions,
     order.triageState, order.verificationStatus, order.taskType, order.acceptanceCriteria,

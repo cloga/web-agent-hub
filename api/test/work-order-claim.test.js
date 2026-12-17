@@ -11,7 +11,8 @@ Module._load = function loadWithAzureStub(request) {
 };
 const { MemoryStore } = require('../src/lib/store');
 const { claimEligibleWorkOrdersForHost } = require('../src/lib/workOrderClaim');
-require('../src/functions/workOrders');
+const { promoteQueuedBlockedWorkOrder } = require('../src/functions/workOrders');
+const { canAccessWorkOrderTargets } = require('../src/lib/workOrderContinuation');
 Module._load = originalLoad;
 
 const projectRepo = { repo: 'example/project' };
@@ -118,6 +119,66 @@ test('a taint committed after reservation revokes the route before turn publicat
   assert.equal(queued.status, 'queued_blocked');
   assert.equal(queued.dequeueLease, null);
   assert.deepEqual(await store.listPendingTurns('one'), []);
+});
+
+test('sweep retains conflict-only blockers while capacity is unavailable', async (t) => {
+  const { store, sessionId, order } = await fixture(t);
+  await order('wo_conflicts', { conflictPaths: ['api/lib'], conflictScope: 'rollout' });
+  await store.createWorkOrder('other', { workOrderId: 'wo_path', status: 'running', configSnapshot: { projectRepo },
+    conflictPaths: ['api'] });
+  await store.createWorkOrder('other', { workOrderId: 'wo_scope', status: 'running', configSnapshot: { projectRepo },
+    conflictScope: 'rollout' });
+  for (const hostId of ['one', 'two']) await store.setHostCordon(hostId, true, 'maintenance');
+  await promoteQueuedBlockedWorkOrder(store, sessionId, 'wo_conflicts');
+  const { dependencyState } = await store.getWorkOrder(sessionId, 'wo_conflicts');
+  assert.deepEqual(dependencyState.blockers.map(({ kind }) => kind).sort(), ['conflict_paths', 'conflict_scope']);
+  assert.notEqual(dependencyState.waitingOn, 'host');
+});
+
+test('claim and sweep resolve late prerequisites in rooms with over 200 historical orders', async (t) => {
+  const { store, sessionId, order } = await fixture(t);
+  for (let i = 0; i < 215; i++) {
+    await store.createWorkOrder(sessionId, { workOrderId: `wo_a_${i}`, status: 'stopped' });
+  }
+  const dependsOn = [{ kind: 'verified', workOrderId: 'wo_z_pre', roomId: sessionId, repo: projectRepo.repo }];
+  const configSnapshot = { projectRepo };
+  await store.createWorkOrder(sessionId, { workOrderId: 'wo_z_pre', status: 'running', configSnapshot, createdBy: { memberId: 'owner' } });
+  await order('wo_claim', { dependsOn }, { candidateHostIds: ['one'] });
+  await order('wo_sweep', { dependsOn }, { candidateHostIds: ['two'] });
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'one')).blockers.dependency_blocked, 1);
+  await store.mutateWorkOrder(sessionId, 'wo_z_pre', () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'one')).claimed, 1);
+  assert.equal((await promoteQueuedBlockedWorkOrder(store, sessionId, 'wo_sweep')).state, 'dispatched');
+});
+
+test('an interrupted final conflict proof cannot publish or strand a dequeue lease', async (t) => {
+  const { store, sessionId, order } = await fixture(t);
+  await order('wo_unproven', { conflictPaths: ['api'] });
+  const original = store.listClaimFences.bind(store);
+  let reads = 0;
+  t.mock.method(store, 'listClaimFences', async (options) => {
+    if (++reads === 2) throw new Error('partial storage read');
+    return original(options);
+  });
+  const result = await claimEligibleWorkOrdersForHost(store, 'one');
+  assert.equal(result.blockers.claim_failed, 1);
+  assert.equal((await store.getWorkOrder(sessionId, 'wo_unproven')).dequeueLease, null);
+  assert.deepEqual(await store.listPendingTurns('one'), []);
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'one')).claimed, 1);
+});
+
+test('only the creator or an owner with room access can manage an unassigned order', async (t) => {
+  const { store, sessionId, order } = await fixture(t);
+  const unassigned = await order('wo_unassigned', { createdBy: { memberId: 'guest' } });
+  const owners = { memberId: 'owner', role: 'owner' };
+  const guest = { memberId: 'guest', role: 'family', allowedHosts: ['one'] };
+  const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  assert.equal(await canAccessWorkOrderTargets(store, owners, unassigned, nodes), true);
+  assert.equal(await canAccessWorkOrderTargets(store, guest, unassigned, nodes), true);
+  assert.equal(await canAccessWorkOrderTargets(store, { ...guest, memberId: 'other' }, unassigned, nodes), false);
+  assert.equal(await canAccessWorkOrderTargets(store, guest, { ...unassigned, queuedDispatchSpec: { targetHostId: 'private' } }, nodes), false);
+  await store.updateSession(sessionId, { hostId: 'private' });
+  assert.equal(await canAccessWorkOrderTargets(store, guest, unassigned, nodes), false);
 });
 
 test('revoked host access, hidden workspaces and room membership fence queued claims', async (t) => {

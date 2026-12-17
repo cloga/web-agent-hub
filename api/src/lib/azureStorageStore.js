@@ -15,7 +15,7 @@ const messageIndex = require('./messageTableIndex');
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
-const { CLAIM_HOST_FIELDS, CLAIM_FENCE_LIMIT, workOrderClaimFields, claimFence } = require('./workOrderClaim');
+const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
@@ -1213,8 +1213,8 @@ class AzureStorageStore {
     return true;
   }
 
-  _downloadJsonBlob(blobKey) {
-    const abortSignal = roomSweepSignal();
+  _downloadJsonBlob(blobKey, signal) {
+    const abortSignal = roomSweepSignal(signal);
     abortSignal?.throwIfAborted();
     return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
   }
@@ -1236,7 +1236,8 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
@@ -1249,7 +1250,7 @@ class AzureStorageStore {
     const unpacked = unpackMessagePayloadFromTable(entity);
     if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
-      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey, abortSignal)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
@@ -1327,47 +1328,47 @@ class AzureStorageStore {
     const wid = sanitizeId(workOrderId);
     try {
       const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid, { abortSignal });
-      return await this._readWorkOrderPayload(entity);
+      return await this._readWorkOrderPayload(entity, { abortSignal });
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
     }
   }
 
-  async listQueuedClaimRefs(hostId, limit) {
+  async listQueuedClaimRefs(hostId, limit, { abortSignal = roomSweepSignal() } = {}) {
     await this._ensureInit();
     const host = escapeOdata(hostId);
     const filter = `PartitionKey ge 'wo_' and PartitionKey lt 'wo\`' and (${CLAIM_HOST_FIELDS.map((field) => `${field} eq '${host}'`).join(' or ')})`;
     const pages = this.sessionsTable.listEntities({
       queryOptions: { filter, select: ['rowKey', 'roomId', 'claimMemberId'] },
+      abortSignal,
     }).byPage({ maxPageSize: limit });
     const out = [];
-    let remainingPages = 4;
     for await (const page of pages) {
+      abortSignal?.throwIfAborted();
       for (const row of page) out.push({ roomId: row.roomId, workOrderId: row.rowKey, memberId: row.claimMemberId });
-      if (out.length >= limit || --remainingPages === 0) break;
+      if (out.length >= limit) break;
     }
+    abortSignal?.throwIfAborted();
     return out.slice(0, limit);
   }
 
-  async listClaimFences() {
+  async listClaimFences({ abortSignal = roomSweepSignal() } = {}) {
     await this._ensureInit();
     // Negating equality retains legacy rows with no projection; a property comparison alone would omit them.
     const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-' and not (claimFenceJson eq 'null')";
-    const pages = this.sessionsTable.listEntities({ queryOptions: { filter } }).byPage({ maxPageSize: 64 });
+    const pages = this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal }).byPage({ maxPageSize: 128 });
     const fences = [];
-    let remainingRows = CLAIM_FENCE_LIMIT;
-    let remainingPages = 8;
     for await (const page of pages) {
+      abortSignal?.throwIfAborted();
       const current = page.filter((row) => row.roomId);
-      remainingRows -= current.length;
-      if (remainingRows < 0) return null;
       const entries = await mapWithConcurrency(current, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => (
-        row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson) : claimFence(await this._readWorkOrderPayload(row))
+        row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson)
+          : claimFence(await this._readWorkOrderPayload(row, { abortSignal }))
       ));
       fences.push(...entries.filter(Boolean));
-      if (--remainingPages === 0 && page.continuationToken) return null;
     }
+    abortSignal?.throwIfAborted();
     return fences;
   }
 
@@ -1384,7 +1385,7 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
@@ -1397,7 +1398,7 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal }),
     );
     return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))

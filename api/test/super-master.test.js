@@ -320,6 +320,90 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   assert.deepEqual(explicit.jsonBody.workOrder.targetHostIds, ['cordoned']);
 });
 
+test('a late-bound dispatch keeps its executor reservation and honors only the approval it received', { timeout: 5000 }, async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['sm', 'worker']);
+  const { handleUpdateWorkOrderDependencies, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+    handleCancelWorkOrderFollowup } = require('../src/functions/workOrders');
+  const { claimEligibleWorkOrdersForHost } = require('../src/lib/workOrderClaim');
+  const [source] = await store.listMessages(session.sessionId, 10);
+  const headers = { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' };
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 1,
+    controlPlane: { toolchains: { node: '22.14', git: '2.47' } },
+    workspaceTree: [{ workspaceId: 'ws', path: 'C:\\repo', git: {
+      repo: 'alice/project', remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true, canCreatePr: true,
+    } }],
+  });
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'confirm' } });
+  const dispatch = (body) => handleCreateWorkOrder(makeReq({ headers, params: { sessionId: session.sessionId },
+    body: { projectRepo: 'alice/project', taskType: 'implementation', prompt: 'Implement a feature',
+      acceptanceCriteria: ['Regression tests pass'], superMasterSessionId: session.sessionId,
+      sourceMessageId: source.messageId, candidateHostIds: ['worker'], ...body },
+  }));
+  assert.equal((await dispatch({})).jsonBody.code, 'SUPER_MASTER_POLICY_CONFIRM_REQUIRED');
+  assert.equal((await dispatch({ explicitApproval: true, riskActions: ['protected_action'] })).jsonBody.code,
+    'HIGH_RISK_APPROVAL_REQUIRED');
+  const firstAtCreate = Promise.withResolvers();
+  const contenderAtReserve = Promise.withResolvers();
+  const mayCommit = Promise.withResolvers();
+  const mayReserve = Promise.withResolvers();
+  const create = store.createWorkOrder.bind(store);
+  const reserve = store.reserveWorkOrderDispatch.bind(store);
+  let first = true;
+  t.mock.method(store, 'createWorkOrder', async (...args) => {
+    if (first) {
+      first = false;
+      firstAtCreate.resolve();
+      await mayCommit.promise;
+    }
+    return create(...args);
+  });
+  t.mock.method(store, 'reserveWorkOrderDispatch', async (...args) => {
+    if (!first && args[1].startsWith('executor_')) {
+      contenderAtReserve.resolve();
+      await mayReserve.promise;
+    }
+    return reserve(...args);
+  });
+  const queued = dispatch({ explicitApproval: true });
+  await firstAtCreate.promise;
+  const competing = dispatch({ explicitApproval: true, idempotencyKey: 'different-request' });
+  await contenderAtReserve.promise;
+  mayCommit.resolve();
+  const response = await queued;
+  mayReserve.resolve();
+  assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+  const order = response.jsonBody.workOrder;
+  assert.equal(order.status, 'queued_blocked');
+  const request = (body = {}) => makeReq({ headers: { cookie },
+    params: { sessionId: session.sessionId, workOrderId: order.workOrderId }, body });
+  const replay = await competing;
+  assert.equal(replay.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  assert.equal(replay.jsonBody.workOrderId, order.workOrderId);
+  assert.equal((await store.listWorkOrders(session.sessionId, 20)).length, 1);
+  assert.equal((await handleUpdateWorkOrderDependencies(request({ conflictPaths: ['api'] }))).status, 200);
+  assert.equal((await handleUpsertWorkOrderFollowup(request({ precondition: { kind: 'verified' }, nextGoal: 'Review progress' }))).status, 201);
+  assert.equal((await handleGetWorkOrderFollowup(request())).status, 200);
+  assert.equal((await handleCancelWorkOrderFollowup(request())).status, 200);
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 0 });
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'deny' } });
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'worker')).blockers.dispatch_policy_denied, 1);
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'confirm' } });
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'worker')).claimed, 1);
+  assert.equal((await dispatch({ explicitApproval: true, idempotencyKey: 'after-claim' })).jsonBody.workOrderId, order.workOrderId);
+
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 1 });
+  const predecessor = (await dispatch({ explicitApproval: true, independentTask: true, prompt: 'Prepare a distinct delivery',
+    followup: { precondition: { kind: 'verified' }, nextGoal: 'Follow up the delivery' } })).jsonBody.workOrder;
+  const followupOf = { roomId: session.sessionId, workOrderId: predecessor.workOrderId, followupId: predecessor.followupHook.followupId };
+  const successor = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the follow-up' });
+  assert.equal(successor.status, 201, JSON.stringify(successor.jsonBody));
+  assert.deepEqual(successor.jsonBody.workOrder.followupOf, followupOf);
+  assert.equal(successor.jsonBody.followupDisposition.status, 'disposed');
+  const linked = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the linked follow-up again' });
+  assert.equal(linked.status, 200);
+  assert.equal(linked.jsonBody.workOrder.workOrderId, successor.jsonBody.workOrder.workOrderId);
+});
+
 test('capacity edges claim late-bound orders without scanning a steady-state heartbeat', { timeout: 10_000 }, async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['sm', 'reporter', 'dsh', 'copilot']);
   delete process.env.WEB_PUBSUB_CONNECTION_STRING;

@@ -202,7 +202,13 @@ test('claim fence reads skip settled history but retain unprojected active order
       const store = create();
       const roomId = 'room_history';
       for (let i = 0; i < 520; i++) {
-        await store.createWorkOrder(roomId, { workOrderId: `wo_closed_${i}`, status: 'stopped', conflictPaths: ['api'] });
+        const workOrderId = `wo_closed_${i}`;
+        await store.createWorkOrder(roomId, { workOrderId, status: 'stopped', conflictPaths: ['api'] });
+        if (store.sessionsTable) {
+          const row = await store.sessionsTable.getEntity(`wo_${roomId}`, workOrderId);
+          delete row.claimFenceJson;
+          await store.sessionsTable.updateEntity(row, 'Replace');
+        }
       }
       await store.createWorkOrder(roomId, { workOrderId: 'wo_legacy', status: 'running', conflictPaths: ['api'] });
       if (store.sessionsTable) {
@@ -212,6 +218,39 @@ test('claim fence reads skip settled history but retain unprojected active order
       }
       assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_legacy']);
     });
+  }
+});
+
+test('Azure claim queries follow sparse continuation pages before reporting no work', async () => {
+  const store = createAzureStore();
+  await store.createWorkOrder('room', { workOrderId: 'wo_queue', status: 'queued_blocked',
+    queuedDispatchSpec: { candidateHostIds: ['worker'] }, createdBy: { memberId: 'member' } });
+  await store.createWorkOrder('room', { workOrderId: 'wo_active', status: 'running', conflictPaths: ['api'] });
+  const table = store.sessionsTable;
+  const list = table.listEntities.bind(table);
+  table.listEntities = (options) => {
+    const query = list(options);
+    return { async *byPage(pageOptions) {
+      for (let i = 0; i < 10; i++) yield Object.assign([], { continuationToken: `empty-${i}` });
+      yield* query.byPage(pageOptions);
+    } };
+  };
+  assert.deepEqual((await store.listQueuedClaimRefs('worker', 12)).map(({ workOrderId }) => workOrderId), ['wo_queue']);
+  assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_active']);
+});
+
+test('an aborted Azure continuation is not reported as an empty claim read', async () => {
+  const store = createAzureStore();
+  for (const read of [
+    (signal) => store.listQueuedClaimRefs('worker', 12, { abortSignal: signal }),
+    (signal) => store.listClaimFences({ abortSignal: signal }),
+  ]) {
+    const stop = new AbortController();
+    store.sessionsTable.listEntities = () => ({ async *byPage() {
+      yield Object.assign([], { continuationToken: 'next' });
+      stop.abort();
+    } });
+    await assert.rejects(read(stop.signal), { name: 'AbortError' });
   }
 });
 

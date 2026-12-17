@@ -12,7 +12,7 @@ const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostC
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
-const { CLAIM_FENCE_LIMIT, queuedClaimHostIds, claimFence } = require('./workOrderClaim');
+const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, superMasterMemoryPartition,
@@ -612,21 +612,21 @@ class MemoryStore {
     return rec ? JSON.parse(JSON.stringify(rec)) : null;
   }
 
-  async listQueuedClaimRefs(hostId, limit) {
+  async listQueuedClaimRefs(hostId, limit, { abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     return [...this.workOrders.values()].flatMap((orders) => [...orders.values()])
       .filter((order) => queuedClaimHostIds(order).includes(hostId))
       .sort((a, b) => a.roomId.localeCompare(b.roomId) || a.workOrderId.localeCompare(b.workOrderId))
       .slice(0, limit).map(({ roomId, workOrderId, createdBy }) => ({ roomId, workOrderId, memberId: createdBy?.memberId || '' }));
   }
 
-  async listClaimFences() {
+  async listClaimFences({ abortSignal } = {}) {
     const fences = [];
     for (const orders of this.workOrders.values()) {
       for (const order of orders.values()) {
+        abortSignal?.throwIfAborted();
         const fence = claimFence(order);
-        if (!fence) continue;
-        if (fences.length >= CLAIM_FENCE_LIMIT) return null;
-        fences.push(fence);
+        if (fence) fences.push(fence);
       }
     }
     return fences;

@@ -10,14 +10,13 @@ const CLAIM_BUDGET_MS = 8_000;
 const DEDUP_MS = 60_000;
 const MAX_RECENT_EVENTS = 512;
 const CLAIM_HOST_FIELDS = Array.from({ length: 8 }, (_, i) => `claimHost${i}`);
-const CLAIM_FENCE_LIMIT = 512;
 const MAX_INLINE_FENCE_CHARS = 24 * 1024;
 const runtime = new WeakMap();
 
 function queuedClaimHostIds(order) {
   const spec = order.queuedDispatchSpec;
   if (order.status !== 'queued_blocked' || !spec || order.stoppedAt || order.dequeuedAt) return [];
-  const pinned = spec.targetHostId || order.targetHostIds?.[0];
+  const pinned = spec.targetHostId || order.targetHostId || order.targetHostIds?.[0];
   if (pinned) return !spec.candidateHostIds || spec.candidateHostIds.includes(pinned) ? [pinned] : [];
   return spec.candidateHostIds || [];
 }
@@ -51,6 +50,7 @@ async function claimEligibleWorkOrdersForHost(store, hostId, { hostMap, nodeMap,
   const { loadNodeAndHostMaps } = require('./roomParticipants');
   const { promoteQueuedBlockedWorkOrder } = require('../functions/workOrders');
   const deadlineAt = Date.now() + CLAIM_BUDGET_MS;
+  const abortSignal = AbortSignal.timeout(CLAIM_BUDGET_MS);
   const summary = { evaluated: 0, claimed: 0, blockers: {} };
   const note = (reason) => {
     // Keep diagnostics to reason codes, not workspace-supplied suffixes or error strings.
@@ -61,7 +61,14 @@ async function claimEligibleWorkOrdersForHost(store, hostId, { hostMap, nodeMap,
   const memberMap = new Map(loadMembers().filter((member) => canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))
     .map((member) => [member.memberId, member]));
   if (!memberMap.size || !hostMap.has(hostId)) return summary;
-  const refs = await store.listQueuedClaimRefs(hostId, CLAIM_LIMIT);
+  let refs;
+  try {
+    refs = await store.listQueuedClaimRefs(hostId, CLAIM_LIMIT, { abortSignal });
+  } catch (error) {
+    if (!abortSignal.aborted) throw error;
+    note('budget_exhausted');
+    return summary;
+  }
   const rooms = new Map();
   for (const ref of refs) {
     if (Date.now() >= deadlineAt) {
@@ -82,7 +89,7 @@ async function claimEligibleWorkOrdersForHost(store, hostId, { hostMap, nodeMap,
     summary.evaluated++;
     try {
       const result = await promoteQueuedBlockedWorkOrder(store, ref.roomId, ref.workOrderId, {
-        hostMap, nodeMap, machineLoads, claimHostId: hostId,
+        hostMap, nodeMap, machineLoads, claimHostId: hostId, abortSignal,
       });
       if (result.state === 'dispatched') {
         summary.claimed++;
@@ -90,6 +97,10 @@ async function claimEligibleWorkOrdersForHost(store, hostId, { hostMap, nodeMap,
       }
       note(result.state);
     } catch {
+      if (abortSignal.aborted) {
+        note('budget_exhausted');
+        break;
+      }
       note('claim_failed');
     }
   }
@@ -162,6 +173,6 @@ function heartbeatClaimTransition(previous, current, nowMs = Date.now()) {
 }
 
 module.exports = {
-  CLAIM_HOST_FIELDS, CLAIM_FENCE_LIMIT, queuedClaimHostIds, workOrderClaimFields, claimFence, claimEligibleWorkOrdersForHost,
+  CLAIM_HOST_FIELDS, queuedClaimHostIds, workOrderClaimFields, claimFence, claimEligibleWorkOrdersForHost,
   scheduleWorkOrderClaim, heartbeatClaimTransition,
 };

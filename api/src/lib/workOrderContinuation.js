@@ -1,6 +1,7 @@
 'use strict';
 
 const { canMemberAccessSession, findMemberById } = require('./auth');
+const { ROLES } = require('./protocol');
 
 const sameOrder = (a, b) => Boolean(a && b && a.roomId === b.roomId && a.workOrderId === b.workOrderId);
 
@@ -38,12 +39,20 @@ function explicitContinuationAccess(order) {
 }
 
 async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
-  const targets = new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}), order.targetHostId].filter(Boolean));
-  if (!targets.size) return false;
+  const spec = order.queuedDispatchSpec;
+  const targets = new Set([...(order.targetHostIds || []), ...Object.keys(order.nodes || {}),
+    order.targetHostId, spec?.targetHostId].filter(Boolean));
+  if (!targets.size) {
+    // The shortlist is an execution scope, not an assignment or a grant to manage the order.
+    if (order.status !== 'queued_blocked' || !spec?.candidateHostIds?.length || !member
+      || (member.role !== ROLES.OWNER && member.memberId !== order.createdBy?.memberId)) return false;
+    const room = await store.getSession(order.roomId);
+    return Boolean(room && canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap));
+  }
   for (const hostId of targets) {
     const frozen = order.configSnapshot?.nodes?.[hostId];
     const node = order.nodes?.[hostId];
-    let workspaceId = frozen?.workspaceId || node?.workspaceId;
+    let workspaceId = frozen?.workspaceId || node?.workspaceId || (spec?.targetHostId === hostId ? spec.workspaceId : '');
     const workspacePath = frozen?.workspacePath || node?.workspacePath;
     if (workspacePath && !workspaceId) {
       const host = (await store.listHosts()).find((entry) => entry.hostId === hostId);
