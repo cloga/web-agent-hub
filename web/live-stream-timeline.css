@@ -9,6 +9,26 @@
   margin: 0;
 }
 
+.live-runaway-alert {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-block: 4px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.live-runaway-alert.is-error {
+  border-color: var(--danger);
+}
+
 .live-process-card summary {
   min-height: 32px;
   padding: 3px 4px;

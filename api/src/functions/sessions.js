@@ -5,7 +5,7 @@ const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
-const { redact } = require('../lib/anomalyInbox');
+const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const { loadSuperMasterMemoryBlock } = require('../lib/superMasterMemory');
 const {
@@ -1164,8 +1164,8 @@ async function handleAppendMessage(request, {
     && ((!isRoom && !isWorkOrderExecution) || Array.isArray(body.turnTelemetry.toolBreakdown))) {
     entry.reasoningMeta = buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs });
   }
-  let message;
-  let sourceMessage = null;
+  const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
+  let message, sourceMessage = null;
   if (leasedSuperMaster) {
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const queuedTurn = latest.queueActiveTurns?.[body.turnId];
@@ -1405,10 +1405,9 @@ async function handleAppendMessage(request, {
       error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
     } };
   } else {
-    message = persistedMessage || await store.appendMessage(sessionId, entry, {
-      insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId),
-    });
+    message = persistedMessage || await store.appendMessage(sessionId, entry, { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
+  await flushRunaway();
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
     const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
     if (workOrder && workOrder.verificationRunId === session.verificationRunId) {

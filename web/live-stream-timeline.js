@@ -57,7 +57,8 @@
 
   function noteFromHint(stream, label, after) {
     const last = stream.timelineNotes?.at(-1);
-    if (genericHint.test(label) || lifecycleHint.test(label) || isEcho(label, stream.text)
+    if (genericHint.test(label) || lifecycleHint.test(label) || /^运行预算(?:告警|熔断)：/.test(clean(label))
+      || isEcho(label, stream.text) || isEcho(label, stream?.runawayAlert?.label)
       || (last?.archiveEpoch != null && isEcho(label, last.text))) return {};
     return appendNote(stream, label, after);
   }
@@ -78,6 +79,35 @@
     };
   }
 
+  function normalizeAlert(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const label = clean(raw.label).slice(0, 240);
+    if (!label) return null;
+    return {
+      code: clean(raw.code).slice(0, 64),
+      severity: raw.severity === 'error' ? 'error' : 'warning',
+      label,
+    };
+  }
+
+  function patchAlert(stream, payload) {
+    const next = normalizeAlert(payload?.runawayAlert);
+    if (!next) return {};
+    if (stream?.runawayAlert?.severity === 'error' && next.severity !== 'error') return {};
+    return { runawayAlert: next };
+  }
+
+  function mergeAlerts(parts) {
+    if (!Array.isArray(parts)) return {};
+    let chosen = null;
+    for (const part of parts) {
+      const candidate = normalizeAlert(part?.runawayAlert);
+      if (!candidate) continue;
+      if (!chosen || candidate.severity === 'error' || chosen.severity !== 'error') chosen = candidate;
+    }
+    return chosen ? { runawayAlert: chosen } : {};
+  }
+
   function createCard() {
     const card = document.createElement('section');
     card.className = 'live-process-card';
@@ -88,6 +118,11 @@
     label.className = 'activity-trace-label';
     summary.appendChild(label);
     disclosure.appendChild(summary);
+    const alert = document.createElement('div');
+    alert.className = 'live-runaway-alert';
+    alert.dataset.liveRunawayAlert = '1';
+    alert.setAttribute('role', 'alert');
+    alert.hidden = true;
     const panel = document.createElement('div');
     panel.className = 'live-progress-feed';
     panel.dataset.liveProgressFeed = '1';
@@ -104,22 +139,34 @@
     const current = document.createElement('div');
     body.append(omitted, list, current);
     panel.appendChild(body);
-    card.append(disclosure, panel);
-    card._process = { disclosure, summary, label, panel, list, current, omitted, nodes: new Map() };
+    card.append(disclosure, alert, panel);
+    card._process = { disclosure, summary, label, alert, panel, list, current, omitted, nodes: new Map() };
     return card;
   }
 
   function updateCard(card, stream, { completed = false, hint = '', title, count, appendInline, renderTool }) {
     const process = card._process;
-    const { disclosure, label, panel, list, current, omitted, nodes } = process;
-    if (isEcho(hint, stream.text)) hint = '';
-    const view = [stream.timelineNotes, stream.tools, completed, hint, title, count];
+    const { disclosure, label, alert, panel, list, current, omitted, nodes } = process;
+    const runaway = normalizeAlert(stream.runawayAlert);
+    if (isEcho(hint, stream.text) || (runaway && isEcho(hint, runaway.label))) hint = '';
+    const view = [stream.timelineNotes, stream.tools, completed, hint, title, count, runaway?.label || '', runaway?.severity || ''];
     if (process.view && view.every((value, index) => value === process.view[index])) return;
     process.view = view;
     if (disclosure.title !== title) disclosure.title = title;
     const heading = `${completed ? '处理完成' : '处理过程'} · ${title}`;
     if (label.textContent !== heading) label.textContent = heading;
     card.classList.toggle('is-completed', completed);
+    if (runaway) {
+      alert.hidden = false;
+      alert.dataset.severity = runaway.severity;
+      alert.classList.toggle('is-error', runaway.severity === 'error');
+      if (alert.textContent !== runaway.label) alert.textContent = runaway.label;
+    } else if (!alert.hidden) {
+      alert.hidden = true;
+      alert.textContent = '';
+      alert.classList.remove('is-error');
+      delete alert.dataset.severity;
+    }
     const timeline = entries(stream, count);
     const scrollTop = list.scrollTop;
     const keep = new Set(timeline.rows.map((row) => row.key));
@@ -169,5 +216,7 @@
     disclosure.ontoggle = () => { panel.inert = card.classList.contains('is-completed') && !disclosure.open; };
   }
 
-  window.LiveStreamTimeline = Object.freeze({ archive, noteFromHint, entries, createCard, updateCard });
+  window.LiveStreamTimeline = Object.freeze({
+    archive, noteFromHint, entries, normalizeAlert, patchAlert, mergeAlerts, createCard, updateCard,
+  });
 })();

@@ -29,6 +29,7 @@ import {
 } from './attachments.mjs';
 
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
+import { createTurnRunawayGuard } from './runawayGuard.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
@@ -214,6 +215,7 @@ export class WebAgentHubBridge {
     staleToolIdleMs = 0,
     staleTurnCheckIntervalMs = 60 * 1000,
     staleTurnCancelGraceMs = undefined,
+    runawayBudgets = {},
     fallbackPollIntervalMs = 5000,
     wsLivenessCheckIntervalMs = 30000,
     wsSilentTimeoutMs = 60000,
@@ -252,6 +254,7 @@ export class WebAgentHubBridge {
     this.workspaceTreeCacheTtlMs = Number.isFinite(Number(workspaceTreeCacheTtlMs))
       ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs)))
       : 15000;
+    this.runawayBudgets = runawayBudgets && typeof runawayBudgets === 'object' ? runawayBudgets : {};
     this._workspaceTreeCache = null; // { fn, at, value }
     this._workspaceTreeInFlight = null; // { fn, promise }
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
@@ -1521,6 +1524,7 @@ export class WebAgentHubBridge {
         ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
         traceStartedAt: running.startedAt,
+        ...(running.runawayAlert ? { runawayAlert: running.runawayAlert } : {}),
         ...this._steerSnapshot(running),
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
@@ -3150,6 +3154,38 @@ export class WebAgentHubBridge {
     };
     let mayProduceFiles = false;
     const observedToolIds = new Map();
+    activeState.runawayAlert = null;
+    activeState.runawayBreach = null;
+    activeState.runawayBreachError = null;
+    const runawayGuard = createTurnRunawayGuard({
+      ...this.runawayBudgets,
+      onWarn: (alert) => {
+        activeState.runawayAlert = alert;
+        this._publishToolProgress(sessionId, turnId, alert.label, {
+          ...(participantId ? { participantId } : {}),
+          runawayAlert: alert,
+        }, undefined, { recordActivity: false });
+      },
+      onBreach: (breach) => {
+        activeState.runawayAlert = breach;
+        activeState.runawayBreach = breach;
+        const breachErr = new Error(breach.label);
+        breachErr.code = 'TURN_RUNAWAY_BREACH';
+        breachErr.runawayBreach = breach;
+        activeState.runawayBreachError = breachErr;
+        this._publishToolProgress(sessionId, turnId, breach.label, {
+          ...(participantId ? { participantId } : {}),
+          runawayAlert: breach,
+        }, undefined, { recordActivity: false });
+        if (!abortController.signal.aborted) {
+          abortController.abort(breachErr);
+        }
+      },
+    });
+    const runawayTelemetry = () => {
+      const snap = runawayGuard.snapshot();
+      return (snap.breach || snap.alerts.length > 0) ? snap : null;
+    };
     const emitTool = (label, lifecycle) => {
       if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
@@ -3167,6 +3203,9 @@ export class WebAgentHubBridge {
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
+      if (lifecycle?.phase === 'start') {
+        runawayGuard.observeRootToolStart(lifecycle.name);
+      }
     };
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
@@ -3399,6 +3438,7 @@ export class WebAgentHubBridge {
           }
         },
         onTool: emitTool,
+        onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
         ...(copilotDirectChat && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
@@ -3433,6 +3473,10 @@ export class WebAgentHubBridge {
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped || activeState.interrupted) return;
+      if (activeState.runawayBreachError) {
+        if (result?.text && !fullText) fullText = result.text;
+        throw activeState.runawayBreachError;
+      }
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
       const runnerText = result?.text || fullText;
@@ -3518,6 +3562,7 @@ export class WebAgentHubBridge {
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
         ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+        ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
@@ -3581,17 +3626,22 @@ export class WebAgentHubBridge {
       interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped || activeState.interrupted) return;
-      const msg = err && err.message ? err.message : '执行失败';
+      const runawayBreach = activeState.runawayBreach || err?.runawayBreach || null;
+      const msg = runawayBreach?.label || (err && err.message ? err.message : '执行失败');
       const partialText = String((err && err.partialText) || fullText || (activeState && activeState.text) || '').trim();
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
-      const timedOut = Boolean(err && err.timedOut);
+      const timedOut = runawayBreach ? false : Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
-      const turnTelemetry = interactiveTelemetry(durationMs);
+      const baseTurnTelemetry = interactiveTelemetry(durationMs);
+      const runaway = runawayTelemetry();
+      const turnTelemetry = baseTurnTelemetry || runaway
+        ? { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }
+        : undefined;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
       const steeredTurnIds = [...activeState.steeredTurnIds].slice(0, 10);
-      const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0
+      const zeroSideEffect = Boolean(!runawayBreach && err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0
         && steeredTurnIds.length === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
@@ -3612,6 +3662,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
