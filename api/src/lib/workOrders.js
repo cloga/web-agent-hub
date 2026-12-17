@@ -99,6 +99,17 @@ const EXECUTION_MODE_RANK = Object.freeze({
   autopilot: 2,
 });
 
+function canonicalAcceptanceCriteria(criteria) {
+  return (Array.isArray(criteria) ? criteria : [])
+    .map((item) => String(item || '').trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+}
+
+function retainsAcceptanceCriteria(original, continuation) {
+  const retained = new Set(canonicalAcceptanceCriteria(continuation));
+  return canonicalAcceptanceCriteria(original).every((criterion) => retained.has(criterion));
+}
+
 function isExecutionModeEscalation(requestedMode, baseMode) {
   const req = String(requestedMode || '').trim().toLowerCase();
   if (!req) return false;
@@ -908,6 +919,8 @@ function formatWorkOrderAppendSummary(workOrder, append, appendIndex = 1) {
 }
 
 module.exports = {
+  canonicalAcceptanceCriteria,
+  retainsAcceptanceCriteria,
   DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,
   VERIFICATION_STRATEGIES,
   UNIFIED_PREMERGE_CONTRACT_VERSION,

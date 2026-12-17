@@ -22,7 +22,7 @@ const { sanitizeId } = require('../protocol');
 const { readInternalDesignReview } = require('../superMaster');
 const { MISSING_REVIEW_INPUTS_MARKER, VERIFIER_ROLE } = require('../superMasterVerifier');
 const { canAccessContinuation, sameOrder } = require('../workOrderContinuation');
-const { isExecutionModeEscalation } = require('../workOrders');
+const { isExecutionModeEscalation, retainsAcceptanceCriteria } = require('../workOrders');
 const {
   BLOCKED_AS_WORK_SCHEMA_VERSION,
   BLOCKER_TYPES,
@@ -345,11 +345,7 @@ function buildSyncFromHandleVerifyPatch({
   const state = ensureBlockedAsWorkState(latest, root || latest, room);
   const generation = generationOverride || resolveWorkOrderGeneration(latest);
   const repo = repoOverride || resolveWorkOrderRepo(root || latest, room) || resolveWorkOrderRepo(latest, room);
-  const criteriaDigest = criteriaDigestOverride || computeCriteriaDigest(
-    Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
-      ? root.acceptanceCriteria
-      : latest.acceptanceCriteria,
-  );
+  const criteriaDigest = criteriaDigestOverride || computeCriteriaDigest(latest.acceptanceCriteria);
   const deadlineAt = new Date(nowMs + DEFAULT_TAKEOVER_DEADLINE_MS).toISOString();
   const nextCheckAt = new Date(nowMs + DEFAULT_RECHECK_INTERVAL_MS).toISOString();
   const owner = defaultOwnerForWorkOrder(latest, room, 'super_master_lead_triage');
@@ -729,11 +725,7 @@ async function syncContinuationRootFromHandleVerify(store, {
     childEvidenceRefs.push({ kind: 'commit', ref: reviewedSha });
   }
   const expectedRepo = resolveWorkOrderRepo(root, root.roomId === latest.roomId ? room : null) || resolveWorkOrderRepo(latest, room);
-  const expectedCriteriaDigest = computeCriteriaDigest(
-    Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
-      ? root.acceptanceCriteria
-      : latest.acceptanceCriteria,
-  );
+  const expectedCriteriaDigest = computeCriteriaDigest(latest.acceptanceCriteria);
   const expectedPayloadDigest = canonicalHash({
     evidenceId: deterministicEvidenceId,
     verdict: rawVerdict,
@@ -750,6 +742,11 @@ async function syncContinuationRootFromHandleVerify(store, {
     const rootIntegrity = verifyBlockedAsWorkIntegrity(original, original.roomId === latest.roomId ? room : null);
     if (!rootIntegrity.trusted) {
       return { abort: true, result: { untrusted: rootIntegrity } };
+    }
+    if (!retainsAcceptanceCriteria(original.acceptanceCriteria, latest.acceptanceCriteria)) {
+      return { abort: true, result: { untrusted: {
+        reasonCode: 'LINEAGE_DOD_MISMATCH', detail: 'Continuation no longer retains the original DoD.',
+      } } };
     }
     const originalState = ensureBlockedAsWorkState(original, original, original.roomId === latest.roomId ? room : null);
     // Scoped idempotency guard: only treat an existing lock as alreadyCommitted when it matches
@@ -2188,6 +2185,9 @@ async function recordCriticVerdictToLedger({
     if (!rootIntegrity.trusted) {
       return { abort: true, result: { ok: false, status: 409, code: 'UNTRUSTED_LEDGER', error: rootIntegrity.detail } };
     }
+    if (!retainsAcceptanceCriteria(rootLatest.acceptanceCriteria, existing.acceptanceCriteria)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'UNTRUSTED_LEDGER', error: 'Current root DoD is not retained by the reviewed delivery.' } };
+    }
     const rootState = ensureBlockedAsWorkState(rootLatest, rootLatest, rootLatest.roomId === roomId ? room : null);
 
     // Idempotent duplicate / replay detection on canonical root.
@@ -3249,10 +3249,8 @@ async function inheritBlockedAsWorkContinuation({
   if (lineage.repo && targetRepo !== lineage.repo) {
     return { ok: false, status: 409, code: 'CONTINUATION_REPO_MISMATCH', error: `Target repository "${targetRepo}" does not match original "${lineage.repo}".` };
   }
-  const targetCriteriaDigest = computeCriteriaDigest(targetOrder.acceptanceCriteria);
-  if (lineage.criteriaDigest && targetCriteriaDigest !== lineage.criteriaDigest) {
-    return { ok: false, status: 409, code: 'CONTINUATION_DOD_MISMATCH', error: 'Target work order DoD does not match original work order acceptanceCriteria.' };
-  }
+  const dodMismatch = { ok: false, status: 409, code: 'CONTINUATION_DOD_MISMATCH', error: 'Target work order must retain all inherited DoD criteria.' };
+  if (!retainsAcceptanceCriteria(sourceOrder.acceptanceCriteria, targetOrder.acceptanceCriteria)) return dodMismatch;
   const sourceMode = resolveWorkOrderExecutionMode(lineage.root);
   const targetMode = resolveWorkOrderExecutionMode(targetOrder);
   if (isExecutionModeEscalation(targetMode, sourceMode)) {
@@ -3299,6 +3297,9 @@ async function inheritBlockedAsWorkContinuation({
     if (hasConflictingTargetLineage(latest)) {
       return { abort: true, result: { ok: false, status: 409, code: 'CONTINUATION_CONFLICTING_LINEAGE', error: 'Target work order concurrently joined a different lineage.' } };
     }
+    if (!retainsAcceptanceCriteria(sourceOrder.acceptanceCriteria, latest.acceptanceCriteria)) {
+      return { abort: true, result: dodMismatch };
+    }
     const inheritedL3Risk = String(lineage.root.riskTier || '').toUpperCase() === 'L3'
       || String(sourceOrder.riskTier || '').toUpperCase() === 'L3'
       || String(latest.riskTier || '').toUpperCase() === 'L3';
@@ -3323,7 +3324,7 @@ async function inheritBlockedAsWorkContinuation({
         roomId: targetRoomId,
         workOrderId: targetWorkOrderId,
         repo: lineage.repo,
-        criteriaDigest: lineage.criteriaDigest,
+        criteriaDigest: computeCriteriaDigest(latest.acceptanceCriteria),
         executionMode: targetMode,
         ...(sourceHeadSha ? { boundHeadSha: sourceHeadSha } : {}),
       },

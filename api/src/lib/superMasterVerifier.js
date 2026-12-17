@@ -35,6 +35,7 @@ const {
   extractStructuredBlockingFindings,
   evaluateTrustedCriticEvidenceReuse,
   isEligibleIsolatedBottleneckBlockedDelivery,
+  isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
 const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -821,37 +822,53 @@ function hasAuthenticatedGithubMcp(host) {
     && server.authenticated === true && server.status === 'connected') ?? false;
 }
 
-function selectVerifierHost({ workOrder, hosts, preferredHostId, inFlightCounts = new Map() }) {
+function selectVerifierHost({ workOrder, hosts, preferredHostId, requiredHostId, inFlightCounts = new Map(), exclusions = [] }) {
   const delegated = delegatedReviewBase(workOrder);
   // MCP connectivity does not identify the account or prove access to a private repo.
   const repoAccess = new Map(delegated ? hosts.map((host) => [host.hostId, verifierRepoAccess(host, delegated.repo)]) : []);
-  const eligible = hosts.filter((h) => h.online === true
-    && isHostExecutionHealthy(h, { requireSdk: true })
-    && (h.adapterType === 'copilot-cli' || h.capabilities?.superMaster === true)
-    && resolveReadonlyCapability(h).readonlyCapable !== false
-    && h.capabilities?.readonly !== false && h.capabilities?.github !== false
-    && h.health !== 'unhealthy' && h.health !== 'failed'
-    && (!delegated || repoAccess.get(h.hostId) > 0));
+  const eligible = hosts.filter((h) => {
+    const reason = h.online !== true || h.status === 'offline' ? 'offline'
+      : !isHostExecutionHealthy(h) || ['unhealthy', 'failed'].includes(h.status)
+        || h.controlPlane?.probes?.spawnPipe?.ok === false ? 'unhealthy'
+      : !isHostExecutionHealthy(h, { requireSdk: true }) ? 'sdk_unavailable'
+      : h.verifierAuthFailed ? 'auth_failed'
+      : (h.adapterType !== 'copilot-cli' && h.capabilities?.superMaster !== true)
+        || resolveReadonlyCapability(h).readonlyCapable === false ? 'readonly_disabled'
+      : h.capabilities?.github === false || (delegated && !repoAccess.get(h.hostId)) ? 'repo_access_missing'
+      : requiredHostId !== undefined && h.hostId !== requiredHostId ? 'verification_run_bound'
+      : '';
+    if (reason) exclusions.push({ hostId: h.hostId, reason });
+    return !reason;
+  });
   const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
   const machines = new Set(hosts.filter((h) => executors.has(h.hostId) && h.machine).map((h) => h.machine.toLowerCase()));
-  const independent = eligible.filter((h) => !executors.has(h.hostId)
-    && (!h.machine || !machines.has(h.machine.toLowerCase())));
+  const independent = (h) => !executors.has(h.hostId)
+    && (!h.machine || !machines.has(h.machine.toLowerCase()));
   const effectiveLoad = (host) => {
     const capacity = normalizeHostCapacity(host);
     const inFlight = inFlightCounts.get(host.hostId);
     return Math.max(capacity.activeTurnsCount ?? Number(capacity.busy), inFlight?.verifying || 0)
       + (inFlight?.preparing || 0);
   };
-  // Preserve the existing same-host fallback, always using an isolated verifier session.
-  const pool = independent.length ? independent : eligible;
-  if (pool.length) return pool.sort((a, b) => (
-    (delegated ? repoAccess.get(b.hostId) - repoAccess.get(a.hostId)
+  const cooldown = (h) => Date.parse(h.verifierNoVerdictAt) || 0;
+  // A cooldown affects preference only; every fallback still runs in an isolated verifier session.
+  return eligible.sort((a, b) => (
+    Number(Boolean(cooldown(a))) - Number(Boolean(cooldown(b)))
+    || Number(independent(b)) - Number(independent(a))
+    || cooldown(a) - cooldown(b)
+    || (delegated ? repoAccess.get(b.hostId) - repoAccess.get(a.hostId)
       || Number(hasAuthenticatedGithubMcp(b)) - Number(hasAuthenticatedGithubMcp(a)) : 0)
     || effectiveLoad(a) - effectiveLoad(b)
     || Number(a.hostId === preferredHostId) - Number(b.hostId === preferredHostId)
     || a.hostId.localeCompare(b.hostId)
-  ))[0];
-  return null;
+  ))[0] || null;
+}
+
+function formatVerifierExclusions(exclusions) {
+  const ordered = [...exclusions].sort((a, b) => Number(a.reason === 'offline') - Number(b.reason === 'offline'));
+  const visible = ordered.slice(0, 8).map(({ hostId, reason }) => `${sanitizeId(hostId, 'unknown')}:${reason}`);
+  if (ordered.length > visible.length) visible.push(`+${ordered.length - visible.length} more`);
+  return visible.length ? ` [${visible.join(', ')}]` : '';
 }
 
 async function loadInFlightVerifierCounts(store, roomId, sessions) {
@@ -1048,8 +1065,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   // Host load is shared across members. Only counts are used outside the ledger read.
   const sessions = store.listSessionsForMember(member.memberId, true);
-  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, sessions, { includeVerifierFailures: true });
-  hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
+  const capabilityNow = Date.now();
+  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, sessions, { includeVerifierFailures: true, nowMs: capabilityNow });
+  hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId), { nowMs: capabilityNow }) }));
   const hostSnapshot = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {})).map((id) => {
     const h = hosts.find((host) => host.hostId === id);
     return { hostId: id, online: h ? h.online : false, lastSeenAt: h?.lastSeenAt || '' };
@@ -1304,14 +1322,17 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       };
     }
     const scopedOrder = { ...latest, verificationPrecheck: scopedPrecheck };
+    const exclusions = [];
     const routeHost = offlineExecution ? null : recovering
-      ? selectVerifierHost({ workOrder: scopedOrder, hosts: hosts.filter((h) => h.hostId === latest.verifierHostId) })
+      ? selectVerifierHost({ workOrder: scopedOrder, hosts, requiredHostId: latest.verifierHostId || null, exclusions })
       : selectVerifierHost({ workOrder: scopedOrder, hosts, preferredHostId: smSession.hostId,
-        inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions) });
+        inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions), exclusions });
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : reviewBaseDelegated
       ? `No online readonly verifier host has GitHub read access to ${reviewBaseDelegated.repo}.`
       : '没有在线且具备授权的验收节点。';
-    const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
+    const triage = routeHost ? null : planLeadTriage(latest, {
+      failureKey: `verify-route:${deliveryKey}`, reason: reason + formatVerifierExclusions(exclusions),
+    });
     if (!routeHost && !triage) return { abort: true };
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
     const lastReviewedBase = (latest.verificationHistory || []).findLast((entry) => (
@@ -1565,17 +1586,24 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
     await wakeTriage?.(workOrder);
     return workOrder;
   }
-  if (workOrder.stoppedAt || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return workOrder;
+  if (workOrder.stoppedAt || workOrder.supersededBy
+    || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return workOrder;
   const host = hosts.find((h) => h.hostId === workOrder.verifierHostId);
   const since = Date.parse(host?.lastSeenAt || workOrder.verificationStartedAt || '');
   const offline = (!host || !host.online) && Number.isFinite(since) && nowMs - since >= 5 * 60000;
   const expired = Date.parse(workOrder.verificationDeadlineAt || '') <= nowMs;
   if (!endedWithoutVerdict && !offline && !expired) return workOrder;
-  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (!guard(latest) || latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
+  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, async (latest) => {
+    if (!guard(latest) || latest.stoppedAt || latest.supersededBy || latest.verificationRunId !== workOrder.verificationRunId
+      || latest.verificationDeliveryKey !== workOrder.verificationDeliveryKey
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
-    const cooldown = endedWithoutVerdict
+    const noVerdict = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
+    const child = noVerdict && latest.verifierSessionId ? await store.getSession(latest.verifierSessionId) : null;
+    const cooldown = child?.sessionRole === VERIFIER_ROLE && child.verificationRunId === latest.verificationRunId
+      && child.hostId === latest.verifierHostId
+      && !child.archivedAt && !child.verifierSubmissionRejected
+      && !latest.blockedAsWork?.sideEffectsSuspended && !isWorkOrderDeliveryInFlight(latest);
     const reason = endedWithoutVerdict ? '独立验收退出但未记录结果。'
       : offline ? '验收节点离线，未完成验收。' : '独立验收已超过 30 分钟，未完成验收。';
     const patch = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-run'), reason });

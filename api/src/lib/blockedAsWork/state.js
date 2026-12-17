@@ -7,7 +7,7 @@ const { evaluateHumanBoundaryGate, HUMAN_TIER } = require('../humanBoundaryGate'
 const { sanitizeId } = require('../protocol');
 const { MAX_VERIFICATION_REJECTIONS, canUseBoundedPivot } = require('../superMaster');
 const { sameOrder } = require('../workOrderContinuation');
-const { deliveryAppends, isExecutionModeEscalation } = require('../workOrders');
+const { deliveryAppends, isExecutionModeEscalation, retainsAcceptanceCriteria } = require('../workOrders');
 
 const BLOCKED_AS_WORK_SCHEMA_VERSION = 1;
 const MAX_BOUNDED_PIVOTS = 1;
@@ -182,11 +182,7 @@ function resolveWorkOrderRootRef(workOrder) {
 function buildGoalBinding(workOrder, rootOrder = workOrder, room = null) {
   const canonicalRoot = rootOrder || workOrder;
   const repo = resolveWorkOrderRepo(canonicalRoot, room) || resolveWorkOrderRepo(workOrder, room);
-  const criteriaDigest = computeCriteriaDigest(
-    Array.isArray(canonicalRoot?.acceptanceCriteria) && canonicalRoot.acceptanceCriteria.length > 0
-      ? canonicalRoot.acceptanceCriteria
-      : workOrder?.acceptanceCriteria,
-  );
+  const criteriaDigest = computeCriteriaDigest(workOrder?.acceptanceCriteria);
   const executionMode = resolveWorkOrderExecutionMode(workOrder);
   const boundHeadSha = resolveWorkOrderHeadSha(workOrder);
   return {
@@ -515,13 +511,12 @@ async function resolveTrustedBudgetLineage(store, workOrder, room = null) {
     };
   }
 
-  const rootCriteria = Array.isArray(root.acceptanceCriteria) ? root.acceptanceCriteria : [];
-  const leafCriteria = Array.isArray(workOrder.acceptanceCriteria) ? workOrder.acceptanceCriteria : [];
-  if (rootCriteria.length > 0 && computeCriteriaDigest(rootCriteria) !== computeCriteriaDigest(leafCriteria)) {
+  if (chain.some((child, i) => chain[i + 1]
+    && !retainsAcceptanceCriteria(chain[i + 1].acceptanceCriteria, child.acceptanceCriteria))) {
     return {
       trusted: false,
       reasonCode: 'LINEAGE_DOD_MISMATCH',
-      detail: 'Continuation acceptance criteria (DoD) do not match the original work order.',
+      detail: 'Continuation acceptance criteria (DoD) omit or modify an inherited criterion.',
     };
   }
 
@@ -559,7 +554,7 @@ async function resolveTrustedBudgetLineage(store, workOrder, room = null) {
     isContinuation: chain.length > 1,
     rootRef: { roomId: root.roomId, workOrderId: root.workOrderId },
     repo: rootRepo || leafRepo,
-    criteriaDigest: computeCriteriaDigest(rootCriteria.length > 0 ? rootCriteria : leafCriteria),
+    criteriaDigest: computeCriteriaDigest(workOrder.acceptanceCriteria),
     cumulativeRejections: Math.max(rootRejections, Number(workOrder.verificationAttempts || 0), Number(workOrder.blockedAsWork?.cumulativeRejections || 0)),
     boundedPivot: rootPivot.count > 0 ? rootPivot : normalizeBoundedPivot(workOrder.boundedPivot || workOrder.blockedAsWork?.boundedPivot),
   };

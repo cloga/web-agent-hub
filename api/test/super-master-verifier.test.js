@@ -1224,36 +1224,158 @@ test('recent isolated SDK failures exclude a host on subsequent verification sta
   assert.notEqual(result.workOrder.verifierHostId, 'reviewer');
 });
 
-test('verifier completions without a verdict cool down the host across work orders', async (t) => {
-  for (const [reason, content] of [['no verdict', 'I inspected the delivery.'], ['not signed in', 'Copilot CLI: not signed in']]) {
-    await t.test(reason, async (t) => {
-      const f = await fixture(t);
-      const bad = f.hosts.find((host) => host.hostId === 'reviewer');
-      const worker = f.hosts.find((host) => host.hostId === 'worker');
-      const healthy = f.hosts.find((host) => host.hostId === 'sm-host');
-      const started = await f.start({ hosts: [bad, worker, healthy] });
-      assert.equal(started.verifierSession.hostId, bad.hostId);
-      const response = await sessions.handleAppendMessage(request({
-        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': bad.hostId },
-        params: { sessionId: started.verifierSession.sessionId },
-        body: { turnId: started.turnId, messageId: 'empty_verification', content },
-      }));
-      assert.equal(response.status, 201);
-      const next = async (id, hosts) => f.start({ hosts, workOrder: await f.store.createWorkOrder(
-        f.workOrder.roomId, delivery({ workOrderId: id, verificationStatus: 'pending_verification' }),
-      ) });
-      const restarted = { ...bad, startedAt: new Date(Date.now() + 1000).toISOString(), sdkAvailable: true };
-      assert.equal((await next('wo_healthy', [restarted, worker, healthy])).verifierSession.hostId, healthy.hostId);
-      const fallback = await next('wo_fallback', [bad, worker]);
-      assert.equal(fallback.verifierSession.hostId, worker.hostId);
-      assert.equal(fallback.verifierSession.sessionRole, verifier.VERIFIER_ROLE);
-      assert.notEqual(fallback.verifierSession.sessionId, f.smSession.sessionId);
-      await f.store.updateSession(started.verifierSession.sessionId, {
-        verifierNoVerdictAt: new Date(Date.now() - 25 * 60 * 60000).toISOString(),
-      });
-      assert.equal((await next('wo_after_cooldown', [bad, worker, healthy])).verifierSession.hostId, bad.hostId);
+test('no verdict applies a 10-minute routing preference that a healthy restart or newer verdict clears', async (t) => {
+  const f = await fixture(t);
+  const [parent, worker, reviewer] = f.hosts;
+  const started = await f.start();
+  assert.equal(started.verifierSession.hostId, reviewer.hostId);
+  const response = await sessions.handleAppendMessage(request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': reviewer.hostId },
+    params: { sessionId: started.verifierSession.sessionId },
+    body: { turnId: started.turnId, messageId: 'empty_verification', content: 'I inspected the delivery.' },
+  }));
+  assert.equal(response.status, 201);
+  const { verifierNoVerdictAt } = await f.store.getSession(started.verifierSession.sessionId);
+  assert.ok(verifierNoVerdictAt);
+  const { loadReadonlyCapabilityFailures, resolveReadonlyCapability } = require('../src/lib/superMaster');
+  const failedAt = Date.parse(verifierNoVerdictAt);
+  const flags = (nowMs) => ({ includeVerifierFailures: true, nowMs });
+  const edgeBefore = failedAt + 10 * 60_000 - 1;
+  const failure = (await loadReadonlyCapabilityFailures(f.store, 'owner', null, flags(edgeBefore))).get(reviewer.hostId);
+  assert.equal(resolveReadonlyCapability(reviewer, failure, { nowMs: edgeBefore }).verifierNoVerdictAt, verifierNoVerdictAt);
+  assert.notEqual(resolveReadonlyCapability(reviewer, failure, { nowMs: edgeBefore }).readonlyCapable, false);
+  assert.equal((await loadReadonlyCapabilityFailures(f.store, 'owner', null, flags(edgeBefore + 1))).has(reviewer.hostId), false);
+
+  const next = async (id, hosts = f.hosts) => f.start({ hosts, workOrder: await f.store.createWorkOrder(
+    f.workOrder.roomId, delivery({ workOrderId: id, verificationStatus: 'pending_verification' }),
+  ) });
+  assert.equal((await next('wo_healthy')).verifierSession.hostId, parent.hostId);
+  const restart = { ...reviewer, startedAt: new Date(failedAt + 1).toISOString() };
+  assert.equal((await next('wo_restart_without_telemetry', [parent, worker, restart])).verifierSession.hostId, parent.hostId);
+  assert.equal((await next('wo_healthy_restart', [parent, worker, { ...restart, sdkAvailable: true }])).verifierSession.hostId, reviewer.hostId);
+
+  const fallback = await next('wo_fallback', [reviewer, { ...worker, readonlyCapable: false }]);
+  assert.equal(fallback.verifierSession.hostId, reviewer.hostId);
+  assert.equal(fallback.verifierSession.sessionRole, verifier.VERIFIER_ROLE);
+  assert.notEqual(fallback.verifierSession.sessionId, f.smSession.sessionId);
+  assert.equal((await f.verify(fallback, {}, reviewer.hostId, 'wo_fallback')).status, 200);
+  assert.ok(Date.parse((await f.store.getSession(fallback.verifierSession.sessionId)).verifierVerdictAt) >= failedAt);
+  assert.equal((await next('wo_after_verdict')).verifierSession.hostId, reviewer.hostId);
+});
+
+test('all-cooled routing picks the least recently cooled independent host, never a hard-excluded host', () => {
+  const host = (hostId, minutesAgo, extra = {}) => ({
+    hostId, adapterType: 'copilot-cli', online: true, verifierNoVerdictAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(), ...extra,
+  });
+  const hosts = [host('recent', 1), host('older', 5), host('worker', 9),
+    host('unauthenticated', 8, { verifierAuthFailed: true }), host('unhealthy', 7, { controlPlane: { probes: { spawnPipe: { ok: false } } } })];
+  assert.equal(verifier.selectVerifierHost({ workOrder: delivery(), hosts }).hostId, 'older');
+});
+
+test('isolated verification binds the full continuation DoD and holds omissions or rewrites without cooling the host', async (t) => {
+  const { computeCriteriaDigest } = require('../src/lib/criticAcceptance');
+  const { resolveTrustedBudgetLineage, executeBlockedCompensation } = require('../src/lib/blockedAsWork');
+  for (const [name, criteria, allowed] of [
+    ['extended', ['Regression tests pass', 'Keep ACL intact', 'Cover the retry path'], true],
+    ['removed', ['Regression tests pass', 'Cover the retry path'], false],
+    ['rewritten', ['Regression tests pass', 'Keep most ACL rules intact', 'Cover the retry path'], false],
+  ]) await t.test(name, async (t) => {
+    const f = await fixture(t);
+    const { roomId, workOrderId } = f.workOrder;
+    await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+      patch: { acceptanceCriteria: ['Regression  tests pass', 'Keep ACL intact'], verificationAttempts: 1 },
+    }));
+    const leaf = await f.store.createWorkOrder(roomId, delivery({
+      workOrderId: `wo_${name}`, acceptanceCriteria: criteria, continuationOf: { roomId, workOrderId },
+      verificationStatus: 'pending_verification',
+    }));
+    const lineage = await resolveTrustedBudgetLineage(f.store, leaf);
+    assert.equal(lineage.trusted, allowed);
+    const started = await f.start({ workOrder: leaf });
+    const hostId = started.verifierSession.hostId;
+    const criteriaDigest = computeCriteriaDigest(criteria);
+    const result = await f.verify(started, { criteriaDigest }, hostId, leaf.workOrderId);
+    if (allowed) {
+      assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+      assert.equal(result.jsonBody.verdict, 'verified');
+      assert.equal(result.jsonBody.verificationAttempts, 1);
+      assert.equal(result.jsonBody.workOrder.blockedAsWork.goalBinding.criteriaDigest, criteriaDigest);
+      return;
+    }
+    assert.equal(lineage.reasonCode, 'LINEAGE_DOD_MISMATCH');
+    assert.equal(result.status, 409);
+    assert.equal(result.jsonBody.code, 'UNTRUSTED_LEDGER');
+    const held = await f.store.getWorkOrder(roomId, leaf.workOrderId);
+    assert.equal(held.blockedAsWork.state, 'pending_ledger_audit');
+    assert.equal(held.blockedAsWork.sideEffectsSuspended, true);
+    const blocked = await executeBlockedCompensation({
+      store: f.store, roomId, workOrderId: leaf.workOrderId, kind: 'handoff_recovery_woken',
+      idempotencyKey: 'must_not_replay', executor: () => assert.fail('Untrusted DoD cannot execute side effects'),
     });
+    assert.equal(blocked.code, 'UNTRUSTED_LEDGER_SIDE_EFFECTS_SUSPENDED');
+    const appended = await sessions.handleAppendMessage(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+      params: { sessionId: started.verifierSession.sessionId },
+      body: { messageId: 'ledger_rejected', turnId: started.turnId, content: 'Hub rejected the verdict.' },
+    }));
+    assert.equal(appended.status, 201);
+    assert.equal((await f.store.getSession(started.verifierSession.sessionId)).verifierNoVerdictAt, undefined);
+    assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationAttempts, 1);
+  });
+});
+
+test('a Hub 409 on the current run does not cool the verifier on exit or timeout', async (t) => {
+  for (const outcome of ['exit', 'timeout']) await t.test(outcome, async (t) => {
+    const f = await fixture(t);
+    const started = await f.start();
+    const { roomId, workOrderId } = started.workOrder;
+    const hostId = started.verifierSession.hostId;
+    const rejected = await f.verify(started, { headSha: NEXT_SHA });
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.jsonBody.code, 'HEAD_SHA_MISMATCH');
+    if (outcome === 'exit') {
+      assert.equal((await sessions.handleAppendMessage(request({
+        headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+        params: { sessionId: started.verifierSession.sessionId },
+        body: { messageId: 'binding_rejected', turnId: started.turnId, content: 'Hub rejected the verdict.' },
+      }))).status, 201);
+    } else {
+      const { workOrder } = await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+        patch: { verificationDeadlineAt: new Date(Date.now() - 1).toISOString() },
+      }));
+      await verifier.reconcileVerificationRun({ store: f.store, workOrder, hosts: f.hosts });
+    }
+    assert.equal((await f.store.getSession(started.verifierSession.sessionId)).verifierNoVerdictAt, undefined);
+    assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationStatus, 'needs_lead_triage');
+    const next = await f.store.createWorkOrder(roomId, delivery({ workOrderId: 'wo_unrelated' }));
+    assert.equal((await f.start({ workOrder: next })).verifierSession.hostId, hostId);
+  });
+});
+
+test('failed verify-route records only bounded host IDs and safe reason codes', async (t) => {
+  const f = await fixture(t);
+  const [parent, worker, reviewer] = f.hosts;
+  const secret = 'private runtime output must not appear';
+  await f.store.createSession({
+    sessionId: 'auth_failure', hostId: parent.hostId, memberId: 'owner', agentType: 'copilot-cli',
+    isSuperMaster: true, sessionRole: verifier.VERIFIER_ROLE, verificationRunId: 'auth_run',
+  });
+  await f.store.appendMessage('auth_failure', {
+    turnId: 't_auth_run', role: 'system', status: 'failed', authRequired: { kind: 'copilot' }, content: secret,
+  });
+  const { workOrder, verifierSession } = await f.start({ hosts: [
+    parent, { ...worker, readonlyCapable: false }, { ...reviewer, controlPlane: { sdkStatus: 'missing' } },
+    { hostId: 'offline_host', online: false, displayName: secret },
+    { hostId: 'broken', online: true, controlPlane: { probes: { spawnPipe: { ok: false, reason: secret } } } },
+    { hostId: 'no_scope', online: true, adapterType: 'copilot-cli', capabilities: { github: false } },
+  ] });
+  assert.equal(verifierSession, undefined);
+  assert.equal(workOrder.triageHistory.at(-1).failureKey, 'verify-route:1:0');
+  for (const exclusion of ['sm-host:auth_failed', 'worker:readonly_disabled', 'reviewer:sdk_unavailable',
+    'offline_host:offline', 'broken:unhealthy', 'no_scope:repo_access_missing']) {
+    assert.ok(workOrder.triageReason.includes(exclusion), exclusion);
   }
+  assert.ok(!workOrder.triageReason.includes(secret));
 });
 
 test('legacy verifier terminal sign-in errors are considered for routing', async (t) => {
@@ -1321,11 +1443,14 @@ test('ordinary verifier output about a signed-out test does not penalize the hos
 test('a dispatched verifier that expires online is cooled down for the next delivery', async (t) => {
   const f = await fixture(t);
   const started = await f.start();
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: { verificationDeadlineAt: new Date(Date.now() - 1).toISOString() },
+  }));
   await verifier.reconcileVerificationRun({
-    store: f.store, workOrder: started.workOrder, hosts: f.hosts,
-    nowMs: Date.parse(started.workOrder.verificationDeadlineAt) + 1,
+    store: f.store, workOrder, hosts: f.hosts,
     send: async () => ({ sent: true }),
   });
+  assert.ok((await f.store.getSession(started.verifierSession.sessionId)).verifierNoVerdictAt);
   const next = await f.store.createWorkOrder(f.workOrder.roomId,
     delivery({ workOrderId: 'wo_after_expiry', verificationStatus: 'pending_verification' }));
   assert.equal((await f.start({ workOrder: next })).verifierSession.hostId, 'sm-host');
@@ -3979,7 +4104,7 @@ test('host-reported system failed receipt for internal handback does not pause S
   assert.equal(parentAfter.queuedTurns.length, 0, 'Queued human message must drain normally');
 });
 
-test('normalizeAcceptanceCriteria trims post-slice trailing space and continuation accepts legacy trailing-space criteria', async (t) => {
+test('continuation dispatch accepts normalized inherited DoD plus additional rework criteria', async (t) => {
   const { normalizeAcceptanceCriteria, MAX_ACCEPTANCE_CRITERION_CHARS } = require('../src/lib/superMaster');
   const spacedAtLimit = `${'a'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)} tail-beyond-limit`;
   const [normalized] = normalizeAcceptanceCriteria([spacedAtLimit]);
@@ -3994,7 +4119,7 @@ test('normalizeAcceptanceCriteria trims post-slice trailing space and continuati
   const { roomId, workOrderId } = f.workOrder;
   const legacyCriterion = `${'b'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)} `;
   await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
-    patch: { acceptanceCriteria: [legacyCriterion] },
+    patch: { acceptanceCriteria: [legacyCriterion, 'Keep  the API stable'] },
   }));
   const started = await f.start();
   const active = (await f.verify(started, { verdict: 'escalated', evidence: 'Ordinary acceptance failure.' })).jsonBody.workOrder;
@@ -4015,11 +4140,13 @@ test('normalizeAcceptanceCriteria trims post-slice trailing space and continuati
       prompt: 'Continue task with legacy trailing-space criterion.',
       targetHostId: 'worker',
       projectRepo: 'example/project',
-      acceptanceCriteria: [legacyCriterion],
+      acceptanceCriteria: [legacyCriterion, 'Keep the API stable', 'Add a regression test'],
     },
   }));
   assert.ok([201, 202].includes(continuation.status), JSON.stringify(continuation.jsonBody));
-  assert.deepEqual(continuation.jsonBody.workOrder.acceptanceCriteria, ['b'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1)]);
+  assert.deepEqual(continuation.jsonBody.workOrder.acceptanceCriteria, [
+    'b'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 1), 'Keep the API stable', 'Add a regression test',
+  ]);
 });
 
 test('archived verifier cannot append after automatic rework has been dispatched', async (t) => {

@@ -38,7 +38,11 @@ When a long-running work order is interrupted by a host restart or reassigned ac
 
 An authorized `dispatch_task` with `continuationOf` can replace a stopped work order without restarting it. The caller and original creator must still have access to the source and replacement routes. The replacement retains the original repository, acceptance criteria, delivery contract, execution-mode ceiling, and pivot lineage, including when it queues behind dependencies. Host delivery rechecks the route, and stopping the replacement fences its own pending delivery.
 
+Each continuation may add rework criteria, but must retain every inherited criterion after whitespace normalization. The verdict binds the complete continuation DoD, while budget and pivot accounting still belong to the root. Ledger tampering continues to suspend side effects pending audit.
+
 Automatic host-restart, lead-triage, and timeout continuation still reject a stopped source with `409 CONTINUATION_SOURCE_STOPPED`. A competing replacement returns `409 CONTINUATION_IN_PROGRESS` or `CONTINUATION_SUPERSEDED`; revoked route access returns `403 FORBIDDEN`.
+
+An isolated verifier exit or timeout without a verdict can lower that host's routing priority for ten minutes. A healthy restart or a newer recorded verdict clears the cooldown; a Hub rejection does not trigger it. If every eligible host is cooling down, the Hub can still route to an isolated verifier. Offline, unhealthy, unauthenticated, or otherwise ineligible hosts remain excluded; failed routing records host IDs and fixed reason codes rather than raw errors.
 
 ## Milestone WIP Push
 
