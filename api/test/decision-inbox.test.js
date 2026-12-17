@@ -449,6 +449,7 @@ test('ledger projects actionable approval, latest blocking review and incomplete
   });
   await f.create({
     workOrderId: 'auth-ledger', status: 'blocked', escalationMeta: { blockerCategory: 'interactive_auth' },
+    blockedAsWork: { state: 'awaiting_human_decision' }, triageState: 'needs_lead_triage',
     triageReason: 'gh auth login on runner-west requires the owner.', error: `sig=${secret}`,
   });
   const response = await f.ledger();
@@ -477,6 +478,7 @@ test('ledger projects actionable approval, latest blocking review and incomplete
   assert.equal(byId['triage-ledger'].bucket, 'in_flight');
   assert.match(byId['triage-ledger'].triageReason, /runner-west is offline/);
   assert.equal(byId['auth-ledger'].bucket, 'needs_decision');
+  assert.equal(byId['auth-ledger'].triageState, undefined, 'an earlier internal triage state must not override a human gate in the UI');
   assert.match(byId['auth-ledger'].decisionBrief.whyNeedYou, /gh auth login on runner-west/);
   assert.doesNotMatch(JSON.stringify(byId), new RegExp(`${secret}|wo_private`));
 });

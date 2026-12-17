@@ -508,7 +508,8 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
     decisionAbandonEligible: projected?.decisionAbandonEligible === true,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
-    ...([LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(order.triageState) ? { triageState: order.triageState } : {}),
+    ...(projected?.bucket === 'in_flight' && [LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(order.triageState)
+      ? { triageState: order.triageState } : {}),
     ...(triageReason || order.triageState === LEAD_TRIAGE ? { triageReason } : {}),
     pendingHumanDecision: pending ? {
       requestedByMemberId: pending.memberId, action: pending.action, note: pending.note,
