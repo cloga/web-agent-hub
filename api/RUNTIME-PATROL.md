@@ -3,28 +3,29 @@
 ## Work-order closure (2026-12-17, #517)
 
 - A continuation without a replacement follow-up registers a fresh hook with
-  the original condition, goal, terminal-wake setting and owner. Its identity
-  is scoped to the new order; a cancelled hook stays cancelled.
+  the original condition, goal, terminal-wake setting and owner, but only for
+  the authenticated hook owner with current access to the runner and lineage.
+  Its identity is scoped to the new order; disposed and cancelled hooks stay closed.
 - Exhausted `lead_triage_incomplete` orders appear in Needs Decision, without
   creating an approval or relaxing an existing one. The factory patrol posts
-  one durable notice per exhausted order and per stalled downstream order to
-  the authorized Super Master session. A stalled dependency records `stalled`,
-  `stallReason`, and `stalledAt`; a live successor or unknown PR state is not
-  proof of terminality. The existing scheduler's permanent-block and promotion
-  rules still apply.
+  one durable notice per exhausted order. A stalled dependency records `stalled`,
+  `stallReason`, and `stalledAt` and durably queues one read-only wake for the
+  dispatching member's Super Master, including in shared Groups. Polling rechecks
+  authorization. A live successor or unknown PR state is not proof of terminality.
+  The scheduler's permanent-block, promotion and quiet-window P0 rules still apply.
 - An online host's running execution node can fail with
   `orphan_running_turn_lost` after three consecutive complete heartbeat
   inventories miss its turn ID, at least 180 seconds after it started and with
   no recent turn activity, pending delivery or terminal receipt to reconcile.
   Runtime changes, gaps, draining, and incomplete inventories break the
-  sequence. Old adapters without IDs or verified zero counts remain on the
-  existing offline/deadline recovery paths.
+  sequence. Confirmed worker restarts retain their existing faster recovery path.
+  Old adapters without IDs or verified zero counts do not trigger orphan recovery.
 
 After deployment, verify the manifest revision and run a disposable canary
 on each adapter: continue a test order with a hook, exhaust a synthetic
 triage and inspect the owner's inbox/one notice, stall a downstream test
 dependency, and drop a disposable execution turn. Within 15 minutes verify the
-persisted stall and the orphan reason against heartbeat timestamps, with no
+persisted stall, one handled Super Master wake, and the orphan reason against heartbeat timestamps, with no
 orphan before three misses or 180 seconds. A local fixture is not production
 evidence.
 

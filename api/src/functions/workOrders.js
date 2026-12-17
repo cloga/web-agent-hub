@@ -1682,9 +1682,16 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
   }
   const parentHook = continuationSource?.followupHook;
-  const inheritedHook = body.followup == null && !(wakeOnTerminal && body.nextGoal != null)
-    && parentHook?.status !== FOLLOWUP_STATUSES.CANCELLED && !parentHook?.cancelledAt
-    && parentHook?.precondition && parentHook?.nextGoal ? parentHook : null;
+  let inheritedHook = null;
+  if (body.followup == null && !(wakeOnTerminal && body.nextGoal != null)
+    && parentHook?.ownerMemberId === member.memberId
+    && parentHook.precondition && parentHook.nextGoal
+    && ![FOLLOWUP_STATUSES.CANCELLED, FOLLOWUP_STATUSES.DISPOSED].includes(parentHook.status)
+    && !parentHook.cancelledAt && !parentHook.disposedAt) {
+    const owner = await resolveFollowupOwnerSession(store, continuationSource);
+    if (owner?.memberId === member.memberId && isInteractiveSuperMasterSession(owner)
+      && await canAccessLeadTriage(store, member, owner, continuationSource, nodeMap)) inheritedHook = parentHook;
+  }
   const buildDispatchFollowup = (order, nowIso) => {
     const spec = inheritedHook ? {
       precondition: inheritedHook.precondition,

@@ -106,11 +106,14 @@ test('queued and immediate continuations inherit the durable hook unless replace
     ['immediate', {}, 'registered'],
     ['explicit', { followup: { precondition: 'terminal', nextGoal: 'Use a new goal' } }, 'registered'],
     ['cancelled', {}, 'cancelled'],
+    ['disposed', {}, 'disposed'],
+    ['foreign_hook', {}, 'registered'],
   ]) {
     const workOrderId = `parent_${suffix}`;
     const base = { createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' } };
     await store.createWorkOrder(sessionId, { ...base, workOrderId, status: 'failed', targetHostIds: ['worker-a'],
-      nodes: { 'worker-a': { status: 'failed' } }, followupHook: { ...parentHook, status } });
+      nodes: { 'worker-a': { status: 'failed' } }, followupHook: { ...parentHook, status,
+        ...(suffix === 'foreign_hook' ? { ownerMemberId: 'another-member' } : {}) } });
     if (suffix === 'queued') await store.createWorkOrder(sessionId, { ...base, workOrderId: 'gate', status: 'running' });
     const response = await sessions.handleCreateWorkOrder(makeReq({
       params: { sessionId }, headers: { cookie: ownerCookie() },
@@ -119,7 +122,7 @@ test('queued and immediate continuations inherit the durable hook unless replace
     }));
     assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
     const hook = (await store.getWorkOrder(sessionId, response.jsonBody.workOrder.workOrderId)).followupHook;
-    if (suffix === 'cancelled') {
+    if (['cancelled', 'disposed', 'foreign_hook'].includes(suffix)) {
       assert.equal(hook, undefined);
     } else if (suffix === 'explicit') {
       assert.equal(hook.nextGoal, 'Use a new goal');
@@ -130,6 +133,36 @@ test('queued and immediate continuations inherit the durable hook unless replace
       assert.notEqual(hook.dedupeKey, parentHook.dedupeKey);
     }
   }
+});
+
+test('a shared Group continuation cannot inherit another member’s private follow-up', async (t) => {
+  const { store } = await createDependencyFixture(t);
+  const previousMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    ...JSON.parse(previousMembers), { memberId: 'guest', role: 'family', allowedHosts: ['*'] },
+  ]);
+  t.after(() => { process.env.HUB_MEMBERS_JSON = previousMembers; });
+  const roomId = 'group_shared_hook';
+  const hostId = 'worker-a';
+  const repo = 'example/project';
+  await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner', 'guest'] });
+  await store.createSession({ sessionId: roomId, memberId: 'owner', kind: 'room', participants: [hostId] });
+  await store.createSession({ sessionId: 'sm_guest', memberId: 'guest', hostId, isSuperMaster: true });
+  const goal = 'Private follow-up for the original member';
+  await store.createWorkOrder(roomId, { workOrderId: 'failed', status: 'failed', createdBy: { memberId: 'guest' },
+    targetHostIds: [hostId], nodes: { [hostId]: { status: 'failed' } },
+    configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' },
+    followupHook: { status: 'registered', followupId: 'fu_guest', ownerMemberId: 'guest',
+      ownerSuperMasterSessionId: 'sm_guest', precondition: { kind: 'terminal' }, nextGoal: goal, wakeOnTerminal: true },
+  });
+  const response = await sessions.handleCreateWorkOrder(makeReq({
+    params: { sessionId: roomId }, headers: { cookie: ownerCookie() },
+    body: { projectRepo: repo, targetHostId: hostId, title: 'Retry', prompt: 'Continue the shared work',
+      acceptanceCriteria: ['Verify completion'], executionMode: 'hitl', continuationOf: { roomId, workOrderId: 'failed' } },
+  }));
+  assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+  assert.ok(!JSON.stringify(response.jsonBody).includes(goal));
+  assert.equal((await store.getWorkOrder(roomId, response.jsonBody.workOrder.workOrderId)).followupHook, undefined);
 });
 
 test('scheduler and monitor leave a recovered order waiting on its host without rewriting it', async (t) => {
@@ -728,6 +761,20 @@ test('explicit PR stalls require authoritative PR state and no live recovery in 
   const failed = { ...latest, status: 'failed', prNumber: undefined };
   assert.equal((await evaluate(null, [failed], [lineageRef('latest')])).stallReason, 'work_order:latest:failed');
   assert.equal((await evaluate(null, [failed, successor], [lineageRef('latest')])).stallReason, undefined);
+});
+
+test('young PR-bound work-order dependencies surface a failed continuation without waiting for the quiet-window scan', async () => {
+  const nowMs = Date.parse('2026-12-17T08:00:00Z');
+  const createdAt = new Date(nowMs - 1000).toISOString();
+  const root = lineageOrder('root', { status: 'timed_out', createdAt, prNumber: 27 });
+  const child = lineageOrder('child', { status: 'failed', createdAt, prNumber: 27, continuationOf: lineageRef('root') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', createdAt, dependsOn: [lineageRef('root')] });
+  const assess = (replacement, pr) => evaluateWorkOrderDependencies(queue, {
+    roomOrders: [root, replacement, queue], nowMs, monitor: true, prReader: async () => pr,
+  });
+  assert.equal((await assess(child, { state: 'open', merged: false })).stallReason, 'work_order:child:failed');
+  assert.equal((await assess({ ...child, status: 'running' }, { state: 'open' })).stallReason, undefined);
+  assert.equal((await assess(child, { state: 'closed', merged: true })).state, 'ready');
 });
 
 test('dependencies follow explicit, reverse, pivot and bound PR lineage to the actual live successor', async () => {

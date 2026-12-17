@@ -724,7 +724,7 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
-const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 2;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 3;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
@@ -915,6 +915,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.lastTriagedAt ? { lastTriagedAt: record.lastTriagedAt } : {}),
     ...(record.triageWakeCount !== undefined ? { triageWakeCount: record.triageWakeCount } : {}),
     ...(record.triageAttempts !== undefined ? { triageAttempts: record.triageAttempts } : {}),
+    ...(record.maxTriageAttempts !== undefined ? { maxTriageAttempts: record.maxTriageAttempts } : {}),
     ...(record.triageParentHandbackAttempt !== undefined ? { triageParentHandbackAttempt: record.triageParentHandbackAttempt } : {}),
     ...(record.triageParentDelivery ? { triageParentDelivery: record.triageParentDelivery } : {}),
     ...(record.handoffRecovery ? { handoffRecovery: record.handoffRecovery } : {}),

@@ -34,6 +34,7 @@ const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+const { isHostRestartInterruption, isSingleHostInfraFailure } = require('../src/lib/leadTriage');
 const { runFactoryMetamonitor } = require('../src/lib/factoryMetamonitor');
 const { reconcileClosedHumanBoundary } = require('../src/lib/humanBoundaryGate');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
@@ -2330,6 +2331,7 @@ for (const { name, create } of STORE_FACTORIES) {
     const repo = 'example/project';
     const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
     await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
     await store.createSession({ sessionId: roomId, memberId: 'owner', hostId, isSuperMaster: true });
     const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
       ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
@@ -2348,9 +2350,127 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.equal(order.dependencyState.stalledAt, new Date(nowMs).toISOString());
     }
     const messages = await store.listMessages(roomId, 20);
-    for (const kind of ['dependency_upstream_stalled', 'lead_triage_exhausted']) {
-      assert.equal(messages.filter((message) => message.content.startsWith(`[${kind}]`)).length, 1);
+    assert.equal(messages.filter((message) => message.content.startsWith('[lead_triage_exhausted]')).length, 1);
+    assert.equal((await store.listPendingTurns(hostId)).filter((turn) => turn.sessionId === roomId).length, 1);
+  });
+
+  test(`store parity [${name}]: group dependency stall wakes the dispatching member, not the room creator`, async (t) => {
+    const store = create();
+    const roomId = 'group_closure';
+    const memberId = 'dispatcher';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const repo = 'example/project';
+    const members = [{ memberId, role: 'family', allowedHosts: ['*'] }, { memberId: 'creator', role: 'owner' }];
+    const previousMembers = process.env.HUB_MEMBERS_JSON;
+    process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+    t.after(() => {
+      if (previousMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+      else process.env.HUB_MEMBERS_JSON = previousMembers;
+    });
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await store.createSession({ sessionId: roomId, memberId: 'creator', kind: 'room', participants: [hostId] });
+    await store.createSession({ sessionId: 'sm_dispatcher', memberId, hostId, isSuperMaster: true });
+    await store.createSession({ sessionId: 'sm_creator', memberId: 'creator', hostId, isSuperMaster: true });
+    const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
+      createdBy: { memberId }, targetHostIds: [hostId], configSnapshot: { projectRepo: { repo } } };
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed' });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dispatchedBySuperMasterSessionId: 'sm_dispatcher', dependsOn: [{ kind: 'verified', roomId, repo, workOrderId: 'upstream' }] });
+    const first = await runFactoryMetamonitor({ store, nowMs, members });
+    assert.equal(first.sideEffectsDispatched, 1);
+    const next = await runFactoryMetamonitor({ store, nowMs: nowMs + 60_000, members });
+    assert.equal(next.sideEffectsDispatched, 0);
+    assert.equal((await store.getWorkOrder(roomId, 'downstream')).dependencyState?.stallReason, 'work_order:upstream:failed');
+    const pending = await store.listPendingTurns(hostId);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].sessionId, 'sm_dispatcher');
+    assert.equal(pending[0].envelope.type, 'turn.start');
+    assert.match(pending[0].envelope.payload.prompt, /group_closure\/downstream/);
+    assert.deepEqual(await store.listMessages(roomId, 20), []);
+    assert.equal((await sessionQueue.filterQueuePendingTurns(store, pending, { forHostPoll: true })).length, 1);
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['creator'] });
+    assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, pending, { forHostPoll: true }), []);
+    assert.deepEqual(await store.listPendingTurns(hostId), []);
+  });
+
+  test(`store parity [${name}]: a passive stall notice cannot swallow a wake after an uncertain enqueue`, async (t) => {
+    const store = create();
+    const memberId = 'dispatcher';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const roomId = 'sm_dispatcher';
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await store.createSession({ sessionId: roomId, memberId, hostId, isSuperMaster: true });
+    const scope = { createdBy: { memberId }, ownerKind: 'super_master', targetHostIds: [hostId] };
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed' });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dependsOn: [{ kind: 'verified', roomId, workOrderId: 'upstream' }],
+      closureNotices: { dependency_upstream_stalled: { sessionId: roomId, deliveredAt: new Date(nowMs - 1000).toISOString() } },
+    });
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    const fault = t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+      await enqueue(...args);
+      throw new Error('Lost pending turn enqueue response');
+    });
+    const run = (time) => runFactoryMetamonitor({ store, nowMs: time, members: [{ memberId, role: 'family', allowedHosts: ['*'] }] });
+    const failed = await run(nowMs);
+    assert.ok(failed.planes.schedulerFollowup.failedItems.some((item) => item.kind === 'work_order_closure_notice_failed'));
+    assert.equal((await store.getWorkOrder(roomId, 'downstream')).closureNotices.dependency_upstream_stalled.deliveredAt, undefined);
+    assert.deepEqual((await store.getSession(roomId)).superMasterActiveTurns || {}, {});
+    const [uncertain] = await store.listPendingTurns(hostId);
+    assert.ok(uncertain);
+    assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [uncertain]), []);
+    fault.mock.restore();
+    await run(nowMs + 120_001);
+    const wakes = await store.listPendingTurns(hostId);
+    assert.equal(wakes.length, 1);
+    const [wake] = wakes;
+    assert.equal(wake?.envelope.type, 'turn.start');
+    assert.equal(wake.envelope.sessionId, roomId);
+    assert.equal(wake.turnId, uncertain.turnId);
+    assert.ok((await store.getSession(roomId)).superMasterActiveTurns[wake.turnId]);
+    assert.ok((await store.getWorkOrder(roomId, 'downstream')).closureNotices.dependency_upstream_stalled.deliveredAt);
+  });
+
+  test(`store parity [${name}]: a non-default triage cap survives Blob-backed inbox projection`, async () => {
+    const store = create();
+    await store.createSession({ sessionId: 'sm_blob_triage', memberId: 'owner', isSuperMaster: true });
+    for (const [id, maxTriageAttempts] of [['exhausted', 1], ['not_exhausted', 3]]) {
+      await store.createWorkOrder('sm_blob_triage', { workOrderId: id, status: 'failed',
+        verificationStatus: 'lead_triage_incomplete', triageAttempts: id === 'exhausted' ? 1 : 2, maxTriageAttempts,
+        appends: [{ appendId: 'historical', status: 'failed', content: 'x'.repeat(340_000) }] });
+      if (store instanceof AzureStorageStore) {
+        assert.ok((await store.sessionsTable.getEntity('wo_sm_blob_triage', id)).payloadBlobKey);
+      }
     }
+    const projected = await store.listWorkOrders('sm_blob_triage', 10, { projection: 'summary' });
+    assert.equal(classifyWorkOrder(projected.find((order) => order.workOrderId === 'exhausted')), 'needs_decision');
+    assert.notEqual(classifyWorkOrder(projected.find((order) => order.workOrderId === 'not_exhausted')), 'needs_decision');
+  });
+
+  test(`store parity [${name}]: a confirmed worker restart bypasses same-runtime orphan confirmation`, async () => {
+    const store = create();
+    const now = Date.now();
+    const startedAt = new Date(now - 90_000).toISOString();
+    const hostStartedAt = new Date(now - 1000).toISOString();
+    await startEvidenceOrder(store);
+    await store.mutateWorkOrder('room', 'evidence', (order) => ({
+      patch: { nodes: { worker: { ...order.nodes.worker, startedAt } } },
+    }));
+    await store.updateSession('execution', { queueActiveTurns: { original: {
+      hostId: 'worker', createdAt: startedAt, idleObservedAt: new Date(now - 500).toISOString(),
+    } } });
+    await sessionQueue.recoverHostQueues(store, 'worker', {
+      now, idle: true, hostStartedAt, activeSessionIds: [], activeTurnIds: [], orphanIdleConfirmMs: 1,
+    });
+    const order = await store.getWorkOrder('room', 'evidence');
+    assert.equal(order.nodes.worker.status, 'failed');
+    assert.equal(isHostRestartInterruption(order), true);
+    const message = (await store.listMessages('execution')).find((item) => item.turnId === 'original');
+    assert.equal(message?.interruption?.reason, 'worker_restart');
   });
 
   test(`store parity [${name}]: running orphan requires three consecutive heartbeats and 180 seconds`, async (t) => {
@@ -2378,7 +2498,11 @@ for (const { name, create } of STORE_FACTORIES) {
         hostMap: new Map([['worker', host]]),
       });
       assert.equal(order.nodes.worker.status, expectLost ? 'failed' : 'running', `heartbeat at ${seconds}s`);
-      if (expectLost) assert.equal(order.nodes.worker.failureReason, 'orphan_running_turn_lost');
+      if (expectLost) {
+        assert.equal(order.nodes.worker.failureReason, 'orphan_running_turn_lost');
+        assert.equal(isHostRestartInterruption(order), false);
+        assert.equal(isSingleHostInfraFailure(order), true);
+      }
     }
   });
 

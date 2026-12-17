@@ -256,6 +256,13 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     if (!isIncompleteForHandback(order)
       || !await authorizeLeadTriageHandback(store, session, order, meta, member, nodeMap)) return null;
   }
+  const { isDependencyStallWake, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
+  if (isDependencyStallWake(envelope?.turnId)) {
+    const payload = envelope.payload;
+    const source = payload?.sourceMessageId && await store.getMessage(session.sessionId, payload.sourceMessageId);
+    if (payload?.executionMode !== 'readonly' || payload.autoApprove !== false || payload.localEditPolicy !== 'orchestrate_only'
+      || !await authorizeDependencyStallWake(store, session, member, source, envelope.turnId, nodeMap)) return null;
+  }
   if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
   if (workOrder?.continuationOf) {
     const snapshot = workOrder.configSnapshot?.nodes?.[targetHostId];
@@ -429,6 +436,7 @@ async function pendingWakeRegistration(store, session, record) {
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
   if (isNativeWakeReplay(turnId)) return nativeWakeRegistration(session, turnId);
   const registration = existing || { hostId, createdAt: wake.startedAt };
+  if (require('../lib/workOrderDependencyWake').isDependencyStallWake(turnId)) return registration;
   if (!isInternalHandbackTurn(turnId)) {
     const member = findMemberById(session.memberId);
     const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
@@ -532,12 +540,12 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
       if (authorized === 'stale') continue;
       if (!authorized) {
         if (fencedAppend && bound.append?.dispatchStatus === 'pending') continue;
-        if (isInternalHandbackTurn(record.turnId)) {
-          if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId);
+        if (isInternalHandbackTurn(record.turnId) || require('../lib/workOrderDependencyWake').isDependencyStallWake(record.turnId)) {
+          if (!fencedAppend) await store.ackPendingTurn(record.hostId, record.turnId, { expectedDigest: pendingTurnDigest(record) });
           if (!await store.getPendingTurn(record.hostId, record.turnId)) {
             await settleSilentHandbackTurn(store, record.sessionId, record.hostId, record.turnId);
           }
-          console.warn('[session.queue] Pending handback delivery silently settled after authorization change.', record.sessionId, record.turnId);
+          console.warn('[session.queue] Pending background wake retired after authorization change.', record.sessionId, record.turnId);
           continue;
         }
         await serviceFor(store).denyPending(record.sessionId, record.hostId, record.turnId,
@@ -1014,7 +1022,8 @@ async function recoverHostQueues(store, hostId, {
             && !sessionListedActive;
           if (!turnUnavailable(turnId) && !hostRestartedPastDrain) continue;
           if (outboxTurnIds.has(turnId) || await store.getPendingTurn(hostId, turnId)) continue;
-          let orphanedWorkOrder = false;
+          const confirmedWorkerRestart = !stalled && (restartObservedIdle || hostRestartedPastDrain);
+          let orphanedWorkOrder = null;
           if (workOrderExecution && !stalled) {
             const order = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
             const append = findBoundAppend(order, hostId, session.sessionId, turnId);
@@ -1034,10 +1043,10 @@ async function recoverHostQueues(store, hostId, {
               continue;
             }
             const node = findBoundMainNode(order, hostId, session.sessionId, turnId);
-            if (node && !(Date.parse(node.backgroundWait?.deadlineAt || '') <= now)) {
+            if (node && !confirmedWorkerRestart && !(Date.parse(node.backgroundWait?.deadlineAt || '') <= now)) {
               if (!isWorkOrderTurnOrphaned(await store.getHost(hostId), node, now)
                 || hasRecentWorkOrderTurnActivity(messages, turnId, now, 500)) continue;
-              orphanedWorkOrder = true;
+              orphanedWorkOrder = node;
             }
           }
           if (!orphanedWorkOrder && !idleConfirmed && !hostRestartedPastDrain) continue;
@@ -1064,10 +1073,13 @@ async function recoverHostQueues(store, hostId, {
               || current.idleObservedAt !== turn.idleObservedAt
               || await store.getPendingTurn(hostId, turnId)) continue;
           }
-          if (heartbeatSeenAt) {
+          if (orphanedWorkOrder || heartbeatSeenAt) {
             const latestHost = await store.getHost(hostId);
-            if (latestHost?.lastSeenAt !== heartbeatSeenAt
-              && reportedTurnState(latestHost, turnId, Date.now()) !== (stalled ? 'stalled' : 'absent')) continue;
+            if (orphanedWorkOrder) {
+              if (!isWorkOrderTurnOrphaned(latestHost, orphanedWorkOrder, now)) continue;
+            } else if (latestHost?.lastSeenAt !== heartbeatSeenAt
+              && (reportedTurnState(latestHost, turnId, Date.now()) !== (stalled ? 'stalled' : 'absent')
+                || (confirmedWorkerRestart && latestHost?.startedAt !== hostStartedAt))) continue;
           }
           if (isInternalHandbackTurn(turnId)) {
             console.warn('[session.queue] Reclaiming orphaned active turn without terminal receipt.', session.sessionId, turnId);
@@ -1083,7 +1095,7 @@ async function recoverHostQueues(store, hostId, {
             status: 'failed',
             failurePhase: 'orphan',
             zeroSideEffect: false,
-            ...(!orphanedWorkOrder && restartObservedIdle && sessionIdle ? {
+            ...(confirmedWorkerRestart ? {
               interruption: { reason: 'worker_restart', interruptedTurnId: turnId,
                 hadToolExecution: null, recoverable: false },
             } : {}),

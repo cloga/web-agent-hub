@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { loadMembers } = require('./auth');
+const { loadMembers, canMemberAccessSession } = require('./auth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
@@ -42,6 +42,9 @@ const {
   isQueuedHostWait, persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 const { matchesDependencyScope } = require('./workOrderLineage');
+const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
+const { isInteractiveSuperMasterSession } = require('./superMaster');
+const { DEPENDENCY_STALL_WAKE, hasStalledDependency, recordDependencyStallWake } = require('./workOrderDependencyWake');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
@@ -50,7 +53,7 @@ const MAX_DEAD_PREREQUISITE_PR_READS = 8;
 async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, content }) {
   if (!member || order.closureNotices?.[kind]?.deliveredAt) return;
   const parent = await resolveLeadTriageParent(store, order);
-  if (parent?.memberId !== member.memberId) return;
+  if (!parent || parent.memberId !== member.memberId || !isInteractiveSuperMasterSession(parent)) return;
   const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   if (!await canAccessLeadTriage(store, member, parent, order, nodes)) return;
   const { roomId, workOrderId } = order;
@@ -802,13 +805,33 @@ async function evaluateSchedulerFollowupPlane({
   const verifiedMergeCandidates = [];
   const stalledHandbacks = [];
   const failedItems = [];
+  let nodes;
+  const mayPersistDependency = async (order) => {
+    const room = sessionById.get(order.roomId);
+    const ownerId = order.createdBy?.memberId;
+    if (!ownerId || !room) return false;
+    if (ownerId === room.memberId) return true;
+    const member = members.find((candidate) => candidate.memberId === ownerId);
+    if (!member || room.kind !== 'room') return false;
+    nodes ??= new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+    return canMemberAccessSession(member, room, nodes.get(room.hostId), nodes)
+      && await canAccessWorkOrderTargets(store, member, order, nodes);
+  };
   const notify = async (order, spec) => {
-    if (!(dependencyRepair?.noticesRemaining > 0) || order.closureNotices?.[spec.kind]?.deliveredAt) return;
+    const prior = order.closureNotices?.[spec.kind];
+    const isDependencyWake = spec.kind === DEPENDENCY_STALL_WAKE;
+    if (!(dependencyRepair?.noticesRemaining > 0) || (prior?.deliveredAt && (!isDependencyWake || prior.turnId))) return;
     const ownerId = order.createdBy?.memberId || sessionById.get(order.roomId)?.memberId;
     dependencyRepair.noticesRemaining--;
     try {
       roomSweepSignal()?.throwIfAborted();
-      await recordClosureNotice(store, order, members.find((member) => member.memberId === ownerId), nowMs, spec);
+      const member = members.find((candidate) => candidate.memberId === ownerId);
+      if (isDependencyWake) {
+        const fallback = resolveAuthoritativeSuperMasterSession([...sessionById.values()].filter(isInteractiveSuperMasterSession), ownerId);
+        if (await recordDependencyStallWake(store, order, member, fallback, nowMs) === true) dependencyRepair.wakesEnqueued++;
+      } else {
+        await recordClosureNotice(store, order, member, nowMs, spec);
+      }
     } catch (error) {
       failedItems.push({ kind: 'work_order_closure_notice_failed', roomId: order.roomId, workOrderId: order.workOrderId,
         reason: redact(error?.message || String(error), 160) });
@@ -816,11 +839,7 @@ async function evaluateSchedulerFollowupPlane({
   };
   const isExhausted = (order) => hasExhaustedLeadTriage(order) && !isSupersededOrClosedOrder(order)
     && !hasLiveWork(order) && !order.continuationReservation;
-  const hasStalledDependency = (order) => order?.dependencyState?.stalled === true
-    && ((order.status === 'queued_blocked' && !isSupersededOrClosedOrder(order))
-      || (order.closedReason === 'dependency_permanently_blocked' && !order.stoppedAt && !order.humanResolvedAt));
-  const stalledDependencyNotice = { kind: 'dependency_upstream_stalled', eligible: hasStalledDependency,
-    content: '上游依赖已停滞。请核对依赖状态及现有恢复路径；不要绕过审批或依赖。' };
+  const stalledDependencyNotice = { kind: DEPENDENCY_STALL_WAKE };
 
   // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
   const followupScopeCounts = new Map();
@@ -872,8 +891,7 @@ async function evaluateSchedulerFollowupPlane({
           context, nowMs, monitor: true, prReader: readStalePr,
         });
         const recoverable = depEval.stallEvidence.recoverable;
-        if (dependencyRepair?.remaining > 0
-          && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
+        if (dependencyRepair?.remaining > 0 && await mayPersistDependency(order)) {
           roomSweepSignal()?.throwIfAborted();
           const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, {
             nowMs, recoverable: recoverable.length ? recoverable : null, monitorStallOnly: !recoverable.length,
@@ -900,7 +918,7 @@ async function evaluateSchedulerFollowupPlane({
       const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
       if (depEval?.stallReason && hasStalledDependency(current)) await notify(current, stalledDependencyNotice);
-      if (deadPrerequisites.length || (depEval?.stallReason && effectiveAgeMs >= DEAD_PREREQUISITE_AGE_MS)) {
+      if (deadPrerequisites.length) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_dead_prereq',
           prerequisiteIds: deadPrerequisites,
@@ -1818,9 +1836,9 @@ async function evaluateFactorySnapshot({
     ok: overallStatus === PLANE_STATES.HEALTHY,
     overallStatus,
     checkedAt: new Date(nowMs).toISOString(),
-    readOnly: !dependencyRepair?.recoveries.length,
+    readOnly: !dependencyRepair?.recoveries.length && !dependencyRepair?.wakesEnqueued,
     modelCalls: 0,
-    sideEffectsDispatched: 0,
+    sideEffectsDispatched: dependencyRepair?.wakesEnqueued ?? 0,
     publishTriggered: false,
     owner: ownerInfo.owner,
     ownerSessionId: ownerInfo.ownerSessionId,
@@ -1929,7 +1947,7 @@ async function runFactoryMetamonitor({
   let savedSnapshot = null;
   let persisted = false;
   let persistError = null;
-  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES,
+  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES, wakesEnqueued: 0,
     recoveries: [], prReads: new Map() };
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {

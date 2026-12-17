@@ -9,6 +9,7 @@ const { redact } = require('./anomalyInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
+const { ORPHAN_RUNNING_REASON } = require('./turnLiveness');
 
 const LEAD_TRIAGE = 'needs_lead_triage';
 const LEAD_TRIAGE_ROLE = 'super_master_lead_triage';
@@ -57,7 +58,7 @@ function isSingleHostInfraFailure(order) {
   const records = append ? [append] : [order, ...Object.values(order.nodes || {})];
   return records.some((record) => {
     if (!['failed', 'error', 'offline', 'blocked', 'timed_out'].includes(record?.status)) return false;
-    if (record.status === 'offline') return true;
+    if (record.status === 'offline' || record.failureReason === ORPHAN_RUNNING_REASON) return true;
     return [record.failureReason, record.interruptionKind, record.error].some((value) => HOST_INFRA_FAILURE_RE.test(value || ''))
       || /^(?:\[WORK_ORDER_BLOCKED\]\s*)?(?:\[INFRA_PREFLIGHT_FAILED\]|Authorization error\b|github_unauthorized\b)/i.test(record.resultPreview || '');
   });

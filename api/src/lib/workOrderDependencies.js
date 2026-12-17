@@ -252,6 +252,7 @@ function createWorkOrderDependencyContext(roomId, roomOrders) {
 
 function terminalStallStatus(order, { pr = false } = {}) {
   if (!order || hasActiveDeliveryAppend(order) || hasPendingMergeReceipt(order)
+    || (!isClosed(order) && isExecuting(order))
     || order.triageState === 'needs_lead_triage' || order.verificationReworkPending
     || ['pending_verification', 'preparing', 'verifying', 'needs_lead_triage'].includes(order.verificationStatus)) return '';
   if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
@@ -292,6 +293,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
   const unresolvedLinkedRecovery = (order) => [order.supersededBy, order.continuationReservation?.replacement]
     .some((ref) => ref && (ref.roomId !== order.roomId || !lineage.byId.has(ref.workOrderId)));
   const hasActiveRecovery = (order) => unresolvedLinkedRecovery(order)
+    || (!isClosed(order) && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasExhaustedLeadTriage(order))
     || (!terminalStallStatus(order, { pr: true }) && !isUnreachable(order, nowMs));
 
   async function inspect(parent, dep) {
@@ -382,11 +384,16 @@ async function evaluateWorkOrderDependencies(workOrder, {
     const live = valid.filter((order) => !isUnreachable(order, nowMs)
       && !(externalMergeOnly(order) && order.verificationStatus === 'merged_externally')
       && (activeAppends.has(order) || !sharesReopenedPr(lineage.prBindings.get(order.workOrderId))));
+    const stalledDelivery = !truncated && !valid.some((order) => order !== root && hasActiveRecovery(order))
+      && !valid.some(unresolvedLinkedRecovery)
+      && valid.filter((order) => terminalStallStatus(order))
+        .sort((a, b) => Number(a === root) - Number(b === root) || orderTime(b.createdAt) - orderTime(a.createdAt)
+          || b.workOrderId.localeCompare(a.workOrderId))[0];
     for (const order of valid) {
       const binding = lineage.prBindings.get(order.workOrderId);
       if (canUseMergeReceipt(order, binding) && !isRejectedDelivery(order) && !activeAppends.has(order)
         && !sharesReopenedPr(binding)) {
-        if (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince))) {
+        if (!stalledDelivery && (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince)))) {
           unavailable ||= typeof prReader === 'function';
           continue;
         }
@@ -402,10 +409,8 @@ async function evaluateWorkOrderDependencies(workOrder, {
     // Prefer a live successor to the original anchor, then running work and the most recent attempt.
     live.sort((a, b) => Number(a === root) - Number(b === root) || Number(isExecuting(b)) - Number(isExecuting(a))
       || orderTime(b.createdAt) - orderTime(a.createdAt) || a.workOrderId.localeCompare(b.workOrderId));
-    const stalled = terminalStallStatus(root);
-    const stallReason = stalled && !truncated && !unavailable && !unresolvedLinkedRecovery(root)
-      && !valid.some((order) => order !== root && hasActiveRecovery(order))
-      ? `work_order:${root.workOrderId}:${stalled}` : '';
+    const stallReason = stalledDelivery && !unavailable
+      ? `work_order:${stalledDelivery.workOrderId}:${terminalStallStatus(stalledDelivery)}` : '';
     return {
       stallReason,
       dep, live, quietSince, rootStale, pending: truncated || unavailable,

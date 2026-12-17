@@ -456,38 +456,40 @@ test('Azure ledger rebuilds corrupt checkpoints from canonical rows on a cold in
   }
 });
 
-test('Azure rebuilds a v1 ledger checkpoint and hydrates v1 Blob summaries before classification', async () => {
+test('Azure rebuilds older ledger checkpoints and hydrates Blob summaries before classification', async () => {
   const { store, open, blobs } = createMockAzureStore();
   const gates = [{
     workOrderId: 'hold', status: 'blocked', blockedAsWork: { state: 'awaiting_human_decision' },
   }, {
     workOrderId: 'external', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true,
     mergeState: { status: 'merged', reconciliation: { externalGeneration: '1:0' } },
+  }, {
+    workOrderId: 'exhausted', status: 'failed', verificationStatus: 'lead_triage_incomplete', triageAttempts: 1, maxTriageAttempts: 1,
   }];
   for (const order of gates) {
     const blobKey = `old-orders/${order.workOrderId}.json`;
     const full = { ...order, roomId: 'legacy' };
-    const { blockedAsWork, mergeState, ...summary } = full;
+    const { blockedAsWork, mergeState, maxTriageAttempts, ...summary } = full;
     await store.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(JSON.stringify(full)));
     await store.sessionsTable.createEntity({
       partitionKey: 'wo_legacy', rowKey: order.workOrderId, payloadBlobKey: blobKey,
-      listSummaryJson: JSON.stringify({ ...summary, inboxPrIdentityVersion: 1,
+      listSummaryJson: JSON.stringify({ ...summary, inboxPrIdentityVersion: maxTriageAttempts ? 2 : 1,
         ...(mergeState ? { mergeState: { status: mergeState.status } } : {}) }),
     });
   }
   const source = await store.getWorkOrderLedgerSources(['legacy']);
   const [[generation]] = source.revision;
-  await store.blobContainer.getBlockBlobClient(`ledger-checkpoints/v1/legacy/${generation}.json.gz`)
+  await store.blobContainer.getBlockBlobClient(`ledger-checkpoints/v2/legacy/${generation}.json.gz`)
     .uploadData(gzipSync(JSON.stringify({ generation, revision: 0, fingerprint: '0',
       records: gates.map(({ workOrderId, status }) => [workOrderId, [0, { workOrderId, status, roomId: 'legacy' }]]),
     })));
   const load = async () => (await (await open().getWorkOrderLedgerSources(['legacy'])).load())[0];
   const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
   for (const rows of [await load(), await load()]) {
-    assert.equal(rows.length, 2);
-    assert.deepEqual(rows.map(classifyWorkOrder), ['needs_decision', 'needs_decision']);
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every((row) => classifyWorkOrder(row) === 'needs_decision'));
   }
-  assert.ok([...blobs.keys()].some((key) => key.startsWith('ledger-checkpoints/v2/')));
+  assert.ok([...blobs.keys()].some((key) => key.startsWith('ledger-checkpoints/v3/')));
 });
 
 test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {
