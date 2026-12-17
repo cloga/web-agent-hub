@@ -914,14 +914,24 @@ test('message signatures detect equal-length edits and attachment/metadata chang
   }
 });
 
-test('live turns keep their anchors and label only evidenced sources at the bottom', () => {
+function loadTimelineOrder() {
   const start = source.indexOf('  function unplacedLiveTurnSource(');
   const end = source.indexOf('  function renderLiveTurnContent(', start);
   const orderStart = source.indexOf('  function coveredAssistantProgress(');
   const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
   const readTime = source.indexOf('  function getMessageTimestampMs(');
-  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
-    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`);
+  return vm.runInNewContext(`${directHistorySource}\n${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
+    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}
+    const { orderDirectHistoryBySequence } = window.HubDirectHistory({ getMessageTimestampMs });
+    orderChatMessages`, {
+    window: {},
+    isTurnTerminalMessage: () => false,
+    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
+  });
+}
+
+test('live turns keep their anchors and label only evidenced sources at the bottom', () => {
+  const order = loadTimelineOrder();
   const oldestAt = 1767225600000;
   const root = 't_1767225590000_1234abcd';
   const page = { hasMore: true };
@@ -1892,16 +1902,7 @@ test('real browser: final timeline buttons use saved attachments and sender even
 });
 
 test('orderChatMessages emits promptContext only when visible messages separate a live turn from its prompt', () => {
-  const start = source.indexOf('  function unplacedLiveTurnSource(');
-  const end = source.indexOf('  function renderLiveTurnContent(', start);
-  const orderStart = source.indexOf('  function coveredAssistantProgress(');
-  const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
-  const readTime = source.indexOf('  function getMessageTimestampMs(');
-  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
-    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`, {
-    isTurnTerminalMessage: () => false,
-    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
-  });
+  const order = loadTimelineOrder();
   const prompt = { messageId: 'u-1', role: 'user', turnId: 't_q_111', content: '做一下吧', createdAt: '2026-12-16T04:46:06.000Z' };
   const interleaved = { messageId: 'a-native', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: '2026-12-16T04:48:11.000Z' };
   const direct = order([prompt], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
