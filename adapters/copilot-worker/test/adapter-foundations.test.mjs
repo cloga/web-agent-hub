@@ -507,28 +507,33 @@ test('Azure DevOps push readiness probes the effective target without GitHub aut
   const https = 'https://proxy-team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight';
   const modern = 'https://dev.azure.com/proxy-team/O365%20Core/_git/Flight';
   const ssh = 'proxy-team@vs-ssh.visualstudio.com:v3/proxy-team/O365%20Core/Flight';
-  for (const [label, urls, failure, expected, reason] of [
+  for (const [label, urls, failure, expected, reason, { adoProbeTimeoutMs, envTimeout } = {}, deadline = 8000] of [
     ['alternate HTTPS alias', [modern], null, true],
     ['legacy SSH pushurl', [ssh], null, true],
     ['missing HTTPS credentials', [https], { code: 128 }, false, 'ado_push_unverified'],
-    ['SSH deadline', [ssh], { killed: true }, false, 'ado_push_probe_timeout'],
+    ['SSH deadline', [ssh], { killed: true }, false, 'ado_push_probe_timeout', { adoProbeTimeoutMs: 90000 }, 15000],
+    ['HTTPS deadline from env', [https], { code: 'ETIMEDOUT' }, false, 'ado_push_probe_timeout',
+      { envTimeout: '4500' }, 4500],
     ['both push URLs must match', [modern, modern.replace('/Flight', '/Other')], null, false, 'ado_push_target_unverified'],
     ['SSH and HTTPS mixed', [modern, ssh], null, false],
   ]) {
     await t.test(label, async () => {
       const probes = [];
       const options = {
+        adoProbeTimeoutMs,
         env: { ...process.env, GIT_SSH_VARIANT: 'ssh', GIT_SSH_COMMAND: 'ssh',
+          HUB_ADO_PROBE_TIMEOUT_MS: envTimeout || '',
           GIT_ASKPASS: 'fixture-must-not-run', SSH_ASKPASS: 'fixture-must-not-run' },
         execFileSyncImpl(binary, args, opts) {
           assert.notEqual(binary, 'gh');
+          if (!args.includes('push')) assert.equal(opts.timeout, 2000);
           if (args.includes('--is-inside-work-tree')) return 'true\n';
           if (args.includes('symbolic-ref')) return 'refs/heads/main\n';
           if (args.includes('get-url')) return `${(args.includes('--push') ? urls : [https]).join('\n')}\n`;
           if (args.includes('--null')) return 'branch.main.pushremote\nflight\0';
           if (args.includes('--get-regexp')) return 'url.https://ghproxy.example/.insteadof https://github.com/\n';
           if (args.includes('push')) {
-            probes.push({ args, env: opts.env });
+            probes.push({ args, env: opts.env, timeout: opts.timeout });
             if (failure) throw Object.assign(new Error('private command output'), failure);
           }
           return '';
@@ -544,7 +549,8 @@ test('Azure DevOps push readiness probes the effective target without GitHub aut
       if (reason) assert.equal(result.pushHealthReason, reason);
       assert.equal(probes.length, Number(expected || Boolean(failure)));
       if (probes.length) {
-        const [{ args, env }] = probes;
+        const [{ args, env, timeout }] = probes;
+        assert.equal(timeout, deadline);
         assert.ok(args.includes('--dry-run') && args.includes('--no-verify'));
         assert.equal(args[args.indexOf('--') + 1], 'flight');
         assert.equal(env.GIT_TERMINAL_PROMPT, '0');

@@ -20,6 +20,7 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
+const { activeCoordinatorProject, matchingProjectWorkspaces, projectOwnsOrder } = require('../lib/projects');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
@@ -195,6 +196,11 @@ async function isReadonlyWatchSession(store, session) {
     (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
 }
 
+async function hasActiveProjectOrder(store, order) {
+  const project = await activeCoordinatorProject(store, await store.getSession(order.roomId));
+  return project && projectOwnsOrder(project, order);
+}
+
 async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false, appendCandidate = null) {
   if (await isReadonlyWatchSession(store, session)) return null;
   const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_CONTINUATION, canAccessLeadTriage,
@@ -216,6 +222,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (session.workOrderRoomId && session.workOrderId && targetHostId) {
     workOrder = await store.getWorkOrder(session.workOrderRoomId, session.workOrderId);
     if (!workOrder) return null;
+    if (workOrder.projectId && !await hasActiveProjectOrder(store, workOrder)) return null;
     if (workOrder?.automationMeta?.kind === LEAD_TRIAGE_CONTINUATION
       && !await leadContinuationAuthorized(store, workOrder.automationMeta, targetHostId, workOrder)) return null;
   }
@@ -228,6 +235,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
     if (!workOrder || workOrder.verificationRunId !== session.verificationRunId
       || workOrder.verifierSessionId !== session.sessionId || workOrder.verifierHostId !== targetHostId
       || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return null;
+    if (workOrder.projectId && !await hasActiveProjectOrder(store, workOrder)) return null;
   }
   const member = findMemberById(memberId);
   if (!member) return null;
@@ -251,14 +259,18 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       || (append.orphanRecoveryAttempts && (!canRecoverRunningAppend(workOrder)
         || session.workOrderId !== workOrder.workOrderId || session.workOrderRoomId !== workOrder.roomId))) return null;
     const room = await store.getSession(appendOrder.roomId);
-    if (!room || (room.kind !== 'room' && !room.isSuperMaster)
+    if (!room || (!appendOrder.projectId && room.kind !== 'room' && !room.isSuperMaster)
       || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
       || await isReadonlyWatchSession(store, room)) return null;
     if (room.archivedAt) {
-      if (!canReadPrimaryPhase(room, member, nodeMap)) return null;
+      if (appendOrder.projectId || !canReadPrimaryPhase(room, member, nodeMap)) return null;
       const phases = await store.listSessionsForMember(member.memberId);
       if (!phases.some((phase) => !phase.archivedAt && !phase.rolloverTargetId
         && canReadPrimaryPhase(phase, member, nodeMap))) return null;
+    }
+    if (appendOrder.projectId && !workOrder) {
+      const project = await activeCoordinatorProject(store, room);
+      if (!project || !projectOwnsOrder(project, appendOrder)) return null;
     }
   }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
@@ -299,7 +311,7 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   if (targetHostId) {
     const host = (await store.listHosts()).find((host) => host.hostId === targetHostId);
     const node = nodeMap.get(targetHostId);
-    if (!host || node?.enabled === false) return null;
+    if (!host || node?.enabled === false || (appendOrder?.projectId && !node)) return null;
     const pid = envelope?.payload?.participantId;
     const target = session.kind === 'room' ? session.participantConfigs?.[pid] || {} : session;
     if (session.kind === 'room' && (!pid || !session.participants?.includes(pid)
@@ -318,7 +330,8 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       && envelope?.payload?.dshSessionId === session.dshSessionId && !path && !target.workspacePath) return member;
     if (path !== (currentTarget.workspacePath || '')) return null;
     if (path || workspaceId || currentTarget.workspacePath) {
-      const workspace = (host.workspaceTree || []).find((ws) =>
+      const tree = appendOrder?.projectId ? matchingProjectWorkspaces(host, appendOrder.configSnapshot?.projectRepo) : host.workspaceTree || [];
+      const workspace = tree.find((ws) =>
         (!workspaceId || ws.workspaceId === workspaceId)
         && (!path || ws.path === path)
         && (!currentTarget.workspacePath || ws.path === currentTarget.workspacePath));

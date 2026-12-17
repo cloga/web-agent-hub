@@ -3322,7 +3322,11 @@ export class WebAgentHubBridge {
             })
             : []),
         ]
-        : ((payload.isRoom && payload.isRoomLead)
+        : (payload.sessionRole === 'project_coordinator' && payload.projectId && payload.sourceMessageId
+          ? this.buildProjectCoordinatorToolSpecs({
+            sessionId, projectId: payload.projectId, sourceMessageId: payload.sourceMessageId, onTool: emitTool,
+          })
+          : (payload.isRoom && payload.isRoomLead)
           ? this.buildMasterToolSpecs({
             sessionId,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),

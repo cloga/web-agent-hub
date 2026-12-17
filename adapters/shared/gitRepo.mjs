@@ -470,7 +470,7 @@ async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
   }
 }
 
-async function probeAdoPush({ readGit, remote, transport, env, platform }) {
+async function probeAdoPush({ readGit, remote, transport, env, platform, timeoutMs }) {
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
     !['GIT_ASKPASS', 'SSH_ASKPASS'].includes(key.toUpperCase())));
   if (transport === 'ssh') {
@@ -488,7 +488,7 @@ async function probeAdoPush({ readGit, remote, transport, env, platform }) {
       '-c', 'core.askPass=', '-c', 'credential.interactive=false', '-c', 'push.followTags=false',
       'push', '--dry-run', '--no-verify', '--recurse-submodules=no', '--receive-pack=git-receive-pack',
       '--', remote, 'HEAD:refs/heads/web-agent-hub-push-check',
-    ], { ...childEnv, GCM_INTERACTIVE: 'never', GIT_ALLOW_PROTOCOL: transport, SSH_ASKPASS_REQUIRE: 'never' });
+    ], { ...childEnv, GCM_INTERACTIVE: 'never', GIT_ALLOW_PROTOCOL: transport, SSH_ASKPASS_REQUIRE: 'never' }, timeoutMs);
     return '';
   } catch (error) {
     return error?.killed || error?.signal || error?.code === 'ETIMEDOUT'
@@ -508,7 +508,11 @@ export async function inspectGitWorkspace(dirPath, {
   execFileSyncImpl = execFileSync,
   probeSsh = execFileSyncImpl === execFileSync ? probeGitHubSshIdentity : async () => '',
   env = process.env,
+  adoProbeTimeoutMs = env.HUB_ADO_PROBE_TIMEOUT_MS,
 } = {}) {
+  const requestedAdoTimeout = Number(adoProbeTimeoutMs);
+  const adoTimeout = Number.isFinite(requestedAdoTimeout) && requestedAdoTimeout > 0
+    ? Math.max(1000, Math.min(15000, Math.floor(requestedAdoTimeout))) : 8000;
   const raw = String(dirPath || '').trim();
   if (!raw) return null;
   let resolved;
@@ -671,7 +675,9 @@ export async function inspectGitWorkspace(dirPath, {
         : await probeAdoPush({
           env, remote: pushRemote.name, transport: pushTransport,
           platform: execFileSyncImpl === execFileSync ? process.platform : 'linux',
-          readGit: (args, probeEnv) => runGitInspection(execFileSyncImpl, resolved, args, timeoutMs, { env: probeEnv }),
+          timeoutMs: adoTimeout,
+          readGit: (args, probeEnv, deadline = timeoutMs) =>
+            runGitInspection(execFileSyncImpl, resolved, args, deadline, { env: probeEnv }),
         });
       pushHealth = pushHealthReason ? 'warning' : 'ok';
       sshIdentityVerified = sshRemote && pushHealth === 'ok';

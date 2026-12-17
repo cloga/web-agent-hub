@@ -338,6 +338,11 @@ async function resolveLeadTriageParent(store, order) {
   const ownerId = order.dispatchedBySuperMasterSessionId || (order.ownerKind === 'super_master' ? order.roomId : '');
   if (!ownerId) return null;
   let session = await store.getSession(ownerId);
+  if (order.projectId) {
+    const { activeCoordinatorProject, projectOwnsOrder } = require('./projects');
+    const project = await activeCoordinatorProject(store, session);
+    return project && projectOwnsOrder(project, order) ? session : null;
+  }
   const owner = session?.memberId;
   if (!owner) return null;
   const seen = new Set();

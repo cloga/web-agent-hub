@@ -2,7 +2,8 @@
 
 const { createHash, randomUUID } = require('node:crypto');
 const { app } = require('@azure/functions');
-const { authenticateMemberRequest, canMemberAccessSession, loadMembers } = require('../lib/auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession, loadMembers } = require('../lib/auth');
+const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { normalizeGitRepoSpec } = require('../lib/groupChat');
 const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
@@ -12,8 +13,10 @@ const { handleProjectMemories } = require('./memory');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const { withSuperMasterLease } = require('../lib/superMasterSessions');
 const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rolloverProjectLead, workspaceFields } = require('../lib/projectCoordinator');
+const { loadGithubReadinessBindings, mergeAgentWithHeartbeat } = require('./hosts');
 const {
-  applyProjectInput, buildProjectOverview, chooseProjectHost, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
+  activeCoordinatorProject, applyProjectInput, authenticateProjectCoordinator, buildProjectDirectory, buildProjectOverview,
+  chooseProjectHost, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
   matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
   validateFields, validateProjectId,
 } = require('../lib/projects');
@@ -30,13 +33,21 @@ async function readJson(request) {
   }
 }
 
-function ownerRoute(handler) {
+function ownerRoute(handler, hostCaller) {
   return async (request, context) => {
-    const member = authenticateMemberRequest(request);
-    if (!member) return reply(401, { error: 'Unauthorized' });
-    if (member.role !== ROLES.OWNER) return reply(403, { error: 'Forbidden' });
     try {
-      return await handler(request, getStore(), member);
+      const store = getStore();
+      const member = authenticateMemberRequest(request);
+      if (member) {
+        if (member.role !== ROLES.OWNER) return reply(403, { error: 'Forbidden' });
+        return await handler(request, store, member);
+      }
+      if (hostCaller) {
+        const actor = await hostCaller(request, store);
+        if (!actor.ok) return reply(actor.status, { error: actor.error, code: actor.code });
+        return await handler(request, store, actor.member, actor.project);
+      }
+      return reply(401, { error: 'Unauthorized' });
     } catch (error) {
       if (typeof error.code === 'string' && /^(INVALID_PROJECT|PROJECT_|INVALID_MEMORY|MEMORY_)/.test(error.code)
         && error.status >= 400 && error.status < 500) {
@@ -48,18 +59,47 @@ function ownerRoute(handler) {
   };
 }
 
+const handleProjectDirectory = ownerRoute(async (request, store, member, boundProject) => {
+  const project = boundProject || await getProject(request, store, member);
+  const session = project.coordinatorSessionId && await store.getSession(project.coordinatorSessionId);
+  const active = await activeCoordinatorProject(store, session);
+  const nowMs = Date.now();
+  const [{ hosts, nodeMap }, workOrders] = await Promise.all([
+    loadProjectHosts(store, { member, nowMs }),
+    active?.projectId === project.projectId
+      ? store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary' }) : [],
+  ]);
+  return reply(200, buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, nowMs }));
+}, async (request, store) => {
+  const hostAuth = await authenticateHostRequestAsync(request, store);
+  if (!hostAuth) return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };
+  const query = request.query || new URL(request.url).searchParams;
+  const sessionId = query.get('projectCoordinatorSessionId');
+  const session = sessionId && sessionId.length <= 64 && await store.getSession(sessionId);
+  const actor = await authenticateProjectCoordinator(request, store, session, query.get('sourceMessageId'), hostAuth);
+  if (actor.ok && actor.project.projectId !== validateProjectId(request.params?.projectId)) {
+    return { ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project Lead cannot read another Project.' };
+  }
+  return actor;
+});
+
 async function getProject(request, store, member) {
   const project = await store.getProject(member.memberId, validateProjectId(request.params?.projectId));
   if (!project) throw projectError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
   return project;
 }
 
-async function loadProjectHosts(store) {
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+async function loadProjectHosts(store, { member, nowMs } = {}) {
+  const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
+    loadNodeAndHostMaps(store), member && loadGithubReadinessBindings(store, member),
+  ]);
   const hosts = [...hostMap.values()].flatMap((host) => {
     const node = nodeMap.get(host.hostId);
     if (node?.enabled === false || node?.disabled === true) return [];
-    return [{ ...host, registered: Boolean(node), displayName: node?.displayName || host.displayName,
+    const workspaceTree = member && node
+      ? mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, { preserveReportedGitCapabilities: true }).workspaceTree
+      : host.workspaceTree;
+    return [{ ...host, workspaceTree, registered: Boolean(node), displayName: node?.displayName || host.displayName,
       adapterType: node?.adapterType || host.adapterType }];
   });
   return { hosts, nodeMap };
@@ -297,6 +337,9 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
 
 app.http('projectsCollection', { methods: ['GET', 'POST'], route: 'projects', authLevel: 'anonymous', handler: handleProjects });
 app.http('projectItem', { methods: ['GET', 'PATCH', 'DELETE'], route: 'projects/{projectId}', authLevel: 'anonymous', handler: handleProject });
+app.http('projectDirectory', {
+  methods: ['GET'], route: 'projects/{projectId}/directory', authLevel: 'anonymous', handler: handleProjectDirectory,
+});
 app.http('projectCoordinator', {
   methods: ['POST'], route: 'projects/{projectId}/coordinator', authLevel: 'anonymous', handler: handleProjectCoordinator,
 });
@@ -308,4 +351,4 @@ app.http('projectMemoryItem', {
   methods: ['PATCH', 'DELETE'], route: 'projects/{projectId}/memories/{memoryId}', authLevel: 'anonymous', handler: handleProjectMemories,
 });
 
-module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories };
+module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories };

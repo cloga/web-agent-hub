@@ -5,6 +5,7 @@ const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./prot
 const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
+const { parseAdoGitRepo } = require('./adoGit.cjs');
 const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
@@ -55,6 +56,10 @@ function appendAudit(trail, entry) {
   return list;
 }
 
+function normalizeRepo(value) {
+  return parseAdoGitRepo(value)?.repo || normalizeGithubRepo(value);
+}
+
 function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     const err = new Error('Follow-up registration requires a structured object with precondition and nextGoal.');
@@ -69,7 +74,7 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
     err.code = 'INVALID_FOLLOWUP_GOAL';
     throw err;
   }
-  const normBoundRepo = normalizeGithubRepo(boundRepo);
+  const normBoundRepo = normalizeRepo(boundRepo);
   const rawPre = typeof input.precondition === 'string'
     ? { kind: input.precondition }
     : (input.precondition && typeof input.precondition === 'object' && !Array.isArray(input.precondition)
@@ -84,6 +89,11 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
   }
   let precondition = { kind };
   if (kind === 'pr_merged') {
+    const hasRequestedRepo = rawPre.repo != null && rawPre.repo !== '';
+    if (parseAdoGitRepo(rawPre.repo) || (!hasRequestedRepo && parseAdoGitRepo(normBoundRepo))) {
+      throw Object.assign(new Error('PR-merge follow-ups require GitHub evidence; use verified or terminal for Azure DevOps.'),
+        { status: 400, code: 'INVALID_FOLLOWUP_PRECONDITION' });
+    }
     const prNumber = Number(rawPre.prNumber);
     if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
       const err = new Error('precondition.prNumber must be a positive integer when kind is pr_merged.');
@@ -92,7 +102,7 @@ function normalizeFollowupSpec(input, { boundRepo = '' } = {}) {
       throw err;
     }
     const requestedRepo = normalizeGithubRepo(rawPre.repo);
-    if (rawPre.repo != null && rawPre.repo !== '' && !requestedRepo) {
+    if (hasRequestedRepo && !requestedRepo) {
       const err = new Error('precondition.repo must be a GitHub repository address (owner/repo, HTTPS, or SSH).');
       err.status = 400;
       err.code = 'INVALID_FOLLOWUP_REPO';
@@ -197,7 +207,7 @@ function computeFallbackBackoffMs(attempts = 0) {
 
 function isOrderTerminal(order) {
   if (!order) return false;
-  if (['running', 'queued', 'retrying'].includes(order.status)) return false;
+  if (['running', 'queued', 'queued_blocked', 'retrying'].includes(order.status)) return false;
   if (Array.isArray(order.appends) && order.appends.some((a) => a && ['running', 'queued'].includes(a.status))) {
     return false;
   }
@@ -297,7 +307,7 @@ function buildInitialFollowupHook(order, spec, {
       || order.dispatchedBySuperMasterSessionId
       || (order.ownerKind === 'super_master' ? order.roomId : ''),
     ),
-    projectRepo: spec.projectRepo || normalizeGithubRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo),
+    projectRepo: spec.projectRepo || normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo),
     source: {
       originKind: redact(source.originKind || 'api', 40),
       sourceMessageId: sanitizeId(source.sourceMessageId || order.sourceMessageId || ''),
@@ -584,8 +594,8 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
       }
       return { abort: true, result: { ok: false, status: 409, code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up hook is already disposed.', followup: prev } };
     }
-    const boundRepo = normalizeGithubRepo(prev.projectRepo);
-    const successorRepo = normalizeGithubRepo(existingSuccessorRecord?.configSnapshot?.projectRepo?.repo || existingSuccessorRecord?.projectRepo?.repo);
+    const boundRepo = normalizeRepo(prev.projectRepo);
+    const successorRepo = normalizeRepo(existingSuccessorRecord?.configSnapshot?.projectRepo?.repo || existingSuccessorRecord?.projectRepo?.repo);
     if (existingSuccessorRecord && prev.projectRepo && (!boundRepo || successorRepo !== boundRepo)) {
       return {
         abort: true,
@@ -593,7 +603,8 @@ async function disposeWorkOrderFollowup(store, roomId, workOrderId, {
           ok: false,
           status: 403,
           code: 'FOLLOWUP_REPO_MISMATCH',
-          error: 'Successor work order repo must match the bound follow-up GitHub repo.',
+          error: latest.projectId ? 'Successor work order repo must match the bound follow-up repo.'
+            : 'Successor work order repo must match the bound follow-up GitHub repo.',
           followup: prev,
         },
       };
@@ -848,6 +859,36 @@ async function resolveFollowupOwnerSession(store, order, { includeRollingOver = 
     session = await store.getSession(session.nextSessionId);
   }
   return null;
+}
+
+async function notifyProjectFollowup(store, order, send, nowMs = Date.now()) {
+  if (!order.followupHook || TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return order;
+  const { activeCoordinatorProject, projectOwnsOrder } = require('./projects');
+  const project = await activeCoordinatorProject(store, await store.getSession(order.roomId));
+  if (!project || !projectOwnsOrder(project, order)) return order;
+  const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId, { nowMs });
+  const latest = marked.workOrder || order;
+  const hook = latest.followupHook;
+  if (hook?.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return latest;
+  // A Project Lead wake is an inbox receipt, never a Super Master turn.
+  const { messageId } = followupWakeIds(order.roomId, order.workOrderId, hook, 1);
+  const message = await store.appendMessage(order.roomId, {
+    messageId, role: 'system', senderType: 'system', senderName: 'Project follow-up',
+    content: `Follow-up ${hook.followupId} for ${order.workOrderId}: ${hook.wakeTrigger}. `
+      + (hook.preconditionSatisfied ? 'Check the work order before taking the next step.' : 'The precondition is not satisfied; do not advance.'),
+  }, { insertOnly: true });
+  await send({ group: sessionGroup(order.roomId),
+    message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId: order.roomId }) });
+  const updatedAt = new Date(nowMs).toISOString();
+  const { workOrder } = await store.mutateWorkOrder(order.roomId, order.workOrderId, (current) => {
+    const active = current.followupHook;
+    if (!matchesFollowupWake(active, hook) || active.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return { abort: true };
+    return { patch: { followupHook: { ...active, status: FOLLOWUP_STATUSES.RECEIVED, wakeMessageId: messageId,
+      wakeSessionId: order.roomId, receivedAt: updatedAt, receivedMessageId: messageId, updatedAt,
+      auditTrail: appendAudit(active.auditTrail, { state: FOLLOWUP_STATUSES.RECEIVED, at: updatedAt, reason: 'project_inbox' }),
+    } } };
+  });
+  return workOrder || latest;
 }
 
 function isFollowupWakeMessage(message) {
@@ -1661,7 +1702,7 @@ module.exports = {
   FOLLOWUP_MISSED_CHECK_MS,
   FOLLOWUP_COALESCE_WINDOW_MS,
   MAX_FOLLOWUP_WAKE_ATTEMPTS,
-  normalizeRepo: normalizeGithubRepo,
+  normalizeRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
   prMergeEventKey,
@@ -1683,6 +1724,7 @@ module.exports = {
   reserveFollowupSuccessor,
   releaseFollowupSuccessorReservation,
   markFollowupWakePending,
+  notifyProjectFollowup,
   resolveFollowupOwnerSession,
   isFollowupWakeMessage,
   followupYieldTargets,

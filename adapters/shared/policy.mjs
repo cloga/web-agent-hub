@@ -85,6 +85,7 @@ export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_proj
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
+  'get_project_directory',
   'list_repo_pull_requests',
   'get_github_auth_status',
   ...SUPER_MASTER_PROJECT_TOOLS,

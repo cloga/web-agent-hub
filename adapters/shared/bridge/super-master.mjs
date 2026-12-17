@@ -74,6 +74,7 @@ export const superMasterMethods = {
     explicitApproval = false,
     sourceMessageId = '',
     superMasterSessionId = '',
+    projectCoordinatorSessionId = '',
   } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
@@ -98,6 +99,7 @@ export const superMasterMethods = {
       sourceMessageId: String(sourceMessageId || '').trim(),
       ...(explicitApproval ? { explicitApproval: true } : {}),
       ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+      ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       ...(modelOverride ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } } : {}),
       ...(reasoningEffort ? { reasoningEffort: String(reasoningEffort).trim().toLowerCase() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
@@ -137,6 +139,7 @@ export const superMasterMethods = {
     reason = '',
     sourceMessageId = '',
     superMasterSessionId = '',
+    projectCoordinatorSessionId = '',
   } = {}) {
     const sid = String(sessionId || '').trim();
     const woid = String(workOrderId || '').trim();
@@ -148,17 +151,20 @@ export const superMasterMethods = {
       const params = new URLSearchParams();
       if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
       if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+      if (projectCoordinatorSessionId) params.set('projectCoordinatorSessionId', projectCoordinatorSessionId);
       const qs = params.toString();
       res = await this._hubApiRequest('GET', qs ? `${basePath}?${qs}` : basePath);
     } else if (normAction === 'cancel') {
       const params = new URLSearchParams();
       if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
       if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+      if (projectCoordinatorSessionId) params.set('projectCoordinatorSessionId', projectCoordinatorSessionId);
       const qs = params.toString();
       res = await this._hubApiRequest('DELETE', qs ? `${basePath}?${qs}` : basePath, {
         ...(reason ? { reason: String(reason).trim() } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+        ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       });
     } else if (normAction === 'dispose') {
       res = await this._hubApiRequest('POST', basePath, {
@@ -170,6 +176,7 @@ export const superMasterMethods = {
         ...(prMergedEvidence && typeof prMergedEvidence === 'object' ? { prMergedEvidence } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+        ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       });
     } else {
       const cleanGoal = String(nextGoal || '').trim();
@@ -181,6 +188,7 @@ export const superMasterMethods = {
         ...(wakeOnTerminal === true ? { wakeOnTerminal: true } : {}),
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+        ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       });
     }
     return {
@@ -201,6 +209,7 @@ export const superMasterMethods = {
     explicitApproval = false,
     sourceMessageId = '',
     superMasterSessionId = '',
+    projectCoordinatorSessionId = '',
   } = {}) {
     const sid = String(sessionId || '').trim();
     const wid = String(workOrderId || '').trim();
@@ -210,6 +219,7 @@ export const superMasterMethods = {
       sourceMessageId: String(sourceMessageId || '').trim(),
       ...(explicitApproval ? { explicitApproval: true } : {}),
       ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+      ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       ...(executionMode ? { executionMode: String(executionMode).trim() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
     };
@@ -227,7 +237,8 @@ export const superMasterMethods = {
     };
   },
 
-  async getWorkOrderStatus({ sessionId, workOrderId = '', sourceMessageId = '', superMasterSessionId = '', compact, status, limit } = {}) {
+  async getWorkOrderStatus({ sessionId, workOrderId = '', sourceMessageId = '', superMasterSessionId = '',
+    projectCoordinatorSessionId = '', compact, status, limit } = {}) {
     const sid = String(sessionId || '').trim();
     const wid = String(workOrderId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
@@ -239,6 +250,7 @@ export const superMasterMethods = {
     }
     if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
     if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+    if (projectCoordinatorSessionId) params.set('projectCoordinatorSessionId', projectCoordinatorSessionId);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const apiPath = wid
       ? `/api/sessions/${encodeURIComponent(sid)}/work-orders/${encodeURIComponent(wid)}${qs}`
@@ -253,7 +265,8 @@ export const superMasterMethods = {
     };
   },
 
-  async stopWorkOrder({ sessionId, workOrderId, explicitApproval = false, sourceMessageId = '', superMasterSessionId = '' } = {}) {
+  async stopWorkOrder({ sessionId, workOrderId, explicitApproval = false, sourceMessageId = '', superMasterSessionId = '',
+    projectCoordinatorSessionId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     const wid = String(workOrderId || '').trim();
     if (!sid || !wid) return { ok: false, httpStatus: 400, error: 'sessionId and workOrderId are required' };
@@ -264,6 +277,7 @@ export const superMasterMethods = {
         sourceMessageId: String(sourceMessageId || '').trim(),
         ...(explicitApproval ? { explicitApproval: true } : {}),
         ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
+        ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
       },
     );
     return {
@@ -564,11 +578,48 @@ export const superMasterMethods = {
     ];
   },
 
+  buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool } = {}) {
+    const descriptions = {
+      dispatch_task: 'Dispatch to one matching Project host, pinned or selected from candidates. projectRepo defaults to the primary repo; use GitHub owner/repo or the canonical Azure DevOps repo.',
+      get_task_status: 'Read one work order or list orders in the current Project Lead ledger.',
+      append_task: 'Append requirements to a work order in this Project Lead ledger without increasing permissions.',
+      stop_task: 'Stop an order in this Project Lead ledger.',
+      manage_task_followup: 'Register, inspect, cancel, or close a follow-up in this Project Lead ledger.',
+    };
+    const tools = this.buildSuperMasterToolSpecs({ sessionId, sourceMessageId, onTool, projectCoordinator: true })
+      .filter(({ name }) => Object.hasOwn(descriptions, name))
+      .map((spec) => {
+        const { roomId, explicitApproval, ...properties } = spec.parameters.properties;
+        if (spec.name === 'dispatch_task') {
+          properties.candidateHostIds = { ...properties.candidateHostIds,
+            description: '1–8 eligible hosts; the Hub selects one. Do not combine with targetHostId or host-specific overrides.' };
+          properties.projectRepo = { type: 'string', description: 'Authorized repository; defaults to the Project primary repo.' };
+          properties.wakeOnTerminal = { type: 'boolean', description: 'Register a durable notification in the Project Lead ledger when the order reaches a terminal or approval state.' };
+        }
+        return { ...spec, description: descriptions[spec.name], parameters: { ...spec.parameters, properties },
+          execute: (args = {}) => args.roomId != null || args.explicitApproval
+            ? { ok: false, httpStatus: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project calls cannot override the ledger or grant approval.' }
+            : spec.execute(args) };
+      });
+    return [{
+      name: 'get_project_directory',
+      description: 'Read this Project’s authorized repos, online matching workspaces, and active work orders without dispatching an agent.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => {
+        onTool?.('Reading the Project directory…');
+        const query = new URLSearchParams({ projectCoordinatorSessionId: sessionId, sourceMessageId });
+        const res = await this._hubApiRequest('GET', `/api/projects/${encodeURIComponent(projectId)}/directory?${query}`);
+        return { ...res.data, ok: res.ok, httpStatus: res.httpStatus, ...(res.error ? { error: res.error, code: res.code } : {}) };
+      },
+    }, ...tools];
+  },
+
   buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null,
-    submitDispatch, includeProjectTools = false } = {}) {
+    submitDispatch, includeProjectTools = false, projectCoordinator = false } = {}) {
     const smSid = String(sessionId || '').trim();
     const defaultRoomId = ownerSessionId || smSid;
     const srcMsgId = String(sourceMessageId || '').trim();
+    const caller = projectCoordinator ? { projectCoordinatorSessionId: smSid } : { superMasterSessionId: smSid };
     const notify = (label) => {
       if (typeof onTool === 'function') onTool(label);
     };
@@ -824,7 +875,7 @@ export const superMasterMethods = {
             wakeOnTerminal: Boolean(args.wakeOnTerminal),
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
           });
           trackDelegated((res && res.workOrder && res.workOrder.reasoningEffort) || args.reasoningEffort || 'high');
           return res;
@@ -855,7 +906,7 @@ export const superMasterMethods = {
             idempotencyKey: args.idempotencyKey || '',
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
           });
         },
       },
@@ -886,7 +937,7 @@ export const superMasterMethods = {
             limit: args.limit ?? (args.compact === false ? 15 : undefined),
             compact: args.compact ?? !workOrderId,
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
           });
         },
       },
@@ -911,7 +962,7 @@ export const superMasterMethods = {
             workOrderId: args.workOrderId,
             explicitApproval: Boolean(args.explicitApproval),
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
           });
         },
       },
@@ -1192,7 +1243,7 @@ export const superMasterMethods = {
             evidence: args.evidence || '',
             reason: args.reason || '',
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
           });
         },
       },

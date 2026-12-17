@@ -73,10 +73,10 @@ const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
   hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
+const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, leadTriageFailureDetails,
-  HOST_INFRA_RECOVERY } = require('./leadTriage');
+  HOST_INFRA_RECOVERY, handbackAttempt, isIncompleteForHandback } = require('./leadTriage');
 const {
   hostRecoveryExecutionMode,
   isEligibleForHostRestartRecovery,
@@ -91,6 +91,7 @@ const {
   isOrderTerminal,
   markFollowupWakePending,
   matchesFollowupWake,
+  notifyProjectFollowup,
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('./workOrderFollowup');
@@ -206,7 +207,35 @@ function createSuperMasterVerificationHandlers({
     },
   });
 
-  async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs) {
+  async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs = Date.now()) {
+    if (order.projectId) {
+      if (!await resolveLeadTriageParent(store, order)) return order;
+      const boundary = { boundary: 'project_scope_handback', reason, at: new Date(nowMs).toISOString(), ...handbackBoundary };
+      const closed = await closeIncompleteLeadTriage(store, order, reason, null, boundary);
+      const attempt = handbackAttempt(order);
+      const receiptDue = (latest) => isIncompleteForHandback(latest) && !latest.humanApprovedAt
+        && handbackAttempt(latest) === attempt && (latest.triageParentHandbackAttempt || 0) < attempt;
+      if (!receiptDue(closed)) return closed || order;
+      const parent = await resolveLeadTriageParent(store, closed);
+      if (!parent) return closed;
+      const key = crypto.createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32);
+      const message = await store.appendMessage(parent.sessionId, {
+        messageId: `m_project_triage_${key}`, role: 'system', senderType: 'system', senderName: 'Project Lead Triage',
+        content: `Automatic recovery could not finish for ${order.workOrderId}. Review the work order in this Project ledger.`,
+      }, { insertOnly: true });
+      const receipt = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => receiptDue(latest)
+        ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: message.createdAt }, result: true }
+        : { abort: true });
+      if (!receipt.result) return receipt.workOrder || closed;
+      const sent = await sendToGroup({
+        group: sessionGroup(parent.sessionId),
+        message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId: parent.sessionId }),
+      });
+      if (!sent?.sent && sent?.reason !== 'pubsub_not_configured') {
+        console.warn('[work-order] Project triage handback saved; realtime delivery unconfirmed.', order.workOrderId);
+      }
+      return notifyProjectFollowup(store, receipt.workOrder, sendToGroup, nowMs);
+    }
     const closed = await closeIncompleteLeadTriage(store, order, reason, null, handbackBoundary);
     return handbackIncompleteLeadTriage({ store, order: closed, reason, nowMs, ...handbackOptions(store) });
   }
@@ -214,6 +243,7 @@ function createSuperMasterVerificationHandlers({
   const wakeTriage = async (store, order, opts = {}) => {
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
+      if (order.projectId) return closeAndHandBackTriage(store, order, order.triageReason, null, nowMs);
       return handbackIncompleteLeadTriage({ store, order, nowMs, ...handbackOptions(store) });
     }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
@@ -370,8 +400,12 @@ function createSuperMasterVerificationHandlers({
         }, nowMs);
       }
       if (recovery.fallback === 'close_only') {
+        if (order.projectId) return closeAndHandBackTriage(store, order, recovery.reason, null, nowMs);
         return closeIncompleteLeadTriage(store, order, recovery.reason);
       }
+    }
+    if (order.projectId) {
+      return closeAndHandBackTriage(store, order, order.triageReason || 'Review the Project work order.', null, nowMs);
     }
     return wakeLeadTriage({
       store, order, dispatch: dispatchTurnStartReliably,
@@ -396,16 +430,18 @@ function createSuperMasterVerificationHandlers({
     });
   };
 
-  const wakeFollowup = async (store, order, nowMs = Date.now()) => wakeWorkOrderFollowup({
+  const wakeFollowup = async (store, order, nowMs = Date.now()) => order.projectId
+    ? notifyProjectFollowup(store, order, sendToGroup, nowMs) : wakeWorkOrderFollowup({
     store, order, nowMs, ...handbackOptions(store),
   });
 
-  const reconcileFollowup = async (store, order, nowMs = Date.now()) => reconcileWorkOrderFollowup({
+  const reconcileFollowup = async (store, order, nowMs = Date.now()) => order.projectId
+    ? notifyProjectFollowup(store, order, sendToGroup, nowMs) : reconcileWorkOrderFollowup({
     store, order, nowMs, ...handbackOptions(store),
   });
 
   const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options = {}) => flushCoalescedFollowupBatches({
-    store, orders, nowMs,
+    store, orders: orders.filter((order) => !order.projectId), nowMs,
     ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
     ...handbackOptions(store, options),
   });
@@ -418,6 +454,7 @@ function createSuperMasterVerificationHandlers({
   }
 
   async function wakeTerminalFollowup(store, order, nowMs = Date.now()) {
+    if (order.projectId) return order.followupHook ? wakeFollowup(store, order, nowMs) : order;
     if (order.followupHook?.status !== FOLLOWUP_STATUSES.REGISTERED
       || order.followupHook.precondition?.kind !== 'terminal'
       || order.followupHook.wakeEventKey
@@ -427,7 +464,7 @@ function createSuperMasterVerificationHandlers({
   }
 
   const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options = {}) => detectAndRedeliverMissedFollowups({
-    store, orders, nowMs,
+    store, orders: orders.filter((order) => !order.projectId), nowMs,
     ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
     ...handbackOptions(store, options),
   });
@@ -445,10 +482,16 @@ function createSuperMasterVerificationHandlers({
 
   async function recoverLeadTriage(store, order, child) {
     const ownerSession = await store.getSession(order.roomId);
-    const parent = await store.getSession(child.parentSuperMasterSessionId);
+    const parent = order.projectId ? await resolveLeadTriageParent(store, order)
+      : await store.getSession(child.parentSuperMasterSessionId);
     const member = loadMembers().find((candidate) => candidate.memberId === child.memberId);
     const projectRepo = order.configSnapshot?.projectRepo;
-    if (!ownerSession || !parent?.isSuperMaster || parent.memberId !== child.memberId
+    const validParent = order.projectId
+      ? parent && parent.sessionId === ownerSession?.sessionId && child.parentSuperMasterSessionId === parent.sessionId
+        && child.sessionRole === LEAD_TRIAGE_ROLE && child.targetWorkOrderRoomId === order.roomId
+        && child.targetWorkOrderId === order.workOrderId && child.sessionId === order.triageWakeSessionId
+      : parent?.isSuperMaster;
+    if (!ownerSession || !validParent || parent.memberId !== child.memberId
       || !member || child.archivedAt) return { handled: false, boundary: 'invalid_triage_owner' };
     if (!projectRepo?.repo) {
       return { handled: false, boundary: 'missing_project_repo',
@@ -517,6 +560,7 @@ function createSuperMasterVerificationHandlers({
 
   async function routeVerifiedFollowup(store, order) {
     if (!order.followupHook || TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return order;
+    if (order.projectId) return wakeFollowup(store, order);
     const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId);
     if (!marked.triggered) return marked.workOrder || order;
     if (!marked.workOrder.followupHook?.wakeOnTerminal) return wakeFollowup(store, marked.workOrder);
@@ -560,7 +604,7 @@ function createSuperMasterVerificationHandlers({
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行节点基础设施或授权故障。',
         (latest) => isSingleHostInfraFailure(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (isWorkOrderTimeout(workOrder)) {
+    if (!workOrder.projectId && isWorkOrderTimeout(workOrder)) {
       const ownerSession = await store.getSession(roomId);
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const projectRepo = workOrder.configSnapshot?.projectRepo;
@@ -635,7 +679,10 @@ function createSuperMasterVerificationHandlers({
       return { workOrder: updated };
     }
     const adoPremerge = isUnifiedPremergeOrder(workOrder) && workOrderGitProvider(workOrder).provider === 'ado';
-    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification || deterministic || adoPremerge) {
+    // Project Leads do not have a serial verification tool; keep the existing isolated
+    // verifier even when the owner's Super Master uses serial verification.
+    if (baseRetry || workOrder.verificationStatus === 'preparing' || policy.parallelVerification
+      || deterministic || adoPremerge || workOrder.projectId) {
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       if (baseRetry) {
         const ownerRoom = await store.getSession(roomId);
@@ -646,6 +693,7 @@ function createSuperMasterVerificationHandlers({
       }
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
+        && (!workOrder.projectId || require('./projects').matchingProjectWorkspaces(h, workOrder.configSnapshot?.projectRepo).length)
       )).map((h) => mergeAgentWithHeartbeat(nodeMap.get(h.hostId) || null, h, Date.now(), member));
       const result = await startIsolatedVerification({
         store, roomId, workOrder, smSession, policy, hosts, member,

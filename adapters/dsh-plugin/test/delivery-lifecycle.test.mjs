@@ -8,6 +8,47 @@ import { createDeliveryLifecycleTracker } from '../../shared/deliveryLifecycle.m
 
 const SHA_A = 'a'.repeat(40);
 
+test('Project Lead exposes only ledger-bound orchestration on both adapters', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const calls = [];
+    const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture', adapterType, runner: {} });
+    bridge._hubApiRequest = async (method, path, body) => {
+      calls.push({ method, url: new URL(path, 'https://hub.example'), body });
+      return { ok: true, httpStatus: 200, data: {} };
+    };
+    const tools = new Map(bridge.buildProjectCoordinatorToolSpecs({
+      sessionId: 's_project', projectId: 'proj_one', sourceMessageId: 'm_owner',
+    }).map((tool) => [tool.name, tool]));
+    assert.deepEqual([...tools.keys()].sort(), [
+      'append_task', 'dispatch_task', 'get_project_directory', 'get_task_status', 'manage_task_followup', 'stop_task',
+    ]);
+    for (const tool of tools.values()) {
+      assert.ok(!Object.hasOwn(tool.parameters.properties, 'roomId'));
+      assert.ok(!Object.hasOwn(tool.parameters.properties, 'explicitApproval'));
+    }
+    assert.equal((await tools.get('dispatch_task').execute({ roomId: 'other', prompt: 'x' })).httpStatus, 403);
+    assert.equal(calls.length, 0);
+    const repo = 'dev.azure.com/acme/project/repo';
+    await tools.get('get_project_directory').execute();
+    await tools.get('dispatch_task').execute({ candidateHostIds: ['h1'], projectRepo: repo, prompt: 'Implement the change' });
+    await tools.get('get_task_status').execute({ workOrderId: 'wo_one' });
+    await tools.get('append_task').execute({ workOrderId: 'wo_one', content: 'Add a test' });
+    await tools.get('stop_task').execute({ workOrderId: 'wo_one' });
+    for (const action of ['register', 'get', 'cancel', 'dispose']) {
+      await tools.get('manage_task_followup').execute({ action, workOrderId: 'wo_one', nextGoal: 'Confirm delivery' });
+    }
+    assert.equal(calls[0].url.pathname, '/api/projects/proj_one/directory');
+    assert.deepEqual(calls[1].body.candidateHostIds, ['h1']);
+    assert.equal(calls[1].body.projectRepo, repo);
+    for (const { url, body } of calls) {
+      assert.equal(body?.projectCoordinatorSessionId || url.searchParams.get('projectCoordinatorSessionId'), 's_project');
+      assert.equal(body?.sourceMessageId || url.searchParams.get('sourceMessageId'), 'm_owner');
+      assert.ok(!body?.superMasterSessionId && !url.searchParams.has('superMasterSessionId'));
+    }
+    assert.ok(calls.slice(1).every(({ url }) => url.pathname.startsWith('/api/sessions/s_project/work-orders')));
+  }
+});
+
 test('DSH bridge: verify_task schema exposes severity, findings, in_progress, objectiveEvidence, eventId and delivery binding while keeping legacy calls clean', async () => {
   const calls = [];
   const bridge = new WebAgentHubBridge({

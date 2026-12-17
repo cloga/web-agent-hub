@@ -42,6 +42,7 @@ const { reportedTurnState } = require('./turnLiveness');
 const { loadMembers } = require('./auth');
 const {
   EVENT_TYPES,
+  PROJECT_COORDINATOR_ROLE,
   buildEnvelope,
   hostGroup,
   resolveDefaultExecutionMode,
@@ -1240,6 +1241,13 @@ function createRoomBatchReconciler({
         checkDeadline();
       };
       const runLegacy = async (legacy) => {
+        if (typeof reconcileFollowup === 'function') {
+          for (const order of legacy.filter((item) => item.projectId)) {
+            checkDeadline();
+            await reconcileFollowup(store, order, nowMs);
+          }
+          legacy = legacy.filter((item) => !item.projectId);
+        }
         if (legacy.length >= 2) {
           await flushFollowupBatches(store, legacy, nowMs, { deferredRooms, immediateBacklog: true });
           checkDeadline();
@@ -1265,8 +1273,8 @@ function createRoomBatchReconciler({
         if (Date.now() >= flushDeadline) break;
         const prior = followupBackoffs.get(key);
         if (prior?.retryAtMs > nowMs) continue;
-        const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal);
-        const legacy = orders.filter((order) => order.followupHook && !order.followupHook.wakeOnTerminal);
+        const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal && !order.projectId);
+        const legacy = orders.filter((order) => order.followupHook && (!order.followupHook.wakeOnTerminal || order.projectId));
         try {
           await withRoomSweepDeadline(Math.min(flushDeadline, Date.now() + ROOM_SWEEP_FOLLOWUP_GROUP_MS), async (signal) => {
             signal.throwIfAborted();
@@ -1833,7 +1841,8 @@ function createRoomBatchReconciler({
             continue;
           }
           checkpoint.roomId = room.sessionId;
-          if (room.kind === 'room' || (room.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) {
+          if (room.kind === 'room' || room.sessionRole === PROJECT_COORDINATOR_ROLE
+            || (room.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(room.sessionRole))) {
             checkpoint.stage = 'batch';
             checkpoint.afterOrderId = slow?.afterOrderId || '';
             checkpoint.handoff = slow ? slow.handoff : beginHandoffPage(room, nowMs);

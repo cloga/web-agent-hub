@@ -35,15 +35,19 @@ rejected by both the API and host. Existing Phase 1 task-routing behavior is unc
 
 For Azure DevOps, host workspace readiness checks the effective HTTPS or SSH push
 remote with a non-interactive Git dry run. This checks access to the push endpoint
-without updating refs or proving branch-specific permissions or policies. Azure
-CLI profile bindings do not supply Git credentials: configure a non-interactive
+without updating refs or proving branch-specific permissions or policies.
+The network probe defaults to 8 seconds independently of the 2-second local Git
+timeout. Hosts can set `HUB_ADO_PROBE_TIMEOUT_MS` (clamped to 1–15 seconds); the
+inspection cache TTL is unchanged.
+
+Azure CLI profile bindings do not supply Git credentials: configure a non-interactive
 Git credential helper for HTTPS or a trusted host key and usable SSH key for SSH.
 ADO workspaces report Git push readiness independently. Automated PR creation
 and deterministic merge commands remain GitHub-only.
 
 ## Azure DevOps PR review
 
-For a Super Master implementation bound to an ADO repository, submit a structured
+For a Super Master or Project Lead implementation bound to an ADO repository, submit a structured
 `pr_ready` receipt with its browser PR URL (`dev.azure.com` or `*.visualstudio.com`,
 including legacy `DefaultCollection` URLs),
 PR number, 40-character source SHA, risk tier and check evidence. The Hub rejects
@@ -75,6 +79,18 @@ boundary still requires approval. Approval closes the Decision Inbox item and
 routes verified follow-ups; it does not satisfy a merge-dependent follow-up or complete the PR.
 An authorized human completes it in ADO after confirming the approved head and
 current branch policies; the Hub neither bypasses policy nor reports a merge receipt.
+
+An owner-bound Project Lead can use `get_project_directory` to find online
+registered workspaces for its primary and additional repos, then dispatch to a
+pinned host or from a candidate list. Writable Azure DevOps implementation and
+refactor orders follow the same ADO PR review contract above, not GitHub PR or merge automation.
+Use `verified` or `terminal` dependencies and follow-ups for ADO. Project
+follow-up notifications are persisted in the coordinator chat without starting
+a global orchestration turn. The directory uses the same Git readiness as
+dispatch, including the owner's named GitHub profile bindings. Only the Project
+owner can review or approve its orders in Decision Inbox; unified L3 approval
+still requires the exact reviewed head. When scoped recovery cannot proceed,
+the coordinator chat receives a durable handback.
 
 ### Phase 1 host lifecycle primitives
 
