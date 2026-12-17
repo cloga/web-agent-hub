@@ -1392,6 +1392,100 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
   }
 });
 
+test('Project Lead reasoning saves a session preference and sends a one-turn override on Copilot CLI and DSH', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const [width, adapterType] of [[360, 'copilot-cli'], [390, 'dsh'], [1280, 'copilot-cli'], [1280, 'dsh']]) {
+    await t.test(`${adapterType} at ${width}px`, async () => {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width <= 390, serviceWorkers: 'block' });
+      try {
+        const page = await context.newPage();
+        page.setDefaultTimeout(6000);
+        const errors = [];
+        page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+        page.on('pageerror', (err) => errors.push(err.message));
+        page.on('requestfailed', (req) => errors.push(`${req.url()}: ${req.failure()?.errorText}`));
+        page.on('response', (res) => { if (res.status() >= 400) errors.push(`${res.status()} ${res.url()}`); });
+        const lead = { sessionRole: 'project_coordinator', hostId: 'lead-host', memberId: 'probe', projectId: 'proj_lead' };
+        const blocked = [
+          ['unsupported', { hostId: 'legacy-host' }],
+          ['archived', { archivedAt: '2026-12-15T00:00:00Z' }],
+          ['readonly', { hostId: 'watch-host', dshSessionId: 'native' }],
+          ['verifier', { isSuperMaster: true, sessionRole: 'super_master_verifier' }],
+          ['triage', { isSuperMaster: true, sessionRole: 'super_master_lead_triage' }],
+          ['work-order', { workOrderId: 'wo_lead' }],
+        ];
+        const sessions = [['lead', { title: 'Project Lead' }], ...blocked]
+          .map(([sessionId, fields]) => ({ ...lead, sessionId, title: sessionId, ...fields }));
+        await page.route('**/api/**', (route) => route.fulfill({ json: {
+          mode: 'poll', messages: [], queuedTurns: [], queueVersion: 1, queueCollapsed: false,
+        } }));
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(({ sessions, adapterType }) => {
+          const { state } = window.uxFixture;
+          state.hosts.push(
+            { hostId: 'lead-host', displayName: adapterType, adapterType, online: true },
+            { hostId: 'legacy-host', adapterType: 'custom-legacy', online: true },
+            { hostId: 'watch-host', adapterType: 'copilot-cli', online: true, workspaceTree: [{ sessions: [{ sessionId: 'native' }] }] },
+          );
+          state.sessions = sessions;
+        }, { sessions, adapterType });
+
+        const select = (id) => page.evaluate((id) => window.uxFixture.selectSession(id), id);
+        const picker = page.locator('#sm-reasoning-btn');
+        const options = page.locator('#sm-reasoning-options');
+        const unavailable = page.locator('#sm-reasoning-unavailable');
+        await select('lead');
+        assert.match(await picker.getAttribute('aria-label'), /模型默认 · 当前会话/);
+        await picker.click();
+        await options.waitFor({ state: 'visible' });
+        assert.equal(await unavailable.isVisible(), false);
+        await assertMenuTypography(page.locator('#sm-reasoning-menu'), width, 7);
+        if (process.env.COMPOSER_SCREENSHOT_DIR) {
+          await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `project-lead-${adapterType}-${width}.png`) });
+        }
+
+        await page.route('**/api/sessions/lead', (route) => route.fulfill({ json: {
+          session: { ...sessions[0], chatPreferences: { reasoning: { revision: 1, value: { mode: 'pinned', effort: 'high' } } } },
+        } }));
+        const saved = page.waitForRequest((req) => req.method() === 'PATCH' && req.url().endsWith('/api/sessions/lead'));
+        await options.locator('[data-effort="high"]').click();
+        assert.deepEqual((await saved).postDataJSON().chatPreferences, {
+          reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+        });
+        const pinned = page.getByRole('button', { name: /推理深度：高 · 当前会话/ });
+        await pinned.click();
+        await page.locator('#sm-reasoning-once-toggle').click();
+        await options.locator('[data-effort="low"]').click();
+        await page.getByRole('button', { name: /推理深度：低 · 仅本轮/ }).waitFor();
+        await page.route('**/api/sessions/lead/turns', (route) => route.fulfill({ status: 202, json: { turnId: 't_lead' } }));
+        await page.locator('#prompt-input').fill('Review the project status');
+        const submitted = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/api/sessions/lead/turns'));
+        await page.locator('#send-btn').click();
+        assert.equal((await submitted).postDataJSON().reasoningEffort, 'low');
+        await pinned.waitFor();
+
+        for (const [id] of blocked) {
+          await select(id);
+          assert.match(await picker.getAttribute('aria-label'), /不可调整/, id);
+          assert.match(await options.getAttribute('class'), /\bhidden\b/, id);
+          if (await picker.isVisible()) {
+            await picker.click();
+            await unavailable.waitFor({ state: 'visible' });
+          }
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+  assert.deepEqual(site.unexpected, []);
+});
+
 test('Copilot quota tracks session backfill, epoch changes, archive, deletion, first-turn rollback and logout', async (t) => {
   const site = await serveLocalSite();
   t.after(() => site.close());

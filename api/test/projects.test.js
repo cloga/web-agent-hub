@@ -11,7 +11,7 @@ Module._load = function (name) {
 };
 const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
 const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
-const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession } = require('../src/functions/sessions');
+const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
 require('../src/functions/sessionQueue');
 Module._load = load;
 
@@ -578,6 +578,29 @@ test('project ledger uses the coordinator and both repos without leaking unrelat
   assert.deepEqual(result.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['additional', 'coordinator', 'primary']);
   assert.equal(result.jsonBody.total, 3);
   assert.equal(result.jsonBody.counts.inFlight, 3);
+});
+
+test('Project Lead turns on Copilot CLI and DSH use saved reasoning unless explicitly overridden', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: hostId }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const reasoning = { mode: 'pinned', effort: 'high' };
+    const saved = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: { reasoning: { expectedRevision: 0, value: reasoning } } }),
+      params: { sessionId },
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.jsonBody.session.chatPreferences.reasoning, { revision: 1, value: reasoning });
+    for (const [override, expected] of [['low', 'low'], [undefined, 'high']]) {
+      const turn = await handleSubmitTurn({ ...req('POST', 'owner', {
+        prompt: 'Review project status', ...(override ? { reasoningEffort: override } : {}),
+      }), params: { sessionId } });
+      assert.equal(turn.status, 202);
+      const pending = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === turn.jsonBody.turnId);
+      assert.equal(pending?.envelope.payload.reasoningEffort, expected, hostId);
+    }
+  }
 });
 
 test('opening a project replaces an archived coordinator without removing its history', async (t) => {
