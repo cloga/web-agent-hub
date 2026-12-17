@@ -90,7 +90,7 @@
   function appendExecutionStep(stream, label, payload = {}) {
     const trace = Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)
       ? mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) : { tools: stream.tools };
-    if (window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert)) return trace;
+    if (payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert)) return trace;
     const note = payload.step || payload.queued ? {} : window.LiveStreamTimeline.noteFromHint(
       stream, label, trace.totalCount ?? traceCount(stream));
     return { ...trace, tool: label, ...note };
