@@ -975,6 +975,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
       ghPrOwners: ['alice'], canCreatePr: true,
     };
     assert.deepEqual(response.jsonBody.host.controlPlane, expected);
+    assert.equal((await store.getHost(hostId)).fleetUpdateVeto, true);
     const result = await directory();
     assert.equal(result.status, 200);
     const card = result.jsonBody.agents.find((agent) => agent.hostId === hostId);

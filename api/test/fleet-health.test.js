@@ -103,7 +103,7 @@ test('manual/automatic remediation share fail-closed guards and one atomic persi
   });
   for (const patch of [
     { activeTurnsCount: null }, { activeTurnsCount: undefined }, { busy: true },
-    { activeTurnsReported: false }, { activeTurnIds: null }, { status: 'offline' },
+    { activeTurnsReported: false }, { activeTurnIds: null }, { status: 'offline' }, { fleetUpdateVeto: true },
     { controlPlane: { autoUpdateCapable: false, autoUpdateEnabled: true } },
     { controlPlane: { autoUpdateCapable: true, autoUpdateEnabled: false } },
     { controlPlane: { autoUpdateCapable: true, canDispatchSelfHeal: false } },

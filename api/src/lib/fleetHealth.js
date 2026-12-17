@@ -82,7 +82,7 @@ function hostPolicy(node, hb, nowMs, env) {
   const enabled = Boolean(node && node.enabled !== false);
   const mutedDefects = records(node?.mutedDefects);
   const canDispatchSelfHeal = cp.canDispatchSelfHeal !== false && hb?.canDispatchSelfHeal !== false
-    && hb?.cordoned !== true;
+    && hb?.fleetUpdateVeto !== true && hb?.cordoned !== true;
   const updateAvailable = isHostUpdateAvailable(adapterType, hb, release);
   const autoUpdateAllowed = online && autoUpdateCapable && autoUpdateEnabled !== false && canDispatchSelfHeal;
   const safeUpdateEligible = enabled && updateAvailable && autoUpdateAllowed && !busy
