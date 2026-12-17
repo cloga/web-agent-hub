@@ -321,8 +321,6 @@
         return Boolean(
           message.compactMeta
           || message.resetMeta
-          || message.superMasterRun
-          || message._collabRuns
           || message.superMasterVerificationMeta
           || message.workOrderMeta
           || message.dispatchMeta
@@ -8903,8 +8901,7 @@
 
   function captureMessageDetails(container = els.messages) {
     for (const details of container.querySelectorAll('details[data-collapse-key]')) {
-      if (details.classList.contains('sm-collab-card')) details.parentElement._captureCollabDisclosure();
-      else state.expandedMessageDetails.set(details.dataset.collapseKey, details.open);
+      state.expandedMessageDetails.set(details.dataset.collapseKey, details.open);
     }
   }
 
@@ -8917,8 +8914,6 @@
       counts.set(kind, index + 1);
       const key = `${rowKey}:${kind}:${index}`;
       details.dataset.collapseKey = key;
-      // Collaboration choices follow individual receipts when a card splits or merges.
-      if (details.classList.contains('sm-collab-card')) continue;
       if (state.expandedMessageDetails.has(key)) {
         details.open = state.expandedMessageDetails.get(key);
       }
@@ -8954,13 +8949,22 @@
     for (const candidate of candidates) {
       const completed = candidate._completedTimeline;
       const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
-      const same = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate);
-      const collab = old?._collabRuns && candidate._collabRuns;
+      const same = old && old._renderSignature === candidate._renderSignature && (old.isEqualNode(candidate)
+        || (candidate.classList.contains('dispatch-notice-row') && old.firstElementChild.isEqualNode(candidate.firstElementChild)));
+      const reuseDispatchGroup = old?._dispatchGroup && candidate._dispatchGroup;
       const live = candidate._liveTurn;
       const reuseLive = live && old?._liveTurn;
       const reuseProcess = completed && old?.dataset.processKey === candidate.dataset.processKey;
-      if (collab && !same) patchSuperMasterRunCard(old, candidate);
-      const row = same || collab || reuseLive || reuseProcess ? old : candidate;
+      if (reuseDispatchGroup && !same) {
+        const details = old.firstElementChild;
+        const next = candidate.firstElementChild;
+        details.open = next.open;
+        details.firstElementChild.firstElementChild.textContent = next.firstElementChild.firstElementChild.textContent;
+        reconcileMessageRows(details.lastElementChild, next.lastElementChild);
+        refreshDispatchActivitySummary(details);
+        old._renderSignature = candidate._renderSignature;
+      }
+      const row = same || reuseDispatchGroup || reuseLive || reuseProcess ? old : candidate;
       if (live) {
         if (reuseLive) {
           const sender = old.querySelector('.msg-sender-row');
@@ -9744,18 +9748,15 @@
     if (!els.smLedgerModal) return;
     if (els.smLedgerModal.classList.contains('hidden')) {
       const sessionId = state.activeSessionId;
-      const collabRow = opener?.closest('.sm-collab-row');
-      const runIds = new Set(collabRow?._collabRuns.map((run) => run.runId).filter(Boolean));
+      const linksKey = opener?.closest('.sm-order-links')?.dataset.renderKey;
       smPanelState.restoreLedgerFocus = () => {
         if (state.activeSessionId !== sessionId) return;
         if (opener?.isConnected && opener.getClientRects().length) {
           opener.focus({ preventScroll: true });
-        } else if (collabRow) {
-          const rows = Array.from(els.messages.querySelectorAll('.sm-collab-row'))
-            .filter((row) => row === collabRow || row._collabRuns.some((run) => runIds.has(run.runId)));
-          const replacement = rows.filter((row) => row.firstElementChild.open)
-            .map((row) => findSuperMasterOrderFocus(row.firstElementChild.lastElementChild, opener)).find(Boolean);
-          (replacement || rows[0]?.querySelector('summary'))?.focus({ preventScroll: true });
+        } else if (linksKey) {
+          const links = Array.from(els.messages.querySelectorAll('.sm-order-links'))
+            .find((row) => row.dataset.renderKey === linksKey);
+          (findSuperMasterOrderFocus(links, opener) || els.smLedgerBtn)?.focus({ preventScroll: true });
         }
       };
     }
@@ -10542,44 +10543,6 @@
     }
   }
 
-  function formatSuperMasterSourceStatus(status) {
-    const s = String(status || '').toLowerCase();
-    if (s === 'ok') return { label: '正常回执', cls: 'is-ok' };
-    if (s === 'offline') return { label: '离线', cls: 'is-warn' };
-    if (s === 'mcp_unavailable') return { label: 'MCP 不可用', cls: 'is-warn' };
-    if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
-    if (s === 'pending' || s === 'running') return { label: '核查中', cls: 'is-warn' };
-    if (s === 'forbidden') return { label: '无权限', cls: 'is-err' };
-    if (s === 'failed') return { label: '执行失败', cls: 'is-err' };
-    return { label: '异常', cls: 'is-err' };
-  }
-
-  function isIncompleteSuperMasterReceipt(item) {
-    if (item.status !== 'ok') return false;
-    const answer = String(item.answer || '').trimStart().replace(/^(?:#{1,6}\s+|[-*]\s+|\*\*|__)+/u, '');
-    // An OK transport receipt can still explicitly disclaim a lookup.
-    return /^(?:(?:核查(?:结论|结果)|结论|结果)[：:]\s*(?:\*\*|__)?\s*)?(?:(?:我|本节点|当前节点|本次)\s*)?(?:未查到|没(?:有)?查到|查不到|未能查到|无法(?:查询|核查|查证)|缺(?:少|乏)?(?:必要的?|所需的?)?(?:工具|MCP)|(?:所需\s*)?MCP\s*(?:不可用|未登录|未配置|权限受限))/iu.test(answer);
-  }
-
-  function getSuperMasterRunSources(run) {
-    const sources = Array.isArray(run.results) ? [...run.results] : [];
-    const hostIds = new Set(sources.map((source) => source.hostId).filter(Boolean));
-    for (const source of Array.isArray(run.unavailableSources) ? run.unavailableSources : []) {
-      if (sources.includes(source) || (source.hostId && hostIds.has(source.hostId))) continue;
-      sources.push(source);
-      if (source.hostId) hostIds.add(source.hostId);
-    }
-    return sources.map((source) => {
-      const legacyDeadline = (!source.status || source.status === 'failed') && [
-        'Super Master overall query deadline exceeded.',
-        'Super Master synchronous wait deadline exceeded.',
-        'Super Master ask deadline expired.',
-      ].includes(String(source.error || '').trim());
-      return source.status === 'timeout' || legacyDeadline || (source.status === 'failed' && source.failureReason === 'timeout')
-        ? { ...source, status: 'timeout', failureReason: 'timeout' } : source;
-    });
-  }
-
   function extractSmVerificationWorkOrderTitle(msg) {
     const meta = msg && msg.superMasterVerificationMeta;
     if (meta && typeof meta.workOrderTitle === 'string' && meta.workOrderTitle.trim()) {
@@ -10764,10 +10727,14 @@
 
   function refreshRenderedSuperMasterOrderLinks() {
     if (!els.messages) return;
-    for (const row of els.messages.querySelectorAll('.sm-collab-row')) {
-      if (row._collabRuns?.some((run) => run.relatedWorkOrders?.length)) {
-        patchSuperMasterOrders(row.firstElementChild, buildSuperMasterOrders(row._collabRuns));
-      }
+    for (const row of els.messages.querySelectorAll('.sm-order-links')) {
+      const next = buildSuperMasterOrders(row._workOrderLinks);
+      next.dataset.renderKey = row.dataset.renderKey;
+      if (row.isEqualNode(next)) continue;
+      const active = document.activeElement;
+      const focused = row.contains(active);
+      row.replaceChildren(...next.children);
+      if (focused) (findSuperMasterOrderFocus(row, active) || row.querySelector('button'))?.focus({ preventScroll: true });
     }
   }
 
@@ -10849,7 +10816,7 @@
       row._dispatchPresentation = info;
     }
     for (const row of els.messages.children) {
-      if (row._hasActivityDispatches) refreshDispatchActivitySummary(row.firstElementChild);
+      if (row._dispatchGroup) refreshDispatchActivitySummary(row.firstElementChild);
     }
     refreshRenderedSmVerificationCards();
   }
@@ -11043,65 +11010,25 @@
     return row;
   }
 
-  function groupSuperMasterMessages(messages, sessionId, originalMessages = messages) {
-    const output = [];
-    const seen = new Set();
-    const originalIndex = new Map(originalMessages.map((message, index) => [message, index]));
-    let group = null;
-    let groupSession = '';
-    let previousMessage;
-    for (const message of messages) {
-      const run = message?.role === 'system' && message.superMasterRun;
-      if (!run || typeof run !== 'object') {
-        group = null;
-        output.push(message);
-        continue;
-      }
-      const nextTurn = message.turnId || run.turnId || '';
-      const nextSession = message.sessionId || run.sessionId || sessionId;
-      const identity = run.runId && JSON.stringify([nextSession, run.runId]);
-      if (identity && seen.has(identity)) continue;
-      if (identity) seen.add(identity);
-      const legacyGap = (!previousMessage?.turnId || !message.turnId) && originalMessages !== messages
-        && originalIndex.get(message) !== originalIndex.get(previousMessage) + 1;
-      if (!group || message._unplacedCollab || legacyGap || nextSession !== groupSession || (group.turnId && nextTurn && group.turnId !== nextTurn)) {
-        group = { ...message, turnId: nextTurn, _collabRuns: [run] };
-        groupSession = nextSession;
-        output.push(group);
-      } else {
-        group.turnId ||= nextTurn;
-        group._collabRuns.push(run);
-        if (message.content) group.content = [group.content, message.content].filter(Boolean).join('\n\n');
-      }
-      previousMessage = message;
-      if (message._unplacedCollab) group = null;
-    }
-    return output;
+  function getSuperMasterWorkOrderLinks(run) {
+    return Array.isArray(run?.relatedWorkOrders)
+      ? run.relatedWorkOrders.filter((link) => link?.roomId || link?.targetSessionId) : [];
   }
 
-  function findSuperMasterBatchFocus(previousBatch, nextBatch, active) {
-    if (!previousBatch?.contains(active) || !nextBatch) return null;
-    const hint = active.closest('[data-source-failure-hint]');
-    if (hint) {
-      return Array.from(nextBatch.querySelectorAll('[data-source-failure-hint]')).find(
-        (button) => button.dataset.sourceFailureHint === hint.dataset.sourceFailureHint,
-      );
-    }
-    const source = active.closest('.sm-source-item');
-    if (!source || !active.matches('a[href]')) return null;
-    const sourceIndex = Array.from(previousBatch.querySelectorAll('.sm-source-item'))
-      .filter((item) => item.dataset.hostId === source.dataset.hostId).indexOf(source);
-    const replacement = Array.from(nextBatch.querySelectorAll('.sm-source-item'))
-      .filter((item) => item.dataset.hostId === source.dataset.hostId)[sourceIndex];
-    const matches = (link) => link.getAttribute('href') === active.getAttribute('href') && link.textContent === active.textContent;
-    const linkIndex = Array.from(source.querySelectorAll('a[href]')).filter(matches).indexOf(active);
-    return Array.from(replacement?.querySelectorAll('a[href]') || []).filter(matches)[linkIndex];
+  function isSuperMasterReceiptMessage(message) {
+    return message?.role === 'system' && Boolean(message.superMasterRun)
+      && !message.workOrderMeta && !message.dispatchMeta && !message.superMasterVerificationMeta
+      && !message.resetMeta && !message.compactMeta;
+  }
+
+  function isHiddenSuperMasterReceipt(message) {
+    return isSuperMasterReceiptMessage(message) && !getSuperMasterWorkOrderLinks(message.superMasterRun).length;
   }
 
   function refreshDispatchActivitySummary(details) {
     const target = details.querySelector('.dispatch-activity-statuses');
     const counts = new Map();
-    for (const row of details.children) {
+    for (const row of details.lastElementChild.children) {
       const info = row._dispatchPresentation;
       if (!info) continue;
       const add = (key) => counts.set(key, (counts.get(key) || 0) + 1);
@@ -11121,393 +11048,82 @@
       || badges.some((badge, index) => !badge.isEqualNode(target.children[index]))) target.replaceChildren(...badges);
   }
 
-  function isSuperMasterBatchSuperseded(runs, index) {
-    if (!Array.isArray(runs) || index < 0 || index >= runs.length - 1) return false;
-    const run = runs[index];
-    const results = Array.isArray(run?.results) ? run.results : [];
-    const unavailable = Array.isArray(run?.unavailableSources) ? run.unavailableSources : [];
-    const receipts = results.length ? results : unavailable;
-    if (!receipts.length) return false;
-    const allPreflightFailed = receipts.every((r) =>
-      r && r.status !== 'ok' && (
-        r.preflightFailure === 'workspace_unavailable'
-        || r.preflightFailure === 'readonly_unsupported'
-        || r.status === 'mcp_unavailable'
-      ));
-    if (!allPreflightFailed) return false;
-    return runs.slice(index + 1).some((later) => {
-      const laterResults = Array.isArray(later?.results) ? later.results : [];
-      const laterUnavailable = Array.isArray(later?.unavailableSources) ? later.unavailableSources : [];
-      const laterReceipts = laterResults.length ? laterResults : laterUnavailable;
-      const okCount = Number(later?.okCount ?? laterResults.filter((r) => r.status === 'ok').length);
-      const pending = laterReceipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
-      const checked = Number(later?.checkedCount ?? laterReceipts.length);
-      const missing = Math.max(0, checked - okCount - pending, Number(later?.unavailableCount ?? laterUnavailable.length) - pending);
-      return okCount > 0 && pending === 0 && missing === 0;
-    });
-  }
-
-  function superMasterDisclosureKey(sessionId, entryKey) {
-    return `collab-disclosure:${JSON.stringify([sessionId, entryKey])}`;
-  }
-
-  function buildSuperMasterRunCard(runs, entries = runs.map((run, index) => buildSuperMasterRunBatch(run, index, {
-    superseded: isSuperMasterBatchSuperseded(runs, index),
-  }))) {
+  function buildDispatchActivityGroup(entries, renderKey) {
     const row = document.createElement('div');
-    row.className = 'sm-collab-row';
-    row._collabRuns = runs;
-    const dispatchCount = entries.filter((entry) => entry.classList.contains('dispatch-notice-row')).length;
-    row._hasActivityDispatches = dispatchCount > 0;
-
+    row.className = 'dispatch-activity-row';
+    row.dataset.renderKey = renderKey;
+    row._dispatchGroup = true;
+    row._renderSignature = JSON.stringify(entries.map((entry) => entry._renderSignature));
     const details = document.createElement('details');
-    details.className = 'sm-collab-card';
+    details.className = 'dispatch-activity';
     const summary = document.createElement('summary');
-    summary.className = 'sm-collab-summary';
-
-    const totals = { checked: 0, ok: 0, pending: 0, missing: 0, incomplete: 0 };
-    const sources = new Set();
-    let severity = 0;
-    let running = false;
-    let hasMissing = false;
-    for (let runIndex = 0; runIndex < runs.length; runIndex += 1) {
-      const run = runs[runIndex];
-      const superseded = isSuperMasterBatchSuperseded(runs, runIndex);
-      const receipts = getSuperMasterRunSources(run);
-      const checked = Number(run.checkedCount ?? receipts.length);
-      const incomplete = receipts.filter(isIncompleteSuperMasterReceipt).length;
-      const actualOk = receipts.filter((r) => r.status === 'ok').length;
-      const received = Number(run.okCount ?? actualOk);
-      const pending = receipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
-      const missing = Math.max(0, checked - received - pending, Number(run.unavailableCount ?? 0) - pending,
-        receipts.length - actualOk - pending);
-      totals.checked += checked;
-      totals.ok += Math.max(0, received - incomplete);
-      totals.pending += pending;
-      totals.missing += missing;
-      totals.incomplete += incomplete;
-      running ||= pending > 0 || run.status === 'running' || run.status === 'pending';
-      if (!superseded) {
-        hasMissing ||= missing > 0;
-        if (receipts.some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
-            || ['failed', 'forbidden'].includes(run.status)) severity = 2;
-        else if (missing || incomplete || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
-      }
-      for (const item of receipts) {
-        if (item.hostId) sources.add(item.hostId);
-      }
-    }
-    const stats = dispatchCount
-      ? [...(runs.length ? [`协查 ${runs.length} 批`] : []), `派单 ${dispatchCount} 条`]
-      : ['协作记录', `${runs.length} 批`, `${totals.ok} 回执`, `${totals.missing} 未回执`,
-        ...(totals.incomplete ? [`${totals.incomplete} 未查到`] : []),
-        ...(totals.pending ? [`${totals.pending} 核查中`] : [])];
-    for (const text of stats) {
-      const part = document.createElement('span');
-      part.className = 'sm-collab-stat';
-      part.textContent = text;
-      summary.appendChild(part);
-    }
-    details.appendChild(summary);
-    if (dispatchCount) {
-      const statuses = document.createElement('span');
-      statuses.className = 'dispatch-activity-statuses';
-      summary.appendChild(statuses);
-    }
-    const counts = document.createElement('div');
-    counts.className = 'sm-collab-counts';
-    counts.hidden = runs.length === 0;
-    if (runs.length) {
-      const statusPill = document.createElement('span');
-      statusPill.className = `sm-pill ${severity === 2 ? 'is-err' : severity || running || !totals.ok ? 'is-warn' : 'is-ok'}`;
-      const incompleteLabel = dispatchCount ? '未查全' : '回执不完整';
-      const statusLabel = severity === 2 ? '核查异常'
-        : totals.missing || totals.incomplete ? incompleteLabel
-          : !running && !totals.ok ? '暂无回执' : severity && !running ? incompleteLabel : '';
-      statusPill.textContent = [statusLabel, running ? '核查中' : ''].filter(Boolean).join(' · ') || '全部已回执';
-      summary.appendChild(statusPill);
-      counts.textContent = `${totals.checked} 次来源核查 · ${sources.size} 个已识别独立来源`;
-    }
-    details.append(counts, ...entries, buildSuperMasterOrders(runs));
-    if (dispatchCount) refreshDispatchActivitySummary(details);
-    const sessionId = state.activeSessionId;
-    const defaultOpen = !dispatchCount && (severity === 2 || hasMissing || (severity > 0 && !running));
-    row._collabDisclosureKeys = entries.map(activityEntryKey).filter((key) => typeof key === 'string')
-      .map((key) => superMasterDisclosureKey(sessionId, key));
-    const disclosureKeys = () => row._collabDisclosureKeys.length ? row._collabDisclosureKeys
-      : [details.dataset.collapseKey].filter(Boolean);
-    row._restoreCollabDisclosure = (wasOpen = false) => {
-      const choices = disclosureKeys().map((key) => state.expandedMessageDetails.get(key))
-        .filter((open) => open !== undefined);
-      details.open = choices.length ? choices.some(Boolean) : wasOpen || defaultOpen;
-      row._collabOpen = details.open;
-    };
-    const saveChoice = (open) => {
-      for (const key of disclosureKeys()) state.expandedMessageDetails.set(key, open);
-    };
-    row._captureCollabDisclosure = () => {
-      if (details.open === row._collabOpen) return;
-      row._collabOpen = details.open;
-      saveChoice(details.open);
-    };
-    summary.addEventListener('click', () => {
-      saveChoice(!details.open);
-    });
-    row._restoreCollabDisclosure();
+    summary.className = 'dispatch-activity-summary';
+    const title = document.createElement('span');
+    title.textContent = `派单 ${entries.length} 条`;
+    const statuses = document.createElement('span');
+    statuses.className = 'dispatch-activity-statuses';
+    summary.append(title, statuses);
+    const body = document.createElement('div');
+    body.className = 'dispatch-activity-entries';
+    body.append(...entries);
+    details.append(summary, body);
+    refreshDispatchActivitySummary(details);
     row.appendChild(details);
     return row;
   }
 
-  function activityEntryKey(entry) {
-    if (entry._activityRun) return entry.dataset.runId ? `run:${entry.dataset.runId}` : entry._activityRun;
-    return `dispatch:${entry.dataset.renderKey}`;
-  }
-
-  function reconcileTimelineActivities(container, output) {
-    const isDispatch = (row) => row?.classList.contains('dispatch-notice-row');
-    const entriesOf = (row) => row._collabRuns
-      ? Array.from(row.firstElementChild.children).slice(2, -1) : [row];
+  function reconcileDispatchActivities(container, output) {
     const previousGroups = new Map();
-    const openEntries = new Set();
     const usedKeys = new Set();
-    const prefix = `${state.activeSessionId}:message:collab:`;
     const active = document.activeElement;
-    const activeGroup = active?.closest('.sm-collab-row');
-    const activeEntry = active?.closest('.sm-collab-body, .dispatch-notice-row');
-    const activeOrderRuns = active?.closest('.sm-collab-orders') ? activeGroup._collabRuns : [];
-    const activeKey = activeGroup?.dataset.renderKey.startsWith(prefix) && !activeEntry
-      ? activityEntryKey(entriesOf(activeGroup)[0])
-      : activeEntry && container.contains(activeEntry) ? activityEntryKey(activeEntry) : null;
-    for (const row of container.children) {
-      if (!row._collabRuns || !row.dataset.renderKey.startsWith(prefix)) continue;
-      for (const entry of entriesOf(row)) {
-        const key = activityEntryKey(entry);
-        previousGroups.set(key, row.dataset.renderKey);
-        if (row.firstElementChild.open) openEntries.add(key);
-      }
+    const activeEntry = active?.closest('.dispatch-notice-row');
+    const activeGroup = active?.closest('.dispatch-activity-row');
+    const activeKey = activeEntry?.dataset.renderKey;
+    for (const entry of container.querySelectorAll('.dispatch-activity-entries > .dispatch-notice-row')) {
+      previousGroups.set(entry.dataset.renderKey, entry.closest('.dispatch-activity-row'));
     }
 
     const rows = Array.from(output.children);
     for (let index = 0; index < rows.length; index += 1) {
       const first = rows[index];
-      if (!first._collabRuns && !isDispatch(first)) continue;
+      if (!first.classList.contains('dispatch-notice-row')) continue;
       let turn = first._activityTurn;
       const members = [first];
       while (index + 1 < rows.length) {
         const next = rows[index + 1];
-        if ((!next._collabRuns && !isDispatch(next))
-          || (members.at(-1)._collabRuns && next._collabRuns)
+        if (!next.classList.contains('dispatch-notice-row')
           || next._activitySession !== first._activitySession
           || (turn && next._activityTurn && turn !== next._activityTurn)) break;
         turn ||= next._activityTurn;
         members.push(next);
         index += 1;
       }
-      if (members.length === 1 && isDispatch(first)) continue;
-      const entries = members.flatMap(entriesOf);
-      const keys = entries.map(activityEntryKey);
-      const runs = members.flatMap((member) => member._collabRuns || []);
-      let group = first;
-      if (members.length > 1) {
-        const after = rows[index].nextElementSibling;
-        let batch = 0;
-        const normalizedEntries = entries.map((entry) => {
-          if (!entry._activityRun) return entry;
-          const idx = batch++;
-          const superseded = isSuperMasterBatchSuperseded(runs, idx);
-          if (entry.classList.contains('is-superseded-preflight') !== superseded) {
-            return buildSuperMasterRunBatch(entry._activityRun, idx, { superseded });
-          }
-          entry.firstElementChild.textContent = formatSuperMasterBatchLabel(entry._activityRun, idx);
-          return entry;
-        });
-        group = buildSuperMasterRunCard(runs, normalizedEntries);
-        group._renderSignature = JSON.stringify(members.map((member) => member._renderSignature));
-        output.insertBefore(group, after);
-        for (const member of members) {
-          if (member.parentNode === output) member.remove();
-        }
-      }
-      const baseKey = prefix + (runs[0]?.runId || first.dataset.renderKey);
-      group.dataset.renderKey = keys.map((key) => previousGroups.get(key))
-        .find((key) => key && !usedKeys.has(key))
+      if (members.length === 1) continue;
+      const after = rows[index].nextElementSibling;
+      const prior = members.map((member) => previousGroups.get(member.dataset.renderKey)).filter(Boolean);
+      const baseKey = `${first.dataset.renderKey}:dispatches`;
+      const key = prior.map((row) => row.dataset.renderKey).find((key) => !usedKeys.has(key))
         || (usedKeys.has(baseKey) ? `${baseKey}:${index}` : baseKey);
-      usedKeys.add(group.dataset.renderKey);
-      restoreMessageDetails(group, group.dataset.renderKey);
-      group._restoreCollabDisclosure(keys.some((key) => openEntries.has(key)));
-      if (!activeGroup && keys.includes(activeKey)) {
+      usedKeys.add(key);
+      const group = buildDispatchActivityGroup(members, key);
+      restoreMessageDetails(group, key);
+      if (prior.some((row) => row.firstElementChild.open)
+        || (!activeGroup && members.some((row) => row.dataset.renderKey === activeKey))) {
         group.firstElementChild.open = true;
-        group._collabOpen = true;
       }
+      output.insertBefore(group, after);
     }
     const reused = reconcileMessageRows(container, output);
-    if (activeKey && document.activeElement !== active) {
-      const entry = Array.from(container.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
-        .find((item) => activityEntryKey(item) === activeKey);
-      const summary = entry?.closest('.sm-collab-card')?.firstElementChild;
-      const orderLink = activeOrderRuns.length && Array.from(container.children)
-        .filter((row) => row.firstElementChild?.open
-          && row._collabRuns?.some((run) => activeOrderRuns.some((previous) => previous.runId === run.runId)))
-        .map((row) => findSuperMasterOrderFocus(row.firstElementChild.lastElementChild, active)).find(Boolean);
-      const target = (activeEntry && findActivityEntryFocus(activeEntry, entry, active))
-        || orderLink || summary || entry?.querySelector('.dispatch-notice-btn');
-      target?.focus({ preventScroll: true });
+    if (document.activeElement === document.body && (activeEntry || activeGroup)) {
+      const key = activeKey || activeGroup.firstElementChild.lastElementChild.firstElementChild?.dataset.renderKey;
+      const entry = Array.from(container.querySelectorAll('.dispatch-notice-row'))
+        .find((row) => row.dataset.renderKey === key);
+      const nextGroup = entry?.closest('.dispatch-activity');
+      const action = activeEntry && entry?.querySelector(active.matches('.dispatch-notice-quote-btn')
+        ? '.dispatch-notice-quote-btn' : '.dispatch-notice-btn:not(.dispatch-notice-quote-btn)');
+      (action || nextGroup?.firstElementChild || entry?.querySelector('.dispatch-notice-btn'))?.focus({ preventScroll: true });
     }
     return reused;
-  }
-
-  function findActivityEntryFocus(previous, next, active) {
-    if (previous?._activityRun) return findSuperMasterBatchFocus(previous, next, active);
-    if (!next) return null;
-    return next.querySelector(active.matches('.dispatch-notice-quote-btn')
-      ? '.dispatch-notice-quote-btn' : '.dispatch-notice-btn:not(.dispatch-notice-quote-btn)');
-  }
-
-  function patchSuperMasterRunCard(row, candidate) {
-    const details = row.firstElementChild;
-    const nextDetails = candidate.firstElementChild;
-    details.open = nextDetails.open;
-    row._collabOpen = details.open;
-    const [summary, counts, ...entries] = details.children;
-    const [nextSummary, nextCounts, ...nextEntries] = nextDetails.children;
-    entries.pop();
-    const nextOrders = nextEntries.pop();
-    if (!summary.isEqualNode(nextSummary)) summary.replaceChildren(...nextSummary.childNodes);
-    if (counts.textContent !== nextCounts.textContent) counts.textContent = nextCounts.textContent;
-    counts.hidden = nextCounts.hidden;
-    const oldEntries = new Map(entries.map((entry) => [activityEntryKey(entry), entry]));
-    const active = document.activeElement;
-    let restoreFocus = null;
-    const nextRows = nextEntries.map((next) => {
-      const old = oldEntries.get(activityEntryKey(next));
-      if (old && next._activityRun && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
-        old.firstElementChild.textContent = next.firstElementChild.textContent;
-      }
-      const entry = old && (next._activityRun ? old.isEqualNode(next)
-        : old._renderSignature === next._renderSignature && old.firstElementChild.isEqualNode(next.firstElementChild))
-        ? old : next;
-      if (old?.contains(active)) {
-        restoreFocus = old === entry ? active : findActivityEntryFocus(old, entry, active) || summary;
-      }
-      return entry;
-    });
-    const keep = new Set(nextRows);
-    const lostFocus = active && entries.some((entry) => !keep.has(entry) && entry.contains(active));
-    for (const entry of entries) {
-      if (!keep.has(entry)) entry.remove();
-    }
-    let cursor = counts.nextElementSibling;
-    for (const entry of nextRows) {
-      if (entry !== cursor) details.insertBefore(entry, cursor);
-      else cursor = cursor.nextElementSibling;
-    }
-    patchSuperMasterOrders(details, nextOrders);
-    if ((restoreFocus || lostFocus) && document.activeElement !== (restoreFocus || summary)) {
-      (restoreFocus || summary).focus({ preventScroll: true });
-    }
-    row._collabRuns = candidate._collabRuns;
-    row._collabDisclosureKeys = candidate._collabDisclosureKeys;
-    row._hasActivityDispatches = candidate._hasActivityDispatches;
-    row._renderSignature = candidate._renderSignature;
-  }
-
-  function formatLocalDateTime(ts) {
-    if (!ts) return '';
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts).replace('T', ' ').slice(0, 19);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-
-  function formatSuperMasterBatchLabel(run, index) {
-    const batchStatus = { completed: '核查已结束', partial: '回执不完整', failed: '核查失败', forbidden: '无权限',
-      pending: '核查中', running: '核查中' };
-    return [`第 ${index + 1} 批`, formatLocalDateTime(run.createdAt), batchStatus[run.status]].filter(Boolean).join(' · ');
-  }
-
-  function buildSuperMasterRunBatch(run, index, { superseded = false } = {}) {
-    const body = document.createElement('div');
-    body.className = superseded ? 'sm-collab-body is-superseded-preflight' : 'sm-collab-body';
-    body._activityRun = run;
-    if (run.runId) body.dataset.runId = run.runId;
-    const batchLabel = document.createElement('div');
-    batchLabel.className = 'sm-collab-batch-label';
-    batchLabel.textContent = formatSuperMasterBatchLabel(run, index);
-    body.appendChild(batchLabel);
-
-    const results = getSuperMasterRunSources(run);
-    if (results.length > 0) {
-      const list = document.createElement('div');
-      list.className = 'sm-source-list';
-      for (const item of results) {
-        const itemEl = document.createElement('div');
-        itemEl.className = 'sm-source-item';
-        if (item.hostId) itemEl.dataset.hostId = item.hostId;
-
-        const head = document.createElement('div');
-        head.className = 'sm-source-head';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'sm-source-name';
-        nameEl.textContent = item.displayName || item.hostId || 'Agent';
-        head.appendChild(nameEl);
-
-        const st = isIncompleteSuperMasterReceipt(item)
-          ? { label: '未查到', cls: 'is-warn' } : formatSuperMasterSourceStatus(item.status);
-        const badge = document.createElement('span');
-        badge.className = `sm-pill ${superseded ? 'is-muted' : st.cls}`;
-        badge.textContent = st.label;
-        head.appendChild(badge);
-
-        const checkedAt = formatLocalDateTime(item.checkedAt);
-        if (checkedAt) {
-          const timeEl = document.createElement('span');
-          timeEl.className = 'sm-source-time';
-          timeEl.textContent = checkedAt;
-          head.appendChild(timeEl);
-        }
-        itemEl.appendChild(head);
-
-        const answerText = item.status === 'ok' ? String(item.answer || '').trim() : '';
-        if (item.status === 'ok' && answerText) {
-          const quoteEl = document.createElement('div');
-          quoteEl.className = 'sm-source-quote md-body';
-          renderMarkdownToElement(quoteEl, answerText, []);
-          itemEl.appendChild(quoteEl);
-        } else if (!superseded && run.requiredMcp && !['ok', 'pending', 'running'].includes(item.status)) {
-          itemEl.appendChild(window.superMasterSourceFailure.render(run, item));
-        } else {
-          const emptyEl = document.createElement('div');
-          emptyEl.className = `sm-source-empty${item.status === 'ok' || superseded ? '' : ' is-err'}`;
-          emptyEl.textContent = item.status === 'ok'
-            ? '（节点返回空内容）' : item.status === 'timeout'
-              ? '等待查询回执已超时。' : (item.error || (['pending', 'running'].includes(item.status) ? '正在等待节点回执' : '未能获取该节点回执'));
-          itemEl.appendChild(emptyEl);
-        }
-        if (item.status === 'timeout' || item.executionState) {
-          const execution = document.createElement('div');
-          execution.className = 'sm-source-empty';
-          execution.textContent = item.executionState === 'confirmed_stopped' ? '执行状态：已确认停止'
-            : item.executionState === 'still_running' ? '执行状态：已报告启动，未确认停止' : '执行状态未知';
-          itemEl.appendChild(execution);
-        }
-
-        list.appendChild(itemEl);
-      }
-      if (superseded) {
-        const diag = document.createElement('details');
-        diag.className = 'sm-superseded-details';
-        const diagSummary = document.createElement('summary');
-        diagSummary.className = 'sm-superseded-summary';
-        diagSummary.textContent = '首轮预检未命中（已由后续批次补查成功，点击查看诊断）';
-        diag.append(diagSummary, list);
-        body.appendChild(diag);
-      } else {
-        body.appendChild(list);
-      }
-    }
-
-    return body;
   }
 
   function resolveSuperMasterLinkedOrder(orders, roomId, targetSessionId) {
@@ -11527,10 +11143,9 @@
     return candidates.filter((order) => order.workOrderId === id).reduce(mergeWorkOrderSnapshot, null);
   }
 
-  function buildSuperMasterOrders(runs) {
+  function buildSuperMasterOrders(links) {
     const section = document.createElement('section');
-    section.className = 'sm-collab-orders';
-    const links = runs.flatMap((run) => Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders.filter(Boolean) : []);
+    section.className = 'sm-order-links';
     const orders = links.length ? getGlobalLedgerWorkOrders() : [];
     const shown = new Set();
     const seenLinks = new Set();
@@ -11546,7 +11161,7 @@
       if (!order || shown.has(order.workOrderId)) continue;
       shown.add(order.workOrderId);
       const entry = document.createElement('div');
-      entry.className = 'sm-collab-order';
+      entry.className = 'sm-order-link';
       const status = document.createElement('span');
       const verification = {
         pending_delivery: '待交付', pending_verification: '待验收', preparing: '准备验收',
@@ -11556,7 +11171,7 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'sm-jump-btn';
-      button.dataset.collabWorkOrder = order.workOrderId;
+      button.dataset.ledgerTarget = order.workOrderId;
       button.textContent = `查看台账：${order.title || '工单'}`;
       button.addEventListener('click', () => openSuperMasterLedgerModal(order.workOrderId, button));
       entry.append(status, button);
@@ -11574,26 +11189,16 @@
       actions.appendChild(button);
     }
     if (actions.childElementCount) section.appendChild(actions);
-    section.hidden = !section.childElementCount;
     return section;
   }
 
   function findSuperMasterOrderFocus(section, active) {
     if (!active?.dataset || !section) return null;
-    const { collabWorkOrder, sessionTarget } = active.dataset;
+    const { ledgerTarget, sessionTarget } = active.dataset;
     return Array.from(section.querySelectorAll('button')).find((button) => (
-      collabWorkOrder ? button.dataset.collabWorkOrder === collabWorkOrder
+      ledgerTarget ? button.dataset.ledgerTarget === ledgerTarget
         : sessionTarget && button.dataset.sessionTarget === sessionTarget
     ));
-  }
-
-  function patchSuperMasterOrders(details, next) {
-    const old = details.lastElementChild;
-    if (old.isEqualNode(next)) return;
-    const active = document.activeElement;
-    const focused = old.contains(active);
-    old.replaceWith(next);
-    if (focused) (findSuperMasterOrderFocus(next, active) || details.firstElementChild).focus({ preventScroll: true });
   }
 
   function openSuperMasterPhase(sessionId) {
@@ -11676,7 +11281,6 @@
     let renderingMessage = null;
     let renderingMessageIndex = 0;
     const renderedAnchors = new WeakSet();
-    const renderedAnchorRuns = new WeakSet();
     const renderedAnchorRows = new WeakMap();
     const appendRow = (row) => {
       const m = renderingMessage;
@@ -11684,12 +11288,6 @@
         if (phaseQuery) phaseMatches++;
         renderedAnchors.add(m);
         renderedAnchorRows.set(m, row);
-        if (Array.isArray(m._collabRuns)) {
-          for (const run of m._collabRuns) {
-            if (run && typeof run === 'object') renderedAnchorRuns.add(run);
-            renderedAnchorRows.set(run, row);
-          }
-        }
       }
       const identity = row.dataset.liveSingleStream || row.dataset.completedTraceTurnId
         ? `trace:${row.dataset.completedTraceTurnId || state.streamingTurnId || 'active'}`
@@ -11705,13 +11303,12 @@
             ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
       row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
-      row._renderSignature = row._collabRuns || m ? computeMessagesRenderSignature(row._collabRuns || [m]) : '';
-      if (row._collabRuns || row.classList.contains('dispatch-notice-row')) {
+      row._renderSignature ??= m ? computeMessagesRenderSignature([m]) : '';
+      if (row.classList.contains('dispatch-notice-row')) {
         row._activityTurn = m?.turnId;
-        row._activitySession = m?.sessionId || m?.superMasterRun?.sessionId || state.activeSessionId;
-      } else {
-        restoreMessageDetails(row, row.dataset.renderKey);
+        row._activitySession = m?.sessionId || state.activeSessionId;
       }
+      restoreMessageDetails(row, row.dataset.renderKey);
       output.appendChild(row);
     };
     if (state.messagePaging.hasMore) {
@@ -11843,10 +11440,12 @@
       return row;
     };
 
-    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging, directHistory);
-    const orderedMessages = groupSuperMasterMessages(
-      attachCompletedExecutionTraces(entries, completedTraces, { directHistory, history: state.messages }), state.activeSessionId, state.messages,
-    );
+    // Keep stored receipts in the paging window, not in the timeline.
+    const visibleMessages = state.messages.filter((message) => !isHiddenSuperMasterReceipt(message));
+    const { entries, prompts, roots } = orderChatMessages(visibleMessages, liveStreams, inRoomRender, state.messagePaging, directHistory);
+    const orderedMessages = attachCompletedExecutionTraces(entries, completedTraces, {
+      directHistory, history: visibleMessages, isVisibleAnchor: (message) => !isSuperMasterReceiptMessage(message),
+    });
     const replyTimelines = new Map();
     for (const { _completedExecutionTrace: trace, _traceAnchorMessage: anchor } of orderedMessages) {
       if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
@@ -11920,9 +11519,7 @@
       if (m && m._completedExecutionTrace) {
         const anchorMsg = m._traceAnchorMessage;
         if (replyTimelines.get(anchorMsg) === m._completedExecutionTrace) continue;
-        const anchorRendered = !anchorMsg
-          || renderedAnchors.has(anchorMsg)
-          || Boolean(anchorMsg.superMasterRun && renderedAnchorRuns.has(anchorMsg.superMasterRun));
+        const anchorRendered = !anchorMsg || renderedAnchors.has(anchorMsg);
         if (!anchorRendered) continue;
         const row = document.createElement('div');
         row.className = 'msg-row assistant';
@@ -11931,7 +11528,7 @@
         row._completedTimeline = { trace, completed: true };
         mountTurnTimeline(row, trace.processTurnId || trace.turnId);
         appendRow(row);
-        const anchorRow = renderedAnchorRows.get(anchorMsg) || renderedAnchorRows.get(anchorMsg?.superMasterRun);
+        const anchorRow = renderedAnchorRows.get(anchorMsg);
         if (anchorMsg?.role === 'assistant' && anchorRow) anchorRow.before(row);
         continue;
       }
@@ -11962,8 +11559,13 @@
         } : undefined));
         continue;
       }
-      if (m._collabRuns) {
-        appendRow(buildSuperMasterRunCard(m._collabRuns));
+      if (isSuperMasterReceiptMessage(m)) {
+        const links = getSuperMasterWorkOrderLinks(m.superMasterRun);
+        const row = buildSuperMasterOrders(links);
+        row._workOrderLinks = links;
+        if (m.superMasterRun.runId) row.dataset.renderKey = `${state.activeSessionId}:message:linked-orders:${m.superMasterRun.runId}`;
+        row._renderSignature = computeMessagesRenderSignature(links);
+        appendRow(row);
         continue;
       }
       const rawContentTrimmed = typeof m.content === 'string' ? m.content.trim() : '';
@@ -12497,7 +12099,7 @@
       });
       appendRow(latest);
     }
-    const reused = reconcileTimelineActivities(els.messages, output);
+    const reused = reconcileDispatchActivities(els.messages, output);
     for (const entry of userTurnEntries) entry.el = reused.get(entry.el) || entry.el;
     state.isProgrammaticScroll = true;
     const jumpedToTarget = maybeScrollToPendingTurn();
@@ -12751,7 +12353,7 @@
       }
     }
     if (!targetEl) return false;
-    const activity = targetEl.closest('.sm-collab-card');
+    const activity = targetEl.closest('.dispatch-activity');
     if (activity) activity.open = true;
     state.autoScrollPinned = false;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -14254,10 +13856,12 @@
 
   function mergeSuperMasterRunMessage(previous, incoming) {
     const turnId = previous.turnId || incoming.turnId;
+    const run = preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun);
+    const relatedWorkOrders = run.relatedWorkOrders ?? incoming.superMasterRun.relatedWorkOrders ?? previous.superMasterRun?.relatedWorkOrders;
     const merged = {
       ...previous, ...incoming,
       ...(turnId ? { turnId } : {}),
-      superMasterRun: preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun),
+      superMasterRun: relatedWorkOrders && run.relatedWorkOrders !== relatedWorkOrders ? { ...run, relatedWorkOrders } : run,
     };
     if (incoming._provisionalCollab && previous.messageId && !previous._provisionalCollab) {
       merged.messageId = previous.messageId;
@@ -14265,7 +13869,6 @@
     }
     if ((previous.messageId && !previous._provisionalCollab) || (incoming.messageId && !incoming._provisionalCollab)) {
       delete merged._provisionalCollab;
-      delete merged._unplacedCollab;
     }
     return merged;
   }
@@ -15231,6 +14834,7 @@
       const raw = env.payload?.message;
       const native = raw && (raw._nativeHistory || (!raw.turnId && !raw.seq));
       const msg = cleanNativeUserMessage(raw, native);
+      if (isHiddenSuperMasterReceipt(msg)) return;
       if (msg && (msg.content || msg.superMasterRun || msg.attachments?.length
         || (msg.role === 'assistant' && (msg.turnId || msg.toolCallCount)))) {
         const previous = computeMessagesRenderSignature(state.messages);
@@ -15356,7 +14960,7 @@
 
     if (env.type === 'super_master.run') {
       const run = env.payload?.run;
-      if (run?.runId && targetSid === state.activeSessionId) {
+      if (run?.runId && targetSid === state.activeSessionId && getSuperMasterWorkOrderLinks(run).length) {
         const index = state.messages.findIndex((m) => m?.superMasterRun?.runId === run.runId);
         const existing = state.messages[index];
         const turnId = env.turnId;
@@ -15365,17 +14969,9 @@
           const update = mergeSuperMasterRunMessage(existing, receipt);
           if (computeMessagesRenderSignature([existing]) === computeMessagesRenderSignature([update])) return;
           state.messages[index] = update;
-          const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
-          const reparent = existing.turnId !== update.turnId || existing.superMasterRun.turnId !== update.superMasterRun.turnId;
-          if (row && !row._hasActivityDispatches && !reparent && !hasActiveSelectionInMessages()) {
-            row._captureCollabDisclosure();
-            const runs = row._collabRuns.map((batch) => batch.runId === run.runId ? update.superMasterRun : batch);
-            const candidate = buildSuperMasterRunCard(runs);
-            restoreMessageDetails(candidate, row.dataset.renderKey);
-            candidate._restoreCollabDisclosure(row.firstElementChild.open);
-            candidate._renderSignature = computeMessagesRenderSignature(runs);
-            patchSuperMasterRunCard(row, candidate);
-          } else {
+          if (existing.turnId !== update.turnId
+            || computeMessagesRenderSignature(getSuperMasterWorkOrderLinks(existing.superMasterRun))
+              !== computeMessagesRenderSignature(getSuperMasterWorkOrderLinks(update.superMasterRun))) {
             renderMessages();
           }
         } else {
@@ -15398,7 +14994,6 @@
           };
           const firstTime = getMessageTimestampMs(state.messages[0]);
           const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
-          if (paging.hasMore && firstTime && Date.parse(run.createdAt) < firstTime) message._unplacedCollab = true;
           if (paging.viewingOlder || beforeWindow) {
             paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], [message]);
             if (beforeWindow || paging.hasNewer) return;
@@ -16056,7 +15651,7 @@
       || (directHistory && message._nativeHistory && state.messages.some((row) =>
         row.role === message.role && confirmedNativeMessageIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
-    if (offscreen.length) paging.hasNewer = true;
+    if (offscreen.some((message) => !isHiddenSuperMasterReceipt(message))) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
     return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)), { directHistory });
   }
@@ -16075,8 +15670,7 @@
       const time = Date.parse(message._provisionalCollab);
       if ((!firstMessage && !lastMessage && !reachedStart) || !Number.isFinite(time)
           || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
-      // A page range can make a receipt visible without proving its adjacency.
-      pending.push({ ...message, _unplacedCollab: true });
+      pending.push(message);
       return false;
     });
     return pending.length ? mergePagedMessages(pending, incoming) : incoming;
@@ -16096,13 +15690,13 @@
       const top = els.messages.getBoundingClientRect().top;
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
-      const anchorEntry = anchor?.firstElementChild?.open && Array.from(anchor.firstElementChild.children).slice(2)
+      const anchorEntry = anchor?._dispatchGroup && anchor.firstElementChild.open
+        && Array.from(anchor.firstElementChild.lastElementChild.children)
         .find((entry) => {
           const bounds = entry.getBoundingClientRect();
           return bounds.top <= top && bounds.bottom > top;
         });
-      const activityKey = anchorEntry || anchor?.matches('.dispatch-notice-row')
-        ? activityEntryKey(anchorEntry || anchor) : null;
+      const dispatchKey = (anchorEntry || (anchor?.matches('.dispatch-notice-row') && anchor))?.dataset?.renderKey;
       const offset = (anchorEntry || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
@@ -16121,9 +15715,9 @@
       renderMessages();
       const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
         .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      const restoredEntry = activityKey && Array.from(els.messages.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
-        .find((entry) => activityEntryKey(entry) === activityKey);
-      const group = restoredEntry && restoredEntry.closest('.sm-collab-card');
+      const restoredEntry = dispatchKey && Array.from(els.messages.querySelectorAll('.dispatch-notice-row'))
+        .find((entry) => entry.dataset.renderKey === dispatchKey);
+      const group = restoredEntry && restoredEntry.closest('.dispatch-activity');
       const target = (group && !group.open ? group : restoredEntry) || (anchorEntry ? null : restored);
       els.messages.scrollTop = target
         ? els.messages.scrollTop + target.getBoundingClientRect().top - offset

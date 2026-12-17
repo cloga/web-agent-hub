@@ -149,7 +149,7 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
       const run = { runId: 'group-check', status: 'completed', checkedCount: 2, okCount: 2,
         results: [{ hostId: 'missing', status: 'ok', answer: '未查到：缺工具，无法核查。' },
           { hostId: 'found', status: 'ok', answer: '已核实。' }],
-        relatedWorkOrders: [{ roomId: 'fixture-group' }] };
+      };
       const reply = { role: 'assistant', messageId: 'group-reply', content: 'Between activity groups' };
       const last = { ...first, messageId: 'group-last', workOrderMeta: { ...first.workOrderMeta, workOrderId: 'group-last' } };
       const receipt = { role: 'system', messageId: 'smrun_group-check', superMasterRun: run };
@@ -157,32 +157,30 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
         state.messages = [first, receipt, second, third, reply, last];
         document.documentElement.dataset.theme = theme;
         renderMessages();
-        const group = document.querySelector('.sm-collab-card');
+        const group = document.querySelector('.dispatch-activity');
         const summary = group?.querySelector('summary');
-        check(group && !group.open && /协查 1 批.*派单 3 条/.test(summary.textContent), 'mixed group starts collapsed');
+        check(group && !group.open && summary.textContent.includes('派单 3 条'), 'dispatch group starts collapsed');
         check(group.parentElement.nextElementSibling?.dataset.messageId === 'group-reply'
           && !document.querySelector('[data-message-id="group-last"]').closest('details'), 'a reply stays between activities');
-        check(['需你介入', '阻塞', '失败', '未查全'].every((label) => summary.textContent.includes(label)),
+        check(['需你介入', '阻塞', '失败'].every((label) => summary.textContent.includes(label)),
           'collapsed header exposes every actionable state');
         check(group.clientHeight <= summary.offsetHeight + 1, 'collapsed contents occupy no timeline space');
         summary.click();
-        const rows = [...group.querySelectorAll('.dispatch-notice-row, .sm-collab-body')];
-        check(rows.map((row) => row.dataset.messageId || row.dataset.runId).join(',') ===
-          'group-first,group-check,group-second,group-third', 'expansion preserves timeline order');
-        const missing = group.querySelector('[data-host-id="missing"]');
-        check(missing.querySelector('.sm-pill.is-warn') && missing.textContent.includes('缺工具')
-          && !summary.textContent.includes('全部已回执'), 'negative receipt remains readable, not green');
-        check(group.querySelector('[data-host-id="found"] .sm-pill.is-ok'), 'positive receipt stays green');
+        const rows = [...group.querySelectorAll('.dispatch-notice-row')];
+        check(rows.map((row) => row.dataset.messageId).join(',') ===
+          'group-first,group-second,group-third', 'expansion preserves dispatch order without receipt rows');
+        check(!group.querySelector('.sm-collab-body') && !/协作记录|协查|已核实/.test(group.textContent),
+          'mixed historical batches expose no receipt content');
         for (const el of [group, summary, ...rows]) {
           const box = el.getBoundingClientRect();
           check(box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1, 'group fits ' + theme);
         }
-        rows[2].querySelector('[aria-label="引用该派单"]').click();
+        rows[1].querySelector('[aria-label="引用该派单"]').click();
         group.open = false;
         document.querySelector('.reply-quote-main').click();
-        check(group.open && rows[2].classList.contains('is-jump-highlight')
+        check(group.open && rows[1].classList.contains('is-jump-highlight')
           && state.pendingReplyTo.messageId === 'group-second', 'quote jump opens and highlights the correct dispatch');
-        const focus = group.querySelector('.sm-jump-btn');
+        const focus = group.querySelector('.dispatch-notice-btn');
         focus.focus();
         handleHubEvent({ type: 'room.work_order', sessionId, payload: { workOrder: {
           workOrderId: 'group-first', status: 'failed', verificationStatus: 'escalated', updatedAt: new Date().toISOString(),
@@ -193,10 +191,11 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
           ...run, completedAt: new Date().toISOString(), checkedCount: 3,
           results: [...run.results, { hostId: 'failure', status: 'forbidden' }],
         } } });
-        const currentFocus = group.querySelector('.sm-jump-btn');
-        check(group.open && document.activeElement === currentFocus && rows[2].isConnected
-          && rows[2].classList.contains('is-jump-highlight')
-          && summary.textContent.includes('核查异常'), 'late receipt preserves focus and dispatch while exposing the new error');
+        const key = group.dataset.collapseKey;
+        handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });
+        check(group.open && group.dataset.collapseKey === key && key && document.activeElement === focus && rows[1].isConnected
+          && rows[1].classList.contains('is-jump-highlight')
+          && !summary.textContent.includes('核查异常'), 'late receipt and replay preserve the dispatch disclosure, focus and highlight');
         state.roomWorkOrders.delete(sessionId);
         group.open = false;
         checks++;
@@ -216,5 +215,5 @@ export async function verifyDispatchOwnershipUi(evaluate, viewport) {
     return checks;
   })()`);
   assert.equal(count, 121, `${viewport}px: standalone and grouped dispatches, ownership, realtime and quote jumps`);
-  console.log(`[verify-dispatch-ownership-ui] ${viewport}px: standalone/mixed notices, exposed warnings, quote jumps, realtime focus and three-theme containment passed.`);
+  console.log(`[verify-dispatch-ownership-ui] ${viewport}px: standalone/grouped notices, exposed warnings, quote jumps, realtime focus and three-theme containment passed.`);
 }
