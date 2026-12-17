@@ -3,7 +3,7 @@ import { sanitizeRelayText } from './sanitize.mjs';
 
 const POLL_MS = 5 * 60_000;
 const POST_TURN_MS = 60_000;
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 25_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 
 function sdkFailureReason(error) {

@@ -86,10 +86,10 @@ test('auth invalidation clears a pending account and timeout tears down its dedi
   t.mock.timers.tick(5_000);
   await setImmediate();
   assert.equal(jobs[1].aborted, false, 'keep the probe alive beyond the previous deadline');
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(20_000);
   await setImmediate();
   assert.equal(jobs[1].aborted, true);
-  assert.deepEqual(warnings, ['[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 15000ms.']);
+  assert.deepEqual(warnings, ['[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 25000ms.']);
   assert.equal(collector.getSnapshot(), null);
   await collector.stop();
 });
@@ -119,7 +119,7 @@ test('slow quota succeeds and transient refresh failures keep the last snapshot 
   t.after(() => collector.stop());
   collector.start();
   await setImmediate();
-  t.mock.timers.tick(5_500);
+  t.mock.timers.tick(16_000);
   finish(rpcResult(90));
   await setImmediate();
   const last = collector.getSnapshot();
@@ -131,12 +131,12 @@ test('slow quota succeeds and transient refresh failures keep the last snapshot 
   assert.equal(collector.getSnapshot(), last);
   t.mock.timers.tick(300_000);
   await setImmediate();
-  t.mock.timers.tick(15_000);
+  t.mock.timers.tick(25_000);
   await setImmediate();
   assert.equal(collector.getSnapshot(), last);
   assert.deepEqual(warnings, [
     '[copilot-worker] Copilot account quota unavailable (account.getQuota): fetch failed, code ECONNRESET.',
-    '[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 15000ms.',
+    '[copilot-worker] Copilot account quota unavailable (account.getQuota): timed out after 25000ms.',
   ]);
   collector.invalidateAuth();
   assert.equal(collector.getSnapshot(), null);
