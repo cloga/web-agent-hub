@@ -13,13 +13,13 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
     const isEnglish = locale === 'en';
     const defaults = {
       brand: { en: 'Manifest', zh: '妄想成真', subtitle: '画饼输入，现实输出' },
-      roles: { chief: { en: 'Chief', zh: '幕僚长' }, lead: { en: 'Lead', zh: '项目经理' },
-        builder: { en: 'Builder', zh: '牛马' }, reviewer: { en: 'Reviewer', zh: '审校员' } },
+      roles: { chief: { en: 'Chief', zh: '赛博智囊' }, lead: { en: 'Lead', zh: '赛博灯神' },
+        builder: { en: 'Builder', zh: '赛博牛马' }, reviewer: { en: 'Reviewer', zh: '审校员' } },
     };
     const brandPatch = { en: 'Orbit & Co', zh: '轨道', subtitle: '' };
     const roles = { chief: { en: 'Pilot', zh: '领航员' }, lead: { en: 'Captain', zh: '队长' },
       builder: { en: 'Maker', zh: '创作者' }, reviewer: { en: 'Auditor', zh: '核查员' } };
-    let settings = defaults;
+    let settings;
     let account = 'owner';
     const writes = [];
     const updatedAt = new Date().toISOString();
@@ -35,7 +35,7 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
       const json = (body, status = 200) => route.fulfill({ json: body, status });
       if (pathname === '/api/auth/me') return account
         ? json({ authenticated: true, member: { memberId: account, role: account }, branding: settings })
-        : json({ authenticated: false, branding: { brand: settings.brand } });
+        : json({ authenticated: false, branding: { brand: settings?.brand ?? defaults.brand } });
       if (pathname === '/api/settings/branding') {
         assert.equal(request.method(), 'PATCH');
         const patch = request.postDataJSON();
@@ -66,11 +66,17 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
     const save = editor.locator('button[type=submit]');
     const status = editor.getByRole('status');
     const sidebarBrand = page.locator('#brand-title');
+    const previewRoles = editor.locator('.branding-preview li');
+    const defaultRolePreview = Object.values(defaults.roles).map(({ en, zh }) => `${en} · ${zh}`);
 
     await goto();
     await openSettings();
     assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
     assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
+    assert.deepEqual(await previewRoles.allTextContents(), defaultRolePreview);
+    for (const [role, { zh }] of Object.entries(defaults.roles)) {
+      assert.equal(await input(`roles.${role}.zh`).getAttribute('placeholder'), zh);
+    }
     await input('brand.en').fill('<b>Not markup</b>');
     assert.match(await editor.locator('.branding-preview strong').textContent(), /<b>Not markup<\/b>/);
     assert.equal(await editor.locator('.branding-preview b').count(), 0);
@@ -84,7 +90,7 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
       for (const [key, value] of Object.entries(labels)) await input(`roles.${role}.${key}`).fill(value);
     }
     assert.equal(await editor.locator('.branding-preview p').isVisible(), false);
-    assert.deepEqual(await editor.locator('.branding-preview li').allTextContents(),
+    assert.deepEqual(await previewRoles.allTextContents(),
       Object.values(roles).map(({ en, zh }) => `${en} · ${zh}`));
     assert.equal(await sidebarBrand.textContent(), defaults.brand[language], 'draft stays in the preview until saved');
     await save.click();
@@ -126,6 +132,7 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
     assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
     assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
     assert.equal(await input('brand.subtitle').inputValue(), defaults.brand.subtitle);
+    assert.deepEqual(await previewRoles.allTextContents(), defaultRolePreview);
   });
 }
 
