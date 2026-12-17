@@ -195,6 +195,14 @@ characters before trimming. Recover whitespace at that boundary only when the
 host template accounts for it; do not reparse modern, source-checked display
 text. Match native echoes in conversation order after reserving proven IDs.
 An already bound alias is not a newer message when viewing an older page.
+After an interruption without a reply, the terminal notice or the next
+identical Hub prompt closes the earlier echo's match window. Hub sequence takes
+precedence over a queued prompt's earlier enqueue timestamp during replay.
+Direct-chat completion receipts retain only steers bound to that host and
+parent turn. For older receipts, Copilot history's explicit steering marker and
+a matching prompt and completion window can recover the display association.
+DSH history has no equivalent interaction marker; it uses the saved turn IDs
+or the existing prompt identity checks without guessing a legacy steer.
 
 **2026-12-14 — Shared timeline interactions.** The [shared embed engine](docs/research/2026-12-12-shared-embed-engine.md)
 and [session queue](docs/research/2026-12-session-queue.md) contracts still apply:

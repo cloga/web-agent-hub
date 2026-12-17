@@ -1406,7 +1406,8 @@ async function handleAppendMessage(request, {
       error: 'Receipt is not a valid lifecycle event for the assigned work-order turn.', code: 'WORK_ORDER_RECEIPT_INVALID',
     } };
   } else {
-    message = persistedMessage || await store.appendMessage(sessionId, entry, { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
+    message = persistedMessage || await store.appendMessage(sessionId, isRoom || session.isSuperMaster ? entry
+      : await require('../lib/sessionQueue').bindDirectAssistantSteers(store, session, entry, steeredTurnIds), { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
   await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -2045,7 +2046,7 @@ async function handleAppendMessage(request, {
     }
   }
 
-  const savedSteers = leasedSuperMaster && Array.isArray(message.steeredTurnIds) ? message.steeredTurnIds : [];
+  const savedSteers = Array.isArray(message.steeredTurnIds) ? message.steeredTurnIds : [];
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
     body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
   ], hostAuth.hostId, { receipt: message, sourceMessage, claimReceipt: orphanRecovery || isWorkOrderExecution ? null : body });

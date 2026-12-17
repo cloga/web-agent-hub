@@ -292,6 +292,22 @@ function retireUndeliveredRegistration(session, entry) {
   return { queueActiveTurns, superMasterActiveTurns };
 }
 
+function isBoundQueueSteer(steer, hostId, parentTurnId) {
+  return steer?.hostId === hostId && steer.parentTurnIds?.includes(parentTurnId) === true;
+}
+
+async function bindDirectAssistantSteers(store, session, entry, claimedSteers) {
+  if (entry.role !== 'assistant' || !entry.turnId) return entry;
+  const bound = claimedSteers.filter((id) =>
+    isBoundQueueSteer(session.queueActiveTurns?.[id], entry.senderHostId, entry.turnId));
+  // A retry can arrive after settlement removed the active steering bindings.
+  const previous = entry.messageId && await store.getMessage(session.sessionId, sanitizeId(entry.messageId));
+  const saved = previous?.role === 'assistant' && previous.turnId === entry.turnId
+    && previous.senderHostId === entry.senderHostId && Array.isArray(previous.steeredTurnIds) ? previous.steeredTurnIds : [];
+  const accepted = [...new Set([...saved, ...bound])];
+  return accepted.length ? { ...entry, steeredTurnIds: accepted } : entry;
+}
+
 function belongsToSuperMasterSteer(session, hostId, turnId, parentTurnId) {
   const active = session.queueActiveTurns?.[turnId];
   const steer = session.superMasterActiveTurns?.[turnId];
@@ -1455,7 +1471,7 @@ function createQueueService({
         && (parent.runnerEpoch || 1) === runnerEpoch(latest);
       const completed = new Set(turnIds.filter((id) => id === parentTurnId || (interactive
         ? boundSuperMasterParent && belongsToSuperMasterSteer(latest, hostId, id, parentTurnId)
-        : (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId)))));
+        : isBoundQueueSteer(active[id], hostId, parentTurnId))));
       if (priorOrphans && parentIsActiveForHost && latest.kind !== 'room' && !interactive
         && isDeepStrictEqual(active[parentTurnId], priorOrphans.parent)) {
         for (const [orphanId, snapshot] of priorOrphans.turns) {
@@ -1825,6 +1841,7 @@ function createQueueService({
 }
 
 module.exports = {
+  bindDirectAssistantSteers,
   belongsToSuperMasterSteer,
   createQueueService,
   sanitizeQueuedReplyTo,
