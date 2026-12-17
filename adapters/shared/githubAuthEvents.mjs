@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { HOSTS_FILE, profileFileStat, readProfileFile, withOAuthProfileLock, writeProfileFile } from './githubOAuthProfile.mjs';
+import { isGitHubDeviceLoginConfigured } from './githubDeviceFlow.mjs';
 
 export const AUTH_EVENTS_FILE = 'auth-events.jsonl';
 const MAX_EVENTS = 100;
@@ -31,7 +32,7 @@ export const authReason = (value, fallback) => REASONS.has(value) ? value : fall
 function safeEvent(raw, profileId) {
   if (!raw || raw.profileId !== profileId || !identifier(profileId, ID) || !isIso(raw.ts) || !EVENT_NAMES.has(raw.event)) return;
   const { ts, event, hostId, machineGroupId, login, status, prevStatus, reason, httpStatus,
-    tokenTypePrefix, tokenFingerprint, tokenAgeSec, expiresAt, durationMs } = raw;
+    tokenTypePrefix, tokenFingerprint, tokenAgeSec, expiresAt, durationMs, oauthClientId } = raw;
   return { ts, event, profileId,
     ...(identifier(hostId, ID) ? { hostId } : {}),
     ...(typeof machineGroupId === 'string' && /^mg_[a-f0-9]{32}$/.test(machineGroupId) ? { machineGroupId } : {}),
@@ -44,6 +45,8 @@ function safeEvent(raw, profileId) {
     ...(typeof tokenFingerprint === 'string' && /^[a-f0-9]{8}$/.test(tokenFingerprint) ? { tokenFingerprint } : {}),
     ...(within(tokenAgeSec, 0, 0x7fffffff) ? { tokenAgeSec } : {}),
     ...(isIso(expiresAt) ? { expiresAt } : {}),
+    ...(event === 'login_succeeded' && isGitHubDeviceLoginConfigured(oauthClientId)
+      && !looksLikeGitHubSecret(oauthClientId) ? { oauthClientId: oauthClientId.trim() } : {}),
     ...(within(durationMs, 0, 0x7fffffff) ? { durationMs } : {}),
   };
 }
@@ -93,7 +96,10 @@ function diagnosticFields(events, probe) {
   const { reason, tokenTypePrefix, tokenFingerprint } = probe;
   const httpStatus = probe.httpStatus ?? (transition?.status === probe.status && transition?.reason === reason
     ? transition.httpStatus : undefined);
+  const login = tokenFingerprint && events.findLast((event) =>
+    event.event === 'login_succeeded' && event.tokenFingerprint === tokenFingerprint);
   return { recentEvents: events.slice(-10), consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses,
+    ...(probe.status === 'authenticated' && login?.oauthClientId ? { oauthClientId: login.oauthClientId } : {}),
     ...(lastFailureReason ? { lastFailureReason } : {}),
     ...(transition ? { lastTransitionAt: transition.ts } : {}),
     ...(REASONS.has(reason) ? { lastReason: reason } : {}),
@@ -145,6 +151,13 @@ export function createGitHubAuthEvents(profile, { disk, hostId, getMachineGroupI
     }
   };
   return {
+    snapshot(data) {
+      try { return diagnosticFields(read(), data); }
+      catch {
+        logger.warn('[web-agent-hub] GitHub auth diagnostics could not be read.');
+        return {};
+      }
+    },
     record(event, data = {}, locked) {
       return update((prev) => [{ ...data, event, prevStatus: prev?.status }], locked);
     },

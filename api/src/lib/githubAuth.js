@@ -1,7 +1,7 @@
 'use strict';
 
 const { isObject, uuid, display } = require('./azureAuth');
-const { opaqueMachineGroupId } = require('./hostCapacity');
+const { opaqueMachineGroupId, normalizeHostCapacity, isHostExecutionHealthy } = require('./hostCapacity');
 
 const PROFILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const PROFILE_STATUSES = new Set(['authenticated', 'auth_required', 'error']);
@@ -23,6 +23,8 @@ const REASONS = new Set([
   'access_denied', 'expired_token', 'github_refresh_unavailable',
 ]);
 const PREFIXES = new Set(['gho', 'ghu', 'ghp', 'ghs', 'ghr', 'github_pat', 'other']);
+const OAUTH_SLOT_LIMIT = 10;
+const OAUTH_SLOT_WARNING = 8;
 const FINGERPRINT = /^[a-f0-9]{8}$/;
 const diagnosticTime = (value) => typeof value === 'string' && value.length === 24 && timestamp(value) === value ? value : null;
 const within = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
@@ -40,6 +42,8 @@ function timestamp(value) {
 function login(value) {
   return safeIdentity(value, /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$/) && !/^github_pat/i.test(value) ? value : '';
 }
+const reportedClientId = (value) => isValidOauthClientId(value) ? value.trim() : '';
+
 function sanitizeEvent(raw, profileId) {
   if (!isObject(raw) || raw.profileId !== profileId || !EVENT_NAMES.has(raw.event)) return null;
   const ts = diagnosticTime(raw.ts);
@@ -47,6 +51,7 @@ function sanitizeEvent(raw, profileId) {
   const { event, hostId, status, prevStatus, reason, httpStatus, tokenAgeSec, durationMs } = raw;
   const identity = login(raw.login), machineGroupId = opaqueMachineGroupId(raw.machineGroupId);
   const expiresAt = diagnosticTime(raw.expiresAt);
+  const clientId = event === 'login_succeeded' && reportedClientId(raw.oauthClientId);
   return { ts, event, profileId,
     ...(safeIdentity(hostId, /^[a-zA-Z0-9._-]{1,64}$/) ? { hostId } : {}),
     ...(machineGroupId ? { machineGroupId } : {}),
@@ -58,6 +63,7 @@ function sanitizeEvent(raw, profileId) {
     ...tokenMarkers(raw),
     ...(within(tokenAgeSec, 0, 0x7fffffff) ? { tokenAgeSec } : {}),
     ...(expiresAt ? { expiresAt } : {}),
+    ...(clientId ? { oauthClientId: clientId } : {}),
     ...(within(durationMs, 0, 0x7fffffff) ? { durationMs } : {}),
   };
 }
@@ -85,7 +91,7 @@ function profileDiagnostics(item, includeEvents) {
     ...(recentEvents.length ? { recentEvents } : {}),
   };
 }
-function sanitizeGithubAuth(raw, { includeEvents = true } = {}) {
+function sanitizeGithubAuth(raw, { includeEvents = true, includeOAuth = true } = {}) {
   if (!isObject(raw)) return null;
   const profiles = [], seen = new Set();
   for (const item of (Array.isArray(raw.profiles) ? raw.profiles.slice(0, 64) : [])) {
@@ -96,6 +102,7 @@ function sanitizeGithubAuth(raw, { includeEvents = true } = {}) {
     const status = PROFILE_STATUSES.has(item.status) ? item.status : 'error';
     const tokenExpiresAt = validHost && timestamp(item.tokenExpiresAt);
     const lastRefreshedAt = validHost && timestamp(item.lastRefreshedAt);
+    const clientId = validHost && includeOAuth && reportedClientId(item.oauthClientId);
     profiles.push({
       profileId: item.profileId,
       status: status === 'authenticated' && (!identity || !validHost) ? 'error' : status,
@@ -103,6 +110,7 @@ function sanitizeGithubAuth(raw, { includeEvents = true } = {}) {
       ...(validHost && typeof item.refreshable === 'boolean' ? { refreshable: item.refreshable } : {}),
       ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
       ...(lastRefreshedAt ? { lastRefreshedAt } : {}),
+      ...(clientId ? { oauthClientId: clientId } : {}),
       ...(validHost ? profileDiagnostics(item, includeEvents) : {}),
     });
     if (profiles.length === 16) break;
@@ -110,15 +118,17 @@ function sanitizeGithubAuth(raw, { includeEvents = true } = {}) {
   const cliUpgradeRequired = raw.cliUpgradeRequired === true;
   const cliVersion = cliUpgradeRequired && typeof raw.cliVersion === 'string' && CLI_VERSION_RE.test(raw.cliVersion)
     ? raw.cliVersion : '';
+  const localClientId = includeOAuth && raw.deviceLoginConfigured === true && reportedClientId(raw.deviceLoginClientId);
   return { cliAvailable: raw.cliAvailable === true,
     ...(cliUpgradeRequired ? { cliUpgradeRequired: true, ...(cliVersion ? { cliVersion } : {}) } : {}),
     ...(raw.probeTimedOut === true ? { probeTimedOut: true } : {}),
     ...(typeof raw.deviceLoginConfigured === 'boolean' ? { deviceLoginConfigured: raw.deviceLoginConfigured } : {}),
     ...(typeof raw.supportsRemoteClientId === 'boolean' ? { supportsRemoteClientId: raw.supportsRemoteClientId } : {}),
+    ...(localClientId ? { deviceLoginClientId: localClientId } : {}),
     checkedAt: timestamp(raw.checkedAt), profiles };
 }
 function githubDirectorySummary(raw) {
-  const auth = sanitizeGithubAuth(raw, { includeEvents: false });
+  const auth = sanitizeGithubAuth(raw, { includeEvents: false, includeOAuth: false });
   if (!auth) return null;
   return { ...auth, profiles: auth.profiles.map(({ profileId, status, login, checkedAt,
     refreshable, tokenExpiresAt, lastRefreshedAt, lastReason, lastTransitionAt, consecutiveFailures }) => ({
@@ -154,8 +164,72 @@ function hubPremergeReadiness({ includeRepoNames = false, env = process.env } = 
 }
 function isValidOauthClientId(value) {
   if (typeof value !== 'string') return false;
-  const id = value.trim();
-  return /^[a-zA-Z0-9._-]{8,80}$/.test(id) && !/^(?:gh[pousr]_|github_pat_|[a-f0-9]{40}$)/i.test(id);
+  return safeIdentity(value.trim(), /^[a-zA-Z0-9._-]{8,80}$/);
+}
+function deviceClientId(auth, hubClientId) {
+  return (auth?.supportsRemoteClientId === true && hubClientId) || reportedClientId(auth?.deviceLoginClientId);
+}
+function canDeviceLogin(auth, hubClientId) {
+  return auth?.deviceLoginConfigured === true || Boolean(deviceClientId(auth, hubClientId));
+}
+function selectGithubRepresentative(hosts, hubClientId, action = 'login') {
+  const candidates = hosts.filter(({ view, hb }) => view.online && isHostExecutionHealthy(hb)
+    && !normalizeHostCapacity(hb).draining
+    && (action !== 'login' || canDeviceLogin(view.githubAuth, hubClientId)));
+  const healthyCli = ({ view }) => view.githubAuth?.cliAvailable === true
+    && !view.githubAuth.cliUpgradeRequired && !view.githubAuth.probeTimedOut;
+  const version = ({ hb }) => CLI_VERSION_RE.test(hb.version || '') ? hb.version : '0.0.0';
+  return candidates.sort((a, b) => Number(healthyCli(b)) - Number(healthyCli(a))
+    || Number(normalizeHostCapacity(a.hb).busy) - Number(normalizeHostCapacity(b.hb).busy)
+    || Number(b.view.adapterType === 'copilot-cli') - Number(a.view.adapterType === 'copilot-cli')
+    || version(b).localeCompare(version(a), 'en', { numeric: true })
+    || a.view.hostId.localeCompare(b.view.hostId))[0]?.view || null;
+}
+function githubMachineProfiles(hosts, refreshing) {
+  const ids = new Set([...hosts.flatMap((host) => host.githubAuth?.profiles.map((p) => p.profileId) || []), ...refreshing]);
+  const observed = hosts.some((host) => host.online) ? hosts.filter((host) => host.online) : hosts;
+  return [...ids].sort().map((profileId) => {
+    const evidence = observed.map((host) => host.githubAuth?.profiles.find((p) => p.profileId === profileId));
+    const authorized = evidence.filter((profile) => profile?.status === 'authenticated');
+    const mismatch = new Set(evidence.map((p) => p?.status || 'auth_required')).size > 1
+      || new Set(authorized.map((p) => p.login.toLowerCase())).size > 1
+      || new Set(authorized.map((p) => p.tokenFingerprint).filter(Boolean)).size > 1;
+    return { profileId, status: refreshing.has(profileId) ? 'refreshing'
+      : mismatch ? 'partial_mismatch' : authorized.length ? 'authorized' : 'auth_required' };
+  });
+}
+function githubOauthSlotSummary(hosts, hubClientId, now = Date.now()) {
+  const slots = new Map(), unknown = new Set();
+  const forClient = (id) => {
+    if (!slots.has(id)) slots.set(id, { units: new Set(), logins: new Map() });
+    return slots.get(id);
+  };
+  if (hubClientId) forClient(hubClientId);
+  // An online sibling supersedes an offline sibling's stale view of a shared profile.
+  const onlineGroups = new Set(hosts.filter((host) => host.online).map((host) => host.machineGroupId).filter(Boolean));
+  for (const host of hosts) {
+    const target = host.machineGroupId ? { machineGroupId: host.machineGroupId } : { hostId: host.hostId };
+    const key = JSON.stringify(target);
+    const localClientId = deviceClientId(host.githubAuth, hubClientId);
+    if (localClientId) forClient(localClientId);
+    for (const profile of host.githubAuth?.profiles || []) {
+      if (profile.status === 'authenticated' && (host.online || !onlineGroups.has(host.machineGroupId))) {
+        if (profile.oauthClientId) forClient(profile.oauthClientId).units.add(key);
+        else unknown.add(key);
+      }
+      for (const event of profile.recentEvents || []) {
+        if (event.event !== 'login_succeeded' || !event.oauthClientId || Date.parse(event.ts) > now) continue;
+        const logins = forClient(event.oauthClientId).logins;
+        if (!logins.has(key) || event.ts > logins.get(key).completedAt) logins.set(key, { ...target, completedAt: event.ts });
+      }
+    }
+  }
+  return { limit: OAUTH_SLOT_LIMIT, unknownMachineCount: unknown.size, clients: [...slots].map(([clientId, { units, logins }]) => {
+    // Two distinct sources suffice to find the newest login on a different physical machine.
+    const recentLogins = [...logins.values()].sort((a, b) => b.completedAt.localeCompare(a.completedAt)).slice(0, 2);
+    return { clientId, machineCount: units.size, atRisk: units.size >= OAUTH_SLOT_WARNING,
+      lastLoginCompletedAt: recentLogins[0]?.completedAt ?? null, recentLogins };
+  }) };
 }
 function sanitizeGithubConfig(raw) {
   const invalid = () => { throw Object.assign(new Error('Invalid GitHub configuration.'), { code: 'invalid_github_config' }); };
@@ -214,8 +288,9 @@ function resolveGithubBindingForRepo(raw, name, githubAuth) {
 function safeOperationStatus(raw, record) {
   if (!isObject(raw) || !OPERATION_STATUSES.has(raw.status)) return null;
   const safe = {
-    operationId: record.operationId, hostId: record.hostId, profileId: record.profileId,
+    operationId: record.operationId, hostId: record.requestedHostId || record.hostId, profileId: record.profileId,
     status: raw.status, expiresAt: record.expiresAt,
+    ...(record.machineGroupId ? { machineGroupId: record.machineGroupId, representativeHostId: record.hostId } : {}),
     ...(record.sessionId ? { sessionId: record.sessionId } : {}),
     ...(record.repo ? { repo: record.repo } : {}),
   };
@@ -241,6 +316,7 @@ function safeOperationStatus(raw, record) {
 module.exports = {
   isObject, uuid, display, isValidProfileId, isValidOauthClientId, timestamp, normalizeRepo,
   configuredPremergeRepos, premergeReadTokenForRepo, hubPremergeReadiness,
+  deviceClientId, canDeviceLogin, selectGithubRepresentative, githubMachineProfiles, githubOauthSlotSummary,
   safeLogin: login,
   sanitizeGithubAuth, githubDirectorySummary, sanitizeGithubConfig, sanitizeStoredGithubConfig, resolveGithubBindingForRepo,
   MAX_GITHUB_BINDINGS, personalGithubBindings, githubConfigForStorage,

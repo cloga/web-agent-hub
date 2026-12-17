@@ -212,10 +212,13 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
   };
   const observe = (active, probeError = active.status === 'error', token = metadata()) => {
     const sameLogin = !active.login || !token.login || active.login.toLowerCase() === token.login.toLowerCase();
-    return events?.probe({ ...(sameLogin ? token : {}), ...active, durationMs: Date.now() - started }, { probeError });
+    const data = { ...(sameLogin ? token : {}), ...active, durationMs: Date.now() - started };
+    return options.readOnly ? events?.snapshot(data) : events?.probe(data, { probeError });
   };
   const summarize = async (active, state = observed.state, probeError, token) => ({
     ...profileSummary(active, profileId, checkedAt), ...oauthProfileSummary(state), ...await observe(active, probeError, token),
+    ...(active.status === 'authenticated' && !observed.interrupted && state?.clientId && !looksLikeGitHubSecret(state.clientId)
+      ? { oauthClientId: state.clientId.trim() } : {}),
   });
   const signedOut = (reason) => summarize({ status: 'auth_required', login: observed.state?.login, reason });
   if (options.cliUpgradeRequired && observed.signedIn) return summarize({ status: 'error', reason: 'cli_upgrade_required' }, null);
@@ -273,7 +276,8 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
   };
   const now = Date.now();
   const expiry = Date.parse(observed.state?.accessTokenExpiresAt);
-  const writable = Boolean(observed.state && !isNativeGitHubProfile(profile, options));
+  const managed = Boolean(observed.state && !isNativeGitHubProfile(profile, options));
+  const writable = managed && !options.readOnly;
   if (writable && canRefreshOAuthProfile(observed.state, now) && (observed.interrupted || expiry <= now + OAUTH_REFRESH_WINDOW_MS)) {
     const failure = await attemptRefresh();
     if (failure) return failure;
@@ -283,7 +287,7 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
       && Date.parse(observed.state.accessTokenExpiresAt) <= now ? 'github_refresh_expired' : '';
   if (rejected) return summarize({ status: 'auth_required', login: observed.state?.login,
     reason: 'github_refresh_rejected', httpStatus: rejected.httpStatus });
-  if (!observed.signedIn || (writable && unavailable())) return signedOut(unavailable() || 'github_auth_required');
+  if (!observed.signedIn || (managed && unavailable())) return signedOut(unavailable() || 'github_auth_required');
   let { active, token } = await checkedStatus();
   if (!attempted && writable && active.reason === 'github_unauthorized' && canRefreshOAuthProfile(observed.state)
     && (!active.login || active.login.toLowerCase() === observed.state.login.toLowerCase())) {
@@ -497,9 +501,10 @@ export async function probeGitHubAuth(options = {}) {
         const reason = error.code === 'GITHUB_CLI_UNAVAILABLE' ? 'cli_unavailable'
           : error.code === 'GITHUB_CLI_UPGRADE_REQUIRED' ? 'cli_upgrade_required'
             : timedOut ? 'github_etimedout' : authReason(error.code, 'github_api_failed');
-        const diagnostics = events && await events.probe({ ...tokenMetadata(fsImpl, profile, null, options), status: 'error',
+        const evidence = { ...tokenMetadata(fsImpl, profile, null, options), status: 'error',
           reason, httpStatus: Number.isInteger(error.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599
-            ? error.httpStatus : undefined, durationMs: Date.now() - started }, { probeError: true });
+            ? error.httpStatus : undefined, durationMs: Date.now() - started };
+        const diagnostics = options.readOnly ? events?.snapshot(evidence) : await events?.probe(evidence, { probeError: true });
         probeTimedOut ||= timedOut;
         profiles.push({ profileId, status: 'error', host: 'github.com', checkedAt,
           ...(timedOut ? { probeTimedOut: true } : {}), ...diagnostics });
@@ -699,6 +704,10 @@ export function createGitHubAuthController(options = {}) {
   });
   profileWatch.sync();
   const report = async (operation, status, extra = {}) => {
+    // The Hub can release its slot as soon as it receives a terminal status. Local work is already done.
+    if (status !== 'pending' && status !== 'awaiting_device_login' && !unsafeDirs.has(operation.configDir)) {
+      active.delete(operation.operationId);
+    }
     try { await options.emit?.({ operationId: operation.operationId, status, ...extra }); }
     catch (error) {
       const detail = Number.isInteger(error?.httpStatus) ? `, HTTP ${error.httpStatus}` : '';
@@ -796,7 +805,7 @@ export function createGitHubAuthController(options = {}) {
           signal.throwIfAborted();
           writeOAuthProfile(disk, profile.configDir, credentials);
           await events?.record('login_succeeded', { ...tokenMetadata(disk, profile, readOAuthProfile(disk, profile.configDir, safeLogin).state, options),
-            status: 'authenticated', httpStatus: credentials.httpStatus, durationMs: Date.now() - loginStarted }, true);
+            status: 'authenticated', oauthClientId: clientId, httpStatus: credentials.httpStatus, durationMs: Date.now() - loginStarted }, true);
           loginStarted = undefined;
         });
       } else if (action === 'logout') {
@@ -900,6 +909,19 @@ export function createGitHubAuthController(options = {}) {
       if (disposed || active.size) return Promise.resolve(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] });
       return probe(settings);
     },
+    async probeSibling({ profileId, expiresAt }) {
+      if (disposed || !validateGitHubProfileId(profileId) || profileId === 'default'
+        || !(Date.parse(expiresAt) > Date.now()) || active.size) return;
+      const previous = cache.value, scopedCache = {};
+      const snapshot = await probeGitHubAuth({ ...options, profileIds: [profileId], explicitOnly: true, readOnly: true,
+        force: true, cache: scopedCache, launch, signal: lifetime.signal });
+      if (disposed || active.size || cache.pending || cache.value !== previous
+        || scopedCache.fileSignature !== profileFilesSignature([profileId], options)) return;
+      const profiles = [...(previous?.profiles || []).filter((item) => item.profileId !== profileId), ...snapshot.profiles];
+      cache.value = observedSnapshot = { ...previous, ...snapshot, cliAvailable: previous?.cliAvailable || snapshot.cliAvailable, profiles };
+      cache.at ||= Date.now();
+      options.onProfileChanged?.();
+    },
     getCached() {
       let filesChanged = false;
       if (cache.at && cache.fileSignature !== undefined) {
@@ -917,7 +939,8 @@ export function createGitHubAuthController(options = {}) {
           void refreshSnapshot(filesChanged ? { force: true, watchUpdate: true } : {});
         }).unref();
       }
-      return { ...(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] }), deviceLoginConfigured, supportsRemoteClientId: true };
+      return { ...(cache.value || { cliAvailable: false, checkedAt: '', profiles: [] }), deviceLoginConfigured, supportsRemoteClientId: true,
+        ...(deviceLoginConfigured && !looksLikeGitHubSecret(localClientId) ? { deviceLoginClientId: localClientId.trim() } : {}) };
     },
     dispose() {
       disposed = true;

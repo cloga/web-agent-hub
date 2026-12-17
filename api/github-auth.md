@@ -63,6 +63,31 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never
   a browser-supplied ID. Without a dispatched ID the host may use its own local setting. Actions add
   `action: refresh|logout`. Operations expire after ten minutes; late/replayed terminal updates fail.
+- `GET /api/github-auth/config` keeps `hosts` and adds `machineGroups` with member agents,
+  `representativeHostId`, `loginHostId`, and per-profile `authorized`, `refreshing`, `auth_required`,
+  or `partial_mismatch` status. `POST /api/github-auth/machines/{machineGroupId}/login` and
+  `/action` share the existing per-host endpoints' payload, except session hints must use a
+  host route. Machine-scoped requests (including calls through a member host) choose one
+  eligible online representative, favoring healthy/idle agents, then Copilot and newer versions.
+  The existing Azure Table transaction claims both the machine/profile and representative's
+  host/profile slots. Concurrent operations return `409 profile_busy`; only the owning member
+  can see the existing operation ID. Group cancellation remains terminal to the caller but
+  does not release the slot until the host acknowledges completion or the original deadline.
+  Legacy callers still poll by operation ID and can cancel through their original host route;
+  sessions remain bound to the requesting host. No machine ID means the original per-host path.
+- After a representative completes, the Hub sends `github.auth_probe` to online siblings. Both
+  adapters handle this as an authenticated, read-only named-profile probe (no OAuth exchange,
+  logout, or device flow). Older adapters ignore the event and converge on their existing
+  profile watcher/heartbeat. Sibling probes report independently; the Hub does not copy the
+  representative's inventory onto siblings.
+- `oauthSlotSummary` estimates distinct authorized machines per public OAuth Client ID, counts
+  unattributed machines separately, and warns from eight. Attributed, retained `login_succeeded`
+  events supply `lastLoginCompletedAt` and the two most recent distinct source machines.
+  The UI cautions before or during cross-machine login when the other login is more than
+  60 seconds and at most 24 hours old. This is advisory: [GitHub's actual limit and eviction order](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)
+  are per user/app/scope, and the Hub cannot see GitHub's token inventory or prove token use.
+  Public Client IDs are allowlisted; no raw credential, device secret, or full token digest is
+  collected. Unknown legacy/local credentials are not attributed to the currently configured app.
 - Only owner polling exposes `code_ready` with `https://github.com/login/device` and `ABCD-1234`
   shaped codes. Login success requires matching authenticated profile metadata and a valid login.
 - Host status requests require `{sessionId,profileId,repo,status}` (`authenticated|auth_required|error`).

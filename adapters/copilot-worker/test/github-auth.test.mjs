@@ -143,7 +143,7 @@ test('OAuth exchange rotates credentials, only falls back when omitted, and neve
   }, controller.signal), (error) => error.code === 'cancelled' && !error.message.includes(refreshToken));
 });
 
-test('a remote-only client ID is persisted, used proactively before gh, and omitted from outbound heartbeat', async (t) => {
+test('a remote-only client ID enables proactive refresh and public-only heartbeat attribution', async (t) => {
   const fx = await oauthFixture(t, { expiresIn: 1800 });
   assert.equal(fx.readState().clientId, 'fixture_app');
   assert.equal(fx.readState().refreshToken, refreshToken);
@@ -183,7 +183,9 @@ test('a remote-only client ID is persisted, used proactively before gh, and omit
   assert.equal(profile.lastRefreshedAt, state.refreshedAt);
   await bridge.sendHeartbeat();
   assert.deepEqual(payloads.at(-1).githubAuth.profiles, [profile]);
-  assert.doesNotMatch(JSON.stringify({ payloads, logs }), /fixture_app|TEST_.*_MATERIAL/);
+  assert.equal(profile.oauthClientId, 'fixture_app');
+  assert.equal(profile.recentEvents.find(({ event }) => event === 'login_succeeded').oauthClientId, 'fixture_app');
+  assert.doesNotMatch(JSON.stringify({ payloads, logs }), /TEST_.*_MATERIAL/);
 });
 
 test('explicit refresh and non-force login reuse OAuth after gh 401 or refresh_expired instead of prompting', async (t) => {
@@ -209,9 +211,39 @@ test('explicit refresh and non-force login reuse OAuth after gh 401 or refresh_e
       assert.equal(reports.at(-1).status, 'succeeded');
       assert.equal(reports.at(-1).profile.status, 'authenticated');
       assert.equal(reports.at(-1).profile.lastRefreshedAt, fx.readState().refreshedAt);
-      assert.doesNotMatch(JSON.stringify(reports), /fixture_app|TEST_.*_MATERIAL/);
+      assert.equal(reports.at(-1).profile.oauthClientId, 'fixture_app');
+      assert.doesNotMatch(JSON.stringify(reports), /TEST_.*_MATERIAL/);
     } finally { controller.dispose(); }
   }
+});
+
+test('a sibling probe needs a targeted server frame and never rotates the shared token', async (t) => {
+  const fx = await oauthFixture(t, { expiresIn: 1800 });
+  const calls = [], payloads = [];
+  const bridge = new WebAgentHubBridge({
+    hostId: 'sibling', hubUrl: 'https://hub.example', hostToken: 'test-token', adapterType: 'copilot-cli',
+    githubAuthOptions: { homeDir: fx.homeDir, env: {},
+      execute: async (args) => { calls.push(args); return summary(); },
+      refreshFetch: async () => assert.fail('sibling probe cannot rotate credentials') },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  t.after(() => bridge.stop());
+  const request = { type: 'github.auth_probe', hostId: 'sibling', payload: {
+    hostId: 'sibling', profileId: fx.profileId, expiresAt: new Date(Date.now() + 30000).toISOString(),
+  } };
+  await bridge.handleEnvelope(request, { fromHub: true });
+  await bridge.handleEnvelope({ ...request, hostId: 'not-sibling' }, { fromHub: true, serverFrame: true });
+  assert.equal(calls.length, 0);
+  const before = [fx.readState(), fx.readToken()];
+  await bridge.handleEnvelope(request, { fromHub: true, serverFrame: true });
+  await bridge.sendHeartbeat();
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('--no-refresh'));
+  assert.deepEqual([fx.readState(), fx.readToken()], before);
+  assert.equal(payloads.at(-1).githubAuth.profiles[0].oauthClientId, 'fixture_app');
 });
 
 test('refresh preserves both files on transient failure, invalidates a rejected token once, and logout clears both files', async (t) => {
