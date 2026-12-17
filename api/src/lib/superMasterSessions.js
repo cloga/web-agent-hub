@@ -765,6 +765,26 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
   });
 }
 
+async function recordNativeBackgroundWakeDelivery(store, session, trigger, turnId, payload, prompt, claimSuffix) {
+  const packetId = nativeWakeOutboxId(turnId, runnerEpoch(session));
+  const outboxId = claimSuffix ? `${packetId}_${claimSuffix}` : packetId;
+  await store.putQueueOutbox(session.sessionId, outboxId, {
+    createdAt: new Date().toISOString(),
+    nativeWake: {
+      sessionId: session.sessionId, hostId: session.hostId, turnId, runnerEpoch: runnerEpoch(session),
+      sourceMessageId: trigger.messageId, prompt, model: payload.model, autoWakeModelRouting: payload.autoWakeModelRouting,
+    },
+  });
+  if (!await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
+    registerQueueActive: true, nativeWakeOutboxId: outboxId,
+  })) {
+    // On a definite veto remove only this claim's immutable packet, not a later attempt's.
+    if (claimSuffix) await store.deleteQueueOutbox(session.sessionId, outboxId);
+    throw new Error('Super Master lost its runner lease before activation.');
+  }
+  return outboxId;
+}
+
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
   const registerQueueActive = Boolean(reasoningOrOpts && typeof reasoningOrOpts === 'object' && reasoningOrOpts.registerQueueActive === true);
   const steerParentTurnId = reasoningOrOpts?.superMasterSteerParentTurnId;
@@ -824,5 +844,5 @@ module.exports = {
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
   checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
-  runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery, recordNativeBackgroundWakeDelivery,
 };

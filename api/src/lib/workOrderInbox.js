@@ -5,7 +5,7 @@ const { normalizeRepo } = require('./githubAuth');
 
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
   isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
 const { ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 
 const TERMINAL_STATUSES = new Set([
@@ -84,6 +84,7 @@ function classifyWorkOrder(order) {
   if (hasHumanBoundary(order)) return 'needs_decision';
   if (order.humanResolvedAt || isStopped(order) || order.verificationStatus === 'verified'
     || isCurrentMergedDelivery(order)) return 'completed_digest';
+  if (hasExhaustedLeadTriage(order)) return 'needs_decision';
   if (['escalated', LEAD_TRIAGE_INCOMPLETE].includes(order.status)
     || [order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) {
     return 'in_flight';

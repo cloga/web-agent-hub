@@ -2734,6 +2734,25 @@ test('heartbeat controlPlane: forwards only compact telemetry and preserves opti
   assert.deepEqual(payloads.at(-1).controlPlane, {}, 'unknown readiness clears previously persisted toolchains');
 });
 
+test('shared heartbeat includes work-order slots that are still settling on both adapters', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let payload;
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token', adapterType,
+      fetchImpl: async (_url, opts) => { payload = JSON.parse(opts.body); return { ok: true }; },
+    });
+    t.after(() => bridge.stop());
+    bridge._occupiedTurnSlots = 1;
+    bridge.activeSessionTurns.set('s_order', { sessionId: 's_order', turnId: 't_order' });
+    bridge.sessionQueues.set('s_wait', [{ sessionId: 's_wait', turnId: 't_wait' }]);
+    await bridge.sendHeartbeat();
+    assert.equal(payload.busy, true);
+    assert.equal(payload.activeTurnsCount, 1);
+    assert.ok(payload.activeSessionIds.includes('s_order'));
+    assert.deepEqual(payload.activeTurnIds.sort(), ['t_order', 't_wait']);
+  }
+});
+
 test('shared heartbeats separate SSH Git push and GitHub PR readiness on both adapters', async () => {
   const payloads = [];
   for (const adapterType of ['dsh', 'copilot-cli']) {

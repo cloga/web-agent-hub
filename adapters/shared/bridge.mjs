@@ -173,7 +173,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.117',
+    version = '0.2.118',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1702,6 +1702,11 @@ export class WebAgentHubBridge {
         return;
       }
       return this.copilotAuth.startDeviceCodeLogin(request);
+    }
+
+    if (env.type === 'github.auth_probe') {
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId || env.payload?.hostId !== this.hostId) return;
+      return this.githubAuth.probeSibling(env.payload);
     }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {

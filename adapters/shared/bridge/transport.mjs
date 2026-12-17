@@ -190,15 +190,18 @@ export const transportMethods = {
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
       const busy = activeTurnsCount > 0 || drainingSessionIds.length > 0;
       const diag = this.getActiveTurnDiagnostics();
+      const occupiedTurns = [...this.activeSessionTurns.values()];
       const activeSessionIds = [...new Set([
         ...(Array.isArray(diag.sessionIds) ? diag.sessionIds : []),
+        ...occupiedTurns.map((turn) => turn.sessionId),
         ...drainingSessionIds,
-      ].filter(Boolean))];
+      ].filter(Boolean))].slice(0, 200);
       const activeTurnIds = [...new Set([
+        ...occupiedTurns.map((turn) => turn.turnId),
         ...this._preparingTurns.keys(),
         ...this.activeTurns.keys(),
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
-      ].filter(Boolean))];
+      ].filter(Boolean))].slice(0, 200);
       const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
       const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
       const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
@@ -245,7 +248,10 @@ export const transportMethods = {
         ...this.hostTelemetry.snapshot(),
         activeSessionIds,
         drainingSessionIds,
+        ...(this.draining ? { draining: true } : {}),
         activeTurnIds,
+        turnInventoryComplete: !this.draining && drainingSessionIds.length === 0
+          && activeTurnIds.length < 200 && activeSessionIds.length < 200,
         turnActivity: diag.turns.map(({ turnId, lastActivityAt, awaitingApprovalCount }) => ({
           turnId, lastActivityAt, ...(awaitingApprovalCount > 0 ? { awaitingHuman: true } : {}),
         })),

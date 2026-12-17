@@ -219,6 +219,9 @@ body:not(.embed-mode) .embed-only {
 .github-auth-actions > *,
 .github-auth-card .github-auth-actions .btn-primary,
 .github-auth-card .github-auth-actions .btn-secondary { min-width: 0; max-width: 100%; min-height: 36px; box-sizing: border-box; }
+.github-oauth-slots, .github-machine-members, .github-machine-member-profile { min-width: 0; overflow-wrap: anywhere; }
+.github-machine-member-profile { flex: 1 1 100%; }
+.github-oauth-warning { border-inline-start: 2px solid currentColor; padding-inline-start: 8px; }
 .github-auth-timeline {
   flex: 1 1 100%;
   min-width: 0;

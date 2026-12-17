@@ -14,10 +14,9 @@ const {
   hasLeadTriageHandbackIntent,
   canAccessLeadTriage,
 } = require('./leadTriage');
-const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
+const { withSuperMasterLease, recordSuperMasterDelivery, recordNativeBackgroundWakeDelivery } = require('./superMasterSessions');
 const { isInteractiveSuperMasterSession, superMasterRunnerPayload, runnerEpoch, hasUserRecovery,
-  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint, isSuperMasterHostCapable,
-  nativeWakeOutboxId: wakePacketId } = require('./superMaster');
+  shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint, isSuperMasterHostCapable } = require('./superMaster');
 
 const FOLLOWUP_STATUSES = Object.freeze({
   REGISTERED: 'registered',
@@ -915,30 +914,14 @@ async function reserveUnactivatedFollowup(store, session, member, nodeMap, recor
 }
 
 async function recordFollowupWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq) {
-  let nativeWakeOutboxId = '';
   if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger) && isInteractiveSuperMasterSession(session)) {
-    // The host ACKs pending commands before running them. Retain the server-built packet separately
-    // from the transcript and public queue until this attempt settles.
-    // A delayed withdrawal owns only its immutable packet, even on a same-turn, same-epoch retry.
-    const packetId = wakePacketId(turnId, runnerEpoch(session));
-    nativeWakeOutboxId = wakeLeaseSeq ? `${packetId}_${wakeLeaseSeq.toString(36)}` : packetId;
-    await store.putQueueOutbox(session.sessionId, nativeWakeOutboxId, {
-      createdAt: new Date().toISOString(),
-      nativeWake: {
-        sessionId: session.sessionId, hostId: session.hostId, turnId, runnerEpoch: runnerEpoch(session),
-        sourceMessageId: trigger.messageId, prompt, model: payload.model, autoWakeModelRouting: payload.autoWakeModelRouting,
-      },
-    });
+    return recordNativeBackgroundWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq?.toString(36));
   }
   const registered = await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
-    registerQueueActive: true, nativeWakeOutboxId,
+    registerQueueActive: true,
   });
-  if (!registered) {
-    // A definite veto owns only this claim's packet. An uncertain storage failure must retain the evidence.
-    if (wakeLeaseSeq && nativeWakeOutboxId) await store.deleteQueueOutbox(session.sessionId, nativeWakeOutboxId);
-    throw new Error('Super Master lost its runner lease before activation.');
-  }
-  return nativeWakeOutboxId;
+  if (!registered) throw new Error('Super Master lost its runner lease before activation.');
+  return '';
 }
 
 // Only the pre-transport veto may unwind a wake. The runner lease also fences pending-turn polling.

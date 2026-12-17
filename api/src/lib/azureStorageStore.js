@@ -11,6 +11,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const messageIndex = require('./messageTableIndex');
@@ -421,6 +422,7 @@ class AzureStorageStore {
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
+        turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
@@ -1775,9 +1777,10 @@ class AzureStorageStore {
     return record;
   }
 
-  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  createGithubOperation(...args) { return githubOperations.createGithubOperation(this, ...args); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
-  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
+  getActiveGithubOperation(...args) { return githubOperations.getActiveGithubOperation(this, ...args); }
+  listGithubMachineOperations(ids) { return githubOperations.listGithubMachineOperations(this, ids); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   getGithubStatusRevision(...args) { return githubOperations.getGithubStatusRevision(this, ...args); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }

@@ -9,7 +9,7 @@ const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const REVIEW_VERDICTS = new Set(['verified', 'rejected', 'escalated', 'needs_lead_triage', 'lead_triage_incomplete', 'stopped']);
 const FAILED_CHECKS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{7,40}$/i.test(value) ? value.toLowerCase() : '';
-const LEDGER_EVIDENCE_VERSION = 3;
+const LEDGER_EVIDENCE_VERSION = 4;
 
 function redactLedgerText(value) {
   if (typeof value !== 'string') return '';

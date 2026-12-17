@@ -169,7 +169,7 @@ function createWorkOrderLineage(orders) {
         }
       }
     }
-    return { candidates, truncated: false };
+    return { candidates, predecessors: predecessors.slice(1), truncated: false };
   }
 
   function waitsOn(order, root, parent) {

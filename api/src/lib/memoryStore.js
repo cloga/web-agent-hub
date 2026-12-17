@@ -12,6 +12,7 @@ const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
@@ -203,6 +204,7 @@ class MemoryStore {
       ...normalizeHostCapacity(host),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
+      turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
@@ -875,9 +877,10 @@ class MemoryStore {
     return changes === null ? sanitizeGithubConfig(current) : this.saveGithubConfig(mid, { ...current, ...changes });
   }
 
-  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  createGithubOperation(...args) { return githubOperations.createGithubOperation(this, ...args); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
-  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
+  getActiveGithubOperation(...args) { return githubOperations.getActiveGithubOperation(this, ...args); }
+  listGithubMachineOperations(ids) { return githubOperations.listGithubMachineOperations(this, ids); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   getGithubStatusRevision(...args) { return githubOperations.getGithubStatusRevision(this, ...args); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }

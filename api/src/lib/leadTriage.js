@@ -9,6 +9,7 @@ const { redact } = require('./anomalyInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
+const { ORPHAN_RUNNING_REASON } = require('./turnLiveness');
 
 const LEAD_TRIAGE = 'needs_lead_triage';
 const LEAD_TRIAGE_ROLE = 'super_master_lead_triage';
@@ -57,7 +58,7 @@ function isSingleHostInfraFailure(order) {
   const records = append ? [append] : [order, ...Object.values(order.nodes || {})];
   return records.some((record) => {
     if (!['failed', 'error', 'offline', 'blocked', 'timed_out'].includes(record?.status)) return false;
-    if (record.status === 'offline') return true;
+    if (record.status === 'offline' || record.failureReason === ORPHAN_RUNNING_REASON) return true;
     return [record.failureReason, record.interruptionKind, record.error].some((value) => HOST_INFRA_FAILURE_RE.test(value || ''))
       || /^(?:\[WORK_ORDER_BLOCKED\]\s*)?(?:\[INFRA_PREFLIGHT_FAILED\]|Authorization error\b|github_unauthorized\b)/i.test(record.resultPreview || '');
   });
@@ -297,6 +298,13 @@ const handbackAttempt = (order) => triageWakeOrdinal(order) || 1;
 const hasHandbackBoundary = (order) => Boolean(order.stoppedAt || order.supersededBy || order.humanResolvedAt
   || order.archivedAt || order.cancelledAt || order.revokedAt || ['cancelled', 'archived', 'superseded'].includes(order.status)
   || order.pendingHumanApproval || order.pendingApproval || order.escalationTier === 'needs_human_decision' || order.status === 'stopped');
+
+function hasExhaustedLeadTriage(order) {
+  const max = order?.maxTriageAttempts;
+  return order?.verificationStatus === LEAD_TRIAGE_INCOMPLETE
+    && Number.isSafeInteger(order.triageAttempts)
+    && order.triageAttempts >= (Number.isSafeInteger(max) && max > 0 ? max : 2);
+}
 
 function isActiveLeadTriageRun(session, order, nowMs = Date.now()) {
   // The child stores its triage run ID in the existing isolated-session binding field.
@@ -806,7 +814,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
 }
 
 module.exports = {
-  LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS,
+  LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_CONTINUATION, TRIAGE_DEADLINE_MS, hasExhaustedLeadTriage,
   MAX_HOST_RESTART_RECOVERIES, MAX_HANDBACK_RETRIES, HANDBACK_RETRY_BASE_MS, HANDBACK_RETRY_MAX_BACKOFF_MS,
   HOST_INFRA_RECOVERY, hostRecoveryLimit, isSingleHostInfraFailure,
   isHostRestartInterruption, triageWakeOrdinal, handbackAttempt, isActiveLeadTriageRun,
