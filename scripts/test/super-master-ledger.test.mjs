@@ -107,6 +107,7 @@ function fixture() {
   };
   const context = vm.createContext({
     embedMode: false,
+    window: {},
     document: { activeElement: null },
     state: {
       member: {}, activeSessionId: 'other', roomWorkOrders: new Map(), expandedMessageDetails: new Map(),
@@ -130,7 +131,7 @@ function fixture() {
   load(context, 'computeMessagesRenderSignature', 'captureMessageDetails', 'restoreMessageDetails',
     'mergeWorkOrderSnapshot', 'findCachedWorkOrderById', 'upsertSuperMasterWorkOrder', 'refreshSuperMasterWorkOrderViews',
     'getRoomWorkOrders', 'upsertRoomWorkOrder', 'renderSuperMasterLedgerError',
-    'loadSuperMasterPanelState', 'reloadSuperMasterPanelState', 'syncSuperMasterAndSessionState', 'handleHubEvent',
+    'readWorkOrderLedger', 'loadSuperMasterPanelState', 'reloadSuperMasterPanelState', 'syncSuperMasterAndSessionState', 'handleHubEvent',
     'resolveLiveWorkOrderVerificationState', 'loadRoomWorkOrders',
     'getSuperMasterWorkOrderLinks', 'isSuperMasterReceiptMessage', 'isHiddenSuperMasterReceipt');
   return { context, calls, error };
@@ -264,7 +265,8 @@ test('realtime ledger refresh coalesces events and waits for an older in-flight 
   let release;
   c.smPanelState.loading = true;
   c.smPanelState.loadPromise = new Promise((resolve) => { release = resolve; });
-  let requests = 0;
+  let requests = 0, projectRefreshes = 0;
+  c.window.HubProjects = { refreshLedger: async () => { projectRefreshes++; } };
   c.loadSuperMasterPanelState = async () => { requests++; };
   c.scheduleSuperMasterLedgerRefresh();
   c.scheduleSuperMasterLedgerRefresh();
@@ -274,6 +276,7 @@ test('realtime ledger refresh coalesces events and waits for an older in-flight 
   release();
   await pending;
   assert.equal(requests, 1);
+  assert.equal(projectRefreshes, 1, 'Project ledger refreshes once in the same realtime batch');
   c.embedMode = true;
   c.scheduleSuperMasterLedgerRefresh();
   assert.equal(timers.length, 1, 'Shared embeds must not fetch the human ledger');

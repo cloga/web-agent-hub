@@ -72,12 +72,18 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
         });
         await page.locator('#sm-memory-list article').waitFor();
         assert.equal(await page.locator('#sm-memory-list article').count(), 1);
+        const cancel = page.locator('#sm-memory-cancel');
+        assert.equal(await cancel.isVisible(), false);
+        await page.locator('#sm-memory-list').getByRole('button', { name: '编辑', exact: true }).click();
+        await cancel.waitFor();
+        assert.equal(await page.locator('#sm-memory-title').inputValue(), title);
         const metrics = await page.evaluate(() => {
           const section = document.getElementById('sm-memory-section');
           const bounds = section.getBoundingClientRect();
           return {
             overflow: section.scrollWidth > section.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth,
             controlsOutside: [...section.querySelectorAll('input,select,textarea,button')].filter((element) => {
+              if (!element.getClientRects().length) return false;
               const rect = element.getBoundingClientRect();
               return rect.left < bounds.left - 1 || rect.right > bounds.right + 1;
             }).length,
@@ -87,6 +93,10 @@ test('Super Master memory UI CRUD, failures and layout at 360/390/1280 in all th
         assert.equal(metrics.overflow, false, `${theme}/${width}: horizontal overflow`);
         assert.equal(metrics.controlsOutside, 0, `${theme}/${width}: control escapes section`);
         if (width < 768) assert.equal(metrics.textareaFont, '16px');
+        await page.locator('#sm-memory-title').fill('已编辑的长期决策');
+        await page.locator('#sm-memory-add').click();
+        await page.locator('#sm-memory-list strong').filter({ hasText: '已编辑的长期决策' }).waitFor();
+        assert.equal(await cancel.isVisible(), false);
         if (process.env.MEMORY_SCREENSHOT_DIR) {
           await fs.mkdir(process.env.MEMORY_SCREENSHOT_DIR, { recursive: true });
           await page.screenshot({ path: path.join(process.env.MEMORY_SCREENSHOT_DIR, `${theme}-${width}.png`), fullPage: true });
