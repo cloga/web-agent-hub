@@ -3,7 +3,8 @@
 const { projectLiveRelease } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 
-const { hasHumanBoundary, isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
+const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
+  isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
 
 const TERMINAL_STATUSES = new Set([
@@ -151,7 +152,8 @@ function isFailedHistory(order) {
 }
 
 function hasConfirmedMerge(order) {
-  return order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged';
+  return isCurrentMergedDelivery(order)
+    && (order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged');
 }
 
 function inboxRepo(order) {
@@ -216,7 +218,7 @@ function isSameWorkOrder(a, b) {
 }
 
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
-function createWorkOrderInboxProjector(orders) {
+function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
   const entries = visible.map(buildInboxEntry);
   const getTitleMeta = (entry) => {
@@ -314,7 +316,9 @@ function createWorkOrderInboxProjector(orders) {
       decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw, ...(!bucket && !autoArchivedReason && supersededByWorkOrderId ? { supersededByWorkOrderId } : {}) };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
-    if (stopped && isFailedHistory(raw)) {
+    // Similarity and same-PR hints are not approval or a supersession write.
+    if (stopped && isFailedHistory(raw) && !hasPendingHumanApproval(raw)
+      && !hasBlockedHumanDecision(raw.blockedAsWork)) {
       const merged = !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
       const successor = merged || findSuccessor(entry);
       if (successor) {
@@ -328,7 +332,7 @@ function createWorkOrderInboxProjector(orders) {
       && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
-    if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
+    if (includeBrief && result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
     return result;
   };
 
@@ -340,6 +344,14 @@ function createWorkOrderInboxProjector(orders) {
       if (!order || isInternalWorkOrder(order)) return undefined;
       return projectEntry(buildInboxEntry(order), now);
     },
+  };
+}
+
+function normalizeContextualOrder(session, order) {
+  return {
+    ...order, roomId: session.sessionId,
+    ownerKind: session.isSuperMaster || order.ownerKind === 'super_master' ? 'super_master' : 'room',
+    projectRepo: order.projectRepo || order.configSnapshot?.projectRepo || session.projectRepo || '',
   };
 }
 
@@ -558,7 +570,7 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
-  isFailedHistory, hasConfirmedMerge, inboxRepo,
+  isFailedHistory, normalizeContextualOrder,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 };

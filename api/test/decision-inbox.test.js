@@ -213,8 +213,15 @@ test('canonical PR sources and repo conflicts agree between full records and sto
   };
   await t.test('merge receipts retain both canonical PR identity and delivery timing', async () => {
     const mergedAt = '2026-01-02T03:04:05.000Z';
-    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt } });
-    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt });
+    const headSha = 'a'.repeat(40);
+    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt, headSha, deliveryKey: '1:0' } });
+    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt, headSha, deliveryKey: '1:0' });
+  });
+  await t.test('a confirmed receipt for another HEAD does not suppress the current human decision', async () => {
+    const full = { ...receipt, verificationStatus: 'verified', pendingHumanApproval: true,
+      headSha: 'b'.repeat(40), mergeState: { ...receipt.mergeState, headSha: 'a'.repeat(40), deliveryKey: '1:0' } };
+    assert.equal(inbox.classifyWorkOrder(full), 'needs_decision');
+    assert.equal(inbox.classifyWorkOrder(await asListSummary(full)), 'needs_decision');
   });
   const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
   for (const [name, patch, archived, merged = receipt] of [
@@ -290,11 +297,13 @@ test('merged PR receipts from legacy summaries only supersede orders for members
     verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 211 } });
   const blobStore = Object.create(AzureStorageStore.prototype);
+  blobStore._downloadJsonBlob = async (id) => Buffer.from(JSON.stringify(await f.store.getWorkOrder(
+    id === 'confirmed_merge' ? 'sm' : 'sharedroom', id)));
   const list = f.store.listWorkOrders.bind(f.store);
   t.mock.method(f.store, 'listWorkOrders', async (...args) => Promise.all((await list(...args)).map((row) => {
     const { configSnapshot, verificationPrecheck, mergeState, ...summary } = row;
     if (!['failed_merge', 'foreign_precheck', 'confirmed_merge'].includes(row.workOrderId)) return row;
-    return blobStore._readWorkOrderPayload({ listSummaryJson: JSON.stringify({
+    return blobStore._readWorkOrderPayload({ payloadBlobKey: row.workOrderId, listSummaryJson: JSON.stringify({
       ...summary, inboxPrIdentityIndexed: true,
       ...(mergeState ? { mergeState: { status: mergeState.status } } : {}),
       ...(verificationPrecheck ? { verificationPrecheck: { prReady: { prNumber: 211 } } } : {}),

@@ -1252,10 +1252,7 @@ class AzureStorageStore {
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
-        if (allowBlobRead && summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) {
-          summary.legacyInboxSummary = true;
-        }
-        return summary;
+        if (!allowBlobRead || summary.inboxPrIdentityVersion === WORK_ORDER_INBOX_PR_IDENTITY_VERSION) return summary;
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);

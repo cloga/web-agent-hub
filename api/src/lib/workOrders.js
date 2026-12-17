@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { configuredPremergeRepos, normalizeRepo } = require('./githubAuth');
 const { isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES, normalizeReleaseStatus } = require('./workOrderInbox');
+const { deliveryAppends } = require('./workOrderMergeState');
 const { summarizeFollowupHook } = require('./workOrderFollowup');
 const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
@@ -166,12 +167,6 @@ function deriveWorkOrderStatus(nodes = {}, targetHostIds = [], appends = []) {
   if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.TIMED_OUT)) return 'timed_out';
   if (list.every((n) => n.status === WORK_ORDER_NODE_STATUSES.OFFLINE)) return 'offline';
   return 'failed';
-}
-
-function deliveryAppends(appends = []) {
-  return Array.isArray(appends)
-    ? appends.filter((a) => a && !a.isolatedFailure && ['completed', 'blocked', 'failed'].includes(a.status))
-    : [];
 }
 
 function latestDeliveryAppend(appends, predicate = () => true) {

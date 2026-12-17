@@ -34,6 +34,7 @@ const {
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const cookieFor = (memberId) => buildSessionCookie(signSessionToken(memberId)).split(';')[0];
 const { AzureLedgerPageCache } = require('../src/lib/ledgerSnapshotCache');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { projectWorkOrderInbox } = require('../src/lib/workOrderInbox');
 const { loadProactiveScope } = require('../src/lib/superMasterProactive');
 const {
@@ -277,7 +278,7 @@ test('large ledger (>=650 synthetic orders with mixed ACL & Blob payloads) avoid
         const blobKey = `work-orders/${ownerSessionId}/${woRecord.workOrderId}/payload.json`;
         await store.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(JSON.stringify(woRecord), 'utf8'));
         const isLegacyBlob = i < 80; // 16 legacy Blob records (i = 0,5,10,...,75) without listSummaryJson
-        const summaryCopy = { ...woRecord, verificationEvidence: bigEvidence.slice(0, 600) };
+        const summaryCopy = buildWorkOrderListSummary({ ...woRecord, verificationEvidence: bigEvidence.slice(0, 600) });
         await store.sessionsTable.upsertEntity({
           partitionKey: `wo_${ownerSessionId}`,
           rowKey: woRecord.workOrderId,
@@ -453,6 +454,40 @@ test('Azure ledger rebuilds corrupt checkpoints from canonical rows on a cold in
       assert.equal(metrics.orderQueries.length, 1, 'a repaired checkpoint must not scan again');
     });
   }
+});
+
+test('Azure rebuilds a v1 ledger checkpoint and hydrates v1 Blob summaries before classification', async () => {
+  const { store, open, blobs } = createMockAzureStore();
+  const gates = [{
+    workOrderId: 'hold', status: 'blocked', blockedAsWork: { state: 'awaiting_human_decision' },
+  }, {
+    workOrderId: 'external', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true,
+    mergeState: { status: 'merged', reconciliation: { externalGeneration: '1:0' } },
+  }];
+  for (const order of gates) {
+    const blobKey = `old-orders/${order.workOrderId}.json`;
+    const full = { ...order, roomId: 'legacy' };
+    const { blockedAsWork, mergeState, ...summary } = full;
+    await store.blobContainer.getBlockBlobClient(blobKey).uploadData(Buffer.from(JSON.stringify(full)));
+    await store.sessionsTable.createEntity({
+      partitionKey: 'wo_legacy', rowKey: order.workOrderId, payloadBlobKey: blobKey,
+      listSummaryJson: JSON.stringify({ ...summary, inboxPrIdentityVersion: 1,
+        ...(mergeState ? { mergeState: { status: mergeState.status } } : {}) }),
+    });
+  }
+  const source = await store.getWorkOrderLedgerSources(['legacy']);
+  const [[generation]] = source.revision;
+  await store.blobContainer.getBlockBlobClient(`ledger-checkpoints/v1/legacy/${generation}.json.gz`)
+    .uploadData(gzipSync(JSON.stringify({ generation, revision: 0, fingerprint: '0',
+      records: gates.map(({ workOrderId, status }) => [workOrderId, [0, { workOrderId, status, roomId: 'legacy' }]]),
+    })));
+  const load = async () => (await (await open().getWorkOrderLedgerSources(['legacy'])).load())[0];
+  const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+  for (const rows of [await load(), await load()]) {
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map(classifyWorkOrder), ['needs_decision', 'needs_decision']);
+  }
+  assert.ok([...blobs.keys()].some((key) => key.startsWith('ledger-checkpoints/v2/')));
 });
 
 test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {

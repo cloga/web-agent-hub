@@ -3036,6 +3036,25 @@ test('active work orders include archived owners and pending acceptance, excludi
   assert.ok(!visible.some((order) => order.workOrderId === 'hidden'));
 });
 
+test('handover uses only visible successor evidence to retire failed decisions', async (t) => {
+  const { store } = await fixture(t);
+  const member = { memberId: 'owner', role: 'member', allowedHosts: ['a'] };
+  await store.createWorkOrder('sm', {
+    workOrderId: 'old', status: 'failed', escalationTier: 'needs_human_decision',
+    targetHostIds: ['a'], createdAt: '2026-12-10T00:00:00Z',
+  });
+  for (const [workOrderId, target] of [['visible', 'a'], ['hidden', 'b']]) await store.createWorkOrder('sm', {
+    workOrderId, status: 'running', targetHostId: target, createdAt: '2026-12-11T00:00:00Z',
+    continuationOf: { roomId: 'sm', workOrderId: 'old' },
+  });
+  const nodes = new Map([['a', { allowedMembers: ['owner'] }], ['b', { allowedMembers: ['other'] }]]);
+  const visible = await loadSuperMasterActiveWorkOrders(store, member, nodes);
+  assert.deepEqual(visible.map((order) => order.workOrderId), ['visible']);
+  await store.mutateWorkOrder('sm', 'visible', () => ({ patch: { targetHostId: 'b' } }));
+  const hidden = await loadSuperMasterActiveWorkOrders(store, member, nodes);
+  assert.deepEqual(hidden.map((order) => order.workOrderId), ['old']);
+});
+
 test('a persisted host failure releases compaction blocking without pretending the user instruction was answered', async (t) => {
   const { submit, sent, reply, store, compact } = await fixture(t);
   const turn = await submit('Retry this after a runtime failure');

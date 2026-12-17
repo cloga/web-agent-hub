@@ -1,5 +1,7 @@
 'use strict';
 
+const { deliveryKey, isExternallyMergedDelivery } = require('./workOrderMergeState');
+
 const HUMAN_TIER = 'needs_human_decision';
 const HUMAN_BOUNDARIES = Object.freeze([
   'cost_or_cloud_resource', 'product_or_safety_policy', 'l3_human_approval',
@@ -52,11 +54,20 @@ function isRetiredWorkOrder(order) {
 
 function isCurrentMergedDelivery(order) {
   const { mergeState: merge, releaseStatus: release } = order;
-  // An append/retry can leave the prior delivery's release receipt in place.
-  if (['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'reworking'].includes(order.verificationStatus)
-    || (merge?.status && merge.status !== 'merged')
+  if ((merge?.status && merge.status !== 'merged')
     || (merge?.headSha && order.headSha && String(merge.headSha).toLowerCase() !== String(order.headSha).toLowerCase())
-    || (merge?.verificationRunId && order.verificationRunId && merge.verificationRunId !== order.verificationRunId)) return false;
+    || order.verificationReworkPending
+    || ['running', 'retrying'].includes(order.status)
+    || (order.appends || []).some((append) => ['queued', 'running'].includes(append?.status))) return false;
+  if (merge?.reconciliation?.externalGeneration) {
+    return ['verified', 'merged_externally', 'escalated'].includes(order.verificationStatus) && isExternallyMergedDelivery(order);
+  }
+  // An append/retry leaves old receipts readable, but they no longer close a new delivery.
+  if (!['', 'verified', 'merged_externally'].includes(order.verificationStatus || '')
+    || (merge?.verificationRunId && merge.verificationRunId !== order.verificationRunId)) return false;
+  const key = deliveryKey(order);
+  const receiptKey = merge?.deliveryKey || release?.deliveryKey;
+  if (receiptKey ? receiptKey !== key : key !== '1:0' && !merge?.verificationRunId) return false;
   return merge?.status === 'merged' || release?.merged?.status === 'confirmed'
     || release?.deployed?.status === 'confirmed' || release?.hostUpdated?.status === 'confirmed'
     || ['merged', 'deployed', 'live_verified', 'live_failed'].includes(release?.stage);
@@ -74,8 +85,9 @@ function hasPendingHumanApproval(order) {
 
 function isHumanBoundaryClosed(order) {
   // An out-of-band merge retires execution, not a genuine unapproved Hub decision.
-  const externalApprovalPending = order.mergeState?.reconciliation?.externalGeneration
-    && hasPendingHumanApproval(order) && !hasCurrentHumanApproval(order);
+  const externalApprovalPending = isExternallyMergedDelivery(order)
+    && !hasCurrentHumanApproval(order) && (hasPendingHumanApproval(order)
+      || hasBlockedHumanDecision(order.blockedAsWork) || order.escalationTier === HUMAN_TIER);
   return isRetiredWorkOrder(order) || Boolean(order.humanResolvedAt) || (isCurrentMergedDelivery(order) && !externalApprovalPending)
     || (!hasPendingHumanApproval(order) && (order.verificationStatus === 'verified' || hasCurrentHumanApproval(order)));
 }
@@ -135,7 +147,7 @@ function humanDecisionPatch(meta) {
 }
 
 module.exports = {
-  HUMAN_TIER, HUMAN_BOUNDARIES, evaluateHumanBoundaryGate, hasHumanBoundary, humanDecisionPatch,
+  HUMAN_TIER, HUMAN_BOUNDARIES, evaluateHumanBoundaryGate, hasHumanBoundary, humanDecisionPatch, hasPendingHumanApproval,
   isRetiredWorkOrder, isCurrentMergedDelivery, isHumanBoundaryClosed, hasBlockedHumanDecision,
   closedHumanBoundaryPatch, reconcileClosedHumanBoundary,
 };

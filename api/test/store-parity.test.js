@@ -259,6 +259,37 @@ test('both stores clear resolved gate flags on approval and retirement without c
   });
 });
 
+test('a prior release cannot close fresh approval or rejected rework after append and retry', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) await t.test(name, async () => {
+    const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+    const store = create();
+    const headSha = 'a'.repeat(40);
+    for (const [workOrderId, replacement, priorMerge] of [
+      ['append', { appends: [{ status: 'blocked' }] }, { status: 'merged', headSha, deliveryKey: '1:0' }],
+      ['retry', { batchAttempt: 2 }, undefined],
+    ]) {
+      await store.createWorkOrder('room', { workOrderId, status: 'completed', verificationStatus: 'verified',
+        batchAttempt: 1, mergeState: priorMerge, releaseStatus: { stage: 'deployed' } });
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        ...replacement, verificationStatus: 'rejected', headSha: '', verificationReworkPending: true,
+      } }));
+      assert.equal(classifyWorkOrder(await store.getWorkOrder('room', workOrderId)), 'in_flight');
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        verificationStatus: 'escalated', verificationReworkPending: false,
+        pendingHumanApproval: true, verificationAlertPending: true, escalationTier: 'needs_human_decision',
+        blockedAsWork: { state: 'awaiting_human_decision' },
+      } }));
+      const current = await store.getWorkOrder('room', workOrderId);
+      assert.equal(current.pendingHumanApproval, true);
+      assert.equal(current.verificationAlertPending, true);
+      assert.equal(current.blockedAsWork.state, 'awaiting_human_decision');
+      assert.equal(classifyWorkOrder(current), 'needs_decision');
+      assert.equal(await reconcileClosedHumanBoundary(store, current), null);
+      assert.equal(current.releaseStatus.stage, 'deployed', 'keep the prior release receipt for audit');
+    }
+  });
+});
+
 test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {
   for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
     await t.test(name, async () => {

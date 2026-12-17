@@ -1877,6 +1877,34 @@ test('1,097 historical dirty orders do not crowd active work or routing out of t
   assert.equal(historicalStatus.jsonBody.totalCount, 0);
 });
 
+test('directory and ledger both omit contextually superseded decisions across rooms', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['worker']);
+  await store.createSession({ sessionId: 'old_room', hostId: 'room', memberId: 'owner', kind: 'room' });
+  await store.createWorkOrder('old_room', {
+    workOrderId: 'failed-old', title: 'Terminal failure', status: 'failed', verificationStatus: 'escalated',
+    escalationTier: 'needs_human_decision', createdAt: '2026-12-10T00:00:00Z',
+  });
+  await store.createWorkOrder(session.sessionId, {
+    workOrderId: 'replacement', status: 'running', createdAt: '2026-12-11T00:00:00Z',
+    continuationOf: { roomId: 'old_room', workOrderId: 'failed-old' },
+  });
+  const directory = (await handleSuperMasterDirectory(makeReq({ headers: { cookie } }))).jsonBody;
+  const ledger = (await handleSuperMasterWorkOrders(makeReq({
+    headers: { cookie }, url: 'http://localhost/api/super-master/work-orders?status=active',
+  }))).jsonBody;
+  assert.deepEqual(ledger.workOrders.map((order) => order.workOrderId), ['replacement']);
+  assert.deepEqual(directory.activeWorkOrders.map((order) => order.workOrderId), ['replacement']);
+  assert.equal(directory.groups.find((group) => group.sessionId === 'old_room').activeWorkOrderCount, 0);
+  const status = await handleListWorkOrders(makeReq({
+    headers: { cookie }, params: { sessionId: 'old_room' }, query: new URLSearchParams('status=active&compact=true'),
+  }));
+  assert.equal(status.jsonBody.totalCount, 0);
+  await store.mutateWorkOrder('old_room', 'failed-old', () => ({ patch: { pendingHumanApproval: true } }));
+  const approval = (await handleSuperMasterDirectory(makeReq({ headers: { cookie } }))).jsonBody;
+  assert.equal(approval.activeWorkOrders.find((order) => order.workOrderId === 'failed-old').needsHumanDecision, true,
+    'a contextual replacement is not evidence that a genuine approval was resolved');
+});
+
 test('directory reconciles only queued_blocked orders with durable closure evidence', async (t) => {
   const { store, cookie, session } = await createAskFixture(t, ['worker']);
   const archivedRoom = 'previous_phase';
