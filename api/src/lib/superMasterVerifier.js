@@ -959,6 +959,12 @@ function resetHumanDecisionState() {
   };
 }
 
+function retryScopeChanged(priorRetry, targetRetargeted) {
+  if (targetRetargeted === true || priorRetry?.scopeChanged === true) return true;
+  // Matching targets now cannot rule out a temporary retarget during an unclassified full retry.
+  return priorRetry?.forceFull === true && priorRetry.scopeChanged !== false ? undefined : false;
+}
+
 function retryPrReviewPatch(workOrder, { status, targetRetargeted }, nowMs = Date.now()) {
   const priorRetry = workOrder.verificationBaseRetry;
   return {
@@ -971,8 +977,7 @@ function retryPrReviewPatch(workOrder, { status, targetRetargeted }, nowMs = Dat
       : 'GitHub could not confirm the PR binding; independent review will retry.',
     verificationBaseRetry: {
       forceFull: status === 'changed' || priorRetry?.forceFull === true,
-      // The persisted marker is sticky for observed retargets, not for PR-number changes.
-      scopeChanged: targetRetargeted === true || priorRetry?.scopeChanged === true,
+      scopeChanged: retryScopeChanged(priorRetry, targetRetargeted),
       previousBase: priorRetry?.previousBase || workOrder.verificationPrecheck?.reviewBase || null,
       notBefore: status === 'changed' ? nowMs : nowMs + 60000,
     },
@@ -1183,17 +1188,26 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     };
     const reviewBaseDelegated = delegatedReviewBase(latest, scopedPrecheck);
     if (scopedPrecheck.reviewBaseDelegated && !reviewBaseDelegated) return { abort: true };
-    if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
+    const lastReviewedBase = findLatestReviewedBase(latest.verificationHistory || []);
+    const baseRetry = latest.verificationBaseRetry;
+    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
+    const targetRetargeted = Boolean(reviewBase && priorBases.some((base) => !samePrTargetRef(base, reviewBase)));
+    const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
+      && (retryScopeChanged(baseRetry, targetRetargeted) !== false || (baseRetry?.forceFull === true && !priorBases.length));
+    const scopeApprovalPatch = scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {};
+    if (!recovering && latest.verificationStatus === 'pending_verification' && baseRetry
       && (githubVerification?.retryable
         || (precheck.passed && latestPrNumber !== undefined && !reviewBaseDelegated && !reviewBase?.mergeBaseSha))) {
-      const previousReads = latest.verificationBaseRetry.readAttempts;
+      const previousReads = baseRetry.readAttempts;
       const readAttempts = (Number.isSafeInteger(previousReads) && previousReads > 0 ? previousReads : 0) + 1;
       if (readAttempts >= MAX_BASE_RETRIES) {
         const reason = 'GitHub could not confirm the PR binding after bounded retries; independent review still cannot proceed.';
         const triage = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-base-unavailable'), reason });
-        return triage ? { patch: { ...triage, verificationBaseRetry: null }, result: { exhaustedBaseRetry: true } } : { abort: true };
+        return triage
+          ? { patch: { ...triage, ...scopeApprovalPatch, verificationBaseRetry: null }, result: { exhaustedBaseRetry: true } }
+          : { abort: true };
       }
-      const patch = retryPrReviewPatch(latest, { status: 'unavailable' });
+      const patch = retryPrReviewPatch(latest, { status: 'unavailable', targetRetargeted });
       patch.verificationBaseRetry.readAttempts = readAttempts;
       return { patch, result: { deferredBaseRetry: true } };
     }
@@ -1352,14 +1366,6 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     });
     if (!routeHost && !triage) return { abort: true };
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
-    const lastReviewedBase = findLatestReviewedBase(latest.verificationHistory || []);
-    const baseRetry = latest.verificationBaseRetry;
-    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
-    const targetRetargeted = reviewBase && priorBases.some((base) => !samePrTargetRef(base, reviewBase));
-    // A legacy retry can lack a scope marker. Use its persisted target evidence when available.
-    const unclassifiedRetry = baseRetry?.forceFull === true && !priorBases.length;
-    const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
-      && (targetRetargeted || baseRetry?.scopeChanged === true || unclassifiedRetry);
     const claimReviewScope = routeHost
       ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, {
         isAncestor, reviewBase, reviewBaseDelegated,
@@ -1381,7 +1387,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
           ? latest.verificationDeadlineAt : new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: scopedPrecheck,
         ...(reviewBaseDelegated ? { verificationBaseRetry: null } : {}),
-        ...(scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {}),
+        ...scopeApprovalPatch,
         verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
         ...(claimReviewScope ? {
@@ -2084,7 +2090,7 @@ function branchSyncFallback(order, code, nowMs, { prScopeChanged, targetRetarget
     },
     ...(prScopeChanged ? { verificationBaseRetry: {
       ...order.verificationBaseRetry, forceFull: true,
-      scopeChanged: targetRetargeted === true || order.verificationBaseRetry?.scopeChanged === true,
+      scopeChanged: retryScopeChanged(order.verificationBaseRetry, targetRetargeted),
       previousBase: order.verificationBaseRetry?.previousBase || order.verificationPrecheck.reviewBase,
     } } : {}),
   };

@@ -662,6 +662,25 @@ test('a same-target replacement PR cannot reuse a Tier-1 PASS even at the same h
   assert.equal(result.workOrder.verificationBaseRetry.scopeChanged, false);
 });
 
+test('Tier-1 fallback cannot turn unclassified or retargeted full retries into same-target retries', () => {
+  const replacement = { prScopeChanged: true, targetRetargeted: false };
+  for (const [scopeChanged, observation, expected] of [
+    [undefined, replacement, undefined],
+    [true, replacement, true],
+    [false, replacement, false],
+    [undefined, { ...replacement, targetRetargeted: true }, true],
+  ]) {
+    const order = makeUnifiedOrder({
+      verificationPrecheck: { ...passingStage1(), reviewBase: REVIEW_BASE },
+      verificationBaseRetry: { forceFull: true, scopeChanged, previousBase: REVIEW_BASE },
+      mergeState: { status: 'waiting_sync_ci', allowTier1BranchSync: true },
+    });
+    const fallback = verifier.branchSyncFallback(order, 'BRANCH_UPDATE_BINDING_CHANGED', Date.now(), observation);
+    assert.equal(fallback.verificationBaseRetry.forceFull, true);
+    assert.equal(fallback.verificationBaseRetry.scopeChanged, expected);
+  }
+});
+
 test('overlapping post-review base drift queues a full review', async (t) => {
   const store = new storeModule.MemoryStore();
   const workOrder = makeUnifiedOrder({

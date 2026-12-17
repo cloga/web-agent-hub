@@ -5456,24 +5456,37 @@ test('host failover uses scoped heartbeat health and admits a healthy former ver
   assert.deepEqual(dispatched.targetHostIds, ['reviewer']);
 });
 
-test('unavailable PR binding retries stop within budget without dispatching a reviewer', async (t) => {
-  const f = await fixture(t);
-  const nowMs = Date.now();
-  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
-  const transport = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
-    ? new Response(null, { status: 503 }) : transport(url, options));
-  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
-    patch: { verificationBaseRetry: { notBefore: nowMs, forceFull: true, previousBase: PR_BASE } },
-  }));
-  const first = await f.start({ workOrder });
-  assert.equal(first.workOrder.verificationStatus, 'pending_verification');
-  assert.equal(first.workOrder.verificationBaseRetry.forceFull, true);
-  t.mock.timers.setTime(first.workOrder.verificationBaseRetry.notBefore);
-  const last = await f.start({ workOrder: first.workOrder });
-  assert.equal(last.workOrder.verificationStatus, 'needs_lead_triage');
-  assert.equal(last.workOrder.verificationBaseRetry, null);
-  assert.equal(f.dispatched.length, 0);
+test('exhausted PR binding retries stop dispatch and preserve unresolved scope approval', async (t) => {
+  for (const [label, scopeChanged] of [['same target', false], ['retarget', true], ['unclassified', undefined]]) {
+    await t.test(label, async (t) => {
+      const f = await fixture(t);
+      const nowMs = Date.now();
+      t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+      const transport = globalThis.fetch;
+      t.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'api.github.com'
+        ? new Response(null, { status: 503 }) : transport(url, options));
+      const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+        patch: {
+          verificationStrategy: 'hub_unified_premerge',
+          deliveryEvidence: {
+            state: 'pr_ready', repo: PR_BASE.repo, prNumber: PR_BASE.prNumber, headSha: SHA, riskTier: 'L2',
+            prUrl: `https://github.com/${PR_BASE.repo}/pull/${PR_BASE.prNumber}`,
+          },
+          verificationBaseRetry: { notBefore: nowMs, forceFull: true, previousBase: PR_BASE, scopeChanged },
+        },
+      }));
+      const first = await f.start({ workOrder });
+      assert.equal(first.workOrder.verificationStatus, 'pending_verification');
+      assert.equal(first.workOrder.verificationBaseRetry.forceFull, true);
+      assert.equal(first.workOrder.verificationBaseRetry.scopeChanged, scopeChanged);
+      t.mock.timers.setTime(first.workOrder.verificationBaseRetry.notBefore);
+      const last = await f.start({ workOrder: first.workOrder });
+      assert.equal(last.workOrder.verificationStatus, 'needs_lead_triage');
+      assert.equal(last.workOrder.verificationBaseRetry, null);
+      assert.equal(Boolean(last.workOrder.verificationScopeRequiresApproval), scopeChanged !== false);
+      assert.equal(f.dispatched.length, 0);
+    });
+  }
 });
 
 test('a second due base retry at the sweep deadline keeps its last read attempt for the next sweep', async (t) => {
@@ -5669,14 +5682,22 @@ test('a slow GitHub failure cannot reset a newer active base retry', async (t) =
 test('unified target scope gates full Round-2 reviews and pre-merge retries', async (t) => {
   const replacement = { prNumber: PR_BASE.prNumber + 1 };
   for (const [label, {
-    retry = false, target = {}, evidence = {}, legacyRetryBase, scopeApproval = false,
+    retry = false, target = {}, evidence = {}, baseRetry, transientRead = false,
+    retargetWithMissingMergeBase = false, scopeApproval = false,
   }] of [
     ['same-branch rework', {}],
     ['same-branch pre-merge retry', { retry: true }],
     ['same-target replacement', { target: replacement }],
-    ['same-target replacement with a legacy full retry', { target: replacement, legacyRetryBase: PR_BASE }],
+    ['same-target replacement with a classified full retry', {
+      target: replacement, baseRetry: { scopeChanged: false },
+    }],
+    ['a matching prior base cannot classify a legacy full retry', { baseRetry: {}, scopeApproval: true }],
+    ['same-target replacement with a legacy full retry after a transient GitHub error', {
+      target: replacement, baseRetry: {}, transientRead: true, scopeApproval: true,
+    }],
     ['replacement still requires approval if the previous target cannot be verified', {
-      target: replacement, legacyRetryBase: { prNumber: PR_BASE.prNumber }, scopeApproval: true,
+      target: replacement, baseRetry: { scopeChanged: false, previousBase: { prNumber: PR_BASE.prNumber } },
+      scopeApproval: true,
     }],
     ['L3 same-target replacement', { target: replacement, evidence: { riskTier: 'L3' } }],
     ['same-target replacement explicitly requiring approval', { target: replacement, evidence: { requiresHumanApproval: true } }],
@@ -5684,6 +5705,9 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
     ['base ref changed on rework', { target: { ref: 'release' }, scopeApproval: true }],
     ['observed pre-merge retarget even if restored before re-review', {
       retry: true, target: { ref: 'release' }, scopeApproval: true,
+    }],
+    ['a deferred retry preserves a retarget observed without a merge base', {
+      retry: true, retargetWithMissingMergeBase: true, scopeApproval: true,
     }],
   ]) await t.test(label, async (t) => {
     const f = await fixture(t);
@@ -5694,12 +5718,13 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
       state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier: 'L2',
       ...overrides,
     });
-    let base = PR_BASE, headSha = SHA, ciReads = 0;
+    let base = PR_BASE, headSha = SHA, ciReads = 0, githubUnavailable = false, mergeBaseUnavailable = false;
     const transport = globalThis.fetch;
     t.mock.method(globalThis, 'fetch', (url, options) => {
       if (new URL(url).origin !== 'https://api.github.com') return transport(url, options);
       const { pathname, searchParams } = new URL(url);
       const { repo } = base;
+      if (githubUnavailable) return new Response(null, { status: 503 });
       if (pathname === `/repos/${repo}/pulls/${base.prNumber}`) return Response.json({
         number: base.prNumber, html_url: ready(base, headSha).prUrl, state: 'open', draft: false,
         head: { sha: headSha }, base: { ref: base.ref, sha: base.sha, repo: { full_name: repo } },
@@ -5722,6 +5747,7 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
         })),
       });
       assert.equal(pathname, `/repos/${repo}/compare/${base.sha}...${headSha}`, 'No incremental ancestry check after base drift');
+      if (mergeBaseUnavailable) return new Response(null, { status: 503 });
       return Response.json({ merge_base_commit: { sha: base.mergeBaseSha } });
     });
 
@@ -5751,7 +5777,7 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
         sendToUser: () => assert.fail('Merge must not dispatch with stale review evidence'),
       });
       assert.equal(result.reason, 'stale_review_base');
-      if (scopeApproval) {
+      if (scopeApproval && !retargetWithMissingMergeBase) {
         base = { ...base, ref: PR_BASE.ref };
         await patch(verifier.retryPrReviewPatch(result.workOrder, { status: 'unavailable' }, Date.now() - 60000));
       }
@@ -5761,12 +5787,32 @@ test('unified target scope gates full Round-2 reviews and pre-merge retries', as
       await patch({ status: 'completed', verificationStatus: 'pending_verification', verificationReworkPending: false,
         configSnapshot: { ...configSnapshot, projectRepo: { ...configSnapshot.projectRepo, repo: base.repo } },
         appends: [{ appendId: 'rework', status: 'completed', deliveryEvidence: ready(base, headSha, evidence) }],
-        ...(legacyRetryBase ? { verificationBaseRetry: { forceFull: true, previousBase: legacyRetryBase, notBefore: 0 } } : {}),
+        ...(baseRetry ? { verificationBaseRetry: { forceFull: true, previousBase: PR_BASE, notBefore: 0, ...baseRetry } } : {}),
       });
     }
 
+    if (transientRead) {
+      githubUnavailable = true;
+      const deferred = await f.start({ workOrder: await read() });
+      assert.equal(deferred.workOrder.verificationStatus, 'pending_verification');
+      assert.equal(deferred.workOrder.verificationBaseRetry.scopeChanged, undefined);
+      assert.equal(deferred.workOrder.verificationBaseRetry.readAttempts, 1);
+      githubUnavailable = false;
+      t.mock.timers.enable({ apis: ['Date'], now: deferred.workOrder.verificationBaseRetry.notBefore });
+    }
+    if (retargetWithMissingMergeBase) {
+      base = { ...base, ref: 'release' };
+      mergeBaseUnavailable = true;
+      const deferred = await f.start({ workOrder: await read() });
+      assert.equal(deferred.workOrder.verificationStatus, 'pending_verification');
+      assert.equal(deferred.workOrder.verificationBaseRetry.scopeChanged, true);
+      base = { ...base, ref: PR_BASE.ref };
+      mergeBaseUnavailable = false;
+      t.mock.timers.enable({ apis: ['Date'], now: deferred.workOrder.verificationBaseRetry.notBefore });
+    }
+
     const second = await f.start({ workOrder: await read() });
-    assert.equal(ciReads, 2, 'The new review must recheck GitHub CI');
+    assert.equal(ciReads, retargetWithMissingMergeBase ? 3 : 2, 'The new review must recheck GitHub CI');
     assert.notEqual(second.verifierSession.sessionId, first.verifierSession.sessionId);
     const { reviewBase, prReady, githubVerification } = second.workOrder.verificationPrecheck;
     assert.deepEqual(reviewBase, base);
