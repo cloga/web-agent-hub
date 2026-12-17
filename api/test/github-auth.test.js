@@ -13,7 +13,8 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const github = require('../src/lib/githubAuth');
 const handlers = require('../src/functions/githubAuth');
 const { handleHostHeartbeat, mergeAgentWithHeartbeat, handleListPendingTurns } = require('../src/functions/hosts');
-const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
+const { handleSuperMasterDirectory, handleSuperMasterGithubAuth } = require('../src/functions/superMaster');
+const { isWithinSuperMasterToolBudget } = require('../src/lib/superMasterToolBudget');
 const { handleNegotiate } = require('../src/functions/pubsub');
 const { EVENT_TYPES } = require('../src/lib/protocol');
 const { prepareHostEnvelope, authorizeStoredHostEnvelope } = require('../src/lib/authRouting');
@@ -53,6 +54,135 @@ async function start(store, body = {}, memberId = 'owner') {
   return handlers.handleGithubLogin(request({ profileId: 'work', ...body }, memberId, { hostId: 'pc' }));
 }
 const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
+
+function chiefGithubAuthRequest(params = {}, baseRequest = hostRequest()) {
+  const query = new URLSearchParams({ superMasterSessionId: 'chief', sourceMessageId: 'source-chief', ...params });
+  return handleSuperMasterGithubAuth({ ...baseRequest, url: `http://localhost/api/super-master/github-auth?${query}` });
+}
+
+async function addChiefSession(store, sessionId, sessionFields = {}) {
+  await store.createSession({ sessionId, hostId: 'pc', memberId: 'family', isSuperMaster: true, ...sessionFields });
+  await store.appendMessage(sessionId, { messageId: `source-${sessionId}`, role: 'user', content: 'Check GitHub status' });
+}
+
+test('Chief GitHub Auth diagnostics require the main source-bound session and apply host ACLs before projection', async (t) => {
+  const { store, messages } = setup(t);
+  for (const [agentId, allowedMembers] of [['pc', ['family']], ['other', ['family']], ['locked', ['owner']]]) {
+    await store.saveAgentNode({ agentId, allowedMembers, displayName: `Display ${agentId}` });
+  }
+  await addChiefSession(store, 'chief');
+  await addChiefSession(store, 'ordinary', { isSuperMaster: false });
+  await addChiefSession(store, 'verifier', { sessionRole: 'super_master_verifier' });
+  await addChiefSession(store, 'triage', { sessionRole: 'super_master_lead_triage' });
+  const ts = '2026-12-17T00:00:00.000Z';
+  const mg = `mg_${'a'.repeat(32)}`;
+  const secret = 'fixture-do-not-expose';
+  const workProfile = {
+    ...profile(), checkedAt: ts, tokenExpiresAt: ts, lastRefreshedAt: ts, refreshable: true,
+    tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd', lastReason: 'github_dns_failed',
+    lastHttpStatus: 503, token: secret, refreshToken: secret,
+    recentEvents: [
+      { ts, profileId: 'work', event: 'refresh_failed', reason: 'github_dns_failed', httpStatus: 503, rawOutput: secret },
+      { ts, profileId: 'work', event: 'refresh_succeeded', login: 'ghp_fake', tokenFingerprint: secret, configDir: secret },
+      { ts, profileId: 'other', event: 'login_succeeded' },
+      { ts, profileId: 'work', event: secret },
+    ],
+  };
+  t.mock.method(store, 'listHosts', async () => [{
+    hostId: 'pc', lastSeenAt: new Date().toISOString(), machineGroupId: mg, path: secret,
+    githubAuth: { cliAvailable: true, checkedAt: ts, authHeader: secret, profiles: [workProfile, profile('backup')] },
+  }, {
+    hostId: 'other', lastSeenAt: ts, machineGroupId: secret, githubAuth: { profiles: [profile('backup')] },
+  }, {
+    hostId: 'locked', lastSeenAt: new Date().toISOString(), githubAuth: { profiles: [profile()] },
+  }]);
+
+  assert.equal((await chiefGithubAuthRequest({}, request({}, null))).status, 401);
+  assert.equal((await chiefGithubAuthRequest({}, hostRequest({}, 'other'))).jsonBody.code, 'HOST_MISMATCH');
+  assert.equal((await chiefGithubAuthRequest({ sourceMessageId: '' })).jsonBody.code, 'SUPER_MASTER_SOURCE_REQUIRED');
+  assert.equal((await chiefGithubAuthRequest({ sourceMessageId: 'wrong' })).jsonBody.code, 'SUPER_MASTER_SOURCE_INVALID');
+  for (const session of ['ordinary', 'verifier', 'triage']) {
+    const params = { superMasterSessionId: session, sourceMessageId: `source-${session}` };
+    assert.equal((await chiefGithubAuthRequest(params)).status, 403);
+    assert.equal((await chiefGithubAuthRequest(params, request({}, 'family'))).status, 403);
+  }
+  for (const params of [{ hostId: '' }, { hostId: 'pc/other' }, { hostId: '..' },
+    { profileId: 'default' }, { profileId: '' }, { includeEvents: '1' }]) {
+    assert.equal((await chiefGithubAuthRequest(params)).status, 400);
+  }
+  for (const hostId of ['locked', 'unknown']) assert.equal((await chiefGithubAuthRequest({ hostId })).status, 403);
+
+  const all = await chiefGithubAuthRequest({}, request({}, 'family'));
+  assert.equal(all.status, 200);
+  assert.equal(all.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(all.jsonBody.hosts.map(({ hostId, online }) => [hostId, online]), [['other', false], ['pc', true]]);
+  const filtered = await chiefGithubAuthRequest({ profileId: 'work' });
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.jsonBody.hosts, [{
+    hostId: 'pc', displayName: 'Display pc', online: true, machineGroupId: mg,
+    githubAuth: { cliAvailable: true, checkedAt: ts, profiles: [{
+      profileId: 'work', status: 'authenticated', login: 'octocat', host: 'github.com', checkedAt: ts,
+      refreshable: true, tokenExpiresAt: ts, lastRefreshedAt: ts, lastHttpStatus: 503,
+      lastReason: 'github_dns_failed', tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd',
+      recentEvents: [
+        { ts, profileId: 'work', event: 'refresh_failed', reason: 'github_dns_failed', httpStatus: 503 },
+        { ts, profileId: 'work', event: 'refresh_succeeded' },
+      ],
+    }] },
+  }]);
+  assert.doesNotMatch(JSON.stringify(all.jsonBody), /fixture-do-not-expose|ghp_fake/);
+  const noEvents = await chiefGithubAuthRequest({ hostId: 'pc', profileId: 'work', includeEvents: 'false' });
+  assert.equal(noEvents.jsonBody.hosts[0].githubAuth.profiles[0].recentEvents, undefined);
+  assert.equal(noEvents.jsonBody.recentEventsTruncated, undefined);
+  assert.deepEqual((await chiefGithubAuthRequest({ hostId: 'other', profileId: 'work' })).jsonBody.hosts, []);
+  await store.saveAgentNode({ agentId: 'pc', allowedMembers: ['owner'] });
+  assert.equal((await chiefGithubAuthRequest({ hostId: 'other' })).status, 403);
+  assert.equal(messages.length, 0);
+});
+
+test('Chief GitHub Auth progressively bounds events without dropping hosts or profiles', async (t) => {
+  const { store } = setup(t);
+  await addChiefSession(store, 'chief');
+  const ts = '2026-12-17T00:00:00.000Z';
+  const makeProfiles = (count) => Array.from({ length: count }, (_, i) => {
+    const profileId = `diagnostic-profile-${i}`;
+    return {
+      ...profile(profileId), checkedAt: ts, tokenExpiresAt: ts, lastRefreshedAt: ts, lastTransitionAt: ts,
+      refreshable: true, lastReason: 'github_dns_failed', tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd',
+      recentEvents: Array.from({ length: 10 }, (_, j) => ({
+        ts, profileId, event: 'refresh_failed', reason: 'github_dns_failed', login: 'octocat',
+        httpStatus: 503, tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd', tokenAgeSec: j, durationMs: 1200,
+      })),
+    };
+  });
+  const hosts = Array.from({ length: 7 }, (_, i) => ({
+    hostId: i === 0 ? 'pc' : `host-${i}`, lastSeenAt: new Date().toISOString(),
+    githubAuth: { cliAvailable: true, profiles: makeProfiles(3) },
+  }));
+  t.mock.method(store, 'listHosts', async () => hosts);
+  const result = await chiefGithubAuthRequest();
+  assert.equal(result.status, 200);
+  assert.ok(isWithinSuperMasterToolBudget(result.jsonBody));
+  assert.equal(result.jsonBody.recentEventsTruncated, true);
+  assert.equal(result.jsonBody.recentEventsTotalCount, 210);
+  assert.equal(result.jsonBody.hosts.length, 7);
+  for (const { githubAuth } of result.jsonBody.hosts) {
+    assert.equal(githubAuth.profiles.length, 3);
+    for (const { recentEvents } of githubAuth.profiles) {
+      assert.ok(recentEvents.length > 0 && recentEvents.length < 10);
+      assert.deepEqual(recentEvents.map(({ tokenAgeSec }) => tokenAgeSec),
+        Array.from({ length: recentEvents.length }, (_, i) => 10 - recentEvents.length + i));
+    }
+  }
+  assert.equal(hosts[0].githubAuth.profiles[0].recentEvents.length, 10);
+  for (const host of hosts) host.githubAuth.profiles = makeProfiles(16);
+  const oversized = await chiefGithubAuthRequest();
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.jsonBody.code, 'GITHUB_AUTH_BUDGET_EXCEEDED');
+  const scoped = await chiefGithubAuthRequest({ hostId: 'pc', profileId: 'diagnostic-profile-0' });
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.jsonBody.hosts[0].githubAuth.profiles[0].recentEvents.length, 10);
+});
 
 test('heartbeat probes are bounded and the bound HTTPS profile clears only the global gh auth warning', async (t) => {
   const { store } = setup(t);

@@ -495,8 +495,8 @@ requesting Super Master session, oldest entries first within each tier.
 `queuedWorkOrdersCompacted` marks the roll-up; `queuedBlockedSummary.total`
 counts visible blocked-queue entries before compaction, `omitted` counts the
 rolled-up pointers, and `byRoom` breaks down the total for up to eight rooms
-with the remainder in `otherRoomOrders`. Running, verification and human
-decision pointers are not rolled up. `queuedBlockedReconciled` counts separately
+with the remainder in `otherRoomOrders`. The queue roll-up does not remove
+running, verification or human-decision pointers. `queuedBlockedReconciled` counts separately
 the closed, replaced or confirmed-merged queue entries excluded from the
 directory. The queue sweep retires permanently blocked orders and never
 dispatches queued orders from an archived Super Master phase. It marks those
@@ -509,12 +509,15 @@ directory itself does not write to the ledger or query GitHub for missing PR evi
 
 If still over budget, the directory trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before
-compacting agent cards. Every online ACL-visible node retains its core readiness,
-toolchains, load, labels, workspace Git/PR health and MCP counts. Compact cards
-preserve `controlPlane` and `workspaces[].git` routing paths and set
-`agentCapabilitiesCompacted`. Legacy `view=ledger` / `compact=1` intentionally
-omit discovery. If all online capability cards plus live order pointers cannot
-fit, the API returns `413 DIRECTORY_BUDGET_EXCEEDED`, never an incomplete success.
+compacting agent cards. Under heavier pressure `directoryTelemetryCompacted`
+marks reduced probes, boolean toolchain readiness and omitted load samples.
+The directory can then cap pointers, prioritizing human decisions, verification,
+running orders and the blocked queue, in that order. `activeWorkOrdersTruncated`
+and `activeWorkOrdersTotalCount` mark when to query `get_task_status` for the
+full ledger. Compact cards preserve host identity, turn/queue counts, machine
+group and workspace Git/PR routing. Legacy `view=ledger` / `compact=1`
+intentionally omit discovery. The API returns `413 DIRECTORY_BUDGET_EXCEEDED`
+only if minimum routing metadata for all visible hosts cannot fit.
 
 Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
 is a non-negative integer or `null` for missing, invalid or offline readings.

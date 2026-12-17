@@ -20,14 +20,14 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { createHostLoadComparator, projectHostTelemetry } = require('../lib/hostCapacity');
+const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const {
   MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock,
 } = require('../lib/superMasterMemory');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
-const { azureDirectorySummary } = require('../lib/azureAuth');
-const { githubDirectorySummary, hubPremergeReadiness, normalizeRepo } = require('../lib/githubAuth');
+const { azureDirectorySummary, display } = require('../lib/azureAuth');
+const { githubDirectorySummary, hubPremergeReadiness, isValidProfileId, normalizeRepo, sanitizeGithubAuth } = require('../lib/githubAuth');
 const { readFactoryMetamonitorHeartbeat } = require('../lib/factoryMetamonitor');
 const { createGitHubIssueReader, parseIssueRef, unknownPullRequest, MAX_EVIDENCE_PRS } = require('../lib/githubIssueEvidence');
 const { MAX_PRS_PER_ORDER } = require('../lib/workOrderIssueLinks');
@@ -1298,6 +1298,76 @@ async function handleSuperMasterPullRequests(request) {
   return respond(snapshot.ok ? 200 : snapshot.status === 'not_found' ? 404 : 503, snapshot);
 }
 
+async function handleSuperMasterGithubAuth(request) {
+  const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+  const store = getStore();
+  const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true });
+  if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(auth.superMasterSession.sessionRole)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to the main Super Master session.' });
+  }
+
+  const params = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
+  const hostId = params.get('hostId');
+  const profileId = params.get('profileId');
+  const includeEvents = params.get('includeEvents') ?? 'true';
+  if ((hostId !== null && (!hostId || sanitizeId(hostId) !== hostId || ['.', '..'].includes(hostId)))
+    || (profileId !== null && !isValidProfileId(profileId))
+    || !['true', 'false'].includes(includeEvents)
+    || ['hostId', 'profileId', 'includeEvents'].some((key) => params.getAll(key).length > 1)) {
+    return respond(400, { ok: false, status: 'invalid_request', error: 'Expected valid hostId and profileId filters and a boolean includeEvents.' });
+  }
+
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const canAccess = (id) => canMemberAccessAgentNode(auth.member, id, nodeMap.get(id));
+  if (!canAccess(auth.superMasterSession.hostId)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'The current member cannot access the Super Master host.' });
+  }
+  const available = (id) => {
+    const node = nodeMap.get(id);
+    return (node || hbMap.has(id)) && node?.enabled !== false && node?.disabled !== true && canAccess(id);
+  };
+  if (hostId && !available(hostId)) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'The requested host is not accessible.' });
+  }
+
+  const onlineSince = Date.now() - ONLINE_TTL_MS;
+  const hosts = [];
+  for (const id of hostId ? [hostId] : [...new Set([...nodeMap.keys(), ...hbMap.keys()])].sort()) {
+    if (!available(id)) continue;
+    const node = nodeMap.get(id), hb = hbMap.get(id);
+    const githubAuth = sanitizeGithubAuth(hb?.githubAuth, { includeEvents: includeEvents === 'true' });
+    if (profileId) {
+      const profile = githubAuth?.profiles.find((entry) => entry.profileId === profileId);
+      if (!profile) continue;
+      githubAuth.profiles = [profile];
+    }
+    const machineGroupId = opaqueMachineGroupId(hb?.machineGroupId);
+    hosts.push({
+      hostId: id, displayName: display(node?.displayName || hb?.displayName || id, 80) || id,
+      online: Date.parse(hb?.lastSeenAt) >= onlineSince,
+      ...(machineGroupId ? { machineGroupId } : {}),
+      githubAuth,
+    });
+  }
+
+  const body = { ok: true, hosts };
+  if (isWithinSuperMasterToolBudget(body)) return respond(200, body);
+  const profilesWithEvents = hosts.flatMap((host) => host.githubAuth?.profiles.filter((profile) => profile.recentEvents) || []);
+  if (profilesWithEvents.length) {
+    body.recentEventsTruncated = true;
+    body.recentEventsTotalCount = profilesWithEvents.reduce((total, profile) => total + profile.recentEvents.length, 0);
+    for (const limit of [5, 2, 1, 0]) {
+      for (const profile of profilesWithEvents) {
+        if (limit) profile.recentEvents = profile.recentEvents.slice(-limit);
+        else delete profile.recentEvents;
+      }
+      if (isWithinSuperMasterToolBudget(body)) return respond(200, body);
+    }
+  }
+  return respond(413, { ok: false, code: 'GITHUB_AUTH_BUDGET_EXCEEDED', error: 'GitHub Auth summaries exceed the tool budget. Filter by hostId or profileId.' });
+}
+
 async function handleLeadTriageDirectory(store, { member, superMasterSession, triageOrder }) {
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   if (!await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
@@ -1515,6 +1585,7 @@ async function handleSuperMasterDirectory(request) {
       ];
       const pointer = Object.fromEntries(pointerKeys.filter((key) => summary[key] !== undefined)
         .map((key) => [key, summary[key]]));
+      if (!wo.humanResolvedAt && hasHumanBoundary(wo)) pointer.needsHumanDecision = true;
       if (isUnifiedPremergeOrder(wo)) pointer.verificationStrategy = wo.verificationStrategy;
       if (wo.mergeState?.status) pointer.mergeStatus = wo.mergeState.status;
       pointer.title = Array.from(summary.title).slice(0, 80).join('');
@@ -1530,7 +1601,8 @@ async function handleSuperMasterDirectory(request) {
   const terminalStatuses = TERMINAL_WORK_ORDER_STATUSES;
   let terminalCount = 0;
   const directoryWorkOrders = activeWorkOrders.filter((w) => (
-    ['pending_verification', 'preparing', 'verifying'].includes(w.verificationStatus)
+    w.needsHumanDecision || w.verificationStatus === 'needs_human_decision'
+    || PENDING_WORK_ORDER_VERIFICATIONS.has(w.verificationStatus)
     || !terminalStatuses.has(String(w.status).toLowerCase())
     || terminalCount++ < 15
   ));
@@ -1593,14 +1665,14 @@ async function handleSuperMasterDirectory(request) {
     ...(queuedBlockedReconciled ? { queuedBlockedReconciled } : {}),
     ...(directoryWorkOrders.length < activeWorkOrders.length ? { workOrderHistoryTruncated: true } : {}),
   };
-  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities)) {
+  if (!compactSuperMasterDirectory(jsonBody, terminalStatuses, queuePriorities, activeWorkOrders.length)) {
     return {
       status: 413,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        error: 'Host capabilities and live work-order pointers exceed the 16 KB tool budget; no incomplete directory returned. Use scoped work-order lists or get_task_status.',
+        error: 'Minimum host routing metadata exceeds the 16 KB tool budget; no incomplete directory returned. Use the ledger view or get_task_status for work orders.',
         code: 'DIRECTORY_BUDGET_EXCEEDED',
-        requiredBytes: Buffer.byteLength(JSON.stringify(jsonBody)),
+        requiredBytes: Buffer.byteLength(JSON.stringify({ ok: true, httpStatus: 200, ...jsonBody })),
       },
     };
   }
@@ -2732,6 +2804,13 @@ app.http('superMasterPullRequests', {
   handler: handleSuperMasterPullRequests,
 });
 
+app.http('superMasterGithubAuth', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'super-master/github-auth',
+  handler: handleSuperMasterGithubAuth,
+});
+
 app.http('superMasterWorkOrders', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -2902,6 +2981,7 @@ module.exports = {
   handleSuperMasterPatrolPresets,
   handleSuperMasterDirectory,
   handleSuperMasterPullRequests,
+  handleSuperMasterGithubAuth,
   handleSuperMasterWorkOrders,
   handleLedgerOrderIssue,
   handleLedgerIssueLookup,

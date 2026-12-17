@@ -559,6 +559,33 @@ export const superMasterMethods = {
         },
       },
       {
+        name: 'get_github_auth_status',
+        description: 'Read sanitized GitHub Auth heartbeat status for accessible hosts without dispatching an agent or reading credentials. Filter by hostId or profileId when needed.',
+        parameters: {
+          type: 'object',
+          properties: {
+            hostId: { type: 'string', description: 'Exact hostId from the global directory.' },
+            profileId: { type: 'string', description: 'Exact GitHub Auth profile ID.' },
+            includeEvents: { type: 'boolean', default: true, description: 'Include bounded recent events; disable for status only.' },
+          },
+          additionalProperties: false,
+        },
+        execute: async ({ hostId, profileId, includeEvents = true } = {}) => {
+          notify('正在读取 GitHub Auth 诊断…');
+          const query = new URLSearchParams({
+            superMasterSessionId: smSid, sourceMessageId: srcMsgId, includeEvents: String(includeEvents),
+          });
+          if (hostId !== undefined) query.set('hostId', hostId);
+          if (profileId !== undefined) query.set('profileId', profileId);
+          const res = await this._hubApiRequest('GET', `/api/super-master/github-auth?${query}`, null, { timeoutMs: 12000 });
+          const ok = res.ok && res.data?.ok === true;
+          return {
+            ...res.data, ok, httpStatus: res.httpStatus,
+            ...(!ok ? { error: res.error || 'Hub did not return GitHub Auth diagnostics.' } : {}),
+          };
+        },
+      },
+      {
         name: 'ask_agents',
         description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',
         parameters: {

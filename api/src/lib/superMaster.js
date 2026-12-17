@@ -819,7 +819,7 @@ function resolveReadonlyCapability(host, failure = null, { explicitOnly = false,
   };
 }
 
-function compactDirectoryQueue(directory, queuePriorities, overBudget) {
+function compactDirectoryQueue(directory, queuePriorities, overBudget, totalCount) {
   const active = directory.activeWorkOrders;
   const delegated = directory.delegatedWorkOrders;
   const candidates = active.filter((order) => queuePriorities.has(order.workOrderId));
@@ -845,6 +845,8 @@ function compactDirectoryQueue(directory, queuePriorities, overBudget) {
   };
   directory.queuedWorkOrdersCompacted = true;
   directory.queuedBlockedSummary = summary;
+  directory.activeWorkOrdersTruncated = true;
+  directory.activeWorkOrdersTotalCount = totalCount;
   const rollUp = (count) => {
     const keep = ({ workOrderId }) => (evictionIndex.get(workOrderId) ?? Infinity) >= count;
     directory.activeWorkOrders = active.filter(keep);
@@ -861,15 +863,88 @@ function compactDirectoryQueue(directory, queuePriorities, overBudget) {
     else high = mid;
   }
   rollUp(low);
+  if (!overBudget()) return true;
+  directory.activeWorkOrders = active;
+  directory.delegatedWorkOrders = delegated;
+  delete directory.queuedWorkOrdersCompacted;
+  delete directory.queuedBlockedSummary;
+  delete directory.activeWorkOrdersTruncated;
+  delete directory.activeWorkOrdersTotalCount;
+  return false;
 }
 
-function compactSuperMasterDirectory(directory, terminalStatuses, queuePriorities = new Map()) {
+function directoryWorkOrderPriority({ status, verificationStatus, needsHumanDecision }) {
+  const is = (...states) => states.includes(status) || states.includes(verificationStatus);
+  if (needsHumanDecision || is('needs_human_decision')) return 0;
+  if (is('verifying', 'preparing')) return 1;
+  if (is('pending_verification')) return 2;
+  if (status === 'running') return 3;
+  if (status === 'queued_blocked') return 4;
+  return 5;
+}
+
+function shareIdenticalDirectoryWorkspaces(agents) {
+  const workspaceHosts = new Map();
+  for (const agent of agents) {
+    if (!agent.workspaces.length) continue;
+    const key = JSON.stringify(agent.workspaces);
+    if (workspaceHosts.has(key)) {
+      agent.workspacesFromHostId = workspaceHosts.get(key);
+      agent.workspaces = [];
+    } else {
+      workspaceHosts.set(key, agent.hostId);
+    }
+  }
+}
+
+function capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerHostCards = false } = {}) {
+  const { activeWorkOrders: active, delegatedWorkOrders: delegated, pendingVerifications: pending } = directory;
+  if (!active.length) return false;
+  const keepOrder = active.map((order, index) => ({ index, priority: directoryWorkOrderPriority(order) }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index);
+  directory.activeWorkOrdersTruncated = true;
+  directory.activeWorkOrdersTotalCount = totalCount;
+  const retain = (count) => {
+    const kept = new Set(keepOrder.slice(0, count).map(({ index }) => index));
+    const indexes = new Map();
+    directory.activeWorkOrders = active.filter((order, index) => {
+      if (!kept.has(index)) return false;
+      indexes.set(order.workOrderId, indexes.size);
+      return true;
+    });
+    directory.delegatedWorkOrders = delegated.filter(({ index }) => kept.has(index))
+      .map(({ index }) => ({ index: indexes.get(active[index].workOrderId) }));
+    directory.pendingVerifications = pending.filter(({ workOrderId }) => indexes.has(workOrderId));
+  };
+  retain(0);
+  if (overBudget()) {
+    if (trySmallerHostCards) {
+      Object.assign(directory, { activeWorkOrders: active, delegatedWorkOrders: delegated, pendingVerifications: pending });
+      delete directory.activeWorkOrdersTruncated;
+      delete directory.activeWorkOrdersTotalCount;
+    }
+    return false;
+  }
+  // Keep the largest priority prefix that fits, without changing ledger order or leaving dangling indexes.
+  let low = 0;
+  let high = active.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    retain(mid);
+    if (overBudget()) high = mid - 1;
+    else low = mid;
+  }
+  retain(low);
+  return true;
+}
+
+function compactSuperMasterDirectory(directory, terminalStatuses, queuePriorities = new Map(),
+  totalCount = directory.activeWorkOrders.length) {
   const overBudget = () => !isWithinSuperMasterToolBudget(directory);
   const pick = (value, keys) => Object.fromEntries(keys.filter((key) => value[key] !== undefined)
     .map((key) => [key, value[key]]));
-  const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase())
-    && !['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
-  if (queuePriorities.size && overBudget()) compactDirectoryQueue(directory, queuePriorities, overBudget);
+  const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase()) && directoryWorkOrderPriority(order) >= 5;
+  if (queuePriorities.size && overBudget() && compactDirectoryQueue(directory, queuePriorities, overBudget, totalCount)) return true;
   if (overBudget()) {
     for (const agent of directory.agents) {
       if (agent.models.length) {
@@ -963,7 +1038,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
   }
   if (overBudget()) {
     directory.activeWorkOrders = directory.activeWorkOrders.map((order) => pick(order, [
-      'workOrderId', 'roomId', 'title', 'status', 'targetHostId', 'targetHostIds', 'verificationStatus',
+      'workOrderId', 'roomId', 'title', 'status', 'targetHostId', 'targetHostIds', 'verificationStatus', 'needsHumanDecision',
     ]));
   }
   if (overBudget()) {
@@ -976,19 +1051,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     }
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map((order) => pick(order, ['workOrderId']));
   }
-  if (overBudget()) {
-    const workspaceHosts = new Map();
-    for (const agent of directory.agents) {
-      if (!agent.workspaces.length) continue;
-      const key = JSON.stringify(agent.workspaces);
-      if (workspaceHosts.has(key)) {
-        agent.workspacesFromHostId = workspaceHosts.get(key);
-        agent.workspaces = [];
-      } else {
-        workspaceHosts.set(key, agent.hostId);
-      }
-    }
-  }
+  if (overBudget()) shareIdenticalDirectoryWorkspaces(directory.agents);
   if (overBudget()) {
     const indexes = new Map(directory.activeWorkOrders.map((order, index) => [order.workOrderId, index]));
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map(({ workOrderId }) => ({ index: indexes.get(workOrderId) }));
@@ -999,7 +1062,40 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     }
     directory.workOrderTargetsTruncated = true;
   }
-  return !overBudget();
+  if (!overBudget()) return true;
+
+  directory.directoryTelemetryCompacted = true;
+  directory.serverTasks = directory.serverTasks?.map((task) => pick(task, ['taskId', 'enabled', 'lastSuccessAt', 'lastFailureCode']));
+  for (const agent of directory.agents) {
+    delete agent.loadSummary;
+    const plane = agent.controlPlane;
+    if (plane.probes) {
+      plane.probes = Object.fromEntries(Object.entries(plane.probes)
+        .filter(([, probe]) => typeof probe?.ok === 'boolean').map(([key, { ok }]) => [key, { ok }]));
+    }
+    if (plane.toolchains) {
+      plane.toolchains = Object.fromEntries(Object.entries(plane.toolchains)
+        .map(([key, value]) => [key, Boolean(value) && value !== 'unauth' && value !== 'installed']));
+    }
+  }
+  if (!overBudget() || capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerHostCards: true })) return true;
+
+  const byHost = new Map(directory.agents.map((agent) => [agent.hostId, agent]));
+  directory.agents = directory.agents.map((agent) => {
+    const workspaces = byHost.get(agent.workspacesFromHostId)?.workspaces ?? agent.workspaces;
+    return {
+      ...pick(agent, ['hostId', 'online', 'adapterType', 'machineGroupId', 'busy', 'activeTurnsCount', 'queuedTurnsCount',
+        'sdkAvailable', 'readonlyCapable', 'roles']),
+      controlPlane: pick(agent.controlPlane, ['canCreatePr', 'toolchains']),
+      workspaces: workspaces.map(({ workspaceId, git }) => ({
+        workspaceId, git: pick(git, ['repo', 'pushHealth', 'canGitPush', 'canCreatePr']),
+      })),
+    };
+  });
+  shareIdenticalDirectoryWorkspaces(directory.agents);
+  directory.groups = [];
+  for (const key of ['hubControlPlane', 'policy', 'activeGuardCount', 'serverTasks']) delete directory[key];
+  return !overBudget() || capDirectoryWorkOrders(directory, overBudget, totalCount);
 }
 
 async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false, nowMs = Date.now() } = {}) {
@@ -1154,8 +1250,9 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
   const lines = [
     '[Super Master 总助手行为约束]',
     '你是用户的全局总助手（Super Master），负责全局发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
-    '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；如有 workspacesFromHostId，读取该卡片的同等工作区清单。delegatedWorkOrders 中的 index 指向 activeWorkOrders 中从 0 开始的位置。需要完整工单详情时调用 get_task_status。优先复用足够新的定时简报或群结论并标注时间戳。',
+    '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；如有 workspacesFromHostId，读取该卡片的同等工作区清单。delegatedWorkOrders 中的 index 指向 activeWorkOrders 中从 0 开始的位置。activeWorkOrdersTruncated 表示工单索引不完整（详见 activeWorkOrdersTotalCount）；用 get_task_status 查询完整台账或单笔详情。优先复用足够新的定时简报或群结论并标注时间戳。',
     '- 对已登记 GitHub 工作区的 PR 列表与当前 head SHA 检查摘要，先调用 list_repo_pull_requests（无需派单或额外模型调用）。仅需列表时关闭 includeChecks；unknown 或 unavailable 不代表无 PR 或 CI 通过。缺少 GitHub 读取权限时，再使用具备授权的宿主做只读查证。',
+    '- GitHub 登录、令牌有效期或刷新诊断先调用 get_github_auth_status，按需指定 hostId、profileId；它只读脱敏心跳记录，不派单、不读取凭据文件。只需状态时关闭 includeEvents。',
     `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：dispatch_task 默认省略 roomId，仅用户明确指定项目群时才传；严禁跨项目/敏感域转发私密正文。先核查 controlPlane.toolchains（node/git/python/gh/az）、git.pushHealth 和同仓 PR 能力：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。不得派写单到 pushHealth=blocked 节点。',
     '   二层：新建同仓实现/重构直派用 projectRepo + candidateHostIds（只列满足 Playwright/MCP 等任务要求的节点），Hub 按 fresh loadSummary、queuedTurnsCount/activeTurnsCount 与 machineGroupId 分流；未知不算空闲，单机错峰。明确指定宿主/工作区或续跑时用 targetHostId；未推送断点保留本机须记录理由，不绕门禁。',

@@ -425,6 +425,15 @@ Hub reuses the repository-bound pre-merge read token if configured; use a
 read-authorized host for other private repositories. Snapshot CI is not
 pre-merge evidence or approval.
 
+On both adapters, Chief can call `get_github_auth_status` to inspect sanitized
+GitHub Auth heartbeats without dispatching an agent or reading credentials.
+It requires the main Super Master session and its source message, and only
+reports accessible hosts. `hostId` selects a host; `profileId` selects hosts
+that report the named profile. Set `includeEvents: false` for current status
+only. If the event budget is exceeded, `recentEventsTruncated` and
+`recentEventsTotalCount` describe the omitted history; use a host or profile
+filter if the summaries alone exceed the budget.
+
 On Copilot, the restricted main session and a targeted GitHub ask request
 only named read tools. A targeted ask fails before prompting if PR, Issue,
 or Actions capabilities are missing or an unapproved tool is present.
@@ -541,8 +550,12 @@ The directory omits model inventories and non-Git folders first and flags
 discovery and history omissions. A host card with `workspacesFromHostId` shares
 the exact same compact Git workspace inventory as the referenced card. Very
 large MCP inventories collapse to authentication counts plus the WorkIQ status.
-Live and pending/preparing/verifying orders are never dropped; only an
-irreducible minimum index returns HTTP 413 `DIRECTORY_BUDGET_EXCEEDED`.
+Under heavier pressure, the directory compacts secondary telemetry and caps
+work-order pointers, preserving human decisions, verification, and running
+orders first, then `queued_blocked` and other orders. `activeWorkOrdersTruncated`
+and `activeWorkOrdersTotalCount` indicate when to use `get_task_status` for the
+full ledger. Only irreducible routing metadata for all accessible hosts can
+return HTTP 413 `DIRECTORY_BUDGET_EXCEEDED`.
 Legacy `?view=ledger` / `compact=1` remain budgeted index aliases, not the Web ledger.
 
 The independent Member/Owner-authenticated Web ledger is
