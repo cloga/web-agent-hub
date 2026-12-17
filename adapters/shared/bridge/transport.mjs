@@ -240,7 +240,8 @@ export const transportMethods = {
         status: busy ? 'busy' : 'online',
         busy,
         activeTurnsCount,
-        queuedTurnsCount: diag.queuedTurns,
+        // Session ordering alone does not signal host-wide congestion to Hub routing.
+        queuedTurnsCount: this.maxConcurrentTurns === Infinity ? 0 : diag.queuedTurns,
         ...this.hostTelemetry.snapshot(),
         activeSessionIds,
         drainingSessionIds,

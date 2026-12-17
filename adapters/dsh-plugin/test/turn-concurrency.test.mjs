@@ -68,6 +68,33 @@ function harness(t, adapterType, options = {}) {
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
+    const h = harness(t, adapterType);
+    const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);
+    const running = ids.map((id) => h.start(id, '', {}, undefined, id));
+    await until(() => h.calls.length + h.bridge.getActiveTurnDiagnostics().queuedTurns === ids.length);
+    assert.equal(h.calls.length, ids.length, 'all sessions reach the runner before any turn completes');
+    await h.bridge.sendHeartbeat();
+    const heartbeat = h.requests.find((r) => r.url.endsWith('/heartbeat')).body;
+    assert.deepEqual([heartbeat.activeTurnsCount, heartbeat.queuedTurnsCount], [6, 0]);
+
+    await h.start('followup', '', {}, undefined, ids[0]);
+    assert.equal(h.gates.has('followup'), false);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    let drained = 0;
+    h.bridge.startDraining(() => drained++);
+    assert.equal(drained, 0);
+
+    for (const id of ids) h.gates.get(id)();
+    await Promise.all(running);
+    await until(() => h.gates.has('followup'));
+    assert.equal(drained, 0);
+    assert.ok(h.calls.every(({ signal }) => !signal.aborted));
+    h.gates.get('followup')();
+    await until(() => drained === 1);
+    assert.equal(h.bridge.hasActiveWork(), false);
+  });
+
   test(`${adapterType}: bounded cross-session admission counts preparation and recovers after cancellation and failure`, async (t) => {
     const preparation = Promise.withResolvers();
     t.after(() => preparation.resolve({ ok: true }));
@@ -313,7 +340,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await until(() => h.calls.length === 3);
   });
 
-  test(`${adapterType}: heartbeat reports active, queued and draining work`, async (t) => {
+  test(`${adapterType}: heartbeat reports active and draining work without counting uncapped session queues`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'a');
     h.start('b', 'b');
@@ -325,7 +352,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.bridge.sendHeartbeat();
     const body = h.requests.find((req) => req.url.endsWith('/heartbeat')).body;
     assert.equal(body.activeTurnsCount, 2);
-    assert.equal(body.queuedTurnsCount, 3);
+    assert.equal(body.queuedTurnsCount, 0);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 3);
     assert.deepEqual([...body.activeSessionIds].sort(), ['older-session', 'room']);
     assert.deepEqual(body.drainingSessionIds, ['older-session']);
     assert.equal(body.busy, true);
