@@ -9,9 +9,14 @@
 - Exhausted `lead_triage_incomplete` orders appear in Needs Decision, without
   creating an approval or relaxing an existing one. The factory patrol posts
   one durable notice per exhausted order. A stalled dependency records `stalled`,
-  `stallReason`, and `stalledAt` and durably queues one read-only wake for the
-  dispatching member's Super Master, including in shared Groups. Polling rechecks
-  authorization. A live successor or unknown PR state is not proof of terminality.
+  `stallReason`, and `stalledAt` and durably queues one read-only wake per stall
+  episode for the dispatching member's Super Master, including in shared Groups.
+  A confirmed recovery or different blocker permits a later wake; an unavailable
+  PR read alone does not reset an episode. Poll and native replay recheck the
+  episode and authorization. Confirmed-idle receiptless wakes clear silently;
+  native-context rejection can replay once, with failures kept out of the user
+  queue. Unreachable or deferred notices do not consume the patrol's claim budget.
+  Active recovery on the root or a valid successor suppresses stall detection.
   The scheduler's permanent-block, promotion and quiet-window P0 rules still apply.
 - An online host's running execution node can fail with
   `orphan_running_turn_lost` after three consecutive complete heartbeat

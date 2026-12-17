@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
@@ -292,8 +293,12 @@ async function evaluateWorkOrderDependencies(workOrder, {
   const prKey = ({ repo, prNumber }) => `${repo}#${prNumber}`;
   const unresolvedLinkedRecovery = (order) => [order.supersededBy, order.continuationReservation?.replacement]
     .some((ref) => ref && (ref.roomId !== order.roomId || !lineage.byId.has(ref.workOrderId)));
-  const hasActiveRecovery = (order) => unresolvedLinkedRecovery(order)
-    || (!isClosed(order) && order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasExhaustedLeadTriage(order))
+  const hasInFlightRecovery = (order) => unresolvedLinkedRecovery(order)
+    || (!isClosed(order) && (prerequisiteQuietSince(order, nowMs) === Infinity
+      || order.triageState === 'needs_lead_triage' || order.verificationReworkPending
+      || ['pending_verification', 'preparing', 'verifying', 'needs_lead_triage'].includes(order.verificationStatus)
+      || (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE && !hasExhaustedLeadTriage(order))));
+  const hasActiveRecovery = (order) => hasInFlightRecovery(order)
     || (!terminalStallStatus(order, { pr: true }) && !isUnreachable(order, nowMs));
 
   async function inspect(parent, dep) {
@@ -315,15 +320,17 @@ async function evaluateWorkOrderDependencies(workOrder, {
         && lineage.prBindings.get(order.workOrderId)?.prNumber === dep.prNumber)
         .sort((a, b) => orderTime(b.createdAt) - orderTime(a.createdAt) || b.workOrderId.localeCompare(a.workOrderId))[0];
       const stalled = terminalStallStatus(tracked, { pr: true });
-      let stallReason;
-      if (stalled && !unresolvedLinkedRecovery(tracked)) {
-        const { candidates, truncated } = lineage.trace(tracked, parent);
-        if (!truncated && !candidates.some((order) => order !== tracked
-          && !lineage.waitsOn(order, tracked, parent) && hasActiveRecovery(order))) {
+      let stallReason, stallUncertain;
+      if (stalled) {
+        const { candidates, predecessors = [], truncated } = lineage.trace(tracked, parent);
+        stallUncertain = truncated;
+        if (!truncated && !predecessors.some(hasInFlightRecovery)
+          && !candidates.some((order) => !lineage.waitsOn(order, tracked, parent) && hasActiveRecovery(order))) {
           stallReason = `pr:${prKey(dep)}:${stalled}`;
         }
       }
-      return { dep, pending: true, stallReason, reason: pr?.unavailable
+      return { dep, pending: true, stallReason, stallUncertain: stallUncertain || pr?.state !== 'open',
+        reason: pr?.unavailable
         ? `Waiting for GitHub PR ${dep.repo}#${dep.prNumber} status (temporarily unavailable).`
         : `Waiting for PR ${dep.repo}#${dep.prNumber} to merge.` };
     }
@@ -384,8 +391,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
     const live = valid.filter((order) => !isUnreachable(order, nowMs)
       && !(externalMergeOnly(order) && order.verificationStatus === 'merged_externally')
       && (activeAppends.has(order) || !sharesReopenedPr(lineage.prBindings.get(order.workOrderId))));
-    const stalledDelivery = !truncated && !valid.some((order) => order !== root && hasActiveRecovery(order))
-      && !valid.some(unresolvedLinkedRecovery)
+    const stalledDelivery = !truncated && !valid.some(hasActiveRecovery)
       && valid.filter((order) => terminalStallStatus(order))
         .sort((a, b) => Number(a === root) - Number(b === root) || orderTime(b.createdAt) - orderTime(a.createdAt)
           || b.workOrderId.localeCompare(a.workOrderId))[0];
@@ -393,7 +399,8 @@ async function evaluateWorkOrderDependencies(workOrder, {
       const binding = lineage.prBindings.get(order.workOrderId);
       if (canUseMergeReceipt(order, binding) && !isRejectedDelivery(order) && !activeAppends.has(order)
         && !sharesReopenedPr(binding)) {
-        if (!stalledDelivery && (!Number.isFinite(quietSince) || (monitor && !fitsQuietWindow(quietSince)))) {
+        if (!stalledDelivery && (!Number.isFinite(quietSince)
+          || (monitor && (valid.some(hasInFlightRecovery) || !fitsQuietWindow(quietSince))))) {
           unavailable ||= typeof prReader === 'function';
           continue;
         }
@@ -412,7 +419,7 @@ async function evaluateWorkOrderDependencies(workOrder, {
     const stallReason = stalledDelivery && !unavailable
       ? `work_order:${stalledDelivery.workOrderId}:${terminalStallStatus(stalledDelivery)}` : '';
     return {
-      stallReason,
+      stallReason, stallUncertain: truncated || Boolean(stalledDelivery && unavailable),
       dep, live, quietSince, rootStale, pending: truncated || unavailable,
       pendingReason: truncated ? 'lineage exceeds the exploration limit' : 'GitHub PR status is unavailable',
       reason: externalMergeOnly(root)
@@ -502,12 +509,16 @@ async function evaluateWorkOrderDependencies(workOrder, {
     });
   }
   const blockers = permanent.length ? permanent : waiting;
-  const stallReason = nodes.get(workOrder.workOrderId).find((check) => check.stallReason && !check.ready)?.stallReason;
+  const checks = nodes.get(workOrder.workOrderId);
+  const stalls = checks.filter((check) => check.stallReason && !check.ready);
+  const keyOf = ({ dep }) => JSON.stringify([dep.kind, dep.roomId, dep.workOrderId, dep.repo, dep.prNumber]);
+  const uncertainStallKeys = checks.filter((check) => check.stallUncertain).map(keyOf);
   return {
     state: permanent.length ? 'permanently_blocked' : waiting.length ? 'waiting' : 'ready',
     reason: blockers.map((item) => item.reason).join(' '),
     blockers,
-    ...(stallReason ? { stallReason } : {}),
+    ...(stalls.length ? { stallReason: stalls[0].stallReason, stallEntries: stalls.map((check) => [keyOf(check), check.stallReason]) } : {}),
+    ...(uncertainStallKeys.length ? { uncertainStallKeys } : {}),
     ...(resolutions.length ? { resolutions } : {}),
     ...(monitor ? { stallEvidence: { deadPrerequisites: nodes.get(workOrder.workOrderId)
       .filter(staleBroken).map(({ dep }) => dep.workOrderId), recoverable } } : {}),
@@ -543,17 +554,41 @@ function dependencyRecoveryPatch(order, resolutions, at) {
     ? { dependencyRecovery: { at, resolutions } } : {};
 }
 
+function dependencyStallFields(previous, { stallReason, stallEntries = [], uncertainStallKeys = [] }, checkedAt) {
+  const observed = new Map(stallEntries);
+  for (const [key, reason] of previous?.stallEntries || []) {
+    if (!observed.has(key) && uncertainStallKeys.includes(key)) observed.set(key, reason);
+  }
+  if (!observed.size) {
+    if (uncertainStallKeys.length && previous?.stalled && !previous.stallEntries) {
+      const { stalled, stallReason, stalledAt, stallKey, stallEpisodeId } = previous;
+      return { stalled, stallReason, stalledAt, ...(stallKey ? { stallKey } : {}), ...(stallEpisodeId ? { stallEpisodeId } : {}) };
+    }
+    return {};
+  }
+  const entries = [...observed].sort(([a], [b]) => a.localeCompare(b));
+  const stallKey = createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+  const same = previous?.stalled && (previous.stallKey
+    ? previous.stallKey === stallKey : previous.stallReason === stallReason);
+  if (same) return {
+    stalled: true, stallReason: previous.stallReason, stalledAt: previous.stalledAt || checkedAt,
+    stallKey, stallEntries: entries,
+    ...(previous.stallEpisodeId ? { stallEpisodeId: previous.stallEpisodeId } : {}),
+  };
+  return { stalled: true, stallReason: stallReason || entries[0][1], stallKey, stallEntries: entries,
+    stalledAt: checkedAt, stallEpisodeId: randomUUID() };
+}
+
 async function persistQueuedDependencyEvaluation(store, order, evaluation, {
   nowMs, recoverable = null, archivedPhase = false, closedPrerequisitePr = false, leaseToken = '', monitorStallOnly = false,
 }) {
-  const { state: status, blockers, reason, waitingOn, resolutions = [], stallReason } = evaluation;
+  const { state: status, blockers, reason, waitingOn, resolutions = [] } = evaluation;
   const previous = order.dependencyState;
   const checkedAt = new Date(nowMs).toISOString();
   const patch = {};
-  const stall = !archivedPhase && stallReason ? {
-    stalled: true, stallReason, stalledAt: previous?.stallReason === stallReason ? previous.stalledAt || checkedAt : checkedAt,
-  } : {};
-  const stallChanged = (previous?.stalled === true) !== Boolean(stall.stalled) || previous?.stallReason !== stall.stallReason;
+  const stall = archivedPhase ? {} : dependencyStallFields(previous, evaluation, checkedAt);
+  const stallChanged = (previous?.stalled === true) !== Boolean(stall.stalled) || previous?.stallReason !== stall.stallReason
+    || previous?.stallEpisodeId !== stall.stallEpisodeId || previous?.stallKey !== stall.stallKey;
 
   if (monitorStallOnly) {
     if (!stallChanged) return { workOrder: null, queueChanged: false };
@@ -566,8 +601,8 @@ async function persistQueuedDependencyEvaluation(store, order, evaluation, {
     Object.assign(patch, dependencyRecoveryPatch(order, resolutions, checkedAt));
   }
   const hostWait = isQueuedHostWait(previous);
-  if (!(recoverable && hostWait) && (previous?.status !== status || previous?.reason !== reason
-    || !isDeepStrictEqual(previous?.blockers, blockers) || hostWait !== (waitingOn === 'host') || stallChanged)) {
+  if (stallChanged || (!(recoverable && hostWait) && (previous?.status !== status || previous?.reason !== reason
+    || !isDeepStrictEqual(previous?.blockers, blockers) || hostWait !== (waitingOn === 'host')))) {
     patch.dependencyState = { status, blockers, reason, ...(waitingOn ? { waitingOn } : {}), checkedAt, ...stall };
   }
   const retiring = !monitorStallOnly && (archivedPhase || status === 'permanently_blocked');
@@ -639,5 +674,6 @@ module.exports = {
   isQueuedHostWait,
   dependencyRecoveryPatch,
   matchesQueuedDependencySnapshot,
+  dependencyStallFields,
   persistQueuedDependencyEvaluation,
 };

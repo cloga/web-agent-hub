@@ -755,6 +755,7 @@ test('explicit PR stalls require authoritative PR state and no live recovery in 
   const open = { state: 'open', merged: false };
   assert.equal((await evaluate(open)).stallReason, `pr:${repo}#27:blocked`);
   assert.equal((await evaluate(open, [early, latest, successor])).stallReason, undefined);
+  assert.equal((await evaluate(open, [early, { ...latest, continuationOf: lineageRef('early') }])).stallReason, undefined);
   assert.equal((await evaluate({ state: 'closed', merged: false })).stallReason, `pr:${repo}#27:closed_unmerged`);
   assert.equal((await evaluate({ unavailable: true })).stallReason, undefined);
   assert.equal((await evaluate({ state: 'closed', merged: true })).state, 'ready');
@@ -775,6 +776,27 @@ test('young PR-bound work-order dependencies surface a failed continuation witho
   assert.equal((await assess(child, { state: 'open', merged: false })).stallReason, 'work_order:child:failed');
   assert.equal((await assess({ ...child, status: 'running' }, { state: 'open' })).stallReason, undefined);
   assert.equal((await assess(child, { state: 'closed', merged: true })).state, 'ready');
+});
+
+test('a failed old continuation cannot mask active recovery on the dependency root', async () => {
+  const nowMs = Date.parse('2026-12-17T08:00:00Z');
+  const child = lineageOrder('child', { status: 'failed', prNumber: 27, continuationOf: lineageRef('root') });
+  const queue = lineageOrder('queue', { status: 'queued_blocked', dependsOn: [lineageRef('root')] });
+  let reads = 0;
+  for (const phase of [
+    { status: 'running' },
+    { status: 'completed', verificationStatus: 'verifying' },
+    { status: 'failed', verificationReworkPending: true },
+    { status: 'failed', verificationStatus: 'lead_triage_incomplete', triageAttempts: 1, maxTriageAttempts: 2 },
+    { status: 'failed', verificationStatus: 'needs_lead_triage' },
+  ]) {
+    const root = lineageOrder('root', { prNumber: 27, createdAt: new Date(nowMs - 60 * 60_000).toISOString(), ...phase });
+    const result = await evaluateWorkOrderDependencies(queue, {
+      roomOrders: [root, child, queue], nowMs, monitor: true, prReader: async () => { reads++; return { state: 'open' }; },
+    });
+    assert.equal(result.stallReason, undefined, JSON.stringify(phase));
+    assert.equal(reads, 0, 'active recovery must retain the PR quiet window');
+  }
 });
 
 test('dependencies follow explicit, reverse, pivot and bound PR lineage to the actual live successor', async () => {

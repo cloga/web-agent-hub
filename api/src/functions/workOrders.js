@@ -97,6 +97,7 @@ const {
   evaluateWorkOrderDependencies,
   dependencyRecoveryPatch,
   matchesQueuedDependencySnapshot,
+  dependencyStallFields,
   persistQueuedDependencyEvaluation,
 } = require('../lib/workOrderDependencies');
 const {
@@ -4766,7 +4767,9 @@ async function handleUpdateWorkOrderDependencies(request) {
         dependsOn: depNorm.dependsOn,
         conflictScope: nextScope,
         conflictPaths: nextPaths,
-        dependencyState: { status: depEval.state, blockers: depEval.blockers, reason: depEval.reason || '', checkedAt: nowIso },
+        dependencyState: { status: depEval.state, blockers: depEval.blockers, reason: depEval.reason || '', checkedAt: nowIso,
+          ...dependencyStallFields(isDeepStrictEqual(latest.dependsOn || [], depNorm.dependsOn)
+            ? latest.dependencyState : null, depEval, nowIso) },
         updatedAt: nowIso,
       },
       result: true,

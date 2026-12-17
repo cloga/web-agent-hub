@@ -2424,6 +2424,8 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.ok(uncertain);
     assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [uncertain]), []);
     fault.mock.restore();
+    t.mock.method(Date, 'now', () => nowMs + 120_001);
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
     await run(nowMs + 120_001);
     const wakes = await store.listPendingTurns(hostId);
     assert.equal(wakes.length, 1);
@@ -2450,6 +2452,120 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(classifyWorkOrder(projected.find((order) => order.workOrderId === 'exhausted')), 'needs_decision');
     assert.notEqual(classifyWorkOrder(projected.find((order) => order.workOrderId === 'not_exhausted')), 'needs_decision');
   });
+
+  for (const mode of ['receiptless', 'native_context', 'replay_orphan', 'episode']) {
+    test(`store parity [${name}]: dependency wake lifecycle (${mode})`, async (t) => {
+      const store = create();
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ['Date'], now });
+      const roomId = 'sm_dependency';
+      const hostId = 'worker';
+      const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+      const previousMembers = process.env.HUB_MEMBERS_JSON;
+      process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+      t.after(() => {
+        if (previousMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+        else process.env.HUB_MEMBERS_JSON = previousMembers;
+      });
+      await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+      await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+      await store.createSession({ sessionId: roomId, memberId: 'owner', hostId, isSuperMaster: true });
+      const scope = { ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId] };
+      const upstream = (id, status) => store.createWorkOrder(roomId, { ...scope, workOrderId: id, status });
+      const downstream = (id, blocker) => store.createWorkOrder(roomId, { ...scope, workOrderId: id, status: 'queued_blocked',
+        dependsOn: [{ kind: 'verified', roomId, workOrderId: blocker }] });
+      const sweep = (offset = 0) => runFactoryMetamonitor({ store, nowMs: now + offset, members });
+      const pending = () => store.listPendingTurns(hostId);
+      const complete = (turnId, fields = {}) => handleAppendMessage({ params: { sessionId: roomId }, json: async () => ({
+        role: 'assistant', content: 'Reviewed the dependency', turnId, ...fields,
+      }) }, { store, authenticatedHost: { hostId } });
+      const recover = (offset) => sessionQueue.recoverHostQueues(store, hostId, {
+        now: now + offset, idle: true, activeSessionIds: [], activeTurnIds: [],
+        hostStartedAt: new Date(now + 500).toISOString(), orphanIdleGraceMs: 1, orphanIdleConfirmMs: 1,
+      });
+      await upstream('first', 'failed');
+      await downstream('blocked', 'first');
+      await sweep();
+      const [wake] = await pending();
+      assert.ok(wake);
+      await store.ackPendingTurn(hostId, wake.turnId);
+      if (mode === 'receiptless') {
+        const active = () => store.getSession(roomId);
+        await recover(1000);
+        assert.ok((await active()).superMasterActiveTurns[wake.turnId], 'one absent heartbeat is not sufficient');
+        await recover(2000);
+        assert.equal((await active()).superMasterActiveTurns[wake.turnId], undefined);
+        assert.equal((await active()).queueActiveTurns[wake.turnId], undefined);
+        assert.ok(!(await store.listMessages(roomId)).some((message) => message.turnId === wake.turnId));
+        await upstream('second', 'failed');
+        await downstream('next', 'second');
+        await sweep(3000);
+        assert.match((await pending())[0]?.envelope.payload.prompt || '', /sm_dependency\/next/);
+      } else if (mode === 'native_context' || mode === 'replay_orphan') {
+        const rejected = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+          content: 'Host-private SDK error' };
+        const replay = await complete(wake.turnId, rejected);
+        assert.equal(replay.jsonBody.nativeContextReplayed, true);
+        const [retry] = await pending();
+        assert.match(retry.turnId, /^t_native_wake_/);
+        assert.equal(retry.envelope.payload.localEditPolicy, 'orchestrate_only');
+        assert.equal((await sessionQueue.filterQueuePendingTurns(store, [retry], { forHostPoll: true })).length, 1);
+        if (mode === 'native_context') {
+          const failed = await complete(retry.turnId, rejected);
+          assert.equal(failed.jsonBody.message.hidden, true);
+          assert.doesNotMatch(failed.jsonBody.message.content, /Host-private SDK error/);
+        } else {
+          await store.ackPendingTurn(hostId, retry.turnId);
+          await store.updateSession(roomId, { queueActiveTurns: {} });
+          await recover(1000);
+          assert.ok((await store.getSession(roomId)).queueActiveTurns[retry.turnId], 'restore the split replay registration');
+          await recover(2000);
+          assert.ok(!(await store.listMessages(roomId)).some((message) => message.turnId === retry.turnId));
+        }
+        assert.deepEqual((await store.getSession(roomId)).superMasterActiveTurns, {});
+      } else {
+        assert.equal((await complete(wake.turnId)).status, 201);
+        const setStatus = (status, verificationStatus) => store.mutateWorkOrder(roomId, 'first', () => ({
+          patch: { status, verificationStatus },
+        }));
+        await setStatus('running', '');
+        await sweep(1000);
+        assert.equal((await store.getWorkOrder(roomId, 'blocked')).dependencyState.stalled, undefined);
+        await setStatus('failed', '');
+        await Promise.all([sweep(2000), sweep(2000)]);
+        const [next] = await pending();
+        assert.ok(next, 'the same blocker can stall again after a recovery');
+        assert.notEqual(next.turnId, wake.turnId);
+        assert.equal((await pending()).length, 1);
+        assert.equal((await complete(next.turnId)).status, 201);
+        await upstream('second', 'failed');
+        await store.mutateWorkOrder(roomId, 'blocked', () => ({
+          patch: { dependsOn: [{ kind: 'verified', roomId, workOrderId: 'second' }] },
+        }));
+        await sweep(3000);
+        const [changed] = await pending();
+        assert.ok(changed, 'a replacement blocker gets a fresh wake');
+        assert.notEqual(changed.turnId, next.turnId);
+      }
+      if (mode !== 'episode') {
+        if (mode === 'receiptless') {
+          const [next] = await pending();
+          assert.equal((await complete(next.turnId)).status, 201);
+        }
+        t.mock.timers.tick(300_000);
+        await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+        await store.createWorkOrder(roomId, { ...scope, workOrderId: 'ordinary_followup', status: 'completed', verificationStatus: 'verified' });
+        const { workOrder } = await registerWorkOrderFollowup(store, roomId, 'ordinary_followup', {
+          precondition: { kind: 'verified' }, nextGoal: 'Verify delivery', ownerMemberId: 'owner', ownerSuperMasterSessionId: roomId,
+        });
+        const followed = await wakeWorkOrderFollowup({
+          store, order: workOrder, authorizeRunner: async () => true, buildRunnerContext: async () => ({ member: members[0] }),
+          dispatch: require('../src/lib/sessionTurnDispatch').dispatchTurnStartReliably,
+        });
+        assert.equal(followed.followupHook.status, 'enqueued', 'a normal follow-up can run after dependency-wake recovery');
+      }
+    });
+  }
 
   test(`store parity [${name}]: a confirmed worker restart bypasses same-runtime orphan confirmation`, async () => {
     const store = create();

@@ -39,18 +39,19 @@ const {
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const {
   DEAD_PREREQUISITE_AGE_MS, createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
-  isQueuedHostWait, persistQueuedDependencyEvaluation,
+  dependencyStallFields, isQueuedHostWait, persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 const { matchesDependencyScope } = require('./workOrderLineage');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { isInteractiveSuperMasterSession } = require('./superMaster');
-const { DEPENDENCY_STALL_WAKE, hasStalledDependency, recordDependencyStallWake } = require('./workOrderDependencyWake');
+const { DEPENDENCY_STALL_WAKE, hasStalledDependency, currentDependencyStallNotice,
+  recordDependencyStallWake } = require('./workOrderDependencyWake');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
 
-async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, content }) {
+async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, content }, budget) {
   if (!member || order.closureNotices?.[kind]?.deliveredAt) return;
   const parent = await resolveLeadTriageParent(store, order);
   if (!parent || parent.memberId !== member.memberId || !isInteractiveSuperMasterSession(parent)) return;
@@ -66,6 +67,7 @@ async function recordClosureNotice(store, order, member, nowMs, { kind, eligible
     return { patch: { closureNotices: { ...current.closureNotices, [kind]: next } }, result: next };
   });
   if (!claim.result) return;
+  budget.claimed();
   const { sessionId, previousSessionId, leaseUntil } = claim.result;
   const messageId = `m_closure_${hashId([kind, roomId, workOrderId])}`;
   const previouslyDelivered = previousSessionId && await store.getInsertedMessage(previousSessionId, messageId);
@@ -805,6 +807,11 @@ async function evaluateSchedulerFollowupPlane({
   const verifiedMergeCandidates = [];
   const stalledHandbacks = [];
   const failedItems = [];
+  const noticeBudget = {
+    wrote: () => { dependencyRepair.businessWrites = true; },
+    claimed: () => { dependencyRepair.noticesRemaining--; dependencyRepair.businessWrites = true; },
+    enqueued: () => { dependencyRepair.wakesEnqueued++; },
+  };
   let nodes;
   const mayPersistDependency = async (order) => {
     const room = sessionById.get(order.roomId);
@@ -818,22 +825,23 @@ async function evaluateSchedulerFollowupPlane({
       && await canAccessWorkOrderTargets(store, member, order, nodes);
   };
   const notify = async (order, spec) => {
-    const prior = order.closureNotices?.[spec.kind];
     const isDependencyWake = spec.kind === DEPENDENCY_STALL_WAKE;
-    if (!(dependencyRepair?.noticesRemaining > 0) || (prior?.deliveredAt && (!isDependencyWake || prior.turnId))) return;
+    const prior = isDependencyWake ? currentDependencyStallNotice(order) : order.closureNotices?.[spec.kind];
+    if (!(dependencyRepair?.noticesRemaining > 0) || prior?.deliveredAt) return;
     const ownerId = order.createdBy?.memberId || sessionById.get(order.roomId)?.memberId;
-    dependencyRepair.noticesRemaining--;
+    const member = members.find((candidate) => candidate.memberId === ownerId);
+    if (!member) return;
     try {
       roomSweepSignal()?.throwIfAborted();
-      const member = members.find((candidate) => candidate.memberId === ownerId);
       if (isDependencyWake) {
         const fallback = resolveAuthoritativeSuperMasterSession([...sessionById.values()].filter(isInteractiveSuperMasterSession), ownerId);
-        if (await recordDependencyStallWake(store, order, member, fallback, nowMs) === true) dependencyRepair.wakesEnqueued++;
+        await recordDependencyStallWake(store, order, member, fallback, nowMs, noticeBudget);
       } else {
-        await recordClosureNotice(store, order, member, nowMs, spec);
+        await recordClosureNotice(store, order, member, nowMs, spec, noticeBudget);
       }
     } catch (error) {
-      failedItems.push({ kind: 'work_order_closure_notice_failed', roomId: order.roomId, workOrderId: order.workOrderId,
+      dependencyRepair.noticeFailures.set(JSON.stringify([order.roomId, order.workOrderId, spec.kind]), {
+        kind: 'work_order_closure_notice_failed', roomId: order.roomId, workOrderId: order.workOrderId,
         reason: redact(error?.message || String(error), 160) });
     }
   };
@@ -893,18 +901,21 @@ async function evaluateSchedulerFollowupPlane({
         const recoverable = depEval.stallEvidence.recoverable;
         if (dependencyRepair?.remaining > 0 && await mayPersistDependency(order)) {
           roomSweepSignal()?.throwIfAborted();
-          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, {
+          const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, order, depEval, {
             nowMs, recoverable: recoverable.length ? recoverable : null, monitorStallOnly: !recoverable.length,
           });
+          if (queueChanged) current = null;
           if (updated) {
             current = updated;
             dependencyRepair.remaining--;
+            dependencyRepair.businessWrites = true;
             if (recoverable.length) dependencyRecoveries.push({
               roomId: updated.roomId, workOrderId: updated.workOrderId, ...updated.dependencyRecovery,
             });
           }
         }
       } catch (error) {
+        current = null;
         failedItems.push({
           kind: 'queued_dependency_reconciliation_failed', roomId: order.roomId, workOrderId: order.workOrderId,
           reason: redact(error?.message || String(error), 160),
@@ -917,7 +928,12 @@ async function evaluateSchedulerFollowupPlane({
       const promotionStallMs = followedReplacement ? Math.max(stallMs, DEAD_PREREQUISITE_AGE_MS) : stallMs;
       const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
-      if (depEval?.stallReason && hasStalledDependency(current)) await notify(current, stalledDependencyNotice);
+      if (depEval?.stallReason && hasStalledDependency(current)
+        && (current !== order || current.dependencyState.stallEpisodeId === dependencyStallFields(
+          current.dependencyState, depEval, current.dependencyState.stalledAt,
+        ).stallEpisodeId)) {
+        await notify(current, stalledDependencyNotice);
+      }
       if (deadPrerequisites.length) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_dead_prereq',
@@ -1094,6 +1110,7 @@ async function evaluateSchedulerFollowupPlane({
   });
   const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
   const lastSuccessAt = isoOrNull(latestSuccessMs);
+  const reconciliationFailures = failedItems.concat([...(dependencyRepair?.noticeFailures?.values() || [])]);
   const summary = {
     ...base,
     [VERIFIED_MERGE_SCAN]: scan,
@@ -1105,17 +1122,17 @@ async function evaluateSchedulerFollowupPlane({
     stalledVerifiedMerges: stalledVerifiedMerges.slice(0, MAX_EVIDENCE_ITEMS),
     verifiedMergeChecks,
     stalledHandbacks: stalledHandbacks.slice(0, MAX_EVIDENCE_ITEMS),
-    failedItems: failedItems.slice(0, MAX_EVIDENCE_ITEMS),
+    failedItems: reconciliationFailures.slice(0, MAX_EVIDENCE_ITEMS),
   };
 
   if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
     return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
   }
-  if (failedItems.length > 0) {
+  if (reconciliationFailures.length > 0) {
     return {
       ...summary,
       state: PLANE_STATES.FAILED,
-      reason: `schedulerFollowup detected ${failedItems.length} exhausted recovery/reconciliation item(s).`,
+      reason: `schedulerFollowup detected ${reconciliationFailures.length} exhausted recovery/reconciliation item(s).`,
     };
   }
   const totalStalled = stalledQueuedBlocked.length + stalledFollowups.length
@@ -1836,7 +1853,7 @@ async function evaluateFactorySnapshot({
     ok: overallStatus === PLANE_STATES.HEALTHY,
     overallStatus,
     checkedAt: new Date(nowMs).toISOString(),
-    readOnly: !dependencyRepair?.recoveries.length && !dependencyRepair?.wakesEnqueued,
+    readOnly: !dependencyRepair?.businessWrites,
     modelCalls: 0,
     sideEffectsDispatched: dependencyRepair?.wakesEnqueued ?? 0,
     publishTriggered: false,
@@ -1926,7 +1943,7 @@ function compactStateForStorage(snapshot, priorState, intervalMs) {
 }
 
 /**
- * Persists the alert ledger and bounded dependency-state repairs, never dispatching work.
+ * Persists alerts and bounded dependency repairs, including owner wakes but not execution work.
  */
 async function runFactoryMetamonitor({
   store,
@@ -1947,7 +1964,8 @@ async function runFactoryMetamonitor({
   let savedSnapshot = null;
   let persisted = false;
   let persistError = null;
-  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES, wakesEnqueued: 0,
+  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES,
+    businessWrites: false, wakesEnqueued: 0, noticeFailures: new Map(),
     recoveries: [], prReads: new Map() };
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
@@ -1992,7 +2010,7 @@ async function runFactoryMetamonitor({
   if (!savedSnapshot) {
     savedSnapshot = await evaluateFactorySnapshot({
       store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds,
-    }, { ...dependencyRepair, remaining: 0 });
+    }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
     persistError ||= 'Concurrent metamonitor state update exceeded CAS retries.';
   }
 
