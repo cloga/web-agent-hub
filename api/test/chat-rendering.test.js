@@ -1831,3 +1831,85 @@ test('real browser: queued turn displays host queue reason instead of stale wait
     await site.close();
   }
 });
+
+test('real browser: runaway budget alert renders cleanly, upgrades warning to error, and restores via turn.state at 1280px and 360px', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, handleHubEvent } = window.uxFixture;
+          const now = Date.now();
+          state.messages.push({ messageId: 'u-runaway', turnId: 't-runaway', role: 'user', content: 'Review PR #1170' });
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-runaway',
+            ts: new Date(now).toISOString(),
+            payload: {
+              label: '运行预算告警：子代理 critic-final 已执行 25 步（阈值 25），请留意是否陷入反复调试。',
+              runawayAlert: {
+                code: 'critic_subagent_step_warn',
+                severity: 'warning',
+                label: '运行预算告警：子代理 critic-final 已执行 25 步（阈值 25），请留意是否陷入反复调试。',
+              },
+              traceRevision: 1,
+              totalCount: 1,
+              traceStartedAt: now - 30000,
+              step: { ordinal: 1, revision: 1, label: 'task', at: now - 30000, status: 'running' },
+            },
+          });
+        });
+        const live = page.locator('[data-live-single-stream]');
+        const alertBanner = live.locator('[data-live-runaway-alert]');
+        await alertBanner.waitFor({ state: 'visible', timeout: 3000 });
+        assert.equal(await alertBanner.getAttribute('data-severity'), 'warning');
+        assert.match(await alertBanner.textContent(), /运行预算告警：子代理 critic-final 已执行 25 步/);
+        assert.equal(await live.locator('.live-progress-note').count(), 0, 'runaway alert is not duplicated into timeline notes');
+        assert.equal(await live.locator('.live-progress-current').isVisible(), false, 'runaway alert is not duplicated as current hint');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px warning has no overflow`);
+
+        // Upgrade to error severity via reconnect turn.state snapshot
+        await page.evaluate(() => {
+          window.uxFixture.handleHubEvent({
+            type: 'turn.state',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-runaway',
+            ts: new Date().toISOString(),
+            payload: {
+              active: true,
+              turnId: 't-runaway',
+              startedAt: Date.now() - 60000,
+              traceRevision: 1,
+              totalCount: 1,
+              tools: [{ ordinal: 1, revision: 1, label: 'task', status: 'running' }],
+              runawayAlert: {
+                code: 'critic_subagent_step_cap',
+                severity: 'error',
+                label: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步，已自动中止以防空转。',
+              },
+            },
+          });
+        });
+        await alertBanner.filter({ hasText: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步' }).waitFor({ timeout: 3000 });
+        assert.equal(await alertBanner.getAttribute('data-severity'), 'error');
+        assert.ok(await alertBanner.evaluate((el) => el.classList.contains('is-error')));
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px error has no overflow`);
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});

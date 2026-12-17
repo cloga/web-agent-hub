@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const ISSUE_PATROL_CATEGORY = 'delivery_ledger_omission';
 const CATEGORIES = [
   'api_5xx', 'work_order_failure', 'ask_agents_error', 'host_upgrade_issue', 'game_fallback', 'silent_degradation',
-  'cadence_failure', ISSUE_PATROL_CATEGORY,
+  'cadence_failure', 'runaway_turn', ISSUE_PATROL_CATEGORY,
 ];
 const TTL_MS = 7 * 86400000;
 const MAX_RECORDS = 500;
@@ -204,8 +204,93 @@ async function recordHostGhPushContradiction(store, host) {
   });
 }
 
+async function recordRunawayTurn(store, {
+  runaway,
+  memberId = '',
+  sessionId = '',
+  workOrderId = '',
+  hostId = '',
+  turnId = '',
+} = {}) {
+  if (!store || typeof store.recordAnomaly !== 'function') return;
+  if (!runaway || typeof runaway !== 'object') return;
+  const breach = runaway.breach && typeof runaway.breach === 'object' ? runaway.breach : null;
+  const alerts = Array.isArray(runaway.alerts) ? runaway.alerts.filter((a) => a && typeof a === 'object') : [];
+  const latestAlert = runaway.latestAlert && typeof runaway.latestAlert === 'object'
+    ? runaway.latestAlert
+    : alerts.at(-1) || null;
+  const primary = breach || latestAlert;
+  if (!primary) return;
+  const code = String(primary.code || (breach ? 'runaway_breach' : 'runaway_warn')).slice(0, 64);
+  const severity = breach ? 'error' : 'warning';
+  const rawStats = runaway.stats && typeof runaway.stats === 'object' ? runaway.stats : {};
+  const stats = {
+    rootToolCalls: Number.isSafeInteger(rawStats.rootToolCalls) ? Math.max(0, rawStats.rootToolCalls) : 0,
+    maxSubagentSteps: Number.isSafeInteger(rawStats.maxSubagentSteps) ? Math.max(0, rawStats.maxSubagentSteps) : 0,
+    maxCriticSubagentSteps: Number.isSafeInteger(rawStats.maxCriticSubagentSteps) ? Math.max(0, rawStats.maxCriticSubagentSteps) : 0,
+    criticRounds: Number.isSafeInteger(rawStats.criticRounds) ? Math.max(0, rawStats.criticRounds) : 0,
+  };
+  await recordAnomaly(store, {
+    category: 'runaway_turn',
+    severity,
+    source: breach ? 'runaway_circuit_breaker' : 'runaway_warning',
+    signalKey: `${breach ? 'breach' : 'warn'}:${code}`,
+    memberId,
+    sessionId,
+    workOrderId,
+    hostId,
+    message: primary.label || `Runaway turn ${breach ? 'circuit breaker triggered' : 'budget warning'} (${code})`,
+    sample: {
+      code,
+      breached: Boolean(breach),
+      turnId: String(turnId || '').slice(0, 100),
+      count: Number.isFinite(Number(primary.count)) ? Math.max(0, Math.floor(Number(primary.count))) : 0,
+      limit: Number.isFinite(Number(primary.limit)) ? Math.max(0, Math.floor(Number(primary.limit))) : 0,
+      ...(primary.subagentLabel ? { subagentLabel: redact(primary.subagentLabel, 48) } : {}),
+      alertCodes: alerts.slice(-6).map((a) => String(a.code || '').slice(0, 64)).filter(Boolean),
+      stats,
+    },
+  });
+}
+
+async function prepareRunawayTurnRecorder(store, { session, sessionId, hostId = '', body = {}, persistedMessage = null } = {}) {
+  const noop = async () => {};
+  noop.skip = () => {};
+  const runaway = body?.turnTelemetry?.runaway;
+  if (persistedMessage || !runaway) return noop;
+  let skipped = false;
+  const existingIds = new Set();
+  if (body.messageId && typeof store?.getMessage === 'function') {
+    const existing = await store.getMessage(sessionId, body.messageId).catch(() => null);
+    if (existing) return noop;
+  }
+  if (typeof store?.listMessages === 'function') {
+    const recent = await store.listMessages(sessionId, 200).catch(() => []);
+    if (Array.isArray(recent)) {
+      for (const item of recent) {
+        if (item && item.messageId) existingIds.add(item.messageId);
+      }
+    }
+  }
+  const flush = async (savedMessage) => {
+    if (skipped) return;
+    if (savedMessage?.status === 'cancelled') return;
+    if (savedMessage?.messageId && existingIds.has(savedMessage.messageId)) return;
+    await recordRunawayTurn(store, {
+      runaway,
+      memberId: session?.memberId || '',
+      sessionId,
+      workOrderId: session?.workOrderId || '',
+      hostId,
+      turnId: body.turnId || '',
+    });
+  };
+  flush.skip = () => { skipped = true; };
+  return flush;
+}
+
 module.exports = {
   CATEGORIES, ISSUE_PATROL_CATEGORY, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
   redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder,
-  recordUnifiedPremergeDegradation, recordHostGhPushContradiction,
+  recordUnifiedPremergeDegradation, recordHostGhPushContradiction, recordRunawayTurn, prepareRunawayTurnRecorder,
 };

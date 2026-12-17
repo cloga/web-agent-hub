@@ -249,6 +249,7 @@
     }
     const counted = (part) => Number.isSafeInteger(part.traceRevision);
     return { turnId, tools, totalCount, timelineNotes, processTurnId: parts.at(-1).turnId,
+      ...globalThis.LiveStreamTimeline?.mergeAlerts?.(parts),
       traceRevision: parts.some(counted) ? 0 : undefined,
       traceIncomplete: parts.some((part) => part.traceIncomplete || (!counted(part) && part.tools.length)),
     };
@@ -14821,6 +14822,7 @@
     }
     return {
       ...steering,
+      ...globalThis.LiveStreamTimeline?.patchAlert?.(stream, p),
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false, queuedReason: '', queuePosition: 0 } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),

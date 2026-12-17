@@ -680,6 +680,14 @@ function getToolCallId(data) {
   return typeof id === 'string' && id.length <= 256 ? id : '';
 }
 
+function resolveAbortError(signal, { preferReason = false } = {}) {
+  const reason = signal?.reason;
+  if (reason && (preferReason || reason.code === 'TURN_RUNAWAY_BREACH')) {
+    return reason instanceof Error ? reason : new Error(String(reason.message || reason));
+  }
+  return new Error('已取消执行');
+}
+
 /**
  * Parses one line from `copilot -p --output-format json --stream on` (JSONL)
  * and emits deltas/tools while isolating subagent events (`agentId`).
@@ -692,7 +700,7 @@ function hasCopilotProgress(type, data) {
   return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
 }
 
-export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle } = {}) {
+export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
@@ -716,6 +724,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     }
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
     onTool(finalSteps > 0 ? `${stage}：${safeLabel}（共 ${finalSteps} 步）` : `${stage}：${safeLabel}`);
+    onSubagentEvent?.({
+      type: etype.slice('subagent.'.length),
+      subId,
+      label: safeLabel,
+      steps: finalSteps,
+    });
     if (typeof onDeliveryLifecycle === 'function') {
       if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
         onDeliveryLifecycle(data.deliveryLifecycle);
@@ -762,6 +776,13 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           map.set(agentId, entry);
         }
         entry.steps += 1;
+        onSubagentEvent?.({
+          type: 'step',
+          subId: agentId,
+          label: entry.label,
+          steps: entry.steps,
+          toolName: rawName,
+        });
         if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
           state.lastSubagentHintAt = now;
           const toolName = sanitizeRelayText(rawName, 60) || 'tool';
@@ -1385,7 +1406,7 @@ export function createCopilotRunner({
           return;
         }
         if (signal && signal.aborted) {
-          reject(new Error('已取消执行'));
+          reject(resolveAbortError(signal));
           return;
         }
         const id = reqSeq++;
@@ -1520,15 +1541,16 @@ export function createCopilotRunner({
     };
 
     const onAbort = () => {
-      terminatedReason = '已取消执行';
-      rejectPending(retainTurnContext(new Error(terminatedReason), fullText, acpSessionId));
+      const abortErr = resolveAbortError(signal);
+      terminatedReason = abortErr.message;
+      rejectPending(retainTurnContext(abortErr, fullText, acpSessionId));
       killChild();
     };
     if (signal) {
       if (signal.aborted) {
         killChild();
         rl.close();
-        throw retainTurnContext(new Error('已取消执行'), fullText, acpSessionId);
+        throw retainTurnContext(resolveAbortError(signal), fullText, acpSessionId);
       }
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -1664,6 +1686,7 @@ export function createCopilotRunner({
     onDelta,
     onReset,
     onTool,
+    onSubagentEvent,
     onDeliveryLifecycle,
     interactiveWrap,
     leaseBudgets,
@@ -1747,6 +1770,7 @@ export function createCopilotRunner({
           onDelta: (chunk) => { cliTelemetry.recordDelta(chunk); onDelta(chunk); },
           onReset,
           onTool,
+          onSubagentEvent,
           onDeliveryLifecycle,
         });
       } catch {
@@ -1779,7 +1803,7 @@ export function createCopilotRunner({
       };
 
       const onAbort = () => {
-        finish(new Error('已取消执行'));
+        finish(resolveAbortError(signal));
         try { child.kill(); } catch {}
       };
       if (signal) {
@@ -3001,7 +3025,7 @@ export function createCopilotRunner({
           Promise.resolve().then(() => session.abort()).catch(() => {});
         }
       };
-      const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
+      const onAbort = () => triggerAbort(resolveAbortError(ctx.signal, { preferReason: isAsk }));
       const turnStartedAt = Date.now();
       const { leaseBudgets } = ctx;
       const stopLease = startTurnLease({
@@ -3016,7 +3040,7 @@ export function createCopilotRunner({
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
       try {
-        if (ctx.signal?.aborted) throw new Error('已取消执行');
+        if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
         if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         const sdkAttachments = (ctx.attachments || [])
