@@ -142,6 +142,21 @@ test('host startup and queue hints are live status, not completed narration', ()
   }
 });
 
+test('queue metadata stays out of an existing text and tool timeline through completion', () => {
+  const queueReason = '排队中（等待宿主机空余执行名额）…';
+  const stream = {
+    turnId: 'live', queued: true, queuedReason: queueReason, textEpoch: 1, text: 'Result', textAfter: 1,
+    textParts: [{ textEpoch: 0, text: 'Checking', after: 0 }],
+    totalCount: 1, tools: [{ ordinal: 1, label: 'Read', status: 'success' }],
+  };
+  const queued = parts(stream);
+  const completed = parts({ ...stream, queued: false, queuedReason: '' }, { completed: true });
+  const summarize = (items) => Array.from(items, (part) => part.text || part.rows[0].step.label);
+  assert.deepEqual(summarize(queued), ['Checking', 'Read', 'Result']);
+  assert.deepEqual(summarize(completed), summarize(queued));
+  assert.deepEqual(Array.from(completed, (part) => part.key), Array.from(queued, (part) => part.key));
+});
+
 test('runaway alert events update only the banner, even before the stream observes the alert', () => {
   const { patchAlert } = scope.window.LiveStreamTimeline;
   const progress = 'Examining the next file';

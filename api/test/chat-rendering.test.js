@@ -1660,19 +1660,36 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
   }
 });
 
+async function assertLiveStatusFooter(row) {
+  const footer = row.locator('[data-live-stream-status]');
+  await footer.waitFor({ state: 'visible' });
+  assert.ok(await footer.evaluate((node) => {
+    const timeline = node.previousElementSibling;
+    const bounds = node.getBoundingClientRect();
+    return timeline?.classList.contains('turn-timeline')
+      && bounds.top >= timeline.getBoundingClientRect().bottom
+      && bounds.right <= node.parentElement.getBoundingClientRect().right + 1
+      && document.documentElement.scrollWidth <= innerWidth;
+  }), 'live status is an unclipped sibling immediately after the timeline in DOM and visual order');
+}
+
 test('real browser: append-only timeline survives two tool boundaries and delayed history', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
   const site = await serveLocalSite();
   const browser = await launchBrowser();
   try {
-    for (const [width, theme] of [360, 390, 1280].flatMap((w) => ['business', 'tech', 'playful'].map((t) => [w, t]))) {
+    const modes = ['direct', 'super-master', 'room'];
+    for (const [width, theme, mode] of [360, 390, 1280].flatMap((w, i) =>
+      ['business', 'tech', 'playful'].map((t, j) => [w, t, modes[(i + j) % modes.length]]))) {
       const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block', reducedMotion: 'reduce' });
+      const persisted = Promise.withResolvers();
       try {
-        const prompt = { messageId: 'u-live', turnId: 't-live', role: 'user', content: 'Inspect the timeline', seq: 1 };
+        const root = mode === 'room' ? 'root-turn' : 't-live';
+        const prompt = { messageId: 'u-live', turnId: root, role: 'user', content: 'Inspect the timeline', seq: 1 };
         const saved = { messageId: 'a-live', turnId: 't-live', role: 'assistant', content: 'Final answer.', seq: 2,
-          executionTrace: ['Read', 'Search', 'Verify'], toolCallCount: 3 };
-        const persisted = Promise.withResolvers();
+          executionTrace: ['Read', 'Search', 'Verify'], toolCallCount: 3,
+          ...(mode === 'room' ? { senderId: 'host-0', participantId: 'host-0', replyToTurnId: root } : {}) };
         await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
         await page.route('**/api/sessions/chat/messages?limit=60', async (route) => {
           await persisted.promise;
@@ -1682,16 +1699,29 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         await page.evaluate(renderLocalState, 'idle');
         const first = '**Read `#334`** [record](https://example.test/record) [blocked](javascript:alert(1)) <img src=x onerror=alert(1)>';
         const second = `Checking \`${'long-path/'.repeat(20)}\`.`;
-        await page.evaluate(({ prompt, first, theme }) => {
+        const setup = ({ prompt, theme, mode }) => {
           document.documentElement.dataset.theme = theme;
           const { state, handleHubEvent } = window.uxFixture;
+          Object.assign(state.sessions[0], { kind: mode === 'room' ? 'room' : 'direct',
+            isSuperMaster: mode === 'super-master', participants: ['host-0'], turnRoots: { 't-live': prompt.turnId } });
           state.messages = [prompt];
           window.emitTimeline = (type, payload) => handleHubEvent({
             type, sessionId: 'chat', turnId: 't-live', hostId: 'host-0', ts: new Date().toISOString(), payload,
           });
-          window.emitTimeline('turn.delta', { delta: first, textEpoch: 0, textEnd: first.length });
-        }, { prompt, first, theme });
+        };
+        await page.evaluate(setup, { prompt, theme, mode });
+        await page.evaluate(() => window.emitTimeline('turn.state', {
+          active: true, startedAt: Date.now() - 4000, text: '', tools: [], traceRevision: 0, totalCount: 0,
+        }));
+        const live = page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]');
+        const footer = live.locator('[data-live-stream-status]');
         const timeline = page.locator('.turn-timeline');
+        await assertLiveStatusFooter(live);
+        assert.equal(await timeline.evaluate((node) => node.getBoundingClientRect().height), 0);
+        assert.equal(await footer.evaluate((node) => getComputedStyle(node).marginBlockStart), '0px');
+        assert.match(await footer.locator('.turn-elapsed.is-live').textContent(), /^0:\d\d$/);
+        await footer.evaluate((node) => { window.originalLiveFooter = node; });
+        await page.evaluate((delta) => window.emitTimeline('turn.delta', { delta, textEpoch: 0, textEnd: delta.length }), first);
         const text = (epoch) => timeline.locator(`[data-text-epoch="${epoch}"]`);
         const cards = timeline.locator('.live-process-card');
         const assertOrder = async (sequence) => {
@@ -1774,9 +1804,18 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         await page.evaluate((delta) => window.emitTimeline('turn.delta', { delta, textEpoch: 2, textEnd: delta.length }), saved.content);
         const fullOrder = ['0', 'tool_group', '1', 'tool_group', '2'];
         await assertOrder(fullOrder);
+        await assertLiveStatusFooter(live);
+        assert.ok(await footer.evaluate((node) => {
+          const bounds = node.getBoundingClientRect();
+          const viewport = document.getElementById('messages').getBoundingClientRect();
+          return node === window.originalLiveFooter && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom + 1;
+        }), 'the same status remains visible at the trailing edge after multi-step output');
+        assert.ok(await cards.nth(1).locator('summary').evaluate((node) => document.activeElement === node
+          && node.parentElement.open), 'the open disclosure retains focus while the next epoch streams');
         await text(2).evaluate((node) => window.originalParts.push([node, node.parentElement, node.firstChild, node.textContent]));
         await page.evaluate((length) => window.emitTimeline('turn.done', { length, traceRevision: 3, totalCount: 3 }), saved.content.length);
         await assertOrder(fullOrder);
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live, [data-live-stream-actions]').count(), 0);
         assert.deepEqual(await cards.evaluateAll((groups) => groups.map((group) => {
           const details = group.querySelector('details');
           const panel = document.getElementById(details.querySelector('summary').getAttribute('aria-controls'));
@@ -1786,6 +1825,8 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
         const final = page.locator('[data-message-id="a-live"]');
         await final.waitFor();
         await assertOrder(fullOrder);
+        assert.equal(await final.locator('.msg-actions .msg-action-copy').count(), 1);
+        assert.equal(await final.locator('.msg-actions .msg-action-reply').count(), 1);
         assert.ok(await alert.evaluate((node) => !node.nextElementSibling), 'one turn-level alert follows both groups and final prose');
         assert.ok(await final.evaluate((row) => window.originalParts.every(([node]) => row.contains(node))));
         assert.deepEqual(await page.evaluate(() => window.timelineViolations), [], 'no text node emptied, replaced or moved');
@@ -1798,18 +1839,20 @@ test('real browser: append-only timeline survives two tool boundaries and delaye
 
         await page.reload();
         await page.evaluate(renderLocalState, 'idle');
-        await page.evaluate(({ prompt, saved, theme }) => {
-          document.documentElement.dataset.theme = theme;
+        await page.evaluate(setup, { prompt, theme, mode });
+        await page.evaluate(({ prompt, saved }) => {
           const { state, renderMessages } = window.uxFixture;
           state.messages = [prompt, saved, { role: 'assistant', messageId: 'plain', turnId: 'plain', content: 'Text only.' }];
           renderMessages();
-        }, { prompt, saved, theme });
+        }, { prompt, saved });
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live').count(), 0);
         assert.equal(await page.locator('.live-process-card').count(), 1);
         assert.equal(await page.locator('.live-process-card details').getAttribute('open'), null);
         assert.ok(await final.evaluate((row) => row.querySelector('.live-process-card')
           .getBoundingClientRect().top < row.querySelector('.msg-bubble').getBoundingClientRect().top), 'legacy tools precede final text');
         assert.equal(await page.locator('[data-message-id="plain"] .live-process-card').count(), 0);
       } finally {
+        persisted.resolve();
         await page.close();
       }
     }
@@ -1953,6 +1996,8 @@ test('real browser: running-tool silence badge and interleaved prompt context re
         const promptRef = live.locator('[data-live-prompt-context]');
         await promptRef.waitFor({ timeout: 3000 });
         assert.equal(await promptRef.textContent(), '正在回应：做一下今日标准组合 PR2');
+        assert.ok(await promptRef.evaluate((node) => node.nextElementSibling?.classList.contains('turn-timeline')),
+          'prompt context remains above the timeline, not inside the footer');
         const freshness = live.locator('[data-live-freshness]');
         await freshness.waitFor({ state: 'visible', timeout: 3000 });
         assert.match(await freshness.textContent(), /^静默 1m \d+s$/);
@@ -2022,6 +2067,7 @@ test('real browser: queued turn displays host queue reason instead of stale wait
         });
         const row = page.locator('[data-live-single-stream]');
         await row.getByRole('status').waitFor({ state: 'visible' });
+        await assertLiveStatusFooter(row);
         assert.equal(await row.getByRole('status').textContent(), '排队中');
         const reason = row.locator('[data-live-queue-reason]');
         await reason.waitFor({ state: 'visible' });
@@ -2029,8 +2075,8 @@ test('real browser: queued turn displays host queue reason instead of stale wait
         assert.equal(await row.locator('.activity-trace-list li').count(), 0, 'queued status does not invent a timeline entry');
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
 
-        // Updated queue reason replaces the previous reason in-place, then clears when execution starts.
-        await page.evaluate(() => {
+        const longReason = `排队中（旧版本正在收尾）：${'pending-drain'.repeat(24)}`;
+        await page.evaluate((label) => {
           const { handleHubEvent } = window.uxFixture;
           handleHubEvent({
             type: 'turn.tool',
@@ -2039,11 +2085,20 @@ test('real browser: queued turn displays host queue reason instead of stale wait
             payload: {
               queued: true,
               queuePosition: 1,
-              label: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…',
+              label,
             },
           });
-        });
-        await reason.filter({ hasText: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…' }).waitFor({ timeout: 3000 });
+        }, longReason);
+        await reason.filter({ hasText: longReason }).waitFor({ timeout: 3000 });
+        await assertLiveStatusFooter(row);
+        assert.ok(await reason.evaluate((node) => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const lines = [...range.getClientRects()];
+          const bounds = node.getBoundingClientRect();
+          return lines.length > 1 && lines.every((line) => line.right <= bounds.right + 1);
+        }), `${width}px: a long unbroken queue reason wraps without clipping`);
+        assert.equal(await row.locator('.turn-elapsed.is-live').count(), 0);
 
         await page.evaluate(() => {
           const { handleHubEvent } = window.uxFixture;
@@ -2064,6 +2119,20 @@ test('real browser: queued turn displays host queue reason instead of stale wait
         await reason.waitFor({ state: 'hidden', timeout: 3000 });
         await row.locator('.live-progress-current').filter({ hasText: '正在查询节点健康状态' }).waitFor({ timeout: 3000 });
         assert.equal(await row.locator('details.activity-trace').count(), 1);
+        await assertLiveStatusFooter(row);
+        await page.route('**/api/sessions/chat/queue', (route) => route.fulfill({ json: { queuedTurns: [] } }));
+        const terminal = width === 360 ? 'Runner cancelled' : 'Runner failed';
+        await page.evaluate(({ terminal, cancelled }) => {
+          const turnId = 't-q-385';
+          window.uxFixture.handleHubEvent({
+            sessionId: 'chat', turnId, hostId: 'host-0', type: cancelled ? 'session.message' : 'turn.error',
+            payload: cancelled ? { message: {
+              messageId: 'cancelled-385', role: 'system', status: 'cancelled', turnId, content: terminal,
+            } } : { message: terminal },
+          });
+        }, { terminal, cancelled: width === 360 });
+        await page.locator('#messages').getByText(terminal, { exact: false }).waitFor();
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live').count(), 0);
       } finally {
         await page.close();
       }
