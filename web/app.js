@@ -9736,8 +9736,13 @@
         renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
         copyText: (text) => copyRawText(text, { exact: true }),
         getMemberId: () => state.member && state.member.memberId,
-        chatRetry: prepareSuperMasterDecisionRetry,
-        recheck: submitSuperMasterDecisionRecheck,
+        ...window.DecisionInbox.createChatActions({
+          api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
+          getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
+          getActiveSession, getCurrentSuperMasterSession, isWritableSuperMasterSession, selectSession,
+          closeLedger: closeSuperMasterLedgerModal, promptInput: els.promptInput,
+          saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+        }),
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         onBulkUpdate: (orders) => {
@@ -9773,68 +9778,6 @@
       const replacement = focused.id && document.getElementById(focused.id);
       (replacement && modal.contains(replacement) ? replacement : els.smLedgerClose)?.focus({ preventScroll: true });
     }
-  }
-
-  function getSuperMasterDecisionTarget(order) {
-    const sourceId = order.dispatchedBySuperMasterSessionId || order.roomId;
-    const source = state.sessions.find((session) => session.sessionId === sourceId);
-    if (isWritableSuperMasterSession(source)) return source;
-    const active = getActiveSession();
-    return isWritableSuperMasterSession(active) ? active : getCurrentSuperMasterSession();
-  }
-
-  async function selectSuperMasterDecisionChat(sessionId, failureTitle) {
-    closeSuperMasterLedgerModal({ restoreFocus: false });
-    try {
-      await selectSession(sessionId);
-    } catch (error) {
-      showTurnRailPreview(failureTitle, formatSyncNetworkError(error, '同步聊天失败，请重试。'), 4000, { tone: 'error' });
-    }
-  }
-
-  async function submitSuperMasterDecisionRecheck(order, prompt) {
-    const target = getSuperMasterDecisionTarget(order);
-    if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
-    const { sessionId } = target;
-    // Let the durable queue drain immediately when idle, without relying on the browser's busy state.
-    const snapshot = await serverQueue.append(sessionId, {
-      prompt, deliveryMode: 'queue',
-      executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
-    }, async (payload) => {
-      const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
-        method: 'POST', body: JSON.stringify(payload),
-      });
-      if (result?.queued !== true || !QueueManager.isQueueSnapshot(result, sessionId)) {
-        throw new Error('未收到有效的重检提交回执，请重试。');
-      }
-      return result;
-    });
-    serverQueue.accept(snapshot, sessionId);
-    const writableTarget = state.sessions.find((session) => session.sessionId === sessionId && isWritableSuperMasterSession(session))
-      || getSuperMasterDecisionTarget(order);
-    if (writableTarget) {
-      await selectSuperMasterDecisionChat(writableTarget.sessionId, '重检已提交');
-    } else {
-      closeSuperMasterLedgerModal();
-      showTurnRailPreview('重检已提交', '未找到可打开的 Super Master 会话。', 4000, { tone: 'error' });
-    }
-  }
-
-  async function prepareSuperMasterDecisionRetry(order, prompt) {
-    const target = getSuperMasterDecisionTarget(order);
-    if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
-    await selectSuperMasterDecisionChat(target.sessionId, '切换 Super Master 失败');
-    if (state.activeSessionId !== target.sessionId) return;
-    if (!isWritableSuperMasterSession(getActiveSession())) {
-      showTurnRailPreview('Super Master', '该阶段已不可写，请打开当前会话后重试。', 4000, { tone: 'error' });
-      return;
-    }
-    const existing = els.promptInput.value;
-    els.promptInput.value = existing.trim() ? `${existing}\n\n${prompt}` : prompt;
-    saveDraft(target.sessionId, els.promptInput.value);
-    autoResizePrompt();
-    syncComposerActionButtons();
-    els.promptInput.focus();
   }
 
   async function openSuperMasterLedgerModal(focusWorkOrderId = '', opener = document.activeElement) {

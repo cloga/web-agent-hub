@@ -314,6 +314,78 @@
   }
 
   class DecisionInbox {
+    static createChatActions({
+      api, serverQueue, isQueueSnapshot, getSessions, getExecutionMode, getActiveSession, getCurrentSuperMasterSession,
+      isWritableSuperMasterSession, selectSession, closeLedger, promptInput, saveDraft, autoResizePrompt,
+      syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+    }) {
+      function getTarget(order) {
+        const sourceId = order.dispatchedBySuperMasterSessionId || order.roomId;
+        const source = getSessions().find((session) => session.sessionId === sourceId);
+        if (isWritableSuperMasterSession(source)) return source;
+        const active = getActiveSession();
+        return isWritableSuperMasterSession(active) ? active : getCurrentSuperMasterSession();
+      }
+
+      function requireTarget(order) {
+        const target = getTarget(order);
+        if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
+        return target.sessionId;
+      }
+
+      async function selectChat(sessionId, failureTitle) {
+        closeLedger({ restoreFocus: false });
+        try {
+          await selectSession(sessionId);
+        } catch (error) {
+          showTurnRailPreview(failureTitle, formatSyncNetworkError(error, '同步聊天失败，请重试。'), 4000, { tone: 'error' });
+        }
+      }
+
+      return {
+        async recheck(order, prompt) {
+          const sessionId = requireTarget(order);
+          // Let the durable queue drain immediately when idle, without relying on the browser's busy state.
+          const snapshot = await serverQueue.append(sessionId, {
+            prompt, deliveryMode: 'queue', executionMode: getExecutionMode(),
+          }, async (payload) => {
+            const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
+              method: 'POST', body: JSON.stringify(payload),
+            });
+            if (result?.queued !== true || !isQueueSnapshot(result, sessionId)) {
+              throw new Error('未收到有效的重检提交回执，请重试。');
+            }
+            return result;
+          });
+          serverQueue.accept(snapshot, sessionId);
+          const writableTarget = getSessions().find((session) => session.sessionId === sessionId && isWritableSuperMasterSession(session))
+            || getTarget(order);
+          if (writableTarget) {
+            await selectChat(writableTarget.sessionId, '重检已提交');
+          } else {
+            closeLedger();
+            showTurnRailPreview('重检已提交', '未找到可打开的 Super Master 会话。', 4000, { tone: 'error' });
+          }
+        },
+        async chatRetry(order, prompt) {
+          const sessionId = requireTarget(order);
+          await selectChat(sessionId, '切换 Super Master 失败');
+          const active = getActiveSession();
+          if (active?.sessionId !== sessionId) return;
+          if (!isWritableSuperMasterSession(active)) {
+            showTurnRailPreview('Super Master', '该阶段已不可写，请打开当前会话后重试。', 4000, { tone: 'error' });
+            return;
+          }
+          const existing = promptInput.value;
+          promptInput.value = existing.trim() ? `${existing}\n\n${prompt}` : prompt;
+          saveDraft(sessionId, promptInput.value);
+          autoResizePrompt();
+          syncComposerActionButtons();
+          promptInput.focus();
+        },
+      };
+    }
+
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue,
       onBulkUpdate = (orders) => orders.forEach((order) => onUpdate(order)), onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText }) {
