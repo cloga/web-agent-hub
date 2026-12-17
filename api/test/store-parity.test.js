@@ -34,6 +34,7 @@ const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+const { reconcileClosedHumanBoundary } = require('../src/lib/humanBoundaryGate');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
 const { captureTelemetryBaseline, loadTelemetryFlywheel, SNAPSHOT_COOLDOWN_MS } = require('../src/lib/telemetryFlywheel');
@@ -215,6 +216,78 @@ test('Store Parity: Project CRUD and workspace readiness preserve distinct ADO a
       assert.equal(await store.getProject('owner', primary.projectId), null);
     });
   }
+});
+
+test('both stores clear resolved gate flags on approval and retirement without changing audit evidence', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) await t.test(name, async () => {
+    const store = create();
+    const dirty = {
+      status: 'completed', verificationStatus: 'escalated', escalationTier: 'needs_human_decision',
+      pendingHumanApproval: true, verificationAlertPending: true,
+      humanDecisions: [{ action: 'approve', status: 'applied', note: 'audit' }],
+      blockedAsWork: { state: 'awaiting_human_decision', blockerType: 'l3_human_decision',
+        criticLedger: [{ evidenceId: 'receipt' }], receiptIndex: { receipt: { verdict: 'escalated' } } },
+      followupHook: { status: 'received', auditTrail: [{ state: 'received' }] },
+    };
+    for (const fields of [
+      { humanApprovedAt: '2026-12-10', pendingHumanApproval: false },
+      { humanResolvedAt: '2026-12-10' },
+      { verificationStatus: 'verified', pendingHumanApproval: false },
+      { verificationStatus: 'verified', mergeState: { status: 'merged' } },
+      { verificationStatus: 'superseded', archivedAt: '2026-12-10' },
+    ]) {
+      await store.createWorkOrder('room', { ...dirty, workOrderId: 'order' });
+      await store.mutateWorkOrder('room', 'order', () => ({ patch: fields }));
+      const saved = await store.getWorkOrder('room', 'order');
+      assert.equal(saved.pendingHumanApproval, false);
+      assert.equal(saved.verificationAlertPending, false);
+      assert.equal(saved.escalationTier, '');
+      assert.equal(saved.blockedAsWork.state, 'resolved');
+      assert.deepEqual(saved.humanDecisions, dirty.humanDecisions);
+      assert.deepEqual(saved.followupHook, dirty.followupHook);
+      assert.deepEqual(saved.blockedAsWork.criticLedger, dirty.blockedAsWork.criticLedger);
+      assert.deepEqual(saved.blockedAsWork.receiptIndex, dirty.blockedAsWork.receiptIndex);
+    }
+    const historical = await store.createWorkOrder('room', { ...dirty, workOrderId: 'historical', archivedAt: '2026-12-10' });
+    const reconciled = await reconcileClosedHumanBoundary(store, historical);
+    assert.equal(reconciled.updatedAt, historical.updatedAt);
+    assert.equal(reconciled.pendingHumanApproval, false);
+    const revision = (await store.getWorkOrderLedgerSources(['room'])).revision;
+    assert.equal(await reconcileClosedHumanBoundary(store, historical), null, 'Even a stale patrol snapshot must not rewrite the order');
+    assert.deepEqual((await store.getWorkOrderLedgerSources(['room'])).revision, revision);
+    assert.deepEqual(await store.getWorkOrder('room', 'historical'), reconciled);
+  });
+});
+
+test('a prior release cannot close fresh approval or rejected rework after append and retry', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) await t.test(name, async () => {
+    const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+    const store = create();
+    const headSha = 'a'.repeat(40);
+    for (const [workOrderId, replacement, priorMerge] of [
+      ['append', { appends: [{ status: 'blocked' }] }, { status: 'merged', headSha, deliveryKey: '1:0' }],
+      ['retry', { batchAttempt: 2 }, undefined],
+    ]) {
+      await store.createWorkOrder('room', { workOrderId, status: 'completed', verificationStatus: 'verified',
+        batchAttempt: 1, mergeState: priorMerge, releaseStatus: { stage: 'deployed' } });
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        ...replacement, verificationStatus: 'rejected', headSha: '', verificationReworkPending: true,
+      } }));
+      assert.equal(classifyWorkOrder(await store.getWorkOrder('room', workOrderId)), 'in_flight');
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        verificationStatus: 'escalated', verificationReworkPending: false,
+        pendingHumanApproval: true, verificationAlertPending: true, escalationTier: 'needs_human_decision',
+        blockedAsWork: { state: 'awaiting_human_decision' },
+      } }));
+      const current = await store.getWorkOrder('room', workOrderId);
+      assert.equal(current.pendingHumanApproval, true);
+      assert.equal(current.verificationAlertPending, true);
+      assert.equal(current.blockedAsWork.state, 'awaiting_human_decision');
+      assert.equal(classifyWorkOrder(current), 'needs_decision');
+      assert.equal(await reconcileClosedHumanBoundary(store, current), null);
+      assert.equal(current.releaseStatus.stage, 'deployed', 'keep the prior release receipt for audit');
+    }
+  });
 });
 
 test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {

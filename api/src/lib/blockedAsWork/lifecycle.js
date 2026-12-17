@@ -16,7 +16,7 @@ const {
   readCriticEvidence,
 } = require('../criticAcceptance');
 const { normalizeRepo } = require('../githubAuth');
-const { HUMAN_TIER } = require('../humanBoundaryGate');
+const { HUMAN_TIER, isHumanBoundaryClosed, isRetiredWorkOrder } = require('../humanBoundaryGate');
 const { handbackDelivery } = require('../leadTriage');
 const { sanitizeId } = require('../protocol');
 const { readInternalDesignReview } = require('../superMaster');
@@ -552,6 +552,7 @@ function buildSyncFromHandleVerifyPatch({
     ? Boolean(isHumanL3Escalation)
     : Boolean(unifiedNeedsL3Approval || effectiveVerdict === 'escalated');
   const isSyncingChildToRoot = Boolean(sourceOrderRef && !sameOrder(sourceOrderRef, latest));
+  const ledgerOnly = isSyncingChildToRoot && isHumanBoundaryClosed(latest);
   const latestHasTopLevelHumanGate = Boolean(
     latest.pendingHumanApproval === true
     || latest.pendingApproval === true
@@ -615,11 +616,13 @@ function buildSyncFromHandleVerifyPatch({
   });
   const nextState = {
     ...state,
-    state: nextBlockedState,
-    blockerType: nextBlockerType,
-    owner: nextBlockedState === 'awaiting_human_decision' ? l3Owner : owner,
-    deadlineAt: nextBlockedState === 'resolved' ? '' : deadlineAt,
-    nextCheckAt: nextBlockedState === 'resolved' ? '' : nextCheckAt,
+    ...(ledgerOnly ? {} : {
+      state: nextBlockedState,
+      blockerType: nextBlockerType,
+      owner: nextBlockedState === 'awaiting_human_decision' ? l3Owner : owner,
+      deadlineAt: nextBlockedState === 'resolved' ? '' : deadlineAt,
+      nextCheckAt: nextBlockedState === 'resolved' ? '' : nextCheckAt,
+    }),
     goalBinding: {
       ...state.goalBinding,
       ...(reviewedSha ? { boundHeadSha: reviewedSha } : {}),
@@ -632,7 +635,7 @@ function buildSyncFromHandleVerifyPatch({
     criticLedgerTotalCount: Number(state.criticLedgerTotalCount || 0) + 1,
     criticLedger: nextLedger,
     receiptIndex: nextReceiptIndex,
-    ...(humanL3Active ? {
+    ...(ledgerOnly ? {} : humanL3Active ? {
       unblockAction: {
         kind: 'await_explicit_l3_approval',
         readonly: true,
@@ -887,7 +890,8 @@ async function syncContinuationRootFromHandleVerify(store, {
       patch: {
         verificationAttempts: nextRootAttempts,
         ...(effectiveRootPivot.count > 0 ? { boundedPivot: effectiveRootPivot } : {}),
-        ...(isHumanL3Escalation ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
+        ...(isHumanL3Escalation && !isHumanBoundaryClosed(original)
+          ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
         blockedAsWork: syncedRoot,
       },
       result: {
@@ -2461,10 +2465,11 @@ async function recordCriticVerdictToLedger({
     });
 
     const isSameOrder = rootLatest.roomId === roomId && rootLatest.workOrderId === workOrderId;
-    const propagateEscalationToRoot = !isSameOrder && effectiveVerdict === 'escalated';
+    const updateLifecycle = isSameOrder ? !isRetiredWorkOrder(rootLatest) : !isHumanBoundaryClosed(rootLatest);
+    const propagateEscalationToRoot = !isSameOrder && updateLifecycle && effectiveVerdict === 'escalated';
     const nextState = {
       ...rootState,
-      ...((isSameOrder || propagateEscalationToRoot) ? {
+      ...(((isSameOrder && updateLifecycle) || propagateEscalationToRoot) ? {
         state: effectiveVerdict === 'verified'
           ? 'resolved'
           : effectiveVerdict === 'escalated'
@@ -2539,10 +2544,10 @@ async function recordCriticVerdictToLedger({
         ...(validatedEscalation ? { escalationMeta: validatedEscalation } : {}),
       } : {}),
       ...(isSameOrder ? {
-        verificationStatus: effectiveVerdict,
+        ...(updateLifecycle ? { verificationStatus: effectiveVerdict } : {}),
         verifiedAt: nowIso,
         verificationEvidence: evidenceText.slice(0, 600),
-        ...(effectiveVerdict === 'escalated' ? {
+        ...(updateLifecycle && effectiveVerdict === 'escalated' ? {
           escalationTier: HUMAN_TIER,
           pendingHumanApproval: true,
           verificationAlertPending: true,
@@ -2670,7 +2675,7 @@ async function recordCriticVerdictToLedger({
         patch: {
           verificationAttempts: res.rootState.cumulativeRejections,
           boundedPivot: res.rootState.boundedPivot,
-          verificationStatus: effectiveVerdict,
+          ...(!isRetiredWorkOrder(childLatest) ? { verificationStatus: effectiveVerdict } : {}),
           verifiedAt: nowIso,
           verificationEvidence: evidenceText.slice(0, 600),
           ...(effectiveVerdict === 'escalated' ? {

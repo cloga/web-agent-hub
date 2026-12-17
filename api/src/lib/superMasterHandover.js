@@ -2,7 +2,8 @@
 
 const { randomUUID } = require('node:crypto');
 const { canMemberAccessSession, findMemberById } = require('./auth');
-const { HUMAN_TIER, hasHumanBoundary } = require('./humanBoundaryGate');
+const { HUMAN_TIER } = require('./humanBoundaryGate');
+const { isActiveWorkOrder, needsHumanDecision } = require('./workOrderInbox');
 const { buildEnvelope, EVENT_TYPES, hostGroup } = require('./protocol');
 const { HOST_ONLINE_TTL_MS, isHostExecutionHealthy } = require('./hostCapacity');
 const { sendToGroup } = require('./webPubSub');
@@ -90,24 +91,17 @@ function formatUnfinishedHandover(session, messages, budget, successorId) {
 
 function orderTier(order) {
   const { status, verificationStatus: verification, triageState } = order;
-  if ([status, verification].includes(HUMAN_TIER) || hasHumanBoundary(order) || order.pendingApproval === true) return HUMAN_TIER;
+  if (needsHumanDecision(order)) return HUMAN_TIER;
   if ([status, verification].includes('escalated')) return 'escalated';
   if ([status, verification, triageState].includes('lead_triage_incomplete')) return 'lead_triage_incomplete';
   if (status === 'verifying' || ['verifying', 'pending_verification'].includes(verification)) return 'verifying';
   return status || 'queued';
 }
 
-function retainsHandoverException(order) {
-  if (order.humanResolvedAt || order.supersededBy || order.stoppedAt || order.autoArchivedReason === 'superseded'
-    || ['stopped', 'canceled', 'cancelled'].includes(order.status) || ['verified', 'stopped'].includes(order.verificationStatus)) return false;
-  const tier = orderTier(order);
-  return tier === HUMAN_TIER || tier === 'lead_triage_incomplete'
-    || (tier === 'escalated' && Boolean(order.escalationMeta));
-}
-
 function formatTieredWorkOrders(orders, budget) {
   const groups = new Map();
   for (const order of orders) {
+    if (!isActiveWorkOrder(order)) continue;
     const tier = orderTier(order);
     if (!groups.has(tier)) groups.set(tier, []);
     groups.get(tier).push(order);
@@ -437,5 +431,5 @@ module.exports = {
   formatUnfinishedHandover, formatTieredWorkOrders, buildPhaseSnapshot, buildSuperMasterRolloverSummary,
   buildSuperMasterHandoverContext, phaseLookupHint, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases,
   resolvePreviousPhase, normalizeBrief, selectPhaseHandover,
-  deliveryPatch, pendingBrief, dispatchHandoverBrief, recordBriefEvent, retainsHandoverException,
+  deliveryPatch, pendingBrief, dispatchHandoverBrief, recordBriefEvent,
 };

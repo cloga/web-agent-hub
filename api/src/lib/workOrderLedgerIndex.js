@@ -127,7 +127,7 @@ class WorkOrderLedgerIndex {
   async load(roomId, head) {
     const cached = this.rooms.get(roomId);
     if (cached?.generation === head.generation && cached.revision === head.revision) return cached;
-    const blob = this.blobs.getBlockBlobClient(`ledger-checkpoints/v1/${roomId}/${head.generation}.json.gz`);
+    const blob = this.blobs.getBlockBlobClient(`ledger-checkpoints/v2/${roomId}/${head.generation}.json.gz`);
     const baseline = cached?.generation === head.generation && cached.revision <= head.revision
       ? cached : await this._loadCheckpoint(blob, head);
     const entry = {

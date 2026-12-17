@@ -23,6 +23,33 @@ const old = {
   completedAt: '2026-12-10T00:00:00Z', ownerKind: 'super_master',
 };
 
+test('active status and Decision Inbox agree for closed deliveries and genuine review gates', () => {
+  const { isActiveWorkOrderForStatus } = require('../src/lib/workOrders');
+  const dirty = {
+    status: 'completed', escalationTier: 'needs_human_decision',
+    blockedAsWork: { state: 'awaiting_human_decision' },
+    followupHook: { status: 'received' },
+  };
+  for (const [label, order, expected] of [
+    ['verified', { ...dirty, verificationStatus: 'verified', pendingHumanApproval: false }, 'completed_digest'],
+    ['merged', { ...dirty, pendingHumanApproval: true, mergeState: { status: 'merged' } }, 'completed_digest'],
+    ['deployed', { ...dirty, releaseStatus: { stage: 'deployed' } }, 'completed_digest'],
+    ['superseded', { ...dirty, verificationStatus: 'superseded', pendingHumanApproval: true }, 'completed_digest'],
+    ['archived', { ...dirty, archivedAt: '2026-12-10', pendingHumanApproval: true }, 'completed_digest'],
+    ['approved', { ...dirty, verificationStatus: 'escalated', humanApprovedAt: '2026-12-10' }, 'completed_digest'],
+    ['historical follow-up', { status: 'timed_out', followupHook: { status: 'wake_pending' } }, 'completed_digest'],
+    ['pending L3', { ...dirty, verificationStatus: 'verified', pendingHumanApproval: true }, 'needs_decision'],
+    ['new HEAD', { ...dirty, verificationStatus: 'escalated', mergeState: { status: 'merged', headSha: 'a'.repeat(40) },
+      humanApprovedAt: '2026-12-10', approvedHeadSha: 'a'.repeat(40), headSha: 'b'.repeat(40) }, 'needs_decision'],
+    ['new L3 gate after release', { ...dirty, verificationStatus: 'escalated', releaseStatus: { stage: 'deployed' },
+      mergeState: { status: 'awaiting_l3_approval' }, pendingHumanApproval: true }, 'needs_decision'],
+    ['append in flight', { ...dirty, verificationStatus: 'verified', appends: [{ status: 'queued' }] }, 'in_flight'],
+  ]) {
+    assert.equal(isActiveWorkOrderForStatus(order), expected !== 'completed_digest', label);
+    assert.equal(inbox.classifyWorkOrder(order), expected, label);
+  }
+});
+
 test('explicit stop belongs to completed digest despite stale live/verifier flags, except pending human approval', () => {
   for (const verificationStatus of ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'escalated', 'stopped']) {
     const order = { ...old, completedAt: new Date(NOW).toISOString(), stoppedAt: new Date(NOW).toISOString(),
@@ -186,8 +213,15 @@ test('canonical PR sources and repo conflicts agree between full records and sto
   };
   await t.test('merge receipts retain both canonical PR identity and delivery timing', async () => {
     const mergedAt = '2026-01-02T03:04:05.000Z';
-    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt } });
-    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt });
+    const headSha = 'a'.repeat(40);
+    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt, headSha, deliveryKey: '1:0' } });
+    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt, headSha, deliveryKey: '1:0' });
+  });
+  await t.test('a confirmed receipt for another HEAD does not suppress the current human decision', async () => {
+    const full = { ...receipt, verificationStatus: 'verified', pendingHumanApproval: true,
+      headSha: 'b'.repeat(40), mergeState: { ...receipt.mergeState, headSha: 'a'.repeat(40), deliveryKey: '1:0' } };
+    assert.equal(inbox.classifyWorkOrder(full), 'needs_decision');
+    assert.equal(inbox.classifyWorkOrder(await asListSummary(full)), 'needs_decision');
   });
   const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
   for (const [name, patch, archived, merged = receipt] of [
@@ -263,11 +297,13 @@ test('merged PR receipts from legacy summaries only supersede orders for members
     verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 211 } });
   const blobStore = Object.create(AzureStorageStore.prototype);
+  blobStore._downloadJsonBlob = async (id) => Buffer.from(JSON.stringify(await f.store.getWorkOrder(
+    id === 'confirmed_merge' ? 'sm' : 'sharedroom', id)));
   const list = f.store.listWorkOrders.bind(f.store);
   t.mock.method(f.store, 'listWorkOrders', async (...args) => Promise.all((await list(...args)).map((row) => {
     const { configSnapshot, verificationPrecheck, mergeState, ...summary } = row;
     if (!['failed_merge', 'foreign_precheck', 'confirmed_merge'].includes(row.workOrderId)) return row;
-    return blobStore._readWorkOrderPayload({ listSummaryJson: JSON.stringify({
+    return blobStore._readWorkOrderPayload({ payloadBlobKey: row.workOrderId, listSummaryJson: JSON.stringify({
       ...summary, inboxPrIdentityIndexed: true,
       ...(mergeState ? { mergeState: { status: mergeState.status } } : {}),
       ...(verificationPrecheck ? { verificationPrecheck: { prReady: { prNumber: 211 } } } : {}),
@@ -930,7 +966,7 @@ test('bucket classifier handles human resolution, live verification and active v
   ]), { needsDecision: 2, inFlight: 1, completedDigest: 1, total: 4 });
 });
 
-test('ledger buckets and counts are ACL-scoped, pre-filter and pre-pagination with legacy status intersection', async (t) => {
+test('ledger buckets and counts are ACL-scoped and use the shared active status before pagination', async (t) => {
   const f = await fixture(t);
   await f.create({ workOrderId: 'live', status: 'running', verificationStatus: 'pending_delivery' });
   await f.create({ workOrderId: 'done', verificationStatus: 'verified' });
@@ -948,7 +984,7 @@ test('ledger buckets and counts are ACL-scoped, pre-filter and pre-pagination wi
     if (bucket !== 'all') assert.equal(result.jsonBody.workOrders[0].bucket, bucket);
   }
   const filtered = await f.ledger('bucket=needs_decision&status=active');
-  assert.equal(filtered.jsonBody.total, 0);
+  assert.equal(filtered.jsonBody.total, 1);
   assert.equal(filtered.jsonBody.counts.total, 6);
   assert.equal((await f.ledger('bucket=unknown')).status, 400);
   const kid = await f.ledger('', { cookie: cookie('kid') });

@@ -99,6 +99,26 @@ function makeReconciler(store, {
   });
 }
 
+test('regular patrol repairs archived historical gates without dispatching or reopening them', async () => {
+  const store = new MemoryStore();
+  const nowMs = Date.now();
+  const room = await store.createSession({ sessionId: 'old-phase', memberId: 'owner', hostId: 'host', isSuperMaster: true });
+  await store.mutateSession(room.sessionId, () => ({ patch: { archivedAt: new Date(nowMs).toISOString() } }));
+  const old = await store.createWorkOrder(room.sessionId, {
+    workOrderId: 'dirty', status: 'blocked', verificationStatus: 'superseded', archivedAt: new Date(nowMs).toISOString(),
+    escalationTier: 'needs_human_decision', pendingHumanApproval: true,
+    blockedAsWork: { state: 'awaiting_human_decision', history: [{ event: 'critic_verdict_recorded' }] },
+  });
+  const checkNoDispatch = () => assert.fail('patrol must not dispatch retired work');
+  const patrol = makeReconciler(store, { onModelCall: checkNoDispatch, onVerify: checkNoDispatch, onWakeTriage: checkNoDispatch });
+  await patrol.reconcileAllExpiredRoomBatches(store, nowMs);
+  const saved = await store.getWorkOrder(room.sessionId, old.workOrderId);
+  assert.equal(saved.pendingHumanApproval, false);
+  assert.equal(saved.blockedAsWork.state, 'resolved');
+  assert.deepEqual(saved.blockedAsWork.history, old.blockedAsWork.history);
+  assert.equal(saved.updatedAt, old.updatedAt);
+});
+
 test('a due base retry beyond the priority discovery window uses the regular sweep budget', async () => {
   const store = new MemoryStore();
   const nowMs = Date.now();

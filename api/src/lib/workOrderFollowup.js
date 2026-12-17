@@ -5,6 +5,7 @@ const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup } = require('./prot
 const { pendingTurnDigest, wakeCheckpointGuard } = require('./store');
 const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
+const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const {
   LEAD_TRIAGE,
@@ -158,8 +159,7 @@ function isOrderStoppedOrSuperseded(order) {
     || order.stoppedAt
     || order.status === 'stopped'
     || order.verificationStatus === 'stopped'
-    || order.supersededBy
-    || order.verificationStatus === 'superseded',
+    || isRetiredWorkOrder(order),
   );
 }
 
