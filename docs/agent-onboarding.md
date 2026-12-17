@@ -514,8 +514,9 @@ marks reduced probes, boolean toolchain readiness and omitted load samples.
 The directory can then cap pointers, prioritizing human decisions, verification,
 running orders and the blocked queue, in that order. `activeWorkOrdersTruncated`
 and `activeWorkOrdersTotalCount` mark when to query `get_task_status` for the
-full ledger. Compact cards preserve host identity, turn/queue counts, machine
-group and workspace Git/PR routing. Legacy `view=ledger` / `compact=1`
+full ledger. If larger host cards leave no room for even the top pointer, the
+directory tries minimal host cards first. Compact cards preserve host identity,
+turn/queue counts, machine group and workspace Git/PR routing. Legacy `view=ledger` / `compact=1`
 intentionally omit discovery. The API returns `413 DIRECTORY_BUDGET_EXCEEDED`
 only if minimum routing metadata for all visible hosts cannot fit.
 

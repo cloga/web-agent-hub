@@ -427,8 +427,9 @@ pre-merge evidence or approval.
 
 On both adapters, Chief can call `get_github_auth_status` to inspect sanitized
 GitHub Auth heartbeats without dispatching an agent or reading credentials.
-It requires the main Super Master session and its source message, and only
-reports accessible hosts. `hostId` selects a host; `profileId` selects hosts
+It requires an owner, the main Super Master session on an enabled host, and
+its source message. It only reports accessible, enabled hosts.
+`hostId` selects a host; `profileId` selects hosts
 that report the named profile. Set `includeEvents: false` for current status
 only. If the event budget is exceeded, `recentEventsTruncated` and
 `recentEventsTotalCount` describe the omitted history; use a host or profile

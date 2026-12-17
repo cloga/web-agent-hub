@@ -10,7 +10,7 @@ import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.117';
+export const RUNTIME_VERSION = '0.2.118';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');

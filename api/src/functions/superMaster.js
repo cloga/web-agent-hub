@@ -12,6 +12,7 @@ const {
 } = require('../lib/auth');
 const {
   EVENT_TYPES,
+  ROLES,
   ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
   hostGroup,
@@ -208,6 +209,9 @@ function canMemberAccessSessionRecord(member, session, nodeMap) {
 const TRIAGE_DIRECTORY_DENIED = {
   ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Lead triage is limited to its active bound work order.',
 };
+const CALLER_HOST_FORBIDDEN = {
+  ok: false, status: 403, code: 'ACL_FORBIDDEN', error: 'The current member cannot access the Super Master host.',
+};
 
 async function resolveSuperMasterCaller(request, store, { body = null, requireSourceMessage = false, allowVerifier = false,
   allowLeadTriageDirectory = false } = {}) {
@@ -345,6 +349,19 @@ async function loadHostAndNodeMaps(store) {
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
   const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
   return { hbMap, nodeMap };
+}
+
+function canAccessAvailableHost(member, hostId, node, heartbeat) {
+  return Boolean((node || heartbeat) && node?.enabled !== false && node?.disabled !== true
+    && canMemberAccessAgentNode(member, hostId, node));
+}
+
+async function resolveSuperMasterReadCaller(request, store, options) {
+  const caller = await resolveSuperMasterCaller(request, store, options);
+  if (!caller.ok || !caller.superMasterSession) return caller;
+  const { hostId } = caller.superMasterSession;
+  const [node, heartbeat] = await Promise.all([store.getAgentNode(hostId), store.getHost(hostId)]);
+  return canAccessAvailableHost(caller.member, hostId, node, heartbeat) ? caller : CALLER_HOST_FORBIDDEN;
 }
 
 const TERMINAL_WORK_ORDER_STATUSES = new Set([
@@ -1276,13 +1293,14 @@ async function handleSuperMasterPullRequests(request) {
 
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   const onlineSince = Date.now() - ONLINE_TTL_MS;
-  if (!canMemberAccessAgentNode(auth.member, auth.superMasterSession.hostId, nodeMap.get(auth.superMasterSession.hostId))) {
-    return respond(403, { ok: false, status: 'forbidden', error: 'The current member cannot access the Super Master host.' });
+  const callerHostId = auth.superMasterSession.hostId;
+  if (!canAccessAvailableHost(auth.member, callerHostId, nodeMap.get(callerHostId), hbMap.get(callerHostId))) {
+    return respond(403, { ok: false, status: 'forbidden', error: CALLER_HOST_FORBIDDEN.error });
   }
   const accessible = [...hbMap.values()].some((hb) => {
     const node = nodeMap.get(hb.hostId);
     return (node || Date.parse(hb.lastSeenAt) >= onlineSince)
-      && canMemberAccessAgentNode(auth.member, hb.hostId, node)
+      && canAccessAvailableHost(auth.member, hb.hostId, node, hb)
       && filterWorkspaceTreeForMember(hb.workspaceTree, auth.member, node).some((ws) => ws?.workspaceId
         && typeof ws.path === 'string' && ws.path.trim()
         && ['github.com', 'ssh.github.com'].includes(ws.git?.remoteHost)
@@ -1303,6 +1321,9 @@ async function handleSuperMasterGithubAuth(request) {
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true });
   if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if (auth.member.role !== ROLES.OWNER) {
+    return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to owners.' });
+  }
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(auth.superMasterSession.sessionRole)) {
     return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to the main Super Master session.' });
   }
@@ -1319,14 +1340,10 @@ async function handleSuperMasterGithubAuth(request) {
   }
 
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
-  const canAccess = (id) => canMemberAccessAgentNode(auth.member, id, nodeMap.get(id));
-  if (!canAccess(auth.superMasterSession.hostId)) {
-    return respond(403, { ok: false, status: 'forbidden', error: 'The current member cannot access the Super Master host.' });
+  const available = (id) => canAccessAvailableHost(auth.member, id, nodeMap.get(id), hbMap.get(id));
+  if (!available(auth.superMasterSession.hostId)) {
+    return respond(403, { ok: false, status: 'forbidden', error: CALLER_HOST_FORBIDDEN.error });
   }
-  const available = (id) => {
-    const node = nodeMap.get(id);
-    return (node || hbMap.has(id)) && node?.enabled !== false && node?.disabled !== true && canAccess(id);
-  };
   if (hostId && !available(hostId)) {
     return respond(403, { ok: false, status: 'forbidden', error: 'The requested host is not accessible.' });
   }
@@ -1370,7 +1387,9 @@ async function handleSuperMasterGithubAuth(request) {
 
 async function handleLeadTriageDirectory(store, { member, superMasterSession, triageOrder }) {
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
-  if (!await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
+  const { hostId } = superMasterSession;
+  if (!canAccessAvailableHost(member, hostId, nodeMap.get(hostId), hbMap.get(hostId))
+    || !await canAccessLeadTriage(store, member, superMasterSession, triageOrder, nodeMap)) {
     return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
   }
   const githubConfig = await loadGithubReadinessBindings(store, member);
@@ -1384,7 +1403,7 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   const agents = [];
   for (const [id, heartbeat] of hbMap) {
     const node = nodeMap.get(id);
-    if (node?.enabled === false || !canMemberAccessAgentNode(member, id, node)
+    if (!canAccessAvailableHost(member, id, node, heartbeat)
       || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
       || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
     const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
@@ -1437,6 +1456,10 @@ async function handleSuperMasterDirectory(request) {
     loadGithubReadinessBindings(store, member),
     readFactoryMetamonitorHeartbeat({ store, nowMs: Date.now() }),
   ]);
+  const callerHostId = auth.superMasterSession?.hostId;
+  if (auth.superMasterSession && !canAccessAvailableHost(member, callerHostId, nodeMap.get(callerHostId), hbMap.get(callerHostId))) {
+    return { status: 403, jsonBody: { code: CALLER_HOST_FORBIDDEN.code, error: CALLER_HOST_FORBIDDEN.error } };
+  }
   // A heartbeat committed during the reads can be newer than the request.
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
@@ -2475,7 +2498,7 @@ async function handleSuperMasterRunGet(request) {
     return { status: 403, jsonBody: { code: 'ASK_RUN_SCOPE_MISMATCH', error: 'Forbidden' } };
   }
   if (!member) {
-    const caller = await resolveSuperMasterCaller(request, store, {
+    const caller = await resolveSuperMasterReadCaller(request, store, {
       body: { superMasterSessionId: run.superMasterSessionId, sourceMessageId: run.sourceMessageId },
       requireSourceMessage: true,
     });
@@ -2539,7 +2562,7 @@ async function handleSuperMasterAskTelemetry(request) {
 
 async function handleSuperMasterPolicyGet(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store, { requireSourceMessage: false, allowVerifier: true });
+  const caller = await resolveSuperMasterReadCaller(request, store, { allowVerifier: true });
   if (!caller.ok) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
@@ -2591,14 +2614,14 @@ async function handleSuperMasterPolicyPut(request) {
 
 async function handleSuperMasterProactiveScan(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store);
+  const caller = await resolveSuperMasterReadCaller(request, store);
   if (!caller.ok) return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   return { status: 200, jsonBody: await scanSuperMasterProactive({ store, member: caller.member }) };
 }
 
 async function handleSuperMasterCadenceGet(request) {
   const store = getStore();
-  const caller = await resolveSuperMasterCaller(request, store);
+  const caller = await resolveSuperMasterReadCaller(request, store);
   if (!caller.ok) return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   return { status: 200, jsonBody: await getSuperMasterCadence({ store, member: caller.member }) };
 }

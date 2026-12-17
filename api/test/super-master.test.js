@@ -23,6 +23,7 @@ const {
   buildSuperMasterSystemPrompt,
   auditSuperMasterReplyForNonL3Prompt,
   normalizeSuperMasterAskResult,
+  compactSuperMasterDirectory,
   evaluateStrictDelegationGate,
   evaluateStrictVerificationGate,
   ESCALATION_BLOCKER_CATEGORIES,
@@ -1399,6 +1400,48 @@ test('directory budget preserves live work while compacting empty details and ol
     activeWorkOrders.filter(({ verificationStatus }) => verificationStatus === 'pending_verification')
       .map(({ workOrderId }) => workOrderId));
   assert.equal((await store.listWorkOrders(session.sessionId, 200, { includeAll: true })).length, 241);
+});
+
+test('directory drops to minimal host cards when tier one has room for zero priority pointers', () => {
+  const activeWorkOrders = [
+    ...Array.from({ length: 12 }, (_, i) => ({ workOrderId: `running-${i}`, roomId: 'chief', status: 'running' })),
+    { workOrderId: 'verify', roomId: 'chief', status: 'completed', verificationStatus: 'verifying' },
+  ];
+  const directory = {
+    agents: [{
+      hostId: 'worker', displayName: 'Worker', online: true, adapterType: 'copilot-cli',
+      models: [], mcpServers: [], controlPlane: { canCreatePr: true },
+      workspaces: [{ workspaceId: 'repo', git: { repo: 'sample/repo', canGitPush: true } }],
+    }],
+    groups: [], scheduledTasks: [], referenceableSessions: [],
+    activeWorkOrders,
+    delegatedWorkOrders: activeWorkOrders.map(({ workOrderId }) => ({ workOrderId })),
+    pendingVerifications: [{ workOrderId: 'verify' }],
+    // At this size the larger cards leave 10 bytes for pointers.
+    hubControlPlane: { padding: 'x'.repeat(15220) },
+  };
+  assert.equal(compactSuperMasterDirectory(directory, new Set(['completed'])), true);
+  assert.ok(toolBytes(directory) < 16000);
+  assert.ok(directory.activeWorkOrders.some(({ workOrderId }) => workOrderId === 'verify'),
+    'must use minimal host cards instead of dropping every priority pointer');
+  assert.equal(directory.hubControlPlane, undefined);
+  assert.deepEqual(directory.agents.map(({ hostId, workspaces }) => [hostId, workspaces[0].git.repo]), [['worker', 'sample/repo']]);
+  assert.deepEqual(directory.pendingVerifications, [{ workOrderId: 'verify' }]);
+  assert.deepEqual(directory.delegatedWorkOrders.map(({ index }) => directory.activeWorkOrders[index].workOrderId),
+    directory.activeWorkOrders.map(({ workOrderId }) => workOrderId));
+});
+
+test('directory and policy reject disabled host callers without blocking member reads', async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['chief']);
+  const [message] = await store.listMessages(session.sessionId, 1);
+  const query = new URLSearchParams({ superMasterSessionId: session.sessionId, sourceMessageId: message.messageId });
+  const hostHeaders = { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'chief' };
+  await store.saveAgentNode({ ...await store.getAgentNode('chief'), enabled: false });
+  for (const [path, handler] of [['directory', handleSuperMasterDirectory], ['policy', handleSuperMasterPolicyGet]]) {
+    const url = `http://localhost/api/super-master/${path}?${query}`;
+    assert.equal((await handler(makeReq({ headers: hostHeaders, url }))).status, 403, path);
+    assert.equal((await handler(makeReq({ headers: { cookie }, url }))).status, 200, path);
+  }
 });
 
 test('seven-host directory prioritizes live and then blocked work under a 160+ order backlog', async (t) => {

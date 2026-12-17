@@ -916,7 +916,8 @@ function capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerH
       .map(({ index }) => ({ index: indexes.get(active[index].workOrderId) }));
     directory.pendingVerifications = pending.filter(({ workOrderId }) => indexes.has(workOrderId));
   };
-  retain(0);
+  let low = trySmallerHostCards ? 1 : 0;
+  retain(low);
   if (overBudget()) {
     if (trySmallerHostCards) {
       Object.assign(directory, { activeWorkOrders: active, delegatedWorkOrders: delegated, pendingVerifications: pending });
@@ -926,7 +927,6 @@ function capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerH
     return false;
   }
   // Keep the largest priority prefix that fits, without changing ledger order or leaving dangling indexes.
-  let low = 0;
   let high = active.length - 1;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
@@ -1252,7 +1252,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     '你是用户的全局总助手（Super Master），负责全局发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
     '1. 先用 get_global_directory 查宿主能力、MCP/WorkIQ、群、定时产物和待验收索引。workspacesFromHostId 引用同等工作区；delegatedWorkOrders.index 是 activeWorkOrders 的零基下标。用 get_task_status 查完整台账（目录可能标记 activeWorkOrdersTruncated）或详情。优先复用近期简报或群结论并注明时间。',
     '- 对已登记 GitHub 工作区的 PR 列表与当前 head SHA 检查摘要，先调用 list_repo_pull_requests（无需派单或额外模型调用）。仅需列表时关闭 includeChecks；unknown 或 unavailable 不代表无 PR 或 CI 通过。缺少 GitHub 读取权限时，再使用具备授权的宿主做只读查证。',
-    '- GitHub 登录、令牌有效期和刷新：先用 get_github_auth_status 读脱敏心跳，不派单、不读凭据。用 hostId/profileId 过滤；仅需状态时关闭 includeEvents。',
+    '- GitHub 登录与令牌刷新（仅 Owner）：先用 get_github_auth_status 读脱敏心跳，不派单、不读凭据。用 hostId/profileId 过滤；仅需状态时关闭 includeEvents。',
     `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：dispatch_task 默认省略 roomId，仅用户明确指定项目群时才传；严禁跨项目/敏感域转发私密正文。先核查 controlPlane.toolchains（node/git/python/gh/az）、git.pushHealth 和同仓 PR 能力：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。不得派写单到 pushHealth=blocked 节点。',
     '   二层：新建同仓实现/重构直派用 projectRepo + candidateHostIds（只列满足 Playwright/MCP 等任务要求的节点），Hub 按 fresh loadSummary、queuedTurnsCount/activeTurnsCount 与 machineGroupId 分流；未知不算空闲，单机错峰。明确指定宿主/工作区或续跑时用 targetHostId；未推送断点保留本机须记录理由，不绕门禁。',

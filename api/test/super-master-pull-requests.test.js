@@ -205,5 +205,16 @@ test('PR snapshot checks the source session, host and workspace ACL before conta
   assert.equal(result.headers['Cache-Control'], 'no-store');
   assert.equal(result.jsonBody.prs[0].ciStatus, 'unknown');
   assert.equal(result.jsonBody.prs[0].ciSummary, null);
+  await store.upsertHost({ hostId: 'restricted', workspaceTree: [workspace('alternate', repo)] });
+  await store.saveAgentNode({ agentId: 'shared', enabled: false });
+  const ownerCaller = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const ownerScope = { superMasterSessionId: 'super-owner', sourceMessageId: 'source-super-owner' };
+  const denied = await call(ownerScope, ownerCaller);
+  assert.equal(denied.status, 403);
+  assert.match(denied.jsonBody.error, /Super Master host/);
+  await store.saveAgentNode({ agentId: 'shared', enabled: true });
+  await store.saveAgentNode({ agentId: 'restricted', enabled: false });
+  await store.upsertHost({ hostId: 'shared', workspaceTree: [] });
+  assert.equal((await call(ownerScope, ownerCaller)).status, 403, 'disabled workspace host cannot authorize a PR read');
   assert.equal(fetch.mock.callCount(), 1);
 });

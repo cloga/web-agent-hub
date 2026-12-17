@@ -232,8 +232,8 @@ export const superMasterMethods = {
     const params = new URLSearchParams();
     if (compact) params.set('compact', '1');
     if (!wid) {
-      if (limit !== undefined) params.set('limit', String(limit));
-      if (status !== undefined) params.set('status', status);
+      if (limit != null) params.set('limit', String(limit));
+      if (status != null) params.set('status', status);
     }
     if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
     if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
@@ -544,10 +544,10 @@ export const superMasterMethods = {
         },
         execute: async ({ repo, state = 'open', limit = 20, includeChecks = true } = {}) => {
           notify('正在读取 GitHub PR 快照…');
-          const query = new URLSearchParams({
-            superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo, state,
-            limit: String(limit), includeChecks: String(includeChecks),
-          });
+          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo: repo ?? '' });
+          if (state != null) query.set('state', state);
+          if (limit != null) query.set('limit', String(limit));
+          if (includeChecks != null) query.set('includeChecks', String(includeChecks));
           const res = await this._hubApiRequest('GET', `/api/super-master/pull-requests?${query}`, null, { timeoutMs: 12000 });
           return {
             ...res.data, ok: res.ok && res.data?.ok === true, httpStatus: res.httpStatus,
@@ -560,7 +560,7 @@ export const superMasterMethods = {
       },
       {
         name: 'get_github_auth_status',
-        description: 'Read sanitized GitHub Auth heartbeat status for accessible hosts without dispatching an agent or reading credentials. Filter by hostId or profileId when needed.',
+        description: 'Owner only: Read sanitized GitHub Auth heartbeat status for accessible hosts without dispatching an agent or reading credentials. Filter by hostId or profileId when needed.',
         parameters: {
           type: 'object',
           properties: {
@@ -572,11 +572,10 @@ export const superMasterMethods = {
         },
         execute: async ({ hostId, profileId, includeEvents = true } = {}) => {
           notify('正在读取 GitHub Auth 诊断…');
-          const query = new URLSearchParams({
-            superMasterSessionId: smSid, sourceMessageId: srcMsgId, includeEvents: String(includeEvents),
-          });
-          if (hostId !== undefined) query.set('hostId', hostId);
-          if (profileId !== undefined) query.set('profileId', profileId);
+          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId });
+          if (includeEvents != null) query.set('includeEvents', String(includeEvents));
+          if (hostId != null) query.set('hostId', hostId);
+          if (profileId != null) query.set('profileId', profileId);
           const res = await this._hubApiRequest('GET', `/api/super-master/github-auth?${query}`, null, { timeoutMs: 12000 });
           const ok = res.ok && res.data?.ok === true;
           return {

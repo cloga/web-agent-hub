@@ -1061,6 +1061,30 @@ test('Super Master GitHub Auth status is a source-bound Hub read and surfaces Hu
   assert.deepEqual(await tool.execute({ hostId: 'fixture', profileId: 'work', includeEvents: false }),
     { ...denial, httpStatus: 403 });
 });
+
+test('Super Master shared reads omit nullable optional query arguments', async () => {
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url) => {
+      calls.push(new URL(url));
+      return Response.json({ ok: true });
+    },
+  });
+  const tools = bridge.buildSuperMasterToolSpecs({ sessionId: 'chief', sourceMessageId: 'human-message' });
+  await tools.find(({ name }) => name === 'get_github_auth_status')
+    .execute({ hostId: null, profileId: null, includeEvents: null });
+  await tools.find(({ name }) => name === 'list_repo_pull_requests')
+    .execute({ repo: 'sample/repo', state: null, limit: null, includeChecks: null });
+  await bridge.getWorkOrderStatus({ sessionId: 'chief', status: null, limit: null });
+
+  assert.deepEqual(calls.map(({ searchParams }) => Object.fromEntries(searchParams)), [
+    { superMasterSessionId: 'chief', sourceMessageId: 'human-message' },
+    { superMasterSessionId: 'chief', sourceMessageId: 'human-message', repo: 'sample/repo' },
+    {},
+  ]);
+});
+
 for (const mode of [
   { executionMode: 'readonly' },
   { executionMode: 'autopilot', localEditPolicy: 'orchestrate_only' },

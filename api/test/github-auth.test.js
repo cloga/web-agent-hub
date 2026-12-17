@@ -26,6 +26,7 @@ function setup(t) {
     { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
     { memberId: 'owner2', role: 'owner', allowedHosts: ['*'] },
     { memberId: 'family', role: 'family', allowedHosts: ['*'] },
+    { memberId: 'kid', role: 'kid', allowedHosts: ['*'] },
   ]);
   process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ pc: 'host-token', other: 'other-token' });
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
@@ -61,14 +62,52 @@ function chiefGithubAuthRequest(params = {}, baseRequest = hostRequest()) {
 }
 
 async function addChiefSession(store, sessionId, sessionFields = {}) {
-  await store.createSession({ sessionId, hostId: 'pc', memberId: 'family', isSuperMaster: true, ...sessionFields });
+  await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner', isSuperMaster: true, ...sessionFields });
   await store.appendMessage(sessionId, { messageId: `source-${sessionId}`, role: 'user', content: 'Check GitHub status' });
 }
 
+test('Chief GitHub Auth diagnostics deny non-owner sessions even on shared hosts', async (t) => {
+  const { store } = setup(t);
+  await store.saveAgentNode({ agentId: 'pc', allowedMembers: ['family', 'kid'] });
+  await store.upsertHost({ hostId: 'pc', githubAuth: { profiles: [profile()] } });
+  for (const memberId of ['family', 'kid']) {
+    await addChiefSession(store, memberId, { memberId });
+    const params = { superMasterSessionId: memberId, sourceMessageId: `source-${memberId}` };
+    for (const caller of [hostRequest(), request({}, memberId)]) {
+      const denied = await chiefGithubAuthRequest(params, caller);
+      assert.equal(denied.status, 403, memberId);
+      assert.equal(denied.jsonBody.status, 'forbidden');
+      assert.equal(denied.jsonBody.hosts, undefined);
+    }
+  }
+});
+
+test('Chief GitHub Auth diagnostics deny disabled or missing caller hosts', async (t) => {
+  const { store } = setup(t);
+  await addChiefSession(store, 'chief');
+  const callerNode = await store.saveAgentNode({ agentId: 'pc' });
+  await store.upsertHost({ hostId: 'pc' });
+  await store.saveAgentNode({ agentId: 'other' });
+  await store.upsertHost({ hostId: 'other', githubAuth: { profiles: [profile()] } });
+  for (const flags of [{ enabled: false }, { disabled: true }, null]) {
+    if (flags) store.agentNodes.set('pc', { ...callerNode, ...flags });
+    else {
+      store.agentNodes.delete('pc');
+      store.hosts.delete('pc');
+    }
+    for (const caller of [hostRequest(), request()]) {
+      const denied = await chiefGithubAuthRequest({ hostId: 'other' }, caller);
+      assert.equal(denied.status, 403, JSON.stringify(flags));
+      assert.match(denied.jsonBody.error, /Super Master host/);
+      assert.equal(denied.jsonBody.hosts, undefined);
+    }
+  }
+});
+
 test('Chief GitHub Auth diagnostics require the main source-bound session and apply host ACLs before projection', async (t) => {
   const { store, messages } = setup(t);
-  for (const [agentId, allowedMembers] of [['pc', ['family']], ['other', ['family']], ['locked', ['owner']]]) {
-    await store.saveAgentNode({ agentId, allowedMembers, displayName: `Display ${agentId}` });
+  for (const agentId of ['pc', 'other', 'locked']) {
+    await store.saveAgentNode({ agentId, enabled: agentId !== 'locked', displayName: `Display ${agentId}` });
   }
   await addChiefSession(store, 'chief');
   await addChiefSession(store, 'ordinary', { isSuperMaster: false });
@@ -104,7 +143,7 @@ test('Chief GitHub Auth diagnostics require the main source-bound session and ap
   for (const session of ['ordinary', 'verifier', 'triage']) {
     const params = { superMasterSessionId: session, sourceMessageId: `source-${session}` };
     assert.equal((await chiefGithubAuthRequest(params)).status, 403);
-    assert.equal((await chiefGithubAuthRequest(params, request({}, 'family'))).status, 403);
+    assert.equal((await chiefGithubAuthRequest(params, request())).status, 403);
   }
   for (const params of [{ hostId: '' }, { hostId: 'pc/other' }, { hostId: '..' },
     { profileId: 'default' }, { profileId: '' }, { includeEvents: '1' }]) {
@@ -112,7 +151,7 @@ test('Chief GitHub Auth diagnostics require the main source-bound session and ap
   }
   for (const hostId of ['locked', 'unknown']) assert.equal((await chiefGithubAuthRequest({ hostId })).status, 403);
 
-  const all = await chiefGithubAuthRequest({}, request({}, 'family'));
+  const all = await chiefGithubAuthRequest({}, request());
   assert.equal(all.status, 200);
   assert.equal(all.headers['Cache-Control'], 'no-store');
   assert.deepEqual(all.jsonBody.hosts.map(({ hostId, online }) => [hostId, online]), [['other', false], ['pc', true]]);
@@ -135,8 +174,6 @@ test('Chief GitHub Auth diagnostics require the main source-bound session and ap
   assert.equal(noEvents.jsonBody.hosts[0].githubAuth.profiles[0].recentEvents, undefined);
   assert.equal(noEvents.jsonBody.recentEventsTruncated, undefined);
   assert.deepEqual((await chiefGithubAuthRequest({ hostId: 'other', profileId: 'work' })).jsonBody.hosts, []);
-  await store.saveAgentNode({ agentId: 'pc', allowedMembers: ['owner'] });
-  assert.equal((await chiefGithubAuthRequest({ hostId: 'other' })).status, 403);
   assert.equal(messages.length, 0);
 });
 
