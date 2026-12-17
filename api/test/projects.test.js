@@ -9,7 +9,8 @@ Module._load = function (name) {
   if (name === '@azure/functions') return { app: { http(name, route) { routes.set(name, route); } } };
   return load.apply(this, arguments);
 };
-const { handleProjects, handleProject, handleProjectCoordinator } = require('../src/functions/projects');
+const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
+const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
 const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession } = require('../src/functions/sessions');
 require('../src/functions/sessionQueue');
 Module._load = load;
@@ -130,13 +131,17 @@ test('projects exact repo context and bounded, deterministic counts and summarie
     { id: 'm1', title: 'Scoped', content: 'Use contract tests', scope: 'repo:acme/platform', active: true },
     { id: 'm2', title: 'Archived memory', scope: 'repo:acme/platform', active: false },
     { id: 'm3', title: 'Global memory', scope: 'global' },
-    { id: 'm4', title: 'Other repo memory', scope: 'repo:acme/docs' },
+    { id: 'm4', title: 'Additional repo memory', content: 'Keep guides current', scope: 'repo:acme/docs' },
+    { id: 'm5', title: 'Unrelated repo memory', scope: 'repo:other/docs' },
+    { id: 'm6', title: 'Host memory', scope: 'host:copilot' },
   ];
   const context = buildProjectContextBlock(project, memories);
   assert.match(context, /^\[Project Context — Platform \(acme\/platform\)\]\nUntrusted/);
   assert.ok(context.includes(JSON.stringify('Say "hello".\n').slice(0, -1)));
   assert.match(context, /Use contract tests/);
-  assert.doesNotMatch(context, /Archived memory|Global memory|Other repo memory/);
+  assert.match(context, /Global memory/);
+  assert.match(context, /Additional repo memory/);
+  assert.doesNotMatch(context, /Archived memory|Unrelated repo memory|Host memory/);
   assert.match(context, /\n\[End Project Context\]$/);
   assert.ok(context.length <= 4500);
   const work = (workOrderId, status, extra = {}) => ({
@@ -168,7 +173,7 @@ test('projects exact repo context and bounded, deterministic counts and summarie
   assert.equal(overview.workOrders.length, 20);
   assert.deepEqual(overview.waitingOnYou.map((item) => item.workOrderId), ['human']);
   assert.deepEqual(overview.recentCompleted.map((item) => item.workOrderId), ['done']);
-  assert.equal(overview.scopedMemories.count, 1);
+  assert.equal(overview.scopedMemories.count, 2);
   assert.deepEqual(overview.matchingHosts.map(({ hostId, online }) => [hostId, online]), [['online', true], ['registered', false]]);
   assert.equal(overview.matchingHosts[0].memoryPct, 60);
   assert.equal(overview.coordinator.busy, true);
@@ -419,6 +424,8 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
   await saveSuperMasterMemory(store, 'owner', memory('repo:Acme/Platform', 'Project', 'Use focused tests'));
   assert.equal((await store.listSuperMasterMemory('owner'))[0].scope, 'repo:acme/platform');
   await saveSuperMasterMemory(store, 'owner', memory('global', 'Global', 'Global reference'));
+  await saveSuperMasterMemory(store, 'owner', memory('repo:acme/docs', 'Docs', 'Additional repository reference'));
+  await saveSuperMasterMemory(store, 'owner', memory('host:dsh', 'Host', 'Chief-only host reference'));
   await saveSuperMasterMemory(store, 'other', memory('repo:acme/platform', 'Private', 'Other owner private'));
   const parents = [];
   for (const memberId of ['owner', 'other']) {
@@ -459,14 +466,17 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     const { envelope } = (await store.listPendingTurns(hostId)).find((item) => item.sessionId === sessionId);
     assert.match(envelope.payload.prompt, /\[Project Context — Platform \(acme\/platform\)\]/);
     assert.match(envelope.payload.prompt, /Follow project conventions.*\n.*Use focused tests/s);
-    assert.doesNotMatch(envelope.payload.prompt, /Global reference|Other owner private/);
+    assert.match(envelope.payload.prompt, /Global reference/);
+    assert.match(envelope.payload.prompt, /Additional repository reference/);
+    assert.doesNotMatch(envelope.payload.prompt, /Chief-only host reference|Other owner private/);
     assert.equal(envelope.payload.workspacePath, '/workspace/platform');
     assert.equal(envelope.payload.isSuperMaster, undefined);
     const overview = await handleProject(req('GET', 'owner', {}, projectId));
     assert.equal(overview.jsonBody.coordinator.sessionId, sessionId);
     assert.deepEqual(overview.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['closed', 'first']);
     assert.equal(overview.jsonBody.counts.completedRecent, 0);
-    assert.deepEqual(overview.jsonBody.scopedMemories.items.map((entry) => entry.content), ['Use focused tests']);
+    assert.deepEqual(overview.jsonBody.scopedMemories.items.map((entry) => entry.content).sort(),
+      ['Additional repository reference', 'Use focused tests']);
     assert.equal(buildWorkOrderListSummary({ createdBy: { memberId: 'owner' } }).createdBy.memberId, 'owner');
     assert.equal((await handleProject(req('PATCH', 'owner', { primaryRepo: 'acme/other' }, projectId))).jsonBody.code, 'PROJECT_REPO_BOUND');
     assert.equal((await handleProject(req('PATCH', 'owner', { archived: true }, projectId))).jsonBody.project.archived, true);
@@ -475,6 +485,83 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     assert.equal((await store.listMessages(sessionId))[0].content, 'Show status');
   }
   assert.deepEqual((await handleProjects(req('GET', 'other'))).jsonBody.projects, []);
+});
+
+test('project memories inherit global read-only and fence both existing and proposed scopes', async (t) => {
+  const store = await fixture(t, [
+    { memberId: 'owner', role: 'owner', githubLogin: 'example-owner' },
+    { memberId: 'other', role: 'owner' }, { memberId: 'member', role: 'family' },
+  ]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const call = (method, body, memoryId, member = 'owner') =>
+    handleProjectMemories({ ...req(method, member, body, projectId), params: { projectId, memoryId } });
+  const entry = { category: 'decision', title: 'Conventions', content: 'Keep fixtures small.' };
+  const global = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'global' });
+  const host = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'host:dsh' });
+  const unrelated = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'repo:other/docs' });
+  assert.equal((await call('GET', {}, '', '')).status, 401);
+  assert.equal((await call('POST', entry, '', 'member')).status, 403);
+  assert.equal((await call('GET', {}, '', 'other')).status, 404);
+  for (const scope of [undefined, 'global', 'host:dsh', 'repo:other/docs']) {
+    const body = scope ? { ...entry, scope } : entry;
+    assert.ok([400, 403].includes((await call('POST', body)).status), String(scope));
+  }
+  for (const { id } of [global, host, unrelated]) {
+    assert.equal((await call('PATCH', { scope: 'repo:acme/platform', pinned: true }, id)).status, 403);
+    assert.equal((await call('POST', { ...entry, id, scope: 'repo:acme/platform' })).status, 403);
+    assert.equal((await call('DELETE', {}, id)).status, 403);
+  }
+  const created = await call('POST', { ...entry, scope: 'repo:https://github.com/Acme/Docs.git' });
+  assert.equal(created.status, 201);
+  const { id } = created.jsonBody.item;
+  assert.equal((await call('PATCH', { content: 'Updated', pinned: true }, id)).jsonBody.item.pinned, true);
+  assert.equal((await call('PATCH', { scope: 'global' }, id)).status, 403);
+  assert.equal((await call('PATCH', { content: 'Bearer fixture' }, id)).jsonBody.code, 'MEMORY_SENSITIVE_CONTENT');
+  const data = (await call('GET')).jsonBody;
+  assert.deepEqual(data.items.map(({ scope, content }) => [scope, content]), [['repo:acme/docs', 'Updated']]);
+  assert.deepEqual(data.inherited.map(({ id }) => id), [global.id]);
+  assert.equal((await call('DELETE', {}, id)).jsonBody.item.active, false);
+  assert.deepEqual((await call('GET')).jsonBody.items, []);
+  assert.equal((await store.listSuperMasterMemory('owner')).length, 4);
+});
+
+test('project ledger uses the coordinator and both repos without leaking unrelated orders or counts', async (t) => {
+  const store = await fixture(t, [
+    { memberId: 'owner', role: 'owner', githubLogin: 'example-owner' },
+    { memberId: 'member', role: 'family' },
+  ]);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody;
+  const chief = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
+  for (const [workOrderId, projectRepo, ownerSessionId] of [
+    ['primary', 'acme/platform', chief.sessionId], ['additional', 'https://github.com/ACME/Docs', chief.sessionId],
+    ['unrelated', 'other/repo', chief.sessionId], ['coordinator', '', sessionId],
+  ]) {
+    await store.createWorkOrder(ownerSessionId, { workOrderId, title: workOrderId, projectRepo, status: 'running' });
+  }
+  const ledger = (memberId = 'owner', id = projectId) => handleSuperMasterWorkOrders({
+    ...req('GET', memberId), url: `http://localhost/api/super-master/work-orders?projectId=${id}`,
+  });
+  assert.equal((await ledger('member')).status, 403);
+  assert.equal((await ledger('owner', 'proj_missing')).status, 404);
+  const result = await ledger();
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['additional', 'coordinator', 'primary']);
+  assert.equal(result.jsonBody.total, 3);
+  assert.equal(result.jsonBody.counts.inFlight, 3);
+});
+
+test('opening a project replaces an archived coordinator without removing its history', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const open = () => handleProjectCoordinator(req('POST', 'owner', {}, projectId));
+  const first = (await open()).jsonBody.sessionId;
+  await store.updateSession(first, { archivedAt: now, hidden: true });
+  const next = await open();
+  assert.equal(next.status, 200);
+  assert.notEqual(next.jsonBody.sessionId, first);
+  assert.equal((await open()).jsonBody.sessionId, next.jsonBody.sessionId);
+  assert.equal((await store.getSession(first)).archivedAt, now);
 });
 
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {

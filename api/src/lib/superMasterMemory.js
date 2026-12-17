@@ -1,9 +1,11 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { parseAdoGitRepo } = require('./adoGit.cjs');
 const { REPO_CONTROL, normalizeGithubRepo } = require('./githubRepoAddress');
 
 const MAX_MEMORY_ITEMS = 40;
+const MAX_REPO_MEMORY_ITEMS = 20;
 const MAX_MEMORY_PROMPT_CHARS = 2400;
 const MEMORY_CATEGORIES = Object.freeze(['preference', 'decision', 'cluster_lesson', 'routing_rule']);
 const SOURCES = ['owner_explicit', 'super_master', 'dreaming'];
@@ -19,8 +21,22 @@ function memoryError(status, code, message) {
 function normalizeScope(scope) {
   if (typeof scope !== 'string' || REPO_CONTROL.test(scope)) return '';
   if (/^(global|host:[a-zA-Z0-9_-]{1,80})$/.test(scope)) return scope;
-  const repo = scope.startsWith('repo:') && normalizeGithubRepo(scope.slice(5));
+  const address = scope.startsWith('repo:') && scope.slice(5);
+  const repo = address && (parseAdoGitRepo(address)?.repo || normalizeGithubRepo(address));
   return repo ? `repo:${repo}` : '';
+}
+
+function memoryScope(entry) {
+  return entry.scope ? normalizeScope(entry.scope) : 'global';
+}
+
+function isChiefMemory(entry) {
+  const scope = memoryScope(entry);
+  return scope === 'global' || scope.startsWith('host:');
+}
+
+function quotaBucket(scope) {
+  return scope.startsWith('repo:') ? scope : 'chief';
 }
 
 function validateInput(input) {
@@ -45,7 +61,7 @@ function validateInput(input) {
   if (Object.hasOwn(input, 'category') && !MEMORY_CATEGORIES.includes(input.category)) bad('Invalid category.');
   if (Object.hasOwn(input, 'source') && !SOURCES.includes(input.source)) bad('Invalid source.');
   if (Object.hasOwn(input, 'scope') && !normalizeScope(input.scope)) {
-    bad('scope must be global, repo:<owner/name or GitHub URL> or host:<hostId>.');
+    bad('scope must be global, repo:<repository address> or host:<hostId>.');
   }
   for (const field of ['pinned', 'active']) {
     if (Object.hasOwn(input, field) && typeof input[field] !== 'boolean') bad(`${field} must be boolean.`);
@@ -59,7 +75,7 @@ function validateInput(input) {
   }
 }
 
-async function saveSuperMasterMemory(store, memberId, input, { memoryId = '' } = {}) {
+async function saveSuperMasterMemory(store, memberId, input, { memoryId = '', repoScopes } = {}) {
   validateInput(input);
   if (memoryId && (!/^[a-zA-Z0-9_-]{1,80}$/.test(memoryId)
     || Object.hasOwn(input, 'dedupeKey') || (input.id && input.id !== memoryId))) {
@@ -80,14 +96,24 @@ async function saveSuperMasterMemory(store, memberId, input, { memoryId = '' } =
       scope: 'global', source: 'owner_explicit', pinned: false, active: true,
       ...existing, ...fields, id, createdAt: existing ? existing.createdAt : now, updatedAt: now,
     };
+    if (repoScopes && ((existing && !repoScopes.has(memoryScope(existing)))
+      || !repoScopes.has(memoryScope(next)))) {
+      throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Choose a repository authorized for this project.');
+    }
     validateInput(Object.fromEntries(Object.entries(next).filter(([key]) => FIELDS.has(key))));
     next.scope = normalizeScope(next.scope);
     if (!next.category || !next.title || !next.content) {
       throw memoryError(400, 'INVALID_MEMORY', 'category, title and content are required.');
     }
-    const activeCount = items.filter((item) => item.id !== id && item.active !== false).length;
-    if (next.active !== false && activeCount >= MAX_MEMORY_ITEMS) {
-      throw memoryError(400, 'MEMORY_CAPACITY_EXCEEDED', '最多 40 条活跃记忆，请先归档旧条目。');
+    const bucket = quotaBucket(next.scope);
+    // An in-place edit must not strand legacy records that already exceed the new quota.
+    if (next.active !== false && (!existing || existing.active === false || quotaBucket(memoryScope(existing)) !== bucket)) {
+      const max = bucket === 'chief' ? MAX_MEMORY_ITEMS : MAX_REPO_MEMORY_ITEMS;
+      const activeCount = items.filter((item) => item.id !== id && item.active !== false
+        && quotaBucket(memoryScope(item)) === bucket).length;
+      if (activeCount >= max) {
+        throw memoryError(400, 'MEMORY_CAPACITY_EXCEEDED', `此范围最多 ${max} 条活跃记忆，请先归档旧条目。`);
+      }
     }
     return next;
   });
@@ -102,7 +128,7 @@ function sortSuperMasterMemory(entries) {
 function formatSuperMasterMemoryBlock(entries, { maxChars = MAX_MEMORY_PROMPT_CHARS } = {}) {
   if (!Number.isFinite(maxChars) || maxChars < 0) throw new RangeError('Invalid maxChars.');
   const budget = Math.min(MAX_MEMORY_PROMPT_CHARS, Math.floor(maxChars));
-  const active = sortSuperMasterMemory(entries.filter((entry) => entry.active !== false));
+  const active = sortSuperMasterMemory(entries.filter((entry) => entry.active !== false && isChiefMemory(entry)));
   const prefix = `${HEADER}\n${DISCLAIMER}`;
   if (!active.length || budget < prefix.length) return '';
   let block = prefix;
@@ -131,7 +157,7 @@ async function loadSuperMasterMemoryBlock(store, memberId) {
 }
 
 module.exports = {
-  MAX_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
+  MAX_MEMORY_ITEMS, MAX_REPO_MEMORY_ITEMS, MAX_MEMORY_PROMPT_CHARS, MEMORY_CATEGORIES,
   hasSensitiveMemoryContent: (value) => SENSITIVE.test(value),
-  saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock,
+  isChiefMemory, memoryScope, saveSuperMasterMemory, sortSuperMasterMemory, formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock,
 };
