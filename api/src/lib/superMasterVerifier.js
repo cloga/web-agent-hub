@@ -59,8 +59,9 @@ const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MERGE_LEASE_MS = 120 * 1000;
 const MAX_AUTO_SYNCS = 1;
 const MAX_BASE_RETRIES = 2;
+const MAX_BASE_READ_ATTEMPTS = 5;
 const GITHUB_VERIFICATION_READ_MS = 8_500;
-const MIN_BASE_RETRY_READ_MS = 1_000;
+const MIN_BASE_RETRY_READ_MS = 4_000;
 const SYNC_CI_WINDOW_MS = 30 * 60_000;
 const MAX_MERGE_HOSTS = 3;
 // These shared-adapter results are emitted only before invoking `gh pr merge`.
@@ -620,10 +621,10 @@ function tier1ReviewBase(reviewBase, observedBase, mergeBaseSha = reviewBase.mer
   };
 }
 
-async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) {
+async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false, recordingVerdict = false } = {}) {
   const { reviewBase, headSha } = workOrder.verificationPrecheck || {};
   if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
-  const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
+  const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(GITHUB_VERIFICATION_READ_MS)) });
   const unified = isUnifiedPremergeOrder(workOrder);
   const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, unified
     ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
@@ -635,7 +636,7 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
   // A pre-existing BEHIND target needs a drift proof to reuse a recorded PASS for merge, not to record the verdict.
   if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha
     || !currentIsolatedPass(workOrder, headSha))) return observed;
-  if (pr && (!needsApproval || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
+  if (pr && (!needsApproval || recordingVerdict || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
     const driftBaseSha = sameTarget ? reviewBase.mergeBaseSha : reviewBase.sha;
     const proveDrift = (oldBaseSha) => reader.checkBaseDriftZeroOverlap({
       oldBaseSha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
@@ -650,7 +651,7 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
     }
     if (drift.status === 'zero_overlap' && mergeBaseSha === reviewBase.mergeBaseSha) {
       const reusedReviewBase = tier1ReviewBase(reviewBase, observed.base);
-      if (!needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
+      if (!recordingVerdict && !needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
         const syncDrift = mergeBaseSha === driftBaseSha ? drift : await proveDrift(mergeBaseSha);
         if (syncDrift.status === 'zero_overlap') reusedReviewBase.branchSyncBaseSha = mergeBaseSha;
       }
@@ -1267,7 +1268,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         || (precheck.passed && latestPrNumber !== undefined && !reviewBaseDelegated && !reviewBase?.mergeBaseSha))) {
       const previousReads = baseRetry.readAttempts;
       const readAttempts = (Number.isSafeInteger(previousReads) && previousReads > 0 ? previousReads : 0) + 1;
-      if (readAttempts >= MAX_BASE_RETRIES) {
+      if (readAttempts >= MAX_BASE_READ_ATTEMPTS) {
         const reason = 'GitHub could not confirm the PR binding after bounded retries; independent review still cannot proceed.';
         const triage = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-base-unavailable'), reason });
         return triage
