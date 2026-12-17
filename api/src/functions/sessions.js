@@ -43,7 +43,6 @@ const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
   buildSuperMasterSystemPrompt,
   resolveSuperMasterTurnEffort,
-  normalizeSuperMasterPolicy,
   resolveSuperMasterEffectiveModel,
   superMasterRunnerPayload,
   advanceHostWatermark,
@@ -59,6 +58,7 @@ const {
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
   recordSuperMasterDelivery,
 } = require('../lib/superMasterSessions');
+const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const {
   SUPER_MASTER_REASONING_EFFORTS,
   resolveSuperMasterTurnReasoning,
@@ -2776,6 +2776,7 @@ async function submitDirectTurn({
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
   const isSuperMasterTurn = Boolean(session.isSuperMaster);
+  const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !isSuperMasterTurn && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
   let directChatReasoningEffort = '';
@@ -2824,6 +2825,7 @@ async function submitDirectTurn({
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
     ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
   }, { insertOnly: Boolean(inputOutboxId) });
   if (inputOutboxId) options.onInputSaved?.(userMessage);
 
@@ -2843,11 +2845,9 @@ async function submitDirectTurn({
   let effectiveSuperMasterModel = '';
   let superMasterModelFallbackNotice = '';
   if (isSuperMasterTurn) {
-    const rawTurnReasoningOverride = rawSuperMasterTurnReasoningOverride;
-    const rawPolicy = typeof store.getSuperMasterPolicy === 'function'
-      ? await store.getSuperMasterPolicy(member.memberId).catch(() => null)
-      : null;
-    const normPolicy = normalizeSuperMasterPolicy(rawPolicy);
+    const normPolicy = await loadSuperMasterPolicy(store, member, {
+      orchestrateOnly: superMasterOrchestrateOnly, fallbackOnReadError: !superMasterOrchestrateOnly,
+    });
     superMasterSystemPrompt = buildSuperMasterSystemPrompt(normPolicy,
       await loadSuperMasterMemoryBlock(store, session.memberId));
     superMasterCapabilityPacks = Array.isArray(normPolicy.capabilityPacks)
@@ -2860,7 +2860,7 @@ async function submitDirectTurn({
     ));
     superMasterReasoningRouting = resolveSuperMasterTurnReasoning({
       policyEffort: normPolicy.reasoningEffort,
-      turnOverrideEffort: rawTurnReasoningOverride,
+      turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
       prompt,
       attachments,
       historyCount: Array.isArray(history) ? history.length : 0,

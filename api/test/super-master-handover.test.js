@@ -23,9 +23,12 @@ const {
   handleUpsertWorkOrderFollowup, handleCancelWorkOrderFollowup,
   dispatchTurnStartReliably, triggerSuperMasterWorkOrderVerification, reconcileAllExpiredRoomBatches, flushFollowupBatches,
 } = require('../src/functions/sessions');
-const { compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
+const {
+  compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, sanitizeCarriedQueueTurns, withSuperMasterLease,
+} = require('../src/lib/superMasterSessions');
 const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
+const { wakeSuperMasterOnStall } = require('../src/lib/superMasterThroughputWake');
 const {
   registerWorkOrderFollowup, cancelWorkOrderFollowup, wakeWorkOrderFollowup, reconcileWorkOrderFollowup, disposeWorkOrderFollowup,
   resolveFollowupOwnerSession, retireStaleWakeTurns, FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS,
@@ -3559,6 +3562,86 @@ test('force reset honors carryQueue: false and enforces auth, scope, and archive
   assert.equal(duplicate.jsonBody.nextSessionId, reset.jsonBody.session.sessionId);
 });
 
+test('force reset carries a recovered factory wake without granting the successor local write access', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { store, reply, sent, headers } = await fixture(t);
+  await store.saveSuperMasterPolicy('owner', { localEditPolicy: 'allow_edit' });
+  assert.equal(await wakeSuperMasterOnStall({
+    store, member: { memberId: 'owner', role: 'owner' }, source: 'factory_metamonitor', nowMs: Date.now(),
+    findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
+  }), true);
+  const first = sent.find((event) => event.type === 'turn.start' && event.sessionId === 'sm');
+  assert.equal((await reply(first.turnId, 'a', 'Pre-start disconnect', 'sm', {
+    role: 'system', status: 'failed', failurePhase: 'pre_start', zeroSideEffect: true,
+  })).status, 201);
+  const normal = await handleSubmitTurn(req({
+    prompt: 'Owner-authored queued turn', executionMode: 'autopilot', deliveryMode: 'queue', clientItemId: 'normal-reset',
+  }, headers, { sessionId: 'sm' }));
+  assert.equal(normal.status, 202);
+  assert.equal((await store.getSession('sm')).queuedTurns[0].superMasterOrchestrateOnly, true);
+
+  const reset = await handleSuperMasterReset(req({ sessionId: 'sm', carryQueue: true }, headers));
+  assert.equal(reset.status, 201);
+  assert.equal(reset.jsonBody.carriedQueueCount, 2);
+  const nextId = reset.jsonBody.session.sessionId;
+  const starts = () => sent.filter((event) => event.type === 'turn.start' && event.sessionId === nextId);
+  const [wake] = starts();
+  assert.notEqual(wake.turnId, first.turnId);
+  assert.match(wake.payload.prompt, /\[Automatic Hub throughput alert: factory_metamonitor\]/);
+  assert.equal(wake.payload.localEditPolicy, 'orchestrate_only');
+  assert.equal(wake.payload.executionMode, 'readonly');
+  assert.equal(wake.payload.autoApprove, false);
+  assert.equal(wake.payload.superMasterNativeAutopilot, true);
+
+  assert.equal((await reply(wake.turnId, 'a', 'Factory review complete', nextId)).status, 201);
+  const [, ownerTurn] = starts();
+  assert.match(ownerTurn.payload.prompt, /Owner-authored queued turn/);
+  assert.equal(ownerTurn.payload.localEditPolicy, 'allow_edit');
+  assert.equal(ownerTurn.payload.executionMode, 'autopilot');
+  assert.equal(ownerTurn.payload.autoApprove, true);
+});
+
+test('an orchestration-only queue item waits for its own turn instead of steering a write-capable parent', async (t) => {
+  const { store, reply, sent, headers } = await fixture(t);
+  await store.saveSuperMasterPolicy('owner', { localEditPolicy: 'allow_edit' });
+  const parent = await handleSubmitTurn(req({ prompt: 'Owner turn', executionMode: 'autopilot' }, headers, { sessionId: 'sm' }));
+  assert.equal(parent.status, 202);
+  const starts = () => sent.filter((event) => event.type === 'turn.start');
+  assert.equal(starts()[0].payload.autoApprove, true);
+  const itemId = 'carried-factory-wake';
+  await store.mutateSession('sm', () => ({ patch: { queuedTurns: [{
+    id: itemId, sessionId: 'sm', prompt: 'Carried factory wake', attachments: [], createdBy: 'owner',
+    executionMode: 'autopilot', superMasterOrchestrateOnly: true,
+  }] } }));
+
+  const steer = await handleSessionQueue(req({}, headers, { sessionId: 'sm', itemId }), { operation: 'STEER' });
+  assert.equal(steer.status, 202);
+  assert.equal(steer.jsonBody.queued, true);
+  assert.equal(starts().length, 1);
+  assert.equal((await reply(parent.jsonBody.turnId)).status, 201);
+  const [, wake] = starts();
+  assert.match(wake.payload.prompt, /Carried factory wake/);
+  assert.equal(wake.payload.superMasterSteerParentTurnId, undefined);
+  assert.equal(wake.payload.localEditPolicy, 'orchestrate_only');
+  assert.equal(wake.payload.autoApprove, false);
+});
+
+test('handover does not copy an automated wake as authority for the next turn', () => {
+  const wake = { ...msg('wake', 'user', 'Factory-only orchestration prompt'), superMasterOrchestrateOnly: true };
+  const owner = msg('owner-input', 'user', 'Owner-authored instruction');
+  const session = { sessionId: 'sm', runnerEpoch: 1, hostWatermarks: { a: { epoch: 1, lastDeliveredMsgId: owner.messageId } } };
+  const messages = [owner, wake];
+  assert.deepEqual(unfinishedSuperMasterMessages(messages), [owner]);
+  const summary = buildSuperMasterRolloverSummary({ session, messages });
+  const checkpoint = buildCompactCheckpoint({ session, messages });
+  assert.match(summary, /Owner-authored instruction/);
+  assert.doesNotMatch(summary, /Factory-only orchestration prompt/);
+  assert.doesNotMatch(JSON.stringify(checkpoint), /Factory-only orchestration prompt/);
+  for (const targetHostId of ['a', 'b']) {
+    assert.doesNotMatch(handover({ session, targetHostId, messages }), /Factory-only orchestration prompt/);
+  }
+});
+
 test('force reset durable intent recovers a failed archive without duplicating successor or carried turns (memory and Azure stores)', async (t) => {
   const { store } = await fixture(t);
   const azureRows = new Map();
@@ -3578,7 +3661,11 @@ test('force reset durable intent recovers a failed archive without duplicating s
       async updateEntity(row) { this.upsertEntity(row); },
     },
   });
-  const carried = [{ id: 'q_durable', prompt: 'Keep once across crash', attachments: [], clientItemId: 'cid-durable', createdBy: 'owner' }];
+  const carried = [{
+    id: 'q_durable', prompt: 'Keep once across crash', attachments: [], clientItemId: 'cid-durable', createdBy: 'owner',
+    executionMode: 'autopilot', superMasterOrchestrateOnly: true,
+  }];
+  const rolloverOptions = { force: true, carryQueue: true, sanitizeCarriedTurns: sanitizeCarriedQueueTurns };
   for (const current of [store, azure]) {
     if (current === azure) await current.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
     await current.updateSession('sm', { superMasterActiveTurns: { stuck: { hostId: 'a' } }, queuedTurns: carried });
@@ -3589,18 +3676,20 @@ test('force reset durable intent recovers a failed archive without duplicating s
       return update(id, patch);
     };
     await assert.rejects(
-      current.rolloverSuperMasterSession('sm', 'Force handover summary', { force: true, carriedTurns: carried }),
+      current.rolloverSuperMasterSession('sm', 'Force handover summary', rolloverOptions),
       /Archive write interrupted/,
     );
     const intent = await current.getSession('sm');
     assert.ok(intent.rolloverTargetId);
     assert.deepEqual(intent.queuedTurns, []);
-    const recovered = await current.rolloverSuperMasterSession('sm', 'Ignore replacement', { force: true, carriedTurns: [] });
+    const recovered = await current.rolloverSuperMasterSession('sm', 'Ignore replacement', rolloverOptions);
     assert.equal(recovered.session.sessionId, intent.rolloverTargetId);
     assert.equal(recovered.session.handoverSummary, 'Force handover summary');
     assert.equal(recovered.session.queuedTurns.length, 1);
     assert.equal(recovered.session.queuedTurns[0].sessionId, recovered.session.sessionId);
     assert.equal(recovered.session.queuedTurns[0].prompt, 'Keep once across crash');
+    assert.equal(recovered.session.queuedTurns[0].executionMode, 'autopilot');
+    assert.equal(recovered.session.queuedTurns[0].superMasterOrchestrateOnly, true);
     assert.ok(recovered.previousSession.archivedAt);
     assert.deepEqual(recovered.previousSession.rolloverCarriedTurns, []);
   }

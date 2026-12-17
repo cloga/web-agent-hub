@@ -12,7 +12,14 @@
       "prefixes": []
     },
     "owner_protected": {
-      "exact_paths": [],
+      "exact_paths": [
+        "AGENTS.md",
+        "api/src/lib/humanBoundaryGate.js",
+        "api/src/lib/superMaster.js",
+        "api/src/lib/superMasterCadence.js",
+        "api/src/lib/superMasterThroughputWake.js",
+        "api/src/lib/superMasterVerifier.js"
+      ],
       "prefixes": []
     }
   },

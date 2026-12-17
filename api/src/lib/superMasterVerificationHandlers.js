@@ -118,11 +118,18 @@ function isReadonlyReview(order) {
     && order.configSnapshot?.executionMode === 'readonly';
 }
 
-async function loadSuperMasterPolicy(store, member) {
+async function loadSuperMasterPolicy(store, member, { orchestrateOnly = false, fallbackOnReadError = false } = {}) {
   const raw = typeof store.getSuperMasterPolicy === 'function'
-    ? await store.getSuperMasterPolicy(member.memberId)
+    ? await store.getSuperMasterPolicy(member.memberId).catch((error) => {
+      if (!fallbackOnReadError) throw error;
+      return null;
+    })
     : null;
-  return normalizeSuperMasterPolicy(raw);
+  const policy = normalizeSuperMasterPolicy(raw);
+  if (orchestrateOnly && policy.localEditPolicy === 'allow_edit') {
+    policy.localEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
+  }
+  return policy;
 }
 
 async function checkSuperMasterPolicyGate(store, actor, actionKey, explicitApproval = false, policy = null) {

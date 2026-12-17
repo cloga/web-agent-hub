@@ -119,6 +119,13 @@ function sanitizeQueuedReplyTo(raw) {
   };
 }
 
+function persistedQueueExecutionOptions(record) {
+  return {
+    ...(EXECUTION_MODES.includes(record.executionMode) ? { executionMode: record.executionMode } : {}),
+    ...(record.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
+  };
+}
+
 function buildRecoveredQueueItem(userMsg, {
   id,
   sessionId,
@@ -139,8 +146,6 @@ function buildRecoveredQueueItem(userMsg, {
     messageId: userMsg.replyToMessageId || userMsg.replyToMeta?.messageId,
   });
   const model = String(userMsg.requestedModel || '').slice(0, 100);
-  const executionMode = typeof userMsg.executionMode === 'string' && EXECUTION_MODES.includes(userMsg.executionMode)
-    ? userMsg.executionMode : '';
   let pageContext;
   if (userMsg.pageContext) {
     try {
@@ -157,7 +162,7 @@ function buildRecoveredQueueItem(userMsg, {
     replyTo,
     model,
     ...(pageContext ? { pageContext } : {}),
-    ...(executionMode ? { executionMode } : {}),
+    ...persistedQueueExecutionOptions(userMsg),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
     createdBy: String(createdBy || userMsg.senderId || '').slice(0, 80),
     createdAt: nowIso,
@@ -779,7 +784,9 @@ function createQueueService({
       }
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
+        // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
         if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
+          || item.superMasterOrchestrateOnly === true
           || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
         const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>
           turn.hostId === latest.hostId && !turn.steerParentTurnId && !turn.cancelRequestedAt);
@@ -815,12 +822,13 @@ function createQueueService({
     return finishPreparation(sessionId, session, claim, owner);
   }
 
-  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '' } = {}) {
+  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body });
+    const input = { ...body, superMasterOrchestrateOnly };
+    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
       createdAt, memberId: member.memberId, deliveryMode: body.deliveryMode === 'steer' ? 'steer' : 'normal',
@@ -840,7 +848,7 @@ function createQueueService({
       }
       throw new QueueError(409, 'A queued message is being dispatched; retry shortly.');
     }
-    return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);
+    return finishPreparation(sessionId, session, { reservation, item: { ...input, id: turnId } }, owner);
   }
 
   function acceptedInput(turnId, message) {
@@ -867,6 +875,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
@@ -1820,6 +1829,7 @@ module.exports = {
   createQueueService,
   sanitizeQueuedReplyTo,
   queueSnapshot,
+  persistedQueueExecutionOptions,
   queuePressureSnapshot,
   liveEditLock,
   hasActiveTurns,
