@@ -3300,6 +3300,7 @@ export class WebAgentHubBridge {
         && ['autopilot', 'hitl'].includes(executionMode)
         && ['implementation', 'refactor'].includes(payload.taskType || 'implementation')
         ? createPrReadyTool(deliveryBinding) : null;
+      const { projectId, sourceMessageId } = payload;
       const hubTools = isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
@@ -3310,7 +3311,7 @@ export class WebAgentHubBridge {
               && payload.turnProfile !== 'super_master_background'
               && (!payload.sessionRole || payload.sessionRole === 'super_master'),
             submitDispatch: interactiveWrap?.submitDispatch,
-            sourceMessageId: String(payload.sourceMessageId || '').trim(),
+            sourceMessageId: String(sourceMessageId || '').trim(),
             onTool: emitTool,
             onDelegatedEffort: recordDelegatedEffort,
           }).filter(({ name }) => isLeadTriageTurn ? ['get_global_directory', 'get_task_status', 'append_task'].includes(name)
@@ -3322,14 +3323,12 @@ export class WebAgentHubBridge {
             })
             : []),
         ]
-        : (payload.sessionRole === 'project_coordinator' && payload.projectId && payload.sourceMessageId
-          ? this.buildProjectCoordinatorToolSpecs({
-            sessionId, projectId: payload.projectId, sourceMessageId: payload.sourceMessageId, onTool: emitTool,
-          })
+        : (payload.sessionRole === 'project_coordinator' && projectId && sourceMessageId
+          ? this.buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool: emitTool })
           : (payload.isRoom && payload.isRoomLead)
           ? this.buildMasterToolSpecs({
             sessionId,
-            sourceMessageId: String(payload.sourceMessageId || '').trim(),
+            sourceMessageId: String(sourceMessageId || '').trim(),
             onTool: emitTool,
           })
           : (prReadyTool ? [prReadyTool] : []));
