@@ -302,19 +302,21 @@ async function listAccessibleSuperMasterPhases(store, current, member, nodeMap) 
   if (!canReadPrimaryPhase(current, member, nodeMap)) return [];
   const memberSessions = await store.listSessionsForMember(member.memberId, false, { abortSignal: AbortSignal.timeout(8000) });
   const remaining = new Map(memberSessions.map((session) => [session.sessionId, session]));
-  const phases = [current];
+  const archives = current.archivedAt ? [current] : [];
   remaining.delete(current.sessionId);
   const isAccessibleArchive = (session) => session?.archivedAt && canReadPrimaryPhase(session, member, nodeMap);
   for (let parent = remaining.get(current.previousSessionId); isAccessibleArchive(parent);
     parent = remaining.get(parent.previousSessionId)) {
-    phases.push(parent);
+    archives.push(parent);
     remaining.delete(parent.sessionId);
   }
   for (const session of remaining.values()) {
-    if (isAccessibleArchive(session)) phases.push(session);
+    if (isAccessibleArchive(session)) archives.push(session);
   }
   const phaseTime = (session) => Date.parse(session.archivedAt || session.createdAt) || 0;
-  return phases.sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
+  archives.sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
+  // Rollover creates the active phase before it stamps the predecessor's archivedAt.
+  return current.archivedAt ? archives : [current, ...archives];
 }
 
 async function resolvePreviousPhase(store, current, refSessionId, member, nodeMap) {

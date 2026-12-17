@@ -62,9 +62,10 @@ host run leaves normal chat on the zero-model snapshot. In-place compaction
 does not open a new phase or start a Brief.
 
 Use `read_session_reference` with `roomId` set to the current Super Master phase:
-`listPhases: true` lists accessible phases newest-first (by archive or creation
-time), with links only to other visible phases. `query` matches all
-whitespace-separated keywords case-insensitively, with optional `role` and
+`listPhases: true` lists the active phase first, then accessible archives
+newest-first (by archive or creation time), with links only to visible phases.
+`query` searches in the same order and matches all whitespace-separated
+keywords case-insensitively, with optional `role` and
 `includeCurrent: false`. Search returns compact excerpts and exact reference
 IDs. It inspects at most 12 phases, 220 messages per phase and 600 total, and
 returns up to 25 hits. `truncated` means the scan or results were capped; use

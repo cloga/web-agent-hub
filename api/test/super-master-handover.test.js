@@ -358,7 +358,50 @@ test('phase directory orders all accessible archives and does not expose exclude
   }
   assert.equal((await get({ refSessionId: 'older' })).jsonBody.messages[0].messageId, 'note');
   assert.equal((await get({ refSessionId: 'detached', messageId: 'note' })).jsonBody.content, 'Unique phase keyword');
+  const archivedDirectory = await get({ listPhases: '1' }, memberHeaders, 'older');
+  assert.deepEqual(archivedDirectory.jsonBody.phases.map((p) => p.sessionId), ['newer', 'older', 'detached']);
 });
+
+for (const transition of ['manual', 'reset', 'automatic']) {
+  test(`real ${transition} rollover ranks the active phase first in the directory and capped search`, async (t) => {
+    const { store, headers, rollover, submit } = await fixture(t);
+    const previousId = 'a-phase';
+    await store.createSession({ sessionId: previousId, memberId: 'owner', hostId: 'a', isSuperMaster: true });
+    await store.appendMessage(previousId, msg('old-hit', 'assistant', 'Shared keyword from the archive'));
+    if (transition === 'automatic') {
+      for (let i = 0; i < 199; i++) await store.appendMessage(previousId, msg(`system-${i}`, 'system', `Note ${i}`));
+    }
+
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const archiveDelay = transition === 'manual' ? 0 : 25;
+    const createSession = store.createSession.bind(store);
+    t.mock.method(store, 'createSession', async (options) => {
+      const session = await createSession(options);
+      if (options.previousSessionId === previousId) t.mock.timers.tick(archiveDelay);
+      return session;
+    });
+    const result = await (transition === 'manual' ? rollover(previousId)
+      : transition === 'reset' ? handleSuperMasterReset(req({ sessionId: previousId }, headers))
+        : submit('Continue after the rollover', previousId));
+    assert.equal(result.status, transition === 'automatic' ? 202 : 201);
+    const { session, previousSession } = result.jsonBody;
+    assert.equal(Date.parse(previousSession.archivedAt) - Date.parse(session.createdAt), archiveDelay);
+    await store.appendMessage(session.sessionId, msg('new-hit', 'assistant', 'Shared keyword from the active phase'));
+
+    const get = (query) => handleReadPeerReferences({ params: { sessionId: session.sessionId }, headers, query });
+    const directory = await get({ listPhases: '1' });
+    const limited = await get({ query: 'shared keyword', limit: '1' });
+    assert.deepEqual({
+      phases: directory.jsonBody.phases.map(({ sessionId, isCurrent }) => [sessionId, isCurrent]),
+      hits: limited.jsonBody.matches.map(({ messageId, isCurrentPhase }) => [messageId, isCurrentPhase]),
+      truncated: limited.jsonBody.truncated,
+    }, {
+      phases: [[session.sessionId, true], [previousId, false]],
+      hits: [['new-hit', true]],
+      truncated: true,
+    });
+  });
+}
 
 test('existing shared tool searches multilingual phases and uses exact hit IDs to retrieve originals', async (t) => {
   const { store, submit } = await fixture(t);
