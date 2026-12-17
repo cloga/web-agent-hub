@@ -233,7 +233,7 @@ test('managed production preflight stamps the exact checkout, adapter versions a
   });
   await put('adapters/dsh-plugin/package.json', '{"version":"0.2.100"}');
   await put('adapters/copilot-worker/package.json', '{"version":"0.2.104"}');
-  await mkdir(join(dir, 'api'));
+  await put('api/src/lib/adoGit.cjs', read('api/src/lib/adoGit.cjs'));
   const run = () => spawnSync(process.execPath, [join(dir, 'scripts', 'configure-swa-deployment.mjs')], {
     cwd: dir, encoding: 'utf8',
     env: {
