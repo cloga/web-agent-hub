@@ -3889,7 +3889,7 @@
     if (!canEditComposerPreferences(session)) return false;
     if (session.isSuperMaster) return true;
     const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
-    return (!session.sessionRole || session.sessionRole === 'direct') && DIRECT_REASONING_ADAPTERS.has(adapter);
+    return (!session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator') && DIRECT_REASONING_ADAPTERS.has(adapter);
   }
 
   function getComposerReasoningOverride(session) {
