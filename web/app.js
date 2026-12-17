@@ -9120,7 +9120,7 @@
       freshness.title = '当前运行中的工具距上次收到进展事件的时长';
       freshness.hidden = true;
       status.append(pulse, label, queueReason, duration, freshness);
-      timeline.before(status);
+      timeline.after(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status._liveStatus = { stream, sourceLabel: row._liveTurn.sourceLabel };
@@ -9143,7 +9143,7 @@
         promptRef = document.createElement('div');
         promptRef.className = 'live-turn-prompt-ref';
         promptRef.dataset.livePromptContext = '1';
-        status.after(promptRef);
+        timeline.before(promptRef);
       }
       const refText = `正在回应：${promptContext}`;
       if (promptRef.textContent !== refText) {

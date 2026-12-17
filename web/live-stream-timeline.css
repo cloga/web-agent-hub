@@ -48,16 +48,20 @@
 }
 
 [data-live-stream-status] {
-  display: inline-flex;
-  margin: 0 0 0 4px;
+  margin: 0;
+  margin-inline-start: 4px;
   padding: 0;
   border: 0;
   background: none;
   max-width: calc(100% - 8px);
-  vertical-align: middle;
+}
+
+.turn-timeline:not(:empty) + [data-live-stream-status] {
+  margin-block-start: 4px;
 }
 
 [data-live-stream-status] > :is([role="status"], [data-live-queue-reason]) {
+  min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
 }
