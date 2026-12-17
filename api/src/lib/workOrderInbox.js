@@ -3,8 +3,9 @@
 const { projectLiveRelease } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 
-const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE } = require('./leadTriage');
+const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
+  isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
+const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('./leadTriage');
 
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
@@ -22,13 +23,6 @@ function isInternalWorkOrder(order) {
     || order.recoveredFromSession === true;
 }
 
-function isWorkOrderActive(order) {
-  const active = (item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase());
-  return active({ status: order.status || 'queued' })
-    || (order.appends || []).some(active) || Object.values(order.nodes || {}).some(active)
-    || (order.targets || []).some(active);
-}
-
 function hasPendingMergeReceipt(order) {
   const merge = order.mergeState;
   return order.verificationStrategy === 'hub_unified_premerge'
@@ -43,10 +37,20 @@ function hasPendingMergeReceipt(order) {
 }
 
 function hasLiveWork(order) {
-  return isWorkOrderActive(order) || hasPendingMergeReceipt(order) || order.verificationReworkPending === true
+  if (isRetiredWorkOrder(order) || isStopped(order)) return false;
+  const active = (item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase());
+  const settled = order.verificationStatus === 'verified' || isCurrentMergedDelivery(order);
+  if ((order.appends || []).some(active) || hasPendingMergeReceipt(order)) return true;
+  if (active({ status: order.status || 'queued' }) && (!settled || ['running', 'retrying'].includes(order.status))) return true;
+  if (order.humanResolvedAt || settled) return false;
+  return Object.values(order.nodes || {}).some(active) || (order.targets || []).some(active)
+    || order.verificationReworkPending === true
     || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
 }
+
+const isStopped = (order) => Boolean(order.stoppedAt || order.cancelledAt || order.revokedAt
+  || ['stopped', 'canceled', 'cancelled'].includes(order.status) || order.verificationStatus === 'stopped');
 
 function failureReferenceTime(order) {
   const validTimes = (values) => values.map((value) => Date.parse(value)).filter(Number.isFinite);
@@ -74,17 +78,25 @@ function workOrderStaleAfter(order) {
 }
 
 function classifyWorkOrder(order) {
-  const status = String(order.status || 'queued').toLowerCase();
-  const verification = order.verificationStatus;
-  const terminal = TERMINAL_STATUSES.has(status);
-  if ((order.stoppedAt || verification === 'stopped') && !order.pendingHumanApproval) return 'completed_digest';
+  if (isRetiredWorkOrder(order)) return 'completed_digest';
   if (hasLiveWork(order)) return 'in_flight';
-  if (order.supersededBy && terminal) return 'completed_digest';
-  if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return 'completed_digest';
-  if (verification === 'verified' && !order.pendingHumanApproval) return 'completed_digest';
   if (hasHumanBoundary(order)) return 'needs_decision';
-  if (order.triageState === LEAD_TRIAGE && verification !== 'verified') return 'in_flight';
-  return terminal || verification === 'verified' ? 'completed_digest' : 'in_flight';
+  if (order.humanResolvedAt || isStopped(order) || order.verificationStatus === 'verified'
+    || isCurrentMergedDelivery(order)) return 'completed_digest';
+  if (['escalated', LEAD_TRIAGE_INCOMPLETE].includes(order.status)
+    || [order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) {
+    return 'in_flight';
+  }
+  // Follow-ups have their own delivery/retry lifecycle; they do not reopen the work order.
+  return 'completed_digest';
+}
+
+function isActiveWorkOrder(order) {
+  return !isInternalWorkOrder(order) && classifyWorkOrder(order) !== 'completed_digest';
+}
+
+function needsHumanDecision(order) {
+  return classifyWorkOrder(order) === 'needs_decision';
 }
 
 function repository(order) {
@@ -140,7 +152,8 @@ function isFailedHistory(order) {
 }
 
 function hasConfirmedMerge(order) {
-  return order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged';
+  return isCurrentMergedDelivery(order)
+    && (order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged');
 }
 
 function inboxRepo(order) {
@@ -205,7 +218,7 @@ function isSameWorkOrder(a, b) {
 }
 
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
-function createWorkOrderInboxProjector(orders) {
+function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
   const entries = visible.map(buildInboxEntry);
   const getTitleMeta = (entry) => {
@@ -301,9 +314,11 @@ function createWorkOrderInboxProjector(orders) {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible,
       decisionBrief, inboxLabel, ...raw } = order;
-    const result = { ...raw };
+    const result = { ...raw, ...(!bucket && !autoArchivedReason && supersededByWorkOrderId ? { supersededByWorkOrderId } : {}) };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
-    if (stopped && isFailedHistory(raw)) {
+    // Similarity and same-PR hints are not approval or a supersession write.
+    if (stopped && isFailedHistory(raw) && !hasPendingHumanApproval(raw)
+      && !hasBlockedHumanDecision(raw.blockedAsWork)) {
       const merged = !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
       const successor = merged || findSuccessor(entry);
       if (successor) {
@@ -313,11 +328,11 @@ function createWorkOrderInboxProjector(orders) {
     }
     result.bucket = classifyWorkOrder(result, now);
     result.decisionAbandonEligible = isDecisionAbandonEligible(result);
-    result.staleEligible = stopped && !hasHumanBoundary(raw)
+    result.staleEligible = stopped && !isRetiredWorkOrder(raw) && !hasHumanBoundary(raw)
       && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
-    if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
+    if (includeBrief && result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
     return result;
   };
 
@@ -329,6 +344,14 @@ function createWorkOrderInboxProjector(orders) {
       if (!order || isInternalWorkOrder(order)) return undefined;
       return projectEntry(buildInboxEntry(order), now);
     },
+  };
+}
+
+function normalizeContextualOrder(session, order) {
+  return {
+    ...order, roomId: session.sessionId,
+    ownerKind: session.isSuperMaster || order.ownerKind === 'super_master' ? 'super_master' : 'room',
+    projectRepo: order.projectRepo || order.configSnapshot?.projectRepo || session.projectRepo || '',
   };
 }
 
@@ -547,7 +570,7 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
-  isFailedHistory, hasConfirmedMerge, inboxRepo,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
+  isFailedHistory, normalizeContextualOrder,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 };

@@ -1,5 +1,6 @@
 'use strict';
 
+const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
 const { validateProjectId } = require('./projects');
@@ -972,6 +973,7 @@ class MemoryStore {
       if (!outcome || outcome.abort) {
         return { workOrder: JSON.parse(JSON.stringify(existing)), result: outcome ? outcome.result : null };
       }
+      if (outcome.maintenance && guard) return { workOrder: snapshot, result: null };
       if (guard) await invalidateWakeCheckpoint(this, guard, outcome.checkpointGuard);
       if ((this._workOrderVersions.get(key) || 0) !== ver) {
         continue;
@@ -982,7 +984,8 @@ class MemoryStore {
         return { workOrder: snapshot, result: outcome.result };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+      const updated = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
+      Object.assign(updated, closedHumanBoundaryPatch(updated));
       const claim = outcome.releaseExecutor ? { ...outcome.releaseExecutor, release: true } : executor;
       if (claim && !this._commitExecutor(rid, wid, claim)) {
         return { workOrder: structuredClone(existing), result: { staleExecutor: true } };

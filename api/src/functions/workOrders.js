@@ -64,6 +64,8 @@ const {
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
+const { createWorkOrderInboxProjector, isFailedHistory, normalizeContextualOrder } = require('../lib/workOrderInbox');
+const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -1257,8 +1259,24 @@ async function handleListWorkOrders(request) {
 
   const visible = legacyOrders || workOrders;
   visible.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const contextualOrder = (order) => normalizeContextualOrder(session, order);
+  const mayProject = (order) => canAccessWorkOrder(member, order, nodeMap);
+  let projector;
+  if ((status === 'active' || status === 'terminal') && isVisibleWorkOrderOwner(member, session, nodeMap)
+    && visible.some((order) => isFailedHistory(order) && isActiveWorkOrderForStatus(order) && mayProject(order))) {
+    const owners = (await store.listSessionsForMember(member.memberId, member.role === 'owner'))
+      .filter((owner) => owner.sessionId !== sessionId && isVisibleWorkOrderOwner(member, owner, nodeMap));
+    const lists = await Promise.all(owners.map(async (owner) => (
+      (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true, projection: 'summary' }))
+        .filter(mayProject).map((order) => normalizeContextualOrder(owner, order))
+    )));
+    projector = createWorkOrderInboxProjector([...visible.filter(mayProject).map(contextualOrder), ...lists.flat()],
+      { includeBrief: false });
+  }
   const matches = status === 'all' ? visible : visible.filter(
-    (wo) => queueOnly ? wo.status === 'queued_blocked' : isActiveWorkOrderForStatus(wo) === (status === 'active'),
+    (wo) => queueOnly ? wo.status === 'queued_blocked'
+      : isActiveWorkOrderForStatus((projector && mayProject(wo) && projector.projectOne(contextualOrder(wo), nowMs)) || wo)
+        === (status === 'active'),
   );
   // Optionless clients historically receive the first 50 stored records plus legacy recoveries.
   const page = legacyOrders ? matches : matches.slice(0, limit);

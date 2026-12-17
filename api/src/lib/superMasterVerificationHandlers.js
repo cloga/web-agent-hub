@@ -71,7 +71,7 @@ const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
   hasPendingVerificationBaseRetry, canRetryVerificationBase, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
-const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
+const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, HOST_INFRA_RECOVERY } = require('./leadTriage');
@@ -540,7 +540,7 @@ function createSuperMasterVerificationHandlers({
     const member = loadMembers().find((m) => m && m.memberId === smSession.memberId);
     if (!member) throw new Error('Super Master verification owner is unavailable.');
     const policy = await loadSuperMasterPolicy(store, member);
-    if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded'
+    if (workOrder.supersededBy || isRetiredWorkOrder(workOrder)
       || workOrder.humanResolvedAt || workOrder.humanApprovedAt) return { workOrder };
     if (workOrder.triageState === LEAD_TRIAGE && workOrder.verificationStatus === LEAD_TRIAGE) {
       return { workOrder: await wakeTriage(store, workOrder) };
@@ -1019,7 +1019,7 @@ function createSuperMasterVerificationHandlers({
       if (latest.stoppedAt || latest.verificationStatus === 'stopped') {
         return { status: 409, code: 'WORK_ORDER_STOPPED', error: 'Stopped work orders cannot be verified.' };
       }
-      if (latest.supersededBy || latest.verificationStatus === 'superseded') {
+      if (latest.supersededBy || isRetiredWorkOrder(latest)) {
         return { status: 409, code: 'WORK_ORDER_SUPERSEDED', error: 'Verify the replacement delivery, not the superseded timeout.' };
       }
       if (actor.actorType === 'host' && !actor.verifierSession

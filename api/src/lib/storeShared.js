@@ -6,6 +6,7 @@ const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
 const { sanitizeCopilotQuota } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
 
@@ -722,7 +723,7 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
-const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 1;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 2;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
@@ -772,6 +773,7 @@ function buildWorkOrderListSummary(record) {
     ...(append?.appendId ? { appendId: append.appendId } : {}),
     ...(append?.status ? { status: append.status } : {}),
     ...(append?.timedOut === true ? { timedOut: true } : {}),
+    ...(append?.isolatedFailure ? { isolatedFailure: true } : {}),
     ...(append?.createdAt ? { createdAt: append.createdAt } : {}),
     ...(append?.startedAt ? { startedAt: append.startedAt } : {}),
     ...(append?.completedAt ? { completedAt: append.completedAt } : {}),
@@ -920,10 +922,14 @@ function buildWorkOrderListSummary(record) {
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(hasBlockedHumanDecision(record.blockedAsWork) ? { blockedAsWork: { state: 'awaiting_human_decision' } } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+      headSha: record.mergeState.headSha, deliveryKey: record.mergeState.deliveryKey,
       ...compactPrIdentity(record.mergeState),
       mergedAt: record.mergeState.mergedAt,
+      ...(record.mergeState.reconciliation?.externalGeneration
+        ? { reconciliation: { externalGeneration: record.mergeState.reconciliation.externalGeneration } } : {}),
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),

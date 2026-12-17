@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { EVENT_TYPES } = require('./protocol');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply, isUnifiedPremergeOrder } = require('./workOrders');
+const { deliveryKey } = require('./workOrderMergeState');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 
@@ -216,10 +217,6 @@ function verifiedDelivery(order) {
     verifiedAt: order.verifiedAt || '',
     precheck: order.verificationPrecheck || null,
   };
-}
-
-function deliveryKey(order) {
-  return `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
 }
 
 function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceipt = message) {

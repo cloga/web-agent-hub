@@ -15,11 +15,12 @@ const {
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const {
-  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch, retainsHandoverException,
+  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch,
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { classifyWorkOrder } = require('./workOrderInbox');
+const { createWorkOrderInboxProjector, isActiveWorkOrder, normalizeContextualOrder } = require('./workOrderInbox');
+const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('./workOrderVisibility');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
 
 const PHASE_MESSAGE_THRESHOLD = 200;
@@ -71,21 +72,16 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, prep
 }
 
 async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
-  const owners = (await store.listSessionsForMember(member.memberId, true)).filter((s) => (
-    (s.kind === 'room' || s.isSuperMaster) && !s.hidden && s.sessionRole !== 'super_master_verifier'
+  const owners = (await store.listSessionsForMember(member.memberId, member.role === 'owner')).filter((s) => (
+    isVisibleWorkOrderOwner(member, s, nodeMap)
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
   const lists = await Promise.all(owners.map(async (owner) => (
-    (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true }))
-      .filter((order) => {
-        const targets = order.targetHostIds || Object.keys(order.nodes || {});
-        return targets.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-          && (classifyWorkOrder(order) !== 'completed_digest'
-            || retainsHandoverException(order)
-            || (order.status === 'completed' && !order.verificationStatus));
-      }).map((order) => ({ ...order, roomId: owner.sessionId }))
+    (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true, projection: 'summary' }))
+      .filter((order) => canAccessWorkOrder(member, order, nodeMap))
+      .map((order) => normalizeContextualOrder(owner, order))
   )));
-  return lists.flat();
+  return createWorkOrderInboxProjector(lists.flat(), { includeBrief: false }).projectAll().filter(isActiveWorkOrder);
 }
 
 async function postSuperMasterNotice(store, session, content, metadata = {}) {

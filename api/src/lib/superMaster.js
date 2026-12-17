@@ -879,7 +879,7 @@ function compactDirectoryQueue(directory, queuePriorities, overBudget, totalCoun
 
 function directoryWorkOrderPriority({ status, verificationStatus, needsHumanDecision }) {
   const is = (...states) => states.includes(status) || states.includes(verificationStatus);
-  if (needsHumanDecision || is('needs_human_decision')) return 0;
+  if (needsHumanDecision) return 0;
   if (is('verifying', 'preparing')) return 1;
   if (is('pending_verification')) return 2;
   if (status === 'running') return 3;
@@ -942,12 +942,11 @@ function capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerH
   return true;
 }
 
-function compactSuperMasterDirectory(directory, terminalStatuses, queuePriorities = new Map(),
-  totalCount = directory.activeWorkOrders.length) {
+function compactSuperMasterDirectory(directory, queuePriorities = new Map()) {
+  const totalCount = directory.activeWorkOrders.length;
   const overBudget = () => !isWithinSuperMasterToolBudget(directory);
   const pick = (value, keys) => Object.fromEntries(keys.filter((key) => value[key] !== undefined)
     .map((key) => [key, value[key]]));
-  const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase()) && directoryWorkOrderPriority(order) >= 5;
   if (queuePriorities.size && overBudget() && compactDirectoryQueue(directory, queuePriorities, overBudget, totalCount)) return true;
   if (overBudget()) {
     for (const agent of directory.agents) {
@@ -963,14 +962,6 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
       if (workspaces.length < agent.workspaces.length) directory.nonGitWorkspacesTruncated = true;
       agent.workspaces = workspaces;
     }
-  }
-  for (const limit of [5, 0]) {
-    if (!overBudget()) break;
-    let kept = 0;
-    directory.activeWorkOrders = directory.activeWorkOrders.filter((order) => !terminal(order) || kept++ < limit);
-    const ids = new Set(directory.activeWorkOrders.map((order) => order.workOrderId));
-    directory.delegatedWorkOrders = directory.delegatedWorkOrders.filter((order) => ids.has(order.workOrderId));
-    directory.workOrderHistoryTruncated = true;
   }
   if (overBudget()) delete directory.anomalies24h;
   if (overBudget()) {
@@ -1000,8 +991,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     directory.scheduledTaskPreviewsTruncated = true;
   }
   if (overBudget()) {
-    directory.groups = directory.groups.filter((group) => group.activeWorkOrderCount > 0
-      || directory.activeWorkOrders.some((order) => order.roomId === group.sessionId && !terminal(order)));
+    directory.groups = directory.groups.filter((group) => group.activeWorkOrderCount > 0);
     directory.scheduledTasks = [];
     directory.referenceableSessions = [];
   }
