@@ -100,13 +100,17 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.match(destinations.get(pressure), /\/users\/host%3Ahome-pc\/:send$/);
     assert.deepEqual(Object.keys(pressure.payload).sort(), ['queueVersion', 'queuedTurns']);
     assert.equal(pressure.payload.queuedTurns, 1);
-    const steerInput = { prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', executionMode: 'autopilot', reasoningEffort: 'high' };
+    const steerInput = {
+      prompt: 'C', clientItemId: 'c', deliveryMode: 'steer', executionMode: 'autopilot', reasoningEffort: 'high',
+      replyToMessageId: 'quoted', replyTo: { messageId: 'ignored', senderName: 'Alex', snippet: '**Steer quote**' },
+    };
     await send(steerInput); // The write committed, but the client did not see its response.
     const steer = await send(steerInput);
     assert.equal(steer.status, 202);
     assert.equal(steer.jsonBody.queued, true);
     const session = await store.getSession('s');
     assert.deepEqual(session.queuedTurns.map((item) => item.prompt), ['B', 'C']);
+    assert.deepEqual(session.queuedTurns[1].replyTo, { messageId: 'quoted', senderName: 'Alex', excerpt: 'Steer quote' });
     assert.deepEqual(Object.keys(session.queueActiveTurns), [a.turnId]);
     const queuedSteer = await handleSessionQueue(request({ itemId: session.queuedTurns[1].id }), { operation: 'STEER' });
     assert.equal(queuedSteer.status, 202);

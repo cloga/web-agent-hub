@@ -5672,6 +5672,31 @@ body.msg-sheet-open {
   grid-template-columns: 22px minmax(0, 1fr) auto;
 }
 
+.queue-item-content {
+  min-width: 0;
+}
+
+.queue-item-quote {
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 6px;
+  border: 0;
+  border-inline-start: 2px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font: inherit;
+  text-align: start;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 2px;
+}
+
+button.queue-item-quote:hover {
+  color: var(--text);
+}
+
 .queue-item-text {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -5740,6 +5765,7 @@ body.msg-sheet-open {
   cursor: default;
 }
 
+.queue-item-quote:focus-visible,
 .queue-mini-btn:focus-visible,
 .queue-item:focus-visible {
   outline: 2px solid var(--accent);

@@ -131,7 +131,8 @@ test('real enqueue helper retains composer on failure and never clears another s
   let consume = 0;
   const state = {
     activeSessionId: 'a', pendingAttachments: [{ attachmentId: 'image' }],
-    pendingReplyTo: { messageId: 'quote' }, selectedModel: 'm', executionMode: 'hitl',
+    pendingReplyTo: { messageId: 'quote', role: 'assistant', senderName: 'Alex', snippet: 'The conclusion' },
+    selectedModel: 'm', executionMode: 'hitl',
   };
   const els = { promptInput: { value: 'draft' } };
   const sent = [];
@@ -158,7 +159,9 @@ test('real enqueue helper retains composer on failure and never clears another s
   fail = false;
   await context.enqueueComposerDraft();
   assert.equal(sent[1].sessionId, 'a');
-  assert.equal(sent[1].body.replyTo.messageId, 'quote');
+  assert.deepEqual({ ...sent[1].body.replyTo }, {
+    messageId: 'quote', role: 'assistant', senderName: 'Alex', excerpt: 'The conclusion',
+  });
   assert.equal(sent[1].body.model, 'm');
   assert.equal(sent[1].body.pageContext.path, '/at-enqueue');
   assert.equal(sent[1].body.reasoningEffort, 'auto');
@@ -269,14 +272,30 @@ test('reorder, edit and collapsed summaries preserve attachment and quote metada
   assert.equal(edited[0].attachments, attachments);
   assert.equal(edited[0].replyTo, replyTo);
   assert.throws(() => QueueManager.editQueuedTurn(list, 'a', 'two', '  '), /Enter a message/);
-  assert.equal(QueueManager.summarizeQueuedTurn(edited[0]), '↩ Alex · （1 个附件）');
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(edited[0]), {
+    text: '（1 个附件）', quote: { messageId: '', text: '↩ Alex' }, editAttachments: '1 个附件（保持不变）',
+  });
+});
+
+test('queue summarizes the reply separately and resolves missing excerpts from a loaded message', () => {
+  const replyTo = { messageId: 'm1' };
+  const item = turn('short', 'a', { prompt: '嗯  都改一下', replyTo });
+  const resolveMessage = (id) => id === 'm1'
+    ? { senderName: '助手', snippet: '## **结论：**\n> [说明](https://example.com) <b>如下</b>' } : null;
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(item, resolveMessage), {
+    text: '嗯 都改一下', quote: { messageId: 'm1', text: '↩ 助手：结论： 说明 如下' }, editAttachments: '',
+  });
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(item).quote, { messageId: 'm1', text: '↩ 引用消息' });
+  assert.equal(QueueManager.summarizeQueuedTurn({
+    ...item, replyTo: { ...replyTo, senderName: 'Alex', excerpt: 'Stored', snippet: 'Older' },
+  }, resolveMessage).quote.text, '↩ Alex：Stored');
 });
 
 test('browser global exposes server queue helpers without CommonJS', () => {
   const context = {};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../web/queue-manager.js'), 'utf8'), context);
   assert.equal(typeof context.QueueManager.createServerQueue, 'function');
-  assert.equal(context.QueueManager.summarizeQueuedTurn(turn('Browser')), 'Browser');
+  assert.equal(context.QueueManager.summarizeQueuedTurn(turn('Browser')).text, 'Browser');
 });
 
 test('append clears pending key on deterministic 4xx client errors and bounds map growth via LRU', async () => {
@@ -385,6 +404,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     setSessionLoading() {},
     startFallbackPolling() {},
     pruneCompletedRoomStreams: () => false,
+    refreshLegacyQueueQuotes() {},
     renderStreamingControls() {},
     clearSessionStream() {},
     isRoomSessionBusyOnServer: () => false,

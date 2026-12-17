@@ -57,9 +57,13 @@ test('concurrent windows append without losing items, publish revisions, and ded
 
 test('queue edits, reorder, delete and collapse are persisted without dropping metadata', async () => {
   const f = await fixture();
-  const replyTo = { messageId: 'quote' };
+  const replyTo = { messageId: 'quote', senderName: 'Alex', role: 'assistant', excerpt: 'The conclusion' };
   const attachments = [{ attachmentId: 'file' }];
-  const a = (await f.add('a', { attachments, replyTo, model: 'm', executionMode: 'readonly' })).queuedTurns[0];
+  const a = (await f.add('a', {
+    attachments, replyTo: { ...replyTo, senderName: '  Alex\n', snippet: 'ignored', excerpt: '> ## The   **conclusion**', extra: 'ignored' },
+    model: 'm', executionMode: 'readonly',
+  })).queuedTurns[0];
+  assert.deepEqual(a.replyTo, replyTo);
   await f.add('b');
   await f.service.mutate('s', f.member, 'PATCH', a.id, { prompt: 'edited', targetIndex: 1 });
   const result = await f.service.mutate('s', f.member, 'PATCH', '', { queueCollapsed: true });
@@ -67,11 +71,26 @@ test('queue edits, reorder, delete and collapse are persisted without dropping m
   assert.deepEqual(result.queuedTurns.map((q) => q.prompt), ['b', 'edited']);
   assert.deepEqual(result.queuedTurns[1].attachments, attachments);
   assert.deepEqual(result.queuedTurns[1].replyTo, replyTo);
+  assert.deepEqual(queueSnapshot(await f.store.getSession('s')).queuedTurns[1].replyTo, replyTo);
   assert.equal(result.queuedTurns[1].model, 'm');
   assert.equal(result.queuedTurns[1].createdBy, 'owner');
   assert.ok(result.queuedTurns[1].updatedAt);
   await f.service.mutate('s', f.member, 'DELETE', a.id, {});
   assert.equal((await f.store.getSession('s')).queuedTurns.length, 1);
+});
+
+test('queue bounds quote metadata and normalizes legacy previews to plain text', async () => {
+  const f = await fixture();
+  const prefix = 'Conclusion: docs and code ';
+  const { queuedTurns } = await f.add('legacy', { replyTo: {
+    messageId: ' quote! ', senderName: 'x'.repeat(100), role: ['assistant'],
+    preview: `# **Conclusion:**\n- [docs](https://example.com) and \`code\` <img src=x onerror=alert(1)>\n${'y'.repeat(300)}`,
+  } });
+  assert.deepEqual(queuedTurns[0].replyTo, {
+    messageId: 'quote', senderName: 'x'.repeat(80),
+    excerpt: `${prefix}${'y'.repeat(199 - prefix.length)}…`,
+  });
+  assert.equal((await f.add('invalid', { replyTo: { messageId: {}, excerpt: 'ignored' } })).queuedTurns[1].replyTo, null);
 });
 
 test('new appends expand the queue across windows but retries preserve a later collapse', async () => {

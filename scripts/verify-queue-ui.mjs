@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 export async function verifyQueueUi(evaluate, viewport) {
   const result = await evaluate(`(async () => {
-    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions } = layoutFixture;
+    const { state, renderQueueBanner, renderStreamingControls, renderApproval, handleHubEvent, renderSessions, loadMessages } = layoutFixture;
     const check = (condition, message) => { if (!condition) throw new Error('Queue: ' + message); };
     const q = (selector) => document.querySelector(selector);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -20,7 +20,7 @@ export async function verifyQueueUi(evaluate, viewport) {
     };
     const keys = ['queuedTurns', 'activeSessionId', 'editingQueueItemId', 'queueEditDraft',
       'queueCollapsed', 'streamingTurnId', 'sendingTurn', 'hosts', 'sessions', 'pendingApproval',
-      'pendingAttachments', 'pendingReplyTo', 'messages', 'selectedModel', 'executionMode'];
+      'pendingAttachments', 'pendingReplyTo', 'messages', 'messagePaging', 'selectedModel', 'executionMode', 'autoScrollPinned'];
     const snapshot = Object.fromEntries(keys.map((key) => [key, state[key]]));
     const theme = document.documentElement.dataset.theme;
     const prompt = q('#prompt-input').value;
@@ -37,11 +37,12 @@ export async function verifyQueueUi(evaluate, viewport) {
     let collapsed = false;
     let failAppend = false;
     let failSave = false;
+    let timelineMessages = [];
     const appended = new Map();
     const make = (id, sessionId = 'queue-session') => ({
       id, sessionId, prompt: 'A complete queued message ' + id + ' with enough text to test truncation',
       attachments: id === 'q1' ? [{ attachmentId: 'image' }] : [],
-      replyTo: id === 'q1' ? { messageId: 'quoted', senderName: 'Alex' } : null,
+      replyTo: id === 'q1' ? { messageId: 'quoted', senderName: 'Alex', excerpt: 'Stored quote excerpt' } : null,
     });
     const serverSnapshot = () => ({
       sessionId: 'queue-session', queuedTurns: server.map((item) => ({ ...item })),
@@ -52,7 +53,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       const requestUrl = String(url);
       const method = options.method || 'GET';
       if (method === 'GET' && requestUrl.split('?', 1)[0] === sessionPath + '/messages') return {
-        ok: true, json: async () => ({ messages: [], session: state.sessions[0] }),
+        ok: true, json: async () => ({ messages: timelineMessages, session: state.sessions[0] }),
       };
       const request = { url: requestUrl, method, body: null };
       requests.push(request);
@@ -121,6 +122,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       state.pendingAttachments = [];
       state.pendingReplyTo = null;
       state.messages = [];
+      timelineMessages = [];
       q('#prompt-input').value = 'Next prompt';
       handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
       renderStreamingControls();
@@ -133,7 +135,7 @@ export async function verifyQueueUi(evaluate, viewport) {
           check(el.scrollWidth <= el.clientWidth + 1, selector + ' has no horizontal overflow');
         }
       }
-      for (const el of document.querySelectorAll('.queue-mini-btn')) {
+      for (const el of document.querySelectorAll('.queue-mini-btn, button.queue-item-quote')) {
         if (el.getClientRects().length) check(el.getBoundingClientRect().height >= 30, 'touch target height');
       }
     }
@@ -230,6 +232,48 @@ export async function verifyQueueUi(evaluate, viewport) {
           checkSingle();
         }
       }
+      reset('copilot-cli', 2);
+      state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
+      const longQuote = '结论：' + '需要调整的内容'.repeat(24);
+      server[0].prompt = '搞起';
+      server[0].replyTo.excerpt = longQuote;
+      server[0].attachments = [];
+      const legacyItemId = 'legacy-item-' + ${viewport};
+      const legacyRow = '[data-queue-id="' + legacyItemId + '"]';
+      server[1].id = legacyItemId;
+      server[1].prompt = '嗯 都改一下';
+      server[1].replyTo = { messageId: 'legacy-quote' };
+      handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+      const firstQuote = q('[data-queue-id="q1"] .queue-item-quote');
+      const quoteStyle = getComputedStyle(firstQuote);
+      check(firstQuote.title === '↩ Alex：' + longQuote && quoteStyle.whiteSpace === 'nowrap'
+        && quoteStyle.textOverflow === 'ellipsis' && firstQuote.scrollWidth > firstQuote.clientWidth
+        && q('[data-queue-id="q1"] .queue-item-text').textContent === '搞起', 'stored quote ellipsis, full tooltip and separate short reply');
+      check(q(legacyRow + ' .queue-item-quote').textContent === '↩ 引用消息', 'legacy quote can render before history loads');
+      await click('编辑第 2 条');
+      const legacyEditor = q('.queue-edit-input');
+      timelineMessages = [{
+        messageId: 'legacy-quote', role: 'assistant', senderName: '助手',
+        content: '## **结论**：先修复队列 <img src=x onerror=alert(1)>',
+      }];
+      await loadMessages('queue-session');
+      const legacyQuote = q(legacyRow + ' .queue-item-quote');
+      check(q('.queue-edit-input') === legacyEditor && legacyEditor.value === '嗯 都改一下',
+        'loading history keeps the same queued draft editor');
+      check(!q('.queue-item-editing .queue-edit-context'), 'zero attachments have no edit metadata');
+      check(legacyQuote.title === '↩ 助手：结论：先修复队列' && legacyQuote.childElementCount === 0,
+        'history resolves the legacy quote to text only: ' + legacyQuote.title);
+      const sourceMessage = q('.msg-row[data-message-id="legacy-quote"]');
+      let scrolledTo;
+      check(sourceMessage, 'quote source rendered in timeline');
+      sourceMessage.scrollIntoView = (options) => { scrolledTo = options; };
+      const beforeJump = requests.length;
+      legacyQuote.click();
+      check(sourceMessage.classList.contains('is-jump-highlight') && scrolledTo?.block === 'center'
+        && requests.length === beforeJump && q('.queue-edit-input') === legacyEditor,
+        'quote jumps to and highlights the source without changing the queue or editor');
+      await click('取消编辑');
+
       reset('copilot-cli');
       check(q('[aria-label="上移第 1 条"]').disabled, 'first move up disabled');
       check(q('[aria-label="下移第 9 条"]').disabled, 'last move down disabled');
@@ -254,6 +298,8 @@ export async function verifyQueueUi(evaluate, viewport) {
       reset('copilot-cli');
       await click('编辑第 1 条');
       check(document.activeElement === q('.queue-edit-input'), 'editor autofocus');
+      check(q('.queue-item-editing .queue-item-quote').textContent === '↩ Alex：Stored quote excerpt'
+        && q('.queue-item-editing .queue-edit-context').textContent === '1 个附件（保持不变）', 'edit retains stored quote and nonzero attachment count');
       const editorTextStyle = getComputedStyle(q('.queue-item-editing .queue-item-text'));
       check(editorTextStyle.display === 'block' && editorTextStyle.overflow === 'visible'
         && editorTextStyle.webkitLineClamp === 'none', 'inline editor is not clamped');
@@ -439,7 +485,7 @@ export async function verifyQueueUi(evaluate, viewport) {
       state.sessions[0].dshSessionId = 'desktop';
       state.hosts[0].workspaceTree = [{ sessions: [{ sessionId: 'desktop' }] }];
       renderQueueBanner();
-      check([...q('#queue-banner').querySelectorAll('button')].every((button) => button.disabled), 'readonly watch cannot mutate queue');
+      check([...q('#queue-banner').querySelectorAll('button:not(.queue-item-quote)')].every((button) => button.disabled), 'readonly watch cannot mutate queue');
       return { viewport: innerWidth, themes: 3, adapters: 2, interactions: 'passed' };
     } finally {
       if (state.editingQueueItemId) {

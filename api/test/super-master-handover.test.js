@@ -3465,6 +3465,7 @@ test('force reset archives a stuck Super Master, cancels old turns, migrates que
       },
       {
         id: 'q_carry_2', sessionId: 'sm', prompt: '第二条排队消息继续执行',
+        replyTo: { messageId: 'old-u1', senderName: '助手', snippet: '**Quote**\n from the old phase' },
         attachments: [], clientItemId: 'cid-carry-2', createdBy: 'owner', createdAt: new Date().toISOString(),
       },
     ],
@@ -3517,9 +3518,10 @@ test('force reset archives a stuck Super Master, cancels old turns, migrates que
   assert.match(dispatched[0].payload.prompt, /\[Super Master Phase Summary\]/);
   assert.match(dispatched[0].payload.prompt, /又来了，一定是有哪里有问题/);
   assert.deepEqual(dispatched[0].payload.attachments, [attachment]);
-  assert.equal((await store.getSession(next.sessionId)).queuedTurns.length, 1);
-  assert.notEqual((await store.getSession(next.sessionId)).queuedTurns[0].id, 'q_carry_2');
-  assert.equal((await store.getSession(next.sessionId)).queuedTurns[0].clientItemId, 'cid-carry-2');
+  const [carried] = (await store.getSession(next.sessionId)).queuedTurns;
+  assert.notEqual(carried.id, 'q_carry_2');
+  assert.equal(carried.clientItemId, 'cid-carry-2');
+  assert.deepEqual(carried.replyTo, { messageId: 'old-u1', senderName: '助手', excerpt: 'Quote from the old phase' });
 
   await reply(dispatched[0].turnId, 'a', '已定位根因', next.sessionId);
   const secondDispatch = sent.filter((event) => event.type === 'turn.start' && event.sessionId === next.sessionId);

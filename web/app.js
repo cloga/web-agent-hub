@@ -12762,16 +12762,13 @@
         : null;
       senderName = message.senderName || (pMeta && pMeta.displayName) || pid || '助手';
     }
-    let snippet = stripSystemInjections(message.content || '').replace(/\s+/g, ' ').trim();
+    let snippet = QueueManager.compactQuoteExcerpt(stripSystemInjections(message.content || ''));
     if (!snippet && Array.isArray(message.attachments) && message.attachments.length > 0) {
       const names = message.attachments
         .map((a) => (a && (a.name || a.filename)) || '文件')
         .slice(0, 3)
         .join('、');
-      snippet = `[附件] ${names}`;
-    }
-    if (snippet.length > 180) {
-      snippet = `${snippet.slice(0, 179)}…`;
+      snippet = QueueManager.compactQuoteExcerpt(`[附件] ${names}`);
     }
     return {
       messageId: message.messageId,
@@ -13197,7 +13194,8 @@
     if (draggedQueueItem?.sessionId === state.activeSessionId) return;
     draggedQueueItem = null;
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
-    const readonly = isReadonlyWatchSession(getActiveSession());
+    const activeSession = getActiveSession();
+    const readonly = isReadonlyWatchSession(activeSession);
     const queuePaused = state.queuePausedMap?.get(state.activeSessionId) || null;
     const recoveryError = state.queueRecoveryErrors?.get(state.activeSessionId);
     const recovering = Boolean(state.queueRecovering?.has(state.activeSessionId));
@@ -13234,6 +13232,13 @@
       return;
     }
     els.queueBanner.classList.remove('hidden');
+
+    const summaries = list.map((item) => QueueManager.summarizeQueuedTurn(item, (messageId) =>
+      buildReplyQuoteTarget(state.messages.find((message) => message?.messageId === messageId), activeSession)));
+
+    function jumpToQueueQuote(messageId) {
+      if (!jumpToMessageById(messageId)) showMsgActionToast('原消息不在当前时间线中');
+    }
 
     function button(label, title, action) {
       const btn = document.createElement('button');
@@ -13273,7 +13278,8 @@
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
       : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
-      : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送' : `#1 ${QueueManager.summarizeQueuedTurn(list[0])}`;
+      : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送'
+      : `#1 ${[summaries[0].text, summaries[0].quote?.text].filter(Boolean).join(' · ')}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
@@ -13415,6 +13421,7 @@
     }
 
     list.forEach((item, idx) => {
+      const { quote, text: summary, editAttachments } = summaries[idx];
       if (preservedRow && item.id === state.editingQueueItemId) {
         if (preservedRow.classList.toggle('queue-item-single', singleItem)) {
           preservedRow.querySelectorAll('.queue-drag-handle, .queue-sort-btn').forEach((el) => el.remove());
@@ -13422,6 +13429,7 @@
           addQueueSorting(preservedRow, preservedRow.querySelector('.queue-item-actions'), item, idx);
         }
         preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
+        QueueManager.renderQuote(preservedRow.querySelector('.queue-item-content'), quote, jumpToQueueQuote);
         oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
         preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
           btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
@@ -13442,8 +13450,12 @@
 
       const text = document.createElement('div');
       text.className = 'queue-item-text';
-      text.textContent = QueueManager.summarizeQueuedTurn(item);
-      text.title = text.textContent;
+      text.textContent = text.title = summary;
+
+      const content = document.createElement('div');
+      content.className = 'queue-item-content';
+      content.appendChild(text);
+      QueueManager.renderQuote(content, quote, jumpToQueueQuote);
 
       const actions = document.createElement('div');
       actions.className = 'queue-item-actions';
@@ -13462,7 +13474,7 @@
       });
 
       actions.append(edit, steerButton(item, idx, '立即插队'), cancelBtn);
-      row.append(badge, text, actions);
+      row.append(badge, content, actions);
       if (!singleItem) addQueueSorting(row, actions, item, idx);
       if (isEditing) {
         row.classList.add('queue-item-editing');
@@ -13473,12 +13485,6 @@
         input.rows = 2;
         input.value = state.queueEditDraft;
         input.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
-        const context = document.createElement('small');
-        context.className = 'queue-edit-context';
-        context.textContent = [
-          item.replyTo ? `↩ ${item.replyTo.senderName || item.replyTo.snippet || '引用消息'}` : '',
-          `${item.attachments?.length || 0} 个附件（保持不变）`,
-        ].filter(Boolean).join(' · ');
         const error = document.createElement('small');
         error.id = 'queue-edit-error';
         error.className = 'queue-edit-error';
@@ -13536,7 +13542,14 @@
         const editActions = document.createElement('div');
         editActions.className = 'queue-edit-actions';
         editActions.append(button('保存', '保存排队消息', save), button('取消', '取消编辑', finishQueueEdit));
-        text.append(input, context, error, editActions);
+        text.appendChild(input);
+        if (editAttachments) {
+          const context = document.createElement('small');
+          context.className = 'queue-edit-context';
+          context.textContent = editAttachments;
+          text.appendChild(context);
+        }
+        text.append(error, editActions);
       }
       if (preservedRow && idx < editingIndex) container.insertBefore(row, preservedRow);
       else container.appendChild(row);
@@ -13547,6 +13560,13 @@
       editor.focus({ preventScroll: true });
       if (selection) editor.setSelectionRange(...selection);
       if (focusEditor) editor.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function refreshLegacyQueueQuotes() {
+    if (state.queuedTurns.some(({ sessionId, replyTo }) => sessionId === state.activeSessionId
+      && replyTo?.messageId && !replyTo.excerpt && !replyTo.preview && !replyTo.snippet)) {
+      renderQueueBanner();
     }
   }
 
@@ -16196,6 +16216,7 @@
       paging.viewingOlder = true;
       paging.loading = false;
       state.autoScrollPinned = false;
+      refreshLegacyQueueQuotes();
       renderMessages();
       const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
         .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
@@ -16439,6 +16460,7 @@
     ) {
       return;
     }
+    refreshLegacyQueueQuotes();
     renderMessages();
   }
 
@@ -19067,7 +19089,7 @@
         && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
         && !activeForTurn.rolloverTargetId && !activeForTurn.workOrderId && !activeForTurn.targetWorkOrderId
         && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))) {
-        queuedSteerBody = body;
+        queuedSteerBody = retrySteerBody || { ...body, ...(replyToMeta ? { replyTo: replyToMeta } : {}) };
       }
       const send = async (payload) => {
         if (handoff && state.activeSessionId === targetSessionId) {
@@ -19323,7 +19345,10 @@
     if (!raw.trim() && !attachments.length) return;
     try {
       await serverQueue.append(sessionId, {
-        prompt: raw.trim(), attachments, replyTo: replyTo || null,
+        prompt: raw.trim(), attachments,
+        replyTo: replyTo ? {
+          messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
+        } : null,
         pageContext: snapshotPageContext(),
         model: state.selectedModel || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
