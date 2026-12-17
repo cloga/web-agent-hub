@@ -108,6 +108,7 @@ function githubHostView(hostId, { node, hb }) {
   const adapterType = node?.adapterType || hb?.adapterType;
   return {
     hostId, displayName: display(node?.displayName || hb?.displayName || hostId, 80),
+    machine: display(hb?.machine || '', 80),
     ...(machineGroupId ? { machineGroupId } : {}),
     adapterType: ['dsh', 'copilot-cli', 'other'].includes(adapterType) ? adapterType : 'dsh',
     online: online(hb), githubAuth: sanitizeGithubAuth(hb?.githubAuth),
@@ -147,13 +148,18 @@ async function handleGetGithubConfig(request) {
   const hosts = inventory.map(({ view }) => ({ ...view, deviceLoginClientId: deviceClientId(view.githubAuth, hubClientId) }));
   const groups = groupBy(inventory.filter(({ view }) => view.machineGroupId), ({ view }) => view.machineGroupId);
   const active = groupBy(await store.listGithubMachineOperations(new Set(groups.keys())), (r) => r.machineGroupId);
-  const machineGroups = [...groups].map(([machineGroupId, group]) => ({
-    machineGroupId,
-    hosts: group.map(({ view: { hostId, displayName, online, adapterType } }) => ({ hostId, displayName, online, adapterType })),
-    representativeHostId: selectGithubRepresentative(group, hubClientId, 'refresh')?.hostId ?? null,
-    loginHostId: selectGithubRepresentative(group, hubClientId)?.hostId ?? null,
-    profiles: githubMachineProfiles(group.map(({ view }) => view), new Set(active.get(machineGroupId)?.map((r) => r.profileId))),
-  }));
+  const machineGroups = [...groups].map(([machineGroupId, group]) => {
+    const members = group.map(({ view }) => view);
+    const named = members.filter(({ machine }) => machine).sort((a, b) => a.hostId.localeCompare(b.hostId));
+    return {
+      machineGroupId,
+      machineName: (named.find(({ online }) => online) || named[0])?.machine || '',
+      hosts: members.map(({ hostId, displayName, online, adapterType }) => ({ hostId, displayName, online, adapterType })),
+      representativeHostId: selectGithubRepresentative(group, hubClientId, 'refresh')?.hostId ?? null,
+      loginHostId: selectGithubRepresentative(group, hubClientId)?.hostId ?? null,
+      profiles: githubMachineProfiles(members, new Set(active.get(machineGroupId)?.map((r) => r.profileId))),
+    };
+  });
   return response(200, { bindings: config?.bindings || {}, ...oauthClientStatus(config), hosts, machineGroups,
     oauthSlotSummary: githubOauthSlotSummary(hosts, hubClientId) });
 }

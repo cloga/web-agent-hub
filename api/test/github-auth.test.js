@@ -1053,6 +1053,33 @@ function tableMock() {
   };
 }
 
+test('owner config sanitizes machine names and prefers a named online heartbeat over stale siblings', async (t) => {
+  const { store } = setup(t);
+  const ids = ['1', '2', '3'].map((digit) => `mg_${digit.repeat(32)}`);
+  const now = new Date().toISOString(), stale = '2020-01-01T00:00:00.000Z';
+  const [shared, fallback, unknown] = ids;
+  t.mock.method(store, 'listHosts', async () => [
+    { hostId: 'old', machineGroupId: shared, machine: 'retired-pc', lastSeenAt: stale },
+    { hostId: 'pc', machineGroupId: shared, machine: '  home-tower  ', lastSeenAt: now },
+    { hostId: 'other', machineGroupId: shared, adapterType: 'copilot-cli', lastSeenAt: now },
+    { hostId: 'unnamed', machineGroupId: fallback, lastSeenAt: now },
+    { hostId: 'last-known', machineGroupId: fallback, machine: 'travel-laptop', lastSeenAt: stale },
+    { hostId: 'invalid', machineGroupId: unknown, machine: 'token\nbroken', lastSeenAt: now },
+    { hostId: 'oversized', machineGroupId: unknown, machine: 'x'.repeat(81), lastSeenAt: now },
+    { hostId: 'standalone', machine: 'dev-box', lastSeenAt: now },
+  ]);
+  const result = await handlers.handleGetGithubConfig(request());
+  assert.equal(result.status, 200);
+  const { hosts, machineGroups } = result.jsonBody;
+  assert.deepEqual(Object.fromEntries(hosts.map(({ hostId, machine }) => [hostId, machine])), {
+    old: 'retired-pc', pc: 'home-tower', other: '', unnamed: '', 'last-known': 'travel-laptop',
+    invalid: '', oversized: '', standalone: 'dev-box',
+  });
+  assert.deepEqual(machineGroups.map(({ machineGroupId, machineName }) => [machineGroupId, machineName]),
+    [[shared, 'home-tower'], [fallback, 'travel-laptop'], [unknown, '']]);
+  assert.equal(machineGroups[0].representativeHostId, 'other');
+});
+
 test('owner config groups sibling profiles, ranks representatives and counts distinct OAuth machines without secrets', async (t) => {
   const { store } = setup(t);
   const clientId = 'Iv1.exampleApp', secondClientId = 'Iv1.secondApp', secret = 'ghp_SENSITIVE_TEST_VALUE';
