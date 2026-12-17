@@ -33,6 +33,11 @@ function isCopilotSignOut(text) {
     || /^(?:Error:\s*)?(?:you(?: are|'re) )?not signed in[.!]?$/iu.test(diagnostic);
 }
 
+function readTurnAuthRequired(body) {
+  const kind = body.authRequired?.kind;
+  return body.role === 'system' && body.status === 'failed' && (kind === 'copilot' || kind === 'github') ? { kind } : null;
+}
+
 async function observeCopilotTurn(store, hostId, message) {
   if (!message?.turnId) return;
   const failed = message.status === 'failed' && (message.role === 'system' || message.role === 'assistant')
@@ -47,4 +52,4 @@ async function observeCopilotTurn(store, hostId, message) {
 }
 
 module.exports = { COPILOT_SIGNED_OUT, normalizeCopilotAuthStatus, copilotAuthStatus, nextCopilotAuth,
-  isCopilotSignOut, observeCopilotTurn };
+  isCopilotSignOut, readTurnAuthRequired, observeCopilotTurn };

@@ -2,7 +2,7 @@
 
 const { persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
-const { observeCopilotTurn } = require('../lib/hostCopilotAuth');
+const { observeCopilotTurn, readTurnAuthRequired } = require('../lib/hostCopilotAuth');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -1132,10 +1132,7 @@ async function handleAppendMessage(request, {
     ? Math.round(rawDurationMs)
     : null;
   const failurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(body.failurePhase) ? body.failurePhase : '';
-  const authRequired = body.role === 'system' && body.status === 'failed'
-    && body.authRequired && (body.authRequired.kind === 'copilot' || body.authRequired.kind === 'github')
-    ? { kind: body.authRequired.kind }
-    : null;
+  const authRequired = readTurnAuthRequired(body);
   const hasVisibleAssistantPayload = Boolean(String(content || '').trim())
     || (Array.isArray(body.attachments) && body.attachments.length > 0);
   const nativeContextRejection = !persistedMessage && isInteractiveSuperMasterSession(session)
