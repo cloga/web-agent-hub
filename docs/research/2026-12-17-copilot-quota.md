@@ -1,0 +1,15 @@
+# Copilot composer quota
+
+- verified_at: 2026-12-17
+- recheck_trigger: Copilot SDK account/usage event schema changes or the compute catalog starts selecting accounts
+- related_assets: Copilot worker collector, host heartbeat and stores, composer browser suite
+
+- [Copilot SDK 1.0.34](https://registry.npmjs.org/@github/copilot-sdk/-/copilot-sdk-1.0.34.tgz): the installed generated RPC wrapper takes `{}` to read the current account, without an account ID or token. `session.usage_info` reports context occupancy and capacity; `assistant.usage` reports metrics for one model call, not the session total.
+- [Azure Table storage model](https://learn.microsoft.com/en-us/rest/api/storageservices/understanding-the-table-service-data-model): store the fixed-size snapshot in the existing scalar JSON payload; omit it before displacing live state if a host row is at its size limit.
+- [WAI-ARIA disclosure pattern](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/): the ring is a native button with `aria-expanded` and a controlled, read-only region, not an ARIA menu or a chart.
+
+The default account is independent of task routing and compute catalogs. The worker starts an independent, single-flight probe after SDK warmup, polls every five minutes and coalesces post-turn probes within one minute. A probe has five seconds to obtain a result; auth changes clear the cache before refreshing. Shutdown waits at most five seconds for pending cleanup without starting another client. Non-SDK engines and unsupported/auth-failed probes report no quota. The latest root-agent SDK usage is relayed in the ephemeral `turn.done` event without another RPC. Completions without valid usage leave the last attested sample intact; the browser does not estimate tokens or persist them across reloads.
+
+The host wire shape is `copilotQuota: { fetchedAt, quotaSnapshots }`, with only `premium_interactions`, `chat`, and `completions` buckets. `null` clears it; an omitted field is backward-compatible. Only owners can read it on `/api/hosts` and `/api/agents/manage`; it is not part of the global directory or repo-scoped embed config. The main composer ring marks an offline host or a snapshot older than ten minutes without treating either as zero usage.
+
+An SDK turn authentication error clears any pending post-turn probe and does not schedule another one. Periodic polling continues, and successful sign-in refreshes immediately. The ring prefers the first measured limited bucket in Premium requests, Chat, Completions order, then falls back to an unlimited entitlement.

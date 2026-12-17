@@ -381,6 +381,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   };
   const els = { chatTitle: { textContent: '' } };
   let renderCount = 0;
+  let quotaRenders = 0;
   const context = actualFunctions(['loadMessages'], {
     state,
     els,
@@ -401,6 +402,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     renderSessions() {},
     renderRoomBatchBanner() {},
     renderHosts() {},
+    renderCopilotQuota() { quotaRenders += 1; },
     setSessionLoading() {},
     startFallbackPolling() {},
     pruneCompletedRoomStreams: () => false,
@@ -439,6 +441,7 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
   assert.equal(renderCount, rendersAfterNew);
+  assert.equal(quotaRenders, 1, 'only the accepted response refreshes the quota UI');
 });
 
 test('real dispatchTurn protects destination session on success and rollback after mid-flight session switch', async () => {

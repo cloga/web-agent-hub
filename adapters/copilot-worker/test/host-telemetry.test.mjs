@@ -186,8 +186,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const machineGroupId = 'mg_' + 'e9'.repeat(16);
     const loadSummary = { cpuPct: 0, memoryPct: 70, diskFreePct: 3, diskFreeGb: 1.5, orphanWorktreesCount: 6,
       freshness: 'fresh', ageMs: 10 };
+    const copilotQuota = { fetchedAt: '2026-12-17T00:00:00.000Z', quotaSnapshots: { chat: { remainingPercentage: 80 } } };
+    let quotaRead = 0;
     const bridge = new WebAgentHubBridge({
       adapterType, hubUrl: 'https://hub.example', hostToken: 'fixture',
+      runner: { getCopilotQuota: () => { quotaRead++; return copilotQuota; } },
       getToolchains() {},
       githubAuthController: { getCached: () => ({ profiles: [] }), dispose() {} },
       azureAuthController: { getCached: () => ({}), dispose() {} },
@@ -205,5 +208,12 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.deepEqual(heartbeats[1].loadSummary, loadSummary);
     assert.equal(heartbeats[1].machineGroupId, machineGroupId);
     assert.equal(heartbeats[1].queuedTurnsCount, 1);
+    if (adapterType === 'copilot-cli') {
+      assert.equal(quotaRead, 2);
+      assert.deepEqual(heartbeats[1].copilotQuota, copilotQuota);
+    } else {
+      assert.equal(quotaRead, 0);
+      assert.equal(Object.hasOwn(heartbeats[1], 'copilotQuota'), false);
+    }
   });
 }

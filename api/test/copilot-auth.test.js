@@ -10,11 +10,13 @@ Module._load = function (name, ...args) {
 };
 
 const { signSessionToken } = require('../src/lib/auth');
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { AzureStorageStore, MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { EVENT_TYPES } = require('../src/lib/protocol');
 const { normalizeControlPlaneTelemetry } = require('../src/lib/superMaster');
 const handlers = require('../src/functions/copilotAuth');
 const { handleAppendMessage } = require('../src/functions/sessions');
+const { handleAdminListAgents, handleHostHeartbeat, handleListHosts } = require('../src/functions/hosts');
+const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
 
 function setup(t) {
   process.env.HUB_SESSION_SECRET = 'copilot-auth-test-secret-123456789';
@@ -58,6 +60,62 @@ function hostReq(body = {}, hostId = 'pc', params = {}) {
     json: async () => body,
   };
 }
+
+test('Copilot quota is bounded, owner-only, excluded from the directory and clearable in both stores', async (t) => {
+  const { store } = setup(t);
+  const fetchedAt = '2026-12-17T00:00:00.000Z';
+  const resetDate = '2027-01-01T00:00:00.000Z';
+  const dirtyQuota = { fetchedAt, login: 'SECRET', quotaSnapshots: {
+    premium_interactions: {
+      isUnlimitedEntitlement: false, remainingPercentage: 20, entitlementRequests: 100,
+      usedRequests: 80, resetDate, overageAllowedWithExhaustedQuota: true,
+      usageAllowedWithExhaustedQuota: false, secret: { token: 'SECRET' },
+    },
+    chat: { remainingPercentage: 101, entitlementRequests: -2, usedRequests: 1e99, resetDate: '2026-02-30', isUnlimitedEntitlement: 'true' },
+    completions: { isUnlimitedEntitlement: true, entitlementRequests: -1 },
+    SECRET: { remainingPercentage: 1 },
+  } };
+  const expected = { fetchedAt, quotaSnapshots: {
+    premium_interactions: {
+      isUnlimitedEntitlement: false, remainingPercentage: 20, entitlementRequests: 100,
+      usedRequests: 80, resetDate, overageAllowedWithExhaustedQuota: true,
+      usageAllowedWithExhaustedQuota: false,
+    },
+    completions: { isUnlimitedEntitlement: true, entitlementRequests: -1 },
+  } };
+  await store.saveAgentNode({ agentId: 'pc', adapterType: 'copilot-cli', allowedMembers: ['*'] });
+  assert.equal((await handleHostHeartbeat(hostReq({ adapterType: 'copilot-cli', copilotQuota: dirtyQuota }))).status, 200);
+  assert.equal((await handleHostHeartbeat(hostReq({ adapterType: 'dsh', copilotQuota: dirtyQuota }, 'dsh'))).status, 200);
+  assert.deepEqual((await store.getHost('pc')).copilotQuota, expected);
+  assert.equal((await store.getHost('dsh')).copilotQuota, undefined);
+  const ownerHosts = (await handleListHosts(memberReq())).jsonBody.hosts;
+  assert.deepEqual(ownerHosts.find((host) => host.hostId === 'pc').copilotQuota, expected);
+  assert.ok((await handleListHosts(memberReq({}, 'family'))).jsonBody.hosts.every((host) => !Object.hasOwn(host, 'copilotQuota')));
+  const managed = await handleAdminListAgents(memberReq());
+  assert.deepEqual(managed.jsonBody.agents.find((host) => host.hostId === 'pc').copilotQuota, expected);
+  assert.equal((await handleAdminListAgents(memberReq({}, 'family'))).status, 403);
+  const directory = await handleSuperMasterDirectory(memberReq());
+  assert.equal(directory.status, 200);
+  assert.doesNotMatch(JSON.stringify(directory.jsonBody), /copilotQuota|SECRET/);
+
+  const azure = Object.assign(Object.create(AzureStorageStore.prototype), { _ensureInit: async () => {} });
+  let entity;
+  azure.hostsTable = {
+    getEntity: async () => { if (!entity) throw { statusCode: 404 }; return structuredClone(entity); },
+    upsertEntity: async (value) => { entity = structuredClone(value); },
+  };
+  await azure.upsertHost({ hostId: 'pc', adapterType: 'copilot-cli', copilotQuota: dirtyQuota });
+  assert.doesNotMatch(JSON.stringify(entity), /SECRET/);
+  for (const hostStore of [store, azure]) {
+    assert.deepEqual((await hostStore.getHost('pc')).copilotQuota, expected);
+    await hostStore.upsertHost({ hostId: 'pc' });
+    assert.deepEqual((await hostStore.getHost('pc')).copilotQuota, expected);
+  }
+  await azure.upsertHost({ hostId: 'pc', copilotQuota: null });
+  assert.equal((await azure.getHost('pc')).copilotQuota, undefined);
+  assert.equal((await handleHostHeartbeat(hostReq({ adapterType: 'copilot-cli', copilotQuota: null }))).status, 200);
+  assert.equal((await store.getHost('pc')).copilotQuota, undefined);
+});
 
 test('copilotAuth login enforces owner role, adapter capability, single active op and full device-code lifecycle', async (t) => {
   const { store, sent } = setup(t);

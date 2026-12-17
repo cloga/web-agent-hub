@@ -45,6 +45,7 @@ import {
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import {
   createTurnClientPool, DEFAULT_TURN_POOL_MAX, DEFAULT_TURN_SESSION_IDLE_MS, DEFAULT_TURN_CLIENT_IDLE_MS,
@@ -1923,6 +1924,15 @@ export function createCopilotRunner({
     );
   };
   const askPool = createAskClientPool({ destroy: (handle) => destroyScopedClient(handle, true) });
+  let quotaSdk;
+  const quota = createCopilotQuotaCollector({
+    logger,
+    createClient: () => new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
+      copilotBin,
+      cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir }),
+      env: { ...taskEnvironment({}), ...(configDir ? { COPILOT_HOME: configDir } : {}) },
+    })),
+  });
   const turnPool = createTurnClientPool({
     destroyClient: (handle, force = false) => stopClientSafely(handle?.client, force),
     disconnectSession: (session) => disconnectSdkSession(session),
@@ -1950,7 +1960,9 @@ export function createCopilotRunner({
         ? importErr
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
-      sdkErr.zeroSideEffect ??= !isCopilotAuthError(sdkErr.message);
+      const authFailure = isCopilotAuthError(sdkErr.message);
+      if (authFailure) quota.invalidateAuth(false);
+      sdkErr.zeroSideEffect ??= !authFailure;
       throw sdkErr;
     }
     const CopilotClient = mod && (mod.CopilotClient || (mod.default && mod.default.CopilotClient));
@@ -2128,6 +2140,7 @@ export function createCopilotRunner({
     let healthy = false;
     let reconnect = false;
     let enteredSendAndWait = false;
+    let turnAuthFailed = false;
     let clientStartMs = 0;
     let sessionOpenMs = 0;
     const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
@@ -2956,6 +2969,8 @@ export function createCopilotRunner({
         return reject(waitingForCompaction ? 'compaction_pending' : (reason || 'probe_budget_exhausted'));
       };
       const mcpMeta = { servers: new Map() };
+      let contextUsage = null;
+      let assistantUsage = null;
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
       let confirmAskAbort;
@@ -2971,6 +2986,11 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (enteredSendAndWait && !isAsk) {
+            const usage = readCopilotUsageEvent(ev);
+            if (usage && evType === 'session.usage_info') contextUsage = usage;
+            else if (usage) assistantUsage = usage;
+          }
           if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
             if (evType === 'assistant.turn_start') {
@@ -3100,11 +3120,14 @@ export function createCopilotRunner({
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
           ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
+          ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: telemetry.snapshot(),
         };
       } catch (error) {
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
+        turnAuthFailed = isCopilotAuthError(err.message);
+        if (turnAuthFailed) quota.invalidateAuth(false);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
@@ -3117,7 +3140,10 @@ export function createCopilotRunner({
         triggerAbort(err);
         throw err;
       } finally {
-        if (enteredSendAndWait) interactiveWrap?.stop();
+        if (enteredSendAndWait) {
+          interactiveWrap?.stop();
+          if (!turnAuthFailed) quota.afterTurn();
+        }
         stopLease();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
@@ -3148,6 +3174,7 @@ export function createCopilotRunner({
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
           const authFailure = isCopilotAuthError(error.message || '');
           if (authFailure) {
+            if (!turnAuthFailed) quota.invalidateAuth(false);
             healthy = false;
             error.authRequired = { kind: 'copilot' };
           }
@@ -3234,6 +3261,12 @@ export function createCopilotRunner({
 
   return {
     askAttemptEvidence: true,
+    startQuotaPolling(mod) {
+      if (engine !== 'sdk') return;
+      quotaSdk = mod;
+      quota.start();
+    },
+    getCopilotQuota: quota.getSnapshot,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },
@@ -3283,16 +3316,17 @@ export function createCopilotRunner({
       return mcpController.disposeAll();
     },
     async invalidateAuthCache() {
+      quota.invalidateAuth();
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),
         turnPool.invalidateIdle().catch(() => {}),
       ]);
     },
     drainIdle() {
-      return Promise.all([turnPool.drainIdle(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), turnPool.drainIdle(), mcpController.disposeAll()]);
     },
     stop() {
-      return Promise.all([askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {

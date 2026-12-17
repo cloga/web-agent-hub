@@ -102,6 +102,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     const becameAvailable = !sdkAvailable;
     sdkAvailable = true;
     if (becameAvailable && bridge && !bridge.stopped) {
+      runner.startQuotaPolling?.(mod);
       if (bridge._heartbeatInFlight) {
         sdkHeartbeatPending = true;
       } else if (lastHeartbeatSdkAvailable === false) {

@@ -27,6 +27,10 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
               listener({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'view', success: false } });
               listener({ type: 'assistant.message_delta', data: { deltaContent: 'Hello' } });
               listener({ type: 'assistant.message', data: { content: 'Hello world' } });
+              listener({ type: 'session.usage_info', data: { currentTokens: 25, tokenLimit: 100 } });
+              listener({ type: 'session.usage_info', agentId: 'other', data: { currentTokens: 90, tokenLimit: 100 } });
+              listener({ type: 'assistant.usage', data: { inputTokens: 12, outputTokens: 0, cost: 999 } });
+              listener({ type: 'assistant.usage', checkpoint: true, data: { inputTokens: 900 } });
             }
           },
         };
@@ -61,6 +65,7 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
   assert.equal(res.telemetry.requestedEffort, 'xhigh');
   assert.equal(res.telemetry.effectiveEffort, 'auto');
   assert.equal(res.telemetry.effortFallback, true);
+  assert.deepEqual(res.copilotUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
 });
 
 test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async (t) => {

@@ -3617,6 +3617,8 @@ export class WebAgentHubBridge {
         durationMs,
         ...toolTrace,
         turnTelemetry: doneTurnTelemetry,
+        ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMain(payload)) && !watchBatchReport && result?.copilotUsage
+          ? { copilotUsage: result.copilotUsage } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),

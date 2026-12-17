@@ -708,6 +708,9 @@
     smReasoningPicker: document.getElementById('sm-reasoning-picker'),
     smReasoningBtn: document.getElementById('sm-reasoning-btn'),
     smReasoningMenu: document.getElementById('sm-reasoning-menu'),
+    copilotQuotaPicker: document.getElementById('copilot-quota-picker'),
+    copilotQuotaBtn: document.getElementById('copilot-quota-btn'),
+    copilotQuotaPanel: document.getElementById('copilot-quota-panel'),
     smReasoningStatus: document.getElementById('sm-reasoning-status'),
     smReasoningScopeNote: document.getElementById('sm-reasoning-scope-note'),
     smReasoningOptions: document.getElementById('sm-reasoning-options'),
@@ -1129,7 +1132,8 @@
   });
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.key !== 'Escape') return;
-    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu]]) {
+    for (const [button, menu] of [[els.composerMoreBtn, els.composerMoreMenu], [els.smReasoningBtn, els.smReasoningMenu],
+      [els.copilotQuotaBtn, els.copilotQuotaPanel]]) {
       if (menu.classList.contains('hidden')) continue;
       event.preventDefault();
       closeComposerMenu(button, menu, true);
@@ -3571,6 +3575,7 @@
   function renderHosts() {
     const hosts = state.hosts;
     const onlineHosts = hosts.filter((h) => h.online);
+    renderCopilotQuota();
     if (state.gameRoom && state.gameRoom.active) {
       if (els.hostUpdateBanner) els.hostUpdateBanner.classList.add('hidden');
       if (els.roomSubviewTabs) els.roomSubviewTabs.classList.add('hidden');
@@ -3935,6 +3940,7 @@
       renderModels(state.hosts.find((host) => host.hostId === hostId));
     }
     renderSuperMasterReasoningPicker();
+    renderCopilotQuota();
   }
 
   function preserveNewerChatPreferences(incoming, previous) {
@@ -4312,6 +4318,7 @@
       saveDraft(sessionId, '');
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
+        renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
         state.streamingText = '';
@@ -12637,53 +12644,22 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  function closeComposerMenu(button, menu, restoreFocus = false) {
-    menu.classList.add('hidden');
-    button.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) button.focus();
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaPicker } = window.HubComposerMenus;
+  let quotaPicker;
+  function copilotQuotaContext(session) {
+    if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
+    const host = getHostInfo(session.hostId);
+    return (host?.adapterType || session.agentType) === 'copilot-cli'
+      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host }
+      : null;
   }
 
-  function bindComposerMenu(button, menu) {
-    const items = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((item) => item.getClientRects().length);
-    const open = (last = false) => {
-      if (button.getAttribute('aria-disabled') === 'true') return;
-      menu.classList.remove('hidden');
-      button.setAttribute('aria-expanded', 'true');
-      const visible = items();
-      visible.at(last ? -1 : 0)?.focus();
-    };
-    button.addEventListener('click', () => {
-      if (menu.classList.contains('hidden')) open();
-      else closeComposerMenu(button, menu, true);
+  function renderCopilotQuota() {
+    if (!els.copilotQuotaPicker) return;
+    quotaPicker ||= createCopilotQuotaPicker({
+      picker: els.copilotQuotaPicker, button: els.copilotQuotaBtn, panel: els.copilotQuotaPanel,
     });
-    button.addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      event.preventDefault();
-      open(event.key === 'ArrowUp');
-    });
-    menu.addEventListener('keydown', (event) => {
-      if (event.key === 'Tab' && event.shiftKey) {
-        event.preventDefault();
-        event.stopPropagation();
-        closeComposerMenu(button, menu, true);
-        return;
-      }
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const visible = items();
-      const i = visible.indexOf(document.activeElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? visible.length - 1
-        : (i + (event.key === 'ArrowUp' ? -1 : 1) + visible.length) % visible.length;
-      visible[next]?.focus();
-    });
-    menu.addEventListener('focusout', (event) => {
-      if (event.relatedTarget && !menu.contains(event.relatedTarget) && event.relatedTarget !== button) {
-        closeComposerMenu(button, menu);
-      }
-    });
-    document.addEventListener('click', (event) => {
-      if (!button.contains(event.target) && !menu.contains(event.target)) closeComposerMenu(button, menu);
-    });
+    quotaPicker.render(state.gameRoom?.active ? null : copilotQuotaContext(getActiveSession()));
   }
 
   function renderExecutionModes() {
@@ -15133,6 +15109,12 @@
       && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
     );
     if (env.type === 'turn.done') {
+      const copilotUsage = env.payload?.copilotUsage;
+      const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
+      if (quotaContext && env.hostId === roomSession.hostId) {
+        quotaPicker?.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
+      }
+      if (isActive) renderCopilotQuota();
       stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
     } else if (env.type === 'turn.error') {
       discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId,
@@ -15701,6 +15683,7 @@
     }
     const active = getActiveSession();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
+      || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
       || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
       refreshComposerPreferences();
     }
@@ -15782,6 +15765,7 @@
     }
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+    closeComposerMenu(els.copilotQuotaBtn, els.copilotQuotaPanel);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
@@ -16369,6 +16353,8 @@
         state.selectedHostId = data.session.hostId;
         state.selectedModel = '';
         renderHosts();
+      } else {
+        renderCopilotQuota();
       }
     }
     if (state.messages.length > 0 || !data.syncRequested) {
@@ -17235,6 +17221,7 @@
     state.sessions = [];
     composerReasoningOverrides.clear();
     state.activeSessionId = null;
+    renderCopilotQuota();
     state.messages = [];
     provisionalFinals.clear();
     if (els.promptInput) {
@@ -19259,6 +19246,7 @@
         state.sessions = state.sessions.filter((s) => s.sessionId !== createdFreshSessionId);
         if (state.activeSessionId === createdFreshSessionId) {
           state.activeSessionId = null;
+          renderCopilotQuota();
           saveActiveSessionId('');
           syncSessionQuery('');
         }
