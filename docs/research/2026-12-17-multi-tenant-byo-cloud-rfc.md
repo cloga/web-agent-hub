@@ -34,6 +34,19 @@ Near-zero marginal cloud COGS is a target for bounded use: Functions, Web PubSub
 2. **Phase 1 — Public BYO Cloud SaaS Beta.** Add tenant GitHub App installations or delegated probes, one-command pairing and revocation, tenant-selected packs, and sharded patrols with quotas. Open signup only after all six blockers are closed.
 3. **Phase 2 — Team/Org Workspaces.** Map org/team RBAC to Chief of Staff / Project Lead / Worker. Assign shared or private machines per project; orchestration roles do not grant data access.
 
+### Family & SMB Shared Agent Platform (Admin-Managed, Vendor-Agnostic)
+
+**Primary Phase 2 track: Plex / Tailscale for Agents.** One technical admin connects compute, models, and skills. Families and 5–30-person SMB teams use agents at a URL with no setup or multi-vendor seat sprawl.
+
+**Pool usage, not seats.** Promote metered APIs (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Azure OpenAI) with one admin billing account per provider, or self-hosted open-weight models (Ollama/vLLM). Route dynamically by cost and capability. Pool only where API terms and model licenses permit; [Gemini API](https://ai.google.dev/gemini-api/terms) excludes consumer use and apps likely to be used by minors. Personal Copilot and Claude Pro/Max stay personal BYO seats, never pooled.
+
+**Four gaps beyond current member ACLs:**
+
+1. Enforce spend budgets, rate limits, and model-tier caps per member.
+2. Keep work-order ledgers, SHAs, Critic traces, and host probes in Admin Console, out of Member Mode.
+3. Enforce isolated personal folders and approved skills/MCPs at runtime; deny access to admin SSH, GitHub, and cloud credentials.
+4. Add a native lightweight OpenAI-compatible / Anthropic / Ollama worker beside Copilot CLI and DSH for metered pools without seat-based CLIs.
+
 ## 5. Zero-cost conventions starting now
 
 - Include optional `tenantId` (default `"default"`) in new schemas such as Project and Shared Memory. Default for single-tenant compatibility, never for missing tenant context in shared SaaS.
