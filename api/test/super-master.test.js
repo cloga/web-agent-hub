@@ -32,6 +32,7 @@ const {
   loadReadonlyCapabilityFailures,
 } = require('../src/lib/superMaster');
 const { handleHostHeartbeat, handleAdminUpdateAgent, ONLINE_TTL_MS, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleHostCordon } = require('../src/functions/clusterTopology');
 const {
   handleSuperMasterDirectory,
   handleSuperMasterWorkOrders,
@@ -295,10 +296,17 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   const deficient = await dispatch({ candidateHostIds: ['no-pr', 'wrong-repo', 'no-git'] });
   assert.equal(deficient.status, 409);
   assert.equal(deficient.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
-  const tainted = await dispatch({ candidateHostIds: ['cordoned', 'hot'] });
-  assert.equal(tainted.status, 409);
-  assert.equal(tainted.jsonBody.code, 'NO_QUALIFIED_ROUTING_HOST');
-  assert.deepEqual(tainted.jsonBody.blockingTaintKeys, ['node.hub/cordoned', 'node.hub/memory-pressure']);
+  const tainted = await dispatch({ candidateHostIds: ['cordoned', 'hot'], independentTask: true });
+  assert.equal(tainted.status, 201);
+  const queued = tainted.jsonBody.workOrder;
+  assert.equal(queued.status, 'queued_blocked');
+  assert.equal(queued.dependencyState.waitingOn, 'host');
+  assert.deepEqual(queued.targetHostIds, []);
+  assert.deepEqual(queued.queuedDispatchSpec.candidateHostIds, ['cordoned', 'hot']);
+  assert.equal(queued.queuedDispatchSpec.targetHostId, undefined);
+  assert.equal((await store.listPendingTurns('cordoned')).length, 0);
+  const queuedReplay = await dispatch({ candidateHostIds: ['hot', 'cordoned'], independentTask: true });
+  assert.equal(queuedReplay.jsonBody.workOrder.workOrderId, queued.workOrderId);
   const candidates = ['a-idle', 'b-idle', 'no-git', 'no-pr', 'wrong-repo', 'cordoned', 'hot'];
   const first = await dispatch({ candidateHostIds: candidates });
   assert.equal(first.status, 201, JSON.stringify(first.jsonBody));
@@ -310,6 +318,211 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
   const explicit = await dispatch({ targetHostId: 'cordoned', dispatchKey: 'maintenance-target' });
   assert.equal(explicit.status, 201, JSON.stringify(explicit.jsonBody));
   assert.deepEqual(explicit.jsonBody.workOrder.targetHostIds, ['cordoned']);
+});
+
+test('a late-bound dispatch keeps its executor reservation and honors only the approval it received', { timeout: 5000 }, async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['sm', 'worker']);
+  const { handleUpdateWorkOrderDependencies, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
+    handleCancelWorkOrderFollowup } = require('../src/functions/workOrders');
+  const { claimEligibleWorkOrdersForHost } = require('../src/lib/workOrderClaim');
+  const [source] = await store.listMessages(session.sessionId, 10);
+  const headers = { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'sm' };
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 1,
+    controlPlane: { toolchains: { node: '22.14', git: '2.47' } },
+    workspaceTree: [{ workspaceId: 'ws', path: 'C:\\repo', git: {
+      repo: 'alice/project', remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true, canCreatePr: true,
+    } }],
+  });
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'confirm' } });
+  const dispatch = (body) => handleCreateWorkOrder(makeReq({ headers, params: { sessionId: session.sessionId },
+    body: { projectRepo: 'alice/project', taskType: 'implementation', prompt: 'Implement a feature',
+      acceptanceCriteria: ['Regression tests pass'], superMasterSessionId: session.sessionId,
+      sourceMessageId: source.messageId, candidateHostIds: ['worker'], ...body },
+  }));
+  assert.equal((await dispatch({})).jsonBody.code, 'SUPER_MASTER_POLICY_CONFIRM_REQUIRED');
+  assert.equal((await dispatch({ explicitApproval: true, riskActions: ['protected_action'] })).jsonBody.code,
+    'HIGH_RISK_APPROVAL_REQUIRED');
+  const firstAtCreate = Promise.withResolvers();
+  const contenderAtReserve = Promise.withResolvers();
+  const mayCommit = Promise.withResolvers();
+  const mayReserve = Promise.withResolvers();
+  const create = store.createWorkOrder.bind(store);
+  const reserve = store.reserveWorkOrderDispatch.bind(store);
+  let first = true;
+  t.mock.method(store, 'createWorkOrder', async (...args) => {
+    if (first) {
+      first = false;
+      firstAtCreate.resolve();
+      await mayCommit.promise;
+    }
+    return create(...args);
+  });
+  t.mock.method(store, 'reserveWorkOrderDispatch', async (...args) => {
+    if (!first && args[1].startsWith('executor_')) {
+      contenderAtReserve.resolve();
+      await mayReserve.promise;
+    }
+    return reserve(...args);
+  });
+  const queued = dispatch({ explicitApproval: true });
+  await firstAtCreate.promise;
+  const competing = dispatch({ explicitApproval: true, idempotencyKey: 'different-request' });
+  await contenderAtReserve.promise;
+  mayCommit.resolve();
+  const response = await queued;
+  mayReserve.resolve();
+  assert.equal(response.status, 201, JSON.stringify(response.jsonBody));
+  const order = response.jsonBody.workOrder;
+  assert.equal(order.status, 'queued_blocked');
+  const request = (body = {}) => makeReq({ headers: { cookie },
+    params: { sessionId: session.sessionId, workOrderId: order.workOrderId }, body });
+  const replay = await competing;
+  assert.equal(replay.jsonBody.code, 'UNIFIED_DELIVERY_EXISTS');
+  assert.equal(replay.jsonBody.workOrderId, order.workOrderId);
+  assert.equal((await store.listWorkOrders(session.sessionId, 20)).length, 1);
+  assert.equal((await handleUpdateWorkOrderDependencies(request({ conflictPaths: ['api'] }))).status, 200);
+  assert.equal((await handleUpsertWorkOrderFollowup(request({ precondition: { kind: 'verified' }, nextGoal: 'Review progress' }))).status, 201);
+  assert.equal((await handleGetWorkOrderFollowup(request())).status, 200);
+  assert.equal((await handleCancelWorkOrderFollowup(request())).status, 200);
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 0 });
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'deny' } });
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'worker')).blockers.dispatch_policy_denied, 1);
+  await store.saveSuperMasterPolicy('owner', { actionRules: { dispatch_task: 'confirm' } });
+  assert.equal((await claimEligibleWorkOrdersForHost(store, 'worker')).claimed, 1);
+  assert.equal((await dispatch({ explicitApproval: true, idempotencyKey: 'after-claim' })).jsonBody.workOrderId, order.workOrderId);
+
+  await store.upsertHost({ hostId: 'worker', queuedTurnsCount: 1 });
+  const predecessor = (await dispatch({ explicitApproval: true, independentTask: true, prompt: 'Prepare a distinct delivery',
+    followup: { precondition: { kind: 'verified' }, nextGoal: 'Follow up the delivery' } })).jsonBody.workOrder;
+  const followupOf = { roomId: session.sessionId, workOrderId: predecessor.workOrderId, followupId: predecessor.followupHook.followupId };
+  const successor = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the follow-up' });
+  assert.equal(successor.status, 201, JSON.stringify(successor.jsonBody));
+  assert.deepEqual(successor.jsonBody.workOrder.followupOf, followupOf);
+  assert.equal(successor.jsonBody.followupDisposition.status, 'disposed');
+  const linked = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the linked follow-up again' });
+  assert.equal(linked.status, 200);
+  assert.equal(linked.jsonBody.workOrder.workOrderId, successor.jsonBody.workOrder.workOrderId);
+  const successorRequest = (body = {}) => makeReq({ headers: { cookie },
+    params: { sessionId: session.sessionId, workOrderId: successor.jsonBody.workOrder.workOrderId }, body });
+  assert.equal((await handleUpsertWorkOrderFollowup(successorRequest({ precondition: { kind: 'verified' }, nextGoal: 'Review follow-up' }))).status, 201);
+  const stopped = await handleStopWorkOrder(successorRequest());
+  assert.equal(stopped.status, 200);
+  assert.ok(stopped.jsonBody.workOrder.stoppedAt);
+  const stoppedFollowup = await handleGetWorkOrderFollowup(successorRequest());
+  assert.equal(stoppedFollowup.status, 200);
+  assert.equal(stoppedFollowup.jsonBody.followup.status, 'cancelled');
+  const stoppedReplay = await dispatch({ explicitApproval: true, followupOf, prompt: 'Implement the linked follow-up again' });
+  assert.equal(stoppedReplay.status, 200);
+  assert.equal(stoppedReplay.jsonBody.workOrder.workOrderId, successor.jsonBody.workOrder.workOrderId);
+});
+
+test('capacity edges claim late-bound orders without scanning a steady-state heartbeat', { timeout: 10_000 }, async (t) => {
+  const { store, cookie, session } = await createAskFixture(t, ['sm', 'reporter', 'dsh', 'copilot']);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const sessions = require('../src/functions/sessions');
+  t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {});
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  const scans = t.mock.method(store, 'listQueuedClaimRefs');
+  await store.saveAgentNode({ ...await store.getAgentNode('dsh'), adapterType: 'dsh' });
+  const transitions = new Map();
+  t.mock.method(console, 'info', (_tag, details) => transitions.get(details?.hostId)?.resolve(details));
+  const claimOf = (hostId) => {
+    const deferred = Promise.withResolvers();
+    transitions.set(hostId, deferred);
+    return deferred.promise;
+  };
+  const headers = (hostId) => ({ authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId });
+  const team = `mg_${'a'.repeat(32)}`;
+  const beat = async (hostId, memoryPct, overrides) => {
+    const res = await handleHostHeartbeat(makeReq({ headers: headers(hostId), body: {
+      adapterType: hostId === 'dsh' ? 'dsh' : 'copilot-cli',
+      machineGroupId: hostId === 'copilot' ? null : team,
+      loadSummary: { memoryPct, cpuPct: 10, freshness: 'fresh', ageMs: 0 },
+      activeSessionIds: [], activeTurnIds: [], activeTurnsCount: 0, queuedTurnsCount: 0,
+      controlPlane: { toolchains: { node: '22.14', git: '2.47' } },
+      workspaceTree: [{ workspaceId: 'ws', path: '/test/phase2', git: {
+        repo: 'alice/project', remoteHost: 'github.com', pushHealth: 'ok', canGitPush: true, canCreatePr: true,
+      } }],
+      ...overrides,
+    } }));
+    assert.equal(res.status, 200);
+  };
+  const source = (await store.listMessages(session.sessionId, 10))[0];
+  const dispatch = async (name, candidateHostIds = ['dsh', 'copilot']) => {
+    const res = await handleCreateWorkOrder(makeReq({
+      headers: headers('sm'), params: { sessionId: session.sessionId },
+      body: { candidateHostIds, projectRepo: 'alice/project', taskType: 'implementation', independentTask: true,
+        prompt: `Implement ${name}`, acceptanceCriteria: ['Regression tests pass'],
+        superMasterSessionId: session.sessionId, sourceMessageId: source.messageId },
+    }));
+    assert.equal(res.status, 201, JSON.stringify(res.jsonBody));
+    assert.equal(res.jsonBody.workOrder.status, 'queued_blocked');
+    assert.deepEqual(res.jsonBody.workOrder.targetHostIds, []);
+    return res.jsonBody.workOrder.workOrderId;
+  };
+  const cordon = (cordoned) => handleHostCordon(makeReq({ headers: { cookie },
+    params: { hostId: 'copilot' }, body: { cordoned } }));
+  const assertClaim = async (promise, trigger, workOrderId, hostId) => {
+    const decision = await promise;
+    assert.equal(decision.trigger, trigger);
+    assert.equal(decision.claimed, 1, JSON.stringify(decision));
+    assert.deepEqual((await store.getWorkOrder(session.sessionId, workOrderId)).targetHostIds, [hostId]);
+    assert.ok((await store.listPendingTurns(hostId)).some((turn) => turn.envelope.payload.workOrderId === workOrderId));
+  };
+
+  await beat('dsh', 80);
+  await beat('copilot', 80);
+  await beat('reporter', 90);
+  await cordon(true);
+  const memory = await dispatch('machine memory recovery');
+  const baselineScans = scans.mock.callCount();
+  await beat('reporter', 90);
+  assert.equal(scans.mock.callCount(), baselineScans);
+  const recovered = claimOf('dsh');
+  await beat('reporter', 80);
+  await assertClaim(recovered, 'heartbeat_recovery', memory, 'dsh');
+  const uncordon = await dispatch('uncordon', ['copilot']);
+  const uncordoned = claimOf('copilot');
+  assert.equal((await cordon(false)).status, 200);
+  await assertClaim(uncordoned, 'uncordon', uncordon, 'copilot');
+  const uncordonScans = scans.mock.callCount();
+  await cordon(false);
+  await beat('reporter', 80);
+  assert.equal(scans.mock.callCount(), uncordonScans);
+
+  await beat('copilot', 80, { status: 'offline' });
+  const reconnect = await dispatch('reconnect', ['copilot']);
+  const online = claimOf('copilot');
+  await beat('copilot', 80);
+  await assertClaim(online, 'host_online', reconnect, 'copilot');
+
+  const githubProbe = (ok) => ({ toolchains: { node: '22.14', git: '2.47' },
+    probes: { githubApi: { ok } } });
+  await beat('copilot', 80, { controlPlane: githubProbe(false) });
+  const auth = await dispatch('GitHub recovery', ['copilot']);
+  const authRecovered = claimOf('copilot');
+  await beat('copilot', 80, { controlPlane: githubProbe(true) });
+  await assertClaim(authRecovered, 'heartbeat_recovery', auth, 'copilot');
+
+  const direct = await store.createSession({ hostId: 'copilot', memberId: 'owner' });
+  for (const [status, role, trigger] of [['completed', 'assistant', 'turn.done'], ['failed', 'system', 'turn.error']]) {
+    await beat('copilot', 80, { queuedTurnsCount: 1 });
+    const queued = await dispatch(status, ['copilot']);
+    // The local queue has caught up; the terminal receipt arrives before the next heartbeat.
+    await store.upsertHost({ hostId: 'copilot', queuedTurnsCount: 0 });
+    await store.updateSession(direct.sessionId, { queueActiveTurns: {
+      [`turn_${status}`]: { hostId: 'copilot', createdAt: new Date().toISOString() },
+    } });
+    const finished = claimOf('copilot');
+    const request = () => makeReq({ headers: headers('copilot'), params: { sessionId: direct.sessionId },
+      body: { role, status, turnId: `turn_${status}`, content: 'Finished', durationMs: 100 } });
+    assert.equal((await handleAppendMessage(request())).status, 201);
+    await assertClaim(finished, trigger, queued, 'copilot');
+    const count = scans.mock.callCount();
+    await handleAppendMessage(request());
+    await new Promise(setImmediate);
+    assert.equal(scans.mock.callCount(), count);
+  }
 });
 
 test('strict API gates and explicit workspace selection apply equally to both adapter types', async (t) => {

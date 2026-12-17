@@ -12,6 +12,7 @@ const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostC
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
+const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, superMasterMemoryPartition,
@@ -175,7 +176,7 @@ class MemoryStore {
     this._ledgerRevision += 1;
   }
 
-  async upsertHost(host) {
+  async upsertHost(host, { onCommitted } = {}) {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
@@ -203,6 +204,7 @@ class MemoryStore {
     };
     const record = { ...fitHostRecordToBudget(omitLegacyHostLimits(merged)), ...readHostCordon(existing) };
     this.hosts.set(host.hostId, record);
+    onCommitted?.(existing.hostId ? existing : null);
     return record;
   }
 
@@ -210,12 +212,13 @@ class MemoryStore {
     return this.hosts.get(sanitizeId(hostId)) || null;
   }
 
-  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now() } = {}) {
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), onCommitted } = {}) {
     const id = sanitizeId(hostId);
     const host = this.hosts.get(id);
     if (!host) return null;
     const state = nextHostCordon(host, cordoned, reason, nowMs);
     this.hosts.set(id, { ...host, ...state });
+    if ((host.cordoned === true) !== state.cordoned) onCommitted?.(host.cordoned === true);
     return state;
   }
 
@@ -607,6 +610,26 @@ class MemoryStore {
     const roomMap = this.workOrders.get(rid);
     const rec = roomMap ? roomMap.get(wid) : null;
     return rec ? JSON.parse(JSON.stringify(rec)) : null;
+  }
+
+  async listQueuedClaimRefs(hostId, limit, { abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
+    return [...this.workOrders.values()].flatMap((orders) => [...orders.values()])
+      .filter((order) => queuedClaimHostIds(order).includes(hostId))
+      .sort((a, b) => a.roomId.localeCompare(b.roomId) || a.workOrderId.localeCompare(b.workOrderId))
+      .slice(0, limit).map(({ roomId, workOrderId, createdBy }) => ({ roomId, workOrderId, memberId: createdBy?.memberId || '' }));
+  }
+
+  async listClaimFences({ abortSignal } = {}) {
+    const fences = [];
+    for (const orders of this.workOrders.values()) {
+      for (const order of orders.values()) {
+        abortSignal?.throwIfAborted();
+        const fence = claimFence(order);
+        if (fence) fences.push(fence);
+      }
+    }
+    return fences;
   }
 
   async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {

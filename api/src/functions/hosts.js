@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeTurnActivity } = require('../lib/turnLiveness');
+const { heartbeatClaimTransition, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 
 const crypto = require('node:crypto');
 const { app } = require('@azure/functions');
@@ -553,6 +554,7 @@ async function handleHostHeartbeat(request) {
   const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
+  let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
@@ -577,9 +579,13 @@ async function handleHostHeartbeat(request) {
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
-  });
+  }, { onCommitted: (prior) => { previous = prior; } });
   if (!record) {
     return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
+  }
+  const transition = heartbeatClaimTransition(previous, record);
+  if (transition) {
+    void scheduleWorkOrderClaim(store, record.hostId, transition.trigger, `heartbeat:${record.lastSeenAt}`, transition);
   }
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);

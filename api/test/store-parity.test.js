@@ -66,6 +66,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
       const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
+      const pkNeMatch = /PartitionKey ne '([^']+)'/.exec(filter);
+      const claimHosts = [...filter.matchAll(/(claimHost\d+) eq '([^']+)'/g)];
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
       const messageMatch = /messageId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
@@ -78,6 +80,9 @@ function createMockTableClient({ supportsCas = true } = {}) {
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
           if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
           if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
+          if (pkNeMatch && row.partitionKey === pkNeMatch[1]) continue;
+          if (claimHosts.length && !claimHosts.some(([, field, value]) => row[field] === value)) continue;
+          if (filter.includes("not (claimFenceJson eq 'null')") && row.claimFenceJson === 'null') continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (messageMatch && row.messageId !== messageMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
@@ -89,10 +94,11 @@ function createMockTableClient({ supportsCas = true } = {}) {
         async *byPage({ maxPageSize }) {
           let page = [];
           for await (const row of scan()) {
+            if (page.length === maxPageSize) {
+              yield Object.assign(page, { continuationToken: 'next' });
+              page = [];
+            }
             page.push(row);
-            if (page.length !== maxPageSize) continue;
-            yield page;
-            page = [];
           }
           if (page.length) yield page;
         },
@@ -165,6 +171,88 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_claim';
+      const createdBy = { memberId: 'owner' };
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_one', createdBy, status: 'queued_blocked', conflictPaths: ['api'],
+        queuedDispatchSpec: { candidateHostIds: ['one', 'two'] } });
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_pin', createdBy, status: 'queued_blocked',
+        queuedDispatchSpec: { targetHostId: 'two' } });
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), [{ roomId, workOrderId: 'wo_one', memberId: 'owner' }]);
+      assert.equal((await store.listQueuedClaimRefs('two', 1)).length, 1);
+      assert.deepEqual(await store.listClaimFences(), []);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: {
+        dequeueLease: { token: 'test-lease', expiresAt: Date.now() + 30_000 },
+      } }));
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'queued_blocked']]);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: { status: 'running', dequeueLease: null } }));
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), []);
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'running']]);
+    });
+  }
+});
+
+test('claim fence reads skip settled history but retain unprojected active orders', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_history';
+      for (let i = 0; i < 520; i++) {
+        const workOrderId = `wo_closed_${i}`;
+        await store.createWorkOrder(roomId, { workOrderId, status: 'stopped', conflictPaths: ['api'] });
+        if (store.sessionsTable) {
+          const row = await store.sessionsTable.getEntity(`wo_${roomId}`, workOrderId);
+          delete row.claimFenceJson;
+          await store.sessionsTable.updateEntity(row, 'Replace');
+        }
+      }
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_legacy', status: 'running', conflictPaths: ['api'] });
+      if (store.sessionsTable) {
+        const row = await store.sessionsTable.getEntity(`wo_${roomId}`, 'wo_legacy');
+        delete row.claimFenceJson;
+        await store.sessionsTable.updateEntity(row, 'Replace');
+      }
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_legacy']);
+    });
+  }
+});
+
+test('Azure claim queries follow sparse continuation pages before reporting no work', async () => {
+  const store = createAzureStore();
+  await store.createWorkOrder('room', { workOrderId: 'wo_queue', status: 'queued_blocked',
+    queuedDispatchSpec: { candidateHostIds: ['worker'] }, createdBy: { memberId: 'member' } });
+  await store.createWorkOrder('room', { workOrderId: 'wo_active', status: 'running', conflictPaths: ['api'] });
+  const table = store.sessionsTable;
+  const list = table.listEntities.bind(table);
+  table.listEntities = (options) => {
+    const query = list(options);
+    return { async *byPage(pageOptions) {
+      for (let i = 0; i < 10; i++) yield Object.assign([], { continuationToken: `empty-${i}` });
+      yield* query.byPage(pageOptions);
+    } };
+  };
+  assert.deepEqual((await store.listQueuedClaimRefs('worker', 12)).map(({ workOrderId }) => workOrderId), ['wo_queue']);
+  assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_active']);
+});
+
+test('an aborted Azure continuation is not reported as an empty claim read', async () => {
+  const store = createAzureStore();
+  for (const read of [
+    (signal) => store.listQueuedClaimRefs('worker', 12, { abortSignal: signal }),
+    (signal) => store.listClaimFences({ abortSignal: signal }),
+  ]) {
+    const stop = new AbortController();
+    store.sessionsTable.listEntities = () => ({ async *byPage() {
+      yield Object.assign([], { continuationToken: 'next' });
+      stop.abort();
+    } });
+    await assert.rejects(read(stop.signal), { name: 'AbortError' });
+  }
+});
 
 test('Azure cordon and heartbeat updates preserve one another under ETag conflicts', async () => {
   const store = createAzureStore();

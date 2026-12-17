@@ -1423,7 +1423,7 @@ async function handleAppendMessage(request, {
   }
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
     const settleTriageTurn = () => require('./sessionQueue').settleSessionQueue(
-      store, sessionId, [body.turnId], hostAuth.hostId, { receipt: message, sourceMessage },
+      store, sessionId, [body.turnId], hostAuth.hostId, { receipt: message, sourceMessage, claimReceipt: orphanRecovery ? null : body },
     );
     await store.ackPendingTurn(hostAuth.hostId, body.turnId);
     const order = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
@@ -2048,11 +2048,11 @@ async function handleAppendMessage(request, {
   const savedSteers = leasedSuperMaster && Array.isArray(message.steeredTurnIds) ? message.steeredTurnIds : [];
   const settleQueue = () => require('./sessionQueue').settleSessionQueue(store, sessionId, [
     body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
-  ], hostAuth.hostId, { receipt: message, sourceMessage });
+  ], hostAuth.hostId, { receipt: message, sourceMessage, claimReceipt: orphanRecovery || isWorkOrderExecution ? null : body });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
 
   if (isWorkOrderExecution) {
-    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue });
+    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
   return {

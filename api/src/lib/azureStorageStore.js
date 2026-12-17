@@ -15,6 +15,7 @@ const messageIndex = require('./messageTableIndex');
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
+const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
@@ -342,7 +343,7 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
-  async upsertHost(host, { maxRetries = 8 } = {}) {
+  async upsertHost(host, { maxRetries = 8, onCommitted } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
@@ -413,6 +414,7 @@ class AzureStorageStore {
       });
       return {
         record: { ...record, ...cordon },
+        previous: existing ? { ...parsed, ...cordon } : null,
         entity: {
           partitionKey: 'host',
           rowKey: record.hostId,
@@ -441,6 +443,7 @@ class AzureStorageStore {
         } else {
           await this.hostsTable.upsertEntity(entity, 'Replace');
         }
+        onCommitted?.(next.previous);
         return record;
       } catch (error) {
         const isConflict = existing
@@ -463,7 +466,7 @@ class AzureStorageStore {
     }
   }
 
-  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8 } = {}) {
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8, onCommitted } = {}) {
     await this._ensureInit();
     const rowKey = sanitizeId(hostId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -474,6 +477,7 @@ class AzureStorageStore {
           && row.cordonedReason === state.cordonedReason) return state;
         if (!row.etag || row.etag === '*') throw new Error('Host cordon requires a storage ETag.');
         await this.hostsTable.updateEntity({ partitionKey: 'host', rowKey, ...state }, 'Merge', { etag: row.etag });
+        onCommitted?.(row.cordoned === true);
         return state;
       } catch (error) {
         if (error.statusCode === 404) return null;
@@ -1209,8 +1213,8 @@ class AzureStorageStore {
     return true;
   }
 
-  _downloadJsonBlob(blobKey) {
-    const abortSignal = roomSweepSignal();
+  _downloadJsonBlob(blobKey, signal) {
+    const abortSignal = roomSweepSignal(signal);
     abortSignal?.throwIfAborted();
     return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
   }
@@ -1232,7 +1236,8 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
@@ -1245,7 +1250,7 @@ class AzureStorageStore {
     const unpacked = unpackMessagePayloadFromTable(entity);
     if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
-      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey, abortSignal)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
@@ -1286,6 +1291,7 @@ class AzureStorageStore {
       rowKey: wid,
       roomId: rid,
       updatedAt: now,
+      ...workOrderClaimFields(record),
       ...await this._packWorkOrderPayload(record),
     };
     const discard = async () => {
@@ -1322,11 +1328,48 @@ class AzureStorageStore {
     const wid = sanitizeId(workOrderId);
     try {
       const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid, { abortSignal });
-      return await this._readWorkOrderPayload(entity);
+      return await this._readWorkOrderPayload(entity, { abortSignal });
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
     }
+  }
+
+  async listQueuedClaimRefs(hostId, limit, { abortSignal = roomSweepSignal() } = {}) {
+    await this._ensureInit();
+    const host = escapeOdata(hostId);
+    const filter = `PartitionKey ge 'wo_' and PartitionKey lt 'wo\`' and (${CLAIM_HOST_FIELDS.map((field) => `${field} eq '${host}'`).join(' or ')})`;
+    const pages = this.sessionsTable.listEntities({
+      queryOptions: { filter, select: ['rowKey', 'roomId', 'claimMemberId'] },
+      abortSignal,
+    }).byPage({ maxPageSize: limit });
+    const out = [];
+    for await (const page of pages) {
+      abortSignal?.throwIfAborted();
+      for (const row of page) out.push({ roomId: row.roomId, workOrderId: row.rowKey, memberId: row.claimMemberId });
+      if (out.length >= limit) break;
+    }
+    abortSignal?.throwIfAborted();
+    return out.slice(0, limit);
+  }
+
+  async listClaimFences({ abortSignal = roomSweepSignal() } = {}) {
+    await this._ensureInit();
+    // Negating equality retains legacy rows with no projection; a property comparison alone would omit them.
+    const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-' and not (claimFenceJson eq 'null')";
+    const pages = this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal }).byPage({ maxPageSize: 128 });
+    const fences = [];
+    for await (const page of pages) {
+      abortSignal?.throwIfAborted();
+      const current = page.filter((row) => row.roomId);
+      const entries = await mapWithConcurrency(current, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => (
+        row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson)
+          : claimFence(await this._readWorkOrderPayload(row, { abortSignal }))
+      ));
+      fences.push(...entries.filter(Boolean));
+    }
+    abortSignal?.throwIfAborted();
+    return fences;
   }
 
   async listWorkOrders(roomId, limit = 50, {
@@ -1342,7 +1385,7 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
@@ -1355,7 +1398,7 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal }),
     );
     return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
@@ -1933,6 +1976,7 @@ class AzureStorageStore {
           rowKey: wid,
           roomId: rid,
           updatedAt: updated.updatedAt,
+          ...workOrderClaimFields(updated),
           ...payloadFields,
         };
         if (executor) {
