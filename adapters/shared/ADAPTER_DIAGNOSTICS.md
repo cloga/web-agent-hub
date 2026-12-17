@@ -118,32 +118,49 @@ The activity-aware turn lease rollout requires Copilot worker 0.2.52 and DSH
 plugin 0.2.42. Both release manifests derive their versions from package.json;
 the Copilot release includes `turnLease.mjs` for SDK, ACP, and CLI execution.
 
-## Mechanical runaway-turn guardrails
+## Runaway turns: deterministic detection and progressive wrap-up
 
 While silent in-flight tools are reaped by `turnLease.mjs` (default 20 minutes),
 actively spinning loops continuously refresh `lastActivityAt` without tripping
 idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
-`WebAgentHubBridge` with zero prompt overhead on 1:1 direct chat:
+`WebAgentHubBridge`. No additional model calls or up-front prompt are needed.
 
-- **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`), mechanical
-  circuit break at `300` (`HUB_TURN_TOOL_CALL_CAP`).
+- **Doom loops**: Compare normalized tool names, argument hashes and outcome
+  hashes in a 20-call window per root turn or child ID. Nudge after three
+  consecutive matching errors/observations or three full cycles of 2–4 calls.
+  Request wrap-up at five matching errors, four identical observations, or four
+  full cycles, and only after another matching call starts after the nudge.
+  Different known inputs or error messages break a streak. When input is
+  unavailable, only a matching concrete failure can contribute to an error
+  streak. Oversized or unverifiable data does not become an identical observation.
+  Fingerprints never enter the live alert or persisted anomaly.
+
+- **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`), wrap up at
+  `300` (`HUB_TURN_TOOL_CALL_CAP`).
 - **Single subagent steps** (Copilot CLI/SDK JSONL/SDK stream, unthrottled per
   non-lifecycle `tool.execution_start`):
-  - Critic/review subagents: warn at `25` (`HUB_CRITIC_SUBAGENT_STEP_WARN`),
-    circuit break at `50` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
-  - General subagents: warn at `40` (`HUB_SUBAGENT_STEP_WARN`), circuit break at
-    `80` (`HUB_SUBAGENT_STEP_CAP`).
+  - Critic/review subagents: warn at `60` (`HUB_CRITIC_SUBAGENT_STEP_WARN`),
+    wrap up at `160` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
+  - General subagents: warn at `80` (`HUB_SUBAGENT_STEP_WARN`), wrap up at
+    `200` (`HUB_SUBAGENT_STEP_CAP`).
 - **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
   `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
   so legitimate multi-PR orchestration turns are not false-positively killed.
-- Setting any threshold to `0` disables that individual check. Warnings publish
-  `runawayAlert` with `recordActivity: false` so alerts never mask real stalls,
-  and breaches abort cleanly via `AbortController` while preserving partial text,
-  `externalSessionId`, and `runaway_turn` Anomaly Inbox telemetry.
-- **Documented runtime gap**: DSH Desktop's Cordis agent loop does not currently
-  emit nested child-subagent lifecycle or per-step events to the parent turn;
-  DSH turns therefore enforce the shared root tool-call warning and circuit
-  breaker while nested subagent step/round guards apply to Copilot CLI/SDK turns.
+- Setting any budget threshold to `0` disables that individual budget check, not
+  loop detection. Post-tool hooks deliver one-shot model notices without
+  replacing existing interactive advisories. Once wrapping up, pre-tool hooks
+  deny further work but preserve policy decisions and completion tools. A third
+  work attempt, or renewed work after 15 seconds, aborts via `AbortController`;
+  writing the verdict or ending normally does not. `runawayAlert` remains
+  compatible and distinguishes loop nudges/wrap-up/aborts from budget warnings,
+  soft caps, and existing cap breach codes. Alerts never record activity, and
+  breaches preserve partial text, `externalSessionId`, and `runaway_turn`
+  Anomaly Inbox telemetry.
+- **Runtime gaps**: SDK hooks handle root and tagged child calls. DSH can inject
+  notices and deny tools on turns with confirmed prompt ownership and scoped
+  hooks, but does not publish child call/lifecycle events to the parent. For
+  ACP, CLI JSONL and DSH turns without scoped hooks, alerts are advisory and the
+  grace allowance counts subsequent observed work calls instead of denials.
 
 
 ## Non-blocking per-turn upgrades

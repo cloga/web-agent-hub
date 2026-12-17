@@ -1,18 +1,116 @@
+import { createHash } from 'node:crypto';
 import { isTurnLifecycleToolName } from './policy.mjs';
+import { safeToolIdentifier } from './tool-telemetry.mjs';
 
 export const DEFAULT_TURN_TOOL_CALL_WARN = 150;
 export const DEFAULT_TURN_TOOL_CALL_CAP = 300;
-export const DEFAULT_SUBAGENT_STEP_WARN = 40;
-export const DEFAULT_SUBAGENT_STEP_CAP = 80;
-export const DEFAULT_CRITIC_SUBAGENT_STEP_WARN = 25;
-export const DEFAULT_CRITIC_SUBAGENT_STEP_CAP = 50;
+export const DEFAULT_SUBAGENT_STEP_WARN = 80;
+export const DEFAULT_SUBAGENT_STEP_CAP = 200;
+export const DEFAULT_CRITIC_SUBAGENT_STEP_WARN = 60;
+export const DEFAULT_CRITIC_SUBAGENT_STEP_CAP = 160;
 export const DEFAULT_CRITIC_ROUND_WARN = 3;
 export const DEFAULT_CRITIC_ROUND_CAP = 0;
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
 const MAX_TRACKED_ROOT_TOOL_IDS = 2048;
+const WINDOW_SIZE = 20;
+const MAX_PATTERNS = 64;
+const MAX_FINGERPRINT_CHARS = 32_768;
+const WRAPUP_GRACE_MS = 15_000;
+const WRAPUP_GRACE_ATTEMPTS = 2;
+const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now, including any unresolved limits.';
+const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|tracestate|trace_?id|span_?id)$/i;
 const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
+
+// Drop unrepresentable payloads rather than equating different data with the same truncated prefix.
+function fingerprint(value) {
+  let remaining = MAX_FINGERPRINT_CHARS;
+  let nodes = 128;
+  const hash = createHash('sha256');
+  const add = (text) => {
+    remaining -= text.length;
+    if (remaining < 0) return false;
+    hash.update(text);
+    return true;
+  };
+  const visit = (item, depth) => {
+    if (--nodes < 0 || depth > 8) return false;
+    if (item === null || typeof item === 'boolean' || Number.isFinite(item)) return add(JSON.stringify(item));
+    if (typeof item === 'string') return item.length <= remaining && add(JSON.stringify(item));
+    if (!item || typeof item !== 'object') return false;
+    if (Array.isArray(item)) {
+      if (item.length > nodes || !add('[')) return false;
+      for (const child of item) if (!visit(child, depth + 1) || !add(',')) return false;
+      return add(']');
+    }
+    if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) return false;
+    const keys = [];
+    let inspected = 0;
+    for (const key in item) {
+      if (++inspected > 128 || key.length > 256) return false;
+      if (Object.hasOwn(item, key) && !VOLATILE_KEY.test(key)) keys.push(key);
+    }
+    if (!add('{')) return false;
+    for (const key of keys.sort()) {
+      if (!add(JSON.stringify(key)) || !add(':') || !visit(item[key], depth + 1) || !add(',')) return false;
+    }
+    return add('}');
+  };
+  return visit(value, 0) ? hash.digest('hex') : undefined;
+}
+
+export function fingerprintRunawayArgs(args) {
+  if (typeof args === 'string' && args.length <= MAX_FINGERPRINT_CHARS && /^\s*(?:\{|\[)/.test(args)) {
+    try {
+      args = JSON.parse(args);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  // Distinguish missing input (error-only evidence) from input we could not fingerprint.
+  return args === undefined ? undefined : fingerprint(args) ?? null;
+}
+
+export function fingerprintRunawayOutcome(success, result, error) {
+  if (typeof success !== 'boolean') return {};
+  const outcomeKind = success ? 'success' : 'error';
+  const detail = success ? result : typeof error === 'string' ? error : error?.message ?? result;
+  return { outcomeKind, outcomeHash: !success && detail === '' ? undefined : fingerprint(detail) };
+}
+
+function remember(map, key, value, limit) {
+  if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+function detectLoop(window) {
+  const last = window.at(-1);
+  if (!last.outcomeHash || last.argsHash === null || !last.toolName) return;
+  const actionError = last.outcomeKind === 'error';
+  const same = (left, right) => left?.toolName === right?.toolName && left?.argsHash === right?.argsHash
+    && left?.outcomeKind === right?.outcomeKind && left?.outcomeHash === right?.outcomeHash;
+  for (let period = 1; period <= 4; period += 1) {
+    const cycle = window.slice(-period);
+    if (period > 1 && cycle.some((entry) => !entry.toolName || !entry.argsHash || !entry.outcomeHash)) continue;
+    if (period === 1 && !actionError && !last.argsHash) continue;
+    let count = 1;
+    for (let end = window.length - period; end >= period; end -= period) {
+      if (!cycle.every((entry, index) => same(entry, window[end - period + index]))) break;
+      count += 1;
+    }
+    if (count < 3) continue;
+    const parts = cycle.map(({ toolName, argsHash, outcomeKind, outcomeHash }) => `${toolName}:${argsHash}:${outcomeKind}:${outcomeHash}`);
+    // Phase shifts (A-B versus B-A) are the same periodic cycle.
+    const key = parts.map((_, i) => parts.slice(i).concat(parts.slice(0, i)).join('|')).sort()[0];
+    return {
+      key, count, limit: period === 1 && actionError ? 5 : 4,
+      code: period > 1 ? 'doom_loop_periodic_cycle' : actionError ? 'doom_loop_action_error' : 'doom_loop_identical_observation',
+      description: period > 1 ? `${period} 步工具序列已完整重复 ${count} 轮`
+        : `${last.toolName} ${actionError ? '连续返回同一错误' : '以相同输入返回同一结果'} ${count} 次`,
+    };
+  }
+}
 
 function parseBudget(raw, fallback) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -65,7 +163,9 @@ export function resolveRunawayBudgets({
 export function createTurnRunawayGuard({
   env = process.env,
   onWarn,
+  onNudge,
   onBreach,
+  now = () => performance.now(),
   ...budgetOverrides
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
@@ -73,160 +173,216 @@ export function createTurnRunawayGuard({
   let criticRounds = 0;
   let maxSubagentSteps = 0;
   let maxCriticSubagentSteps = 0;
-  let rootWarned = false;
   let criticRoundWarned = false;
+  let wrapup = null;
+  let wrapupAttempts = 0;
+  let wrapupDeadline = 0;
+  let wrapupNotice;
   let breach = null;
   let latestAlert = null;
   const alerts = [];
-  const warnedSubagents = new Set();
-  const seenRootToolIds = new Set();
+  const newScope = (label) => ({ label, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
+    waiting: [], window: [], patterns: new Map(), notice: undefined });
+  const root = newScope('');
+  const subagents = new Map();
+  const graceIds = new Map();
+  const subKey = (id) => typeof id === 'string' && id.length <= 256 ? id : '';
+  const getScope = (key, label) => {
+    if (!key) return root;
+    if (!subagents.has(key)) remember(subagents, key, newScope(label), MAX_TRACKED_SUBAGENTS);
+    return subagents.get(key);
+  };
 
   const recordAlert = (alert) => {
     latestAlert = alert;
-    if (alerts.length < MAX_ALERTS) alerts.push(alert);
-    else {
-      alerts.shift();
-      alerts.push(alert);
-    }
+    if (alerts.length >= MAX_ALERTS) alerts.shift();
+    alerts.push(alert);
   };
 
-  const emitWarn = (alert) => {
-    if (breach) return;
+  const emitWarning = (scope, alert, instruction) => {
+    const notice = `${alert.label} ${instruction}`;
+    if (alert.stage === 'wrapup') wrapupNotice = notice;
+    else scope.notice = scope.notice ? `${scope.notice}\n\n${notice}`.slice(-1024) : notice;
     recordAlert(alert);
     onWarn?.(alert);
+    onNudge?.(alert);
+    return alert;
   };
 
-  const triggerBreach = (nextBreach) => {
-    if (breach) return;
-    breach = nextBreach;
-    recordAlert(nextBreach);
-    onBreach?.(nextBreach);
+  const enterWrapup = (scope, details, description, abortCode, loop = false) => {
+    wrapup = { ...details, abortCode, description, loop };
+    wrapupDeadline = now() + WRAPUP_GRACE_MS;
+    return emitWarning(scope, {
+      ...details, stage: 'wrapup', severity: 'warning',
+      label: `${loop ? '重复工具循环' : '运行预算上限'}：${description}，已请求停止工具调用并输出结论。`,
+    }, WRAPUP_INSTRUCTION);
   };
 
-  const observeRootToolStart = (toolName, callId = '') => {
-    if (breach) return null;
-    if (isTurnLifecycleToolName(String(toolName || ''))) return null;
-    const normalizedId = typeof callId === 'string' ? callId.trim().slice(0, 256) : '';
-    if (normalizedId) {
-      if (seenRootToolIds.has(normalizedId)) return null;
-      if (seenRootToolIds.size >= MAX_TRACKED_ROOT_TOOL_IDS) {
-        seenRootToolIds.delete(seenRootToolIds.values().next().value);
-      }
-      seenRootToolIds.add(normalizedId);
+  const countWrapupAttempt = (callId, key) => {
+    if (breach) return breach;
+    const id = callId && JSON.stringify([key, callId]);
+    if (id && graceIds.has(id)) return null;
+    if (id) remember(graceIds, id, true, WRAPUP_GRACE_ATTEMPTS + 1);
+    // Only renewed tool activity exhausts the grace period, not time spent writing the final answer.
+    if (++wrapupAttempts <= WRAPUP_GRACE_ATTEMPTS && now() < wrapupDeadline) return null;
+    const { abortCode, description, loop, count, limit, subagentLabel } = wrapup;
+    breach = {
+      code: abortCode, stage: 'breach', severity: 'error', count, limit,
+      ...(subagentLabel ? { subagentLabel } : {}),
+      label: `${loop ? '重复工具循环熔断' : '运行预算熔断'}：${description}，收尾后仍在调用工具，已中止本轮。`,
+    };
+    recordAlert(breach);
+    onBreach?.(breach);
+    return breach;
+  };
+
+  const budgetAlert = (scope, code, count, warnLimit, capLimit, what, capExceeded, warnExceeded, warnOnce = true) => {
+    const sub = scope.label ? { subagentLabel: scope.label } : {};
+    if (capLimit > 0 && capExceeded) {
+      return enterWrapup(scope, { code: `${code}_cap_wrapup`, count, limit: capLimit, ...sub },
+        `${what}达到安全上限（${count}/${capLimit}）`, `${code}_cap`);
     }
-    rootToolCalls += 1;
-    if (budgets.toolCallCap > 0 && rootToolCalls >= budgets.toolCallCap) {
-      const next = {
-        code: 'tool_call_cap',
-        severity: 'error',
-        count: rootToolCalls,
-        limit: budgets.toolCallCap,
-        label: `运行预算熔断：本轮工具调用已达 ${rootToolCalls}/${budgets.toolCallCap} 次上限，已自动中止以防空转。已修改文件与会话上下文均已保留，可直接发送指令继续。`,
-      };
-      triggerBreach(next);
-      return next;
-    }
-    if (!rootWarned && budgets.toolCallWarn > 0 && rootToolCalls >= budgets.toolCallWarn) {
-      rootWarned = true;
-      const next = {
-        code: 'tool_call_warn',
-        severity: 'warning',
-        count: rootToolCalls,
-        limit: budgets.toolCallWarn,
-        label: `运行预算告警：本轮工具调用已达 ${rootToolCalls} 次（阈值 ${budgets.toolCallWarn}），请留意是否进入长尾循环。`,
-      };
-      emitWarn(next);
-      return next;
+    if (warnOnce && warnLimit > 0 && warnExceeded) {
+      return emitWarning(scope, {
+        code: `${code}_warn`, stage: 'nudge', severity: 'warning', count, limit: warnLimit, ...sub,
+        label: `运行预算告警：${what}已达 ${count}（提醒阈值 ${warnLimit}），尚未判定为循环。`,
+      }, 'Avoid unnecessary tool calls and summarize when you have enough evidence.');
     }
     return null;
+  };
+
+  const flushObservations = (scope) => {
+    let alert = null;
+    while (scope.waiting[0]?.finished && !wrapup) {
+      const { toolName, argsHash, outcomeHash, outcomeKind, sequence } = scope.waiting.shift();
+      scope.window.push({ toolName, argsHash, outcomeKind, outcomeHash });
+      if (scope.window.length > WINDOW_SIZE) scope.window.shift();
+      const loop = detectLoop(scope.window);
+      if (!loop) continue;
+      const { code, count, limit, description, key } = loop;
+      const details = { count, limit, ...(scope.label ? { subagentLabel: scope.label } : {}) };
+      const nudgedAt = scope.patterns.get(key);
+      if (nudgedAt === undefined) {
+        remember(scope.patterns, key, scope.sequence, MAX_PATTERNS);
+        alert = emitWarning(scope, {
+          ...details, code: `${code}_nudge`, stage: 'nudge', severity: 'warning',
+          label: `重复工具循环提醒：${description}。`,
+        }, 'Do not repeat this pattern. Try a different approach, or summarize what you know.');
+      } else if (count >= limit && sequence > nudgedAt) {
+        alert = enterWrapup(scope, { ...details, code: `${code}_wrapup` }, description, `${code}_abort`, true);
+      }
+    }
+    return alert;
+  };
+
+  const observeStart = (scope, key, name, callId, argsHash) => {
+    if (breach || isTurnLifecycleToolName(name)) return false;
+    const toolName = safeToolIdentifier(typeof name === 'string' ? name.trim().toLowerCase() : '');
+    if (callId && scope.ids.has(callId)) {
+      const pending = scope.waiting.find((entry) => entry.callId === callId && !entry.finished);
+      if (pending) {
+        pending.toolName ||= toolName;
+        if (pending.argsHash === undefined) pending.argsHash = argsHash;
+      }
+      return false;
+    }
+    if (callId) remember(scope.ids, callId, true, scope === root ? MAX_TRACKED_ROOT_TOOL_IDS : WINDOW_SIZE * 2);
+    if (wrapup) {
+      countWrapupAttempt(callId, key);
+      return false;
+    }
+    scope.waiting.push({ callId, toolName, argsHash, finished: !callId, sequence: ++scope.sequence });
+    if (scope.waiting.length > WINDOW_SIZE) {
+      scope.waiting.shift();
+      scope.window.length = 0; // A missing result must not join two otherwise unrelated sequences.
+    }
+    flushObservations(scope);
+    return true;
+  };
+
+  const observeRootToolStart = (toolName, callId, argsHash) => {
+    if (!observeStart(root, '', toolName, subKey(callId), argsHash)) return null;
+    rootToolCalls += 1;
+    if (wrapup) return null;
+    const { toolCallWarn, toolCallCap } = budgets;
+    const alert = budgetAlert(root, 'tool_call', rootToolCalls, toolCallWarn, toolCallCap, '本轮工具调用次数',
+      rootToolCalls >= toolCallCap, rootToolCalls >= toolCallWarn, !root.warned);
+    if (alert) root.warned = true;
+    return alert;
+  };
+
+  const observeToolFinish = ({ callId, argsHash, outcomeKind, outcomeHash, subId } = {}) => {
+    if (wrapup || !subKey(callId)) return null;
+    const scope = subId ? subagents.get(subKey(subId)) : root;
+    const entry = scope?.waiting.find((item) => item.callId === callId && !item.finished);
+    if (!entry) return null;
+    if (entry.argsHash === undefined) entry.argsHash = argsHash;
+    Object.assign(entry, { finished: true, outcomeKind, outcomeHash });
+    return flushObservations(scope);
   };
 
   const observeSubagentEvent = (event) => {
     if (breach || !event || typeof event !== 'object') return null;
-    const type = String(event.type || '');
-    const safeLabel = sanitizeSubagentLabel(event.label);
-    const subKey = String(event.subId || safeLabel).slice(0, 80);
-    const isCritic = typeof event.isCritic === 'boolean' ? event.isCritic : isCriticSubagentLabel(safeLabel);
-
-    if (type === 'started') {
-      if (!isCritic) return null;
-      criticRounds += 1;
-      if (budgets.criticRoundCap > 0 && criticRounds > budgets.criticRoundCap) {
-        const next = {
-          code: 'critic_round_cap',
-          severity: 'error',
-          count: criticRounds,
-          limit: budgets.criticRoundCap,
-          subagentLabel: safeLabel,
-          label: `运行预算熔断：本轮已第 ${criticRounds} 次启动 Critic 子代理（上限 ${budgets.criticRoundCap} 轮），已自动中止以防反复重审。已修改文件与会话上下文均已保留，可直接发送指令继续。`,
-        };
-        triggerBreach(next);
-        return next;
-      }
-      if (!criticRoundWarned && budgets.criticRoundWarn > 0 && criticRounds > budgets.criticRoundWarn) {
-        criticRoundWarned = true;
-        const next = {
-          code: 'critic_round_warn',
-          severity: 'warning',
-          count: criticRounds,
-          limit: budgets.criticRoundWarn,
-          subagentLabel: safeLabel,
-          label: `运行预算告警：本轮已第 ${criticRounds} 次启动 Critic 子代理（超出 ${budgets.criticRoundWarn} 轮常规预算）。`,
-        };
-        emitWarn(next);
-        return next;
-      }
+    const { type, toolName } = event;
+    const label = sanitizeSubagentLabel(event.label);
+    const key = subKey(event.subId);
+    if (type === 'tool_finish') return key ? observeToolFinish(event) : null;
+    if (type === 'completed' || type === 'failed') {
+      if (key) subagents.delete(key);
       return null;
     }
-
-    if (type === 'step') {
-      const stepCount = Number.isSafeInteger(event.steps) && event.steps > 0 ? event.steps : 0;
-      if (!stepCount) return null;
-      if (stepCount > maxSubagentSteps) maxSubagentSteps = stepCount;
-      if (isCritic && stepCount > maxCriticSubagentSteps) maxCriticSubagentSteps = stepCount;
-
-      const warnLimit = isCritic ? budgets.criticSubagentStepWarn : budgets.subagentStepWarn;
-      const capLimit = isCritic ? budgets.criticSubagentStepCap : budgets.subagentStepCap;
-      const warnCode = isCritic ? 'critic_subagent_step_warn' : 'subagent_step_warn';
-      const capCode = isCritic ? 'critic_subagent_step_cap' : 'subagent_step_cap';
-
-      if (capLimit > 0 && stepCount >= capLimit) {
-        const next = {
-          code: capCode,
-          severity: 'error',
-          count: stepCount,
-          limit: capLimit,
-          subagentLabel: safeLabel,
-          label: `运行预算熔断：子代理 ${safeLabel} 已连续执行 ${stepCount}/${capLimit} 步，已自动中止以防空转。已修改文件与会话上下文均已保留，可直接发送指令继续。`,
-        };
-        triggerBreach(next);
-        return next;
-      }
-
-      if (warnLimit > 0 && stepCount >= warnLimit && !warnedSubagents.has(subKey)) {
-        if (warnedSubagents.size >= MAX_TRACKED_SUBAGENTS) {
-          warnedSubagents.delete(warnedSubagents.values().next().value);
-        }
-        warnedSubagents.add(subKey);
-        const next = {
-          code: warnCode,
-          severity: 'warning',
-          count: stepCount,
-          limit: warnLimit,
-          subagentLabel: safeLabel,
-          label: `运行预算告警：子代理 ${safeLabel} 已执行 ${stepCount} 步（阈值 ${warnLimit}），请留意是否陷入反复调试。`,
-        };
-        emitWarn(next);
-        return next;
-      }
+    if (type !== 'started' && type !== 'step') return null;
+    const scope = getScope(key || label, label);
+    const isCritic = typeof event.isCritic === 'boolean' ? event.isCritic : isCriticSubagentLabel(label);
+    if (type === 'started') {
+      if (scope.started && key) return null;
+      scope.started = true;
+      if (wrapup) return null;
+      if (!isCritic) return null;
+      criticRounds += 1;
+      const { criticRoundWarn, criticRoundCap } = budgets;
+      const alert = budgetAlert(scope, 'critic_round', criticRounds, criticRoundWarn, criticRoundCap,
+        '本轮 Critic 子代理启动次数', criticRounds > criticRoundCap, criticRounds > criticRoundWarn, !criticRoundWarned);
+      if (alert) criticRoundWarned = true;
+      return alert;
     }
-    return null;
+    const steps = Number.isSafeInteger(event.steps) ? event.steps : 0;
+    if (steps <= scope.steps || !observeStart(scope, key, toolName, key ? subKey(event.callId) : '', event.argsHash)) return null;
+    scope.steps = steps;
+    maxSubagentSteps = Math.max(steps, maxSubagentSteps);
+    if (isCritic) maxCriticSubagentSteps = Math.max(steps, maxCriticSubagentSteps);
+    if (wrapup) return null;
+    const warn = isCritic ? budgets.criticSubagentStepWarn : budgets.subagentStepWarn;
+    const cap = isCritic ? budgets.criticSubagentStepCap : budgets.subagentStepCap;
+    const alert = budgetAlert(scope, isCritic ? 'critic_subagent_step' : 'subagent_step', steps, warn, cap,
+      `子代理 ${scope.label} 的工具步数`, steps >= cap, steps >= warn, !scope.warned);
+    if (alert) scope.warned = true;
+    return alert;
   };
 
   return {
     budgets,
     observeRootToolStart,
+    observeToolFinish,
     observeSubagentEvent,
+    takePendingNudge(subId = '') {
+      if (breach) return;
+      if (wrapup) {
+        const notice = wrapupNotice;
+        wrapupNotice = undefined;
+        return notice;
+      }
+      const scope = subId ? subagents.get(subKey(subId)) : root;
+      if (!scope) return;
+      const notice = scope.notice;
+      scope.notice = undefined;
+      return notice;
+    },
+    denyToolForWrapup(toolName, callId, subId) {
+      if (!wrapup || isTurnLifecycleToolName(toolName)) return;
+      countWrapupAttempt(subKey(callId), subKey(subId));
+      return WRAPUP_INSTRUCTION;
+    },
     isBreached: () => Boolean(breach),
     getLatestAlert: () => latestAlert,
     getBreach: () => breach,

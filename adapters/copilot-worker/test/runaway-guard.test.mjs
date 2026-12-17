@@ -5,6 +5,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import {
   createTurnRunawayGuard,
+  fingerprintRunawayArgs,
+  fingerprintRunawayOutcome,
   isCriticSubagentLabel,
   resolveRunawayBudgets,
 } from '../../shared/runawayGuard.mjs';
@@ -16,10 +18,10 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.deepEqual(defaults, {
     toolCallWarn: 150,
     toolCallCap: 300,
-    subagentStepWarn: 40,
-    subagentStepCap: 80,
-    criticSubagentStepWarn: 25,
-    criticSubagentStepCap: 50,
+    subagentStepWarn: 80,
+    subagentStepCap: 200,
+    criticSubagentStepWarn: 60,
+    criticSubagentStepCap: 160,
     criticRoundWarn: 3,
     criticRoundCap: 0,
   });
@@ -40,13 +42,13 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.equal(custom.toolCallCap, 12);
   assert.equal(custom.criticSubagentStepWarn, 5);
   assert.equal(custom.criticSubagentStepCap, 10);
-  assert.equal(custom.subagentStepWarn, 40);
-  assert.equal(custom.subagentStepCap, 80);
+  assert.equal(custom.subagentStepWarn, 80);
+  assert.equal(custom.subagentStepCap, 200);
   assert.equal(custom.criticRoundWarn, 2);
   assert.equal(custom.criticRoundCap, 4);
 });
 
-test('runawayGuard: ignores lifecycle tools, warns once, and breaches once at cap', () => {
+test('runawayGuard: ignores lifecycle tools during counting and wrap-up, and breaches once after grace', () => {
   const warns = [];
   const breaches = [];
   const guard = createTurnRunawayGuard({
@@ -69,15 +71,130 @@ test('runawayGuard: ignores lifecycle tools, warns once, and breaches once at ca
   assert.equal(guard.observeRootToolStart('edit'), null);
   assert.equal(warns.length, 1);
 
-  const b = guard.observeRootToolStart('powershell');
-  assert.equal(b?.code, 'tool_call_cap');
-  assert.equal(b?.severity, 'error');
+  const wrapup = guard.observeRootToolStart('powershell');
+  assert.equal(wrapup?.code, 'tool_call_cap_wrapup');
+  assert.equal(wrapup?.severity, 'warning');
+  assert.equal(guard.isBreached(), false);
+  assert.match(guard.takePendingNudge(), /Return your final summary/);
+  assert.equal(guard.takePendingNudge(), undefined);
+  assert.equal(guard.denyToolForWrapup('task_complete'), undefined);
+  assert.match(guard.denyToolForWrapup('view', 'denied-1'), /Stop calling/);
+  // A fallback event for the same denied call must not spend a second allowance.
+  guard.observeRootToolStart('view', 'denied-1');
+  assert.match(guard.denyToolForWrapup('edit', 'denied-2'), /Stop calling/);
+  assert.equal(guard.isBreached(), false);
+  assert.match(guard.denyToolForWrapup('grep', 'denied-3'), /Stop calling/);
+  assert.equal(breaches[0]?.code, 'tool_call_cap');
+  assert.equal(breaches[0]?.severity, 'error');
   assert.equal(breaches.length, 1);
   assert.equal(guard.isBreached(), true);
 
   // Post-breach calls are no-ops.
   assert.equal(guard.observeRootToolStart('powershell'), null);
   assert.equal(breaches.length, 1);
+});
+
+function record(guard, id, { name = 'view', args, result = 'same content', error, subId, steps } = {}) {
+  const argsHash = fingerprintRunawayArgs(args);
+  const finish = { callId: id, ...fingerprintRunawayOutcome(!error, result, error) };
+  if (subId) {
+    guard.observeSubagentEvent({ type: 'step', subId, label: 'critic', steps, toolName: name, callId: id, argsHash });
+    return guard.observeSubagentEvent({ type: 'tool_finish', subId, ...finish });
+  }
+  guard.observeRootToolStart(name, id, argsHash);
+  return guard.observeToolFinish(finish);
+}
+
+test('runawayGuard: normalized action errors nudge at 3, wrap at 5, and abort only after continued attempts', () => {
+  const nudges = [];
+  const guard = createTurnRunawayGuard({ env: {}, onNudge: (alert) => nudges.push(alert) });
+  for (let i = 1; i <= 5; i += 1) {
+    const args = i % 2 ? { path: 'private/token', range: { from: 1 }, requestId: i }
+      : JSON.stringify({ timestamp: i, range: { from: 1 }, path: 'private/token' });
+    record(guard, `call-${i}`, { name: i % 2 ? 'VIEW' : ' view ', args, error: 'private diagnostic' });
+    if (i === 3) {
+      assert.match(guard.takePendingNudge(), /Try a different approach/);
+      assert.equal(guard.takePendingNudge(), undefined);
+    }
+    if (i === 4) assert.equal(guard.takePendingNudge(), undefined);
+    assert.equal(guard.isBreached(), false);
+  }
+  assert.deepEqual(nudges.map(({ code }) => code), ['doom_loop_action_error_nudge', 'doom_loop_action_error_wrapup']);
+  assert.match(guard.takePendingNudge(), /structured verdict/);
+  for (let i = 6; i <= 8; i += 1) guard.observeRootToolStart('view', `call-${i}`);
+  assert.equal(guard.getBreach()?.code, 'doom_loop_action_error_abort');
+  assert.doesNotMatch(JSON.stringify(guard.snapshot()), /private|call-|\b[0-9a-f]{64}\b/);
+});
+
+for (const period of [1, 2, 3, 4]) {
+  test(`runawayGuard: period ${period} nudges at 3 observations/cycles and wraps at 4`, () => {
+    const guard = createTurnRunawayGuard({ env: {} });
+    const stem = period === 1 ? 'doom_loop_identical_observation' : 'doom_loop_periodic_cycle';
+    for (let i = 0; i < period * 4; i += 1) {
+      const step = i % period;
+      const alert = record(guard, `call-${i}`, { args: { path: `file-${step}` }, result: `output-${step}` });
+      if (i === period * 3 - 1) assert.equal(alert?.code, `${stem}_nudge`);
+      else if (i === period * 4 - 1) assert.equal(alert?.code, `${stem}_wrapup`);
+      else assert.equal(alert, null);
+    }
+    assert.equal(guard.isBreached(), false);
+  });
+}
+
+test('runawayGuard: productive critic steps, distinct inputs and evolving diagnostics are not loops', () => {
+  const guard = createTurnRunawayGuard({ env: {} });
+  for (let i = 1; i <= 70; i += 1) {
+    record(guard, `critic-${i}`, { subId: 'c1', steps: i, args: { path: `file-${i}` }, error: 'same diagnostic' });
+    record(guard, `range-${i}`, { args: { path: 'same-file', start: i, end: i + 1 } });
+  }
+  for (let i = 1; i <= 6; i += 1) {
+    record(guard, `query-${i}`, { name: 'grep', args: { query: `query-${i}` }, error: 'not found' });
+    record(guard, `too-large-${i}`, { args: { path: `${'a'.repeat(40_000)}${i}` }, error: 'not found' });
+  }
+  for (let i = 1; i <= 6; i += 1) record(guard, `error-${i}`, { args: {}, error: `new diagnostic ${i}` });
+  for (let i = 1; i <= 6; i += 1) record(guard, `progress-${i}`, { args: {}, result: `updated output ${i}` });
+  assert.equal(guard.snapshot().stats.maxCriticSubagentSteps, 70);
+  assert.deepEqual(guard.snapshot().alerts.map(({ code }) => code), ['critic_subagent_step_warn']);
+  assert.equal(guard.isBreached(), false);
+});
+
+test('runawayGuard: root and subagent signatures are independent; missing inputs can use a specific error', () => {
+  const guard = createTurnRunawayGuard({ env: {} });
+  const sharedTool = { error: 'concrete failure' };
+  for (let i = 1; i <= 2; i += 1) {
+    record(guard, `id-${i}`, sharedTool);
+    record(guard, `id-${i}`, { ...sharedTool, subId: 'c1', steps: i });
+    record(guard, `id-${i}`, { ...sharedTool, subId: 'c2', steps: i });
+  }
+  assert.equal(guard.getLatestAlert(), null);
+  assert.equal(record(guard, 'id-3', { ...sharedTool, subId: 'c1', steps: 3 })?.code, 'doom_loop_action_error_nudge');
+  assert.equal(guard.takePendingNudge(), undefined);
+  assert.match(guard.takePendingNudge('c1'), /same|同一错误/);
+  assert.equal(guard.takePendingNudge('c2'), undefined);
+});
+
+test('runawayGuard: out-of-order results cannot exhaust the nudge in the same tool batch', () => {
+  const guard = createTurnRunawayGuard({ env: {} });
+  const argsHash = fingerprintRunawayArgs({ path: 'x' });
+  const outcome = fingerprintRunawayOutcome(true, 'unchanged');
+  for (const id of ['a', 'b', 'c', 'd']) guard.observeRootToolStart('view', id, argsHash);
+  for (const id of ['d', 'b', 'c', 'a', 'a']) guard.observeToolFinish({ callId: id, ...outcome });
+  assert.equal(guard.getLatestAlert()?.code, 'doom_loop_identical_observation_nudge');
+  assert.match(guard.takePendingNudge(), /Try a different approach/);
+  record(guard, 'e', { args: { path: 'x' }, result: 'unchanged' });
+  assert.equal(guard.getLatestAlert()?.code, 'doom_loop_identical_observation_wrapup');
+});
+
+test('runawayGuard: time spent completing the verdict does not abort; renewed activity after grace does', () => {
+  let time = 0;
+  const guard = createTurnRunawayGuard({ env: {}, toolCallCap: 1, now: () => time });
+  guard.observeRootToolStart('view', 'a');
+  time += 60_000;
+  assert.equal(guard.denyToolForWrapup('report_intent'), undefined);
+  assert.equal(guard.denyToolForWrapup('task_complete'), undefined);
+  assert.equal(guard.isBreached(), false);
+  guard.observeRootToolStart('grep', 'b');
+  assert.equal(guard.isBreached(), true);
 });
 
 test('runawayGuard: deduplicates repeated root tool start frames with the same callId (ACP pending -> in_progress)', async () => {
@@ -157,12 +274,12 @@ test('runawayGuard: applies stricter budgets to critic subagents and tracks repe
   assert.equal(roundWarn?.code, 'critic_round_warn');
   assert.equal(roundWarn?.count, 3);
 
-  // Critic step 2 warns, step 4 breaches
+  // Critic step 2 warns, step 4 asks for a clean finish.
   const stepWarn = guard.observeSubagentEvent({ type: 'step', subId: 'c3', label: 'critic-final', steps: 2 });
   assert.equal(stepWarn?.code, 'critic_subagent_step_warn');
   const stepBreach = guard.observeSubagentEvent({ type: 'step', subId: 'c3', label: 'critic-final', steps: 4 });
-  assert.equal(stepBreach?.code, 'critic_subagent_step_cap');
-  assert.equal(breaches.length, 1);
+  assert.equal(stepBreach?.code, 'critic_subagent_step_cap_wrapup');
+  assert.equal(breaches.length, 0);
   assert.equal(guard.snapshot().stats.criticRounds, 3);
   assert.equal(guard.snapshot().stats.maxCriticSubagentSteps, 4);
 });
@@ -182,7 +299,11 @@ test('processCopilotJsonlEvent: reports every non-lifecycle subagent step unthro
   emit({ type: 'tool.execution_start', agentId: 'sub-1', data: { toolName: 'report_intent' } });
   // Five rapid tool starts inside the 1.5s UI throttle window must ALL fire onSubagentEvent
   for (let i = 1; i <= 5; i += 1) {
-    emit({ type: 'tool.execution_start', agentId: 'sub-1', data: { toolName: 'powershell', arguments: { command: `probe ${i}` } } });
+    const data = { toolCallId: `step-${i}`, toolName: 'powershell', arguments: { command: `private probe ${i}` } };
+    emit({ type: 'tool.execution_start', agentId: 'sub-1', data });
+    emit({ type: 'tool.execution_start', agentId: 'sub-1', data });
+    emit({ type: 'tool.execution_complete', agentId: 'sub-1',
+      data: { toolCallId: data.toolCallId, success: true, result: { content: 'private result' } } });
   }
   emit({ type: 'subagent.completed', data: { agentId: 'sub-1', agentDisplayName: 'critic-final' } });
 
@@ -190,6 +311,12 @@ test('processCopilotJsonlEvent: reports every non-lifecycle subagent step unthro
   assert.equal(subEvents[0].label, 'critic-final');
   const stepEvents = subEvents.filter((e) => e.type === 'step');
   assert.deepEqual(stepEvents.map((e) => e.steps), [1, 2, 3, 4, 5]);
+  const finishes = subEvents.filter((e) => e.type === 'tool_finish');
+  assert.deepEqual(finishes.map((e) => e.callId), stepEvents.map((e) => e.callId));
+  assert.equal(new Set(stepEvents.map((e) => e.argsHash)).size, 5);
+  assert.equal(new Set(finishes.map((e) => e.outcomeHash)).size, 1);
+  assert.ok(finishes.every((e) => e.subId === 'sub-1' && e.outcomeKind === 'success' && e.outcomeHash));
+  assert.doesNotMatch(JSON.stringify(subEvents), /private/);
   assert.equal(subEvents.at(-1).type, 'completed');
   assert.equal(subEvents.at(-1).steps, 5);
   // UI hints remain throttled despite 5 rapid steps
@@ -235,8 +362,12 @@ test('WebAgentHubBridge: warns without faking activity, replays alert on turn.st
           // Reconnect snapshot must include active runawayAlert.
           bridge._publishActiveTurnStates('s-runaway');
 
-          // Step 3 trips the circuit breaker.
+          // Step 3 gives the model a grace window before continued work trips the breaker.
           onSubagentEvent({ type: 'step', subId: 'sub-critic', label: 'critic-final', steps: 3 });
+          assert.equal(signal.aborted, false);
+          for (let steps = 4; steps <= 6; steps += 1) {
+            onSubagentEvent({ type: 'step', subId: 'sub-critic', label: 'critic-final', steps });
+          }
           assert.equal(signal.aborted, true);
           assert.equal(signal.reason?.code, 'TURN_RUNAWAY_BREACH');
           const err = signal.reason;
@@ -282,7 +413,7 @@ test('WebAgentHubBridge: warns without faking activity, replays alert on turn.st
   }
 });
 
-test('WebAgentHubBridge: attaches runaway warning telemetry even when turn finishes below circuit-breaker cap', async () => {
+test('WebAgentHubBridge: uses root fingerprints and persists loop wrap-up without failing the final response', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-warn-'));
   try {
     const persisted = [];
@@ -292,10 +423,7 @@ test('WebAgentHubBridge: attaches runaway warning telemetry even when turn finis
       hostToken: 'secret-token',
       adapterType: 'copilot-cli',
       workspacesBaseRoot: tmpDir,
-      runawayBudgets: {
-        toolCallWarn: 2,
-        toolCallCap: 5,
-      },
+      runawayBudgets: { toolCallWarn: 0, toolCallCap: 0 },
       fetchImpl: async (url, init) => {
         if (String(url).includes('/messages')) {
           persisted.push(JSON.parse(init.body));
@@ -304,9 +432,14 @@ test('WebAgentHubBridge: attaches runaway warning telemetry even when turn finis
       },
       runner: {
         async runTurn({ onTool }) {
-          onTool('Reading file 1', { id: 'c1', phase: 'start', name: 'view' });
-          onTool('Reading file 2', { id: 'c2', phase: 'start', name: 'grep' });
-          return { text: 'Completed cleanly after warning.' };
+          for (let i = 1; i <= 4; i += 1) {
+            const id = `c${i}`;
+            onTool('Reading a file', { id, phase: 'start', name: 'view',
+              runaway: { argsHash: fingerprintRunawayArgs({ path: 'private-path' }) } });
+            onTool('Read complete', { id, phase: 'finish', name: 'view', success: true,
+              runaway: fingerprintRunawayOutcome(true, 'private file data') });
+          }
+          return { text: 'Completed cleanly during wrap-up.' };
         },
       },
     });
@@ -325,8 +458,9 @@ test('WebAgentHubBridge: attaches runaway warning telemetry even when turn finis
     assert.equal(persisted.length, 1);
     assert.equal(persisted[0].status, 'completed');
     assert.equal(persisted[0].turnTelemetry?.runaway?.breach, null);
-    assert.equal(persisted[0].turnTelemetry?.runaway?.latestAlert?.code, 'tool_call_warn');
-    assert.equal(persisted[0].turnTelemetry?.runaway?.stats?.rootToolCalls, 2);
+    assert.equal(persisted[0].turnTelemetry?.runaway?.latestAlert?.code, 'doom_loop_identical_observation_wrapup');
+    assert.equal(persisted[0].turnTelemetry?.runaway?.stats?.rootToolCalls, 4);
+    assert.doesNotMatch(JSON.stringify(persisted), /private|\b[0-9a-f]{64}\b/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
