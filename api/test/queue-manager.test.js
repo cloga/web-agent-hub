@@ -646,10 +646,17 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   await connectPromise;
   assert.equal(reconcileStarted, 1);
 
-  // 2. Advance clock past 45s silent window -> watchdog sends probe; advance past 10s with no reply -> closes socket + starts fallback
-  const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 15000);
+  // 2. Do not probe a hidden tab or a socket idle for less than three minutes.
+  const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 30000);
   assert.ok(livenessTimer, 'liveness watchdog interval must be active');
-  now += 46000;
+  now += 179999;
+  livenessTimer.fn();
+  assert.equal(ws1.sent.length, 2);
+  context.document.visibilityState = 'hidden';
+  now += 1;
+  livenessTimer.fn();
+  assert.equal(ws1.sent.length, 2);
+  context.document.visibilityState = 'visible';
   livenessTimer.fn();
   assert.equal(ws1.sent.length, 3);
   assert.equal(ws1.sent[2].type, 'joinGroup');

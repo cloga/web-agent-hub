@@ -2116,19 +2116,18 @@ for (const change of ['new claim', 'pending merge receipt']) {
   });
 }
 
-test('a live and polled background wake keeps readonly authorization without queue pressure', async (t) => {
+test('a polled background wake keeps readonly authorization without queue pressure or PubSub', async (t) => {
   const { store, sent, headers } = await fixture(t);
   const { wakeTurnId, pending } = await enqueueHiddenWake(store, { ack: false, live: true });
-  const start = sent.find((event) => event.type === 'turn.start' && event.turnId === wakeTurnId);
-  assert.equal(start.payload.executionMode, 'readonly');
-  assert.equal(start.payload.autoApprove, false);
-  assert.equal(start.payload.queuePressure, undefined);
+  assert.ok(!sent.some((event) => event.type === 'turn.start' && event.turnId === wakeTurnId));
 
   await handleSessionQueue(req({ prompt: 'New user message', clientItemId: 'queued-behind-wake' }, headers, { sessionId: 'sm' }),
     { operation: 'POST' });
   assert.deepEqual((await store.getSession('sm')).queuedTurns.map((item) => item.prompt), ['New user message']);
   assert.equal(sent.some((event) => event.type === 'turn.queue_pressure' && event.turnId === wakeTurnId), false);
   const [polled] = await filterQueuePendingTurns(store, [pending]);
+  assert.equal(polled.envelope.payload.executionMode, 'readonly');
+  assert.equal(polled.envelope.payload.autoApprove, false);
   assert.equal(polled.envelope.payload.queuePressure, undefined);
 });
 
@@ -2260,11 +2259,11 @@ test('Super Master: pending removal during authorization does not resurrect a sp
   assert.deepEqual((await store.getSession('sm')).queueActiveTurns, {});
 });
 
-async function splitNativeWake({ store, reply, sent }) {
+async function splitNativeWake({ store, reply }) {
   const { wakeTurnId, currentOrders: [order] } = await enqueueHiddenWake(store);
   const loss = await reply(wakeTurnId, 'a', 'Checkpoint required', 'sm', nativeContextLoss);
   assert.equal(loss.jsonBody.nativeContextReplayed, true);
-  const { turnId } = sent.find((event) => event.type === 'turn.start');
+  const [{ turnId }] = await store.listPendingTurns('a');
   const session = await store.getSession('sm');
   const { followupWakeTurnId, ...legacy } = session.superMasterActiveTurns[turnId];
   // Older replays retain the reverse binding only on the original completion.
@@ -2299,7 +2298,7 @@ test('Super Master: an idle split native replay cannot strand Continue or consum
     headers, { sessionId: 'sm' }), { operation: 'RECOVER' });
   assert.equal(resume.status, 200);
   const starts = sent.filter((event) => event.type === 'turn.start');
-  assert.equal(starts.filter((event) => event.turnId.startsWith('t_native_wake_')).length, 1);
+  assert.ok(!starts.some((event) => event.turnId.startsWith('t_native_wake_')));
   assert.equal(starts.at(-1).payload.sourceMessageId, user.message.messageId);
 });
 
@@ -2409,7 +2408,8 @@ for (const batch of [false, true]) {
     const report = () => reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
     const receipts = await Promise.all([report(), report()]);
     assert.ok(receipts.every((receipt) => receipt.jsonBody.nativeContextReplayed === true), JSON.stringify(receipts));
-    const replays = sent.filter((event) => event.type === 'turn.start' && event.payload.sourceMessageId === wakeMessageId);
+    const replays = (await store.listPendingTurns('a')).map(({ envelope }) => envelope)
+      .filter((event) => event.payload.sourceMessageId === wakeMessageId);
     assert.equal(replays.length, 1);
     const [replay] = replays;
     assert.notEqual(replay.turnId, wakeTurnId);
@@ -2434,7 +2434,7 @@ for (const batch of [false, true]) {
       assert.equal(exhausted.jsonBody.nativeContextReplayed, undefined);
       assert.match(exhausted.jsonBody.message.content, /后台跟进.*上下文/);
       assert.equal(exhausted.jsonBody.message.recoveryMeta.canResume, false);
-      assert.equal(sent.filter((event) => event.type === 'turn.start' && event.payload.sourceMessageId === wakeMessageId).length, 1);
+      assert.ok(!(await store.listPendingTurns('a')).some(({ envelope }) => envelope.payload.sourceMessageId === wakeMessageId));
       for (const { workOrderId } of currentOrders) {
         const { followupHook } = await store.getWorkOrder('sm', workOrderId);
         assert.equal(followupHook.status, 'received');
@@ -2458,10 +2458,10 @@ for (const batch of [false, true]) {
 }
 
 test('both patrols preserve an acknowledged active replay past the original wake cooldown', async (t) => {
-  const { store, reply, sent } = await fixture(t);
+  const { store, reply } = await fixture(t);
   const { wakeTurnId, currentOrders, wakeOptions } = await enqueueHiddenWake(store);
   assert.equal((await reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss)).jsonBody.nativeContextReplayed, true);
-  const replay = sent.find((event) => event.type === 'turn.start');
+  const [replay] = await store.listPendingTurns('a');
   await store.ackPendingTurn('a', replay.turnId);
   const [{ workOrderId }] = currentOrders;
   const { workOrder: order } = await store.mutateWorkOrder('sm', workOrderId, (current) => ({
@@ -2488,13 +2488,13 @@ async function assertOrphanReceiptRace(t, firstWriter) {
   const result = await reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
   assert.equal(result.jsonBody.nativeContextReplayed, true);
   const starts = () => sent.filter((event) => event.type === 'turn.start');
-  const [replay] = starts();
+  const [{ envelope: replay }] = await store.listPendingTurns('a');
   assert.equal(replay.payload.sourceMessageId, wakeMessageId);
   assert.ok(await store.getPendingTurn('a', replay.turnId));
   await store.ackPendingTurn('a', replay.turnId);
   assert.equal(Boolean(await store.getPendingTurn('a', replay.turnId)), false);
   const queued = await queueTwoUserMessages(store, headers);
-  assert.deepEqual(starts().map((event) => event.turnId), [replay.turnId]);
+  assert.deepEqual(starts(), []);
 
   const active = (await store.getSession('sm')).queueActiveTurns[replay.turnId];
   assert.equal(active.followupWakeTurnId, wakeTurnId);
@@ -2571,7 +2571,7 @@ async function assertOrphanReceiptRace(t, firstWriter) {
   assert.equal(duplicate.jsonBody.message?.messageId, receipt.messageId);
   await assertUserQueueContinues({ store, reply, sent }, queued);
   assert.equal((await reply(starts().at(-1).turnId)).status, 201);
-  assert.deepEqual(starts().map((event) => event.turnId), [replay.turnId, ...queued.map((item) => `t_${item.id}`)]);
+  assert.deepEqual(starts().map((event) => event.turnId), queued.map((item) => `t_${item.id}`));
   const settled = await store.getSession('sm');
   assert.deepEqual(settled.queueActiveTurns, {});
   assert.equal(Boolean(settled.queuePaused), false);
@@ -2585,12 +2585,12 @@ for (const firstWriter of ['orphan', 'host']) {
 }
 
 test('native context preserves the wake prompt when activating an existing pending trigger', async (t) => {
-  const { store, reply, sent } = await fixture(t);
+  const { store, reply } = await fixture(t);
   const { wakeTurnId, wakeMessageId, pending } = await enqueueHiddenWake(store, { resumePending: true });
   const result = await reply(wakeTurnId, 'a', 'SDK requires a checkpoint', 'sm', nativeContextLoss);
   assert.equal(result.jsonBody.nativeContextReplayed, true);
-  const replay = sent.find((event) => event.type === 'turn.start' && event.payload.sourceMessageId === wakeMessageId);
-  assert.ok(replay?.payload.prompt.includes(pending.envelope.payload.prompt));
+  const replay = (await store.listPendingTurns('a')).find(({ envelope }) => envelope.payload.sourceMessageId === wakeMessageId);
+  assert.ok(replay?.envelope.payload.prompt.includes(pending.envelope.payload.prompt));
 });
 
 test('native context serial verification failure settles verification and drains two user messages in order', async (t) => {

@@ -805,19 +805,25 @@ test('foreground synchronization is debounced, refreshes active session state, a
   assert.equal(calls.errors.length, 0);
 });
 
-test('WebPubSub reconnect reconciles only after the current session subscription is acknowledged', async () => {
+test('WebPubSub reconciles after the session join and recovers after three minutes of silence', async () => {
   const { context: c } = fixture();
-  let socket;
+  let socket, watchdog;
   let synced = 0;
+  let now = 1000, closed = 0, fallbackPolls = 0;
   const queues = [];
   const sent = [];
   c.WebSocket = class {
     constructor() { socket = this; this.events = {}; }
     addEventListener(name, callback) { this.events[name] = callback; }
+    close() { closed++; }
   };
+  c.Date = { now: () => now };
+  c.document.visibilityState = 'visible';
+  c.setInterval = (callback) => { watchdog = callback; return 1; };
   c.setTimeout = () => 1;
   c.clearTimeout = () => {};
   c.closeWebSocket = () => {};
+  c.startFallbackPolling = () => { fallbackPolls++; };
   c.markRealtimeHealthy = () => {};
   c.sendWsCommand = (command) => sent.push(command);
   c.api = async () => ({ mode: 'webpubsub', url: 'wss://example.invalid', memberGroup: 'member:owner' });
@@ -836,6 +842,19 @@ test('WebPubSub reconnect reconciles only after the current session subscription
   await connecting;
   assert.equal(synced, 1);
   assert.deepEqual(queues, ['other']);
+
+  const joins = sent.length;
+  now += 179_999;
+  watchdog();
+  assert.equal(sent.length, joins, 'an idle socket must not probe before three minutes');
+  now++;
+  watchdog();
+  assert.equal(sent.length, joins + 1);
+  assert.equal(sent.at(-1).type, 'joinGroup');
+  assert.equal(sent.at(-1).group, 'session:other');
+  now += 30_000;
+  watchdog();
+  assert.deepEqual([fallbackPolls, closed], [1, 1], 'an unanswered probe must still recycle the socket');
 });
 
 test('compacted room.work_order broadcasts preserve hydrated detail fields in mergeWorkOrderSnapshot and trigger REST hydration when opening detail', () => {

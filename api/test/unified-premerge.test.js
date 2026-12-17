@@ -1624,8 +1624,10 @@ test('a registered same-PR follow-up waits for the receipt, not a model merge ch
   assert.equal(f.commands.length, 1, 'the registered batch still observes its coalescing window');
   await f.sweep(f.due + 60_000);
   await f.sweep(f.due + 61_000);
-  assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr', 'turn.start']);
-  assert.equal((await f.read()).followupHook.wakeAttempts, 1);
+  assert.deepEqual(f.commands.map((e) => e.type), ['work_order.merge_pr']);
+  const { followupHook } = await f.read();
+  assert.equal(followupHook.wakeAttempts, 1);
+  assert.ok(await f.store.getPendingTurn(followupHook.wakeHostId, followupHook.wakeTurnId));
 });
 
 for (const phase of ['before', 'after']) test(`new proof ${phase} enqueue fences the direct polling packet`, async (t) => {
@@ -1667,9 +1669,11 @@ for (const phase of ['before', 'after']) test(`new proof ${phase} enqueue fences
   assert.equal(followupHook.status, 'wake_pending');
   assert.equal(followupHook.prMergedEvidence.mergeCommitSha, MERGE_SHA);
   await f.sweep();
-  assert.equal(f.commands.length, 2);
-  assert.equal((await f.read()).followupHook.wakeAttempts, 3);
-  assert.doesNotMatch(f.commands[1].payload.prompt, /verified_pr_check/);
+  assert.equal(f.commands.length, 1);
+  const wake = (await f.read()).followupHook;
+  assert.equal(wake.wakeAttempts, 3);
+  const { envelope } = await f.store.getPendingTurn(wake.wakeHostId, wake.wakeTurnId);
+  assert.doesNotMatch(envelope.payload.prompt, /verified_pr_check/);
 });
 
 for (const wakeOnTerminal of [false, true]) {
@@ -1693,9 +1697,10 @@ for (const wakeOnTerminal of [false, true]) {
     assert.equal(followupHook.wakeTrigger, 'pr_merged_verified');
     assert.equal(followupHook.prMergedEvidence.mergeCommitSha, MERGE_SHA);
     assert.equal(followupHook.preconditionSatisfied, true);
-    assert.equal(f.commands.length, 2);
-    assert.doesNotMatch(f.commands[1].payload.prompt, /verified_pr_check/);
-    assert.match(f.commands[1].payload.prompt, /"preconditionSatisfied":true/);
+    assert.equal(f.commands.length, 1);
+    const { envelope } = await f.store.getPendingTurn(followupHook.wakeHostId, followupHook.wakeTurnId);
+    assert.doesNotMatch(envelope.payload.prompt, /verified_pr_check/);
+    assert.match(envelope.payload.prompt, /"preconditionSatisfied":true/);
   });
 }
 

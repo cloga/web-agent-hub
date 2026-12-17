@@ -7,8 +7,23 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { pendingTurnDigest } = require('./store');
 const { sendToGroup, sendToUser } = require('./webPubSub');
 const { prepareHostEnvelope } = require('./authRouting');
+const { roomSweepSignal } = require('./roomSweepDeadline');
 
 const PENDING_TURN_TTL_MS = 15 * 60 * 1000;
+const REALTIME_TURN_START_MAX_BYTES = 1500;
+
+function isBackgroundTurn({ turnId, payload }) {
+  return payload?.foregroundInteractive !== true && Boolean(
+    payload?.workOrderId || payload?.sessionRole === VERIFIER_ROLE || payload?.sessionRole === 'super_master_lead_triage'
+      || isBackgroundWake(turnId) || payload?.watchBatchReport || payload?.scopedFollowupRunner
+      || payload?.quietPolicy?.hidden === true,
+  );
+}
+
+function sendPendingTurnWakeup(hostId, { sessionId, turnId }, authorizeTransport) {
+  const wakeup = { type: 'turn.pending', hostId, sessionId, turnId };
+  return sendToUser({ userId: `host:${hostId}`, message: wakeup, authorizeTransport });
+}
 
 async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   ttlMs = PENDING_TURN_TTL_MS, registerActive = true, requireDurability = false, authorizeDispatch, beforeSend,
@@ -89,6 +104,25 @@ async function dispatchTurnStartReliably(store, targetHostId, envelope, {
   if (beforeSend && await beforeSend() === false) {
     await cleanupUnactivatedBackgroundPending();
     return { sent: false, reason: 'already_delivered' };
+  }
+  if (enqueuedPending && isBackgroundTurn(envelope)) {
+    roomSweepSignal()?.throwIfAborted();
+    if (authorizeTransport && !await authorizeTransport()) return { sent: false, reason: 'already_delivered' };
+    return { sent: true, transport: 'http_pending_queue' };
+  }
+  // Steer must still reach a draining predecessor that owns the live turn but cannot poll.
+  if (enqueuedPending && envelope.payload?.deliveryMode !== 'steer'
+    && Buffer.byteLength(JSON.stringify(envelope)) > REALTIME_TURN_START_MAX_BYTES
+    && typeof store.getHost === 'function') {
+    const host = await store.getHost(safeHostId).catch((error) => {
+      roomSweepSignal()?.throwIfAborted();
+      console.warn('[turn.dispatch] Host capability lookup failed; preserving full realtime dispatch.', error?.name);
+      return null;
+    });
+    if (host?.capabilities?.pendingTurnWakeup === true) {
+      const delivery = sendPendingTurnWakeup(safeHostId, enqueuedPending, authorizeTransport);
+      return authorizeTransport ? delivery : delivery.catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+    }
   }
   const delivery = envelope.payload?.queuePressure
     ? sendToUser({ userId: `host:${safeHostId}`, message: envelope, authorizeTransport })

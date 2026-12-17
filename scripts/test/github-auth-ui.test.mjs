@@ -356,6 +356,8 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         assert.equal(f.calls.filter(({ path }) => path.endsWith('/oauth-client')).length, 0);
         await field.fill('Ov23liExample');
         await save.click();
+        // The badge updates before the settings reload refreshes both login surfaces.
+        await panel.getByText('Client ID 已保存', { exact: true }).waitFor();
         await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
         assert.equal(await chatLogin.isEnabled(), true);
         assert.equal(await add.nth(0).isEnabled(), true);
@@ -371,6 +373,7 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         });
         assert.equal(visibleOverflow, false, `${width}px global settings`);
         await panel.getByRole('button', { name: '清除 Client ID' }).click();
+        await panel.getByText('已清除网页保存的 Client ID', { exact: true }).waitFor();
         await panel.getByText('未配置', { exact: true }).waitFor();
         assert.equal(await chatLogin.isDisabled(), true);
         assert.equal(await add.nth(0).isDisabled(), true);

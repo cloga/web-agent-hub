@@ -110,9 +110,10 @@ function normalizeHostCopilotQuota(record) {
 
 function sanitizeHostCapabilities(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const { unifiedPremerge, unifiedPremergeContractVersion, adoReadonlyPrReview } = raw;
+  const { unifiedPremerge, unifiedPremergeContractVersion, adoReadonlyPrReview, pendingTurnWakeup } = raw;
   return {
     ...(typeof adoReadonlyPrReview === 'boolean' ? { adoReadonlyPrReview } : {}),
+    ...(typeof pendingTurnWakeup === 'boolean' ? { pendingTurnWakeup } : {}),
     ...(typeof unifiedPremerge === 'boolean' ? { unifiedPremerge } : {}),
     ...(Number.isSafeInteger(unifiedPremergeContractVersion) && unifiedPremergeContractVersion >= 1
       ? { unifiedPremergeContractVersion } : {}),

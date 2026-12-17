@@ -13407,8 +13407,8 @@
   async function connectRealtime({ preservePolling = false } = {}) {
     closeWebSocket({ keepFallbackPolling: preservePolling || state.wsQuotaDegraded || state.wsFastCloseCount >= 2 });
     const joinAckTimeoutMs = 5000;
-    const livenessCheckMs = 15000;
-    const silentProbeAfterMs = 45000;
+    const livenessCheckMs = 30000;
+    const silentProbeAfterMs = 180000;
     const probeAckTimeoutMs = 10000;
     const isAckSuccess = (frame) => Boolean(
       frame
@@ -14810,6 +14810,9 @@
         forgetProvisionalFinals(targetSid, synced);
         state.messages = mergeVisibleMessages(synced, { directHistory });
       }
+      if (!state.messagePaging.viewingOlder) {
+        state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
+      }
       if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer || wasLoading || wasSyncing) renderMessages();
       return;
     }
@@ -15756,7 +15759,9 @@
     const prevHasMore = paging.hasMore;
     const prevHasNewer = paging.hasNewer;
     const requestId = paging.requestId = (paging.requestId || 0) + 1;
-    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60`);
+    const knownHistory = isPoll && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
+      ? `&knownHistoryRevision=${encodeURIComponent(paging.nativeHistoryRevision)}` : '';
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${knownHistory}`);
     if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
@@ -15800,6 +15805,7 @@
         paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [],
           state.messages.filter((message) => message.superMasterRun?.runId));
         state.messages = state.messages.filter((message) => message._optimistic || message._localSent || message._provisionalFinal);
+        paging.nativeHistoryRevision = '';
         paging.hasMore = Boolean(page.hasMore);
         paging.nextBeforeCursor = page.nextBeforeCursor;
       }

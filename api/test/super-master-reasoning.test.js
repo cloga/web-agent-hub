@@ -647,7 +647,7 @@ test('End-to-end Super Master turn routing, reasoningMeta persistence, ACL telem
   });
   assert.equal(woRes.status, 201);
   assert.equal(woRes.jsonBody.workOrder.reasoningEffort, 'high');
-  const woTurnStart = published.find((p) => p.message?.type === 'turn.start')?.message;
+  const { envelope: woTurnStart } = await store.getPendingTurn(hostId, woRes.jsonBody.workOrder.nodes[hostId].turnId);
   assert.equal(woTurnStart.payload.reasoningEffort, 'high');
 
   // 5. Parallel Verifier TURN_START passes >= high (and xhigh on re-review)
