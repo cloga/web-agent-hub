@@ -63,6 +63,44 @@ test('host startup and queue hints are live status, not completed narration', ()
   }
 });
 
+test('runaway alert events update only the banner, even before the stream observes the alert', () => {
+  const { patchAlert } = scope.window.LiveStreamTimeline;
+  const progress = 'Examining the next file';
+  let stream = { tools: [], tool: progress };
+  for (const [code, label, severity = 'warning'] of [
+    ['doom_loop_action_error_nudge', '重复工具循环提醒：同一错误'],
+    ['doom_loop_identical_observation_wrapup', '重复工具循环：请输出结论'],
+    ['tool_call_cap_wrapup', '运行预算上限：请输出结论'],
+    ['doom_loop_periodic_cycle_abort', '重复工具循环熔断：已中止本轮', 'error'],
+    ['doom_loop_periodic_cycle_nudge', '重复工具循环提醒：迟到的提醒'],
+    ['future_alert', 'A new diagnostic label '.repeat(10).trim()],
+  ]) {
+    const runawayAlert = { code, label, severity };
+    const payload = { label: label.slice(0, 160), runawayAlert, traceRevision: 0 };
+    // Both 1:1 handlers calculate the banner and timeline patches from the old stream.
+    stream = { ...stream, ...patchAlert(stream, payload),
+      ...scope.appendExecutionStep(stream, payload.label, payload) };
+    assert.equal(entries(stream, 0).rows.length, 0, code);
+    assert.equal(stream.tool, progress, code);
+    assert.equal(scope.snapshotToolHint(stream, { tool: payload.label, runawayAlert }), progress, code);
+    if (severity === 'error') assert.equal(stream.runawayAlert.label, label);
+  }
+  assert.equal(stream.runawayAlert.code, 'doom_loop_periodic_cycle_abort');
+});
+
+test('a genuine progress hint or trace step is not dropped just because an alert is attached', () => {
+  const runawayAlert = { code: 'tool_call_cap_wrapup', label: '运行预算上限：请收尾' };
+  let stream = { tools: [] };
+  const progress = 'Checking the verified result';
+  stream = { ...stream, ...scope.appendExecutionStep(stream, progress, { runawayAlert }) };
+  stream = { ...stream, ...scope.appendExecutionStep(stream, runawayAlert.label, {
+    runawayAlert, traceRevision: 1, totalCount: 1,
+    step: { ordinal: 1, revision: 1, status: 'running', label: 'Read file' },
+  }) };
+  assert.deepEqual(Array.from(entries(stream, 1).rows, (row) => row.note?.text || row.step.label),
+    [progress, 'Read file']);
+});
+
 test('distinct notes with the same prefix survive until the visible bounded window is exhausted', () => {
   let stream = {};
   for (let index = 0; index < 106; index++) {

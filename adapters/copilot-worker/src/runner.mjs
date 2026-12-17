@@ -2092,7 +2092,9 @@ export function createCopilotRunner({
     const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
-    const interactiveWrap = ctx.interactiveWrap;
+    const { interactiveWrap, runawayGuard } = ctx;
+    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
+    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2122,7 +2124,8 @@ export function createCopilotRunner({
       nativeContextEligible,
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
-      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible),
+      hasPreToolHook,
+      hasPostToolHooks,
       hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
@@ -2280,7 +2283,6 @@ export function createCopilotRunner({
         });
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
-      const { runawayGuard } = ctx;
       const wrapAtToolBoundary = (req = {}, failed = false) => {
         const { toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
@@ -2613,7 +2615,7 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...((runawayGuard || readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible) ? {
+          ...(hasPreToolHook ? {
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
@@ -2623,7 +2625,7 @@ export function createCopilotRunner({
                   return turnRef.current.onPreToolUse(args);
                 }
                 : turnBindings.onPreToolUse,
-              ...(runawayGuard || interactiveWrap || superMasterMain ? {
+              ...(hasPostToolHooks ? {
                 onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse,
                 // The SDK failure hook's text may come from tool output, not the transport.
                 onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure,
