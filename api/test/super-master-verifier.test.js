@@ -342,6 +342,49 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
   });
 }
 
+test('ADO re-review carries prior blockers and counts a full review without trusted ancestry', async (t) => {
+  const f = await fixture(t);
+  const finding = { severity: 'P1', category: 'contract', file: 'api/src/result.js', message: 'Persist the delivery binding' };
+  const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+    patch: {
+      verificationStrategy: 'hub_unified_premerge',
+      configSnapshot: { ...f.workOrder.configSnapshot, projectRepo: { repo: ADO_REPO, ref: 'main' } },
+      deliveryEvidence: ADO_READY,
+      resultPreview: `PR #123 ${ADO_URL} at ${SHA}. Regression tests PASSED.`,
+      verificationAttempts: 1,
+      verificationHistory: [{
+        verdict: 'rejected', evidence: 'VERDICT: BLOCK\nP1: Persist the delivery binding', isolatedVerifier: true,
+        reviewedSha: NEXT_SHA, blockingFindings: [finding],
+      }],
+      reviewMetrics: { reviewRounds: 1, fullReviewCount: 1, focusedRereviewCount: 0 },
+    },
+  }));
+  const hosts = f.hosts.map(host => host.hostId === 'reviewer'
+    ? { ...host, capabilities: { adoReadonlyPrReview: true },
+      mcpServers: [{ serverId: 'ado', status: 'connected', authenticated: true }] }
+    : host);
+  const started = await f.start({ workOrder, hosts });
+  const prompt = f.dispatched[0].envelope.payload.prompt;
+  const packet = JSON.parse(prompt.split('\n')[1]);
+  assert.equal(packet.reviewRound, 2);
+  assert.equal(packet.reviewScope.mode, 'full');
+  assert.equal(packet.reviewScope.diffRange, undefined);
+  assert.equal(packet.priorCriticRejection.reviewedSha, NEXT_SHA);
+  assert.equal(packet.priorBlockingFindings[0].category, finding.category);
+  assert.match(prompt, /Full re-review.*round 2/i);
+  assert.match(prompt, /Confirm each prior blocker.*priorBlockingFindings/i);
+  assert.equal(started.workOrder.reviewMetrics.reviewScopeMode, packet.reviewScope.mode);
+  assert.equal(started.workOrder.reviewMetrics.fallbackReason, packet.reviewScope.fallbackReason);
+
+  const verified = await f.verify(started, { evidence: `VERDICT: PASS\n${EVIDENCE}`, adoReview: ADO_OBSERVATION });
+  assert.equal(verified.status, 200, JSON.stringify(verified.jsonBody));
+  const saved = await f.store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
+  assert.equal(saved.reviewMetrics.reviewRounds, 2);
+  assert.equal(saved.reviewMetrics.fullReviewCount, 2);
+  assert.equal(saved.reviewMetrics.focusedRereviewCount, 0);
+  assert.equal(saved.verificationHistory.at(-1).reviewScopeMode, 'full');
+});
+
 test('ADO approval opt-out is exact and cannot waive explicit L3', (t) => {
   const previous = process.env.WAH_ADO_PR_NO_APPROVAL_REPOS;
   t.after(() => {

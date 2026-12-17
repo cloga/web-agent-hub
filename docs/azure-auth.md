@@ -56,6 +56,10 @@ policy evaluations and Pipeline builds. The Critic checks the exact source SHA
 and each acceptance criterion. Missing tools, incomplete diffs and inconclusive
 policies/checks cannot pass. An installed `az` CLI alone is not a verifier capability:
 these turns do not open a shell or invoke unrestricted CLI commands.
+Copilot also denies ADO MCP calls outside the read allowlist before execution,
+including on ADO-scoped asks. An ADO re-review includes the prior blockers and
+reviews the full diff again because the Hub has not independently pinned an ADO
+base and ancestry range for a focused repair review.
 
 ADO pre-merge passes require an Owner Decision Inbox approval bound to the reviewed
 SHA by default. `WAH_ADO_PR_NO_APPROVAL_REPOS` may list exact comma-separated canonical

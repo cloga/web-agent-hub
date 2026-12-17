@@ -658,7 +658,7 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
   };
 }
 
-function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated } = {}) {
+function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated, requireFullDiff } = {}) {
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
   const priorIsolatedCount = history.filter((entry) => (
     entry && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
@@ -668,11 +668,11 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     ? Number(workOrder.reviewMetrics.reviewRounds)
     : 0;
   const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
-  if (reviewBaseDelegated) return { mode: 'full', reviewRound, fallbackReason: reviewBaseDelegated.reason };
+  if (!requireFullDiff && reviewBaseDelegated) return { mode: 'full', reviewRound, fallbackReason: reviewBaseDelegated.reason };
   const priorEntry = findPriorCriticRejection(history);
   const prScopeChanged = reviewBase && [findLatestReviewedBase(history), priorEntry?.reviewedBase]
     .some((base) => base && !samePrScope(base, reviewBase));
-  if (workOrder.verificationBaseRetry?.forceFull || (!priorEntry && prScopeChanged)) {
+  if (!requireFullDiff && (workOrder.verificationBaseRetry?.forceFull || (!priorEntry && prScopeChanged))) {
     return { mode: 'full', reviewRound, fallbackReason: 'review_base_changed_or_unverified' };
   }
   if (!priorEntry) return { mode: 'full', reviewRound };
@@ -690,11 +690,14 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     priorCriticRejection,
     ...(priorBlockingFindings.length > 0 ? { priorBlockingFindings } : {}),
   };
+  // ADO does not pin a Hub-verified base and ancestry pair before the Critic runs.
+  if (requireFullDiff) return { mode: 'full', ...sharedMeta, fallbackReason: 'ado_review_base_unverified' };
   const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', ...sharedMeta, fallbackReason });
   const { priorSha: candidateSha, headSha: currentSha, fallbackReason } = incrementalReviewPair(workOrder, headSha, priorEntry);
   if (typeof isAncestor !== 'function' && reviewBase === false && !priorEntry.reviewedBase) {
     return repairPatch(fallbackReason || 'ancestry_unverifiable');
   }
+
   if (prScopeChanged || (typeof isAncestor !== 'function' && reviewBase !== undefined
     && (!fallbackReason || fallbackReason === 'identical_head_sha' || (priorEntry.reviewedBase && reviewBase))
     && !sameReviewBase(priorEntry.reviewedBase, reviewBase))) {
@@ -723,6 +726,13 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     return ancestry.linear === false ? { mode: 'full', ...sharedMeta, fallbackReason: 'non_linear_history' } : incremental;
   }
   return repairPatch(matchesPair && ancestry.isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable');
+}
+
+function resolveVerificationReviewScope(workOrder, precheck, isAncestor) {
+  return resolveIncrementalReviewBaseline(workOrder, precheck.headSha, {
+    isAncestor, reviewBase: precheck.reviewBase, reviewBaseDelegated: delegatedReviewBase(workOrder, precheck),
+    requireFullDiff: precheck.prReady?.provider === 'ado',
+  });
 }
 
 function buildCategorySweepReworkEvidence({
@@ -811,9 +821,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   const ado = precheck.prReady?.provider === 'ado';
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
-  const reviewScope = ado ? { mode: 'full', reviewRound: 1 } : resolveIncrementalReviewBaseline(workOrder, precheck.headSha, {
-    isAncestor, reviewBase: precheck.reviewBase, reviewBaseDelegated: delegatedReviewBase(workOrder, precheck),
-  });
+  const reviewScope = resolveVerificationReviewScope(workOrder, precheck, isAncestor);
   const criticEvidenceReuse = !ado && workOrder.trustedCriticEvidence
     ? evaluateTrustedCriticEvidenceReuse({
       workOrder: { ...workOrder, verificationPrecheck: precheck },
@@ -1423,9 +1431,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     if (!routeHost && !triage) return { abort: true };
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
     const claimReviewScope = routeHost
-      ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, {
-        isAncestor, reviewBase, reviewBaseDelegated,
-      }) : null;
+      ? resolveVerificationReviewScope({ ...latest, verificationAncestry }, scopedPrecheck, isAncestor)
+      : null;
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
@@ -1575,7 +1582,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const reviewInstructions = marked.verificationPrecheck?.detectedAnchors?.operations?.length ? [
     'Verify the operational report against the original DoD using authorized read-only evidence (for example host metrics, process IDs and sample times). Do not require a repository diff for a no-code report.',
   ] : mode === 'full' ? [
-    `${fallbackReason ? 'Full re-review' : 'Round 1'}: Review the full delivery diff (effective merge base to headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
+    `${ado && packet.reviewRound > 1 ? `Full re-review (round ${packet.reviewRound})` : fallbackReason ? 'Full re-review' : 'Round 1'}: Review the full delivery diff (effective merge base to headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
+    ...(ado && packet.priorCriticRejection ? [
+      'Confirm each prior blocker in priorCriticRejection / priorBlockingFindings is root-cause-fixed and covered by regression tests before marking verified.',
+    ] : []),
   ] : [
     'Round 2+: Scope freeze. Review only whether each blocker in priorCriticRejection is fully fixed with regression tests, and whether the repair delta itself introduces new regressions or violates the DoD.',
     mode === 'incremental'

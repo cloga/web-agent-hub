@@ -51,14 +51,15 @@ export const GITHUB_MCP_READ_TOOLS = Object.freeze([
   'actions_get', 'actions_list', 'get_job_logs',
 ]);
 const GITHUB_MCP_READ_TOOL_SET = new Set(GITHUB_MCP_READ_TOOLS);
-const ADO_MCP_PREFIX_RE = /^(?:(?:(?:ado|azure-devops)[-_.]|mcp__(?:ado|azure-devops)__)(?:mcp_ado_)?|mcp_ado_)/;
+const ADO_MCP_PREFIX_RE = /^(?:(ado|azure-devops)[-_.]|mcp__(ado|azure-devops)__|mcp_(ado|azure-devops)_)(?:mcp_ado_)?/;
+const ADO_MCP_SERVERS = new Set(['ado', 'azure-devops']);
 const ADO_MCP_READ_TOOLS = new Set([
   'repo_repository', 'repo_get_repo_by_name_or_id',
   'repo_pull_request', 'repo_get_pull_request_by_id', 'repo_list_pull_request_policy_evaluations',
   'repo_list_pull_request_iterations', 'repo_list_pull_request_iteration_changes', 'repo_get_pull_request_changes',
   'repo_file', 'repo_get_file_content', 'repo_list_directory',
   'pipelines_build', 'pipelines_list_builds', 'pipelines_get_builds', 'pipelines_get_build_status',
-  'pipelines_run', 'pipelines_get_run',
+  'pipelines_get_run',
 ]);
 const ACTIONS_MUTATION_RE = /(?:^|[-_.:/])(?:rerun|cancel|trigger|dispatch)(?:$|[-_.:/])/i;
 
@@ -68,6 +69,15 @@ export function isGitHubMcpTool(name) {
 
 export function isAdoMcpTool(name) {
   return ADO_MCP_PREFIX_RE.test(name);
+}
+
+export function adoMcpToolServer(name) {
+  const prefix = ADO_MCP_PREFIX_RE.exec(name);
+  return prefix ? (prefix[1] || prefix[2] || prefix[3]) : '';
+}
+
+export function isAdoMcpServer(name) {
+  return ADO_MCP_SERVERS.has(String(name || '').trim().toLowerCase());
 }
 
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
@@ -126,24 +136,26 @@ export function toolPolicyPrompt({ executionMode, localEditPolicy } = {}) {
 export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolicy = 'readonly') {
   const kind = String(req.kind || '').trim().toLowerCase();
   const name = String(req.toolName || '').trim().toLowerCase();
+  const serverName = String(req.serverName || '').trim().toLowerCase();
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
+  const adoToolServer = adoMcpToolServer(name);
+  if (adoToolServer || isAdoMcpServer(serverName)) {
+    if (!name || (kind !== 'mcp' && kind !== 'hook') || (adoToolServer && serverName && adoToolServer !== serverName)) return false;
+    return isToolAllowedUnderLocalEditPolicy(adoToolServer ? name : `${serverName}-${name}`, 'readonly');
+  }
   if (isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) && BUILTIN_TURN_LIFECYCLE_TOOLS.has(name)) {
     return kind === 'hook' && isToolAllowedUnderLocalEditPolicy(name, localEditPolicy, req);
   }
   if (kind === 'mcp') {
     if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
     if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
-    const serverName = String(req.serverName || '').trim().toLowerCase();
     const githubServer = serverName === 'github' || serverName === 'github-mcp-server';
     if (githubServer) {
       return isToolAllowedUnderLocalEditPolicy(isGitHubMcpTool(name) ? name : `${serverName}-${name}`, 'readonly');
     }
     const qualifiedName = serverName && serverName !== name ? `${serverName}-${name}` : name;
-    if (serverName === 'ado' || serverName === 'azure-devops' || isAdoMcpTool(name)) {
-      return isToolAllowedUnderLocalEditPolicy(isAdoMcpTool(name) ? name : qualifiedName, 'readonly');
-    }
     if (isGitHubMcpTool(qualifiedName) || isGitHubMcpTool(name) || name.startsWith('actions_')) {
       return isToolAllowedUnderLocalEditPolicy(qualifiedName, 'readonly');
     }
