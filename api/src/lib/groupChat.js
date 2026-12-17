@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
+const { isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
 
 const MAX_ROOM_PARTICIPANTS = 8;
 const MAX_ALL_FANOUT = MAX_ROOM_PARTICIPANTS;
@@ -99,13 +100,21 @@ function normalizeGitRepoSpec(raw) {
   let rawUrl = '';
   let rawRef = '';
   if (typeof raw === 'string') {
-    rawUrl = raw.trim();
+    rawUrl = raw;
   } else if (typeof raw === 'object' && !Array.isArray(raw)) {
-    rawUrl = String(raw.url || raw.repo || '').trim();
+    rawUrl = String(raw.url || raw.repo || '');
     rawRef = String(raw.ref || '').trim();
   }
+  const ado = parseAdoGitRepo(rawUrl);
+  if (ado) {
+    const ref = validateGitRef(rawRef);
+    return { repo: ado.repo, url: ado.url, ...(ref ? { ref } : {}) };
+  }
+  const hasControl = /[\x00-\x1f\x7f-\x9f]/.test(rawUrl);
+  rawUrl = rawUrl.trim();
   if (!rawUrl) return null;
-  if (/[\r\n\0\t\s"'`$|;&<>()]/.test(rawUrl) || rawUrl.startsWith('-')) {
+  if (hasControl || /[\s"'`$|;&<>()\\]/.test(rawUrl) || rawUrl.startsWith('-')
+    || /\/(?:\.|%2e){1,2}(?=\/|$)/i.test(rawUrl.split(/[?#]/, 1)[0])) {
     throw new Error('仓库地址包含非法字符或格式不受支持。');
   }
 
@@ -123,7 +132,7 @@ function normalizeGitRepoSpec(raw) {
   } else if (/^git@([^:/]+):([^/]+)\/(.+)$/.test(rawUrl)) {
     const m = /^git@([^:/]+):([^/]+)\/(.+)$/.exec(rawUrl);
     host = String(m[1] || '').toLowerCase();
-    if (!SAFE_REPO_HOST_RE.test(host)) {
+    if (!SAFE_REPO_HOST_RE.test(host) || isAdoGitHost(host)) {
       throw new Error(`非法的 Git 远端主机名：${host}`);
     }
     const rawName = String(m[3] || '').replace(/\/+$/, '').replace(/\.git$/i, '');
@@ -144,7 +153,7 @@ function normalizeGitRepoSpec(raw) {
       throw new Error(`仅允许 https:// 或 ssh:// 协议的 Git 仓库（不支持 ${parsed.protocol}）。`);
     }
     host = String(parsed.hostname || '').toLowerCase();
-    if (!SAFE_REPO_HOST_RE.test(host)) {
+    if (!SAFE_REPO_HOST_RE.test(host) || isAdoGitHost(host)) {
       throw new Error(`非法的 Git 远端主机名：${host}`);
     }
     const parts = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
@@ -243,14 +252,15 @@ function matchWorkspaceForRepo(workspaceTree, targetRepo, {
   preferredWorkspaceId = '',
   hiddenWorkspaceIds = [],
 } = {}) {
-  const repoKey = String(targetRepo || '').trim().toLowerCase();
+  const repoKeyFor = (value) => parseAdoGitRepo(value)?.repo || String(value || '').trim().toLowerCase();
+  const repoKey = repoKeyFor(targetRepo);
   if (!repoKey) return { status: 'none', matched: null, candidates: [] };
   const hiddenSet = new Set((Array.isArray(hiddenWorkspaceIds) ? hiddenWorkspaceIds : []).map(String));
   const tree = Array.isArray(workspaceTree) ? workspaceTree : [];
   const candidates = tree.filter((ws) => {
     if (!ws || !ws.workspaceId || !ws.path || hiddenSet.has(String(ws.workspaceId))) return false;
     if (ws.git && ws.git.repo) {
-      return String(ws.git.repo).toLowerCase() === repoKey;
+      return repoKeyFor(ws.git.repo) === repoKey;
     }
     // Compatibility fallback for older host adapters that have not yet reported ws.git
     return String(ws.workspaceId).trim().toLowerCase() === repoKey

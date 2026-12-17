@@ -15,7 +15,8 @@ import { buildDshPluginRelease } from '../../adapters/dsh-plugin/scripts/build-r
 import { buildCopilotWorkerRelease } from '../../adapters/copilot-worker/scripts/build-release.mjs';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-const { normalizeToolkits } = createRequire(import.meta.url)('../../api/src/lib/groupChat.js');
+const { normalizeGitRepoSpec, normalizeToolkits } = createRequire(import.meta.url)('../../api/src/lib/groupChat.js');
+const gitRepoInput = read('web/git-repo-input.js');
 
 test('deployment adds only exact origins to the intended directives', () => {
   const baseline = JSON.parse(read('web/staticwebapp.config.json'));
@@ -232,7 +233,7 @@ test('managed production preflight stamps the exact checkout, adapter versions a
   });
   await put('adapters/dsh-plugin/package.json', '{"version":"0.2.100"}');
   await put('adapters/copilot-worker/package.json', '{"version":"0.2.104"}');
-  await mkdir(join(dir, 'api'));
+  await put('api/src/lib/adoGit.cjs', read('api/src/lib/adoGit.cjs'));
   const run = () => spawnSync(process.execPath, [join(dir, 'scripts', 'configure-swa-deployment.mjs')], {
     cwd: dir, encoding: 'utf8',
     env: {
@@ -386,11 +387,11 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
 
 test('room toolkit drafts preserve unchanged refs and honor a new origin or transport', () => {
   const app = read('web/app.js');
-  const methods = app.slice(app.indexOf('  function normalizeClientGitRepoInput('),
+  const methods = app.slice(app.indexOf('  function getDraftRoomProjectRepo('),
     app.indexOf('  function updateRoomToolkitsCountBadge('));
   const saved = { id: 'kit', repo: 'git.example.test/org/kit', url: 'https://git.example.test/org/kit.git', ref: 'stable' };
-  const draft = (value, options = new Map()) => runInNewContext(`${methods}\ngetDraftRoomToolkits()`, {
-    URL, roomExistingToolkits: [saved], roomToolkitOptions: options,
+  const draft = (value, options = new Map()) => runInNewContext(`${gitRepoInput}\n${methods}\ngetDraftRoomToolkits()`, {
+    URL, window: {}, roomExistingToolkits: [saved], roomToolkitOptions: options,
     els: { roomToolkitCustomInput: { value } },
   });
   const result = draft(`${saved.url}, git@git.other.test:org/kit.git`);
@@ -403,9 +404,31 @@ test('room toolkit drafts preserve unchanged refs and honor a new origin or tran
   assert.equal(overridden[0].url, 'git@git.example.test:org/kit.git');
 });
 
+test('room repo drafts use the same Azure DevOps identity as the API', () => {
+  const parse = runInNewContext(`${gitRepoInput}\nwindow.HubGitRepoInput.normalize`, { URL, window: {} });
+  for (const address of [
+    'https://team@dev.azure.com/Team/O365%20Core/_git/Flight%20Review.git',
+    'https://Team.visualstudio.com/O365%20Core/_git/Flight%20Review',
+    'https://Team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight%20Review',
+    'git@ssh.dev.azure.com:v3/Team/O365%20Core/Flight%20Review',
+    'team@vs-ssh.visualstudio.com:v3/Team/O365%20Core/Flight%20Review',
+    'dev.azure.com/team/o365%20core/flight%20review',
+    'Acme/Flight',
+  ]) assert.equal(parse(address).repo, normalizeGitRepoSpec(address).repo);
+  for (const address of [
+    'https://dev.azure.com/team/O365%20Core/_git/Flight%3b',
+    'https://team.visualstudio.com/DefaultCollection/%2e%2e/O365%20Core/_git/Flight',
+    'https://dev.azure.com.evil.example/team/project/_git/repo',
+    'git@ssh.dev.azure.com:v3/team/project/--repo',
+  ]) {
+    assert.ok(parse(address).error, address);
+    assert.throws(() => normalizeGitRepoSpec(address));
+  }
+});
+
 test('creating and editing a room saves checked presets with an empty custom field', async () => {
   const app = read('web/app.js');
-  const drafts = app.slice(app.indexOf('  function normalizeClientGitRepoInput('),
+  const drafts = app.slice(app.indexOf('  function getDraftRoomProjectRepo('),
     app.indexOf('  function updateRoomToolkitsCountBadge('));
   const submitStart = app.indexOf('  if (els.roomSaveBtn) {');
   const submit = app.slice(submitStart, app.indexOf("  els.promptInput.addEventListener('keydown'", submitStart));
@@ -418,8 +441,8 @@ test('creating and editing a room saves checked presets with an empty custom fie
     const calls = [];
     let save;
     const customField = { value: '' };
-    runInNewContext(`${drafts}\n${submit}`, {
-      URL,
+    runInNewContext(`${gitRepoInput}\n${drafts}\n${submit}`, {
+      URL, window: {},
       roomExistingToolkits: [],
       roomToolkitOptions: new Map(kits.map((kit) => [{ checked: kit.id !== 'off' }, kit])),
       state: { editingRoomId, sessions: [] },

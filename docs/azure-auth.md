@@ -19,7 +19,12 @@ Owners can replace repository bindings with `PUT /api/azure/bindings`:
 {"bindings":{"owner/repo":{"profileId":"team","subscriptionId":"11111111-2222-3333-4444-555555555555","label":"Team"}}}
 ```
 
-Repository names are normalized to lowercase. Optional subscription and tenant IDs
+Projects and Azure bindings accept GitHub `owner/repo` and Azure DevOps Git
+addresses (modern/legacy HTTPS and v3 SSH). For example,
+`https://example-org.visualstudio.com/DefaultCollection/Release%20Core/_git/Review%20Portal`
+matches the same workspace and binding as
+`dev.azure.com/example-org/release%20core/review%20portal`. Keys are lowercased
+and spaces are encoded as `%20`. Optional subscription and tenant IDs
 must be UUIDs. Named profiles match `^[a-z0-9][a-z0-9_-]{0,31}$` and resolve to
 `~/.web-agent-hub/azure-profiles/<profileId>`. `default` resolves to `~/.azure`,
 ignoring inherited `AZURE_CONFIG_DIR`. Symlink/junction profile paths are rejected.
@@ -27,6 +32,14 @@ Owners manage profiles from Settings → Agent nodes → Azure CLI. Device Code 
 creates a named profile without touching native `~/.azure`; `default` is read-only
 for remote management. Login, subscription changes and logout of `default` are
 rejected by both the API and host. Existing Phase 1 task-routing behavior is unchanged.
+
+For Azure DevOps, host workspace readiness checks the effective HTTPS or SSH push
+remote with a non-interactive Git dry run. This checks access to the push endpoint
+without updating refs or proving branch-specific permissions or policies. Azure
+CLI profile bindings do not supply Git credentials: configure a non-interactive
+Git credential helper for HTTPS or a trusted host key and usable SSH key for SSH.
+Hub's automated PR creation and verification remain GitHub-only, so ADO workspaces
+report Git push readiness independently and never report automated PR readiness.
 
 ## Remote operations
 

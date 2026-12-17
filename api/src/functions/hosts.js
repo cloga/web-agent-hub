@@ -20,6 +20,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
+const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
 const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
@@ -169,7 +170,7 @@ function sanitizeWorkspaceTree(raw) {
     }
     let git = null;
     if (ws.git && typeof ws.git === 'object' && !Array.isArray(ws.git)) {
-      const repo = String(ws.git.repo || '').trim().toLowerCase().slice(0, 120);
+      const repo = parseAdoGitRepo(ws.git.repo)?.repo || String(ws.git.repo || '').trim().toLowerCase().slice(0, 120);
       const branch = String(ws.git.branch || '').trim().slice(0, 80);
       const commit = String(ws.git.commit || '').trim().slice(0, 16);
       const dirty = Boolean(ws.git.dirty);

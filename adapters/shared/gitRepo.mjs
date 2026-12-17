@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
+import adoGit from '../../api/src/lib/adoGit.cjs';
 
+const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = adoGit;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
 const SAFE_REF_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
@@ -104,13 +106,21 @@ export function normalizeGitRepoInput(raw) {
   let rawUrl = '';
   let rawRef = '';
   if (typeof raw === 'string') {
-    rawUrl = raw.trim();
+    rawUrl = raw;
   } else if (typeof raw === 'object') {
-    rawUrl = String(raw.url || raw.repo || '').trim();
+    rawUrl = String(raw.url || raw.repo || '');
     rawRef = String(raw.ref || '').trim();
   }
+  const ado = parseAdoGitRepo(rawUrl);
+  if (ado) {
+    const ref = validateGitRef(rawRef);
+    return { ...ado, ...(ref ? { ref } : {}) };
+  }
+  const hasControl = /[\x00-\x1f\x7f-\x9f]/.test(rawUrl);
+  rawUrl = rawUrl.trim();
   if (!rawUrl) return null;
-  if (/[\r\n\0\t\s"'`$|;&<>()]/.test(rawUrl) || rawUrl.startsWith('-')) {
+  if (hasControl || /[\s"'`$|;&<>()\\]/.test(rawUrl) || rawUrl.startsWith('-')
+    || /\/(?:\.|%2e){1,2}(?=\/|$)/i.test(rawUrl.split(/[?#]/, 1)[0])) {
     throw new Error('仓库地址包含非法字符或格式不受支持。');
   }
 
@@ -130,7 +140,7 @@ export function normalizeGitRepoInput(raw) {
     // 2. SCP-like SSH: git@github.com:owner/repo(.git)
     const m = /^git@([^:\/]+):([^/]+)\/(.+)$/.exec(rawUrl);
     host = String(m[1] || '').toLowerCase();
-    if (!SAFE_HOST_RE.test(host)) {
+    if (!SAFE_HOST_RE.test(host) || isAdoGitHost(host)) {
       throw new Error(`非法的 Git 远端主机名：${host}`);
     }
     const rawName = String(m[3] || '').replace(/\/+$/, '').replace(/\.git$/i, '');
@@ -152,7 +162,7 @@ export function normalizeGitRepoInput(raw) {
       throw new Error(`仅允许 https:// 或 ssh:// 协议的 Git 仓库（不支持 ${parsed.protocol}）。`);
     }
     host = String(parsed.hostname || '').toLowerCase();
-    if (!SAFE_HOST_RE.test(host)) {
+    if (!SAFE_HOST_RE.test(host) || isAdoGitHost(host)) {
       throw new Error(`非法的 Git 远端主机名：${host}`);
     }
     const parts = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
@@ -210,21 +220,18 @@ const KNOWN_DIRECT_GIT_HOSTS = new Set([
   'github.com',
   'gitlab.com',
   'bitbucket.org',
-  'dev.azure.com',
-  'ssh.dev.azure.com',
-  'vs-ssh.visualstudio.com',
 ]);
 
 function isLikelyProxyGitHost(host) {
   const h = String(host || '').trim().toLowerCase();
-  if (!h || KNOWN_DIRECT_GIT_HOSTS.has(h)) return false;
+  if (!h || KNOWN_DIRECT_GIT_HOSTS.has(h) || isAdoGitHost(h)) return false;
   return /(?:ghfast|ghproxy|gitclone|mirror|proxy|hub\.fastgit|kgithub)/i.test(h);
 }
 
 function extractRemoteHost(rawUrl) {
   const s = String(rawUrl || '').trim();
   if (!s) return '';
-  const scp = /^git@([^:/]+):/.exec(s);
+  const scp = /^[a-z0-9][a-z0-9._-]*@([^:/]+):/i.exec(s);
   if (scp) return String(scp[1] || '').trim().toLowerCase();
   try {
     const parsed = new URL(s);
@@ -397,7 +404,7 @@ export async function resolveGitSshClient({ env, readGit, platform = process.pla
 }
 
 async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
-  if (!branch) return []; // A failed branch probe cannot establish the effective push remote.
+  if (!branch) return null; // A failed branch probe cannot establish the effective push remote.
   try {
     const output = await runGitInspection(execFileSyncImpl, dirPath, [
       'config', '--null', '--get-regexp',
@@ -419,7 +426,7 @@ async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
       const remotes = (await runGitInspection(execFileSyncImpl, dirPath, ['remote'], timeoutMs)).split(/\r?\n/).filter(Boolean);
       name = remotes.length === 1 ? remotes[0] : 'origin';
     }
-    if (!name || /[\x00-\x1f\x7f]/.test(name)) return [];
+    if (!name || /[\x00-\x1f\x7f]/.test(name)) return null;
     const configured = (key) => {
       const urls = config.filter(([entry]) => entry === key).map(([, value]) => value);
       return urls.slice(urls.lastIndexOf('') + 1);
@@ -454,11 +461,37 @@ async function inspectPushUrls(execFileSyncImpl, dirPath, timeoutMs, branch) {
       const pushAliases = explicitPushUrls.length ? []
         : configuredUrls.map((url) => rewrite(url, 'pushinsteadof')).filter(Boolean);
       const candidates = pushAliases.length > 0 ? pushAliases : configuredUrls.map((url) => rewrite(url, 'insteadof') ?? url);
-      if (candidates.some((url) => /[\r\n]/.test(url)) || `${candidates.join('\n')}\n` !== urls) return [];
+      if (candidates.some((url) => /[\r\n]/.test(url)) || `${candidates.join('\n')}\n` !== urls) return null;
     }
-    return urls.replace(/\n$/, '').split('\n');
+    return { name, urls: urls.replace(/\n$/, '').split('\n') };
   } catch {
-    return [];
+    return null;
+  }
+}
+
+async function probeAdoPush({ readGit, remote, transport, env, platform }) {
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
+    !['GIT_ASKPASS', 'SSH_ASKPASS'].includes(key.toUpperCase())));
+  if (transport === 'ssh') {
+    const client = await resolveGitSshClient({ env: childEnv, readGit: (args) => readGit(args, childEnv), platform });
+    if (!client) return 'ado_ssh_target_unverified';
+    const command = `'${client.command.replaceAll("'", "'\\''")}'`;
+    Object.assign(childEnv, client.env, {
+      GIT_SSH_VARIANT: 'ssh',
+      GIT_SSH_COMMAND: `${command} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no`
+        + ' -o ClearAllForwardings=yes -o ControlPath=none -o PermitLocalCommand=no -o RemoteCommand=none',
+    });
+  }
+  try {
+    await readGit([
+      '-c', 'core.askPass=', '-c', 'credential.interactive=false', '-c', 'push.followTags=false',
+      'push', '--dry-run', '--no-verify', '--recurse-submodules=no', '--receive-pack=git-receive-pack',
+      '--', remote, 'HEAD:refs/heads/web-agent-hub-push-check',
+    ], { ...childEnv, GCM_INTERACTIVE: 'never', GIT_ALLOW_PROTOCOL: transport, SSH_ASKPASS_REQUIRE: 'never' });
+    return '';
+  } catch (error) {
+    return error?.killed || error?.signal || error?.code === 'ETIMEDOUT'
+      ? 'ado_push_probe_timeout' : 'ado_push_unverified';
   }
 }
 
@@ -583,14 +616,16 @@ export async function inspectGitWorkspace(dirPath, {
       return storeCache(null);
     }
 
-    const pushUrls = await inspectPushUrls(execFileSyncImpl, resolved, timeoutMs, fullBranch);
+    const pushRemote = await inspectPushUrls(execFileSyncImpl, resolved, timeoutMs, fullBranch);
+    const pushUrls = pushRemote?.urls || [];
+    const adoPush = isAdoGitHost(remoteHost) || pushUrls.some((url) => isAdoGitHost(extractRemoteHost(url)));
     const transports = pushUrls.map(classifyPushUrl);
     const protocols = new Set(transports);
     const pushTransport = protocols.size === 0 || protocols.has('unknown') ? 'unknown'
       : protocols.size > 1 ? 'mixed' : transports[0];
     const sshRemote = pushTransport === 'ssh';
     const githubHosts = ['github.com', 'ssh.github.com'];
-    const githubSsh = sshRemote && (githubHosts.includes(remoteHost)
+    const githubSsh = !adoPush && sshRemote && (githubHosts.includes(remoteHost)
       || pushUrls.some((url) => githubHosts.includes(extractRemoteHost(url))));
     let sshCommandConfigured = false;
     if (sshRemote) {
@@ -602,7 +637,7 @@ export async function inspectGitWorkspace(dirPath, {
     }
     let sshIdentityVerified = false;
     const webPush = pushTransport === 'https' || pushTransport === 'http';
-    const githubWebPush = webPush && (remoteHost === 'github.com'
+    const githubWebPush = !adoPush && webPush && (remoteHost === 'github.com'
       || pushUrls.some((url) => extractRemoteHost(url) === 'github.com'));
     const ghUser = githubWebPush
       ? await detectGhAuthUser(execFileSyncImpl, { timeoutMs: Math.min(timeoutMs, 1000) })
@@ -616,7 +651,7 @@ export async function inspectGitWorkspace(dirPath, {
     } else if (isLikelyProxyGitHost(remoteHost)) {
       pushHealth = 'blocked';
       pushHealthReason = `origin 使用代理镜像 (${remoteHost})，无法直连推送`;
-    } else if (proxyRewrite) {
+    } else if (proxyRewrite && !adoPush) {
       pushHealth = 'blocked';
       pushHealthReason = 'Git url.insteadOf 将 github.com 重写至代理';
     } else if (pushUrls.some((url) => isLikelyProxyGitHost(extractRemoteHost(url)))) {
@@ -627,6 +662,18 @@ export async function inspectGitWorkspace(dirPath, {
       pushHealthReason = '推送远端使用多种协议，无法确认所有目标均可推送';
     } else if (pushTransport === 'unknown' || pushTransport === 'other') {
       pushHealthReason = '无法确认推送远端可用性';
+    } else if (adoPush) {
+      // Only probe the effective destination when every URL points at the workspace repository.
+      pushHealthReason = !repo || !isAdoGitHost(remoteHost) || (!sshRemote && pushTransport !== 'https')
+        || !pushUrls.every((url) => parseAdoGitRepo(url)?.repo === repo)
+        ? 'ado_push_target_unverified'
+        : await probeAdoPush({
+          env, remote: pushRemote.name, transport: pushTransport,
+          platform: execFileSyncImpl === execFileSync ? process.platform : 'linux',
+          readGit: (args, probeEnv) => runGitInspection(execFileSyncImpl, resolved, args, timeoutMs, { env: probeEnv }),
+        });
+      pushHealth = pushHealthReason ? 'warning' : 'ok';
+      sshIdentityVerified = sshRemote && pushHealth === 'ok';
     } else if (githubWebPush && !ghUser) {
       pushHealth = 'warning';
       pushHealthReason = GH_HTTPS_AUTH_WARNING;
@@ -671,9 +718,10 @@ export async function inspectGitWorkspace(dirPath, {
       ...(ghUser ? { ghUser } : {}),
       ...(sshCommandConfigured ? { sshCommandConfigured: true } : {}),
       pushTransport,
-      ...(githubSsh ? { sshIdentityVerified } : {}),
+      ...(githubSsh || (adoPush && sshRemote) ? { sshIdentityVerified } : {}),
       pushHealth,
       canGitPush: pushHealth === 'ok',
+      ...(adoPush ? { canCreatePr: false } : {}),
       ...(pushHealthReason ? { pushHealthReason: pushHealthReason.slice(0, 160) } : {}),
     });
   })();
@@ -728,7 +776,7 @@ export function registerManagedWorkspace(managedRoot, entry) {
     workspaceId: String(entry.workspaceId).slice(0, 80),
     title: String(entry.title || entry.repo || path.basename(entry.path)).slice(0, 60),
     path: path.resolve(entry.path).slice(0, 260),
-    repo: String(entry.repo || '').toLowerCase().slice(0, 120),
+    repo: parseAdoGitRepo(entry.repo)?.repo || String(entry.repo || '').toLowerCase().slice(0, 120),
     registeredAt: new Date().toISOString(),
   });
   const regPath = managedRegistryPath(root);
@@ -862,15 +910,19 @@ export async function cloneManagedRepo({
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
 
-  const subParts = spec.host === 'github.com'
+  // A bounded digest fits Windows paths and IDs even for long, space-encoded names.
+  const adoDigest = isAdoGitHost(spec.host) && createHash('sha256').update(spec.repo).digest('hex');
+  const subParts = adoDigest ? [ADO_HOST, adoDigest] : spec.host === 'github.com'
     ? [spec.owner.toLowerCase(), spec.name.toLowerCase()]
     : [spec.host, spec.owner.toLowerCase(), spec.name.toLowerCase()];
   const targetDir = path.resolve(realRoot, ...subParts);
-  if (!isPathInsideRoot(realRoot, targetDir)) {
-    throw new Error('安全策略拦截：目标克隆路径越出托管根目录。');
+  for (let dir = targetDir; dir !== realRoot; dir = path.dirname(dir)) {
+    if (!isPathInsideRoot(realRoot, dir) || (fs.existsSync(dir) && !isPathInsideRoot(realRoot, fs.realpathSync(dir)))) {
+      throw new Error('安全策略拦截：目标克隆路径越出托管根目录。');
+    }
   }
 
-  const workspaceId = `managed:${spec.repo}`.slice(0, 80);
+  const workspaceId = adoDigest ? `managed:ado:${adoDigest}` : `managed:${spec.repo}`.slice(0, 80);
 
   if (fs.existsSync(targetDir)) {
     const existingGit = await inspectGitWorkspace(targetDir, { cacheTtlMs: 0, execFileSyncImpl });

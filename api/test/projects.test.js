@@ -17,6 +17,7 @@ Module._load = load;
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { applyProjectInput, buildProjectContextBlock, buildProjectOverview } = require('../src/lib/projects');
+const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/groupChat');
 const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
 const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
@@ -47,6 +48,65 @@ test('validates strict shape, normalized repos, lengths, and the shared credenti
       assert.throws(() => make({ [field]: `${part}example` }), { code: 'PROJECT_SENSITIVE_CONTENT' });
     }
   }
+});
+
+test('Azure DevOps remotes share a Project identity, workspace and work orders', async () => {
+  const { normalizeGitRepoInput } = await import('../../adapters/shared/gitRepo.mjs');
+  const key = 'dev.azure.com/example-org/o365%20core/flight%20review';
+  const modern = 'https://example-org@dev.azure.com/Example-Org/O365%20Core/_git/Flight%20Review.git';
+  const legacy = 'https://Example-Org.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight%20Review';
+  const ssh = 'git@ssh.dev.azure.com:v3/example-org/O365%20Core/Flight%20Review';
+  for (const address of [
+    key, modern, legacy, legacy.replace('DefaultCollection/', ''), ssh,
+    ssh.replace('git@ssh.dev.azure.com', 'example-org@vs-ssh.visualstudio.com'),
+    ssh.replace('git@ssh.dev.azure.com:', 'ssh://git@ssh.dev.azure.com/'),
+    key.replaceAll('%20', ' '),
+  ]) {
+    const api = normalizeGitRepoSpec(address);
+    assert.equal(api.repo, key, address);
+    const { repo, url } = normalizeGitRepoInput(address);
+    assert.deepEqual({ repo, url }, api);
+    assert.equal(normalizeGitRepoSpec(api.url).repo, key);
+    assert.equal(make({ primaryRepo: address }).primaryRepo, key);
+  }
+  assert.equal(normalizeGitRepoSpec(modern).url, 'https://dev.azure.com/Example-Org/O365%20Core/_git/Flight%20Review');
+  assert.throws(() => make({ primaryRepo: modern, additionalRepos: [legacy] }), { code: 'INVALID_PROJECT' });
+  for (const address of [
+    'https://dev.azure.com/org/proj/../other/_git/repo',
+    'https://org.visualstudio.com/DefaultCollection/%2e%2e/project/_git/repo',
+    'https://dev.azure.com/org/%252e%252e/_git/repo',
+    'https://dev.azure.com/org/project/_git/repo%2fother',
+    'https://dev.azure.com/org/project/_git/repo%5cother',
+    'https://dev.azure.com/org/project/_git/repo%0a',
+    'https://dev.azure.com/org/project/_git/repo%00',
+    'https://dev.azure.com/org/project/_git/repo%3b',
+    'https://dev.azure.com/org/project/_git/%2dflag',
+    'https://dev.azure.com/org/project/_git/repo?x=1',
+    'https://user:password@dev.azure.com/org/project/_git/repo',
+    'https://dev.azure.com/org/project',
+    'https://dev.azure.com.example/org/project/_git/repo',
+    'org@vs-ssh.visualstudio.com:v3/another/project/repo',
+    'git@ssh.dev.azure.com:v3/org/project/--repo',
+    `${modern}\n`,
+  ]) {
+    assert.throws(() => normalizeGitRepoSpec(address), undefined, address);
+    assert.throws(() => normalizeGitRepoInput(address), undefined, address);
+    assert.throws(() => make({ primaryRepo: address }), { code: 'INVALID_PROJECT' });
+  }
+  const project = make({ primaryRepo: modern });
+  const workspace = { workspaceId: 'legacy', path: '/repos/flight', git: {
+    repo: key, remoteHost: 'example-org.visualstudio.com', pushHealth: 'ok', canGitPush: true, canCreatePr: false,
+  } };
+  const tree = [workspace, { ...workspace, workspaceId: 'other', git: { ...workspace.git, repo: key.replace('o365%20core', 'other') } }];
+  assert.equal(matchWorkspaceForRepo(tree, ssh).matched, workspace);
+  assert.equal(matchWorkspaceForRepo(tree, legacy, { hiddenWorkspaceIds: ['legacy'] }).status, 'needs_init');
+  const overview = buildProjectOverview({
+    project, nowMs, sessions: [], memories: [], hosts: [{ hostId: 'ado', lastSeenAt: now, workspaceTree: tree }],
+    workOrders: [{ workOrderId: 'flight', roomId: 'room', status: 'running', updatedAt: now, configSnapshot: { projectRepo: { repo: legacy } } }],
+  });
+  assert.deepEqual(overview.matchingHosts.map(({ hostId, pushHealth, canCreatePr }) => ({ hostId, pushHealth, canCreatePr })),
+    [{ hostId: 'ado', pushHealth: 'ok', canCreatePr: false }]);
+  assert.equal(overview.counts.active, 1);
 });
 
 test('projects exact repo context and bounded, deterministic counts and summaries', () => {

@@ -4,6 +4,7 @@ const PACKAGE = 'adapters/copilot-worker/package.json';
 const ENTRY = 'adapters/copilot-worker/src/index.mjs';
 const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
 const INCLUDE_FILES = [
+  'api/src/lib/adoGit.cjs',
   'adapters/copilot-worker/package.json',
   'adapters/copilot-worker/src/index.mjs',
   'adapters/copilot-worker/src/copilotDeviceAuth.mjs',

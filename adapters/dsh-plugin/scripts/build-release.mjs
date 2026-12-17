@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const DEFAULT_OUT_DIR = path.join(REPO_ROOT, 'web', 'releases', 'dsh-plugin');
 const DEFAULT_MIN_SHELL_VERSION = '0.2.24';
+export const ADO_GIT_SOURCE = 'api/src/lib/adoGit.cjs';
 
 function getGitCommit(repoRoot) {
   try {
@@ -50,6 +51,7 @@ function collectDshReleaseFiles(repoRoot) {
     'adapters/dsh-plugin/package.json',
     'adapters/dsh-plugin/cordis.patch.yml',
     'adapters/dsh-plugin/scripts/build.mjs',
+    ADO_GIT_SOURCE,
     ...mjsFiles,
     ...sharedFiles,
   ];

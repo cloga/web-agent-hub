@@ -2905,6 +2905,49 @@ test('collectWorkspaceTree: inspects workspace git metadata concurrently', async
   assert.equal(tree[2].git.repo, 'example-owner/repo-3');
 });
 
+test('ADO managed workspaces reuse the same safe checkout across URL aliases, not across projects', async (t) => {
+  const { cloneManagedRepo, loadManagedWorkspaces } = await import('../../shared/gitRepo.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-ado-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const managedRoot = path.join(root, 'repos');
+  const legacy = 'https://team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight';
+  const urls = new Map();
+  const options = {
+    managedRoot,
+    execFileImpl(_binary, [action, separator, url, target], _options, callback) {
+      assert.deepEqual([action, separator], ['clone', '--']);
+      fs.mkdirSync(target);
+      urls.set(target, url);
+      callback(null, '', '');
+    },
+    execFileSyncImpl(_binary, args) {
+      if (args.includes('--is-inside-work-tree')) return 'true';
+      if (args.includes('symbolic-ref')) return 'refs/heads/main';
+      if (args.includes('get-url')) return `${urls.get(args[1])}\n`;
+      return '';
+    },
+  };
+  const first = await cloneManagedRepo({ ...options, url: legacy });
+  const alias = await cloneManagedRepo({ ...options, url: 'git@ssh.dev.azure.com:v3/team/O365%20Core/Flight' });
+  const other = await cloneManagedRepo({ ...options, repo: 'dev.azure.com/team/other/flight' });
+  assert.equal(first.workspace.git.repo, 'dev.azure.com/team/o365%20core/flight');
+  assert.equal(first.workspace.git.canGitPush, true);
+  assert.equal(first.workspace.git.canCreatePr, false);
+  assert.equal(alias.alreadyExisted, true);
+  assert.equal(alias.workspace.path, first.workspace.path);
+  assert.notEqual(other.workspace.path, first.workspace.path);
+  assert.equal(path.dirname(first.workspace.path), path.join(managedRoot, 'dev.azure.com'));
+  assert.deepEqual(loadManagedWorkspaces(managedRoot).map((ws) => ws.repo),
+    ['dev.azure.com/team/o365%20core/flight', 'dev.azure.com/team/other/flight']);
+  const escapedRoot = path.join(root, 'escaped');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(escapedRoot);
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(escapedRoot, 'dev.azure.com'), 'junction');
+  await assert.rejects(cloneManagedRepo({ ...options, managedRoot: escapedRoot, url: legacy }), /托管根目录/);
+  assert.equal(urls.size, 2);
+});
+
 test('gitRepo & bridge: validates repo URLs, inspects local git metadata without mutating, enforces confirm on repo.init and fail-closed requireWorkspacePath', async () => {
   const { execFileSync } = await import('node:child_process');
   const {

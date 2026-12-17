@@ -310,7 +310,9 @@ export const transportMethods = {
               }
             }
             const reasons = (git.pushHealthReason || '').split('; ').filter((reason) => reason && reason !== 'ssh_push_only_no_gh_pr');
-            if (git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
+            if (['github.com', 'ssh.github.com'].includes(git.remoteHost) && git.canGitPush && !git.canCreatePr) {
+              reasons.push('ssh_push_only_no_gh_pr');
+            }
             if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
             else delete git.pushHealthReason;
           }
