@@ -35,7 +35,7 @@ import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from '
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
-import { DEFERRED_DRAINING_STEER_GRACE_MS, transportMethods } from './bridge/transport.mjs';
+import { DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
@@ -3622,10 +3622,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(nativeContextEligible && result?.nativeContext === true ? {
-          nativeContext: true,
-          ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
-        } : {}),
+        ...nativeContextReceiptFields(nativeContextEligible, result),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,

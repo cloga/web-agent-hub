@@ -7,6 +7,14 @@ import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
+export function nativeContextReceiptFields(eligible, result) {
+  if (!eligible || result?.nativeContext !== true) return {};
+  return {
+    nativeContext: true,
+    ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
+  };
+}
+
 function messageRetryAfterMs(headers) {
   const value = headers?.get?.('Retry-After')?.trim();
   if (!value) return 0;
