@@ -23,7 +23,7 @@ const { getStore } = require('../lib/store');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
 const {
-  isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, normalizeRepo: normalizeProjectRepo, validateProjectId,
+  isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase, normalizeRepo: normalizeProjectRepo, validateProjectId,
 } = require('../lib/projects');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
@@ -499,8 +499,8 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
   ]);
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
   const owners = sessions.filter((session) => (!project || session.memberId === member.memberId)
-    && (isVisibleWorkOrderOwner(member, session, nodeMap)
-      || (project && !session.hidden && matchesCoordinator(project, session))))
+    && (project && isProjectCoordinator(session) ? !session.hidden && matchesProjectPhase(project, session)
+      : isVisibleWorkOrderOwner(member, session, nodeMap)))
     .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
   const scope = [
     [...(member.allowedHosts || [])].sort(),
@@ -528,8 +528,8 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     if (!lists) continue;
     const sources = owners.map((ownerSession, i) => ({ ownerSession, list: lists[i] }));
     const accessible = await loadInboxRecords(store, member, nodeMap, { sources });
-    const records = projectInboxRecords(accessible, nowMs).filter(({ order }) => !project
-      || ((!order.createdBy?.memberId || order.createdBy.memberId === member.memberId) && isProjectWorkOrder(project, order)));
+    const records = projectInboxRecords(accessible, nowMs).filter(({ order, ownerSession }) => !project
+      || ((!order.createdBy?.memberId || order.createdBy.memberId === member.memberId) && isProjectWorkOrder(project, order, ownerSession)));
     const orders = [];
     let expiresAt = null;
     for (const { ownerSession, order, projection } of records) {

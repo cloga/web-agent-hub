@@ -34,6 +34,25 @@ async function stores(count = 251) {
   return { memory, azure, rows, metrics, azureSession };
 }
 
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: phase notices keep reset metadata in point and paginated reads`, async () => {
+    const store = (await stores(0))[kind];
+    const append = (messageId, meta = {}) => store.appendMessage('page',
+      { messageId, role: 'system', content: 'Phase notice', ...meta }, { insertOnly: true });
+    const projectReset = { previousSessionId: 's_project_previous' };
+    const chiefReset = { previousSessionId: 's_chief_previous', carriedQueueCount: 2, cancelledTurnCount: 0 };
+    await append('legacy');
+    await append('project', { resetMeta: projectReset });
+    await append('chief', { resetMeta: chiefReset });
+    const [legacy, project, chief] = (await store.listMessagePage('page')).messages;
+    assert.equal(Object.hasOwn(legacy, 'resetMeta'), false);
+    assert.deepEqual(project.resetMeta, projectReset);
+    assert.deepEqual(chief.resetMeta, chiefReset);
+    assert.deepEqual((await store.getMessage('page', 'project')).resetMeta, projectReset);
+    assert.deepEqual((await append('chief')).resetMeta, chiefReset, 'idempotent appends return the stored metadata');
+  });
+}
+
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {
   const fixture = await stores();
   for (const store of [fixture.memory, fixture.azure]) {

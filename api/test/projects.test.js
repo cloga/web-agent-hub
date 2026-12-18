@@ -12,8 +12,8 @@ Module._load = function (name) {
 const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
 require('../src/functions/superMasterProjects');
 const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
-const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
-require('../src/functions/sessionQueue');
+const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
+const { handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
 Module._load = load;
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
@@ -24,6 +24,7 @@ const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/grou
 const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
 const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+const { indexedTable } = require('./helpers/indexed-table');
 
 const nowMs = Date.parse('2026-12-17T00:00:00Z');
 const now = new Date(nowMs).toISOString();
@@ -263,8 +264,9 @@ function azureFixture() {
     async upsertEntity(row) { apply([['upsert', row]]); },
     async deleteEntity(partitionKey, rowKey) { apply([['delete', { partitionKey, rowKey }]]); },
   };
+  const { table: messagesTable } = indexedTable();
   const open = () => Object.assign(Object.create(AzureStorageStore.prototype), {
-    sessionsTable, messagesTable: { async *listEntities() {} }, _ensureInit: async () => {},
+    sessionsTable, messagesTable, _ensureInit: async () => {},
   });
   return [open(), open()];
 }
@@ -767,6 +769,315 @@ test('Project Lead turns on Copilot CLI and DSH use saved model and reasoning un
   }
 });
 
+test('Project Lead steers durably with adaptive routing and only enabled Owner capability packs', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  await store.saveSuperMasterPolicy('owner', {
+    localEditPolicy: 'orchestrate_only',
+    capabilityPacks: [{ repo: 'cloga/agent-practices', enabled: true }, { repo: 'example/disabled', enabled: false }],
+  });
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `adaptive-${hostId}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const patch = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: {
+        model: { expectedRevision: 0, value: { mode: 'pinned', id: 'Provider/project-model' } },
+        reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } },
+      } }),
+      params: { sessionId },
+    });
+    assert.equal(patch.status, 200);
+    const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+    const base = await submit({ prompt: 'Review project status', executionMode: 'autopilot' });
+    assert.equal(base.status, 202);
+    const baseCommand = (await store.getPendingTurn(hostId, base.jsonBody.turnId)).envelope;
+    assert.equal(baseCommand.payload.restartReplayEligible, true);
+    assert.equal(baseCommand.payload.model, 'Provider/project-model');
+    const send = () => handleSubmitTurn({
+      ...req('POST', 'owner', { prompt: 'Review project status', deliveryMode: 'steer', clientItemId: 'steer-retry' }),
+      params: { sessionId },
+    });
+    const first = await send();
+    assert.equal(first.status, 202);
+    const second = await send();
+    assert.equal(second.status, 202);
+    assert.equal(second.jsonBody.turnId, first.jsonBody.turnId);
+    const command = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === first.jsonBody.turnId).envelope;
+    assert.equal(command.payload.deliveryMode, 'steer');
+    assert.equal(command.payload.model, 'Provider/project-model');
+    assert.match(command.payload.reasoningEffortSource, /^adaptive:/);
+    assert.deepEqual(command.payload.capabilityPacks.map((pack) => pack.repo), ['cloga/agent-practices']);
+    assert.equal(command.payload.sessionRole, PROJECT_COORDINATOR_ROLE);
+    assert.equal(command.payload.localEditPolicy, undefined);
+    assert.equal(baseCommand.payload.executionMode, 'autopilot');
+    assert.equal(command.payload.isSuperMaster, undefined);
+    const unreported = await submit({ prompt: 'Check the release notes', deliveryMode: 'steer', clientItemId: 'steer-unreported' });
+    assert.equal(unreported.status, 202);
+    const unreportedId = unreported.jsonBody.turnId;
+    await store.ackPendingTurn(hostId, unreportedId);
+    const result = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'Reviewed', turnId: base.jsonBody.turnId, steeredTurnIds: [first.jsonBody.turnId],
+    }) }, { authenticatedHost: { hostId }, store });
+    assert.equal(result.status, 201);
+    assert.equal(result.jsonBody.message.reasoningMeta.selectedMode, 'adaptive');
+    assert.deepEqual(result.jsonBody.message.steeredTurnIds, [first.jsonBody.turnId]);
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    const heartbeat = { activeSessionIds: [], activeTurnIds: [], orphanIdleConfirmMs: 100 };
+    const now = Date.now();
+    await recoverHostQueues(store, hostId, { ...heartbeat, now });
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 100 });
+    const settled = await store.getSession(sessionId);
+    assert.deepEqual(settled.superMasterActiveTurns, {});
+    assert.deepEqual(settled.queueActiveTurns, {});
+  }
+});
+
+test('Project Lead queues and replays a proven tool-free worker restart once on each adapter', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const store = await fixture(t, ownerMembers);
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `restart-${hostId}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const prompt = 'Check the release checklist';
+    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    assert.equal(response.status, 202);
+    const turnId = response.jsonBody.turnId;
+    const interrupt = (id, hadToolExecution) => handleAppendMessage({
+      params: { sessionId }, json: async () => ({
+        messageId: `m_interrupted_${id}`, role: 'assistant', status: 'interrupted', turnId: id,
+        content: 'Preserved partial reply',
+        interruption: { reason: 'worker_restart', interruptedTurnId: id, recoverable: true, hadToolExecution },
+      }),
+    }, { authenticatedHost: { hostId }, store });
+    assert.equal((await interrupt(turnId, false)).status, 201);
+    assert.equal((await interrupt(turnId, false)).status, 201);
+    const [retry, ...duplicates] = (await store.getSession(sessionId)).queuedTurns;
+    assert.equal(retry?.retryOfTurnId, turnId);
+    assert.equal(retry.autoRetryCount, 1);
+    assert.deepEqual(duplicates, []);
+    assert.equal((await store.getMessage(sessionId, `m_interrupted_${turnId}`)).recoveryMeta.reason, 'worker_restart_auto_retry');
+
+    await recoverHostQueues(store, hostId);
+    assert.deepEqual(await store.listPendingTurns(hostId), []);
+    t.mock.timers.tick(Date.parse(retry.notBeforeAt) - Date.now());
+    await recoverHostQueues(store, hostId);
+    const [replay] = await store.listPendingTurns(hostId);
+    assert.equal(replay.turnId, `t_${retry.id}`);
+    assert.match(replay.envelope.payload.prompt, new RegExp(prompt));
+    assert.equal((await interrupt(replay.turnId, false)).status, 201);
+    assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0, 'restart replay cannot replay itself');
+    const withTools = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    assert.equal((await interrupt(withTools.jsonBody.turnId, true)).status, 201);
+    assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0, 'possible side effects must never be replayed');
+  }
+});
+
+test('Project Lead sibling failure cannot clear or replace another turn’s queue pause', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'copilot';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+  const first = await submit({ prompt: 'First task' });
+  const sibling = await submit({ prompt: 'Other task' });
+  assert.equal(first.status, 202);
+  assert.equal(sibling.status, 202);
+  assert.equal((await submit({ prompt: 'Wait in queue', clientItemId: 'wait', deliveryMode: 'queue' })).status, 202);
+  const fail = (response, failurePhase, zeroSideEffect) => handleAppendMessage({
+    params: { sessionId }, json: async () => ({
+      role: 'system', status: 'failed', turnId: response.jsonBody.turnId, content: 'Interrupted', failurePhase, zeroSideEffect,
+    }),
+  }, { authenticatedHost: { hostId }, store });
+  assert.equal((await fail(first, 'mid_turn', false)).status, 201);
+  const paused = await store.getSession(sessionId);
+  assert.equal(paused.queuePaused.interruptedTurnId, first.jsonBody.turnId);
+  assert.equal((await fail(sibling, 'pre_start', true)).status, 201);
+  const after = await store.getSession(sessionId);
+  assert.deepEqual(after.queuePaused, paused.queuePaused);
+  assert.deepEqual(after.queuedTurns, paused.queuedTurns);
+});
+
+for (const action of ['live lease', 'clear queue', 'host failover']) {
+  test(`Project Lead accepted input survives expired preparation: ${action}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = await fixture(t, ownerMembers);
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
+    const put = store.putQueueOutbox.bind(store);
+    let original, winner, during, cleared;
+    t.mock.method(store, 'putQueueOutbox', async (id, outboxId, fields) => {
+      const packet = await put(id, outboxId, fields);
+      if (!fields.envelopes?.length) return packet;
+      if (original) {
+        winner = packet;
+        return packet;
+      }
+      original = packet;
+      const { queueDispatch: claim } = await store.getSession(sessionId);
+      t.mock.timers.tick(Date.parse(claim.leaseExpiresAt) - Date.now() + 1);
+      await store.upsertHost({ ...await store.getHost('copilot') });
+      if (action === 'host failover') {
+        await store.upsertHost({ ...await store.getHost('dsh'), status: 'offline' });
+        await recoverHostQueues(store, 'dsh');
+      } else {
+        await store.upsertHost({ ...await store.getHost('dsh') });
+        await store.updateSession(sessionId, { superMasterLease: { token: 'another-owner', expiresAt: Date.now() + 60000 } });
+        if (action === 'clear queue') {
+          await store.updateSession(sessionId, { queuedTurns: [{ id: 'q_wait', prompt: 'Wait', createdBy: 'owner' }] });
+          cleared = await handleSessionQueue({ ...req('DELETE', 'owner', {}), params: { sessionId } });
+        } else {
+          await recoverHostQueues(store, 'dsh');
+        }
+        during = { claim, current: await store.getSession(sessionId), pending: await store.listPendingTurns('dsh') };
+      }
+      return packet;
+    });
+    const prompt = 'Take over this accepted input exactly once';
+    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    if (during) {
+      if (cleared) {
+        assert.equal(cleared.status, 200);
+        assert.deepEqual(during.current.queuedTurns, []);
+      }
+      assert.deepEqual(during.current.queueDispatch, during.claim);
+      assert.deepEqual(during.pending, []);
+      await store.updateSession(sessionId, { superMasterLease: null });
+      await recoverHostQueues(store, 'dsh');
+    }
+    assert.equal(response.status, 202);
+    const hostId = action === 'host failover' ? 'copilot' : 'dsh';
+    await recoverHostQueues(store, hostId);
+    assert.ok(winner, 'heartbeat prepares a fresh packet rather than reusing the expired owner’s packet');
+    assert.notEqual(winner.outboxId, original.outboxId);
+    const [pending, ...duplicates] = await store.listPendingTurns(hostId);
+    assert.equal(pending.turnId, response.jsonBody.turnId);
+    assert.equal(pending.envelope.payload.sourceMessageId, response.jsonBody.message.messageId);
+    assert.equal(pending.envelope.payload.runnerEpoch, action === 'host failover' ? 2 : 1);
+    assert.deepEqual(duplicates, []);
+    assert.deepEqual(await store.listPendingTurns(hostId === 'dsh' ? 'copilot' : 'dsh'), []);
+    const session = await store.getSession(sessionId);
+    assert.equal(session.hostId, hostId);
+    assert.equal(session.queueDispatch, null);
+    assert.deepEqual((await store.listMessages(sessionId, 20)).filter((m) => m.role === 'user').map((m) => m.content), [prompt]);
+  });
+}
+
+test('Project Lead immediate and Steer receipts report actual realtime delivery, not outbox preparation', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const envelope = JSON.parse(init.body);
+    if (envelope.type === 'turn.start') sent.push(envelope);
+    const ok = envelope.type !== 'turn.start' || envelope.payload.deliveryMode !== 'steer';
+    return { ok, status: ok ? 200 : 503, text: async () => '' };
+  });
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'copilot';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+  const first = await submit({ prompt: 'Start Project Lead' });
+  const steer = await submit({ prompt: 'Continue', deliveryMode: 'steer', clientItemId: 'steer-fallback' });
+  assert.equal(first.status, 202);
+  assert.equal(steer.status, 202);
+  assert.equal(first.jsonBody.realtimeDispatched, true);
+  assert.equal(steer.jsonBody.realtimeDispatched, false);
+  assert.deepEqual(sent.map((env) => env.turnId), [first.jsonBody.turnId, steer.jsonBody.turnId]);
+  assert.ok(await store.getPendingTurn(hostId, steer.jsonBody.turnId), 'failed realtime still has durable polling delivery');
+});
+
+test('Project Lead retires both turn registrations when an undelivered packet is abandoned', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'dsh';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const get = store.getQueueOutbox.bind(store);
+  t.mock.method(store, 'getQueueOutbox', (id, outboxId) => outboxId.startsWith('ob_') ? null : get(id, outboxId));
+  const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Accept without realtime' }), params: { sessionId } });
+  assert.equal(response.status, 202);
+  const { turnId } = response.jsonBody;
+  const retained = await store.getSession(sessionId);
+  assert.ok(retained.queueActiveTurns[turnId]);
+  assert.ok(retained.superMasterActiveTurns[turnId]);
+  await flushSessionOutbox(store, sessionId);
+  const abandoned = await store.getSession(sessionId);
+  assert.match(abandoned.queueError, /abandoned after 2 attempts/);
+  assert.deepEqual(abandoned.queueOutbox, []);
+  assert.deepEqual(abandoned.queueActiveTurns, {});
+  assert.deepEqual(abandoned.superMasterActiveTurns, {});
+  assert.deepEqual(await store.listPendingTurns(hostId), []);
+});
+
+test('Project Lead replays a zero-effect native rejection once without duplicating user input', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, project.projectId))).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep launch checklist' });
+  const response = await handleSubmitTurn({
+    ...req('POST', 'owner', { prompt: 'Check launch status', reasoningEffort: 'high' }), params: { sessionId },
+  });
+  const first = response.jsonBody.turnId;
+  const reject = (turnId) => handleAppendMessage({ params: { sessionId }, json: async () => ({
+    turnId, role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+  }) }, { authenticatedHost: { hostId: 'copilot' }, store });
+  const receipt = await reject(first);
+  assert.equal(receipt.jsonBody.nativeContextReplayed, true, JSON.stringify(receipt.jsonBody));
+  assert.equal((await reject(first)).jsonBody.nativeContextReplayed, true);
+  assert.equal(await store.getPendingTurn('copilot', first), null);
+  const [replay] = await store.listPendingTurns('copilot');
+  assert.notEqual(replay.turnId, first);
+  assert.equal(replay.envelope.payload.runnerEpoch, 2);
+  assert.equal(replay.envelope.payload.reasoningEffort, 'high');
+  assert.match(replay.envelope.payload.prompt, /Keep launch checklist/);
+  assert.equal((await reject(replay.turnId)).jsonBody.nativeContextReplayed, undefined);
+  assert.equal((await store.listMessages(sessionId, 20)).filter((m) => m.content === 'Check launch status').length, 1);
+});
+
+test('Project Lead switches matching hosts, fails over, then hands off to a private phase', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+  const open = (body = {}) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const { sessionId } = (await open()).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep the platform milestone' });
+  const prefer = await handleProject(req('PATCH', 'owner', { defaultHostId: 'copilot' }, projectId));
+  assert.equal(prefer.status, 200);
+  assert.equal(prefer.jsonBody.session.sessionId, sessionId);
+  assert.equal(prefer.jsonBody.session.hostId, 'copilot');
+  const switched = await open({ hostId: 'dsh' });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.jsonBody.sessionId, sessionId);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  assert.equal((await store.getProject('owner', projectId)).defaultHostId, 'copilot');
+  assert.equal((await open({ hostId: 'copilot' })).status, 200);
+  await store.upsertHost({ ...await store.getHost('copilot'), status: 'offline' });
+  assert.equal((await open()).status, 200);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  const next = await open({ action: 'rollover', fromSessionId: sessionId });
+  assert.equal(next.status, 201);
+  assert.equal(next.jsonBody.session.previousSessionId, sessionId);
+  assert.equal(next.jsonBody.previousSession.archivedAt?.length > 0, true);
+  assert.match(next.jsonBody.session.compactCheckpoint.goalsAndPreferences, /platform milestone/);
+  const foreign = (await handleProjects(req('POST', 'owner', { ...input, slug: 'other' }))).jsonBody.project;
+  const other = await handleProjectCoordinator(req('POST', 'owner', { action: 'rollover', fromSessionId: sessionId }, foreign.projectId));
+  assert.equal(other.status, 409);
+  const foreignLead = (await handleProjectCoordinator(req('POST', 'owner', {}, foreign.projectId))).jsonBody.sessionId;
+  for (const [source, workOrderId] of [[sessionId, 'archived-order'], [foreignLead, 'same-repo-other-project']]) {
+    await store.createWorkOrder(source, { workOrderId, title: workOrderId, projectRepo: 'acme/platform', status: 'running' });
+  }
+  const ledger = await handleSuperMasterWorkOrders({
+    ...req('GET', 'owner'), url: `http://localhost/api/super-master/work-orders?projectId=${projectId}`,
+  });
+  assert.equal(ledger.status, 200);
+  assert.deepEqual(ledger.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
+  assert.notEqual(next.jsonBody.session.sessionId, sessionId);
+  const send = (target) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'New phase prompt' }), params: { sessionId: target } });
+  assert.equal((await send(sessionId)).status, 409);
+  const result = await send(next.jsonBody.sessionId);
+  assert.equal(result.status, 202);
+  const command = (await store.getPendingTurn('dsh', result.jsonBody.turnId)).envelope;
+  assert.match(command.payload.prompt, /platform milestone/);
+});
+
 test('opening a project replaces an archived coordinator without removing its history', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
   const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
@@ -779,6 +1090,32 @@ test('opening a project replaces an archived coordinator without removing its hi
   assert.equal((await open()).jsonBody.sessionId, next.jsonBody.sessionId);
   assert.equal((await store.getSession(first)).archivedAt, now);
 });
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: reloading the Project Lead successor through the messages API restores its phase link`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, project.projectId));
+    const { sessionId: previousSessionId } = (await open({ hostId: 'dsh' })).jsonBody;
+    await store.appendMessage(previousSessionId, { role: 'user', content: 'Previous Project Lead phase transcript' });
+    const rolledOver = await open({ action: 'rollover', fromSessionId: previousSessionId });
+    assert.equal(rolledOver.status, 201, JSON.stringify(rolledOver.jsonBody));
+    const { sessionId } = rolledOver.jsonBody;
+    const reload = (id) => handleListMessages({
+      ...req('GET', 'owner'), params: { sessionId: id }, url: `http://localhost/api/sessions/${id}/messages?limit=60`,
+    });
+    const successor = await reload(sessionId);
+    assert.equal(successor.status, 200);
+    const phaseNotice = successor.jsonBody.messages.find((message) => message.messageId === `m_phase_${sessionId}`);
+    assert.equal(phaseNotice?.role, 'system');
+    assert.deepEqual(phaseNotice.resetMeta, { previousSessionId });
+    const previous = await reload(phaseNotice.resetMeta.previousSessionId);
+    assert.equal(previous.status, 200);
+    assert.equal(previous.jsonBody.session.projectId, project.projectId);
+    assert.ok(previous.jsonBody.session.archivedAt);
+    assert.equal(previous.jsonBody.messages[0].content, 'Previous Project Lead phase transcript');
+  });
+}
 
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);

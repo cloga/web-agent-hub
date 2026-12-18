@@ -35,7 +35,7 @@ import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from '
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
-import { DEFERRED_DRAINING_STEER_GRACE_MS, transportMethods } from './bridge/transport.mjs';
+import { DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
@@ -181,7 +181,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.118',
+    version = '0.2.119',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -3013,6 +3013,8 @@ export class WebAgentHubBridge {
     const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
     const baseExecMode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawExecMode) ? rawExecMode : 'hitl';
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
+    const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
+      && env[TRUSTED_INTERACTIVE_START] === true;
     const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
@@ -3262,7 +3264,7 @@ export class WebAgentHubBridge {
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
       let capabilityPacksTurnPrefix = '';
-      if (isSuperMasterTurn && Array.isArray(payload.capabilityPacks) && payload.capabilityPacks.length > 0) {
+      if ((isSuperMasterTurn || isProjectLeadTurn) && Array.isArray(payload.capabilityPacks) && payload.capabilityPacks.length > 0) {
         try {
           const syncResults = await syncCapabilityPacks({
             workspaceDir,
@@ -3337,7 +3339,7 @@ export class WebAgentHubBridge {
       const azureConfigDir = payload.azureContext
         ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
-      const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const waitPersistOptions = {
         maxAttempts: 2, baseDelayMs: 200, maxRetryDelayMs: 200, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
       };
@@ -3620,10 +3622,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(nativeContextEligible && result?.nativeContext === true ? {
-          nativeContext: true,
-          ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
-        } : {}),
+        ...nativeContextReceiptFields(nativeContextEligible, result),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,

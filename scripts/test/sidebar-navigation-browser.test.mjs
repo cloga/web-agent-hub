@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
+import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { test } from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
@@ -306,7 +307,32 @@ async function checkSidebarLanguage(page, language) {
 
 for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
   test(`real browser: Project Lead workspace and scoped tools at ${width}px`, { timeout: 60000 }, async (t) => {
-    const site = await serveLocalSite(); t.after(() => site.close());
+    const require = createRequire(import.meta.url);
+    const load = Module._load;
+    const registration = t.mock.method(Module, '_load', function (name, ...args) {
+      return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
+    });
+    const { handleProjectCoordinator } = require('../../api/src/functions/projects.js');
+    const { handleListMessages } = require('../../api/src/functions/sessions.js');
+    const { signSessionToken } = require('../../api/src/lib/auth.js');
+    const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
+    registration.mock.restore();
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    t.after(() => resetStoreForTest(null));
+    for (const [name, value] of Object.entries({
+      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'probe', role: 'owner', githubLogin: 'fixture-owner' }]),
+      HUB_OWNER_GITHUB_LOGIN: 'fixture-owner',
+      HUB_SESSION_SECRET: 'project-lead-browser-fixture-secret',
+      WEB_PUBSUB_CONNECTION_STRING: undefined,
+    })) {
+      const previous = process.env[name];
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    }
+    const headers = { cookie: `hub_session=${signSessionToken('probe')}` };
+    const transcript = 'Previous Project Lead phase transcript';
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: touch, isMobile: touch,
       locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block' });
@@ -320,15 +346,19 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       }
     });
     page.on('pageerror', (error) => errors.push(error.message));
-    page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}`));
+    page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}: ${request.failure()?.errorText}`));
     page.on('response', (response) => {
       if (response.status() === 503 && hostError(response.url())) expectedErrors.push(503);
       else if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`);
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
       projectId: 'proj_platform', defaultHostId: 'retired-host' };
-    let session, created, failHostRefresh = false;
-    let bindings = 0, scopedReads = 0, decisions = 0;
+    let session, archivedPhase, created, backedPhase = false, failHostRefresh = false, role = 'member';
+    let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
+    const phaseRequests = [];
+    const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe' };
+    const otherLead = { sessionId: 'other-lead', title: 'Other Lead', sessionRole: 'project_coordinator',
+      projectId: 'proj_other', memberId: 'probe' };
     const items = [];
     const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
     const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
@@ -349,10 +379,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       await mkdir(process.env.PROJECT_SCREENSHOT_DIR, { recursive: true });
       await page.screenshot({ path: path.join(process.env.PROJECT_SCREENSHOT_DIR, `${width}-${state}.png`) });
     };
-    await page.route('**/api/**', (route) => {
+    await page.route('**/api/**', async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
       const method = route.request().method();
       const json = (body, status = 200) => route.fulfill({ json: body, status });
+      if (pathname === '/api/auth/me') return json({ authenticated: true, member: { memberId: 'probe', role } });
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
       if (pathname === '/api/hosts') return json({ hosts });
       if (pathname === '/api/projects') {
         if (method === 'POST') {
@@ -368,6 +400,27 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       }
       if (pathname === '/api/projects/proj_platform/coordinator') {
         assert.equal(method, 'POST');
+        const body = route.request().postDataJSON();
+        if (body.hostId) {
+          session = { ...session, hostId: body.hostId, runnerEpoch: 2 };
+          return json({ project, sessionId: session.sessionId, session });
+        }
+        if (body.action) {
+          phaseRequests.push(body);
+          if (!backedPhase) {
+            const host = hosts.find((record) => record.hostId === session.hostId);
+            await store.upsertHost({ ...host, adapterType: 'dsh' });
+            await store.createSession({ ...session, projectRepo: project.primaryRepo });
+            await store.saveProject('probe', { ...project, ownerMemberId: 'probe' });
+            await store.appendMessage(session.sessionId, { role: 'user', content: transcript });
+            backedPhase = true;
+          }
+          const result = await handleProjectCoordinator({ method, headers, params: { projectId: project.projectId }, json: async () => body });
+          if (result.jsonBody.session) session = result.jsonBody.session;
+          if (result.jsonBody.project) project = result.jsonBody.project;
+          if (result.jsonBody.previousSession) archivedPhase = result.jsonBody.previousSession;
+          return json(result.jsonBody, result.status);
+        }
         bindings++;
         session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
           projectId: project.projectId, title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
@@ -402,18 +455,31 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         } else Object.assign(items[0], method === 'DELETE' ? { active: false } : route.request().postDataJSON());
         return json({ item: items[0] });
       }
-      if (pathname === '/api/sessions') return json({ sessions: session ? [session] : [] });
-      if (pathname === '/api/sessions/s_coord/messages') return json({ session, messages: [] });
+      if (pathname === '/api/sessions') return json({
+        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean),
+      });
+      const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
+      if (endpoint === 'messages') {
+        if (backedPhase && (sessionId === session.sessionId || sessionId === archivedPhase?.sessionId)) {
+          const result = await handleListMessages({ headers, params: { sessionId }, url: route.request().url() });
+          return json(result.jsonBody, result.status);
+        }
+        return json({ session: [session, chief, otherLead].find((record) => record?.sessionId === sessionId), messages: [] });
+      }
+      if (endpoint === 'work-orders') {
+        if (sessionId === session?.sessionId) chatLedgerReads++;
+        return json({ workOrders: [] });
+      }
       if (pathname.endsWith('/queue')) return json({ queue: { items: [] } });
       return json({});
     });
     await page.goto(site.url);
-    await page.evaluate(renderLocalState, 'idle');
+    await page.locator('#app-view').waitFor();
+    await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('.project-section').count(), 0, 'not shown to non-owners');
-    await page.evaluate(() => {
-      window.uxFixture.state.member.role = 'owner';
-      window.uxFixture.renderSessions();
-    });
+    role = 'owner';
+    await page.reload();
+    await page.locator('#app-view').waitFor();
     if (touch) await page.locator('#menu-btn').tap();
     const section = page.locator('.project-section');
     const header = section.locator(':scope > .sidebar-section-header');
@@ -509,7 +575,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     if (english) await page.locator('#sidebar-language-btn').click();
     await disclosure.click();
     await platform.click();
-    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_coord');
+    await page.waitForURL((url) => url.searchParams.get('session') === 's_coord');
     assert.equal(bindings, 1);
     assert.equal(await page.locator('.project-dialog[open]').count(), 0);
     assert.equal(await section.locator('[aria-current=true]').count(), 1);
@@ -591,18 +657,73 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(project.defaultHostId, 'host-0');
-    assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 's_coord');
+    assert.equal(new URL(page.url()).searchParams.get('session'), 's_coord');
+    assert.ok(chatLedgerReads > 0);
+    hosts.push({ ...matchingHost, hostId: 'host-next', displayName: 'Second matching host' });
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await preferred.locator('option[value="host-next"]').waitFor({ state: 'attached' });
+    await preferred.selectOption('host-next');
+    await dialog.getByRole('button', { name: '切换当前会话宿主', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(session.hostId, 'host-next');
+    assert.equal(project.defaultHostId, 'host-0', 'a chat-only switch does not overwrite the preferred host');
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
+    await inlineRollover.waitFor();
+    await capture('compact');
+    const [openedHistory] = await Promise.all([
+      page.waitForResponse((response) => session?.sessionId !== 's_coord'
+        && new URL(response.url()).pathname === `/api/sessions/${session?.sessionId}/messages`),
+      inlineRollover.click(),
+    ]);
+    assert.equal(openedHistory.status(), 200);
+    await page.waitForURL((url) => session?.sessionId !== 's_coord' && url.searchParams.get('session') === session?.sessionId);
+    const successorId = session.sessionId;
+    const divider = page.locator('.context-reset-divider');
+    const previous = divider.getByRole('button', { name: '回看上一阶段', exact: true });
+    await previous.waitFor();
+    await page.waitForLoadState('networkidle');
+    const [reloadedHistory] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${successorId}/messages`),
+      page.reload(),
+    ]);
+    assert.equal(reloadedHistory.status(), 200);
+    await divider.getByText('已开启新阶段并交接项目上下文。旧阶段仍可回看。').waitFor();
+    await page.waitForLoadState('networkidle');
+    await capture('reloaded-phase');
+    await previous.click();
+    const archive = page.locator('#sm-archived-phase');
+    await archive.waitFor();
+    await page.getByText(transcript, { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('session'), 's_coord');
+    assert.equal(await page.locator('#composer-wrap').isVisible(), false);
+    assert.equal(await archive.getByRole('button', { name: '上一阶段', exact: true }).count(), 0);
+    await page.waitForLoadState('networkidle');
+    await capture('archived-phase');
+    await archive.getByRole('button', { name: '返回当前会话' }).click();
+    await previous.waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
+    assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
+    await page.waitForLoadState('networkidle');
     if (touch) await page.locator('#menu-btn').tap();
     await disclosure.click();
     assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');
-    await page.evaluate(() => {
-      uxFixture.state.activeSessionId = null;
-      uxFixture.renderSessions();
-    });
-    await page.evaluate(() => uxFixture.selectSession('s_coord', { expandTree: false }));
-    assert.equal(await disclosure.getAttribute('aria-expanded'), 'true', 'entering the coordinator unfolds Projects');
+    const [chiefHistory] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions/chief/messages'),
+      page.locator('.sm-entry-btn').click(),
+    ]);
+    assert.equal(chiefHistory.status(), 200);
+    await chiefHistory.finished();
+    await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    await page.waitForLoadState('networkidle');
+    await page.goto(`${site.url}/?session=${successorId}`);
+    await previous.waitFor();
+    if (touch) await page.locator('#menu-btn').tap();
     const selected = section.locator('.project-list-item[aria-current="true"]');
     await selected.waitFor();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'true', 'entering the coordinator unfolds Projects');
     for (const theme of ['tech', 'business', 'playful']) {
       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
       await checkCurrent(page, '.project-list-item');

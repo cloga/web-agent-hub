@@ -23,7 +23,7 @@ const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, updateHostLag, superMasterMemoryPartition,
-  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
   fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta,
@@ -523,7 +523,7 @@ class MemoryStore {
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
       ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
-        ? { sessionRole, projectId, projectRepo } : {}),
+        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
@@ -1125,6 +1125,7 @@ class MemoryStore {
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
       ...(compactMeta ? { compactMeta } : {}),
+      ...messageResetMeta(message),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),

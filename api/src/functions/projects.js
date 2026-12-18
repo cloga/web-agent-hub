@@ -3,7 +3,6 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, loadMembers } = require('../lib/auth');
-const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { normalizeGitRepoSpec } = require('../lib/groupChat');
 const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
@@ -11,13 +10,15 @@ const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
 const { handleProjectMemories } = require('./memory');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
+const { withSuperMasterLease } = require('../lib/superMasterSessions');
+const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rolloverProjectLead, workspaceFields } = require('../lib/projectCoordinator');
 const {
-  applyProjectInput, buildProjectOverview, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator,
+  applyProjectInput, buildProjectOverview, chooseProjectHost, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
   matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
-  projectWorkspace, validateFields, validateProjectId,
+  validateFields, validateProjectId,
 } = require('../lib/projects');
 
-const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId']);
+const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId', 'action', 'fromSessionId']);
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 
 async function readJson(request) {
@@ -71,11 +72,13 @@ async function overview(store, project) {
   ]);
   const ledgerIds = sessions
     .filter((session) => session.kind === 'room' || (session.isSuperMaster && !session.hidden)
-      || matchesCoordinator(project, session))
+      || (matchesProjectPhase(project, session) && !session.hidden))
     .map((session) => session.sessionId);
+  const sessionById = new Map(sessions.map((session) => [session.sessionId, session]));
   const orders = await mapWithConcurrency(ledgerIds, 4,
     (id) => store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }));
-  const matching = orders.flat().filter((order) => !isInternalWorkOrder(order) && isProjectWorkOrder(project, order));
+  const matching = orders.flat().filter((order) => !isInternalWorkOrder(order)
+    && isProjectWorkOrder(project, order, sessionById.get(order.roomId)));
   const workOrders = (await mapWithConcurrency(matching, 4, (order) => order.createdBy?.memberId
     ? order : store.getWorkOrder(order.roomId, order.workOrderId)))
     .filter((order) => order && (!order.createdBy?.memberId || order.createdBy.memberId === ownerId));
@@ -100,6 +103,18 @@ const handleProject = ownerRoute(async (request, store, member) => {
   const project = applyProjectInput(await readJson(request), {
     ownerMemberId: member.memberId, projectId: existing.projectId, existing, nowMs: Date.now(),
   });
+  if (!project.archived && !existing.archived && project.defaultHostId && project.defaultHostId !== existing.defaultHostId
+    && existing.coordinatorSessionId && !existing.coordinatorPending) {
+    const bound = await store.getSession(existing.coordinatorSessionId);
+    if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden) {
+      const { hosts } = await loadProjectHosts(store);
+      return withSuperMasterLease(store, bound.sessionId, async (current) => {
+        const session = await ensureProjectLeadHost(store, current, hosts, { requestedHostId: project.defaultHostId });
+        const saved = await store.saveProject(member.memberId, project, { expected: existing });
+        return reply(200, { project: saved, session });
+      });
+    }
+  }
   return reply(200, { project: await store.saveProject(member.memberId, project, { expected: existing }) });
 });
 
@@ -185,15 +200,39 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   validateFields(body, COORDINATOR_FIELDS);
   const requestedSessionId = optionalResourceId(body.sessionId ?? '', 'sessionId');
   const requestedHostId = optionalResourceId(body.hostId ?? '', 'hostId');
+  const fromSessionId = optionalResourceId(body.fromSessionId ?? '', 'fromSessionId');
+  const action = body.action ?? '';
   if (requestedSessionId && requestedHostId) {
     throw projectError(400, 'INVALID_PROJECT', 'Choose either an existing session or a host.');
+  }
+  if (!['', 'compact', 'rollover'].includes(action) || Boolean(action) !== Boolean(fromSessionId)
+    || (action && (requestedHostId || requestedSessionId))) {
+    throw projectError(400, 'INVALID_PROJECT', 'Choose a current session and a valid phase action.');
   }
   const reservedId = project.coordinatorSessionId;
   const bound = reservedId && await store.getSession(reservedId);
   const inactive = matchesCoordinator(project, bound) && (bound.archivedAt || bound.hidden);
-  if (project.coordinatorPending || (bound && !inactive)) {
+  if (action && (fromSessionId !== reservedId || project.coordinatorPending || !matchesCoordinator(project, bound))) {
+    throw projectLeadConflict();
+  }
+  if (project.coordinatorPending) {
     if (requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
     return coordinatorReply(project, bound, requestedHostId);
+  }
+  if (bound && (!inactive || bound.rolloverTargetId || action)) {
+    if (!matchesCoordinator(project, bound) || (requestedSessionId && requestedSessionId !== reservedId)) throw coordinatorBound();
+    const { hosts } = await loadProjectHosts(store);
+    return withSuperMasterLease(store, reservedId, async (session) => {
+      project = await getProject(request, store, member);
+      if (project.archived || project.coordinatorPending || !matchesCoordinator(project, session)) throw projectLeadConflict();
+      const host = hosts.find((item) => item.hostId === session.hostId);
+      if (action === 'rollover' || (!action && !requestedHostId && session.rolloverTargetId)) {
+        return reply(201, await rolloverProjectLead(store, project, session, host));
+      }
+      if (action === 'compact') return reply(201, { project, ...await compactProjectLead(store, session, host) });
+      const updated = await ensureProjectLeadHost(store, session, hosts, { requestedHostId });
+      return reply(200, { project, sessionId: updated.sessionId, session: updated });
+    });
   }
 
   // An archived row retains its transcript, so a replacement needs a different stable ID.
@@ -207,16 +246,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (linking) {
     ensureLinkable(await store.getSession(sessionId), project, hosts, nodeMap);
   } else {
-    const nowMs = Date.now();
-    const candidates = hosts.filter((host) => (!requestedHostId || host.hostId === requestedHostId)
-      && host.status !== 'offline' && isHostOnline(host, nowMs)
-      && isHostExecutionHealthy(host, { requireSdk: host.adapterType === 'copilot-cli' }))
-      .sort((a, b) => Number(b.hostId === project.defaultHostId) - Number(a.hostId === project.defaultHostId)
-        || a.hostId.localeCompare(b.hostId));
-    for (const host of candidates) {
-      const workspace = projectWorkspace(host, project.primaryRepo);
-      if (workspace) { hostChoice = { host, workspace }; break; }
-    }
+    hostChoice = chooseProjectHost(project, hosts, requestedHostId);
     if (!hostChoice) throw projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
   }
 
@@ -237,11 +267,9 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
         return { patch: fields };
       }));
     } else {
-      const { host, workspace } = hostChoice;
       session = await store.createSession({
         ...fields, sessionId, memberId: member.memberId, workspaceKey: member.workspaceKey,
-        hostId: host.hostId, workspaceId: workspace.workspaceId, workspaceTitle: workspace.title,
-        workspacePath: workspace.path, agentType: host.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+        ...workspaceFields(hostChoice),
         title: project.name, ifNotExists: true,
       });
     }

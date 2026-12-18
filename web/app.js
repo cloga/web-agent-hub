@@ -2138,8 +2138,16 @@
   function getActiveSession() {
     return state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
   }
-  function isArchivedSuperMaster(session) {
-    return Boolean(session?.isSuperMaster && session.archivedAt);
+  function isProjectLead(session) {
+    return session?.sessionRole === 'project_coordinator' && !session.isSuperMaster
+      && !isRoomSession(session) && !session.workOrderId && !session.targetWorkOrderId;
+  }
+  function isArchivedChatPhase(session) {
+    return Boolean((session?.isSuperMaster || isProjectLead(session)) && (session.archivedAt || session.rolloverTargetId));
+  }
+  function canManageProjectLead(session) {
+    return isProjectLead(session) && session.memberId === state.member?.memberId
+      && !session.hidden && !isArchivedChatPhase(session) && !isReadonlyWatchSession(session);
   }
 
   function isWorkOrderExecutionSession(session) {
@@ -6432,6 +6440,8 @@
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
       inboxOptions: projectInboxOptions,
+      changePhase: changeProjectLeadPhase,
+      rememberSession: (session) => rememberSuperMasterTransition(session),
     });
     for (const section of orderSidebarSections({
       'super-master': smSec,
@@ -9092,7 +9102,8 @@
     const isSm = editable && active.isSuperMaster;
     const once = editable ? getComposerReasoningOverride(active) : null;
     const pref = editable ? active.chatPreferences?.reasoning?.value : null;
-    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && isSm ? 'adaptive' : pref?.effort;
+    const allowsAdaptive = editable && (isSm || isProjectLead(active));
+    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
     let label = '推理深度：当前会话不可调整';
     if (once?.effort) {
       label = `推理深度：${SM_REASONING_LABELS[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
@@ -9114,7 +9125,7 @@
     els.smReasoningBtn.setAttribute('aria-disabled', String(editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`)));
     for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
       const effort = opt.dataset.effort;
-      opt.classList.toggle('hidden', (!isSm && effort === 'adaptive')
+      opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
         || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
       opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
     }
@@ -9284,7 +9295,7 @@
       if (sessionId) {
         tasks.push(loadMessages(sessionId, { isPoll: true }));
         const session = state.sessions.find((item) => item.sessionId === sessionId);
-        if (isRoomSession(session) || (session && session.isSuperMaster)) tasks.push(loadRoomWorkOrders(sessionId));
+        if (isRoomSession(session) || session?.isSuperMaster || isProjectLead(session)) tasks.push(loadRoomWorkOrders(sessionId));
       }
       await Promise.all(tasks);
     } catch (err) {
@@ -9916,10 +9927,11 @@
   }
 
   function isOlderRunnerSnapshot(record, current) {
-    if (current?.isSuperMaster && Boolean(record.archivedAt) !== Boolean(current.archivedAt)) {
-      return Boolean(current.archivedAt);
+    if (!current?.isSuperMaster && !isProjectLead(current)) return false;
+    if (isArchivedChatPhase(record) !== isArchivedChatPhase(current)) {
+      return isArchivedChatPhase(current);
     }
-    return current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
+    return Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
   }
 
   function mergeSessionList(incoming) {
@@ -9940,6 +9952,11 @@
         if (stream && !record.superMasterActiveTurns?.[stream.turnId]) {
           state.sessionStreams.delete(record.sessionId);
           if (record.sessionId === state.activeSessionId) applyActiveStreamSnapshot(record.sessionId);
+        }
+        if (isProjectLead(record) && record.sessionId === state.activeSessionId) {
+          state.selectedHostId = record.hostId;
+          state.selectedModel = '';
+          renderHosts();
         }
       }
       if (index >= 0) state.sessions[index] = preserveNewerChatPreferences(record, state.sessions[index]);
@@ -10090,6 +10107,31 @@
     }
   }
 
+  let projectPhaseChanging = false;
+  async function changeProjectLeadPhase(action) {
+    const active = getActiveSession();
+    if (!canManageProjectLead(active) || projectPhaseChanging) throw new Error('当前项目会话无法切换阶段。');
+    projectPhaseChanging = true;
+    try {
+      const data = await api(`/api/projects/${encodeURIComponent(active.projectId)}/coordinator`, {
+        method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId }),
+      });
+      rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
+      window.HubProjects?.remember(data.project);
+      if (state.activeSessionId !== active.sessionId) return;
+      if (data.session.sessionId !== active.sessionId) {
+        const draft = els.promptInput.value;
+        if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
+        await selectSession(data.session.sessionId);
+      } else if (data.message) {
+        state.messages = mergePagedMessages(state.messages, [data.message]);
+        renderMessages();
+      }
+    } finally {
+      projectPhaseChanging = false;
+    }
+  }
+
   async function createSuperMasterSession({ hostId = '' } = {}) {
     try {
       const payload = {
@@ -10130,8 +10172,9 @@
   function findCachedWorkOrderById(workOrderId) {
     const id = String(workOrderId || '').trim();
     if (!id) return null;
+    const projectChats = new Set(state.sessions?.filter(isProjectLead).map((session) => session.sessionId));
     const pools = [
-      ...state.roomWorkOrders.values(),
+      ...[...state.roomWorkOrders].filter(([sessionId]) => !projectChats.has(sessionId)).map(([, orders]) => orders),
       smPanelState.activeWorkOrders,
       smPanelState.delegatedWorkOrders,
       smPanelState.pendingVerifications,
@@ -10773,9 +10816,20 @@
   }
 
   function openSuperMasterPhase(sessionId) {
+    const active = getActiveSession();
+    if (isProjectLead(active) && !projectPhaseInView(active, sessionId)) return;
     selectSession(sessionId).catch((error) => {
       showTurnRailPreview('无法打开阶段', formatSyncNetworkError(error, '无法加载会话，请重试。'), 5000, { tone: 'error' });
     });
+  }
+
+  function sameProjectPhaseScope(session, candidate) {
+    return isProjectLead(candidate) && candidate.projectId === session.projectId
+      && candidate.memberId === session.memberId && !candidate.hidden;
+  }
+
+  function projectPhaseInView(session, sessionId) {
+    return state.sessions.some((candidate) => candidate.sessionId === sessionId && sameProjectPhaseScope(session, candidate));
   }
 
   const smPhaseNavButtons = [els.smPhasePrevious, els.smPhaseNext, els.smPhaseCurrent];
@@ -10790,7 +10844,7 @@
   });
 
   function renderArchivedSuperMasterPhaseBar(session) {
-    const archived = isArchivedSuperMaster(session) && !state.gameRoom?.active;
+    const archived = isArchivedChatPhase(session) && !state.gameRoom?.active;
     els.smArchivedPhase.classList.toggle('hidden', !archived);
     const sessionId = archived ? session.sessionId : '';
     if (els.smArchivedPhase.dataset.sessionId !== sessionId) {
@@ -10799,12 +10853,16 @@
       els.smPhaseMatchCount.textContent = '';
     }
     if (!archived) return '';
-    const currentId = getCurrentSuperMasterSession()?.sessionId;
+    const projectPhase = isProjectLead(session);
+    const currentId = projectPhase
+      ? state.sessions.find((candidate) => !isArchivedChatPhase(candidate) && sameProjectPhaseScope(session, candidate))?.sessionId
+      : getCurrentSuperMasterSession()?.sessionId;
     const nextId = session.nextSessionId !== currentId ? session.nextSessionId : '';
     [session.previousSessionId, nextId, currentId].forEach((targetId, index) => {
       const button = smPhaseNavButtons[index];
-      button.dataset.sessionId = targetId || '';
-      button.classList.toggle('hidden', !targetId || targetId === sessionId);
+      const allowed = targetId && (!projectPhase || projectPhaseInView(session, targetId));
+      button.dataset.sessionId = allowed ? targetId : '';
+      button.classList.toggle('hidden', !allowed || targetId === sessionId);
     });
     const query = els.smPhaseSearch.value.trim().toLowerCase();
     els.smPhaseSearchClear.classList.toggle('hidden', !els.smPhaseSearch.value);
@@ -10944,7 +11002,7 @@
       empty.className = 'empty-state';
       const h3 = document.createElement('h3');
       const p = document.createElement('p');
-      if (isArchivedSuperMaster(activeSession)) {
+      if (isArchivedChatPhase(activeSession)) {
         h3.textContent = '此阶段暂无消息';
         if (phaseQuery) els.smPhaseMatchCount.textContent = '0 条匹配';
       } else if (state.theme === 'tech') {
@@ -11025,7 +11083,8 @@
       if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
         && (trace.processTurnId || trace.turnId) === (anchor.turnId || anchor.messageId)) replyTimelines.set(anchor, trace);
     }
-    const latestCompactIndex = isWritableSuperMasterSession(activeSession) ? orderedMessages.findLastIndex((m) =>
+    const canInlineReset = isWritableSuperMasterSession(activeSession) || canManageProjectLead(activeSession);
+    const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
 
     // Copy owned replies even when other turns are displayed between them and the prompt.
@@ -11121,19 +11180,33 @@
       }
       if (m.role === 'system' && m.resetMeta) {
         const previousId = typeof m.resetMeta.previousSessionId === 'string' ? m.resetMeta.previousSessionId.trim() : '';
-        appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId ? {
+        appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId
+          && (!isProjectLead(activeSession) || projectPhaseInView(activeSession, previousId)) ? {
           reset: true, action: 'open-previous-sm-phase', label: '回看上一阶段', onClick: () => openSuperMasterPhase(previousId),
         } : { reset: true }));
         continue;
       }
       if (m.role === 'system' && m.compactMeta) {
         const native = m.compactMeta.native === true;
-        const action = msgIdx !== latestCompactIndex || (native && state.messagePaging.hasNewer) ? undefined : native ? {
-          action: 'inline-sm-rollover',
-          onClick: () => {
-            if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ compact: false, inline: true });
-          },
-        } : { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
+        let action;
+        if (msgIdx === latestCompactIndex && !(native && state.messagePaging.hasNewer)) {
+          if (isProjectLead(activeSession)) {
+            action = {
+              action: 'inline-project-rollover', label: '开启新阶段',
+              onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
+                showTurnRailPreview('开启新阶段失败', error.message, 5000, { tone: 'error' })),
+            };
+          } else if (native) {
+            action = {
+              action: 'inline-sm-rollover',
+              onClick: () => {
+                if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ compact: false, inline: true });
+              },
+            };
+          } else {
+            action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
+          }
+        }
         const divider = buildContextDivider(m.content, { native, ...action });
         divider._renderSignature = JSON.stringify([m.content, native, action?.action]);
         appendRow(divider);
@@ -11768,7 +11841,7 @@
       if (els.composer) els.composer.classList.add('hidden');
       return;
     }
-    const archived = isArchivedSuperMaster(getActiveSession());
+    const archived = isArchivedChatPhase(getActiveSession());
     const meta = archived ? null : getActiveDesktopWatchMeta();
     if (!meta) {
       els.readonlyWatchBanner.classList.add('hidden');
@@ -14190,24 +14263,28 @@
         if (incomingAt !== null && currentAt && incomingAt < currentAt) return;
       }
     }
-    const superMaster = state.sessions.find((session) => session.sessionId === targetSid && session.isSuperMaster);
+    const superMaster = state.sessions.find((session) => session.sessionId === targetSid && (session.isSuperMaster || isProjectLead(session)));
     if (superMaster && (String(env.type || '').startsWith('turn.') || env.type === 'session.history')
-      && (superMaster.archivedAt || (env.hostId && env.hostId !== superMaster.hostId)
+      && (isArchivedChatPhase(superMaster) || (env.hostId && env.hostId !== superMaster.hostId)
         || (/^sm_epoch_\d+$/.test(env.payload?.participantId || '')
           && Number(env.payload.participantId.slice(9)) !== Number(superMaster.runnerEpoch || 1))
         || superMaster.superMasterRetiredTurns?.some((turn) => turn.turnId === env.turnId
           && turn.hostId === (env.hostId || superMaster.hostId)))) return;
     const checkpointRecovery = env.type === 'turn.error' && superMaster && !isRoomSession(superMaster)
       && !superMaster.hidden && !superMaster.workOrderId
-      && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master')
+      && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master' || isProjectLead(superMaster))
       && env.payload?.failurePhase === 'native_context' && env.payload.zeroSideEffect === true;
 
     if (env.type === 'room.work_order') {
       const p = env.payload || {};
       if (p.workOrder && p.workOrder.workOrderId) {
         const changed = upsertRoomWorkOrder(targetSid, p.workOrder);
-        upsertSuperMasterWorkOrder(targetSid, p.workOrder);
-        scheduleSuperMasterLedgerRefresh();
+        if (isProjectLead(superMaster)) {
+          window.HubProjects?.refreshLedger();
+        } else {
+          upsertSuperMasterWorkOrder(targetSid, p.workOrder);
+          scheduleSuperMasterLedgerRefresh();
+        }
         if (changed && isActive) {
           syncRoomSubviewUI();
           refreshRenderedWorkOrderCards();
@@ -15002,8 +15079,12 @@
     // Connect & join `session:<id>` BEFORE requesting `/messages` (which dispatches `session.sync`)
     // so the host's `session.history` response is never dropped before subscription completes.
     syncRoomSubviewUI();
-    if (isRoomSession(known)) {
-      loadRoomWorkOrders(sessionId).catch(() => {});
+    if (isRoomSession(known) || isProjectLead(known)) {
+      loadRoomWorkOrders(sessionId).catch((error) => {
+        if (isProjectLead(known) && state.activeSessionId === sessionId) {
+          showTurnRailPreview('工单同步失败', error.message, 4000, { tone: 'error' });
+        }
+      });
     } else if (known && known.isSuperMaster) {
       loadSuperMasterPanelState().catch(() => {});
       loadSuperMasterPolicy().catch(() => {});
@@ -15411,7 +15492,8 @@
       renderBackToSourceButton(data.session);
       syncPeerControls(data.session);
       const existing = state.sessions.find((s) => s.sessionId === data.session.sessionId);
-      if (existing?.isSuperMaster && String(data.session.updatedAt || '') >= String(existing.updatedAt || '')) {
+      if ((existing?.isSuperMaster || isProjectLead(existing))
+        && String(data.session.updatedAt || '') >= String(existing.updatedAt || '')) {
         rememberSuperMasterTransition(data.session);
       }
       if (!existing) {
@@ -16903,13 +16985,16 @@
     try {
       const data = await api(`/api/sessions/${encodeURIComponent(roomId)}/work-orders`);
       const list = Array.isArray(data && data.workOrders) ? data.workOrders : [];
-      const merged = list.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
+      const projectChat = isProjectLead(state.sessions.find((session) => session.sessionId === roomId));
+      const merged = list.map((order) => mergeWorkOrderSnapshot(projectChat
+        ? getRoomWorkOrders(roomId).find((cached) => cached.workOrderId === order.workOrderId)
+        : findCachedWorkOrderById(order.workOrderId), order));
       for (const order of getRoomWorkOrders(roomId)) {
         if (String(order.updatedAt || order.createdAt || '') > requestStartedAt
           && !merged.some((item) => item.workOrderId === order.workOrderId)) merged.push(order);
       }
       state.roomWorkOrders.set(roomId, merged);
-      for (const order of merged) upsertSuperMasterWorkOrder(roomId, order, { refresh: false });
+      if (!projectChat) for (const order of merged) upsertSuperMasterWorkOrder(roomId, order, { refresh: false });
       refreshSuperMasterWorkOrderViews();
       if (state.activeSessionId === roomId) {
         syncRoomSubviewUI();
@@ -18179,10 +18264,10 @@
         deliveryMode,
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       };
-      if (retrySteerBody || (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
+      if (retrySteerBody || (deliveryMode === 'steer' && (canManageProjectLead(activeForTurn) || (activeForTurn?.isSuperMaster
         && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
         && !activeForTurn.rolloverTargetId && !activeForTurn.workOrderId && !activeForTurn.targetWorkOrderId
-        && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))) {
+        && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))))) {
         queuedSteerBody = retrySteerBody || { ...body, ...(replyToMeta ? { replyTo: replyToMeta } : {}) };
       }
       const send = async (payload) => {
@@ -18227,7 +18312,7 @@
         }
         return;
       }
-      if (data.session && data.session.isSuperMaster) {
+      if (data.session && (data.session.isSuperMaster || isProjectLead(data.session))) {
         rememberSuperMasterTransition(data.session, null, { carryQueue: false });
         if (state.activeSessionId === targetSessionId) {
           state.selectedHostId = data.session.hostId;
@@ -18447,7 +18532,7 @@
   async function submitComposerDraft(deliveryMode) {
     if (isComposerPreferenceSavePending()) return;
     const session = getActiveSession();
-    if (deliveryMode === 'steer' && session?.isSuperMaster && getComposerReasoningOverride(session)?.effort) {
+    if (deliveryMode === 'steer' && (session?.isSuperMaster || isProjectLead(session)) && getComposerReasoningOverride(session)?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持插队，请先关闭覆写。');
       return;
     }
@@ -18756,7 +18841,7 @@
     const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     const session = getActiveSession();
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
-      || (!session.isSuperMaster && nextEffort === 'adaptive')) return;
+      || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')) return;
     const once = getComposerReasoningOverride(session);
     if (once && (nextEffort === 'inherit' || (session.isSuperMaster && nextEffort === 'auto'))) return;
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);

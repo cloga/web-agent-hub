@@ -158,6 +158,7 @@ function fixture() {
     showTurnRailPreview(...args) { calls.errors.push(args); },
   });
   load(context, 'computeMessagesRenderSignature', 'captureMessageDetails', 'restoreMessageDetails',
+    'isProjectLead', 'isArchivedChatPhase',
     'mergeWorkOrderSnapshot', 'findCachedWorkOrderById', 'upsertSuperMasterWorkOrder', 'refreshSuperMasterWorkOrderViews',
     'getRoomWorkOrders', 'upsertRoomWorkOrder', 'renderSuperMasterLedgerError',
     'readWorkOrderLedger', 'loadSuperMasterPanelState', 'reloadSuperMasterPanelState', 'syncSuperMasterAndSessionState', 'handleHubEvent',
@@ -331,6 +332,33 @@ test('active realtime work orders patch cards once and ignore duplicate or stale
   assert.equal(calls.workOrderCards, 2);
   assert.equal(calls.subviews, 2);
   assert.equal(calls.messages, 0);
+});
+
+test('Project Lead realtime and HTTP loads keep matching work-order IDs scoped to their chat', async () => {
+  const { context: c, calls } = fixture();
+  const projects = ['p1', 'p2'].map((projectId) => ({
+    projectId, sessionId: `lead-${projectId}`, sessionRole: 'project_coordinator', kind: 'direct',
+  }));
+  c.state.sessions.push(...projects);
+  let projectRefreshes = 0;
+  c.window.HubProjects = { refreshLedger: () => { projectRefreshes++; } };
+  for (const [index, project] of projects.entries()) {
+    c.handleHubEvent({
+      type: 'room.work_order', sessionId: project.sessionId, payload: {
+        workOrder: { ...latest, roomId: project.sessionId, title: `Project ${index}` },
+      },
+    });
+  }
+  c.smPanelState.activeWorkOrders = [old];
+  assert.equal(c.findCachedWorkOrderById('wo').title, 'Task');
+  assert.equal(c.findCachedWorkOrderById('wo').verificationStatus, 'pending_verification');
+  for (const [index, project] of projects.entries()) {
+    c.api = async () => ({ workOrders: [{ ...old, roomId: project.sessionId }] });
+    await c.loadRoomWorkOrders(project.sessionId);
+    assert.equal(c.getRoomWorkOrders(project.sessionId)[0].title, `Project ${index}`);
+  }
+  assert.equal(projectRefreshes, 2);
+  assert.equal(calls.scheduled, 0);
 });
 
 test('collaboration identity is per run, not per turn or receipt text', () => {

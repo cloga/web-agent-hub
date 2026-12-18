@@ -53,6 +53,15 @@ The Super Master directory can reference a coordinator only for its current owne
 
 Use the [native select and option groups](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/select), a [named dialog with visible keyboard focus](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/), and [fixed dialog chrome around a scrollable body](https://primer.style/product/components/dialog/). Do not add a custom combobox or make the Settings & Hosts drawer modal. The existing Playwright journey verifies that automatic selection is first; GitHub and Azure DevOps workspaces rank only for the current primary repository; unlisted saved IDs survive a save; refresh errors keep the selection; and the header and separated actions remain reachable at 360, 390, and 1280px. Match ranking is a UI hint, not a change to coordinator eligibility.
 
+## Project Lead Wave 1
+
+- **Verified at:** 2026-12-18. **Recheck when:** Project Lead gains `dispatch_task`, runner handover changes, or the queue-routing contract changes.
+- **Adopted:** [LangGraph thread-scoped checkpoints](https://docs.langchain.com/oss/python/langgraph/persistence) and [Anthropic's bounded context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents). Project Lead uses the existing durable queue and reasoning router, but state and handover inputs stay within one Project. Only the trusted Hub adapter envelope enables Owner-configured capability packs. No Chief tools or `orchestrate_only` enforcement are inherited.
+- **Guardrails:** `api/test/projects.test.js` verifies logical Steer deduplication, checkpoint/replay after a zero-effect rejection, and the scoped phase pointer. The browser project journey exercises compaction, a chat-only host switch, and read-only archive navigation at 360, 390 and 1280px. A host switch rotates the runner of the same chat; a phase rollover creates a successor. An offline host's uncertain in-flight turns are shown as unconfirmed, not blindly replayed. A healthy active runner or a nonempty rollover queue blocks the transition until it is safe.
+- **Queue recovery (2026-12-18):** An authenticated worker restart can replay a proven tool-free, eligible Project Lead turn once, after backoff, in the current phase only. A sibling failure never clears another turn's pause. Recovery waits for the runner lease, retains accepted input through queue clears, and builds a fresh dispatch packet for the current host and epoch. The send receipt reports realtime delivery for its own turn, independently of durable polling.
+- **Phase history (2026-12-18):** Both stores persist `resetMeta.previousSessionId` on the system notice so a fresh paginated messages request can render the phase divider and link to that Project's archived chat. Legacy notices without this metadata are unchanged. The storage contract and API-backed browser journey verify the round trip.
+- **Deferred:** Full-transcript replay, model-generated handovers, and dispatch-policy parity. None is needed for Wave 1 or depends on #514.
+
 ## Project sidebar navigation
 
 - **verified_at:** 2026-12-18

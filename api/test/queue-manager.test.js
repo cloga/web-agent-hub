@@ -360,14 +360,14 @@ test('real upsertSessionStream caps oversized stream text and evicts excess back
   assert.equal(state.sessionStreams.has('active-s'), true, 'active session stream must never be evicted');
 });
 
-test('real loadMessages drops stale out-of-order responses for the same session', async () => {
+test('real loadMessages reconciles a Project Lead transition and ignores an older response', async () => {
   const resolvers = [];
   const state = {
     activeSessionId: 's1',
     loadMessagesSeq: 0,
     messages: [],
     messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
-    sessions: [{ sessionId: 's1', title: 'Initial', updatedAt: '2026-01-01T00:00:00Z' }],
+    sessions: [{ sessionId: 's1', title: 'Initial', updatedAt: '2026-01-01T00:00:00Z', sessionRole: 'project_coordinator' }],
     syncingSessionState: false,
     loadingSession: false,
     streamingTurnId: null,
@@ -381,8 +381,9 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   };
   const els = { chatTitle: { textContent: '' } };
   let renderCount = 0;
-  let quotaRenders = 0;
-  const context = actualFunctions(['loadMessages'], {
+  const renderedHosts = [];
+  const transitions = [];
+  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
     state,
     els,
     branding: { renderActiveRole() {} },
@@ -395,15 +396,16 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     mergePagedMessages: (_existing, incoming) => incoming,
     forgetProvisionalFinals() {},
     boundMessageWindow() {},
-    rememberSuperMasterTransition() {},
+    isRoomSession: () => false,
+    rememberSuperMasterTransition: (session) => transitions.push(session.hostId),
     getGithubAuth: () => ({ restoreSession() {} }),
     markSessionRead() {},
     renderBackToSourceButton() {},
     syncPeerControls() {},
     renderSessions() {},
     renderRoomBatchBanner() {},
-    renderHosts() {},
-    renderCopilotQuota() { quotaRenders += 1; },
+    renderHosts() { renderedHosts.push(state.selectedHostId); },
+    renderCopilotQuota() {},
     setSessionLoading() {},
     startFallbackPolling() {},
     pruneCompletedRoomStreams: () => false,
@@ -426,11 +428,12 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   // Newer request resolves first
   resolvers[1]({
     messages: [{ messageId: 'm-new', role: 'assistant', content: 'newer' }],
-    session: { sessionId: 's1', title: 'Newer Title' },
+    session: { sessionId: 's1', title: 'Newer Title', hostId: 'h2', updatedAt: '2026-01-02T00:00:00Z' },
   });
   await p2;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
+  assert.deepEqual(transitions, ['h2']);
 
   // Stale request resolves later and MUST be ignored
   const rendersAfterNew = renderCount;
@@ -442,7 +445,8 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
   assert.equal(renderCount, rendersAfterNew);
-  assert.equal(quotaRenders, 1, 'only the accepted response refreshes the quota UI');
+  assert.deepEqual(renderedHosts, ['h2']);
+  assert.deepEqual(transitions, ['h2']);
 });
 
 test('real dispatchTurn protects destination session on success and rollback after mid-flight session switch', async () => {

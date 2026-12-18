@@ -195,6 +195,17 @@ function contextPressurePatch(session, message) {
   };
 }
 
+function messageResetMeta({ role, resetMeta }) {
+  const previousSessionId = resetMeta?.previousSessionId;
+  if (role !== 'system' || typeof previousSessionId !== 'string' || !previousSessionId
+    || sanitizeId(previousSessionId) !== previousSessionId) return {};
+  const meta = { previousSessionId };
+  for (const key of ['carriedQueueCount', 'cancelledTurnCount']) {
+    if (Number.isSafeInteger(resetMeta[key]) && resetMeta[key] >= 0) meta[key] = resetMeta[key];
+  }
+  return { resetMeta: meta };
+}
+
 function sanitizeRecoveryMeta(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
@@ -1254,7 +1265,7 @@ module.exports = {
   wakeCheckpointGuard, invalidateWakeCheckpoint, pendingLeaseCompare,
   omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities, sanitizeHostProbes,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
-  messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,
   validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,

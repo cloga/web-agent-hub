@@ -133,15 +133,30 @@ function stripProjectContextFromHistory(text) {
 }
 
 function matchesCoordinator(project, session) {
+  return session?.sessionId === project.coordinatorSessionId && matchesProjectPhase(project, session);
+}
+
+function matchesProjectPhase(project, session) {
   const repo = normalizeRepo(project.primaryRepo);
-  return Boolean(session && session.sessionId === project.coordinatorSessionId
-    && session.memberId === project.ownerMemberId && session.kind === 'direct'
-    && session.sessionRole === PROJECT_COORDINATOR_ROLE && session.projectId === project.projectId
+  return Boolean(isProjectCoordinator(session) && session.memberId === project.ownerMemberId
+    && session.kind === 'direct' && !session.isSuperMaster && !session.workOrderId && !session.targetWorkOrderId
+    && session.projectId === project.projectId
     && repo && normalizeRepo(session.projectRepo) === repo);
 }
 
 function isProjectCoordinator(session) {
-  return session.sessionRole === PROJECT_COORDINATOR_ROLE;
+  return session?.sessionRole === PROJECT_COORDINATOR_ROLE;
+}
+
+function isInteractiveProjectLead(session) {
+  return isProjectCoordinator(session) && session.kind === 'direct' && !session.isSuperMaster
+    && !session.hidden && !session.archivedAt && !session.rolloverTargetId && !session.workOrderId && !session.targetWorkOrderId;
+}
+
+async function activeProjectForLead(store, session) {
+  if (!isInteractiveProjectLead(session)) return null;
+  const project = await store.getProject(session.memberId, session.projectId);
+  return project && !project.archived && !project.coordinatorPending && matchesCoordinator(project, session) ? project : null;
 }
 
 function isProjectSessionBusy(session, host, nowMs) {
@@ -189,10 +204,28 @@ function projectWorkspace(host, repo) {
   return matchingProjectWorkspaces(host, repo).sort(workspaceOrder)[0];
 }
 
+function isProjectHostHealthy(host, nowMs = Date.now()) {
+  return Boolean(host && host.enabled !== false && !host.disabled
+    && ![host.health, host.status].some((value) => ['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(value))
+    && isHostOnline(host, nowMs)
+    && isHostExecutionHealthy(host, { requireSdk: host.adapterType === 'copilot-cli' }));
+}
+
+function chooseProjectHost(project, hosts, requestedHostId = '') {
+  for (const host of hosts.filter((host) => (!requestedHostId || host.hostId === requestedHostId) && isProjectHostHealthy(host))
+    .sort((a, b) => Number(b.hostId === project.defaultHostId) - Number(a.hostId === project.defaultHostId)
+      || a.hostId.localeCompare(b.hostId))) {
+    const workspace = projectWorkspace(host, project.primaryRepo);
+    if (workspace) return { host, workspace };
+  }
+  return null;
+}
+
 const compact = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
 const orderTime = (order) => order.updatedAt || order.createdAt || '';
 
-function isProjectWorkOrder(project, order) {
+function isProjectWorkOrder(project, order, ownerSession) {
+  if (isProjectCoordinator(ownerSession)) return matchesProjectPhase(project, ownerSession);
   const repo = normalizeRepo(order.projectRepo) || normalizeRepo(order.configSnapshot?.projectRepo);
   return Boolean((project.coordinatorSessionId
     && [order.roomId, order.dispatchedBySuperMasterSessionId].includes(project.coordinatorSessionId))
@@ -227,7 +260,9 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
     online, busy, updatedAt: session.updatedAt,
   } : null;
 
-  const rows = workOrders.filter((order) => !isInternalWorkOrder(order) && isProjectWorkOrder(project, order))
+  const sessionById = new Map(sessions.map((item) => [item.sessionId, item]));
+  const rows = workOrders.filter((order) => !isInternalWorkOrder(order)
+    && isProjectWorkOrder(project, order, sessionById.get(order.roomId)))
     .sort((a, b) => orderTime(b).localeCompare(orderTime(a))
       || a.workOrderId.localeCompare(b.workOrderId) || a.roomId.localeCompare(b.roomId));
   const counts = { active: 0, pendingVerification: 0, waitingOnYou: 0, queuedBlocked: 0, completedRecent: 0 };
@@ -269,7 +304,8 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 }
 
 module.exports = {
-  applyProjectInput, buildProjectContextBlock, buildProjectOverview,
+  activeProjectForLead, applyProjectInput, buildProjectContextBlock, buildProjectOverview, chooseProjectHost,
+  isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
   enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   projectError, projectMatchingHosts, projectRepoScopes, projectWorkspace, matchingProjectWorkspaces, scopedProjectMemories,
   validateFields, validateProjectId,

@@ -96,6 +96,14 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
   return { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' };
 }
 
+function projectLeadReasoningMode(session, policyEffort) {
+  const preference = session.chatPreferences?.reasoning?.value;
+  if (preference?.mode === 'adaptive') return 'adaptive';
+  if (preference?.mode === 'model-default') return 'auto';
+  if (preference?.mode === 'pinned') return preference.effort;
+  return policyEffort;
+}
+
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
   parseChatPreferenceEdits,
@@ -103,4 +111,5 @@ module.exports = {
   resolveSessionModelPreference,
   withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
+  projectLeadReasoningMode,
 };
