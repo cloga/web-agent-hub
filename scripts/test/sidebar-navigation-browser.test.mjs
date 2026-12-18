@@ -353,7 +353,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
       projectId: 'proj_platform', ownerMemberId: 'probe', defaultHostId: 'retired-host' };
-    let session, created, backedPhase = false, failHostRefresh = false, role = 'member';
+    let session, created, backedPhase = false, failHostRefresh = false, deferPlacementOnce = false, role = 'member';
     const archives = new Map();
     const hostRequests = [];
     let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
@@ -405,6 +405,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       if (pathname === '/api/projects/proj_platform') {
         assert.equal(method, 'PATCH', 'click does not load an overview');
         project = { ...project, ...route.request().postDataJSON() };
+        if (deferPlacementOnce) {
+          deferPlacementOnce = false;
+          return json({ project, placementWarning: { code: 'PROJECT_NO_HOST' } });
+        }
         return json({ project });
       }
       if (pathname === '/api/projects/proj_platform/coordinator') {
@@ -414,7 +418,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
           hostRequests.push(body);
           session = { ...session, hostId: body.hostId || 'host-0', workspaceId: 'repo', workspacePath: '/repo',
             runnerEpoch: (session.runnerEpoch || 1) + 1 };
-          return json({ project, sessionId: session.sessionId, session });
+          return json({ project, sessionId: session.sessionId, session, queue: {
+            sessionId: session.sessionId, queueVersion: hostRequests.length,
+            queuedTurns: body.hostId ? [{ id: 'q_switch', prompt: 'Queued after host switch' }] : [],
+          } });
         }
         if (body.action) {
           phaseRequests.push(body);
@@ -713,6 +720,9 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       failHostRefresh = false;
       await dialog.getByRole('button', { name: '刷新', exact: true }).click();
       await dialog.getByText(/Fixture host refresh failed/).waitFor({ state: 'hidden' });
+      deferPlacementOnce = true;
+      await save.click();
+      await dialog.getByText(/项目已保存，但未能切换宿主/).waitFor();
     }
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
@@ -725,11 +735,14 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await preferred.selectOption('host-next');
     await switchHost.click();
     await currentHost.getByText(/Second matching host.*可执行/).waitFor();
+    const switchedQueueItem = page.locator('#queue-list').getByText('Queued after host switch', { exact: true });
+    await switchedQueueItem.waitFor({ state: 'attached' });
     assert.equal(session.hostId, 'host-next');
     assert.equal(project.defaultHostId, 'host-0', 'a chat-only switch does not overwrite the preferred host');
     await preferred.selectOption('');
     await switchHost.click();
     await currentHost.getByText(/Matching fixture host.*可执行/).waitFor();
+    await switchedQueueItem.waitFor({ state: 'detached' });
     assert.deepEqual(hostRequests.map(({ hostId }) => hostId), ['host-next', '']);
     await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
@@ -853,11 +866,23 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await archive.waitFor();
     await archive.getByRole('button', { name: '返回当前会话' }).click();
     await leadSettings.click();
+    const carryQueue = width === 390;
+    if (carryQueue) {
+      await store.updateSession(successorId, { queuedTurns: [
+        { id: 'q_first', prompt: 'First carried input', createdBy: 'probe' },
+        { id: 'q_second', prompt: 'Second carried input', createdBy: 'probe' },
+      ] });
+    }
     await dialog.getByRole('button', { name: '重置并交接新会话', exact: true }).click();
-    await dialog.getByRole('checkbox', { name: /自动将.*待发送/ }).uncheck();
+    await dialog.getByRole('checkbox', { name: /自动将.*待发送/ }).setChecked(carryQueue);
     await dialog.getByRole('button', { name: '确认重置并交接', exact: true }).click();
     await page.waitForURL((url) => url.searchParams.get('session') === session?.sessionId && session.sessionId !== successorId);
-    assert.deepEqual(phaseRequests.at(-1), { action: 'reset', fromSessionId: successorId, carryQueue: false });
+    assert.deepEqual(phaseRequests.at(-1), { action: 'reset', fromSessionId: successorId, carryQueue });
+    if (carryQueue) {
+      const queueList = page.locator('#queue-list');
+      await queueList.getByText('Second carried input', { exact: true }).waitFor();
+      assert.equal(await queueList.getByText('First carried input', { exact: true }).count(), 0, 'dispatched input is no longer queued');
+    }
     assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);

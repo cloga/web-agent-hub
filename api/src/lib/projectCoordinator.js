@@ -39,8 +39,8 @@ function noHost() {
   return projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
 }
 
-function modelCompatible(host, model) {
-  return !model || (Array.isArray(host.models) && host.models.includes(model));
+function compatibleProjectModel(host, model) {
+  return model && Array.isArray(host?.models) && host.models.includes(model) ? model : '';
 }
 
 function placementFields(session, target) {
@@ -49,8 +49,8 @@ function placementFields(session, target) {
   const model = session.chatPreferences?.model;
   return {
     ...fields,
-    ...(!modelCompatible(target.host, session.preferredModel) ? { preferredModel: '' } : {}),
-    ...(model?.value?.mode === 'pinned' && !modelCompatible(target.host, model.value.id) ? {
+    ...(session.preferredModel && !compatibleProjectModel(target.host, session.preferredModel) ? { preferredModel: '' } : {}),
+    ...(model?.value?.mode === 'pinned' && !compatibleProjectModel(target.host, model.value.id) ? {
       chatPreferences: { ...session.chatPreferences, model: { revision: model.revision + 1, value: null } },
     } : {}),
   };
@@ -114,29 +114,36 @@ function ownsTransition(session, latest) {
 // The session lease serializes terminal receipts and context transitions. The queue
 // reservation is separate and must be checked again inside each transition CAS.
 async function ensureProjectLeadHost(store, session, hosts, {
-  requestedHostId = '', automatic = false, allowFallback = false, preparationOwner = '', excludeMessageId = '',
+  requestedHostId = '', automatic = false, preparationOwner = '', excludeMessageId = '', beforePlacement,
 } = {}) {
   const project = await activeProjectForLead(store, session);
   if (!project) throw projectLeadConflict();
   const current = currentProjectHost(project, session, hosts);
   if (!automatic && (!requestedHostId || requestedHostId === session.hostId) && current
     && workspaceFields(current).agentType === session.agentType) {
+    await beforePlacement?.();
     return session;
   }
-  const target = chooseProjectHost(automatic ? { ...project, defaultHostId: '' } : project, hosts, requestedHostId)
-    || (allowFallback && chooseProjectHost(project, hosts));
+  const target = chooseProjectHost(automatic ? { ...project, defaultHostId: '' } : project, hosts, requestedHostId);
   if (!target) throw noHost();
   const placement = workspaceFields(target);
-  if (current && placement.hostId === session.hostId && placement.agentType === session.agentType) return session;
+  const runnerChanged = placement.hostId !== session.hostId || placement.agentType !== session.agentType;
+  if (current && !runnerChanged) {
+    await beforePlacement?.();
+    return session;
+  }
   const pending = await store.listPendingTurns(session.hostId, { limit: 1, sessionId: session.sessionId, metadataOnly: true });
+  const canMove = (latest) => ownsTransition(session, latest) && matchesCoordinator(project, latest)
+    && !latest.hidden && !latest.archivedAt && !latest.rolloverTargetId
+    && (!latest.queueDispatch || (preparationOwner && latest.queueDispatch.leaseOwner === preparationOwner))
+    && !(current && (pending.length || isProjectSessionBusy({ ...latest, queueDispatch: null }, current.host)
+      || Object.keys(latest.superMasterActiveTurns || {}).length));
+  if (!canMove(session)) throw busy();
   const { messages, activeWorkOrders } = await projectCheckpointInputs(store, session, excludeMessageId);
-  const { session: updated, result: retired } = await store.mutateSession(session.sessionId, (latest) => {
-    if (!ownsTransition(session, latest) || latest.archivedAt || latest.rolloverTargetId
-      || (latest.queueDispatch && (!preparationOwner || latest.queueDispatch.leaseOwner !== preparationOwner))
-      || (current && (pending.length || isProjectSessionBusy({ ...latest, queueDispatch: null }, current.host)
-        || Object.keys(latest.superMasterActiveTurns || {}).length))) {
-      return { abort: true };
-    }
+  if (runnerEpoch(session) >= MAX_RUNNER_EPOCH) throw busy();
+  await beforePlacement?.();
+  const { session: updated, result: retired } = await store.mutateSession(session.sessionId, async (latest) => {
+    if (!canMove(latest) || !await activeProjectForLead(store, latest)) return { abort: true };
     const transition = projectCheckpointPatch(latest, messages, activeWorkOrders);
     const retiredIds = [...new Set([...Object.keys(latest.queueActiveTurns || {}), ...Object.keys(latest.superMasterActiveTurns || {})])];
     return { patch: {
@@ -146,15 +153,22 @@ async function ensureProjectLeadHost(store, session, hosts, {
       superMasterRetiredTurns: [...(latest.superMasterRetiredTurns || []),
         ...retiredIds.map((turnId) => ({ hostId: latest.hostId, turnId }))].slice(-50),
       superMasterActiveTurns: {}, queueActiveTurns: {}, queueOutbox: [],
+      ...(runnerChanged ? { queuedTurns: (latest.queuedTurns || []).map((item) => ({
+        ...item, model: compatibleProjectModel(target.host, item.model),
+      })) } : {}),
       queueVersion: (latest.queueVersion || 0) + 1,
     }, result: retiredIds };
   });
   if (!retired) throw busy();
   if (retired.length) {
-    await store.appendMessage(session.sessionId, {
-      messageId: `m_project_switch_${runnerEpoch(updated)}`, role: 'system',
-      content: '原宿主已无法执行。已切换宿主；原回合的执行结果未确认，不会自动重试。已保留历史与待发送队列。',
-    }, { insertOnly: true });
+    try {
+      await store.appendMessage(session.sessionId, {
+        messageId: `m_project_switch_${runnerEpoch(updated)}`, role: 'system',
+        content: '原宿主已无法执行。已切换宿主；原回合的执行结果未确认，不会自动重试。已保留历史与待发送队列。',
+      }, { insertOnly: true });
+    } catch (error) {
+      console.warn('[project-lead] Could not record retired turn notice after host switch.', session.sessionId, error.message);
+    }
   }
   if (pending.length) {
     try {
@@ -257,7 +271,7 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
     rolloverTargetId: nextId, rolloverForce, rolloverCarriedTurns } = session;
   if (!next) {
     const queuedTurns = (rolloverCarriedTurns || []).map((item) => ({
-      ...item, replyTo: null, model: modelCompatible(target.host, item.model) ? item.model : '',
+      ...item, replyTo: null, model: compatibleProjectModel(target.host, item.model),
     }));
     next = await store.createSession({
       sessionId: nextId, memberId, projectId, projectRepo, sessionRole, title, workspaceKey, chatPreferences,
@@ -295,6 +309,6 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
 }
 
 module.exports = {
-  compactProjectLead, currentProjectHost, ensureProjectLeadHost, projectCheckpointInputs, projectCheckpointPatch,
+  compactProjectLead, compatibleProjectModel, currentProjectHost, ensureProjectLeadHost, projectCheckpointInputs, projectCheckpointPatch,
   projectHandoverContext, projectLeadConflict, projectLeadRunnerPayload, resetProjectLead, rolloverProjectLead, workspaceFields,
 };

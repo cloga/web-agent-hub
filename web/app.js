@@ -6443,7 +6443,10 @@
       settingsTitle: (project) => coordinatorSettingsTitle(project),
       chiefRole: () => branding.displayRole('chief'),
       openSettings: openLeadSettings,
-      rememberSession: (session) => rememberSuperMasterTransition(session),
+      rememberSession: (session, queue) => {
+        rememberSuperMasterTransition(session);
+        if (queue) serverQueue.accept(queue, session.sessionId);
+      },
     });
     for (const section of orderSidebarSections({
       'super-master': smSec,
@@ -10386,11 +10389,8 @@
         method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId, ...(action === 'reset' ? { carryQueue } : {}) }),
       });
       rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
-      if (action === 'reset') {
-        state.queuePausedMap?.delete(active.sessionId);
-        state.queueLocks?.delete(active.sessionId);
-        state.queueRecoveryErrors?.delete(active.sessionId);
-      }
+      if (data.previousQueue) serverQueue.accept(data.previousQueue, data.previousSession?.sessionId);
+      if (data.queue) serverQueue.accept(data.queue, data.session.sessionId);
       window.HubProjects?.remember(data.project);
       if (state.activeSessionId !== startingSessionId) return;
       if (data.session.sessionId !== active.sessionId) {

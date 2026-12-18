@@ -51,6 +51,7 @@
     coordinatorLeadAutomatic: ['自动选择健康匹配节点', 'Automatically choose a healthy matching agent'],
     coordinatorSwitch: ['切换宿主', 'Switch host'],
     coordinatorHostSwitched: ['已更新承载宿主。', 'Hosting agent updated.'],
+    coordinatorPlacementDeferred: ['项目已保存，但未能切换宿主。请检查宿主是否在线且匹配主仓库，再重试。', 'Project saved, but the host was not switched. Check for an online host with the primary repository and retry.'],
     coordinatorReady: ['可执行', 'Execution ready'], coordinatorNotReady: ['不可执行', 'Execution unavailable'],
     coordinatorPushReady: ['工作区可推送', 'Push-ready workspace'], coordinatorPushUnverified: ['推送未验证', 'Push unverified'],
     coordinatorPrReady: ['工作区可创建 PR', 'PR-ready workspace'], coordinatorPrUnverified: ['PR 未验证', 'PR unverified'],

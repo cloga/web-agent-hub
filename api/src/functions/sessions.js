@@ -13,7 +13,7 @@ const {
   isInteractiveProjectLead, isProjectCoordinator,
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
-const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
+const { compatibleProjectModel, ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
@@ -2748,11 +2748,13 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         if (!error.code?.startsWith('PROJECT_')) throw error;
         return { status: error.status, jsonBody: { error: error.message, code: error.code } };
       }
+      const runnerChanged = target.hostId !== current.hostId || target.agentType !== current.agentType;
+      const turnBody = runnerChanged ? { ...body, model: compatibleProjectModel(hostMap.get(target.hostId), body.model) } : body;
       const response = await submitDirectTurn({
-        store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
+        store, session: target, member, hostMap, nodeMap, body: turnBody, prompt, attachments, pageContext,
         executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
       });
-      if (target.hostId !== session.hostId && response.status < 300) response.jsonBody.session = target;
+      if (response.status < 300 && (runnerChanged || target.hostId !== session.hostId)) response.jsonBody.session = target;
       return response;
     }, { waitMs: 3000, preparationOwner: options.preparationOwner });
   }

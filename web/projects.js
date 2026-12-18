@@ -526,8 +526,13 @@
           renderList(current);
         } else {
           rememberProject(current, data.project);
-          if (data.session) current.rememberSession(data.session);
+          if (data.session) current.rememberSession(data.session, data.queue);
           if (current.ledger?.projectId === project?.projectId) void refreshLedger(current);
+          if (data.placementWarning) {
+            line.dataset.state = 'error';
+            line.textContent = t('coordinatorPlacementDeferred');
+            return;
+          }
         }
         if (panel.isConnected) close();
       } catch (error) {
@@ -743,11 +748,16 @@
         if (prefer) savedId = data.project.defaultHostId;
         rememberProject(current, data.project);
         if (data.session) {
-          current.rememberSession(data.session);
+          current.rememberSession(data.session, data.queue);
           const selectedHost = projectMatches.find((host) => host.hostId === data.session.hostId);
           boundHost = { hostId: data.session.hostId, displayName: selectedHost?.displayName, eligible: true };
         }
-        feedback.textContent = t(prefer && !data.session ? 'coordinatorSaved' : 'coordinatorHostSwitched');
+        if (data.placementWarning) {
+          feedback.dataset.state = 'error';
+          feedback.textContent = t('coordinatorPlacementDeferred');
+        } else {
+          feedback.textContent = t(prefer && !data.session ? 'coordinatorSaved' : 'coordinatorHostSwitched');
+        }
         await loadHosts();
       } catch (error) {
         feedback.dataset.state = 'error';

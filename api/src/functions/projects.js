@@ -7,6 +7,7 @@ const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { normalizeGitRepoSpec } = require('../lib/groupChat');
 const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
+const { queueSnapshot } = require('../lib/sessionQueue');
 const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
 const { handleProjectMemories } = require('./memory');
@@ -157,6 +158,37 @@ function projectSettings(project) {
   return { ...project, leadLocalEditPolicy: getProjectLeadLocalEditPolicy(project) };
 }
 
+async function reconcilePlacementQueue(store, result) {
+  const { broadcastSessionQueue, drainSessionQueue } = require('./sessionQueue');
+  const { session, reset, previousSession } = result;
+  const publish = async (record) => {
+    try {
+      await broadcastSessionQueue(record);
+    } catch (error) {
+      console.warn('[project-lead] Queue broadcast failed; clients will reconcile by polling.', record.sessionId, error.message);
+    }
+  };
+  await Promise.all([publish(session), ...(reset && previousSession ? [publish(previousSession)] : [])]);
+  let latest;
+  if (session.queuedTurns?.length) {
+    try {
+      await drainSessionQueue(store, session.sessionId);
+    } catch (error) {
+      console.warn('[project-lead] Queue drain deferred to recovery.', session.sessionId, error.message);
+    }
+  }
+  try {
+    latest = await store.getSession(session.sessionId);
+    if (!latest) console.warn('[project-lead] Session missing during queue refresh.', session.sessionId);
+  } catch (error) {
+    console.warn('[project-lead] Queue refresh deferred to polling.', session.sessionId, error.message);
+  }
+  return {
+    ...result, ...(latest ? { session: latest, queue: queueSnapshot(latest) } : {}),
+    ...(reset && previousSession ? { previousQueue: queueSnapshot(previousSession) } : {}),
+  };
+}
+
 const handleProject = ownerRoute(async (request, store, member) => {
   const input = request.method === 'PATCH' ? await readJson(request) : null;
   const existing = await getProject(request, store, member, { localEditUpdate: input != null && Object.hasOwn(input, 'leadLocalEditPolicy') });
@@ -168,23 +200,43 @@ const handleProject = ownerRoute(async (request, store, member) => {
   const project = applyProjectInput(input, {
     ownerMemberId: member.memberId, projectId: existing.projectId, existing, nowMs: Date.now(),
   });
-  if (!project.archived && !existing.archived && existing.coordinatorSessionId && !existing.coordinatorPending) {
-    const bound = await store.getSession(existing.coordinatorSessionId);
-    if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden && !bound.rolloverTargetId) {
-      const { hosts } = await loadProjectHosts(store);
-      const changed = project.defaultHostId !== (existing.defaultHostId || '');
-      if (changed || !currentProjectHost(existing, bound, hosts)) {
-        return withSuperMasterLease(store, bound.sessionId, async (current) => {
-          const session = await ensureProjectLeadHost(store, current, hosts, {
-            requestedHostId: project.defaultHostId, automatic: changed && !project.defaultHostId, allowFallback: !changed,
+  const changed = project.defaultHostId !== (existing.defaultHostId || '');
+  let saved;
+  const persist = async () => { saved = await store.saveProject(member.memberId, project, { expected: existing }); };
+  if (!changed) await persist();
+  let placement;
+  try {
+    if (!project.archived && !existing.archived && existing.coordinatorSessionId && !existing.coordinatorPending) {
+      const bound = await store.getSession(existing.coordinatorSessionId);
+      if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden && !bound.rolloverTargetId) {
+        const { hosts } = await loadProjectHosts(store);
+        const active = currentProjectHost(existing, bound, hosts);
+        if (changed || !active || workspaceFields(active).agentType !== bound.agentType) {
+          placement = await withSuperMasterLease(store, bound.sessionId, async (current) => {
+            const session = await ensureProjectLeadHost(store, current, hosts, {
+              requestedHostId: changed ? project.defaultHostId : '', automatic: changed && !project.defaultHostId,
+              beforePlacement: changed ? persist : undefined,
+            });
+            return reply(200, { session });
           });
-          const saved = await store.saveProject(member.memberId, project, { expected: existing });
-          return reply(200, { project: saved, session });
-        });
+        }
       }
     }
+  } catch (error) {
+    if (!saved) throw error;
+    if (['PROJECT_NO_HOST', 'PROJECT_COORDINATOR_BUSY', 'PROJECT_SESSION_UNAVAILABLE'].includes(error.code)) {
+      return reply(200, { project: saved, placementWarning: { code: error.code, error: error.message } });
+    }
+    console.warn('[project-lead] Project saved but placement reconciliation failed.', project.projectId, error.message);
+    return reply(200, { project: saved, placementWarning: {
+      code: 'PROJECT_PLACEMENT_DEFERRED', error: 'Could not refresh the Project Lead host. Retry the host switch.',
+    } });
   }
-  return reply(200, { project: await store.saveProject(member.memberId, project, { expected: existing }) });
+  if (placement?.status === 409) {
+    return saved ? reply(200, { project: saved, placementWarning: placement.jsonBody }) : placement;
+  }
+  if (!saved) await persist();
+  return reply(200, placement ? await reconcilePlacementQueue(store, { project: saved, ...placement.jsonBody }) : { project: saved });
 });
 
 const handleProjectHosts = ownerRoute(async (request, store, member) => {
@@ -321,7 +373,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (bound && (!inactive || bound.rolloverTargetId || action)) {
     if (!matchesCoordinator(project, bound) || (requestedSessionId && requestedSessionId !== reservedId)) throw coordinatorBound();
     const { hosts } = await loadProjectHosts(store);
-    return withSuperMasterLease(store, reservedId, async (session) => {
+    const result = await withSuperMasterLease(store, reservedId, async (session) => {
       project = await getProject(request, store, member);
       if (project.archived || project.coordinatorPending || !matchesCoordinator(project, session)) throw projectLeadConflict();
       const host = hosts.find((item) => item.hostId === session.hostId);
@@ -333,8 +385,15 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
       }
       if (action === 'compact') return reply(201, { project, ...await compactProjectLead(store, session, host) });
       const updated = await ensureProjectLeadHost(store, session, hosts, { requestedHostId, automatic: hasHost && body.hostId === '' });
-      return reply(200, { project, sessionId: updated.sessionId, session: updated });
+      return {
+        ...reply(200, { project, sessionId: updated.sessionId, session: updated }),
+        reconcileQueue: hasHost || updated.runnerEpoch !== session.runnerEpoch,
+      };
     });
+    const { reconcileQueue, ...response } = result;
+    const { status, jsonBody } = response;
+    return reconcileQueue || jsonBody.reset
+      ? reply(status, await reconcilePlacementQueue(store, jsonBody)) : response;
   }
 
   // An archived row retains its transcript, so a replacement needs a different stable ID.

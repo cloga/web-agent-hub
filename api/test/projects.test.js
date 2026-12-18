@@ -353,7 +353,8 @@ async function fixture(t, members, kind = 'memory') {
   const metadata = new MemoryStore();
   const store = kind === 'azure' ? azureFixture()[0] : metadata;
   if (store !== metadata) {
-    for (const method of ['listHosts', 'getHost', 'listAgentNodes', 'listSuperMasterMemory', 'listWorkOrders', 'getAzureConfig']) {
+    for (const method of ['listHosts', 'getHost', 'listAgentNodes', 'listSuperMasterMemory', 'listWorkOrders', 'getAzureConfig',
+      'getAgentNode', 'upsertHost']) {
       store[method] = metadata[method].bind(metadata);
     }
   }
@@ -1605,7 +1606,7 @@ for (const action of ['live lease', 'clear queue', 'host failover']) {
       return packet;
     });
     const prompt = 'Take over this accepted input exactly once';
-    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt, model: 'dsh-only' }), params: { sessionId } });
     if (during) {
       if (cleared) {
         assert.equal(cleared.status, 200);
@@ -1625,6 +1626,7 @@ for (const action of ['live lease', 'clear queue', 'host failover']) {
     assert.equal(pending.turnId, response.jsonBody.turnId);
     assert.equal(pending.envelope.payload.sourceMessageId, response.jsonBody.message.messageId);
     assert.equal(pending.envelope.payload.runnerEpoch, action === 'host failover' ? 2 : 1);
+    assert.equal(pending.envelope.payload.model || '', action === 'host failover' ? '' : 'dsh-only');
     assert.deepEqual(duplicates, []);
     assert.deepEqual(await store.listPendingTurns(hostId === 'dsh' ? 'copilot' : 'dsh'), []);
     const session = await store.getSession(sessionId);
@@ -1795,6 +1797,110 @@ test('Project Lead explicit, automatic, and PATCH recovery replace stale placeme
   assert.ok(hosts.jsonBody.matchingHosts.every((host) => host.primaryMatch));
 });
 
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: Project metadata and local-edit policy save without a matching host`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody;
+    await store.upsertHost({ ...await store.getHost('dsh'), workspaceTree: [] });
+    await store.upsertHost({ ...await store.getHost('copilot'), status: 'offline' });
+    const patch = (body) => handleProject(req('PATCH', 'owner', body, projectId));
+    const metadata = { description: 'Owner can edit while offline', leadLocalEditPolicy: 'allow_local_edit' };
+    const saved = await patch(metadata);
+    assert.equal(saved.status, 200);
+    assert.equal(saved.jsonBody.placementWarning.code, 'PROJECT_NO_HOST');
+    assert.equal(saved.jsonBody.project.description, metadata.description);
+    assert.equal((await store.getProject('owner', projectId)).leadLocalEditPolicy, metadata.leadLocalEditPolicy);
+    for (const defaultHostId of ['copilot', '']) {
+      const rejected = await patch({ defaultHostId, description: 'Do not partially save an invalid host selection' });
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.jsonBody.code, 'PROJECT_NO_HOST');
+      assert.equal((await store.getProject('owner', projectId)).description, metadata.description);
+      assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+    }
+  });
+
+  test(`${kind}: a rejected Project write never moves the Lead or advances its queue and runner epochs`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+    await handleProjects(req('POST', 'owner', { ...input, slug: 'already-used' }));
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody;
+    await store.updateSession(sessionId, { preferredModel: 'old-model',
+      queuedTurns: [{ id: 'q_model', prompt: 'Keep me', model: 'old-model', createdBy: 'owner' }] });
+    const before = await store.getSession(sessionId);
+    const rejected = await handleProject(req('PATCH', 'owner', { slug: 'already-used', defaultHostId: 'copilot' }, projectId));
+    assert.equal(rejected.jsonBody.code, 'PROJECT_SLUG_EXISTS');
+    const saveProject = store.saveProject.bind(store);
+    t.mock.method(store, 'saveProject', async (ownerId, project, options) => {
+      await saveProject(ownerId, { ...options.expected, description: 'Concurrent edit' }, options);
+      return saveProject(ownerId, project, options);
+    });
+    const conflict = await handleProject(req('PATCH', 'owner', { defaultHostId: 'copilot' }, projectId));
+    assert.equal(conflict.jsonBody.code, 'PROJECT_CHANGED');
+    assert.equal((await store.getProject('owner', projectId)).description, 'Concurrent edit');
+    const after = await store.getSession(sessionId);
+    for (const field of ['hostId', 'runnerEpoch', 'queueVersion', 'preferredModel', 'queuedTurns']) {
+      assert.deepEqual(after[field], before[field], field);
+    }
+    assert.equal((await store.getProject('owner', projectId)).defaultHostId, 'dsh');
+  });
+}
+
+for (const action of ['switchHost', 'change preference', 'repair stale host']) {
+  test(`Project Lead ${action} publishes and drains only compatible queued inputs after placement`, async (t) => {
+    const store = await fixture(t, ownerMembers, action === 'switchHost' ? 'azure' : 'memory');
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    const { sessionId } = (await open({})).jsonBody;
+    await store.upsertHost({ ...await store.getHost('copilot'), models: ['shared-model'] });
+    await store.updateSession(sessionId, { queuedTurns: [
+      { id: 'q_unavailable', prompt: 'Run the first input', model: 'old-model', createdBy: 'owner' },
+      { id: 'q_shared', prompt: 'Keep the compatible model', model: 'shared-model', createdBy: 'owner' },
+    ] });
+    if (action === 'repair stale host') await store.upsertHost({ ...await store.getHost('dsh'), workspaceTree: [] });
+    process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+    const events = [];
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const event = JSON.parse(init.body);
+      events.push(event);
+      if (action === 'change preference' && event.type === 'session.queue.updated' && events.length === 1) {
+        return { ok: false, status: 503, text: async () => 'PubSub unavailable' };
+      }
+      return { ok: true, status: 202 };
+    });
+    const result = action === 'switchHost' ? await open({ action, fromSessionId: sessionId, hostId: 'copilot' })
+      : await handleProject(req('PATCH', 'owner', action === 'change preference'
+        ? { defaultHostId: 'copilot' } : { name: 'Updated Platform' }, projectId));
+    assert.equal(result.status, 200);
+    assert.equal(result.jsonBody.session.hostId, 'copilot');
+    assert.deepEqual((await store.listPendingTurns('copilot')).map(({ turnId }) => turnId), ['t_q_unavailable']);
+    assert.deepEqual(await store.listPendingTurns('dsh'), []);
+    assert.deepEqual(result.jsonBody.queue.queuedTurns.map(({ model }) => model), ['shared-model']);
+    assert.deepEqual(result.jsonBody.queue.queuedTurns, (await store.getSession(sessionId)).queuedTurns);
+    const queueEvents = events.filter((event) => event.type === 'session.queue.updated' && event.sessionId === sessionId);
+    assert.deepEqual(queueEvents[0].payload.queuedTurns.map(({ model }) => model), ['', 'shared-model']);
+    assert.ok(queueEvents.some(({ payload }) => payload.queueVersion === result.jsonBody.queue.queueVersion));
+    assert.ok(!events.find(({ type }) => type === 'turn.start').payload.model);
+  });
+}
+
+test('Project Lead host switch leaves a paused queue fenced and clears its incompatible model', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const { sessionId } = (await open({ hostId: 'dsh' })).jsonBody;
+  const queuePaused = { interruptedTurnId: 'interrupted', pausedAt: new Date().toISOString() };
+  await store.updateSession(sessionId, {
+    queuePaused, queuedTurns: [{ id: 'keep', prompt: 'Do not dispatch yet', model: 'old-model', createdBy: 'owner' }],
+  });
+  const moved = await open({ action: 'switchHost', fromSessionId: sessionId, hostId: 'copilot' });
+  assert.equal(moved.status, 200);
+  assert.equal(moved.jsonBody.session.hostId, 'copilot');
+  assert.deepEqual(moved.jsonBody.queue.queuePaused, queuePaused);
+  assert.equal(moved.jsonBody.queue.queuedTurns[0].model, '');
+  assert.deepEqual(await store.listPendingTurns('copilot'), []);
+});
+
 for (const missing of ['workspace', 'online status']) {
   test(`Project Lead rollover routes around a host missing ${missing}`, async (t) => {
     const store = await fixture(t, ownerMembers);
@@ -1817,7 +1923,7 @@ for (const missing of ['workspace', 'online status']) {
 
 for (const carryQueue of [true, false]) {
   test(`Project Lead reset fences running turns, ${carryQueue ? 'carries' : 'drops'} the pending queue, and lists only readable phases`, async (t) => {
-    const store = await fixture(t, ownerMembers);
+    const store = await fixture(t, ownerMembers, carryQueue ? 'azure' : 'memory');
     const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
     const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
     const { sessionId } = (await open({})).jsonBody;
@@ -1829,6 +1935,12 @@ for (const carryQueue of [true, false]) {
     await store.updateSession(sessionId, { queuedTurns: [{ id: 'q_previous', prompt: 'Next task', model: 'old-model',
       clientItemId: 'queued-input', createdBy: 'owner' }] });
     await store.upsertHost({ ...await store.getHost('dsh'), workspaceTree: [] });
+    process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+    const events = [];
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      events.push(JSON.parse(init.body));
+      return { ok: true, status: 202 };
+    });
     const body = { action: 'reset', fromSessionId: sessionId, carryQueue };
     assert.equal((await open({ ...body, carryQueue: 'false' })).status, 400);
     await withSuperMasterLease(store, sessionId, async () => assert.equal((await open(body)).status, 409));
@@ -1845,13 +1957,24 @@ for (const carryQueue of [true, false]) {
     assert.equal(await store.getPendingTurn('dsh', turnId), null);
     assert.deepEqual(await filterQueuePendingTurns(store, [pending], { forHostPoll: true }), []);
     assert.equal(message.resetMeta.carriedQueueCount, Number(carryQueue));
-    assert.equal(session.queuedTurns?.length || 0, Number(carryQueue));
+    assert.deepEqual(result.jsonBody.queue.queuedTurns, []);
+    assert.equal(result.jsonBody.previousQueue.sessionId, sessionId);
+    assert.deepEqual(result.jsonBody.previousQueue.queuedTurns, []);
+    const snapshots = events.filter(({ type }) => type === 'session.queue.updated');
+    assert.ok(snapshots.some(({ sessionId: id, payload }) => id === sessionId && !payload.queuedTurns.length));
+    const newSnapshot = snapshots.find(({ sessionId: id }) => id === session.sessionId);
+    assert.equal(newSnapshot.payload.queuedTurns.length, Number(carryQueue));
+    const delivered = await store.listPendingTurns('copilot');
+    assert.equal(delivered.length, Number(carryQueue));
     if (carryQueue) {
-      const [item] = session.queuedTurns;
+      const [item] = newSnapshot.payload.queuedTurns;
       assert.equal(item.prompt, 'Next task');
       assert.equal(item.sessionId, session.sessionId);
       assert.notEqual(item.id, 'q_previous');
       assert.equal(item.model, '');
+      assert.equal(delivered[0].turnId, `t_${item.id}`);
+      assert.equal(delivered[0].sessionId, session.sessionId);
+      assert.match(delivered[0].envelope.payload.prompt, /Next task/);
     }
     assert.equal((await open(body)).status, 409);
 
@@ -1889,7 +2012,9 @@ test('a failed Project Lead successor write can resume the same reset without lo
   const retry = await open({ ...reset, carryQueue: false });
   assert.equal(retry.status, 201);
   assert.equal(retry.jsonBody.sessionId, previous.rolloverTargetId);
-  assert.deepEqual(retry.jsonBody.session.queuedTurns.map(({ prompt }) => prompt), ['Keep this input']);
+  const [delivered, ...duplicates] = await store.listPendingTurns(retry.jsonBody.session.hostId);
+  assert.match(delivered.envelope.payload.prompt, /Keep this input/);
+  assert.deepEqual(duplicates, []);
 });
 
 test('opening a project replaces an archived coordinator without removing its history', async (t) => {
