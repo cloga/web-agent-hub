@@ -1779,6 +1779,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     if (chosen) {
       targetHostIds.push(chosen.hostId);
       workspaceOverrides = { [chosen.hostId]: chosen.workspaceId };
+      if (selectedProfile?.model && !modelOverrides[chosen.hostId]) {
+        modelOverrides[chosen.hostId] = selectedProfile.model;
+      }
     }
   }
   let followupSpec = null;
@@ -2071,8 +2074,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         workspaceId: workspaceOverrides[pinnedHostId] || '',
         executionMode,
         taskType,
-        modelOverride: modelOverrides[pinnedHostId] || (typeof body.modelOverride === 'string' ? body.modelOverride.trim() : ''),
-        reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : '',
+        ...(selectedProfile ? { profileId: selectedProfile.id, profileName: selectedProfile.name } : {}),
+        modelOverride: modelOverrides[pinnedHostId]
+          || (typeof body.modelOverride === 'string' && body.modelOverride.trim())
+          || selectedProfile?.model
+          || '',
+        reasoningEffort: rawWorkOrderEffort,
         acceptanceCriteria,
         followup: rawFollowupInput || null,
         wakeOnTerminal,
@@ -2086,6 +2093,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       configSnapshot: {
         executionMode,
         taskType,
+        ...(selectedProfile ? { profileId: selectedProfile.id, profileName: selectedProfile.name } : {}),
         ...(requiredToolchains.length ? { requiredToolchains } : {}),
         detectedHighRiskActions: Array.isArray(body.riskActions) && body.riskActions.some((action) => String(action || '').trim())
           ? gate.detectedHighRiskActions : [],

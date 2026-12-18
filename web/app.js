@@ -10012,6 +10012,9 @@
       const existingPacks = (smPanelState.draftPolicy && Array.isArray(smPanelState.draftPolicy.capabilityPacks))
         ? smPanelState.draftPolicy.capabilityPacks
         : [];
+      const existingProfiles = (smPanelState.draftPolicy && Array.isArray(smPanelState.draftPolicy.agentProfiles))
+        ? smPanelState.draftPolicy.agentProfiles
+        : [];
       smPanelState.draftPolicy = {
         version: 1,
         defaultDecision: 'allow',
@@ -10022,9 +10025,11 @@
         actionRules,
         customGuards: [],
         capabilityPacks: existingPacks,
+        agentProfiles: existingProfiles,
       };
       renderSuperMasterPolicyForm();
-      if (els.smPolicyStatus) els.smPolicyStatus.textContent = '已恢复行为策略与权限护栏默认值（保留能力包配置），点击「保存配置」生效';
+      renderSuperMasterAgentProfiles();
+      if (els.smPolicyStatus) els.smPolicyStatus.textContent = '已恢复行为策略与权限护栏默认值（保留能力包与专家画像），点击「保存配置」生效';
     });
   }
   if (els.smSettingsHostSelect) {
