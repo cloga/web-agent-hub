@@ -12725,7 +12725,7 @@
               : activeSession?.isSuperMaster && (!activeSession.sessionRole || activeSession.sessionRole === 'super_master')
                 ? branding.displayRole('chief') : activeSession?.title || '当前会话';
             const reason = typeof result.steerDeclinedMessage === 'string' && result.steerDeclinedMessage.trim();
-            showTurnRailPreview(title, reason || '无法立即插队；消息保留在原队列位置。', 4000);
+            showTurnRailPreview(title, reason || '无法立即插队；消息保留在原队列位置。', 4000, { tone: 'error' });
           }
           await refreshQueue(item.sessionId);
           if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
