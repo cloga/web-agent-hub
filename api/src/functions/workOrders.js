@@ -4560,12 +4560,24 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const controlled = Boolean(claimHostId || spec.candidateHostIds?.length);
   const roomSession = await store.getSession(roomId);
   const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
+  const projectScoped = Boolean(wo.projectId || isProjectCoordinator(roomSession));
+  const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
+  const projectRouteAllowed = async (session) => {
+    if (!isProjectCoordinator(session) || member?.role !== ROLES.OWNER) return false;
+    const project = session.archivedAt ? (await resolveProjectPhase(store, session))?.project
+      : await activeCoordinatorProject(store, session);
+    const repo = normalizeProjectRepo(targetRepo);
+    return Boolean(project && member.memberId === project.ownerMemberId && projectOwnsOrder(project, wo, session)
+      && repo && repo === normalizeProjectRepo(wo.configSnapshot?.projectRepo));
+  };
+  const isArchivedPhase = (session) => Boolean(session?.archivedAt && (session.isSuperMaster || isProjectCoordinator(session)));
+  if (projectScoped && !await projectRouteAllowed(roomSession)) return noChange('room_ineligible');
   let maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : null;
   if (controlled) {
     if (claimHostId && !queuedClaimHostIds(wo).includes(claimHostId)) return noChange('outside_target_scope');
     maps ||= await loadNodeAndHostMaps(store);
     if (claimHostId && !canMemberAccessAgentNode(member, claimHostId, maps.nodeMap.get(claimHostId))) return noChange('acl_denied');
-    if (!isWorkOrderOwnerSession(roomSession) || (claimHostId && roomSession.archivedAt)
+    if (!isWorkOrderOwnerSession(roomSession) || (claimHostId && roomSession.archivedAt && !projectScoped)
       || !canMemberAccessSession(member, roomSession, maps.nodeMap.get(roomSession.hostId), maps.nodeMap)) return noChange('room_ineligible');
   }
   const hasConflicts = Boolean(wo.conflictScope || wo.conflictPaths?.length);
@@ -4595,7 +4607,6 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     return read;
   });
   const nowIso = new Date(nowMs).toISOString();
-  const isArchivedPhase = (session) => session?.isSuperMaster && session.archivedAt;
   const persistEvaluation = async ({ archivedPhase = false, leaseToken = '', evaluation = depEval } = {}) => {
     const closedPrerequisitePr = archivedPhase && evaluation.blockers.some(({ kind, repo, prNumber }) =>
       kind === 'pr_merged' && closedUnmergedPrs.has(`${repo}#${prNumber}`));
@@ -4625,18 +4636,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   if (!member) return { changed: false, state: 'missing_member' };
   const preferredHostId = spec.targetHostId || wo.targetHostId || wo.targetHostIds?.[0] || '';
   const preferredWorkspaceId = preferredHostId ? spec.workspaceId || '' : '';
-  const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
   const isWriteTask = requiresRepoWrite(execMode);
   const requiredToolchains = wo.configSnapshot?.requiredToolchains;
   const taskType = spec.taskType || wo.taskType || 'implementation';
   const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
-  const projectScoped = Boolean(wo.projectId);
-  const projectRouteAllowed = async (session) => {
-    const project = await activeCoordinatorProject(store, session);
-    return project && member.role === ROLES.OWNER && member.memberId === project.ownerMemberId && projectOwnsOrder(project, wo);
-  };
-  if (projectScoped && !await projectRouteAllowed(roomSession)) return noChange('room_ineligible');
   const checkedRoute = async (targetHostId, currentRoom, currentMaps, at, loads) => {
     const reject = (reason) => ({ candidate: null, reason });
     if (!queuedClaimHostIds(wo).includes(targetHostId)) return reject('outside_target_scope');

@@ -447,7 +447,7 @@ function projectMatchingHosts(project, hosts, nowMs) {
     || a.hostId.localeCompare(b.hostId)).slice(0, 20);
 }
 
-function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, nowMs }) {
+function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, nowMs }) {
   const repos = projectRepos(project);
   const matchingHosts = hosts.flatMap((host) => {
     if (!host.registered || !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false
@@ -465,7 +465,8 @@ function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, no
       controlPlane: { toolchains }, resourcePressure, loadSummary, workspaces }];
   }).sort((a, b) => a.hostId.localeCompare(b.hostId));
   const activeOrders = workOrders.filter((order) => {
-    return projectOwnsOrder(project, order) && !isInternalWorkOrder(order)
+    const phase = phaseById.get(order.roomId);
+    return phase && projectOwnsOrder(project, order, phase) && !isInternalWorkOrder(order)
       && !order.closedAt && !order.archivedAt && !order.supersededBy && !order.stoppedAt
       && !order.humanResolvedAt && !CLOSED.has(order.status) && !CLOSED.has(order.verificationStatus)
       && (ACTIVE.has(order.status) || order.status === 'queued_blocked' || order.status === 'pending_verification'

@@ -14,7 +14,7 @@ const { queueRoutingBinding } = require('./sessionQueue');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const {
   activeCoordinatorProject, isProjectCoordinator, isReadableProjectPhase, projectLedgerContainsOrder, PROJECT_COORDINATOR_SCOPE_DENIED,
-  normalizeRepo: normalizeProjectRepo,
+  normalizeRepo: normalizeProjectRepo, projectBackgroundWakeFields,
 } = require('./projects');
 
 const WATCH_BATCH_WAKE = 'watch_batch_wake';
@@ -69,6 +69,7 @@ async function canWatchOrder(store, session, member, order, nodeMap) {
   const room = await store.getSession(order.roomId);
   const inLedger = project
     ? isReadableProjectPhase(project, room) && projectLedgerContainsOrder(project, room, order)
+      && Boolean(normalizeProjectRepo(orderRepo(order)))
     : room && (room.kind === 'room' || room.isSuperMaster);
   return Boolean(inLedger && !room.hidden
     && nodeMap.get(session.hostId)?.enabled !== false
@@ -356,9 +357,9 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
         ownerSessionId: batch.ownerSuperMasterSessionId, runnerSessionId: runner.sessionId, turnId: wake.turnId, quietPolicy },
     }, { insertOnly: true });
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
-      ...superMasterRunnerPayload(runner, { background: true }), nativeContextEligible: false,
-      nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined, isSuperMaster: true,
-      ...(project ? { sessionRole: runner.sessionRole, workspacePath: runner.workspacePath } : {}),
+      ...(project ? projectBackgroundWakeFields(project, runner)
+        : { ...superMasterRunnerPayload(runner, { background: true }), isSuperMaster: true }),
+      nativeContextEligible: false, nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined,
       participantId: watchBatchParticipantId(wake.turnId),
       sourceMessageId: trigger.messageId, executionMode: 'no_tools', autoApprove: false,
       localEditPolicy: 'orchestrate_only', queueManaged: true, deliveryMode: 'queue', reportFailureToHub: true,

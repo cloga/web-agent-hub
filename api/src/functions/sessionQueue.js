@@ -495,9 +495,8 @@ async function pendingWakeRegistration(store, session, record) {
     && session.hidden && !session.archivedAt && payload?.scopedFollowupRunner === true;
   const projectLead = isInteractiveProjectLead(session);
   const validRolePayload = projectLead
-    ? (watchWake
-      ? payload?.isSuperMaster === true && payload.sessionRole === session.sessionRole
-      : !payload?.isSuperMaster && payload?.sessionRole === session.sessionRole && payload.projectId === session.projectId)
+    ? !payload?.isSuperMaster && payload?.sessionRole === session.sessionRole && payload.projectId === session.projectId
+      && payload.turnProfile === 'project_coordinator_background'
     : payload?.isSuperMaster === true;
   if ((!routedWake && !isInteractiveSuperMasterSession(session) && !projectLead)
     || session.hostId !== hostId || wake?.hostId !== hostId
@@ -798,7 +797,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   let isInternalHiddenRole = false;
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
-    if (current && isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return;
+    if (current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current))
+      && (current.archivedAt || current.rolloverTargetId)) return;
     isInternalHiddenRole = Boolean(current && (
       current.sessionRole === VERIFIER_ROLE || current.sessionRole === 'super_master_lead_triage'
     ));
@@ -808,7 +808,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = isInteractiveSuperMasterSession(current || {}) || isInteractiveProjectLead(current);
-    backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
+    backgroundWake ||= Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
     if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];

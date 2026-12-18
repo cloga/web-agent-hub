@@ -3018,12 +3018,12 @@ export class WebAgentHubBridge {
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
     const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
       && (env[TRUSTED_INTERACTIVE_START] === true || env[TRUSTED_PROJECT_LEAD_BG] === true);
-    const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
-    const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
     if (payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn) activeState.projectLeadLocalEditPolicy = localEditPolicy;
     const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
-    const watchBatchReport = isSuperMasterTurn && payload.watchBatchReport === true && executionMode === 'no_tools';
+    const watchBatchReport = (isSuperMasterTurn || isProjectLeadTurn) && payload.watchBatchReport === true && executionMode === 'no_tools';
+    const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
+    const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
@@ -3303,7 +3303,7 @@ export class WebAgentHubBridge {
         && ['implementation', 'refactor'].includes(payload.taskType || 'implementation')
         ? createPrReadyTool(deliveryBinding) : null;
       const { projectId, sourceMessageId } = payload;
-      const hubTools = isSuperMasterTurn
+      const hubTools = watchBatchReport ? [] : isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,

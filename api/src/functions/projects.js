@@ -16,7 +16,7 @@ const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rollover
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat } = require('./hosts');
 const {
   activeCoordinatorProject, applyProjectInput, authenticateProjectCoordinator, buildProjectDirectory, buildProjectOverview,
-  chooseProjectHost, getProjectLeadLocalEditPolicy, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
+  chooseProjectHost, getProjectLeadLocalEditPolicy, isProjectSessionBusy, isProjectWorkOrder, isReadableProjectPhase, matchesCoordinator, matchesProjectPhase,
   matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
   validateFields, validateProjectId,
 } = require('../lib/projects');
@@ -61,15 +61,18 @@ function ownerRoute(handler, hostCaller) {
 
 const handleProjectDirectory = ownerRoute(async (request, store, member, boundProject) => {
   const project = boundProject || await getProject(request, store, member);
-  const session = project.coordinatorSessionId && await store.getSession(project.coordinatorSessionId);
-  const active = await activeCoordinatorProject(store, session);
   const nowMs = Date.now();
-  const [{ hosts, nodeMap }, workOrders] = await Promise.all([
+  const [{ hosts, nodeMap }, sessions] = await Promise.all([
     loadProjectHosts(store, { member, nowMs }),
-    active?.projectId === project.projectId
-      ? store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary' }) : [],
+    project.coordinatorSessionId && !project.archived && !project.coordinatorPending
+      ? store.listSessionsForMember(project.ownerMemberId) : [],
   ]);
-  return reply(200, buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, nowMs }));
+  const phaseById = new Map(sessions.filter((phase) => isReadableProjectPhase(project, phase)).map((phase) => [phase.sessionId, phase]));
+  const active = await activeCoordinatorProject(store, phaseById.get(project.coordinatorSessionId));
+  const workOrders = active?.projectId === project.projectId
+    ? (await mapWithConcurrency([...phaseById.keys()], 4,
+      (id) => store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))).flat() : [];
+  return reply(200, buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, nowMs }));
 }, async (request, store) => {
   const hostAuth = await authenticateHostRequestAsync(request, store);
   if (!hostAuth) return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };

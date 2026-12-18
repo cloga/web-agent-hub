@@ -11,7 +11,7 @@ export function isBackgroundProjectLead(payload) {
   return Boolean(payload?.sessionRole === 'project_coordinator' && !payload.isSuperMaster
     && payload.turnProfile === 'project_coordinator_background' && payload.sourceMessageId
     && payload.projectId && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId
-    && payload.executionMode === 'readonly');
+    && (payload.executionMode === 'readonly' || (payload.watchBatchReport === true && payload.executionMode === 'no_tools')));
 }
 
 export const superMasterMethods = {
@@ -598,21 +598,26 @@ export const superMasterMethods = {
       read_session_reference: 'List, search or read only this Project Lead’s current and archived phases.',
       manage_watch_batch: 'Create or manage a durable WatchBatch of work orders from this Project Lead’s current and archived phases.',
       dispatch_task: 'Dispatch to one matching Project host, pinned or selected from candidates. projectRepo defaults to the primary repo; use GitHub owner/repo or the canonical Azure DevOps repo.',
-      get_task_status: 'Read one work order or list orders in the current Project Lead ledger.',
+      get_task_status: 'Read one work order or list orders in a phase of this Project Lead ledger.',
       append_task: 'Append requirements to a work order in this Project Lead ledger without increasing permissions.',
       stop_task: 'Stop an order in this Project Lead ledger.',
       manage_task_followup: 'Register, inspect, cancel, or close a follow-up in this Project Lead ledger.',
     };
+    const phaseTools = new Set(['get_task_status', 'append_task', 'stop_task', 'manage_task_followup']);
     const tools = this.buildSuperMasterToolSpecs({ sessionId, sourceMessageId, onTool, projectCoordinator: true })
       .filter(({ name }) => Object.hasOwn(descriptions, name))
       .map((spec) => {
         const { roomId, explicitApproval, ...properties } = spec.parameters.properties;
+        const selectsPhase = phaseTools.has(spec.name);
+        if (selectsPhase) properties.roomId = {
+          ...roomId, description: 'Optional: roomId of the order or ledger phase in this Project (current or archived). Defaults to the active phase.',
+        };
         if (spec.name === 'ask_agents') delete properties.requiredMcp;
         if (spec.name === 'dispatch_task') {
           properties.candidateHostIds = { ...properties.candidateHostIds,
             description: '1–8 eligible hosts; the Hub selects one. Do not combine with targetHostId or host-specific overrides.' };
           properties.projectRepo = { type: 'string', description: 'Authorized repository; defaults to the Project primary repo.' };
-          properties.wakeOnTerminal = { type: 'boolean', description: 'Register a durable notification in the Project Lead ledger when the order reaches a terminal or approval state.' };
+          properties.wakeOnTerminal = { type: 'boolean', description: 'Queue an active Project Lead wake when the order reaches a terminal or approval state.' };
         } else if (['list_repo_pull_requests', 'ask_agents', 'get_github_auth_status', 'read_session_reference'].includes(spec.name)) {
           if (properties.repo) properties.repo = { type: 'string', description: 'Exact GitHub owner/repo from the Project directory.' };
           if (properties.projectRepo) properties.projectRepo = { type: 'string', description: 'Required for a new ask: exact repository from the Project directory.' };
@@ -620,7 +625,7 @@ export const superMasterMethods = {
           if (properties.listPhases) properties.listPhases = { type: 'boolean', description: 'List current and archived phases of this Project Lead.' };
         }
         return { ...spec, description: descriptions[spec.name], parameters: { ...spec.parameters, properties },
-          execute: (args = {}) => args.roomId != null || args.explicitApproval
+          execute: (args = {}) => (!selectsPhase && args.roomId != null) || args.explicitApproval
             ? { ok: false, httpStatus: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project calls cannot override the ledger or grant approval.' }
             : spec.execute(args) };
       });
