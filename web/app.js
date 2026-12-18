@@ -8519,6 +8519,10 @@
       }
     }
     return () => {
+      if (activeMsgMenu?.anchorBtn === more
+        && (!showMore || buttons.some((btn, i) => btn.classList.contains('is-overflowed') !== (i >= visible)))) {
+        closeMsgMoreMenu();
+      }
       buttons.forEach((btn, i) => btn.classList.toggle('is-overflowed', i >= visible));
       more.classList.toggle('is-overflowed', !showMore);
       more.setAttribute('aria-haspopup', compact ? 'dialog' : 'menu');
@@ -8615,6 +8619,7 @@
     for (const candidate of candidates) {
       const completed = candidate._completedTimeline;
       const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
+      let carriedMenuButton = null;
       if (old && old._renderSignature === candidate._renderSignature) {
         const nextActions = candidate.querySelector('.has-reply-provenance');
         const previousActions = nextActions && old.querySelector('.has-reply-provenance');
@@ -8625,12 +8630,21 @@
             btn.classList.toggle('is-overflowed', Boolean(prev?.classList.contains('is-overflowed')));
             if (btn.classList.contains('msg-action-more') && prev?.hasAttribute('aria-haspopup')) {
               btn.setAttribute('aria-haspopup', prev.getAttribute('aria-haspopup'));
+              if (prev === activeMsgMenu?.anchorBtn) {
+                carriedMenuButton = btn;
+                candidate.classList.add('has-open-menu');
+                btn.setAttribute('aria-expanded', 'true');
+              }
             }
           });
         }
       }
       const same = old && old._renderSignature === candidate._renderSignature && (old.isEqualNode(candidate)
         || (candidate.classList.contains('dispatch-notice-row') && old.firstElementChild.isEqualNode(candidate.firstElementChild)));
+      if (carriedMenuButton && !same) {
+        candidate.classList.remove('has-open-menu');
+        carriedMenuButton.setAttribute('aria-expanded', 'false');
+      }
       const reuseDispatchGroup = old?._dispatchGroup && candidate._dispatchGroup;
       const live = candidate._liveTurn;
       const reuseLive = live && old?._liveTurn;
@@ -8683,7 +8697,10 @@
       cursor.remove();
       cursor = next;
     }
-    if (container === els.messages) syncReplyActionObservers(container);
+    if (container === els.messages) {
+      if (activeMsgMenu && !container.contains(activeMsgMenu.anchorBtn)) closeMsgMoreMenu();
+      syncReplyActionObservers(container);
+    }
     if (focused?.isConnected && container.contains(focused) && document.activeElement === document.body) {
       focused.focus({ preventScroll: true });
     }
@@ -11018,7 +11035,7 @@
     }
     state.deferredRenderMessages = false;
     boundMessageWindow();
-    closeMsgMoreMenu();
+    if (!activeMsgMenu?.anchorBtn.closest('.has-reply-provenance')) closeMsgMoreMenu();
     const activeSession = getActiveSession();
     const phaseQuery = renderArchivedSuperMasterPhaseBar(activeSession);
     let phaseMatches = 0;

@@ -1151,7 +1151,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
                 role: 'assistant',
                 content: '单聊已按高推理深度完成分析。',
                 durationMs: 2400,
-                createdAt: new Date().toISOString(),
+                createdAt: '2026-12-15T00:00:02.400Z',
                 reasoningMeta: {
                   requestedEffort: 'high',
                   effectiveEffort: 'high',
@@ -1365,24 +1365,25 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         assert.deepEqual((await labels(userActions)).slice(0, 2), primary);
         const overflow = row.locator('.msg-action-more');
         const verifyOverflow = async (collapsed) => {
-          await overflow.click();
+          if (width <= 390) await overflow.tap();
+          else await overflow.click();
           const titles = page.locator('.msg-action-sheet-item-title, .msg-more-popover-title');
           await titles.first().waitFor();
+          if (width <= 390) await page.evaluate(() => window.uxFixture.renderMessages());
           assert.deepEqual(await titles.allTextContents(), collapsed);
           const diagnostic = page.locator('.reply-provenance-details');
           assert.match(await diagnostic.textContent(), /节点：Direct completion node.*请求推理档位：高/s);
-          await page.keyboard.press('Escape');
-          await diagnostic.waitFor({ state: 'detached' });
+          return diagnostic;
         };
         if (width <= 390) {
-          await verifyOverflow(menuLabels);
           await page.evaluate(() => {
             Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
               writeText: async (text) => { window.copiedReplyTurn = text; },
             } });
           });
-          await overflow.tap();
+          const diagnostic = await verifyOverflow(menuLabels);
           await page.getByRole('dialog', { name: '消息操作菜单' }).getByRole('button', { name: /^复制本轮对话/ }).tap();
+          await diagnostic.waitFor({ state: 'detached' });
           assert.match(await page.evaluate(() => window.copiedReplyTurn), /Check the reply footer.*单聊已按高推理深度完成分析/s);
         } else {
           assert.equal(await overflow.isVisible(), false, 'All actions fit in the wide pane');
@@ -1399,7 +1400,9 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
             await footer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
             assert.deepEqual(await labels(row, ':not(.is-overflowed)'), [...primary, ...secondary].slice(0, n));
             await assertReplyFooter(footer, directFields, width);
-            await verifyOverflow(menuLabels.slice(n - primary.length));
+            const diagnostic = await verifyOverflow(menuLabels.slice(n - primary.length));
+            await page.keyboard.press('Escape');
+            await diagnostic.waitFor({ state: 'detached' });
           }
           await row.evaluate((bar) => { bar.parentElement.style.width = ''; });
           await overflow.waitFor({ state: 'hidden' });
