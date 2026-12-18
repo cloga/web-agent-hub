@@ -12,7 +12,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { saveSuperMasterMemory, formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock } = require('../src/lib/superMasterMemory');
 const { handleSuperMasterMemory } = require('../src/functions/superMaster');
-const { handleMemory, handleReadMemoryTurn } = require('../src/functions/memory');
+const { handleMemory, handleMemoryProposals, handleReadMemoryTurn } = require('../src/functions/memory');
 const { handleSubmitTurn } = require('../src/functions/sessions');
 Module._load = originalLoad;
 
@@ -21,6 +21,15 @@ const req = (method, memberId = 'owner', body = {}, memoryId = '', query = '') =
   method, url: `http://localhost/api/super-master/memory${query}`,
   headers: memberId ? { cookie: buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] } : {},
   params: { memoryId }, json: async () => body,
+});
+
+test('shared memory versions change even for identical edits in the same millisecond', async () => {
+  const store = new MemoryStore();
+  const nowMs = Date.parse('2026-12-17T00:00:00.000Z');
+  const original = await saveSuperMasterMemory(store, 'owner', entry(), { nowMs });
+  const edited = await saveSuperMasterMemory(store, 'owner', { content: original.content }, { memoryId: original.id, nowMs });
+  assert.match(original.revision, /^[0-9a-f-]{36}$/);
+  assert.notEqual(edited.revision, original.revision);
 });
 
 test('Hub Memory projects all 40 valid rows within escaped byte limits and expands full pins and entries', () => {
@@ -253,7 +262,7 @@ test('formatter is bounded, sorted, readonly-reference labeled and resilient on 
   } finally { console.warn = warn; }
 });
 
-test('Azure memory persists per member and atomically rejects concurrent capacity overflow', async () => {
+function azureMemoryFixture() {
   const entities = new Map();
   let revision = 0;
   const table = {
@@ -264,7 +273,12 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
     },
     async *listEntities({ queryOptions }) {
       const partition = /^PartitionKey eq '([^']+)'/.exec(queryOptions.filter)[1];
-      for (const value of [...entities.values()]) if (value.partitionKey === partition) yield structuredClone(value);
+      const range = /RowKey ge '([^']+)' and RowKey lt '([^']+)'/.exec(queryOptions.filter);
+      for (const value of [...entities.values()]) {
+        if (value.partitionKey === partition && (!range || (value.rowKey >= range[1] && value.rowKey < range[2]))) {
+          yield structuredClone(value);
+        }
+      }
     },
     async updateEntity(entity, mode, { etag }) {
       assert.equal(mode, 'Replace');
@@ -281,16 +295,24 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
         assert.equal(mode, 'Replace');
         if (options.etag !== current.etag) throw Object.assign(new Error('conflict'), { statusCode: 412 });
       }
+      for (const [method, value] of actions.slice(1)) {
+        const key = `${value.partitionKey}/${value.rowKey}`;
+        if (method === 'create' && entities.has(key)) throw Object.assign(new Error('conflict'), { statusCode: 409 });
+      }
       for (const [, value] of actions) {
         entities.set(`${value.partitionKey}/${value.rowKey}`, { ...structuredClone(value), etag: String(++revision) });
       }
+      return { status: 202, subResponses: actions.map(() => ({ status: 204 })) };
     },
   };
   const makeStore = () => Object.assign(Object.create(AzureStorageStore.prototype), {
     sessionsTable: table, _ensureInit: async () => {},
   });
-  const first = makeStore();
-  const second = makeStore();
+  return { entities, table, first: makeStore(), second: makeStore() };
+}
+
+test('Azure memory persists per member and atomically rejects concurrent capacity overflow', async () => {
+  const { entities, table, first, second } = azureMemoryFixture();
   await Promise.all([
     saveSuperMasterMemory(first, 'owner', entry({ dedupeKey: 'shared' })),
     saveSuperMasterMemory(second, 'owner', entry({ dedupeKey: 'shared', pinned: true })),
@@ -333,7 +355,7 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
     const turnId = 'azure-turn';
     const hostId = 'copilot';
     entities.set(`session/${sessionId}`, {
-      partitionKey: 'session', rowKey: sessionId, etag: String(++revision),
+      partitionKey: 'session', rowKey: sessionId, etag: 'session-before',
       payloadJson: JSON.stringify({ sessionId, memberId: 'owner', hostId, isSuperMaster: true, kind: 'direct',
         queueActiveTurns: { [turnId]: { hostId } } }),
     });
@@ -359,6 +381,195 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
   await assert.rejects(saveSuperMasterMemory(first, 'owner', entry()), /storage failure/);
 });
 
+const { dreamingEvidenceInputs, evidenceKey } = require('../src/lib/hubMemoryDreamingEvidence');
+const { queueDreamingProposals, listDreamingProposals, reviewDreamingProposal } = require('../src/lib/hubMemoryProposals');
+const dreamOwner = { role: 'owner', memberId: 'owner' };
+const dreamRepo = 'repo:acme/platform';
+const dreamDay = 86400000;
+
+async function dreamingFixture(azure = false, now = Date.parse('2026-12-17T00:00:00.000Z')) {
+  const provenance = new MemoryStore();
+  const { first = provenance, second = first, entities, table } = azure ? azureMemoryFixture() : {};
+  if (azure) for (const store of [first, second]) {
+    for (const method of ['getSession', 'getWorkOrder', 'listAgentNodes']) store[method] = provenance[method].bind(provenance);
+    store.listProjects = async () => [];
+  }
+  const session = await provenance.createSession({ sessionId: 'evidence_room', memberId: dreamOwner.memberId,
+    hostId: 'h1', isSuperMaster: true });
+  const order = await provenance.createWorkOrder(session.sessionId, {
+    workOrderId: 'verified_order', configSnapshot: { projectRepo: { repo: 'acme/platform' } }, targetHostId: 'h1',
+    title: 'Do not copy this evidence excerpt', status: 'completed', verificationStatus: 'verified',
+    verifiedAt: new Date(now - 1000).toISOString(),
+  });
+  const [{ ref, fingerprint }] = dreamingEvidenceInputs([{ order, session }], dreamOwner, now);
+  let sequence = 0;
+  const nextRun = () => ({ runId: `sm_auto_${(++sequence).toString(16).padStart(40, '0')}`,
+    scope: dreamRepo, evidence: { [evidenceKey(ref)]: fingerprint } });
+  const candidate = (patch = {}) => ({
+    op: 'add', targetMemoryId: null, reason: 'Verified project decision', evidenceRef: ref,
+    draft: { scope: dreamRepo, title: 'Verification standard', content: 'Require the focused suite.', category: 'decision',
+      memoryKind: 'decision' }, ...patch,
+  });
+  const queue = (candidates, { at = now, store = first, run = nextRun() } = {}) => queueDreamingProposals(
+    store, dreamOwner, run, '```json\n' + JSON.stringify({ state: 'weekly_dreaming', candidates }) + '\n```', at, async () => true,
+  );
+  const list = (at = now) => listDreamingProposals(first, dreamOwner, at);
+  const review = (row, action, at = now, store = first) => reviewDreamingProposal(store, dreamOwner, row.id, action, row.revision, at);
+  return { first, second, provenance, session, order, entities, table, now, ref, nextRun, candidate, queue, list, review };
+}
+
+test('Dreaming rejects forged references, credentials and cross-scope targets; duplicates and ambiguous subjects never write', async () => {
+  const f = await dreamingFixture();
+  const { draft } = f.candidate();
+  const other = await saveSuperMasterMemory(f.first, 'owner', { ...draft, scope: 'repo:acme/hidden' }, { nowMs: f.now });
+  const seed = await saveSuperMasterMemory(f.first, 'owner', draft, { nowMs: f.now });
+  const { rejected } = await f.queue([
+    f.candidate({ evidenceRef: { ...f.ref, workOrderId: 'real_but_not_in_this_run' } }),
+    f.candidate({ evidenceRef: { type: 'url', url: 'https://example.com/evidence' } }),
+    f.candidate({ evidenceRef: { type: 'brief', roomId: f.ref.roomId, workOrderId: f.ref.workOrderId } }),
+    f.candidate({ op: 'update', draft, targetMemoryId: other.id }),
+    f.candidate({ draft: { ...draft, scope: 'global' } }),
+  ]);
+  assert.equal(rejected, 5);
+  assert.equal((await f.queue([
+    f.candidate({ reason: 'password=example-secret' }),
+    f.candidate({ draft: { ...draft, title: 'ghp_example' } }),
+    f.candidate({ draft: { ...draft, content: 'Bearer example' } }),
+    f.candidate({ draft: { ...draft, tags: ['sk-example'] } }),
+    f.candidate({ op: 'update', targetMemoryId: 'ghp_example' }),
+  ])).rejected, 5);
+  assert.equal((await f.queue([f.candidate({ evidenceRef: { ...f.ref, roomId: 'ghp_example' } })])).rejected, 1);
+  assert.equal((await f.queue(Array.from({ length: 6 }, () => f.candidate()))).status, 'invalid_receipt');
+  assert.equal((await f.queue([f.candidate({ reason: 'x'.repeat(241) }), f.candidate({ draft: { ...draft, pinned: true } }),
+    f.candidate({ op: 'update', targetMemoryId: null }), f.candidate({ targetMemoryId: seed.id })])).rejected, 4);
+  assert.equal((await f.queue([f.candidate({ draft: { ...draft, title: 'Ｖerification standard' } })])).noOp, 1);
+  await saveSuperMasterMemory(f.first, 'owner', draft, { nowMs: f.now });
+  assert.equal((await f.queue([f.candidate()])).rejected, 1);
+  assert.deepEqual(await f.first.listHubMemoryProposals('owner'), []);
+  assert.equal((await f.first.getHubMemory('owner', seed.id)).revision, seed.revision);
+});
+
+test('Dreaming protects every pinned target and rejects stale approval or revoked evidence', async () => {
+  const f = await dreamingFixture();
+  const { draft } = f.candidate();
+  const fact = await saveSuperMasterMemory(f.first, 'owner', { ...draft, memoryKind: 'fact', pinned: true }, { nowMs: f.now });
+  const changed = { ...draft, memoryKind: 'fact', content: 'Require the full suite.' };
+  const archive = (id) => ({ ...f.candidate(), op: 'archive', targetMemoryId: id, draft: undefined });
+  assert.equal((await f.queue([f.candidate({ draft: changed }),
+    f.candidate({ op: 'update', draft: changed, targetMemoryId: fact.id }), archive(fact.id)])).rejected, 3);
+  const edit = await saveSuperMasterMemory(f.first, 'owner', { ...draft, title: 'Later edit' }, { nowMs: f.now });
+  await f.queue([archive(edit.id), f.candidate({ draft: { ...draft, title: 'Wait for revalidation' } })]);
+  const [pendingArchive, pendingAdd] = (await f.list()).proposals;
+  await saveSuperMasterMemory(f.first, 'owner', { pinned: true }, { memoryId: edit.id, nowMs: f.now });
+  await assert.rejects(f.review(pendingArchive, 'apply'), { code: 'DREAMING_STALE' });
+  assert.equal((await f.first.getHubMemory('owner', edit.id)).active, true);
+  await f.provenance.mutateWorkOrder(f.session.sessionId, f.order.workOrderId, () => ({ patch: { verificationStatus: 'rejected' } }));
+  await assert.rejects(f.review(pendingAdd, 'apply'), { code: 'DREAMING_EVIDENCE_UNAVAILABLE' });
+  assert.equal((await f.review(pendingAdd, 'ignore')).status, 'ignored');
+  await assert.rejects(f.review(pendingAdd, 'ignore'), { code: 'DREAMING_STALE' });
+});
+
+test('Dreaming updates in place and archive undo restores the reviewed row without deleting it', async () => {
+  const f = await dreamingFixture();
+  const { draft } = f.candidate();
+  const original = await saveSuperMasterMemory(f.first, 'owner', draft, { nowMs: f.now });
+  const changed = { ...draft, content: 'Require the updated checks.' };
+  await f.queue([f.candidate({ op: 'update', targetMemoryId: original.id, draft: changed })]);
+  const [update] = (await f.list()).proposals;
+  await f.review(update, 'apply');
+  assert.equal((await f.first.getHubMemory('owner', original.id)).content, changed.content);
+  await f.queue([f.candidate({ op: 'archive', targetMemoryId: original.id, draft: undefined })]);
+  const [archive] = (await f.list()).proposals;
+  const applied = await f.review(archive, 'apply');
+  assert.equal((await f.first.getHubMemory('owner', original.id)).active, false);
+  await f.review(applied, 'undo');
+  const restored = await f.first.getHubMemory('owner', original.id);
+  assert.equal(restored.active, true);
+  assert.equal(restored.content, changed.content);
+  assert.equal((await f.first.listSuperMasterMemory('owner')).length, 1);
+});
+
+for (const azure of [false, true]) {
+  test(`${azure ? 'Azure' : 'Memory'} Dreaming queue atomically dedupes, caps pending rows at 20, and expires at 30 days`, async () => {
+    const f = await dreamingFixture(azure);
+    const candidates = (first, count) => Array.from({ length: count }, (_, index) => (
+      f.candidate({ draft: { ...f.candidate().draft, title: `Subject ${first + index}` } })
+    ));
+    const run = f.nextRun();
+    const results = await Promise.all([f.queue(candidates(0, 5), { run }), f.queue(candidates(0, 5), { run, store: f.second })]);
+    assert.deepEqual(results[0], results[1]);
+    assert.equal(results[0].queued, 5);
+    await f.queue(candidates(5, 5));
+    await f.queue(candidates(10, 5));
+    await f.queue(candidates(15, 4));
+    const races = await Promise.all([
+      f.queue(candidates(19, 1)), f.queue(candidates(20, 1), { store: f.second }),
+    ]);
+    assert.deepEqual(races.map((result) => result.saturated).sort(), [0, 1]);
+    assert.deepEqual(await f.first.listSuperMasterMemory('owner'), []);
+    assert.equal((await f.list()).pendingCount, 20);
+    assert.deepEqual(await listDreamingProposals(f.second, { ...dreamOwner, memberId: 'other' }, f.now),
+      { pendingCount: 0, maxPending: 20, proposals: [] });
+    if (azure) {
+      assert.equal([...f.entities.values()].filter(({ rowKey }) => rowKey.startsWith('proposal:')).length, 20);
+      assert.doesNotMatch(JSON.stringify([...f.entities.values()]), /Do not copy this evidence excerpt/);
+    }
+    const deadline = f.now + 30 * dreamDay;
+    const [{ id, revision }] = (await f.list(deadline - 1)).proposals;
+    for (const at of [deadline, deadline + 1]) assert.equal((await f.list(at)).pendingCount, 0);
+    await assert.rejects(f.review({ id, revision }, 'apply', deadline), { status: 410, code: 'DREAMING_EXPIRED' });
+    assert.equal((await f.queue(candidates(0, 5), { run, at: deadline })).queued, 5);
+    assert.equal((await f.list(deadline)).pendingCount, 0, 'a replay does not revive expired proposals');
+    assert.equal((await f.queue(candidates(0, 5), { at: deadline })).queued, 5);
+    assert.equal((await f.list(deadline)).pendingCount, 5);
+  });
+
+  test(`${azure ? 'Azure' : 'Memory'} Dreaming applies and undoes a version-matched fact replacement atomically at quota`, async () => {
+    const f = await dreamingFixture(azure);
+    const { draft } = f.candidate();
+    const fact = await saveSuperMasterMemory(f.first, 'owner', { ...draft, memoryKind: 'fact' }, { nowMs: f.now });
+    for (let i = 0; i < 18; i++) await saveSuperMasterMemory(f.first, 'owner', { ...draft, title: `Quota ${i}` }, { nowMs: f.now });
+    const changed = f.candidate({ draft: { ...draft, memoryKind: 'fact', content: 'Require the updated check.' } });
+    assert.equal((await f.queue([changed, changed])).noOp, 1);
+    await f.queue([f.candidate({ draft: { ...draft, title: 'Last slot A' } }), f.candidate({ draft: { ...draft, title: 'Last slot B' } })]);
+    const { proposals } = await f.list();
+    const [replacement, ...adds] = proposals;
+    assert.equal(replacement.mode, 'replace');
+    assert.equal(replacement.before.content, fact.content);
+    assert.equal(replacement.after.content, changed.draft.content);
+    const race = await Promise.allSettled(adds.map((row, i) => f.review(row, 'apply', f.now, i ? f.second : f.first)));
+    assert.equal(race.filter((result) => result.status === 'fulfilled').length, 1);
+    assert.equal(race.find((result) => result.status === 'rejected').reason.code, 'MEMORY_CAPACITY_EXCEEDED');
+    await assert.rejects(f.review(replacement, 'apply', f.now + 7 * dreamDay), { code: 'DREAMING_STALE' });
+    const applied = await f.review(replacement, 'apply', f.now + 5 * dreamDay, f.second);
+    assert.equal(applied.review.reviewer, 'owner');
+    assert.deepEqual(applied.review.beforeVersions, [null, fact.revision]);
+    const old = await f.first.getHubMemory('owner', fact.id);
+    const newFact = await f.first.getHubMemory('owner', old.supersededBy);
+    assert.deepEqual(applied.review.afterVersions, [newFact.revision, old.revision]);
+    assert.equal(newFact.expiresAt, fact.expiresAt, 'approval does not refresh observation time');
+    await assert.rejects(f.review(replacement, 'undo'), { code: 'DREAMING_STALE' });
+    const undone = await f.review(applied, 'undo', f.now + 5 * dreamDay + 1);
+    assert.equal(undone.status, 'undone');
+    assert.equal((await f.second.getHubMemory('owner', fact.id)).supersededBy, undefined);
+    assert.equal((await f.second.getHubMemory('owner', newFact.id)).active, false);
+    const addition = race.find((result) => result.status === 'fulfilled').value;
+    const added = (await f.first.listSuperMasterMemory('owner')).find((item) => item.title === addition.after.title);
+    await saveSuperMasterMemory(f.first, 'owner', { content: added.content }, { memoryId: added.id, nowMs: f.now });
+    await assert.rejects(f.review(addition, 'undo'), { code: 'DREAMING_STALE' });
+  });
+}
+
+test('Azure Dreaming never accepts an unsuccessful subresponse as an applied proposal', async () => {
+  const f = await dreamingFixture(true);
+  await f.queue([f.candidate()]);
+  const [row] = (await f.list()).proposals;
+  f.table.submitTransaction = async () => ({ status: 202, subResponses: [{ status: 500 }] });
+  await assert.rejects(f.review(row, 'apply'), /did not confirm every write/);
+  assert.deepEqual(await f.first.listSuperMasterMemory('owner'), []);
+  assert.equal((await f.list()).pendingCount, 1);
+});
+
 test('REST memory CRUD enforces member isolation, auth, limits and explicit failures', async () => {
   const before = { ...process.env };
   process.env.HUB_SESSION_SECRET = 'test-memory-cookie-secret';
@@ -371,6 +582,25 @@ test('REST memory CRUD enforces member isolation, auth, limits and explicit fail
   resetStoreForTest(store);
   try {
     assert.equal((await handleSuperMasterMemory(req('GET', ''))).status, 401);
+    assert.equal((await handleMemoryProposals(req('GET', ''))).status, 401);
+    assert.equal((await handleMemoryProposals(req('GET', 'alice'))).status, 403);
+    assert.equal((await handleMemoryProposals(req('POST', 'alice', { revision: 'x' }))).status, 403);
+    assert.deepEqual((await handleMemoryProposals(req('GET', 'owner'))).jsonBody.proposals, []);
+    assert.equal((await handleMemoryProposals(req('POST', 'owner', { revision: 'x' }))).status, 400);
+    const dreaming = await dreamingFixture(false, Date.now());
+    resetStoreForTest(dreaming.first);
+    await dreaming.queue([dreaming.candidate()]);
+    const [reviewed] = (await handleMemoryProposals(req('GET', 'owner'))).jsonBody.proposals;
+    const proposalRequest = (row, action) => ({
+      ...req('POST', 'owner', { revision: row.revision }), params: { proposalId: row.id, action },
+    });
+    const applied = await handleMemoryProposals(proposalRequest(reviewed, 'apply'));
+    assert.equal(applied.status, 200);
+    assert.equal((await handleMemoryProposals(proposalRequest(reviewed, 'apply'))).status, 409);
+    const undone = await handleMemoryProposals(proposalRequest(applied.jsonBody.proposal, 'undo'));
+    assert.equal(undone.jsonBody.proposal.undo.reviewer, 'owner');
+    assert.deepEqual((await handleMemoryProposals(req('GET', 'owner'))).jsonBody.proposals, []);
+    resetStoreForTest(store);
     const created = await handleSuperMasterMemory(req('POST', 'alice', entry({ dedupeKey: 'style' })));
     assert.equal(created.status, 200);
     const id = created.jsonBody.item.id;

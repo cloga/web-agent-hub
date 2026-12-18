@@ -192,7 +192,17 @@ function enforceProjectionLimits(before, after, scope, projectScopes) {
   }
 }
 
-async function saveHubMemory(store, memberId, input, { memoryId = '', repoScopes, chiefAccepts, expectedScope, nowMs } = {}) {
+function memoryVersion(item) {
+  return item?.revision || (item ? crypto.createHash('sha256').update(JSON.stringify(item)).digest('hex') : null);
+}
+
+function reviseMemory(item, nowMs) {
+  return { ...item, updatedAt: new Date(nowMs).toISOString(), revision: crypto.randomUUID() };
+}
+
+function buildMemoryWrite(items, input, {
+  memoryId = '', repoScopes, chiefAccepts, expectedScope, projectScopes = [], nowMs = Date.now(), checkLimits = true,
+} = {}) {
   validateInput(input);
   if (memoryId && (!MEMORY_ID.test(memoryId)
     || Object.hasOwn(input, 'dedupeKey') || (input.id && input.id !== memoryId))) {
@@ -207,49 +217,54 @@ async function saveHubMemory(store, memberId, input, { memoryId = '', repoScopes
     throw memoryError(400, 'INVALID_MEMORY_REPLACEMENT', 'Create the replacement with supersedes, or link an existing entry with supersededBy.');
   }
   const id = memoryId || input.id || dedupeId || `sm_${crypto.randomUUID()}`;
+  const existing = items.find((item) => item.id === id);
+  if (memoryId && !existing) throw memoryError(404, 'MEMORY_NOT_FOUND', 'Memory not found.');
+  if (existing && expectedScope && memoryScope(existing) !== expectedScope) {
+    throw memoryError(404, 'MEMORY_NOT_FOUND', 'Memory not found.');
+  }
+  const { dedupeKey, supersedes, ...fields } = input;
+  const next = reviseMemory({
+    scope: 'global', source: 'owner_explicit', pinned: false, active: true,
+    ...existing, ...fields, id, createdAt: existing ? existing.createdAt : new Date(nowMs).toISOString(),
+  }, nowMs);
+  if (repoScopes && ((existing && !repoScopes.has(memoryScope(existing))) || !repoScopes.has(memoryScope(next)))) {
+    throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Choose a repository authorized for this project.');
+  }
+  if (chiefAccepts && ((existing && !chiefAccepts(memoryScope(existing))) || !chiefAccepts(memoryScope(next)))) {
+    throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Repository memory is edited from its project.');
+  }
+  validateInput(Object.fromEntries(Object.entries(next).filter(([key]) => FIELDS.has(key))));
+  next.scope = normalizeScope(next.scope);
+  if (!next.category || !next.title || !next.content) {
+    throw memoryError(400, 'INVALID_MEMORY', 'category, title and content are required.');
+  }
+  applyValidity(next, existing, fields, nowMs);
+  validateReplacement(items, next, fields, nowMs);
+  let replaced;
+  if (supersedes) {
+    const previous = items.find((item) => item.id === supersedes);
+    if (!previous || previous.id === id || (previous.supersededBy && previous.supersededBy !== id)) {
+      throw memoryError(400, 'INVALID_MEMORY_REPLACEMENT', 'Choose an unreplaced entry in the same scope.');
+    }
+    replaced = reviseMemory({ ...previous, supersededBy: id }, nowMs);
+    validateReplacement([...items.filter((item) => item.id !== id), next], replaced, { supersededBy: id }, nowMs);
+  }
+  const writes = replaced ? [next, replaced] : [next];
+  if (checkLimits) checkMemoryWriteLimits(items, writes, next.scope, projectScopes, nowMs);
+  return writes;
+}
+
+function checkMemoryWriteLimits(items, writes, scope, projectScopes, nowMs) {
+  const before = eligibleMemory(items, nowMs, undefined, false);
+  const changed = new Set(writes.map((item) => item.id));
+  const after = [...before.filter((item) => !changed.has(item.id)), ...eligibleMemory(writes, nowMs, undefined, false)];
+  enforceProjectionLimits(before, after, scope, projectScopes);
+}
+
+async function saveHubMemory(store, memberId, input, options = {}) {
+  validateInput(input);
   const projectScopes = (await store.listProjects(memberId)).filter((project) => !project.archived).map(projectRepoScopes);
-  return store.mutateSuperMasterMemory(memberId, (items) => {
-    const existing = items.find((item) => item.id === id);
-    if (memoryId && !existing) throw memoryError(404, 'MEMORY_NOT_FOUND', 'Memory not found.');
-    if (existing && expectedScope && memoryScope(existing) !== expectedScope) {
-      throw memoryError(404, 'MEMORY_NOT_FOUND', 'Memory not found.');
-    }
-    const { dedupeKey, supersedes, ...fields } = input;
-    const observation = nowMs ?? Date.now();
-    const now = new Date(observation).toISOString();
-    const next = {
-      scope: 'global', source: 'owner_explicit', pinned: false, active: true,
-      ...existing, ...fields, id, createdAt: existing ? existing.createdAt : now, updatedAt: now,
-    };
-    if (repoScopes && ((existing && !repoScopes.has(memoryScope(existing)))
-      || !repoScopes.has(memoryScope(next)))) {
-      throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Choose a repository authorized for this project.');
-    }
-    if (chiefAccepts && ((existing && !chiefAccepts(memoryScope(existing))) || !chiefAccepts(memoryScope(next)))) {
-      throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Repository memory is edited from its project.');
-    }
-    validateInput(Object.fromEntries(Object.entries(next).filter(([key]) => FIELDS.has(key))));
-    next.scope = normalizeScope(next.scope);
-    if (!next.category || !next.title || !next.content) {
-      throw memoryError(400, 'INVALID_MEMORY', 'category, title and content are required.');
-    }
-    applyValidity(next, existing, fields, observation);
-    validateReplacement(items, next, fields, observation);
-    const before = eligibleMemory(items, observation, undefined, false);
-    let replaced;
-    if (supersedes) {
-      const previous = items.find((item) => item.id === supersedes);
-      if (!previous || previous.id === id || (previous.supersededBy && previous.supersededBy !== id)) {
-        throw memoryError(400, 'INVALID_MEMORY_REPLACEMENT', 'Choose an unreplaced entry in the same scope.');
-      }
-      replaced = { ...previous, supersededBy: id, updatedAt: now };
-      validateReplacement([...items.filter((item) => item.id !== id), next], replaced, { supersededBy: id }, observation);
-    }
-    const after = [...before.filter((item) => item.id !== id && item.id !== supersedes),
-      ...eligibleMemory([next], observation, undefined, false)];
-    enforceProjectionLimits(before, after, next.scope, projectScopes);
-    return replaced ? [next, replaced] : next;
-  });
+  return store.mutateSuperMasterMemory(memberId, (items) => buildMemoryWrite(items, input, { ...options, projectScopes }));
 }
 
 function sortHubMemory(entries) {
@@ -374,6 +389,7 @@ module.exports = {
   MAX_MEMORY_BASE_BYTES, MAX_MEMORY_DETAIL_BYTES, MEMORY_KINDS, MEMORY_HANDLE, MEMORY_ID,
   hasSensitiveMemoryContent: (value) => SENSITIVE.test(value),
   chiefScope, isChiefMemory, memoryScope, normalizeScope, projectRepoScopes, saveHubMemory, sortHubMemory,
+  buildMemoryWrite, checkMemoryWriteLimits, memoryVersion, reviseMemory, validateInput,
   memoryStatus, eligibleMemory, memoryError, projectMemory, formatMemoryDetail, pruneMemoryTurns,
   saveSuperMasterMemory: saveHubMemory, sortSuperMasterMemory: sortHubMemory,
   formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock,

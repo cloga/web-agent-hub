@@ -174,6 +174,9 @@ class MemoryStore {
     this.superMasterAskScopes = new Map();
     this.superMasterPolicies = new Map();
     this.superMasterMemory = new Map();
+    this.hubMemoryProposals = new Map();
+    this.hubMemoryProposalReceipts = new Map();
+    this.hubMemoryGuards = new Map();
     this.hubMemoryTurns = new Map();
     this.projects = new Map();
     this.azureConfigs = new Map();
@@ -841,6 +844,10 @@ class MemoryStore {
     return structuredClone(items);
   }
 
+  async listHubMemoryProposals(memberId) {
+    return structuredClone(this.hubMemoryProposals.get(superMasterMemoryPartition(memberId)) || []);
+  }
+
   async getHubMemory(memberId, memoryId) {
     const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
     return structuredClone(items.find((item) => item.id === memoryId) || null);
@@ -872,13 +879,38 @@ class MemoryStore {
   }
 
   async mutateSuperMasterMemory(memberId, mutator) {
+    return this._mutateMemoryPartition(memberId, (items) => {
+      const next = mutator(items);
+      return { items: Array.isArray(next) ? next : [next], result: Array.isArray(next) ? next[0] : next };
+    });
+  }
+
+  async mutateHubMemoryProposals(memberId, runId, mutator) {
+    return this._mutateMemoryPartition(memberId, mutator, { proposals: true, runId });
+  }
+
+  async _mutateMemoryPartition(memberId, mutator, { proposals = false, runId } = {}) {
     const partition = superMasterMemoryPartition(memberId);
-    const items = this.superMasterMemory.get(partition) || [];
-    const next = mutator(structuredClone(items));
-    const writes = Array.isArray(next) ? next : [next];
-    const changed = new Set(writes.map((item) => item.id));
-    this.superMasterMemory.set(partition, [...items.filter((item) => !changed.has(item.id)), ...structuredClone(writes)]);
-    return structuredClone(writes[0]);
+    const receiptKey = `${partition}:${runId}`;
+    const merge = (table, previous, writes) => {
+      if (!writes?.length) return;
+      const changed = new Set(writes.map((item) => item.id));
+      table.set(partition, [...previous.filter((item) => !changed.has(item.id)), ...structuredClone(writes)]);
+    };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const revision = this.hubMemoryGuards.get(partition);
+      const items = this.superMasterMemory.get(partition) || [];
+      const queue = proposals ? this.hubMemoryProposals.get(partition) || [] : [];
+      const next = proposals ? await mutator(structuredClone(items), structuredClone(queue),
+        structuredClone(this.hubMemoryProposalReceipts.get(receiptKey))) : mutator(structuredClone(items));
+      if (this.hubMemoryGuards.get(partition) !== revision) continue;
+      merge(this.superMasterMemory, items, next.items);
+      merge(this.hubMemoryProposals, queue, next.proposals);
+      if (next.receipt) this.hubMemoryProposalReceipts.set(receiptKey, structuredClone(next.receipt));
+      if (next.items?.length || next.proposals?.length || next.receipt) this.hubMemoryGuards.set(partition, (revision || 0) + 1);
+      return structuredClone(next.result);
+    }
+    throw new Error('Concurrent memory update conflict exceeded retries.');
   }
 
   async getAzureConfig(memberId) {
