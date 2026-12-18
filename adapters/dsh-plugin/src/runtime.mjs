@@ -7,11 +7,12 @@ import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.m
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
+import { primaryResponseEvidence } from '../../shared/reply-evidence.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.121';
+export const RUNTIME_VERSION = '0.2.122';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -70,7 +71,7 @@ function extractTextBlocks(content) {
     .trim();
 }
 
-export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
+async function readDshSessionEvents(ctx, dshSessionId) {
   if (!ctx || !dshSessionId) return [];
   const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
   const persistence = getService('sessionPersistence');
@@ -79,7 +80,20 @@ export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
   try {
     reader = await persistence.open(String(dshSessionId), 'read');
     const result = await reader.read();
-    const events = (result && Array.isArray(result.events)) ? result.events : [];
+    return Array.isArray(result?.events) ? result.events : [];
+  } catch {
+    ctx.logger?.debug?.('[web-agent-hub] Could not read DSH session persistence.');
+    return [];
+  } finally {
+    if (typeof reader?.close === 'function') {
+      await reader.close().catch(() => ctx.logger?.debug?.('[web-agent-hub] Could not close DSH session reader.'));
+    }
+  }
+}
+
+export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
+  try {
+    const events = await readDshSessionEvents(ctx, dshSessionId);
     const out = [];
     for (const ev of events) {
       if (!ev || !ev.data) continue;
@@ -111,10 +125,6 @@ export async function readDshSessionHistory(ctx, dshSessionId, limit = 60) {
     return out.slice(-limit);
   } catch {
     return [];
-  } finally {
-    if (reader && typeof reader.close === 'function') {
-      await reader.close().catch(() => {});
-    }
   }
 }
 
@@ -416,6 +426,18 @@ export function normalizeReasoningEffort(raw) {
   return VALID_REASONING_EFFORTS.has(value) ? value : '';
 }
 
+function concreteDshEffort(raw) {
+  const effort = normalizeReasoningEffort(raw);
+  return effort === 'none' ? '' : effort;
+}
+
+function dshRequestConfig(event) {
+  const config = event.data?.header?.config;
+  return config?.provider && config.model ? {
+    provider: config.provider, model: config.model, effort: concreteDshEffort(config.reasoningEffort),
+  } : null;
+}
+
 export function resolveDshPermissionPolicy({
   executionMode = 'hitl',
   localEditPolicy = '',
@@ -477,6 +499,15 @@ export function createCordisRunner(ctx) {
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
   const releaseCopilotSchemaHook = installCopilotToolSchemaSanitizer(ctx);
+  const requestConfigs = new Map();
+  const rememberRequestConfig = (sessionId, event) => {
+    requestConfigs.delete(sessionId);
+    if (requestConfigs.size >= 256) requestConfigs.delete(requestConfigs.keys().next().value);
+    requestConfigs.set(sessionId, dshRequestConfig(event));
+  };
+  const unsubRequestHeaders = ctx.on('session/event', (session, event) => {
+    if (session?.id && event?.type === 'request/header') rememberRequestConfig(session.id, event);
+  });
 
   const unsubDisposed = ctx.on('agent/disposed', ({ agent } = {}) => {
     const id = resolveAgentSessionId(agent);
@@ -487,6 +518,7 @@ export function createCordisRunner(ctx) {
     }
     registeredHubTools.delete(id);
     appliedPermissions.delete(id);
+    requestConfigs.delete(id);
   });
 
   async function attachSessionToWorkspace(dshSessionId, workspaceDir) {
@@ -703,7 +735,7 @@ export function createCordisRunner(ctx) {
       const effectiveReasoningEffort = applyModelSelection(live);
       const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
       if (options.onSettingsApplied) {
-        options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+        options.onSettingsApplied({ effectiveReasoningEffort, permissionResult, existingSession: true });
       }
       return live;
     }
@@ -767,7 +799,7 @@ export function createCordisRunner(ctx) {
     }
     const permissionResult = await applyDshPermissionPolicy(handle.agent, dshSessionId, permissionPolicy);
     if (options.onSettingsApplied) {
-      options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+      options.onSettingsApplied({ effectiveReasoningEffort, permissionResult, existingSession: Boolean(persisted) });
     }
     if (ephemeral) return handle;
     handles.set(dshSessionId, handle);
@@ -786,6 +818,8 @@ export function createCordisRunner(ctx) {
       asksLifetime.abort(new Error('DSH ask runner stopped.'));
       const askTurns = [...activeAsks];
       if (typeof unsubDisposed === 'function') unsubDisposed();
+      if (typeof unsubRequestHeaders === 'function') unsubRequestHeaders();
+      requestConfigs.clear();
       releaseCopilotSchemaHook?.();
       const pending = Array.from(handles.values());
       handles.clear();
@@ -952,7 +986,6 @@ export function createCordisRunner(ctx) {
               clientReused: true,
               sessionReused: hadLiveAgent,
               ...(normalizedReasoningEffort ? { requestedEffort: normalizedReasoningEffort } : {}),
-              ...(appliedSettings.effectiveReasoningEffort ? { configuredEffort: appliedSettings.effectiveReasoningEffort } : {}),
               ...(perm?.sandboxMode ? { effectiveSandboxMode: perm.sandboxMode } : {}),
               ...(perm?.approvalPolicy ? { effectiveApprovalPolicy: perm.approvalPolicy } : {}),
               ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
@@ -965,6 +998,17 @@ export function createCordisRunner(ctx) {
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        if (appliedSettings.existingSession && !requestConfigs.has(effectiveSessionId)) {
+          const events = await withAbortSignal(
+            () => readDshSessionEvents(ctx, effectiveSessionId), AbortSignal.timeout(200),
+          ).catch((error) => {
+            if (error.name !== 'TimeoutError') throw error;
+            ctx.logger?.debug?.('[web-agent-hub] DSH request header read timed out.');
+            return [];
+          });
+          const latest = events.findLast((event) => event?.type === 'request/header');
+          if (latest && !requestConfigs.has(effectiveSessionId)) rememberRequestConfig(effectiveSessionId, latest);
+        }
         let askEndKind = '';
         let askIdle;
         const recordAskIdle = () => {
@@ -1014,6 +1058,8 @@ export function createCordisRunner(ctx) {
         let openNativeTurn;
         let claimedNativeTurn;
         let ownAttemptId;
+        let replyTurn;
+        let replySegments = [];
         if (interactiveWrap || runawayHooks) {
           const observeFailure = (exec, result) => {
             if (interactiveWrap && isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
@@ -1082,10 +1128,16 @@ export function createCordisRunner(ctx) {
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
           if (event.type === 'turn/start') askLifecycle?.started?.();
-          if (trackPrompt) {
-            if (session !== agent.session || !submittedPromptId || nativeEnded) return;
+          if (submittedPromptId && (!trackPrompt || (session === agent.session && !nativeEnded))) {
             if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
             if (event.type === 'turn/end' && event.data?.turn === openNativeTurn) openNativeTurn = undefined;
+            if (event.type === 'user/message' && event.data?.id === submittedPromptId && Number.isInteger(openNativeTurn)) {
+              replyTurn = openNativeTurn;
+              replySegments = [];
+            }
+          }
+          if (trackPrompt) {
+            if (session !== agent.session || !submittedPromptId || nativeEnded) return;
             if (event.type === 'user/message' && event.data?.id === submittedPromptId
               && ownNativeTurn === undefined && Number.isInteger(openNativeTurn)) {
               ownNativeTurn = openNativeTurn;
@@ -1102,6 +1154,22 @@ export function createCordisRunner(ctx) {
               });
             }
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
+          }
+          if (replyTurn !== undefined && event.data?.turn === replyTurn) {
+            if (event.type === 'turn/end') replyTurn = undefined;
+            if (event.type === 'tool/call') replySegments = [];
+            if (event.type === 'assistant/message') {
+              const { message } = event.data;
+              if (extractTextBlocks(message?.content).trim()) {
+                const source = message.source;
+                const model = source?.kind === 'model' && source.provider && source.model
+                  ? `${source.provider}/${source.model}` : '';
+                const config = requestConfigs.get(effectiveSessionId);
+                const effort = model && config?.provider === source.provider && config.model === source.model
+                  ? config.effort : '';
+                replySegments.push({ model, effort });
+              }
+            }
           }
           if (event.type === 'tool/call' && event.data && event.data.name) {
             if (onReset && partialText.length > textBoundary) {
@@ -1256,13 +1324,13 @@ export function createCordisRunner(ctx) {
           }
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          submittedPromptId = message.id;
           if (trackPrompt) {
             if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
               || typeof agent.cancel !== 'function') {
               throw new Error('DSH interactive turns require targeted inbox removal, cancellation, and native settlement. Update DSH before retrying.');
             }
             signal.throwIfAborted();
-            submittedPromptId = message.id;
           }
           if (typeof agent.followup === 'function') {
             askLifecycle?.submitted();
@@ -1293,19 +1361,24 @@ export function createCordisRunner(ctx) {
           if (trackPrompt && ownNativeTurn === undefined) throw new Error('DSH did not confirm admission of the interactive prompt.');
           if (trackPrompt && !nativeEnded) throw new Error('DSH did not confirm settlement of the interactive prompt.');
           if (turnError) throw turnError;
-          // DSH exposes the selected model, not the model or effort that produced the response.
           let configuredModel = '';
+          let configuredEffort = concreteDshEffort(appliedSettings.effectiveReasoningEffort);
           try {
             const curSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null;
             if (curSel && curSel.provider && curSel.model) {
               configuredModel = `${curSel.provider}/${curSel.model}`;
+              configuredEffort = concreteDshEffort(curSel.reasoningEffort) || configuredEffort;
             }
-          } catch {}
+          } catch {
+            ctx.logger?.debug?.('[web-agent-hub] Could not read the current DSH model selection.');
+          }
           return {
             externalSessionId: effectiveSessionId,
             ...(textBoundary && !partialText.slice(textBoundary).trim() ? { text: partialText } : {}),
             ...(configuredModel ? { configuredModel } : {}),
             ...((configuredModel || model) ? { effectiveModel: configuredModel || String(model) } : {}),
+            ...(configuredEffort ? { telemetry: { configuredEffort } } : {}),
+            responseEvidence: primaryResponseEvidence(replySegments),
           };
         } catch (error) {
           if (askIdle && signal.aborted) {

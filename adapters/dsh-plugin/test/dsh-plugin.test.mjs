@@ -5501,6 +5501,86 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   assert.equal(calls[4].method, 'DELETE');
 });
 
+test('DSH reply provenance uses matching live, reused, and persisted request headers', async () => {
+  const listeners = new Set();
+  const header = (provider, model, reasoningEffort) => ({
+    type: 'request/header', data: { header: { config: { provider, model, reasoningEffort } } },
+  });
+  const primary = header('deepseek', 'actual', 'HIGH');
+  let turns = 0;
+  let reads = 0;
+  let closes = 0;
+  let agent;
+  const ctx = {
+    on(type, listener) {
+      if (type !== 'session/event') return () => {};
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    sessionPersistence: {
+      stat: async () => ({ exists: true }),
+      async open() {
+        return {
+          async read() { reads++; return { events: [header('deepseek', 'actual', 'low'), primary] }; },
+          async close() { closes++; },
+        };
+      },
+    },
+    agents: {
+      get: () => agent,
+      async resume({ resumeSessionId }) {
+        agent = {
+          session: { id: resumeSessionId },
+          model: { current: () => ({ provider: 'deepseek', model: 'configured', reasoningEffort: 'medium' }) },
+          async whenIdle() {},
+          send(prompt) {
+            const turn = ++turns;
+            const emit = (event, session = agent.session) => {
+              for (const listener of listeners) listener(session, event);
+            };
+            const message = (model, step, content = [{ type: 'text', text: 'Reply' }], nativeTurn = turn) => ({
+              type: 'assistant/message',
+              data: { turn: nativeTurn, step, message: { content, source: { kind: 'model', provider: 'deepseek', model } } },
+            });
+            queueMicrotask(() => {
+              emit({ type: 'turn/start', data: { turn } });
+              emit({ type: 'user/message', data: prompt });
+              emit(message('discarded', 0));
+              emit({ type: 'tool/call', data: { turn, step: 0, name: 'view' } });
+              if (turn === 3) emit(header('deepseek', 'actual', 'unknown'));
+              emit(header('deepseek', 'actual', 'low'), { id: 'other-session' });
+              emit(message('old', 1, undefined, turn - 1));
+              emit(message('actual', 1));
+              emit(message(turn === 4 ? 'different' : 'actual', 2));
+              emit(message('ignored', 3, [{ type: 'tool-call' }]));
+              emit({ type: 'turn/end', data: { turn, reason: 'completed' } });
+            });
+          },
+        };
+        return { agent };
+      },
+    },
+  };
+  const runner = createCordisRunner(ctx);
+  const context = {
+    sessionId: 'hub-provenance', externalSessionId: 'dsh-provenance',
+    prompt: 'Check', executionMode: 'autopilot', signal: new AbortController().signal, onTool() {},
+  };
+  const first = await runner.runTurn(context);
+  const second = await runner.runTurn(context);
+  const third = await runner.runTurn(context);
+  const fourth = await runner.runTurn(context);
+  for (const result of [first, second]) {
+    assert.equal(result.configuredModel, 'deepseek/configured');
+    assert.equal(result.telemetry.configuredEffort, 'medium');
+    assert.deepEqual(result.responseEvidence, { source: 'primary-assistant-response', model: 'deepseek/actual', effort: 'high' });
+  }
+  assert.deepEqual(third.responseEvidence, { source: 'primary-assistant-response', model: 'deepseek/actual' });
+  assert.equal(fourth.responseEvidence, undefined);
+  assert.equal(reads, 1, 'seed a resumed session once');
+  assert.equal(closes, 1);
+});
+
 test('issue-275: reasoningEffort wires through DSH create, resume, and live reuse turns', async () => {
   const { normalizeReasoningEffort, createCordisRunner } = await import('../src/runtime.mjs');
   assert.equal(normalizeReasoningEffort('XHIGH'), 'xhigh');

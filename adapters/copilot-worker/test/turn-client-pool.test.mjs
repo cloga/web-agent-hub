@@ -282,6 +282,31 @@ for (const executionMode of ['hitl', 'readonly']) {
   });
 }
 
+test('warm session preserves runtime configuration without reusing another turn’s reply evidence', async (t) => {
+  let turn = 0;
+  const { root, runner } = makeSdkFixture(t, {
+    onSend({ emit }) {
+      if (++turn === 1) {
+        emit({ type: 'session.start', data: { selectedModel: 'configured-model', reasoningEffort: 'high' } });
+        emit({ type: 'assistant.usage', data: { model: 'actual-model', reasoningEffort: 'medium' } });
+      }
+      emit({ type: 'assistant.message', data: { content: 'Done' } });
+    },
+  });
+  const context = {
+    sessionId: 'warm-provenance', executionMode: 'autopilot', workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' }, prompt: 'hi',
+    onDelta() {}, onTool() {},
+  };
+  const first = await runner.runTurn(context);
+  const second = await runner.runTurn(context);
+  assert.deepEqual(first.responseEvidence, { source: 'primary-assistant-response', model: 'actual-model', effort: 'medium' });
+  assert.equal(second.telemetry.sessionReused, true);
+  assert.equal(second.configuredModel, 'configured-model');
+  assert.equal(second.telemetry.configuredEffort, 'high');
+  assert.equal(second.responseEvidence, undefined);
+});
+
 test('warm session switches model and reasoningEffort in-place via setModel/setReasoningEffort without resumeSession, and invalidates on structural changes', async (t) => {
   const { root, clients, runner } = makeSdkFixture(t);
   const base = {
