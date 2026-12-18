@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { createCopilotRunner } from '../src/runner.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 
@@ -84,7 +86,8 @@ test('runner (SDK): only a producing model on the retained primary response is e
         return {
           on(fn) {
             listener = fn;
-            listener({ type: 'session.model_change', data: { newModel: 'previous-turn-model' } });
+            listener({ type: 'session.model_change', data: { newModel: 'previous-turn-model', reasoningEffort: 'low' } });
+            listener({ type: 'assistant.usage', data: { model: 'previous-turn-model', reasoningEffort: 'low' } });
             return () => {};
           },
           async sendAndWait() { for (const event of events) listener(event); },
@@ -98,7 +101,8 @@ test('runner (SDK): only a producing model on the retained primary response is e
     { events: [sessionModel, response('Answer', undefined)], configuredModel: 'configured-model', effort: 'max' },
     { events: [sessionModel, response('Answer', 'response-model'), sessionModel], configuredModel: 'configured-model', model: 'response-model' },
     { events: [{ type: 'session.start', data: { selectedModel: 'requested-model' } },
-      { ...sessionModel, checkpoint: true }, { ...sessionModel, agentId: 'delegated' }, response('Answer', undefined)] },
+      { ...sessionModel, checkpoint: true }, { ...sessionModel, agentId: 'delegated' }, response('Answer', undefined)],
+      configuredModel: 'requested-model' },
     { events: [sessionModel, { type: 'session.model_change', data: { newModel: 'auto' } }, response('Answer', undefined)] },
     { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
       model: undefined, text: 'Answer' },
@@ -123,6 +127,75 @@ test('runner (SDK): only a producing model on the retained primary response is e
       ? { source: 'primary-assistant-response', model: fixture.model } : undefined);
   }
 });
+
+for (const engine of ['sdk', 'cli']) {
+  test(`runner (${engine}): usage on the retained reply is evidence, session selection is not`, async () => {
+    let events;
+    const runner = createCopilotRunner({
+      engine, copilotBin: 'copilot-test', sessionMapPath: '',
+      sdkLoader: async () => ({ CopilotClient: class {
+        async start() {}
+        async stop() {}
+        async createSession() {
+          let listener;
+          return {
+            on(fn) { listener = fn; return () => {}; },
+            async sendAndWait() { for (const event of events) listener(event); },
+          };
+        }
+      } }),
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        setImmediate(() => {
+          child.stdout.end(events.map((event) => JSON.stringify(event)).join('\n') + '\n');
+          child.emit('close', 0);
+        });
+        return child;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    const start = { type: 'session.start', data: { selectedModel: 'initial-model', reasoningEffort: 'high' } };
+    const change = { type: 'session.model_change', data: {
+      newModel: 'configured-model', previousReasoningEffort: 'high', reasoningEffort: 'low',
+    } };
+    const resume = { type: 'session.resume', data: { selectedModel: 'resumed-model', reasoningEffort: 'xhigh' } };
+    const clear = { type: 'session.model_change', data: { newModel: 'auto', reasoningEffort: null } };
+    const usage = (model, reasoningEffort, fields = {}) => ({ type: 'assistant.usage', data: { model, reasoningEffort, ...fields } });
+    const reply = (model) => ({ type: 'assistant.message', data: { content: 'Answer', model } });
+    const observed = (fields) => ({ source: 'primary-assistant-response', ...fields });
+    const cases = [
+      { events: [start, change, usage('used-model', 'medium'), reply()],
+        configured: ['configured-model', 'low'], evidence: observed({ model: 'used-model', effort: 'medium' }) },
+      { events: [resume, reply('message-model'), usage('used-model', 'none')],
+        configured: ['resumed-model', 'xhigh'], evidence: observed({ model: 'message-model', effort: 'none' }) },
+      { events: [start, reply(), usage('used-model', undefined, { reasoningTokens: 200 })],
+        configured: ['initial-model', 'high'], evidence: observed({ model: 'used-model' }) },
+      { events: [start, clear, reply(), usage('auto', 'max')],
+        configured: [undefined, undefined], evidence: observed({ effort: 'max' }) },
+      { events: [start, usage('tool-model', 'max'), { type: 'tool.execution_start', data: { toolName: 'view' } },
+        { ...usage('checkpoint-model', 'high'), checkpoint: true },
+        { ...usage('delegated-model', 'high'), agentId: 'sidekick' },
+        usage('delegated-model', 'high', { parentToolCallId: 'sidekick' }),
+        usage('background-model', 'high', { interactionType: 'conversation-compaction' }), reply('reply-model')],
+        configured: ['initial-model', 'high'], evidence: observed({ model: 'reply-model' }) },
+      { events: [start, usage('first-model', 'high'), usage('second-model'), reply('reply-model')],
+        configured: ['initial-model', 'high'], evidence: observed({ model: 'reply-model' }) },
+    ];
+    for (const [index, fixture] of cases.entries()) {
+      events = fixture.events;
+      const result = await runner.runTurn({
+        sessionId: `usage-provenance-${index}`, turnId: `turn-${index}`, prompt: 'Check',
+        model: 'requested-model', reasoningEffort: 'medium', executionMode: 'readonly',
+        member: { memberId: 'owner-1', role: 'owner' }, onDelta() {}, onTool() {},
+      });
+      assert.equal(result.text, 'Answer');
+      assert.deepEqual(result.responseEvidence, fixture.evidence, `case ${index} evidence`);
+      assert.deepEqual([result.configuredModel, result.telemetry.configuredEffort], fixture.configured, `case ${index} configuration`);
+    }
+  });
+}
 
 test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async (t) => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reasoning-tel-'));

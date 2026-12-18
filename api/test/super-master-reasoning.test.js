@@ -374,6 +374,9 @@ test('reply provenance requires primary response evidence and keeps routing and 
     { input: { routing: { requestedEffort: 'high' },
       turnTelemetry: { responseEvidence: { source: 'primary-assistant-response', effort: 'medium', model: 'gpt-test', extra: 'ignore' } } },
       expected: { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', model: 'gpt-test', effort: 'medium' } } },
+    { input: { turnTelemetry: { configuredEffort: 'none',
+      responseEvidence: { source: 'primary-assistant-response', effort: 'none' } } },
+      expected: { configuredEffort: 'none', responseEvidence: { source: 'primary-assistant-response', effort: 'none' } } },
     { input: { turnTelemetry: { durationMs: 1200, effectiveEffort: 'xhigh', effortReported: true,
       responseEvidence: { source: 'sdk-configuration', effort: 'xhigh', model: 'sdk-selected' } } },
       expected: { durationMs: 1200 } },
@@ -386,19 +389,20 @@ test('reply provenance requires primary response evidence and keeps routing and 
   assert.deepEqual(legacy, { effectiveEffort: 'xhigh', effortReported: true });
 });
 
-test('reasoning summaries count observed max but not requested, configured or unknown tiers', () => {
+test('reasoning summaries count observed max and none but not requested, configured or unknown tiers', () => {
   const message = (reasoningMeta) => ({
     role: 'assistant', content: 'Done.',
     reasoningMeta: { durationMs: 25000, toolCalls: 0, ...reasoningMeta },
   });
   const summary = summarizeReasoningTelemetry([
     message({ responseEvidence: { source: 'primary-assistant-response', effort: 'max' } }),
+    message({ responseEvidence: { source: 'primary-assistant-response', effort: 'none' } }),
     message({ requestedEffort: 'max', configuredEffort: 'max',
       responseEvidence: { source: 'sdk-configuration', effort: 'max' } }),
     message({ responseEvidence: { source: 'primary-assistant-response', effort: '__proto__' } }),
   ]);
-  assert.deepEqual(summary.tierCounts, { low: 0, medium: 0, high: 0, xhigh: 0, max: 1, unconfirmed: 2 });
-  assert.deepEqual(summary.tierShare, { low: 0, medium: 0, high: 0, xhigh: 0, max: 0.333, unconfirmed: 0.667 });
+  assert.deepEqual(summary.tierCounts, { none: 1, low: 0, medium: 0, high: 0, xhigh: 0, max: 1, unconfirmed: 2 });
+  assert.deepEqual(summary.tierShare, { none: 0.25, low: 0, medium: 0, high: 0, xhigh: 0, max: 0.25, unconfirmed: 0.5 });
   assert.equal(summary.overProvisionedCount, 1);
 });
 

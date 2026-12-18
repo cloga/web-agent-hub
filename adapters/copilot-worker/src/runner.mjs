@@ -203,6 +203,16 @@ function normalizeReasoningEffort(effort) {
   return Object.hasOwn(REASONING_EFFORT_RANK, normalized) ? normalized : '';
 }
 
+function normalizeReportedEffort(value) {
+  const effort = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return effort === 'none' ? effort : normalizeReasoningEffort(effort);
+}
+
+function producingModel(value) {
+  const model = typeof value === 'string' ? value.trim() : '';
+  return model.toLowerCase() === 'auto' ? '' : model;
+}
+
 function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '', requestedAgentMode = '' } = {}) {
   const deniedTools = [];
   const deniedToolSet = new Set();
@@ -727,7 +737,8 @@ function hasCopilotProgress(type, data) {
   return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
 }
 
-export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent } = {}) {
+export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent } = {},
+  { trackSessionModelChange = true } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
@@ -845,13 +856,30 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     return;
   }
 
+  if (etype === 'assistant.usage') {
+    if (data.parentToolCallId || (data.interactionType && data.interactionType !== 'conversation-agent')
+      || data.finishReason === 'tool_calls') return;
+    // Usage has no message ID. Only a single eligible call between reply boundaries can fill in the retained message.
+    state.replyUsage = state.replyUsage === undefined
+      ? { model: producingModel(data.model), effort: normalizeReportedEffort(data.reasoningEffort) }
+      : null;
+  } else if ((etype === 'session.model_change' && trackSessionModelChange) || etype === 'session.start' || etype === 'session.resume') {
+    const model = etype === 'session.model_change' ? data.newModel : data.selectedModel;
+    if (typeof model === 'string') state.configuredModel = producingModel(model);
+    state.configuredEffort = data.reasoningEffort === undefined ? undefined : normalizeReportedEffort(data.reasoningEffort);
+  }
+
   const evModel = extractModelFromCopilotEvent(ev);
   if (evModel && (evModel !== 'auto' || !state.observedModel)) {
     state.observedModel = evModel;
   }
 
-  const archiveTransition = () => {
+  const resetReplyEvidence = () => {
     state.replyModelCandidate = null;
+    state.replyUsage = undefined;
+  };
+  const archiveTransition = () => {
+    resetReplyEvidence();
     const text = state.fullText;
     if (text) {
       if (text.trim()) state.lastTransitionText = text;
@@ -907,18 +935,18 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       onDelta(prefix + text);
     }
     if (normText && normText === state.fullText.trim()) {
-      // Session/model-change events are configuration; only this completed primary message identifies its producer.
-      const model = typeof data.model === 'string' ? data.model.trim() : '';
-      const candidate = state.replyModelCandidate;
+      const model = producingModel(data.model);
+      const previous = state.replyModelCandidate?.text === normText ? state.replyModelCandidate.model : '';
       state.replyModelCandidate = {
         text: normText,
-        model: candidate?.text === normText && candidate.model !== model ? '' : model,
+        model: previous === null || (previous && model && previous !== model) ? null : model || previous,
       };
     }
   } else if (etype === 'assistant.intent') {
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
     if (intent) onTool(intent);
   } else if (etype === 'assistant.turn_start') {
+    resetReplyEvidence();
     state.pendingTransitionEcho = '';
     if (state.fullText.trim()) state.needsParagraphBreak = true;
     onTool('正在思考并规划下一步…');
@@ -1084,9 +1112,11 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
 
 function copilotReplyEvidence(state) {
   const candidate = state.replyModelCandidate;
-  return candidate?.model && candidate.model.toLowerCase() !== 'auto' && candidate.text === state.fullText.trim()
-    ? { source: 'primary-assistant-response', model: candidate.model }
-    : undefined;
+  if (!candidate || candidate.model === null || candidate.text !== state.fullText.trim()) return undefined;
+  const model = candidate.model || state.replyUsage?.model;
+  const effort = state.replyUsage?.effort;
+  if (!model && !effort) return undefined;
+  return { source: 'primary-assistant-response', ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
 }
 
 export function resolveDisableBuiltinMcps({ ownerOnly = true, env = process.env } = {}) {
@@ -1902,8 +1932,12 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(cliSessionId ? { externalSessionId: cliSessionId } : {}),
           ...(effectiveModel ? { effectiveModel } : {}),
+          ...(state.configuredModel ? { configuredModel: state.configuredModel } : {}),
           responseEvidence: copilotReplyEvidence(state),
-          telemetry: cliTelemetry.snapshot(),
+          telemetry: {
+            ...cliTelemetry.snapshot(),
+            ...(state.configuredEffort ? { configuredEffort: state.configuredEffort } : {}),
+          },
         });
       });
     });
@@ -3079,7 +3113,6 @@ export function createCopilotRunner({
       const mcpMeta = { servers: new Map() };
       let contextUsage = null;
       let assistantUsage = null;
-      let configuredModel = '';
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
       let confirmAskAbort;
@@ -3095,12 +3128,6 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
-          if (enteredSendAndWait && evType === 'session.model_change' && !ev.checkpoint && !ev.agentId && !ev.agent_id
-            && typeof evData.newModel === 'string') {
-            // Legacy effectiveModel can also come from session history and is not turn configuration.
-            const model = evData.newModel.trim();
-            configuredModel = model === 'auto' ? '' : model;
-          }
           if (enteredSendAndWait && !isAsk) {
             const usage = readCopilotUsageEvent(ev);
             if (usage && evType === 'session.usage_info') contextUsage = usage;
@@ -3160,7 +3187,10 @@ export function createCopilotRunner({
             onMcpStatus: ctx.onMcpStatus,
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
           });
-          processCopilotJsonlEvent(ev, state, trackedCtx);
+          if (evType !== 'assistant.usage' || enteredSendAndWait) {
+            // Replayed model changes may still provide legacy hints, but do not describe this turn.
+            processCopilotJsonlEvent(ev, state, trackedCtx, { trackSessionModelChange: enteredSendAndWait });
+          }
         })
         : null;
 
@@ -3246,11 +3276,13 @@ export function createCopilotRunner({
         nativeContextVerified = canVerifyNativeContext && !nativeContextIssue;
         const nativeContextCheckpointRequired = ['compaction_failed', 'compaction_pending', 'threshold_mismatch'].includes(nativeContextIssue);
         healthy = true;
+        // Prefer reported configuration, including an explicit reset, over accepted SDK options.
+        const configuredEffort = state.configuredEffort ?? (!usedEffortFallback ? reasoningEffort : '');
         return {
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
-          ...(configuredModel ? { configuredModel } : {}),
+          ...(state.configuredModel ? { configuredModel: state.configuredModel } : {}),
           responseEvidence: copilotReplyEvidence(state),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
           ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {
@@ -3260,8 +3292,7 @@ export function createCopilotRunner({
            ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: {
             ...telemetry.snapshot(),
-            // Acceptance by the SDK describes the session configuration, not the response.
-            ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
+            ...(configuredEffort ? { configuredEffort } : {}),
           },
         };
       } catch (error) {

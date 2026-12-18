@@ -9180,17 +9180,21 @@
     const meta = message.reasoningMeta || {};
     const evidence = meta.responseEvidence?.source === 'primary-assistant-response' ? meta.responseEvidence : {};
     const tier = (value) => value !== 'auto' && Object.hasOwn(SM_EFFORT_TIER_TEXT, value) ? SM_EFFORT_TIER_TEXT[value] : '';
-    const observedEffort = tier(evidence.effort);
-    const configuredEffort = tier(meta.configuredEffort);
+    const reportedTier = (value) => value === 'none' ? '关闭' : tier(value);
+    const observedEffort = reportedTier(evidence.effort);
+    const configuredEffort = reportedTier(meta.configuredEffort);
     const requestedEffort = tier(meta.requestedEffort);
     const modelDefault = meta.selectedMode === 'auto' && !requestedEffort;
     const requestedModel = message.requestedModel && message.requestedModel !== 'auto' ? message.requestedModel : '';
+    const modelDiffers = evidence.model && requestedModel && evidence.model !== requestedModel;
+    const effortDiffers = observedEffort && requestedEffort && evidence.effort !== meta.requestedEffort;
+    const mismatch = '（与请求不同）';
     const recordedMs = meta.durationMs ?? message.durationMs;
     const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
     const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
     const fields = [
-      `模型：${evidence.model || meta.configuredModel || '未知'}`,
-      `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || '未知'}`,
+      `模型：${evidence.model ? `${evidence.model}${modelDiffers ? mismatch : ''}` : meta.configuredModel || '未知'}`,
+      `推理：${observedEffort ? `${observedEffort}${effortDiffers ? mismatch : ''}` : (!meta.effortFallback && configuredEffort) || '未知'}`,
       `耗时：${durationMs === null ? '未知' : formatTurnDuration(durationMs, { live: false })}`,
       `节点：${meta.replyNodeAlias || '未知'}`,
     ];

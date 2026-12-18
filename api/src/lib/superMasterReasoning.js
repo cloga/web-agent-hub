@@ -6,6 +6,7 @@ const { sanitizeToolExecutionTelemetry } = require('./toolTelemetry');
 const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['adaptive', 'auto', 'low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_SUPER_MASTER_REASONING_EFFORT = 'high';
 const CONCRETE_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const REPORTED_REASONING_EFFORTS = Object.freeze(['none', ...CONCRETE_REASONING_EFFORTS]);
 
 const EFFORT_RANK = Object.freeze({
   low: 1,
@@ -288,10 +289,15 @@ function sanitizeReplyModel(value) {
   return /^[\w./:@+-]{1,80}$/.test(model) && model.toLowerCase() !== 'auto' ? model : '';
 }
 
+function sanitizeReportedEffort(raw) {
+  const effort = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return REPORTED_REASONING_EFFORTS.includes(effort) ? effort : '';
+}
+
 function sanitizeResponseEvidence(raw) {
   if (raw?.source !== 'primary-assistant-response') return null;
   const model = sanitizeReplyModel(raw.model);
-  const effort = normalizeConcreteEffort(raw.effort);
+  const effort = sanitizeReportedEffort(raw.effort);
   return model || effort ? { source: raw.source, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : null;
 }
 
@@ -314,7 +320,7 @@ function sanitizeTurnTelemetry(raw) {
 
   const reqEffort = normalizeSuperMasterEffort(raw.requestedEffort);
   if (reqEffort) out.requestedEffort = reqEffort;
-  const configuredEffort = normalizeConcreteEffort(raw.configuredEffort);
+  const configuredEffort = sanitizeReportedEffort(raw.configuredEffort);
   if (configuredEffort) out.configuredEffort = configuredEffort;
   const configuredModel = sanitizeReplyModel(raw.configuredModel);
   if (configuredModel) out.configuredModel = configuredModel;
@@ -432,7 +438,7 @@ function roundRate(count, total) {
 
 function summarizeReasoningTelemetry(messages = []) {
   const list = Array.isArray(messages) ? messages : [];
-  const tierCounts = Object.fromEntries([...CONCRETE_REASONING_EFFORTS, 'unconfirmed'].map((tier) => [tier, 0]));
+  const tierCounts = Object.fromEntries([...REPORTED_REASONING_EFFORTS, 'unconfirmed'].map((tier) => [tier, 0]));
   const ttfts = [];
   const durations = [];
   const interactiveDurations = [];
