@@ -2,9 +2,9 @@
   'use strict';
 
   const copy = {
-    projects: ['Projects', '项目'], create: ['New project', '新建项目'],
     close: ['Close', '关闭'], refresh: ['Refresh', '刷新'],
-    empty: ['No projects yet.', '还没有项目。'], loading: ['Loading…', '正在加载…'],
+    loading: ['Loading…', '正在加载…'],
+    invalidList: ['Could not read the project list.', '无法读取项目列表。'],
     name: ['Name', '名称'], slug: ['Slug', '短标识'], primaryRepo: ['Primary repository', '主仓库'],
     additionalRepos: ['Additional repositories (one per line)', '附加仓库（每行一个）'],
     repoPlaceholder: ['e.g. https://github.com/owner/name', '例如 https://github.com/owner/name'],
@@ -38,8 +38,9 @@
     prReady: ['PR ready', '可创建 PR'], noPr: ['PR unavailable', '无法创建 PR'], unknownPr: ['PR unknown', 'PR 状态未知'],
     ram: ['RAM', '内存'],
   };
-  const label = (key) => copy[key][window.SidebarI18n?.getLanguage() === 'en' ? 0 : 1];
+  const label = (key) => copy[key][window.SidebarI18n.getLanguage() === 'en' ? 0 : 1];
   const endpoint = (id) => `/api/projects${id ? `/${encodeURIComponent(id)}` : ''}`;
+  const foldStorageKey = 'hub_projects_fold_v1';
   const controls = Object.fromEntries(['inbox', 'memory', 'settings'].map((key) => [key, document.getElementById(`project-${key}-btn`)]));
   const badge = document.getElementById('project-inbox-badge');
   let view;
@@ -72,12 +73,33 @@
     for (const control of Object.values(controls)) control?.classList.add('hidden');
   }
 
+  function loadCollapsed() {
+    try { return localStorage.getItem(foldStorageKey) !== 'false'; }
+    catch { return true; }
+  }
+
+  function setCollapsed(value) {
+    if (!view || view.collapsed === value) return;
+    view.collapsed = value;
+    try { localStorage.setItem(foldStorageKey, String(value)); }
+    catch { /* The disclosure still works with storage disabled. */ }
+  }
+
+  function displayRepo(repo) {
+    return repo.replace(/^(?:https:\/\/)?dev\.azure\.com\//i, '').split('/').map((part) => {
+      try { return decodeURIComponent(part); }
+      catch { return part.replace(/%20/gi, ' '); }
+    }).join('/');
+  }
+
   function renderList(current) {
-    current.details.firstElementChild.textContent = label('projects');
-    current.add.textContent = label('create');
+    const count = current.disclosure?.querySelector('.sidebar-section-count');
+    if (count) count.textContent = current.loaded && !current.error ? String(current.projects.length) : '';
     current.list.replaceChildren();
-    if (!current.projects.length && !current.error && current.loaded) {
-      current.list.append(node('p', label('empty'), 'project-status'));
+    if (current.loading) {
+      current.list.append(node('p', label('loading'), 'tree-empty'));
+    } else if (!current.projects.length && !current.error && current.loaded) {
+      current.list.append(node('p', window.SidebarI18n.t('emptyProjects'), 'tree-empty'));
     }
     if (current.error) {
       current.list.append(node('p', current.error, 'project-status'), button('refresh', () => void load(current)));
@@ -86,14 +108,18 @@
       const row = node('div', '', 'project-list-row');
       const item = node('button', '', 'project-list-item');
       item.type = 'button';
-      item.append(node('strong', project.name), node('small',
-        `${project.primaryRepo}${project.archived ? ` · ${label('archived')}` : ''}`));
+      const name = node('span', project.name, 'project-row-name');
+      name.title = project.name;
+      const repo = node('small', `${displayRepo(project.primaryRepo)}${project.archived ? ` · ${label('archived')}` : ''}`, 'project-row-repo');
+      repo.title = project.primaryRepo;
+      item.append(name, repo);
       if (current.active?.projectId === project.projectId) item.setAttribute('aria-current', 'true');
       item.disabled = current.launch?.projectId === project.projectId;
       item.addEventListener('click', () => void launchProject(current, project));
-      const settings = button('settings', () => openEditor(current, project));
+      const settings = node('button', '', 'project-row-settings');
+      settings.type = 'button';
+      settings.addEventListener('click', () => openEditor(current, project));
       settings.replaceChildren(controls.settings?.querySelector('svg')?.cloneNode(true) || node('span', '…'));
-      settings.classList.add('project-row-settings');
       settings.setAttribute('aria-label', `${label('settings')} · ${project.name}`);
       settings.title = settings.getAttribute('aria-label');
       row.append(item, settings);
@@ -105,26 +131,29 @@
   }
 
   async function load(current) {
-    current.loaded = true;
+    const projectsAtStart = current.projects;
+    current.loading = true;
     current.error = '';
-    current.list.replaceChildren(node('p', label('loading'), 'project-status'));
+    renderList(current);
     try {
       const { projects } = await current.api(endpoint());
-      if (view === current) {
-        current.projects = projects;
-        updateCockpit(current);
-      }
+      if (view !== current) return;
+      if (current.projects !== projectsAtStart) return load(current);
+      if (!Array.isArray(projects)) throw new Error(label('invalidList'));
+      current.projects = projects;
+      updateCockpit(current);
     } catch (error) {
       current.error = error.message;
     }
+    current.loading = false;
+    current.loaded = true;
     if (view === current) renderList(current);
   }
 
-  function section({ member, activeSession, ...actions }) {
+  function section({ member, activeSession, createSidebarSection, createSidebarAddButton, icon, ...actions }) {
     if (member?.role !== 'owner') { reset(); return null; }
     if (view?.memberId !== member.memberId) {
       reset();
-      const details = node('details', '', 'sidebar-section project-section');
       const dialog = node('dialog', '', 'project-dialog');
       dialog.setAttribute('aria-labelledby', 'project-dialog-title');
       dialog.addEventListener('keydown', (event) => {
@@ -133,27 +162,32 @@
           dialog.close();
         }
       });
-      const current = { memberId: member.memberId, ...actions, details, dialog, projects: [] };
+      const current = { memberId: member.memberId, ...actions, dialog, projects: [], collapsed: loadCollapsed() };
       view = current;
       current.list = node('div', '', 'project-list');
-      current.add = button('create', () => openEditor(current));
-      details.append(node('summary'), current.list, current.add);
-      details.addEventListener('toggle', () => {
-        if (details.open && !current.loaded) void load(current);
-      });
+      current.list.id = 'sidebar-project-list';
       document.body.append(dialog);
     }
-    view.activeSession = activeSession;
-    if (activeSession?.sessionRole === 'project_coordinator' && !view.loaded) {
-      view.details.open = true;
-      void load(view);
+    const current = view;
+    if (activeSession?.sessionRole === 'project_coordinator' && activeSession.sessionId !== current.activeSession?.sessionId) {
+      setCollapsed(false);
     }
-    const changed = updateCockpit(view);
-    if (view.language !== window.SidebarI18n?.getLanguage()) {
-      view.language = window.SidebarI18n?.getLanguage();
-      renderList(view);
-    } else if (changed) renderList(view);
-    return view.details;
+    current.activeSession = activeSession;
+    const { section, header, disclosure } = createSidebarSection({
+      key: 'projects', className: 'project-section', icon: icon(), collapsed: current.collapsed,
+      count: current.loaded && !current.error ? current.projects.length : '', setCollapsed,
+    });
+    current.disclosure = disclosure;
+    disclosure.setAttribute('aria-controls', current.list.id);
+    header.appendChild(createSidebarAddButton(window.SidebarI18n.t('newProject'), () => openEditor(current)));
+    current.list.hidden = current.collapsed;
+    section.appendChild(current.list);
+    const changed = updateCockpit(current);
+    const language = window.SidebarI18n.getLanguage();
+    if (!current.loaded && !current.loading) void load(current);
+    else if (changed || current.language !== language) renderList(current);
+    current.language = language;
+    return section;
   }
 
   function show(current, title, kind = 'settings') {
@@ -243,7 +277,6 @@
       control.title = label(key);
     }
     if (changed) {
-      if (project) current.details.open = true;
       updateBadge(current);
       void refreshLedger(current);
     }
@@ -321,7 +354,8 @@
   }
 
   function openEditor(current, project) {
-    const panel = show(current, project ? `${label('settings')} · ${project.name}` : label('create'), project ? 'settings' : 'create');
+    const panel = show(current, project ? `${label('settings')} · ${project.name}` : window.SidebarI18n.t('newProject'),
+      project ? 'settings' : 'create');
     const form = node('form', '', 'project-editor');
     const content = node('div', '', 'project-editor-content');
     const fields = {};
@@ -582,5 +616,5 @@
   for (const [key, open] of [['inbox', openLedger], ['memory', openMemory], ['settings', openEditor]]) {
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
-  window.HubProjects = { section, reset, refreshLedger };
+  window.HubProjects = { section, reset, refreshLedger, setCollapsed, isCollapsed: () => view?.collapsed ?? true };
 })();

@@ -26,7 +26,7 @@ Favorites are shortcuts to specific sessions, not durable repository boundaries.
 | Phase | Change |
 |---|---|
 | **1 (this PR)** | First-class Project, Memory/Azure store parity, owner-only API, coordinator binding and context, and sidebar/Overview. Reuse an owner partition of the existing `WebAgentHubSessions` table and the existing direct-turn envelope for both adapters. Work orders remain in their current ledgers; the Overview reads the owner's existing sources and projects bounded summaries. There are no new Azure resources, LLM calls for the Overview, protocol events, or background jobs. |
-| **2** | Dispatch and route project-scoped work orders from the coordinator, promote a Favorite in one click, and route project notifications without broadcasting routine updates to Super Master. |
+| **2** | Dispatch and route project-scoped work orders from the coordinator, and route project notifications without broadcasting routine updates to Super Master. |
 | **3** | Give Super Master a cross-project status rollup and share an event-driven work queue across projects. Escalate decisions, not transcripts. |
 
 Phase 1 neither migrates nor rewrites Favorites, Groups, Super Master sessions, or Work Orders. Archiving a Project pauses coordinator context; deleting it leaves its private chat history intact. A bound Project's primary repository cannot be changed in place because the underlying chat is tied to a repository workspace. Existing direct chats can be linked only if the workspace matches and the chat was not shared or visible to other configured members; use a new coordinator on a shared host.
@@ -52,3 +52,11 @@ The Super Master directory can reference a coordinator only for its current owne
 - **related_assets:** `web/projects.js`, `web/projects.css`, `scripts/test/sidebar-navigation-browser.test.mjs`.
 
 Use the [native select and option groups](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/select), a [named dialog with visible keyboard focus](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/), and [fixed dialog chrome around a scrollable body](https://primer.style/product/components/dialog/). Do not add a custom combobox or make the Settings & Hosts drawer modal. The existing Playwright journey verifies that automatic selection is first; GitHub and Azure DevOps workspaces rank only for the current primary repository; unlisted saved IDs survive a save; refresh errors keep the selection; and the header and separated actions remain reachable at 360, 390, and 1280px. Match ranking is a UI hint, not a change to coordinator eligibility.
+
+## Project sidebar navigation
+
+- **verified_at:** 2026-12-18
+- **recheck_trigger:** Changes to the shared sidebar disclosure, project repository display format, or compact row layout.
+- **related_assets:** `web/app.js`, `web/projects.js`, `web/projects.css`, `scripts/test/sidebar-navigation-browser.test.mjs`.
+
+The owner opens Projects from the shared disclosure header and uses `+` to create a project, even when the list is collapsed. Follow the [W3C disclosure pattern](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/) and its [separate navigation control example](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/examples/disclosure-navigation-hybrid/): the disclosure supports keyboard activation and controls only list visibility. Projects follows the global fold toggle, remembers the setting locally, and opens on entry to a coordinator. Playwright also checks the [single-line ellipsis contract](https://developer.mozilla.org/en-US/docs/Web/CSS/text-overflow) using a real overflowing Azure DevOps label, with the original identifier in the tooltip. No custom accordion or separate mobile markup is needed. The sidebar no longer renders Favorites or stars; stored Favorites and their legacy API remain intact.

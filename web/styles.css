@@ -2862,37 +2862,6 @@ body.is-resizing-sidebar {
   visibility: hidden;
 }
 
-.favorite-row {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  border-radius: var(--radius-sm);
-}
-
-.favorite-row:hover,
-.favorite-row:focus-within {
-  background: var(--bg);
-}
-
-.favorite-open {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  min-width: 0;
-  padding: 5px 4px 5px var(--sidebar-item-inset);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.favorite-copy {
-  flex: 1;
-  min-width: 0;
-}
-
 .sidebar-leading-icon {
   width: var(--sidebar-leading);
   height: var(--sidebar-leading);
@@ -2900,50 +2869,6 @@ body.is-resizing-sidebar {
   color: var(--text-muted);
 }
 
-.favorite-primary {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 5px;
-}
-
-.favorite-source,
-.favorite-details,
-.favorite-notice {
-  color: var(--text-muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
-.favorite-source {
-  display: block;
-  margin-top: 2px;
-  font-weight: 400;
-}
-
-.favorite-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--text-muted);
-}
-
-.favorite-icon svg {
-  width: 14px;
-  height: 14px;
-}
-
-.favorite-icon:hover,
-.favorite-icon[aria-pressed="true"],
-.favorite-more[aria-expanded="true"] {
-  color: var(--accent);
-}
-
-.favorite-row .favorite-icon,
 .game-entity-row .room-create-btn {
   color: var(--text-muted);
   opacity: 0;
@@ -2951,15 +2876,12 @@ body.is-resizing-sidebar {
   transition: opacity 0.14s ease;
 }
 
-.favorite-row:is(:hover, :focus-within) .favorite-icon,
-.favorite-row .favorite-more[aria-expanded="true"],
 .game-entity-row:is(:hover, :focus-within) .room-create-btn {
   opacity: 1;
   pointer-events: auto;
 }
 
 @media (hover: none) {
-  .favorite-row .favorite-icon,
   .game-entity-row .room-create-btn {
     flex-basis: 36px;
     min-width: 36px;
@@ -2967,94 +2889,6 @@ body.is-resizing-sidebar {
     opacity: 0.72;
     pointer-events: auto;
   }
-}
-
-.favorite-icon[aria-disabled="true"],
-.favorite-open[aria-disabled="true"],
-.favorite-details button[aria-disabled="true"] {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.has-favorite-star .tree-session-row {
-  grid-template-columns: 12px minmax(0, 1fr);
-  grid-template-rows: auto 24px;
-  padding: 3px 3px 0;
-  row-gap: 0;
-}
-
-.has-favorite-star .tree-session-meta {
-  grid-column: 2;
-  justify-self: end;
-  margin-right: 24px;
-}
-
-.has-favorite-star .favorite-star,
-.has-favorite-star .tree-session-actions {
-  position: absolute;
-  top: auto;
-  bottom: 0;
-  height: 24px;
-}
-
-.has-favorite-star .favorite-star {
-  right: 3px;
-  width: 24px;
-}
-
-.has-favorite-star .tree-session-actions {
-  right: 27px;
-}
-
-@media (hover: hover) and (pointer: fine) and (min-width: 769px) {
-  @container (min-width: 210px) {
-    .has-favorite-star .tree-session-row {
-      grid-template-columns: 12px minmax(0, 1fr) 48px;
-      grid-template-rows: auto;
-      padding: 5px 27px 5px 3px;
-    }
-
-    .has-favorite-star .tree-session-meta {
-      grid-column: 3;
-      justify-self: stretch;
-      margin-right: 0;
-    }
-
-    .has-favorite-star .favorite-star {
-      top: 50%;
-      bottom: auto;
-      transform: translateY(-50%);
-    }
-
-    .has-favorite-star .tree-session-actions {
-      top: 0;
-      bottom: 0;
-      height: auto;
-    }
-  }
-}
-
-.favorite-notice,
-.favorite-details {
-  padding: 4px 6px;
-}
-
-.favorite-notice[role="alert"] {
-  color: var(--danger);
-}
-
-.favorite-details button {
-  min-height: 32px;
-  margin-right: 4px;
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text);
-  font-size: 12px;
-}
-
-.favorite-details button:hover {
-  background: var(--bg);
 }
 
 .ww-game-switch,
@@ -3306,46 +3140,6 @@ body.is-resizing-sidebar {
     visibility: hidden;
   }
 
-  .has-favorite-star .tree-session-row {
-    grid-template-rows: auto 32px;
-    padding: 5px 3px;
-    row-gap: 2px;
-  }
-
-  .has-favorite-star .favorite-star,
-  .has-favorite-star .tree-session-actions {
-    bottom: 5px;
-    height: 32px;
-  }
-
-  .has-favorite-star .favorite-star {
-    width: 30px;
-  }
-
-  .has-favorite-star .tree-session-actions {
-    right: 33px;
-  }
-
-  /* Leave 110px for the title after the leading icon and every touch target. */
-  @container (min-width: 224px) {
-    .has-favorite-star .tree-session-row {
-      grid-template-columns: 12px minmax(0, 1fr) 62px;
-      grid-template-rows: auto;
-      padding-right: 33px;
-    }
-
-    .has-favorite-star .tree-session-meta {
-      grid-column: 3;
-      margin-right: 0;
-    }
-
-    .has-favorite-star .favorite-star,
-    .has-favorite-star .tree-session-actions {
-      top: 50%;
-      bottom: auto;
-      transform: translateY(-50%);
-    }
-  }
 }
 
 /* Unified 4-tier session status indicators: attention > active > unread > idle */
@@ -6604,7 +6398,7 @@ button.queue-item-quote:hover {
 .game-entity-list,
 .room-list,
 .machine-list,
-.favorite-item {
+.project-list {
   margin-left: 8px;
   min-width: 0;
 }
@@ -6648,7 +6442,6 @@ button.queue-item-quote:hover {
   .tree-chevron,
   .machine-chevron,
   .game-entity-chev > svg,
-  .favorite-row .favorite-icon,
   .game-entity-row .room-create-btn {
     transition: none;
   }
