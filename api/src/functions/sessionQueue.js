@@ -708,14 +708,22 @@ function submittedQueueItemId(session, member, clientItemId) {
     receipt.memberId === member.memberId && receipt.clientItemId === clientItemId)?.itemId;
 }
 
-async function queuedSubmissionBody(store, session, member, clientItemId, drained) {
+async function attemptQueueSteer(service, sessionId, itemId, member) {
+  const attempt = itemId ? await service.drain(sessionId, { steerItemId: itemId, member }) : null;
+  const declined = attempt?.jsonBody.steerDeclinedReason ? attempt.jsonBody : null;
+  // Normal drain preserves FIFO and cannot bypass a running turn. An unexposed background wake may yield.
+  const drained = !attempt || declined ? await service.drain(sessionId) : attempt;
+  return { drained, declined };
+}
+
+async function queuedSubmissionBody(store, session, member, clientItemId, drained, declined) {
   if (!session) throw new QueueError(404, 'Session not found.');
   const itemId = submittedQueueItemId(session, member, clientItemId);
   if (itemId) {
     const turnId = `t_${itemId}`;
     if (drained?.status === 202 && drained.jsonBody.turnId === turnId) return drained.jsonBody;
     if (session.queuedTurns?.some((item) => item.id === itemId)) {
-      return { ...queueSnapshot(session), queued: true };
+      return { ...queueSnapshot(session), queued: true, ...declined };
     }
     // Another drain (or the original request on a retry) may already have consumed this item.
     const message = await store.getMessage(session.sessionId, `m_${turnId}`);
@@ -1412,15 +1420,18 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     }
     if (method === 'STEER') {
       if (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session)) {
-        if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
+        if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the session owner may steer this queue.');
         if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
-        const drained = await service.drain(sessionId, { steerItemId: itemId, member }) ?? await service.drain(sessionId);
+        const { drained, declined } = await attemptQueueSteer(service, sessionId, itemId, member);
         const receipt = drained?.jsonBody.turnId === `t_${itemId}` ? drained : null;
         const snapshot = queueSnapshot(await store.getSession(sessionId));
+        const queued = snapshot.queuedTurns.some((item) => item.id === itemId);
         return {
           status: receipt?.status ?? 202,
           headers: { 'Cache-Control': 'no-store' },
-          jsonBody: { ...receipt?.jsonBody, ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
+          jsonBody: { ...receipt?.jsonBody, ...snapshot, queued, ...(queued ? declined || {
+            steerDeclinedReason: 'queue_changed', steerDeclinedMessage: '队列状态已变化，消息仍保留在原队列位置。',
+          } : {}) },
         };
       }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
@@ -1448,12 +1459,11 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       const clientItemId = String(body.clientItemId);
       const current = await store.getSession(sessionId);
       const steerItemId = submittedQueueItemId(current, member, clientItemId);
-      const steered = current.queuedTurns?.some((item) => item.id === steerItemId)
-        ? await service.drain(sessionId, { steerItemId, member }) : null;
-      const drained = steered ?? await service.drain(sessionId);
+      const { drained, declined } = await attemptQueueSteer(service, sessionId,
+        current.queuedTurns?.some((item) => item.id === steerItemId) ? steerItemId : '', member);
       return {
         status: 202, headers: { 'Cache-Control': 'no-store' },
-        jsonBody: await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained),
+        jsonBody: await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained, declined),
       };
     }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.

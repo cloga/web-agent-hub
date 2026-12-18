@@ -215,7 +215,9 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
           requireDurability: true, registerActive: false, authorizeDispatch: authorize,
           authorizeTransport: async () => await authorize() && await hasPending(),
           beforeSend: async () => await hasPending()
-            && await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true }),
+            && await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
+              registerQueueActive: true, localEditPolicy: envelope.payload.localEditPolicy,
+            }),
         });
         accepted = dispatched.sent;
         return result(accepted ? 'enqueued' : 'dispatch_deferred');

@@ -18,7 +18,7 @@ const {
   advanceHostWatermark, buildCompactCheckpoint, contextPressure,
 } = require('../src/lib/superMaster');
 const {
-  handleCreateSession, handleSubmitTurn, submitTurnForMember, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
+  handleCreateSession, handleSubmitTurn, handleAppendMessage, handleSuperMasterRollover, handleSuperMasterCompact,
   handleSuperMasterReset, handleListMessages, handleStopSession,
   handleReadPeerReferences,
   handleUpsertWorkOrderFollowup, handleCancelWorkOrderFollowup,
@@ -63,17 +63,16 @@ async function fixture(t) {
     sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true, preferredModel: 'test-model',
   });
   const headers = { cookie: buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0] };
-  const submit = (prompt = 'Next instruction', sessionId = 'sm') => handleSubmitTurn(req({ prompt }, headers, { sessionId }));
-  // Seed the in-flight native-steer shape from before interactive steers used the durable queue.
-  const legacySteer = async (prompt) => submitTurnForMember(store, await store.getSession('sm'),
-    { memberId: 'owner', role: 'owner' }, { prompt, deliveryMode: 'steer' }, { queueIngress: true });
+  const submit = (prompt = 'Next instruction', sessionId = 'sm', options = {}) =>
+    handleSubmitTurn(req({ prompt, ...options }, headers, { sessionId }));
+  const steer = (prompt) => submit(prompt, 'sm', { deliveryMode: 'steer' });
   const switchHost = (hostId) => handleCreateSession(req({ isSuperMaster: true, hostId }, headers));
   const reply = (turnId, hostId = 'a', content = 'Reply', sessionId = 'sm', extra = {}) => handleAppendMessage(req({
     turnId, content, ...extra,
   }, { authorization: 'Bearer host-token', 'x-hub-host-id': hostId }, { sessionId }));
   const compact = (sessionId = 'sm') => handleSuperMasterCompact(req({ sessionId }, headers));
   const rollover = (sessionId = 'sm') => handleSuperMasterRollover(req({ sessionId }, headers));
-  return { store, sent, session, headers, submit, legacySteer, switchHost, reply, compact, rollover };
+  return { store, sent, session, headers, submit, steer, switchHost, reply, compact, rollover };
 }
 
 test('handover deterministically fills cold and returning-host blind spots without repeated same-host context', () => {
@@ -514,9 +513,9 @@ test('completion retries on a migrated host return the committed message without
 });
 
 test('fresh idle heartbeat reconciles absorbed steering failures without discarding instructions', async (t) => {
-  const { submit, legacySteer, reply, store, compact } = await fixture(t);
-  const original = await submit('Original instruction');
-  const steer = await legacySteer('Steering instruction');
+  const { submit, steer: steerTurn, reply, store, compact } = await fixture(t);
+  const original = await submit('Original instruction', 'sm', { executionMode: 'autopilot' });
+  const steer = await steerTurn('Steering instruction');
   await reply(original.jsonBody.turnId, 'a', 'Runtime failed', 'sm', { role: 'system', status: 'failed' });
   assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
   assert.equal((await compact()).status, 409);
@@ -539,10 +538,10 @@ test('fresh idle heartbeat reconciles absorbed steering failures without discard
 });
 
 test('fallback-steer completion remains accepted after its original turn fails on a migrated host', async (t) => {
-  const { submit, legacySteer, reply, store, switchHost } = await fixture(t);
+  const { submit, steer: steerTurn, reply, store, switchHost } = await fixture(t);
   await switchHost('b');
-  const original = await submit('Original');
-  const steer = await legacySteer('Fallback steer');
+  const original = await submit('Original', 'sm', { executionMode: 'autopilot' });
+  const steer = await steerTurn('Fallback steer');
   await reply(original.jsonBody.turnId, 'b', 'Cancelled for fallback', 'sm', { role: 'system', status: 'failed' });
   assert.ok((await store.getSession('sm')).superMasterActiveTurns[steer.jsonBody.turnId]);
   assert.equal((await reply(steer.jsonBody.turnId, 'b', 'Fallback completed')).status, 201);
@@ -841,7 +840,9 @@ async function registerBackgroundTurn(store, turnId, hidden = true) {
     },
   });
   await withSuperMasterLease(store, 'sm', (session) =>
-    recordSuperMasterDelivery(store, session, source, turnId, 'queue', { registerQueueActive: true }));
+    recordSuperMasterDelivery(store, session, source, turnId, 'queue', {
+      registerQueueActive: true, localEditPolicy: 'orchestrate_only',
+    }));
 }
 
 for (const [parentId, retirement] of [

@@ -112,10 +112,11 @@ export function resolveTurnLocalEditPolicy(payload, trustedInteractive) {
 }
 
 export function needsSeparateProjectLeadTurn(payload, running, trustedInteractive) {
-  const activePolicy = running.projectLeadLocalEditPolicy;
-  return activePolicy === 'allow_local_edit'
-    || (payload?.sessionRole === 'project_coordinator' && (activePolicy !== 'orchestrate_only'
-      || resolveTurnLocalEditPolicy(payload, trustedInteractive) !== 'orchestrate_only'));
+  const activePolicy = running?.projectLeadLocalEditPolicy;
+  const projectLead = payload?.sessionRole === 'project_coordinator';
+  if (!projectLead) return Boolean(activePolicy);
+  if (!['orchestrate_only', 'allow_local_edit'].includes(payload.localEditPolicy)) return true;
+  return activePolicy !== resolveTurnLocalEditPolicy(payload, trustedInteractive);
 }
 
 export function resolveTurnExecutionMode(payload, localEditPolicy) {

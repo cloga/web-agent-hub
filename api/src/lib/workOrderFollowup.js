@@ -1020,7 +1020,7 @@ async function recordFollowupWakeDelivery(store, session, trigger, turnId, paylo
     return recordNativeBackgroundWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq?.toString(36));
   }
   const registered = await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
-    registerQueueActive: true,
+    registerQueueActive: true, localEditPolicy: payload.localEditPolicy,
   });
   if (!registered) throw new Error('Super Master lost its runner lease before activation.');
   return '';

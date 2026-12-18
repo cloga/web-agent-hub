@@ -12721,7 +12721,11 @@
         try {
           const result = await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
           if (result.queued && state.activeSessionId === item.sessionId) {
-            showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
+            const title = activeSession?.sessionRole === 'project_coordinator' ? 'Project Lead'
+              : activeSession?.isSuperMaster && (!activeSession.sessionRole || activeSession.sessionRole === 'super_master')
+                ? branding.displayRole('chief') : activeSession?.title || '当前会话';
+            const reason = typeof result.steerDeclinedMessage === 'string' && result.steerDeclinedMessage.trim();
+            showTurnRailPreview(title, reason || '无法立即插队；消息保留在原队列位置。', 4000);
           }
           await refreshQueue(item.sessionId);
           if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
@@ -12918,6 +12922,12 @@
 
       const content = document.createElement('div');
       content.className = 'queue-item-content';
+      if (item.allowLocalEditOnce === true) {
+        const label = document.createElement('span');
+        label.className = 'queue-item-local-edit';
+        label.textContent = '本轮本机执行';
+        content.appendChild(label);
+      }
       content.appendChild(text);
       QueueManager.renderQuote(content, quote, jumpToQueueQuote);
 
