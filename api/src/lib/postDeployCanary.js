@@ -28,7 +28,7 @@ function getProductionRelease(env = process.env) {
 }
 
 async function readPostDeployCanary(store, release = getProductionRelease()) {
-  return release ? (await store.getProtocolProbe(keyOf(release)))?.value || null : null;
+  return release ? (await store.getProtocolProbe(keyOf(release), { readOnly: true }))?.value || null : null;
 }
 
 async function observePostDeployCanary({ store, order, targetHosts, release = getProductionRelease(), nowMs = Date.now() }) {

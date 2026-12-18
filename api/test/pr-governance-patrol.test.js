@@ -511,6 +511,65 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
   assert.equal(pending[0].envelope.payload.executionMode, 'readonly');
 });
 
+test('PR governance delegates primary and additional repo stalls without waking Chief for unavailable Leads', async (t) => {
+  const { store, backing } = createAzureStore();
+  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]) });
+  t.mock.timers.enable({ apis: ['Date'], now: BASE_TIME });
+  const repos = ['acme/alpha', 'acme/docs', 'acme/unbound-lead', 'acme/global'];
+  const [primaryRepo, additionalRepo, unboundRepo] = repos;
+  await store.saveAgentNode({ agentId: 'shared', adapterType: 'dsh', allowedMembers: ['owner'] });
+  await store.saveProject('owner', {
+    projectId: 'proj_alpha', slug: 'alpha', ownerMemberId: 'owner', primaryRepo, additionalRepos: [additionalRepo],
+    coordinatorSessionId: 'lead', archived: false,
+  });
+  await store.saveProject('owner', {
+    projectId: 'proj_unbound', slug: 'unbound', ownerMemberId: 'owner', primaryRepo: unboundRepo, additionalRepos: [],
+    archived: false,
+  });
+  await store.createSession({
+    sessionId: 'lead', memberId: 'owner', hostId: 'shared', kind: 'direct', workspaceId: 'ws0', workspacePath: '/work/ws0',
+    sessionRole: 'project_coordinator', projectId: 'proj_alpha', projectRepo: { repo: primaryRepo },
+  });
+  const chief = t.mock.method(wake, 'wakeSuperMasterOnStall', async () => {});
+  const fetchImpl = async (input) => {
+    const [, , owner, name, suffix] = new URL(input).pathname.split('/');
+    const index = repos.indexOf(`${owner}/${name}`);
+    assert.ok(index >= 0);
+    const pr = makePr(repos[index], 21 + index);
+    return Response.json(suffix === 'pulls' ? [pr] : {
+      total_count: 1, check_runs: [{ id: 21, name: 'CI', head_sha: pr.head.sha, status: 'completed', conclusion: 'success' }],
+    });
+  };
+  let latest;
+  for (const minute of [0, 15, 30]) {
+    const nowMs = BASE_TIME + minute * MIN_MS;
+    t.mock.timers.setTime(nowMs);
+    await store.upsertHost({
+      hostId: 'shared', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString(),
+      controlPlane: { scopedTools: true },
+      workspaceTree: repos.map((repo, i) => ({ ...makeWorkspace(`ws${i}`, repo), path: `/work/ws${i}` })),
+    });
+    latest = await runPrGovernancePatrolTick({ store: createAzureStore(backing).store, members: [OWNER], nowMs, fetchImpl });
+    assert.equal(latest.ok, true, JSON.stringify(latest.errors));
+  }
+  assert.deepEqual(chief.mock.calls.at(-1).arguments[0].findings.map(({ repo }) => repo), ['acme/global']);
+  assert.ok(latest.results[0].projectWakes.some(({ projectId, reason }) => projectId === 'proj_unbound' && reason === 'no_active_coordinator'));
+  const [pending] = await store.listPendingTurns('shared');
+  assert.equal(pending.sessionId, 'lead');
+  const { payload } = pending.envelope;
+  assert.equal(payload.isSuperMaster, undefined);
+  assert.equal(payload.turnProfile, 'project_coordinator_background');
+  assert.equal(payload.executionMode, 'readonly');
+  assert.equal(payload.localEditPolicy, 'orchestrate_only');
+  assert.match(payload.prompt, /acme\/alpha/);
+  assert.match(payload.prompt, /acme\/docs/);
+  assert.doesNotMatch(payload.prompt, /acme\/global|acme\/unbound-lead/);
+  assert.deepEqual((await patrol.readProjectPrStalls(createAzureStore(backing).store, 'owner', repos.slice(0, 2), Date.now()))
+    .map(({ repo }) => repo), repos.slice(0, 2));
+  const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+  assert.equal((await filterQueuePendingTurns(store, [pending], { forHostPoll: true })).length, 1);
+});
+
 test('constants match #124 P0 acceptance specification', () => {
   assert.equal(PATROL_INTERVAL_MS, 15 * MIN_MS);
   assert.equal(READY_GATE_UNHANDLED_MS, 30 * MIN_MS);

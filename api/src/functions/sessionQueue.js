@@ -511,6 +511,15 @@ async function pendingWakeRegistration(store, session, record) {
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
   if (isNativeWakeReplay(turnId)) return nativeWakeRegistration(session, turnId);
   const registration = existing || { hostId, createdAt: wake.startedAt };
+  const { authorizeProjectPatrolTurn, isProjectPatrolTurn } = require('../lib/projectPatrolWake');
+  if (isProjectPatrolTurn(turnId)) {
+    if (!projectLead || !existing || payload.localEditPolicy !== 'orchestrate_only') return null;
+    const [source, host, node] = await Promise.all([
+      store.getMessage(sessionId, wake.sourceMessageId), store.getHost(hostId), store.getAgentNode(hostId),
+    ]);
+    return await authorizeProjectPatrolTurn(store, session, findMemberById(session.memberId), source, turnId, host, node)
+      ? existing : null;
+  }
   if (isDependencyStallWake(turnId)) return { ...registration,
     ...(wake.nativeWakeOutboxId ? { nativeWakeOutboxId: wake.nativeWakeOutboxId } : {}) };
   if (!isInternalHandbackTurn(turnId)) {

@@ -555,7 +555,7 @@ export const superMasterMethods = {
     return [
       {
         name: 'list_projects',
-        description: 'List Hub Projects for the current Owner. Filter by primary or additional repo; archived Projects are excluded by default.',
+        description: 'List Hub Projects and compact, zero-model health snapshots for the current Owner. Filter by primary or additional repo; archived Projects are excluded by default.',
         parameters: {
           type: 'object',
           properties: { repo: { type: 'string' }, includeArchived: { type: 'boolean', default: false } },
@@ -631,7 +631,7 @@ export const superMasterMethods = {
       });
     return [{
       name: 'get_project_directory',
-      description: 'Read this Project’s authorized repos, online matching workspaces, and active work orders without dispatching an agent.',
+      description: 'Read this Project’s authorized repos, online matching workspaces, active work orders and scoped patrol findings without dispatching an agent.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       execute: async () => {
         onTool?.('Reading the Project directory…');

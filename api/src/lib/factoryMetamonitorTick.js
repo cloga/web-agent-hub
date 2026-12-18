@@ -6,6 +6,7 @@ const { FLEET_HEALTH_REPORT, runFactoryMetamonitor } = require('./factoryMetamon
 const { persistFleetObservations, remediateFleetDefects } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const throughputWake = require('./superMasterThroughputWake');
+const projectPatrol = require('./projectPatrolWake');
 
 const FACTORY_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
 const FACTORY_TICK_KEY = '!factory-metamonitor:tick';
@@ -49,11 +50,36 @@ async function runFactoryMetamonitorTick({
   if (!await finish(nowMs)) return { skipped: true, reason: 'lease_lost' };
   signal?.throwIfAborted();
   const owners = members.filter((member) => member.role === 'owner');
+  const projectWakes = [];
   if (owners.length === 1 && owners[0].memberId === result.owner) {
-    const findings = result.alerts.filter((alert) => alert.severity === 'P0' && alert.status === 'open'
-      && alert.occurrences > 1 && nowMs - Date.parse(alert.firstSeenAt) >= FACTORY_HEARTBEAT_INTERVAL_MS)
-      .map(({ plane, state }) => ({ kind: 'critical_factory_health', plane, state }));
-    await throughputWake.wakeSuperMasterOnStall({ store, member: owners[0], source: 'factory_metamonitor', findings, nowMs })
+    const member = owners[0];
+    const findings = [];
+    const byProject = new Map();
+    for (const alert of result.alerts) {
+      if (alert.severity !== 'P0' || alert.status !== 'open' || alert.occurrences <= 1
+        || !(nowMs - Date.parse(alert.firstSeenAt) >= FACTORY_HEARTBEAT_INTERVAL_MS)) continue;
+      const { projectId, plane, state, causes } = alert;
+      if (!projectId) {
+        findings.push({ kind: 'critical_factory_health', plane, state });
+        continue;
+      }
+      if (!byProject.has(projectId)) byProject.set(projectId, []);
+      byProject.get(projectId).push(...causes.map((cause) => ({ ...cause, plane, state })));
+    }
+    for (const [projectId, scoped] of byProject) {
+      const source = 'factory_metamonitor';
+      try {
+        const project = await store.getProject(member.memberId, projectId, { readOnly: true });
+        projectWakes.push(project && !project.archived
+          ? await projectPatrol.wakeProjectLeadOnPatrol({ store, member, project, source, findings: scoped, nowMs })
+          : { projectId, source, reason: 'project_inactive' });
+      } catch (error) {
+        signal?.throwIfAborted();
+        console.warn('[factory-metamonitor] Project wake failed after health check persisted.', projectId, error.name);
+        projectWakes.push({ projectId, source, reason: 'wake_failed' });
+      }
+    }
+    await throughputWake.wakeSuperMasterOnStall({ store, member, source: 'factory_metamonitor', findings, nowMs })
       .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
   }
   let fleetRemediation = { modelCalls: 0, dispatched: 0 };
@@ -71,8 +97,10 @@ async function runFactoryMetamonitorTick({
       fleetRemediation.reason = 'maintenance_failed';
     }
   }
-  return { ...snapshot, fleetRemediation, sideEffectsDispatched: snapshot.sideEffectsDispatched + fleetRemediation.dispatched,
-    readOnly: snapshot.readOnly && fleetRemediation.dispatched === 0, nextAtMs: nowMs + intervalMs };
+  const projectDispatched = projectWakes.filter(({ reason }) => reason === 'enqueued').length;
+  return { ...snapshot, fleetRemediation, projectWakes,
+    sideEffectsDispatched: snapshot.sideEffectsDispatched + fleetRemediation.dispatched + projectDispatched,
+    readOnly: snapshot.readOnly && fleetRemediation.dispatched + projectDispatched === 0, nextAtMs: nowMs + intervalMs };
 }
 
 module.exports = { FACTORY_HEARTBEAT_INTERVAL_MS, FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick };
