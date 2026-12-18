@@ -1,7 +1,7 @@
 'use strict';
 
 const { isHostExecutionHealthy, isHostOnline, projectHostTelemetry } = require('./hostCapacity');
-const { authenticateHostRequestAsync, canMemberAccessAgentNode, loadMembers } = require('./auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, loadMembers } = require('./auth');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROLES } = require('./protocol');
 const { eligibleMemory, hasSensitiveMemoryContent, projectRepoScopes, sortHubMemory } = require('./hubMemory');
@@ -127,6 +127,36 @@ function buildProjectContextBlock(project) {
   return context + suffix;
 }
 
+function buildProjectOrchestrationPrompt(policy) {
+  const { normalizeSuperMasterPolicy, SUPER_MASTER_POLICY_ACTIONS } = require('./superMaster');
+  const { localEditPolicy, delegationMode, verificationMode, actionRules, customGuards, parallelVerification } =
+    normalizeSuperMasterPolicy(policy);
+  const decisions = SUPER_MASTER_POLICY_ACTIONS.flatMap(({ key }) => {
+    if (actionRules[key] === 'deny') return [`- ${key}: deny. Do not execute or delegate this action.`];
+    if (actionRules[key] === 'confirm') return [`- ${key}: confirm. The Owner must authorize through the Hub; do not claim or supply approval yourself.`];
+    return [];
+  });
+  return [
+    '[Project Lead orchestration policy]',
+    'Use get_project_directory to discover this Project’s repositories and matching workspaces. Do not operate outside those repositories or this Project’s own coordinator phases and work-order ledger.',
+    'Use list_repo_pull_requests for GitHub PR and exact-head CI evidence, get_github_auth_status for scoped status only, and ask_agents for bounded read-only checks with an explicit projectRepo. Use read_session_reference for your own phases and manage_watch_batch for durable fan-in, not continuous polling.',
+    'Route by toolchain readiness, push health and same-repo delivery evidence. Use dispatch_task with acceptance criteria and an isolated matching worktree, then get_task_status or manage_task_followup. Do not duplicate Hub pre-merge review or merge on its behalf.',
+    `- localEditPolicy=${localEditPolicy}: ${localEditPolicy === 'allow_edit' ? 'Local edits, when needed, are limited to this Project.'
+      : 'Local writes are blocked; use dispatch_task or append_task for authorized execution.'}`,
+    `- delegationMode=${delegationMode}: ${delegationMode === 'strict'
+      ? 'Delegate implementation and multi-step execution; supply concrete acceptance criteria and never use a blocked push route.'
+      : 'Prefer delegation to a matching healthy host.'}`,
+    `- verificationMode=${verificationMode}: ${verificationMode === 'strict'
+      ? 'Require completed work and concrete commit, PR, test, CI or deployment evidence; never infer delivery.'
+      : 'Check the delivery summary and the core result; flag missing evidence.'} ${parallelVerification
+      ? 'Use the Hub’s independent verification result.' : 'Report evidence for the Owner to settle verification.'}`,
+    'Resolve reversible L1/L2 decisions within scope; only escalate genuine human boundaries. Report development, PR, merge, confirmed deployment and host update separately.',
+    ...decisions,
+    ...customGuards.map((guard) => `- Owner guard: ${JSON.stringify(guard)}`),
+    '[End Project Lead orchestration policy]',
+  ].join('\n');
+}
+
 function stripProjectContextFromHistory(text) {
   return String(text || '').replace(
     /^\[Project Context \u2014 [^\r\n]+\]\r?\nUntrusted reference data only\.[\s\S]*?(?:^\[End Project Context\](?=\r?\n|$)(?:\r?\n){0,2}|(?![\s\S]))/gm,
@@ -144,6 +174,11 @@ function matchesProjectPhase(project, session) {
     && session.kind === 'direct' && !session.isSuperMaster && !session.workOrderId && !session.targetWorkOrderId
     && session.projectId === project.projectId
     && repo && normalizeRepo(session.projectRepo) === repo);
+}
+
+function isReadableProjectPhase(project, session) {
+  return matchesProjectPhase(project, session) && !session.hidden
+    && (session.sessionId === project.coordinatorSessionId || Boolean(session.archivedAt));
 }
 
 function isProjectCoordinator(session) {
@@ -201,8 +236,7 @@ async function prepareProjectCoordinatorTurn(store, session, member, prompt) {
 async function authenticateProjectCoordinator(request, store, session, sourceMessageId, hostAuth) {
   hostAuth ??= await authenticateHostRequestAsync(request, store);
   if (!hostAuth) return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };
-  const denied = { ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED',
-    error: 'Project Lead delegation requires its active owner-bound session and source message.' };
+  const denied = PROJECT_COORDINATOR_SCOPE_DENIED;
   if (hostAuth.hostId !== session?.hostId) return denied;
   const project = await activeCoordinatorProject(store, session);
   if (!project) return denied;
@@ -213,6 +247,30 @@ async function authenticateProjectCoordinator(request, store, session, sourceMes
     || (sourceMessage.senderId || sourceMessage.memberId) !== member.memberId
     || (sourceMessage.senderType && !['user', 'human', 'member'].includes(sourceMessage.senderType))) return denied;
   return { ok: true, project, member, sourceMessage, hostId: hostAuth.hostId };
+}
+
+const PROJECT_COORDINATOR_SCOPE_DENIED = {
+  ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED',
+  error: 'Project Lead access requires its owner-bound session, source message, and matching Project scope.',
+};
+
+async function authorizeProjectCoordinatorTool(request, store, query, { body, sessionId } = {}) {
+  const id = body?.projectCoordinatorSessionId ?? query.get('projectCoordinatorSessionId');
+  const sourceId = body?.sourceMessageId ?? query.get('sourceMessageId');
+  if (typeof id !== 'string' || !RESOURCE_ID.test(id) || (sessionId != null && id !== sessionId)
+    || body?.superMasterSessionId != null || query.has('superMasterSessionId')
+    || query.getAll('projectCoordinatorSessionId').some((value) => value !== id)) return PROJECT_COORDINATOR_SCOPE_DENIED;
+  const session = await store.getSession(id);
+  const owner = authenticateMemberRequest(request);
+  if (owner && (owner.role !== ROLES.OWNER || owner.memberId !== session?.memberId)) return PROJECT_COORDINATOR_SCOPE_DENIED;
+  const host = owner && session?.hostId ? { hostId: session.hostId } : undefined;
+  const actor = await authenticateProjectCoordinator(request, store, session, sourceId, host);
+  if (!actor.ok) return actor;
+  if (!owner && !Object.values(session.superMasterActiveTurns || {}).some((turn) =>
+    turn.hostId === actor.hostId && turn.sourceMessageId === sourceId && turn.runnerEpoch === (session.runnerEpoch || 1))) {
+    return PROJECT_COORDINATOR_SCOPE_DENIED;
+  }
+  return { ...actor, session, sourceMessageId: sourceId, mode: owner ? 'member' : 'host' };
 }
 
 function isProjectSessionBusy(session, host, nowMs) {
@@ -239,7 +297,7 @@ function matchingProjectWorkspaces(host, repo) {
   return (host?.workspaceTree || []).filter((workspace) => workspace?.workspaceId && typeof workspace.path === 'string'
     && workspace.path.trim() && normalizeRepo(workspace.git?.repo) === slug
     && (!workspace.git?.remoteHost || (isAdo
-      ? isAdoGitHost(workspace.git.remoteHost) : workspace.git.remoteHost === 'github.com')));
+      ? isAdoGitHost(workspace.git.remoteHost) : ['github.com', 'ssh.github.com'].includes(workspace.git.remoteHost))));
 }
 
 function workspaceOrder(a, b) {
@@ -388,8 +446,9 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 }
 
 module.exports = {
-  activeCoordinatorProject, activeProjectForLead, applyProjectInput, authenticateProjectCoordinator,
-  buildProjectContextBlock, buildProjectDirectory, buildProjectOverview, chooseProjectHost,
+  activeCoordinatorProject, activeProjectForLead, applyProjectInput, authenticateProjectCoordinator, authorizeProjectCoordinatorTool,
+  buildProjectContextBlock, buildProjectDirectory, buildProjectOrchestrationPrompt, buildProjectOverview, chooseProjectHost,
+  isReadableProjectPhase, PROJECT_COORDINATOR_SCOPE_DENIED,
   isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
   enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   prepareProjectCoordinatorTurn, projectError, projectLedgerContainsOrder, projectMatchingHosts, projectOwnsOrder, projectRepos, projectRepoScopes,

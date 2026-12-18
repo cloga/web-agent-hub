@@ -8,16 +8,17 @@ const {
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const { loadSuperMasterPolicy } = require('./superMasterVerificationHandlers');
+const { buildProjectOrchestrationPrompt } = require('./projects');
 
 async function resolveInteractiveTurnPolicy({
   store, member, session, orchestrateOnly, projectLead, history,
   turnOverrideEffort, prompt, effectivePrompt, attachments, pageContext,
 }) {
-  const policy = await loadSuperMasterPolicy(store, member, { orchestrateOnly, fallbackOnReadError: !orchestrateOnly });
+  const policy = await loadSuperMasterPolicy(store, member, { orchestrateOnly, fallbackOnReadError: !orchestrateOnly && !projectLead });
   const chief = Boolean(session.isSuperMaster);
   const systemPrompt = chief ? buildSuperMasterSystemPrompt(policy, isInteractiveSuperMasterSession(session)
-    ? '' : await loadSuperMasterMemoryBlock(store, session.memberId)) : '';
-  const localEditPolicy = chief ? policy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY : '';
+    ? '' : await loadSuperMasterMemoryBlock(store, session.memberId)) : projectLead ? buildProjectOrchestrationPrompt(policy) : '';
+  const localEditPolicy = chief || projectLead ? policy.localEditPolicy || DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY : '';
   const capabilityPacks = Array.isArray(policy.capabilityPacks) ? policy.capabilityPacks.filter((p) => p && p.enabled !== false) : [];
   const recentMessages = history.slice(-12);
   const reasoning = resolveSuperMasterTurnReasoning({

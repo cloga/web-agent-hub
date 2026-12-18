@@ -12,6 +12,10 @@ const { isInternalWorkOrder } = require('./workOrderInbox');
 const { hasTrustedPrMergedEvidence, shouldDeferToLeadTriage, retireStaleWakeTurns, recordFollowupWakeDelivery } = require('./workOrderFollowup');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { roomSweepSignal } = require('./roomSweepDeadline');
+const {
+  activeCoordinatorProject, isProjectCoordinator, isReadableProjectPhase, projectLedgerContainsOrder, PROJECT_COORDINATOR_SCOPE_DENIED,
+  normalizeRepo: normalizeProjectRepo,
+} = require('./projects');
 
 const WATCH_BATCH_WAKE = 'watch_batch_wake';
 const TARGETS = new Set(['verified', 'pr_merged', 'terminal']);
@@ -25,7 +29,8 @@ const keyFor = (...parts) => createHash('sha256').update(JSON.stringify(parts)).
 const nowIso = (nowMs) => new Date(nowMs).toISOString();
 const watchReceiptId = (turnId) => `m_receipt_${turnId}`;
 const watchBatchParticipantId = (turnId) => `sm_watch_${keyFor(turnId)}`;
-const repoOf = (order) => normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || order.projectRepo).slice(0, 200);
+const orderRepo = (order) => order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || order.projectRepo;
+const repoOf = (order) => normalizeRepo(orderRepo(order)).slice(0, 200);
 const wakeItems = (batch) => batch.wake.isFullCompletion ? batch.items
   : batch.items.filter((item) => batch.wake.keys.includes(item.blockerKey));
 
@@ -40,7 +45,7 @@ class WatchBatchError extends Error {
 async function updateBatchSet(store, sessionId, change) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const { batches, etag } = await store.getWatchBatchSet(sessionId);
-    const next = change(batches);
+    const next = await change(batches);
     if (!next) return null;
     if (await store.saveWatchBatchSet(sessionId, next.batches, etag)) return next.result;
   }
@@ -57,14 +62,33 @@ function reviseBatch(store, expected, patch) {
 }
 
 async function canWatchOrder(store, session, member, order, nodeMap) {
-  if (!session || !isInteractiveSuperMasterSession(session) || !member || !nodeMap) return false;
-  const room = order && await store.getSession(order.roomId);
-  return Boolean(room && (room.kind === 'room' || room.isSuperMaster) && !room.hidden && !isInternalWorkOrder(order)
+  if (!session || !member || !nodeMap || !order || isInternalWorkOrder(order)) return false;
+  const project = await activeCoordinatorProject(store, session);
+  if (!project && !isInteractiveSuperMasterSession(session)) return false;
+  if (project && member.memberId !== project.ownerMemberId) return false;
+  const room = await store.getSession(order.roomId);
+  const inLedger = project
+    ? isReadableProjectPhase(project, room) && projectLedgerContainsOrder(project, room, order)
+    : room && (room.kind === 'room' || room.isSuperMaster);
+  return Boolean(inLedger && !room.hidden
     && nodeMap.get(session.hostId)?.enabled !== false
     && (order.createdBy?.memberId || room.memberId) === member.memberId
     && canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)
     && canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap)
     && await canAccessWorkOrderTargets(store, member, order, nodeMap));
+}
+
+async function canReadProjectWatchBatch(store, session, member, batch, nodeMap) {
+  if (batch.ownerSuperMasterSessionId !== session.sessionId || batch.ownerMemberId !== member.memberId) return false;
+  const authorize = (order) => canWatchOrder(store, session, member, order, nodeMap);
+  for (const item of batch.items) {
+    if (!await resolveWatchItem(store, item, authorize)) return false;
+    if (item.currentWorkOrderId !== item.originalWorkOrderId || (item.currentRoomId && item.currentRoomId !== item.roomId)) {
+      const current = await store.getWorkOrder(item.currentRoomId || item.roomId, item.currentWorkOrderId);
+      if (!await authorize(current)) return false;
+    }
+  }
+  return true;
 }
 
 async function resolveWatchItem(store, item, authorize) {
@@ -136,6 +160,9 @@ async function createWatchBatch(store, session, member, body, nodeMap) {
   }
   const seen = new Set();
   const records = [];
+  const project = isProjectCoordinator(session);
+  const scopeCode = project ? PROJECT_COORDINATOR_SCOPE_DENIED.code : 'WATCH_BATCH_SCOPE_DENIED';
+  const authorize = (order) => canWatchOrder(store, session, member, order, nodeMap);
   for (const item of items) {
     const roomId = item?.roomId;
     const workOrderId = item?.workOrderId;
@@ -146,8 +173,15 @@ async function createWatchBatch(store, session, member, body, nodeMap) {
     }
     seen.add(`${roomId}/${workOrderId}`);
     const order = await store.getWorkOrder(roomId, workOrderId);
-    if (!await canWatchOrder(store, session, member, order, nodeMap)) {
-      throw new WatchBatchError(403, 'WATCH_BATCH_SCOPE_DENIED', 'Work order is outside the authorized scope.');
+    if (!await authorize(order) || (project && (order.supersededBy || order.continuationReservation?.replacement)
+      && !await resolveWatchItem(store, { roomId, originalWorkOrderId: workOrderId, repo: repoOf(order) }, authorize))) {
+      throw new WatchBatchError(403, scopeCode, 'Work order is outside the authorized scope.');
+    }
+    if (project && Object.hasOwn(item, 'repo')) {
+      const requestedRepo = normalizeProjectRepo(item.repo);
+      if (!requestedRepo || requestedRepo !== normalizeProjectRepo(orderRepo(order))) {
+        throw new WatchBatchError(403, scopeCode, 'Repository is outside the work order scope.');
+      }
     }
     const repo = repoOf(order);
     const binding = boundWorkOrderPr(order);
@@ -171,10 +205,13 @@ async function createWatchBatch(store, session, member, body, nodeMap) {
   });
 }
 
-async function closeWatchBatch(store, sessionId, memberId, batchId, action) {
-  return updateBatchSet(store, sessionId, (batches) => {
+async function closeWatchBatch(store, sessionId, memberId, batchId, action, authorize) {
+  return updateBatchSet(store, sessionId, async (batches) => {
     const current = batches.find((batch) => batch.batchId === batchId && batch.ownerMemberId === memberId);
     if (!current) return null;
+    if (authorize && !await authorize(current)) {
+      throw new WatchBatchError(403, PROJECT_COORDINATOR_SCOPE_DENIED.code, 'WatchBatch is outside the authorized scope.');
+    }
     if (current.status !== 'active' && current.status !== 'blocked') return { batches, result: current };
     const at = nowIso(Date.now());
     const updated = { ...current, status: action === 'cancel' ? 'cancelled' : 'completed',
@@ -210,7 +247,7 @@ async function isCurrentWatchBatchWake(store, source, sessionId, turnId, { autho
 async function settleWatchBatchWake(store, source, sessionId, turnId, receipt, nowMs = Date.now()) {
   if (!isWatchBatchWake(source)) return null;
   const meta = source.superMasterVerificationMeta;
-  if (meta.turnId !== turnId || sessionId !== meta.runnerSessionId) return null;
+  if (meta.turnId !== turnId || sessionId !== meta.runnerSessionId || meta.ownerSessionId !== sessionId) return null;
   const { batches } = await store.getWatchBatchSet(meta.ownerSessionId);
   const batch = batches.find((entry) => entry.batchId === meta.batchId && entry.status === 'active'
     && entry.wake?.turnId === turnId && entry.wake?.runnerSessionId === sessionId);
@@ -234,7 +271,8 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) {
     return reviseBatch(store, batch, { status: 'blocked', wakeStatus: 'scope_denied', updatedAt: nowIso(nowMs) });
   }
-  if (!isInteractiveSuperMasterSession(session)) {
+  const project = await activeCoordinatorProject(store, session);
+  if (!project && !isInteractiveSuperMasterSession(session)) {
     return reviseBatch(store, batch, { status: 'blocked', wakeStatus: 'owner_session_inactive', updatedAt: nowIso(nowMs) });
   }
   const authorize = (order) => canWatchOrder(store, session, member, order, nodeMap);
@@ -244,7 +282,8 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     const source = await store.getMessage(wake.runnerSessionId, wake.messageId);
     if (source) {
       const receipt = await store.getMessage(wake.runnerSessionId, watchReceiptId(wake.turnId));
-      if (receipt && await settleWatchBatchWake(store, source, wake.runnerSessionId, wake.turnId, receipt, nowMs)) return;
+      if (receipt && (!project || await isCurrentWatchBatchWake(store, source, wake.runnerSessionId, wake.turnId, { authorize }))
+        && await settleWatchBatchWake(store, source, wake.runnerSessionId, wake.turnId, receipt, nowMs)) return;
     }
     if (batch.wakeStatus === 'enqueued' && nowMs < wake.retryAt) return;
     if (nowMs >= wake.retryAt) {
@@ -307,7 +346,8 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
       const { batches } = await store.getWatchBatchSet(batch.ownerSuperMasterSessionId);
       return batches.some((entry) => entry.batchId === batch.batchId && entry.status === 'active'
         && entry.wake?.turnId === wake.turnId)
-        && current?.hostId === runner.hostId && !shouldDeferBackgroundWake(current, { ignoreTurnId: wake.turnId });
+        && current?.hostId === runner.hostId && (!project || await activeCoordinatorProject(store, current))
+        && !shouldDeferBackgroundWake(current, { ignoreTurnId: wake.turnId });
     };
     if (!await canDispatch()) return;
     const trigger = await store.getMessage(runner.sessionId, wake.messageId) || await store.appendMessage(runner.sessionId, {
@@ -318,6 +358,7 @@ async function reconcileWatchBatch(store, batch, { nowMs, nodeMap, dispatch }) {
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...superMasterRunnerPayload(runner, { background: true }), nativeContextEligible: false,
       nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined, isSuperMaster: true,
+      ...(project ? { sessionRole: runner.sessionRole, workspacePath: runner.workspacePath } : {}),
       participantId: watchBatchParticipantId(wake.turnId),
       sourceMessageId: trigger.messageId, executionMode: 'no_tools', autoApprove: false,
       localEditPolicy: 'orchestrate_only', queueManaged: true, deliveryMode: 'queue', reportFailureToHub: true,
@@ -360,6 +401,6 @@ async function sweepWatchBatches(store, { afterId = '', nowMs, loadNodeAndHostMa
 
 module.exports = {
   WatchBatchError, canWatchOrder, createWatchBatch, closeWatchBatch, classifyWatchItem, resolveWatchItem,
-  reconcileWatchBatch, sweepWatchBatches, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake,
+  canReadProjectWatchBatch, reconcileWatchBatch, sweepWatchBatches, isWatchBatchWake, isCurrentWatchBatchWake, settleWatchBatchWake,
   watchBatchParticipantId, watchReceiptId,
 };
