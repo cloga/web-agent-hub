@@ -6089,8 +6089,8 @@ for (const scenario of ['Project Lead', 'delegated review', 'resumed preparation
     const f = await fixture(t, delegated ? 'dsh' : 'copilot-cli');
     const { store, workOrder: original } = f;
     const { repo, prNumber } = PR_BASE;
-    const workspace = { workspaceId: 'review', path: 'C:\\review', git: { repo, remoteHost: 'github.com' } };
-    const alternate = { workspaceId: 'other', path: 'C:\\other', git: { repo: 'example/other' } };
+    const workspace = { workspaceId: 'review', path: '/repos/review', git: { repo, remoteHost: 'github.com' } };
+    const alternate = { workspaceId: 'other', path: '/repos/other', git: { repo: 'example/other' } };
     const hostId = delegated ? 'sm-host' : 'reviewer';
     const workspaceTree = scenario === 'Chief' ? [] : [alternate, workspace];
     await store.upsertHost({ hostId, workspaceTree });
