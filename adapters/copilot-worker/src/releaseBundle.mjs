@@ -40,6 +40,7 @@ const INCLUDE_FILES = [
   'adapters/shared/githubAuthEvents.mjs',
   'adapters/shared/githubDeviceFlow.mjs',
   'adapters/shared/githubOAuthProfile.mjs',
+  'adapters/shared/githubHosts.mjs',
   'adapters/shared/hostPreflight.mjs',
   'adapters/shared/hostTaskContext.mjs',
   'adapters/shared/hostTelemetry.mjs',

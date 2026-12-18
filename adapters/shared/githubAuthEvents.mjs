@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { HOSTS_FILE, profileFileStat, readProfileFile, withOAuthProfileLock, writeProfileFile } from './githubOAuthProfile.mjs';
+import { HOSTS_FILE, matchesOAuthCredential, profileFileStat, readProfileFile, withOAuthProfileLock, writeProfileFile } from './githubOAuthProfile.mjs';
+import { parseGitHubHosts } from './githubHosts.mjs';
 import { isGitHubDeviceLoginConfigured } from './githubDeviceFlow.mjs';
 
 export const AUTH_EVENTS_FILE = 'auth-events.jsonl';
 const MAX_EVENTS = 100;
 const MAX_BYTES = 64 * 1024;
 const EVENT_NAMES = new Set(['login_started', 'login_succeeded', 'login_failed', 'refresh_succeeded', 'refresh_failed',
-  'refresh_skipped_reused', 'probe_transition', 'probe_error', 'logout']);
+  'refresh_skipped_reused', 'oauth_state_detached', 'probe_transition', 'probe_error', 'logout']);
 const STATUSES = new Set(['authenticated', 'auth_required', 'error']);
 const PREFIXES = new Set(['gho', 'ghu', 'ghp', 'ghs', 'ghr', 'github_pat', 'other']);
 const REASONS = new Set([
@@ -55,25 +56,14 @@ export function githubTokenMetadata(disk, dir, state) {
   const file = path.join(dir, HOSTS_FILE);
   const stat = profileFileStat(disk, file);
   if (!stat || stat.size > 128 * 1024) return {};
-  const data = readProfileFile(disk, file, 128 * 1024)?.toString('utf8');
-  if (!data) return {};
-  let token, login;
-  try {
-    const host = JSON.parse(data)?.['github.com'];
-    ({ oauth_token: token, user: login } = host || {});
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    // Read only the active, host-level fields in gh's own YAML format; never use another account's token.
-    const block = /^github\.com:\s*\r?\n((?:[ \t][^\r\n]*\r?\n?)*)/m.exec(data)?.[1];
-    token = block && /^    oauth_token: ([a-zA-Z0-9_]{20,255})\s*$/m.exec(block)?.[1];
-    login = block && /^    user: ([a-zA-Z0-9_-]{1,39})\s*$/m.exec(block)?.[1];
-  }
-  if (typeof token !== 'string' || !/^[a-zA-Z0-9_]{20,255}$/.test(token)) return {};
+  const credential = parseGitHubHosts(readProfileFile(disk, file, 128 * 1024));
+  if (!credential) return {};
+  const { login, token } = credential;
   const prefix = /^(gh[pousr]|github_pat)_/.exec(token)?.[1] || 'other';
   const age = Math.floor((Date.now() - stat.mtimeMs) / 1000);
   return { login, tokenTypePrefix: prefix, tokenFingerprint: createHash('sha256').update(token).digest('hex').slice(0, 8),
     ...(within(age, 0, 0x7fffffff) ? { tokenAgeSec: age } : {}),
-    ...(login === state?.login && isIso(state?.accessTokenExpiresAt) ? { expiresAt: state.accessTokenExpiresAt } : {}),
+    ...(isIso(state?.accessTokenExpiresAt) && matchesOAuthCredential(state, credential) ? { expiresAt: state.accessTokenExpiresAt } : {}),
   };
 }
 
@@ -126,7 +116,7 @@ export function createGitHubAuthEvents(profile, { disk, hostId, getMachineGroupI
   const update = async (build, locked = false) => {
     try {
       let events = read();
-      const additions = () => build(lastProbe(events)).map((item) => safeEvent({
+      const additions = () => build(lastProbe(events), events).map((item) => safeEvent({
         ...item, ts: new Date().toISOString(), profileId, hostId, machineGroupId: getMachineGroupId?.(),
       }, profileId)).filter(Boolean);
       if (!disk.existsSync(configDir) || !additions().length) return events;
@@ -160,6 +150,13 @@ export function createGitHubAuthEvents(profile, { disk, hostId, getMachineGroupI
     },
     record(event, data = {}, locked) {
       return update((prev) => [{ ...data, event, prevStatus: prev?.status }], locked);
+    },
+    recordStateDetached({ tokenTypePrefix, tokenFingerprint }, locked) {
+      return update((prev, events) => {
+        const last = events.findLast(({ event }) => event === 'oauth_state_detached' || RECOVERIES.has(event));
+        if (last?.event === 'oauth_state_detached' && last.tokenFingerprint === tokenFingerprint) return [];
+        return [{ tokenTypePrefix, tokenFingerprint, event: 'oauth_state_detached', prevStatus: prev?.status }];
+      }, locked);
     },
     async probe(data, { probeError = false } = {}) {
       const events = await update((prev) => {

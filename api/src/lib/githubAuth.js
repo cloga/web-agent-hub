@@ -15,7 +15,7 @@ const ERRORS = new Set(['cli_unavailable', 'cli_upgrade_required', 'auth_require
   'device_login_unconfigured']);
 const CLI_VERSION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const EVENT_NAMES = new Set(['login_started', 'login_succeeded', 'login_failed', 'refresh_succeeded', 'refresh_failed',
-  'refresh_skipped_reused', 'probe_transition', 'probe_error', 'logout']);
+  'refresh_skipped_reused', 'oauth_state_detached', 'probe_transition', 'probe_error', 'logout']);
 const REASONS = new Set([
   'github_auth_required', 'github_unauthorized', 'github_etimedout', 'github_dns_failed', 'github_connection_refused',
   'github_tls_failed', 'github_api_failed', 'github_token_expired', 'github_refresh_expired', 'github_refresh_rejected',

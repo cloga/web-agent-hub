@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isGitHubDeviceLoginConfigured } from './githubDeviceFlow.mjs';
+import { parseGitHubHosts } from './githubHosts.mjs';
 
 export const HOSTS_FILE = 'hosts.yml';
 export const OAUTH_FILE = 'oauth-state.json';
@@ -11,6 +12,8 @@ const OWNER_FILE = /^[a-f0-9-]{36}\.lock$/;
 const LOCK_WAIT_MS = 18000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const digest = (data) => createHash('sha256').update(data).digest('hex');
+const isDigest = (value) => typeof value === 'string' && SHA256.test(value);
+const tokenDigest = ({ login, token }) => digest(`${login.toLowerCase()}\0${token}`);
 const iso = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value))
   ? new Date(value).toISOString() : null;
 const unsafeFile = () => new Error('Unsafe GitHub profile file.');
@@ -54,6 +57,20 @@ export function profileFileIdentity(stat) {
   return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : 'missing';
 }
 
+function hostsDocument(login, token) {
+  // JSON is accepted by gh's YAML reader; both entries keep account lookup file-backed.
+  return JSON.stringify({
+    'github.com': { user: login, oauth_token: token, git_protocol: 'https', users: { [login]: { oauth_token: token } } },
+  });
+}
+
+export function matchesOAuthCredential(state, credential) {
+  if (state?.login.toLowerCase() !== credential.login.toLowerCase()) return false;
+  // A legacy state can be reattached only if we can reproduce its original managed hosts document.
+  return state.tokenDigest ? state.tokenDigest === tokenDigest(credential)
+    : state.hostsDigest === digest(hostsDocument(state.login, credential.token));
+}
+
 export function readOAuthProfile(disk, dir, safeLogin) {
   const hosts = profileFileStat(disk, path.join(dir, HOSTS_FILE));
   const stateData = readProfileFile(disk, path.join(dir, OAUTH_FILE));
@@ -62,16 +79,18 @@ export function readOAuthProfile(disk, dir, safeLogin) {
   let state;
   try { state = JSON.parse(stateData); } catch { throw new Error('Invalid GitHub OAuth profile state.'); }
   if (!safeLogin(state?.login) || !isGitHubDeviceLoginConfigured(state.clientId)
-    || !SHA256.test(state.hostsDigest)
-    || (state.previousHostsDigest != null && !SHA256.test(state.previousHostsDigest))
+    || !isDigest(state.hostsDigest)
+    || [state.previousHostsDigest, state.tokenDigest, state.previousTokenDigest].some((value) => value != null && !isDigest(value))
     || (state.refreshToken != null && (typeof state.refreshToken !== 'string'
       || !/^[a-zA-Z0-9_]{20,255}$/.test(state.refreshToken)))) throw new Error('Invalid GitHub OAuth profile state.');
   const data = readProfileFile(disk, path.join(dir, HOSTS_FILE));
   const hostsDigest = data?.length ? digest(data) : null;
-  const interrupted = hostsDigest !== state.hostsDigest;
-  // Don't let metadata for a replaced credential take over a manually changed profile.
-  if (interrupted && hostsDigest !== state.previousHostsDigest) return profile;
-  return { ...profile, state, interrupted, hostsDigest };
+  if (hostsDigest === state.hostsDigest) return { ...profile, state, interrupted: false };
+  if (hostsDigest && hostsDigest === state.previousHostsDigest) return { ...profile, state, interrupted: true };
+  const credential = parseGitHubHosts(data);
+  if (credential && matchesOAuthCredential(state, credential)) return { ...profile, state, interrupted: false };
+  if (credential && tokenDigest(credential) === state.previousTokenDigest) return { ...profile, state, interrupted: true };
+  return { ...profile, stateDetached: true };
 }
 
 export function canRefreshOAuthProfile(state, now = Date.now()) {
@@ -100,10 +119,7 @@ export function writeProfileFile(disk, dir, name, content) {
 
 export function writeOAuthProfile(disk, dir, credentials, previous = null) {
   const { login, token, clientId, refreshToken, expiresIn, refreshTokenExpiresIn } = credentials;
-  // JSON is accepted by gh's YAML reader; both entries keep account lookup file-backed.
-  const hosts = JSON.stringify({
-    'github.com': { user: login, oauth_token: token, git_protocol: 'https', users: { [login]: { oauth_token: token } } },
-  });
+  const hosts = hostsDocument(login, token);
   if (refreshToken || expiresIn) {
     const now = Date.now();
     const updateExpiry = (seconds) => Number.isFinite(seconds) ? iso(new Date(now + seconds * 1000).toJSON()) : null;
@@ -114,9 +130,12 @@ export function writeOAuthProfile(disk, dir, credentials, previous = null) {
         ?? (previous && previous.refreshToken === refreshToken ? previous.refreshTokenExpiresAt : null),
       refreshedAt: previous ? new Date(now).toISOString() : null,
       hostsDigest: digest(hosts),
+      tokenDigest: tokenDigest({ login, token }),
     };
     const oldHosts = readProfileFile(disk, path.join(dir, HOSTS_FILE));
     state.previousHostsDigest = oldHosts?.length ? digest(oldHosts) : null;
+    const oldCredential = parseGitHubHosts(oldHosts);
+    state.previousTokenDigest = oldCredential ? tokenDigest(oldCredential) : null;
     // Save the rotated refresh token first so an interrupted hosts.yml write is recoverable.
     writeProfileFile(disk, dir, OAUTH_FILE, JSON.stringify(state));
   } else removeProfileFile(disk, dir, OAUTH_FILE);

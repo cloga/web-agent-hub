@@ -14,6 +14,7 @@ import {
   launchGitHubProcess, resolveGhExecutable,
 } from '../../shared/githubAuth.mjs';
 import { authorizeGitHubDevice, refreshGitHubAccessToken } from '../../shared/githubDeviceFlow.mjs';
+import { githubTokenMetadata } from '../../shared/githubAuthEvents.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { clearToolchainsCache, getCachedHostToolchains } from '../../shared/toolchains.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
@@ -38,6 +39,8 @@ const unauthorized = (state = 'error') => JSON.stringify({ hosts: { 'github.com'
 ] } });
 const eventFile = (dir) => path.join(dir, 'auth-events.jsonl');
 const readEvents = (dir) => fs.readFileSync(eventFile(dir), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const fingerprint = (token) => createHash('sha256').update(token).digest('hex').slice(0, 8);
+const fixtureHostYaml = (token) => `github.com:\n  user: example-owner\n  oauth_token: ${token}\n`;
 
 function fixtureDeviceFetch(result = { access_token: fixtureToken, token_type: 'bearer' }, clientId = appEnv.HUB_GITHUB_OAUTH_CLIENT_ID) {
   return async (url, init) => {
@@ -319,6 +322,7 @@ test('an interrupted hosts replacement saves the newest refresh token and recove
   assert.equal(interrupted.profiles[0].status, 'error');
   assert.equal(fx.readState().refreshToken, rotatedRefreshToken);
   assert.equal(fx.readToken(), fixtureToken);
+  fs.writeFileSync(fx.hostsFile, fixtureHostYaml(fixtureToken));
   let exchanges = 0;
   const recovered = await probeGitHubAuth({ ...fx.probe, execute: async () => summary(), refreshFetch: async (_url, init) => {
     exchanges++;
@@ -328,6 +332,128 @@ test('an interrupted hosts replacement saves the newest refresh token and recove
   assert.equal(recovered.profiles[0].status, 'authenticated');
   assert.equal(exchanges, 1);
   assert.equal(fx.readToken(), 'TEST_NEXT_ACCESS_TOKEN');
+});
+
+test('gh layouts retain active token metadata and both OAuth refresh triggers', async (t) => {
+  const otherToken = 'ghp_fixture_inactive_credential';
+  const rewrites = {
+    'two spaces': fixtureHostYaml(fixtureToken),
+    'four spaces': fixtureHostYaml(fixtureToken).replace(/^  /gm, '    '),
+    'active user map': [
+      'example.org:', '  user: example-owner', `  oauth_token: ${otherToken}`, 'github.com:',
+      '  users:', '    inactive-user:', `      oauth_token: ${otherToken}`, '    Example-Owner:',
+      `      oauth_token: '${fixtureToken}'`, '  user: Example-Owner # active account', '',
+    ].join('\r\n'),
+  };
+  for (const [layout, yaml] of Object.entries(rewrites)) {
+    for (const proactive of [true, false]) {
+      await t.test(`${layout}, ${proactive ? 'proactive' : '401'}`, async (t) => {
+        const fx = await oauthFixture(t, { expiresIn: proactive ? 1790 : 3600 });
+        const original = fx.readState();
+        const tokenDigest = createHash('sha256').update(`example-owner\0${fixtureToken}`).digest('hex');
+        const markers = () => {
+          const { tokenTypePrefix, tokenFingerprint, expiresAt } = githubTokenMetadata(fs, fx.configDir, original);
+          return { tokenTypePrefix, tokenFingerprint, expiresAt };
+        };
+        const expected = { tokenTypePrefix: 'other', tokenFingerprint: fingerprint(fixtureToken),
+          expiresAt: original.accessTokenExpiresAt };
+        assert.deepEqual(markers(), expected);
+        fs.writeFileSync(fx.hostsFile, yaml);
+        assert.deepEqual(markers(), expected);
+        const calls = [];
+        const { profiles: [profile] } = await probeGitHubAuth({ ...fx.probe,
+          execute: async () => {
+            calls.push('status');
+            return fs.readFileSync(fx.hostsFile, 'utf8') === yaml ? unauthorized() : summary();
+          },
+          refreshFetch: async () => { calls.push('refresh'); return response(rotatedResult); },
+        });
+        assert.deepEqual(calls, proactive ? ['refresh', 'status'] : ['status', 'refresh', 'status']);
+        assert.equal(profile.status, 'authenticated');
+        assert.equal(profile.refreshable, true);
+        assert.equal(profile.tokenFingerprint, fingerprint(rotatedToken));
+        assert.equal(profile.tokenExpiresAt, fx.readState().accessTokenExpiresAt);
+        assert.equal(original.tokenDigest, tokenDigest);
+        assert.equal(fx.readState().previousTokenDigest, tokenDigest);
+        assert.equal(fx.readState().tokenDigest, createHash('sha256').update(`example-owner\0${rotatedToken}`).digest('hex'));
+        const events = readEvents(fx.configDir);
+        if (!proactive) assert.equal(events.find(({ httpStatus }) => httpStatus === 401)?.expiresAt, original.accessTokenExpiresAt);
+        assert.ok(!events.some(({ event }) => event === 'oauth_state_detached'));
+      });
+    }
+  }
+});
+
+test('detached OAuth state cannot replace a manual credential, borrow another account, or leak secrets', async (t) => {
+  const replacement = 'ghp_fixture_manual_replacement';
+  const otherHost = `example.org:\n  oauth_token: ${fixtureToken}\n  user: example-owner\n`;
+  const cases = [
+    ['replaced host token with stale nested token', fixtureHostYaml(replacement)
+      + `  users:\n    example-owner:\n      oauth_token: ${fixtureToken}\n`],
+    ['replaced active token', fixtureHostYaml(replacement), fingerprint(replacement)],
+    ['different active login with the same token', fixtureHostYaml(fixtureToken).replace('example-owner', 'another-owner'),
+      fingerprint(fixtureToken), 'another-owner'],
+    ['only inactive account has token', `github.com:\n  user: example-owner\n  users:\n    inactive:\n      oauth_token: ${fixtureToken}\n`],
+    ['only another host has token', otherHost],
+    ['missing hosts file', null],
+    ['ambiguous YAML', fixtureHostYaml(replacement) + `  oauth_token: ${fixtureToken}\n`],
+    ['ambiguous JSON', `{"github.com":{"user":"example-owner","oauth_token":"${replacement}","oauth_token":"${fixtureToken}"}}`],
+  ];
+  for (const [name, hosts, expectedFingerprint, activeLogin = 'example-owner'] of cases) {
+    await t.test(name, async (t) => {
+      const fx = await oauthFixture(t, { expiresIn: 100 });
+      if (hosts === null) fs.unlinkSync(fx.hostsFile);
+      else fs.writeFileSync(fx.hostsFile, hosts);
+      const before = fs.readFileSync(fx.stateFile, 'utf8');
+      let refreshes = 0;
+      const probe = () => probeGitHubAuth({ ...fx.probe, execute: async () => unauthorized().replace('example-owner', activeLogin),
+        refreshFetch: async () => { refreshes++; return response(rotatedResult); } });
+      const { profiles: [profile] } = await probe();
+      await probe();
+      assert.equal(refreshes, 0);
+      assert.equal(profile.refreshable, undefined);
+      assert.equal(profile.tokenExpiresAt, undefined);
+      assert.equal(profile.tokenFingerprint, expectedFingerprint);
+      assert.equal(fs.readFileSync(fx.stateFile, 'utf8'), before);
+      assert.equal(hosts === null ? fs.existsSync(fx.hostsFile) : fs.readFileSync(fx.hostsFile, 'utf8'), hosts ?? false);
+      const log = fs.readFileSync(eventFile(fx.configDir), 'utf8');
+      const detached = readEvents(fx.configDir).filter(({ event }) => event === 'oauth_state_detached');
+      assert.equal(detached.length, 1);
+      assert.equal(detached[0].tokenFingerprint, expectedFingerprint);
+      if (expectedFingerprint === fingerprint(replacement)) assert.equal(detached[0].tokenTypePrefix, 'ghp');
+      assert.equal(detached[0].expiresAt, undefined);
+      for (const secret of [fixtureToken, replacement, refreshToken, rotatedRefreshToken, deviceCode.device_code]) {
+        assert.ok(!log.includes(secret));
+      }
+    });
+  }
+});
+
+test('a legacy state can resume refresh after a rewrite of the original managed JSON', async (t) => {
+  const fx = await oauthFixture(t, { expiresIn: 100 });
+  const { tokenDigest: _current, previousTokenDigest: _previous, ...legacy } = fx.readState();
+  fs.writeFileSync(fx.stateFile, JSON.stringify(legacy));
+  fs.writeFileSync(fx.hostsFile, fixtureHostYaml(fixtureToken));
+  const { profiles: [profile] } = await probeGitHubAuth({ ...fx.probe, execute: async () => summary(),
+    refreshFetch: async () => response(rotatedResult) });
+  assert.equal(profile.tokenFingerprint, fingerprint(rotatedToken));
+  assert.equal(fx.readToken(), rotatedToken);
+});
+
+test('an OAuth exchange cannot overwrite a manual replacement made while it is in flight', async (t) => {
+  const fx = await oauthFixture(t, { expiresIn: 100 });
+  const replacement = 'ghp_fixture_manual_replacement';
+  const before = fs.readFileSync(fx.stateFile, 'utf8');
+  const { profiles: [profile] } = await probeGitHubAuth({ ...fx.probe, execute: async () => summary(),
+    refreshFetch: async () => {
+      fs.writeFileSync(fx.hostsFile, fixtureHostYaml(replacement));
+      return response(rotatedResult);
+    } });
+  assert.equal(profile.refreshable, undefined);
+  assert.equal(profile.tokenFingerprint, fingerprint(replacement));
+  assert.equal(fs.readFileSync(fx.stateFile, 'utf8'), before);
+  assert.equal(fs.readFileSync(fx.hostsFile, 'utf8'), fixtureHostYaml(replacement));
+  assert.ok(readEvents(fx.configDir).some(({ event }) => event === 'oauth_state_detached'));
 });
 
 test('arbitrates a stale lock and concurrent 401 refreshes across three OS processes', { timeout: 15000 }, async (t) => {
