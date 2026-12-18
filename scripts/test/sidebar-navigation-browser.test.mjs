@@ -818,8 +818,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await capture('chief-settings');
     await settingsModal.getByRole('button', { name: /Platform edited.*acme\/platform/ }).click();
     await page.waitForURL((url) => url.searchParams.get('session') === successorId);
+    await page.getByText('One local turn', { exact: true }).waitFor();
     if (english) await page.locator('#sidebar-language-btn').evaluate((element) => element.click());
-    await page.waitForLoadState('networkidle');
     await page.goto(`${site.url}/?session=${successorId}`);
     await previous.waitFor();
     if (touch) await page.locator('#menu-btn').tap();

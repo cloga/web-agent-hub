@@ -10108,7 +10108,8 @@
     const sessionId = coordinatorSettings?.session?.sessionId;
     if (!sessionId) return;
     els.smResetCarryCheckbox.checked = true;
-    els.smResetCarryLabelText.textContent = superMasterResetCarryLabel(sessionId);
+    const queuedCount = countCoordinatorQueuedTurns(sessionId);
+    els.smResetCarryLabelText.textContent = queuedCount > 0 ? nav('coordinatorCarryCount', queuedCount) : nav('coordinatorCarry');
     showCoordinatorError(coordinatorPhaseError, '');
     els.smResetConfirm.classList.remove('hidden');
   });
@@ -10236,9 +10237,8 @@
     else renderSessions();
   }
 
-  function superMasterResetCarryLabel(sessionId) {
-    const queuedCount = state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
-    return queuedCount > 0 ? nav('coordinatorCarryCount', queuedCount) : nav('coordinatorCarry');
+  function countCoordinatorQueuedTurns(sessionId) {
+    return state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
   }
 
   function openInlineSuperMasterResetConfirm() {
@@ -10246,7 +10246,10 @@
     if (!active?.isSuperMaster || active.archivedAt || els.smResetConfirmBtn?.disabled || els.smInlineResetDialog.open) return;
     els.smInlineResetDialog.dataset.sessionId = active.sessionId;
     els.smInlineResetCarry.checked = true;
-    els.smInlineResetCarryLabel.textContent = superMasterResetCarryLabel(active.sessionId);
+    const queuedCount = countCoordinatorQueuedTurns(active.sessionId);
+    els.smInlineResetCarryLabel.textContent = queuedCount > 0
+      ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
+      : '自动将待发送队列带入新会话继续发送';
     els.smInlineResetError.classList.add('hidden');
     els.smInlineResetDialog.showModal();
   }
@@ -10324,7 +10327,7 @@
       inlineSuperMasterRolloverPending = true;
       syncInlineSuperMasterRolloverButton();
     }
-    showCoordinatorError(errorTarget, '');
+    errorTarget?.classList.add('hidden');
     try {
       const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
         method: 'POST', body: JSON.stringify({ sessionId: active.sessionId }),
@@ -10345,8 +10348,9 @@
     } catch (error) {
       if (inline) {
         showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
-      } else {
-        showCoordinatorError(errorTarget, error.message);
+      } else if (errorTarget) {
+        errorTarget.textContent = error.message;
+        errorTarget.classList.remove('hidden');
       }
     } finally {
       for (const button of buttons) button.disabled = false;
