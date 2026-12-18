@@ -555,6 +555,21 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     }
     if (verifyPage) await verifyPage(evaluate);
     if (!replyProvenanceViewports.length) return results;
+    await send('Runtime.enable');
+    await send('Network.enable');
+    const browserErrors = [];
+    socket.addEventListener('message', ({ data }) => {
+      const { method, params } = JSON.parse(data);
+      if (method === 'Runtime.consoleAPICalled' && params.type === 'error') {
+        browserErrors.push(`console.error: ${params.args.map((arg) => arg.value ?? arg.description).join(' ')}`);
+      } else if (method === 'Runtime.exceptionThrown') {
+        browserErrors.push(`pageerror: ${params.exceptionDetails.exception?.description || params.exceptionDetails.text}`);
+      } else if (method === 'Network.loadingFailed') {
+        browserErrors.push(`requestfailed: ${params.errorText}`);
+      } else if (method === 'Network.responseReceived' && params.response.status >= 400) {
+        browserErrors.push(`HTTP ${params.response.status}: ${params.response.url}`);
+      }
+    });
     const replyFixtures = [
       { durationMs: 1200 },
       { selectedMode: 'auto', requestedEffort: 'auto' },
@@ -567,6 +582,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       { configuredEffort: 'max' },
       { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', effort: 'max' } },
       { requestedEffort: 'high', configuredEffort: 'high', effortFallback: true, isOneTurnOverride: true },
+      { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', effort: 'high' } },
+      { requestedEffort: 'low', responseEvidence: { source: 'primary-assistant-response', effort: 'none' } },
     ];
     const showReplies = (mode, kind) => evaluate(`(async () => {
       const { state, renderMessages, loadMessages, stageCompletedReply, upsertSessionStream, setSuperMasterTestHooks } = layoutFixture;
@@ -660,22 +677,25 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           assert.deepEqual(fields.map((field) => field.split('：')[0]), ['模型', '推理', '耗时', '节点'], label);
         }
         assert.deepEqual(live.map((row) => row.fields[1]), [
-          '推理：未知', '推理：未知', '推理：高', '推理：中', '推理：未知',
-          '推理：最高', '推理：最高', '推理：最高', '推理：未知',
+          '推理：未知', '推理：未知', '推理：高', '推理：中（与请求不同）', '推理：未知',
+          '推理：最高', '推理：最高', '推理：最高（与请求不同）', '推理：未知',
+          '推理：高', '推理：关闭（与请求不同）',
         ], label);
         assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/s);
         assert.match(live[3].tooltip, /请求模型：selected-model.*配置模型：configured-model.*响应报告模型：response-model/s);
+        assert.doesNotMatch(live[3].tooltip, /实际(?:模型|推理档位)未报告/);
         assert.match(live[0].fields[2], /^耗时：1/);
         assert.match(live[0].fields[3], /^节点：Executing node/);
         assert.equal(live[2].fields[0], '模型：configured-model');
-        assert.match(live[3].fields[0], /^模型：response-model/);
+        assert.match(live[3].fields[0], /^模型：response-model.*（与请求不同）$/);
         assert.deepEqual(live[4].fields, ['模型：未知', '推理：未知', '耗时：未知', '节点：未知']);
         assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/s);
         assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/s);
         assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/s);
         assert.equal(live[8].fields[2], '耗时：1m 10s');
         assert.match(live[8].tooltip, /时间差，非执行计时.*已回退.*仅本轮覆写/s);
-        assert.ok(live.every(({ aligned, fields }) => aligned && !/未确认|未记录|请求|配置|响应报告/.test(fields.join(' '))), label);
+        assert.ok(live.every(({ aligned, fields }) => aligned
+          && fields.every((field) => !/：(未确认|未记录|请求|配置|响应报告)/.test(field))), label);
         const reconnect = await showReplies('reconnect', kind);
         const semantics = (rows) => rows.map(({ fields, tooltip }) => ({ fields, tooltip }));
         assert.deepEqual(semantics(reconnect), semantics(live), `${label} reconnect`);
@@ -687,11 +707,18 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         assert.ok(reconnect[3].clipped && reconnect.every(({ aligned }) => aligned), label);
         await reloadFixture();
         assert.deepEqual(await showReplies('reload', kind), reconnect, `${label} reload`);
+        if (artifactDir && kind === 'direct') {
+          await evaluate("document.querySelectorAll('.reply-provenance')[3].scrollIntoView({ block: 'center' })");
+          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(path.join(artifactDir, `reply-provenance-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
+        }
       }
       await reloadFixture();
       assert.deepEqual(await showReplies('reload', 'room'), [], `${viewport}px room rendering stays unchanged`);
       console.log(`[reply-provenance] ${viewport}px: ${replyFixtures.length} fixtures, single chat and Super Master live/reconnect/reload; room excluded`);
     }
+    assert.deepEqual(browserErrors, [], 'Reply provenance browser diagnostics');
+    console.log('[reply-provenance] 0 console errors, page errors, failed requests or HTTP errors');
     return results;
   } finally {
     if (send && socket?.readyState === WebSocket.OPEN) {
