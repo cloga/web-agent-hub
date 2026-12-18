@@ -37,38 +37,46 @@ const accepted = (order) => !retired(order) && order.verificationStatus === 'ver
 const orderStatusKnown = (order) => active(order) || retired(order) || TERMINAL_STATUSES.has(order.status)
   || order.verificationStatus === 'escalated';
 
+async function readLinkedOrder(store, issue, link, readOptions) {
+  const [session, order] = await Promise.all([
+    store.getSession(link.roomId, readOptions), store.getWorkOrder(link.roomId, link.workOrderId, readOptions),
+  ]);
+  if (!isOperationalWorkOrderOwner(session) || session.sessionId !== link.roomId
+    || !order || order.roomId !== link.roomId || order.workOrderId !== link.workOrderId
+    || isInternalWorkOrder(order) || repoOf(order.configSnapshot?.projectRepo || order.projectRepo) !== issue.repo
+    || (order.createdAt || '') !== link.sourceCreatedAt || link.issue.key !== issue.key || !orderStatusKnown(order)) return null;
+
+  if (isProjectCoordinator(session)) {
+    const project = await store.getProject(session.memberId, session.projectId, readOptions);
+    if (!project || !matchesProjectPhase(project, session) || !projectOwnsOrder(project, order, session.sessionId)) return null;
+  } else if ((session.kind === 'room' || session.projectRepo) && repoOf(session.projectRepo) !== issue.repo) {
+    return null;
+  }
+  return { order, prNumbers: link.prNumbers };
+}
+
 async function readOrders(store, issue, signal) {
   const orders = [];
   let complete = true;
   let count = 0;
+  const readOptions = { readOnly: true, abortSignal: signal };
   try {
     signal.throwIfAborted();
     for await (const link of store.listWorkOrderIssueLinks(issue, { signal, strict: true })) {
       if (++count > MAX_PATROL_LINKS) return { orders, complete: false };
       signal.throwIfAborted();
-      const readOptions = { readOnly: true, abortSignal: signal };
-      const [session, order] = await Promise.all([
-        store.getSession(link.roomId, readOptions), store.getWorkOrder(link.roomId, link.workOrderId, readOptions),
-      ]);
-      if (!isOperationalWorkOrderOwner(session)
-        || !order || order.roomId !== link.roomId || order.workOrderId !== link.workOrderId
-        || isInternalWorkOrder(order) || repoOf(order.configSnapshot?.projectRepo || order.projectRepo) !== issue.repo
-        || (order.createdAt || '') !== link.sourceCreatedAt || link.issue.key !== issue.key || !orderStatusKnown(order)) {
+      let evidence;
+      try {
+        evidence = await readLinkedOrder(store, issue, link, readOptions);
+      } catch {
+        // A bad ledger record cannot invalidate independent links, but cancellation ends the scan.
         complete = false;
-        continue;
-      }
-      if (isProjectCoordinator(session)) {
-        const project = await store.getProject(session.memberId, session.projectId);
         signal.throwIfAborted();
-        if (!project || !matchesProjectPhase(project, session) || !projectOwnsOrder(project, order, session.sessionId)) {
-          complete = false;
-          continue;
-        }
-      } else if ((session.kind === 'room' || session.projectRepo) && repoOf(session.projectRepo) !== issue.repo) {
-        complete = false;
         continue;
       }
-      orders.push({ order, prNumbers: link.prNumbers });
+      signal.throwIfAborted();
+      if (evidence) orders.push(evidence);
+      else complete = false;
     }
   } catch {
     complete = false;

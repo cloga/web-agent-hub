@@ -1795,7 +1795,7 @@ class AzureStorageStore {
   }
 
   listProjects(memberId, options) { return projects.listAzureProjects(this, memberId, options); }
-  getProject(memberId, projectId) { return projects.getAzureProject(this, memberId, projectId); }
+  getProject(memberId, projectId, options) { return projects.getAzureProject(this, memberId, projectId, options); }
   saveProject(memberId, project, options) { return projects.saveAzureProject(this, memberId, project, options); }
   deleteProject(memberId, projectId, options) { return projects.deleteAzureProject(this, memberId, projectId, options); }
 

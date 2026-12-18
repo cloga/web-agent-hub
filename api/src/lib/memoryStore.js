@@ -861,13 +861,16 @@ class MemoryStore {
     return structuredClone(items.find((item) => item.id === memoryId) || null);
   }
 
-  async listProjects(memberId) {
+  async listProjects(memberId, { abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     return structuredClone(sortProjects([...(this.projects.get(projectPartition(memberId))?.values() || [])]));
   }
 
-  async getProject(memberId, projectId) {
+  async getProject(memberId, projectId, { abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     const partition = this.projects.get(projectPartition(memberId));
-    return structuredClone(partition?.get(validateProjectId(projectId)) || null);
+    const id = validateProjectId(projectId);
+    return structuredClone(partition?.get(id) || null);
   }
 
   async saveProject(memberId, project, options) {
