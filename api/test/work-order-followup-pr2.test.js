@@ -216,6 +216,62 @@ test('high-risk coalesced wakes stay pending when only ineligible hosts have the
   assert.equal(followupHook.modelRouting.code, 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE');
 });
 
+test('high-risk coalesced wakes use a live strong alternative or the SDK default without overriding a lock', async (t) => {
+  for (const [label, catalog, session, policy, expectedCode, expectedModel] of [
+    ['live strong alternative', { modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.2-sol'] },
+      {}, {}, 'OK', 'gpt-6.2-sol'],
+    ['configured strong preference', { modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL, 'gpt-6.2-sol'] },
+      { preferredModel: 'gpt-6.2-sol' }, {}, 'OK', 'gpt-6.2-sol'],
+    ['no live catalog', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      {}, {}, 'OK_HIGH_RISK_SDK_DEFAULT', undefined],
+    ['session lock', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      { modelLocked: true, preferredModel: AUTO_WAKE_HIGH_RISK_MODEL }, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['policy lock', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      {}, { lockedAutoWakeModel: AUTO_WAKE_HIGH_RISK_MODEL }, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['incomplete session lock', { modelsSource: 'fallback' },
+      { modelLocked: true, preferredModel: '' }, {}, 'EXPLICIT_MODEL_LOCK_MISSING', null],
+    ['no SDK', { modelsSource: 'fallback', controlPlane: { sdkAvailable: false } },
+      {}, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['live empty catalog', { modelsSource: 'live', models: [] },
+      {}, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+  ]) await t.test(label, async () => {
+    const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+    const nowMs = Date.now();
+    await store.updateSession(sm.sessionId, session);
+    await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli',
+      controlPlane: { sdkAvailable: true }, lastSeenAt: new Date(nowMs).toISOString(), ...catalog });
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, wakeOnTerminal: true, nextGoal: 'Reconcile verification',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 1 } }));
+    const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+    const sent = [];
+    const flush = async () => flushCoalescedFollowupBatches({
+      store, orders: [await read()], nowMs, immediateBacklog: true,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy }),
+      dispatch: makeDispatchRecorder(store, sent),
+    });
+    await flush();
+    await flush();
+    const { followupHook } = await read();
+    assert.equal(followupHook.modelRouting.code, expectedCode);
+    assert.equal(sent.length, expectedModel === null ? 0 : 1);
+    if (expectedModel === null) {
+      assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+      assert.equal(followupHook.wakeAttempts, 0);
+    } else {
+      assert.equal(followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+      assert.equal(sent[0].envelope.payload.model, expectedModel);
+      assert.equal(sent[0].envelope.payload.autoApprove, false);
+      assert.equal(sent[0].envelope.payload.executionMode, 'readonly');
+      assert.equal(followupHook.modelRouting.confirmedModel, expectedModel ?? '');
+      if (expectedModel === undefined) assert.ok(followupHook.modelRouting.reason);
+    }
+  });
+});
+
 async function assertUnchargedReroute(hostUpdate) {
   const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
   const nowMs = Date.now();

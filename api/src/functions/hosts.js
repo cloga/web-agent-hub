@@ -42,6 +42,7 @@ const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
 const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
+const HEARTBEAT_BASE_RETRY_CUTOFF_MS = 9_000;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const HEARTBEAT_PATROL_RETRY_MS = 30_000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -639,7 +640,9 @@ async function handleHostHeartbeat(request) {
   const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
   const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
   const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
-    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs }).catch((error) => {
+    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, {
+      deadlineAtMs, baseRetryDeadlineAtMs: requestStartedAtMs + HEARTBEAT_BASE_RETRY_CUTOFF_MS,
+    }).catch((error) => {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
     : null;
@@ -675,7 +678,9 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
     }
   }
-  await sweep;
+  // If a base retry is still running, count pending turns within their own response budget.
+  await runWithTimeout(sweep, Math.max(1, maintenanceDeadlineAt + 1_000 - Date.now()), 'room sweep wait')
+    .catch((error) => { if (error.code !== 'TIMEOUT') throw error; });
   const pending = typeof store.listPendingTurns === 'function'
     ? store.listPendingTurns(hostAuth.hostId, {
       limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
@@ -684,7 +689,7 @@ async function handleHostHeartbeat(request) {
       return [];
     })
     : [];
-  const [pendingTurns] = await Promise.all([pending, ...patrols]);
+  const [pendingTurns] = await Promise.all([pending, sweep, ...patrols]);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },

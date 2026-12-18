@@ -3335,6 +3335,28 @@ test('HTTP heartbeats alone flush due batches and recover a lost follow-up turn'
     envelope.type === 'turn.start' && envelope.turnId.startsWith('t_followup_batch_')).length, 2);
 });
 
+test('high-risk follow-up batching honors the stored owner model lock without a live catalog', async (t) => {
+  const { store, workOrder, smSession, pendingWrites } = await fixture(t);
+  const { roomId, workOrderId } = workOrder;
+  const nowMs = Date.now();
+  await store.saveSuperMasterPolicy('owner', { lockedAutoWakeModel: 'owner-locked-model' });
+  await store.upsertHost({ hostId: smSession.hostId, adapterType: 'copilot-cli',
+    controlPlane: { sdkAvailable: true }, modelsSource: 'fallback', models: ['owner-locked-model'] });
+  await store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { verificationStatus: 'verified', verificationAttempts: 1 },
+  }));
+  await registerWorkOrderFollowup(store, roomId, workOrderId, {
+    precondition: { kind: 'verified' }, wakeOnTerminal: true, ownerMemberId: 'owner',
+    nextGoal: 'Reconcile verification', nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+  await sessions.flushFollowupBatches(store, [await store.getWorkOrder(roomId, workOrderId)], nowMs);
+  const { followupHook } = await store.getWorkOrder(roomId, workOrderId);
+  assert.equal(followupHook.status, 'wake_pending');
+  assert.equal(followupHook.modelRouting.source, 'explicit_lock');
+  assert.equal(followupHook.modelRouting.requestedModel, 'owner-locked-model');
+  assert.equal(pendingWrites.length, 0);
+});
+
 test('heartbeats deduct pre-sweep IO from the scan budget and skip below 500ms', async (t) => {
   const f = await fixture(t);
   const start = Date.now();
@@ -6018,7 +6040,28 @@ test('private legacy PRs delegate a full review and accept the bound readonly ve
   });
 });
 
-test('room sweep re-dispatches a due base retry from an archived phase even after SLA handback', async (t) => {
+test('a base retry with a legacy L3 alert remains blocked by a current human boundary', () => {
+  const { isVerificationBaseRetryDue } = require('../src/lib/workOrderSerialVerification');
+  const order = {
+    status: 'completed', verificationStatus: 'pending_verification',
+    verificationBaseRetry: { notBefore: 100, forceFull: true },
+    escalationMeta: { blockerCategory: 'l3_human_approval' },
+  };
+  assert.equal(isVerificationBaseRetryDue(order, 99), false);
+  assert.equal(isVerificationBaseRetryDue(order, 100), true);
+  for (const boundary of [
+    { pendingApproval: true },
+    { humanApprovedAt: 'approved' },
+    { humanResolvedAt: 'resolved' },
+    { escalationTier: 'needs_human_decision' },
+    { blockedAsWork: { state: 'awaiting_human_decision' } },
+    { mergeState: { status: 'awaiting_l3_approval' } },
+    { verificationStatus: 'escalated' },
+    { escalationMeta: { blockerCategory: 'interactive_auth' } },
+  ]) assert.equal(isVerificationBaseRetryDue({ ...order, ...boundary }, 100), false, JSON.stringify(boundary));
+});
+
+test('room sweep re-dispatches a due base retry from an archived phase with a stale L3 alert and SLA handback', async (t) => {
   const f = await fixture(t);
   const nowMs = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now: nowMs });
@@ -6029,13 +6072,15 @@ test('room sweep re-dispatches a due base retry from an archived phase even afte
   }
   await f.store.updateSession('sm_parent', { archivedAt: new Date(nowMs).toISOString(), nextSessionId: 'sm_middle' });
   const { roomId, workOrderId } = f.workOrder;
+  const escalationMeta = { blockerCategory: 'l3_human_approval' };
   const gated = await f.store.createWorkOrder(roomId, {
     ...f.workOrder, workOrderId: 'wo_awaiting_human',
-    verificationBaseRetry: { notBefore: nowMs, forceFull: true }, pendingHumanApproval: true,
+    verificationBaseRetry: { notBefore: nowMs, forceFull: true }, escalationMeta, pendingHumanApproval: true,
   });
   await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({
     patch: {
       verificationBaseRetry: { notBefore: nowMs + 1, forceFull: true, previousBase: PR_BASE },
+      escalationMeta,
       verificationRunId: 'old_run', verificationRunAttempt: 1,
       slaRecovery: {
         generationKey: require('../src/lib/dueWorkOrderSweep').workOrderGeneration({
@@ -6047,7 +6092,7 @@ test('room sweep re-dispatches a due base retry from an archived phase even afte
   }));
   await sessions.runRoomBatchSweepTick(f.store, nowMs);
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunId, 'old_run');
-  assert.ok((await f.store.getSession(roomId)).dueSweep.trackedDueIds.includes(workOrderId));
+  assert.ok((await f.store.getSession(roomId)).dueSweep?.trackedDueIds.includes(workOrderId));
   t.mock.timers.setTime(nowMs + 60_001);
   await sessions.reconcileAllExpiredRoomBatches(f.store, Date.now(), {
     cursor: { slowRooms: [{ roomId, stage: 'orders', timeouts: 3, retryAtMs: Date.now() + 900_000 }] },
@@ -6064,6 +6109,46 @@ test('room sweep re-dispatches a due base retry from an archived phase even afte
   t.mock.timers.setTime(nowMs + 120_002);
   await sessions.runRoomBatchSweepTick(f.store, Date.now());
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunAttempt, 2);
+});
+
+test('Managed SWA heartbeats start a due full base retry within two sweeps without replay', async (t) => {
+  const f = await fixture(t);
+  const nowMs = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessionQueue, 'recoverHostQueues', async () => {});
+  const { roomId, workOrderId } = f.workOrder;
+  await f.store.mutateWorkOrder(roomId, workOrderId, () => ({
+    patch: { verificationBaseRetry: { notBefore: nowMs, forceFull: true, previousBase: PR_BASE } },
+  }));
+  const gated = await f.store.createWorkOrder(roomId, {
+    ...f.workOrder, workOrderId: 'wo_later_human_block',
+    verificationBaseRetry: { notBefore: nowMs + 1, forceFull: true },
+  });
+  const heartbeat = async (hostId) => {
+    const result = await handleHostHeartbeat(request({
+      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+    }));
+    assert.equal(result.status, 200);
+  };
+  t.mock.timers.setTime(nowMs + 1);
+  await heartbeat('worker');
+  await f.store.mutateWorkOrder(roomId, gated.workOrderId, () => ({
+    patch: { humanDecisions: [{ status: 'pending' }] },
+  }));
+  t.mock.timers.setTime(nowMs + 60_001);
+  await Promise.all([heartbeat('worker'), heartbeat('reviewer')]);
+  const order = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal(order.verificationStatus, 'verifying');
+  assert.equal(order.verificationRunAttempt, 1);
+  const [packet] = await f.store.listMessages(order.verifierSessionId, 5);
+  assert.equal(JSON.parse(packet.content).reviewScope.mode, 'full');
+  t.mock.timers.setTime(nowMs + 120_002);
+  await heartbeat('worker');
+  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunId, order.verificationRunId);
+  assert.equal((await f.store.getWorkOrder(roomId, gated.workOrderId)).verificationStatus, 'pending_verification');
+  assert.equal(f.pendingWrites.filter(({ envelope }) =>
+    envelope.sessionId === order.verifierSessionId).length, 1);
 });
 
 test('rolled-phase base retry resumes lost preparation and reconciles an ownerKind-only verifier deadline', async (t) => {

@@ -81,6 +81,20 @@ Each room sweep now runs in two ordered phases while preserving single-pass stor
 - Does not replay production side effects on timeout, add cloud resources/paid dependencies, or invoke LLMs
   during normal patrol.
 
+## Managed SWA base-review retries (2026-12-18)
+
+The heartbeat's ordinary 4.5-second scan cannot satisfy the verifier's minimum 8 seconds of remaining
+time (half for GitHub reads, half for persistence and dispatch). The scan records bounded due base-review
+references in its existing durable cursor. A later heartbeat can run one referenced retry in parallel
+with the ordinary scan, under the same sweep lease, with a cutoff nine seconds from request entry.
+The retry rereads the order and fences the claim by generation and retry marker. Stale references
+are discarded; a real human decision or approval still prevents dispatch. The ordinary scan and
+pending-turn count retain their own deadlines.
+
+The [Kubernetes controller loop](https://kubernetes.io/docs/concepts/architecture/controller/) and
+[Azure Scheduler Agent Supervisor](https://learn.microsoft.com/en-us/azure/architecture/patterns/scheduler-agent-supervisor)
+were rechecked on 2026-12-18. Recheck if the heartbeat timeout, verifier read floor, or shared lease changes.
+
 ## Verification
 
 ```bash
