@@ -53,6 +53,13 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   OAuth responses, credentials, or device codes. Token markers are the type and first eight hex
   digits of SHA-256, when a file-backed credential can be identified. A 401 identifies the rejected
   credential, not whether GitHub evicted it, revoked it, or rejected it for another reason.
+- Managed OAuth profiles retain local file and login-bound token digests, including the previous
+  values for interrupted writes. Reformatting `hosts.yml` from JSON to gh YAML with the same active
+  `github.com` credential preserves proactive and 401-triggered renewal. For older states without
+  token digests, the current credential must reproduce the original managed JSON file digest.
+  A replaced, missing, or ambiguous credential disables managed renewal without overwriting the
+  profile. `oauth_state_detached` records the skip separately from probe status and includes at
+  most redacted markers for the active credential, never state digests or expiry from the detached state.
 - Owner-only `GET /api/github-auth/config` correlates hosts by `machineGroupId` and includes up to
   ten recent events per profile (oldest first), latest transition and reason, expiry and refresh
   timestamps, and counters. Counters reflect the retained host ring, not an all-time metric:

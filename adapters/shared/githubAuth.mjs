@@ -203,6 +203,10 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
   let observed = read();
   const started = Date.now();
   const metadata = () => events ? tokenMetadata(disk, profile, observed.state, options) : {};
+  const recordDetached = (locked) => {
+    if (observed.stateDetached && !options.readOnly) return events?.recordStateDetached(metadata(), locked);
+  };
+  await recordDetached();
   const checkedStatus = async () => {
     const version = events && profileFileIdentity(profileFileStat(disk, path.join(configDir, HOSTS_FILE)));
     const token = metadata();
@@ -229,10 +233,11 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
       checkWritableProfile(profile, options);
       signal?.throwIfAborted();
       const current = read();
-      const updated = !current.interrupted && (current.hostsVersion !== observed.hostsVersion
-        || current.state?.refreshedAt !== observed.state?.refreshedAt);
+      const updated = !current.interrupted && (observed.interrupted
+        || current.state?.hostsDigest !== observed.state?.hostsDigest || current.state?.refreshedAt !== observed.state?.refreshedAt);
       observed = current;
       const { state } = current;
+      if (current.stateDetached) { await recordDetached(true); return; }
       if (updated) {
         if (current.signedIn && !state?.refreshRejected) await events?.record('refresh_skipped_reused', {
           ...metadata(), durationMs: Date.now() - began,
@@ -240,6 +245,10 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
         return;
       }
       if (!canRefreshOAuthProfile(state)) return;
+      const stillManaged = () => {
+        observed = read();
+        return observed.state?.hostsDigest === state.hostsDigest && observed.state.refreshToken === state.refreshToken;
+      };
       let credentials;
       try {
         // Once the exchange starts, finish saving its bounded result even if the operation is cancelled.
@@ -248,6 +257,7 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
         });
       } catch (error) {
         if (!error.permanent) throw error;
+        if (!stillManaged()) { await recordDetached(true); return; }
         invalidateOAuthProfile(disk, configDir, state);
         observed = read();
         rejected = error;
@@ -256,6 +266,7 @@ async function probeGitHubProfile(profile, checkedAt, options, events) {
           durationMs: Date.now() - began }, true);
         return;
       }
+      if (!stillManaged()) { await recordDetached(true); return; }
       writeOAuthProfile(disk, configDir, { ...credentials, clientId: state.clientId, login: state.login }, state);
       observed = read();
       await events?.record('refresh_succeeded', { ...metadata(), httpStatus: credentials.httpStatus, durationMs: Date.now() - began }, true);

@@ -633,10 +633,11 @@ test('only owner config returns bounded, allowlisted GitHub auth diagnostics wit
     tokenFingerprint: secret, tokenTypePrefix: 'Bearer fixture', durationMs: '1', tokenAgeSec: -1,
     machineGroupId: secret, httpStatus: 999, expiresAt: deviceCode, access_token: secret,
     refresh_token: oldSecret, userCode: deviceCode, client_secret: 'CLIENT_SECRET_FIXTURE' };
+  const detached = { ts, event: 'oauth_state_detached', profileId: 'work', tokenTypePrefix: 'ghp', tokenFingerprint: 'abc123ab' };
   const raw = { cliAvailable: true, profiles: [{ ...profile(), lastReason: 'github_unauthorized', lastTransitionAt: ts,
     lastHttpStatus: 401, consecutiveFailures: 2, refreshSuccesses: 1, refreshFailures: 2, refreshReuses: 3,
     lastFailureReason: secret, tokenFingerprint: oldSecret, tokenTypePrefix: 'ghp',
-    recentEvents: [...Array.from({ length: 11 }, (_, i) => ({ ...event, durationMs: i })), event, invalid,
+    recentEvents: [...Array.from({ length: 11 }, (_, i) => ({ ...event, durationMs: i })), { ...detached, refresh_token: oldSecret }, event, invalid,
       { ...event, profileId: 'other' }, { ...event, ts: oldSecret }, { ...event, event: secret }] },
   { ...profile(), profileId: secret }] };
   await handleHostHeartbeat(hostRequest({ githubAuth: raw, machineGroupId }));
@@ -651,6 +652,7 @@ test('only owner config returns bounded, allowlisted GitHub auth diagnostics wit
   const [diagnostics] = host.githubAuth.profiles;
   assert.equal(host.githubAuth.profiles.length, 1);
   assert.equal(diagnostics.recentEvents.length, 7);
+  assert.deepEqual(diagnostics.recentEvents.at(-3), detached);
   assert.deepEqual(diagnostics.recentEvents.at(-2), event);
   assert.deepEqual(diagnostics.recentEvents.at(-1), {
     ts, event: 'probe_error', profileId: 'work', status: 'auth_required', prevStatus: 'authenticated',
