@@ -11,9 +11,10 @@ Module._load = function (name) {
 };
 const { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories } = require('../src/functions/projects');
 require('../src/functions/superMasterProjects');
+require('../src/functions/watchBatches');
 const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
 const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
-const { handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
+const { filterQueuePendingTurns, handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
 const { promoteQueuedBlockedWorkOrder, wakeTriage } = require('../src/functions/workOrders');
 Module._load = load;
 
@@ -28,6 +29,7 @@ const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { indexedTable } = require('./helpers/indexed-table');
 const { notifyProjectFollowup } = require('../src/lib/workOrderFollowup');
 const { buildWorkOrderPrompt } = require('../src/lib/workOrders');
+const { reconcileWatchBatch } = require('../src/lib/watchBatch');
 
 const nowMs = Date.parse('2026-12-17T00:00:00Z');
 const now = new Date(nowMs).toISOString();
@@ -923,6 +925,9 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
   const store = await fixture(t, ownerMembers);
   await store.saveSuperMasterPolicy('owner', {
     localEditPolicy: 'orchestrate_only',
+    delegationMode: 'strict', verificationMode: 'strict',
+    actionRules: { stop_task: 'deny', append_task: 'confirm' },
+    customGuards: ['Never send unreleased changelogs outside the project.'],
     capabilityPacks: [{ repo: 'cloga/agent-practices', enabled: true }, { repo: 'example/disabled', enabled: false }],
   });
   for (const hostId of ['dsh', 'copilot']) {
@@ -957,8 +962,14 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
     assert.match(command.payload.reasoningEffortSource, /^adaptive:/);
     assert.deepEqual(command.payload.capabilityPacks.map((pack) => pack.repo), ['cloga/agent-practices']);
     assert.equal(command.payload.sessionRole, PROJECT_COORDINATOR_ROLE);
-    assert.equal(command.payload.localEditPolicy, undefined);
-    assert.equal(baseCommand.payload.executionMode, 'autopilot');
+    assert.equal(command.payload.localEditPolicy, 'orchestrate_only');
+    assert.equal(baseCommand.payload.executionMode, 'readonly');
+    assert.equal(baseCommand.payload.autoApprove, false);
+    for (const rule of ['get_project_directory', 'dispatch_task', 'orchestrate_only', 'strict', 'stop_task',
+      'append_task', 'Never send unreleased changelogs outside the project.']) {
+      assert.ok(command.payload.superMasterSystemPrompt.includes(rule), rule);
+    }
+    assert.doesNotMatch(command.payload.superMasterSystemPrompt, /\b(get_global_directory|list_projects|create_project|verify_task)\b/);
     assert.equal(command.payload.isSuperMaster, undefined);
     const unreported = await submit({ prompt: 'Check the release notes', deliveryMode: 'steer', clientItemId: 'steer-unreported' });
     assert.equal(unreported.status, 202);
@@ -979,6 +990,179 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
     const settled = await store.getSession(sessionId);
     assert.deepEqual(settled.superMasterActiveTurns, {});
     assert.deepEqual(settled.queueActiveTurns, {});
+  }
+});
+
+test('Project Lead tool routes accept only matching repos, hosts, phases, and work orders', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'guest', role: 'family' }]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh', copilot: 'fixture-copilot' });
+  const workspace = (workspaceId, repo, githubProfileId) => ({
+    workspaceId, path: `/workspace/${workspaceId}`, git: { repo, remoteHost: 'github.com', githubProfileId },
+  });
+  const authProfiles = (...ids) => ({
+    cliAvailable: true, profiles: ids.map((profileId) => ({ profileId, host: 'github.com', status: 'authenticated', login: profileId })),
+  });
+  await store.saveAgentNode({ agentId: 'dsh', enabled: true, adapterType: 'dsh' });
+  await store.upsertHost({ hostId: 'dsh', adapterType: 'dsh', version: '99.0.0', capabilities: { scopedTools: true },
+    workspaceTree: [workspace('platform', 'acme/platform', 'platform'), workspace('docs', 'acme/docs', 'docs'),
+      workspace('other', 'acme/foreign', 'foreign')],
+    githubAuth: authProfiles('platform', 'docs', 'foreign'),
+  });
+  await store.upsertHost({ hostId: 'copilot', workspaceTree: [workspace('foreign', 'acme/foreign', 'foreign')],
+    githubAuth: authProfiles('foreign') });
+  const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, project.projectId))).jsonBody;
+  const source = await store.appendMessage(sessionId, { role: 'user', senderType: 'member', senderId: 'owner', content: 'Check readiness' });
+  await recordChiefProjectTurn(store, await store.getSession(sessionId), source);
+  const phase = {
+    kind: 'direct', memberId: 'owner', hostId: 'dsh', sessionRole: PROJECT_COORDINATOR_ROLE,
+  };
+  await store.createSession({ ...phase, sessionId: 'own-phase', projectId: project.projectId, projectRepo: 'acme/platform' });
+  await store.createSession({ ...phase, sessionId: 'foreign-phase', projectId: 'proj_foreign', projectRepo: 'acme/foreign' });
+  await store.updateSession('own-phase', { archivedAt: now });
+  await store.updateSession('foreign-phase', { archivedAt: now });
+  await store.createSession({ sessionId: 'chief', memberId: 'owner', hostId: 'dsh', isSuperMaster: true, kind: 'direct' });
+  for (const roomId of [sessionId, 'own-phase', 'foreign-phase', 'chief']) {
+    await store.appendMessage(roomId, { messageId: 'result', role: 'assistant', content: `${roomId} evidence` });
+    await store.createWorkOrder(roomId, { workOrderId: 'wo_one', status: 'running', createdBy: { memberId: 'owner' },
+      targetHostIds: ['dsh'], configSnapshot: { projectRepo: { repo: roomId === 'foreign-phase' ? 'acme/foreign' : 'acme/docs' } } });
+  }
+  const caller = { projectCoordinatorSessionId: sessionId, sourceMessageId: source.messageId };
+  const hostHeaders = (hostId) => ({ 'x-hub-host-id': hostId, 'x-hub-host-token': `fixture-${hostId}` });
+  const call = (name, { method = 'GET', query = {}, body, routeId = sessionId, headers = hostHeaders('dsh'), ...params } = {}) =>
+    routes.get(name).handler({
+      method, headers, params: { sessionId: routeId, ...params }, query: new URLSearchParams({ ...caller, ...query }),
+      url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
+      json: async () => ({ ...caller, ...body }),
+    });
+  const deny = async (result) => {
+    const response = await result;
+    assert.equal(response.status, 403, JSON.stringify(response.jsonBody));
+    assert.equal(response.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+  };
+  const asksSent = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname === 'pubsub.example.test') {
+      const envelope = JSON.parse(options.body);
+      if (envelope.payload?.projectScopedAsk) asksSent.push(envelope);
+      return new Response(null, { status: 202 });
+    }
+    assert.match(String(url), /^https:\/\/api\.github\.com\/repos\/acme\/docs\/pulls\?/);
+    return Response.json([]);
+  });
+  await t.test('PRs authorize the additional repo before contacting GitHub', async () => {
+    for (const repo of ['acme/foreign', 'acme/missing']) await deny(call('superMasterPullRequests', { query: { repo } }));
+    assert.equal(fetch.mock.callCount(), 0);
+    const result = await call('superMasterPullRequests', { query: { repo: 'Acme/Docs', includeChecks: 'false' } });
+    assert.equal(result.status, 200);
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+  await t.test('auth diagnostics only expose profiles backed by matching workspaces', async () => {
+    const result = await call('superMasterGithubAuth');
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.jsonBody.hosts.map((host) => host.hostId), ['dsh']);
+    assert.deepEqual(result.jsonBody.hosts[0].githubAuth.profiles.map((profile) => profile.profileId), ['platform', 'docs']);
+    await deny(call('superMasterGithubAuth', { query: { hostId: 'copilot' } }));
+    await deny(call('superMasterGithubAuth', { query: { profileId: 'foreign' } }));
+    await deny(call('superMasterGithubAuth', { headers: req('GET', 'guest').headers }));
+  });
+  await t.test('asks must use the scoped online workspace and receipts stay source-bound', async () => {
+    process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key;Version=1.0;';
+    const ask = (body) => call('superMasterBoundedAsk', { method: 'POST', body: {
+      targets: ['dsh'], question: 'Check project readiness', async: true, waitMode: 'fast', projectRepo: 'acme/docs', ...body,
+    } });
+    for (const body of [{ projectRepo: '' }, { projectRepo: 'acme/foreign' }, { targets: ['dsh', 'copilot'] },
+      { workspaceId: 'other' }, { requireLocalWorkspace: false }, { requiredMcp: 'github-mcp-server' }]) await deny(ask(body));
+    assert.equal(asksSent.length, 0);
+    const result = await ask({ workspaceId: 'docs' });
+    assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+    assert.ok(result.jsonBody.run?.runId);
+    const runId = result.jsonBody.run.runId;
+    assert.equal(asksSent.length, 1, JSON.stringify(result.jsonBody));
+    assert.equal(asksSent[0].hostId, 'dsh');
+    assert.equal(asksSent[0].payload.workspaceId, 'docs');
+    assert.equal(asksSent[0].payload.projectRepo, 'acme/docs');
+    assert.equal(asksSent[0].payload.allowWrite, false);
+    const receipt = await call('superMasterRunGet', { runId });
+    assert.equal(receipt.status, 200, JSON.stringify(receipt.jsonBody));
+    assert.equal(receipt.jsonBody.receiptScopeVerified, true);
+    await deny(call('superMasterRunGet', { runId, query: { sourceMessageId: 'foreign' } }));
+    await store.saveSuperMasterRun({ ...await store.getSuperMasterRun(runId), runId: 'smr_foreign', superMasterSessionId: 'chief' });
+    await deny(call('superMasterRunGet', { runId: 'smr_foreign' }));
+  });
+  await t.test('reference listing, search and direct reads isolate current and archived phases', async () => {
+    const read = (query, routeId) => call('sessionPeerReferencesRead', { query, routeId });
+    const list = await read({ listPhases: '1' });
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.jsonBody.phases.map((entry) => entry.sessionId), [sessionId, 'own-phase']);
+    const search = await read({ query: 'evidence' });
+    assert.deepEqual(search.jsonBody.matches.map((entry) => entry.refSessionId), [sessionId, 'own-phase']);
+    const text = await read({ refSessionId: 'own-phase', messageId: 'result' });
+    assert.equal(text.jsonBody.content, 'own-phase evidence');
+    for (const refSessionId of ['foreign-phase', 'chief']) {
+      await deny(read({ refSessionId, messageId: 'result' }));
+      await deny(read({ refSessionId, query: 'evidence' }));
+      await deny(read({ listPhases: '1' }, refSessionId));
+    }
+  });
+  await t.test('watches authorize archived orders without accepting a foreign room or order', async () => {
+    const create = (roomId, workOrderId = 'wo_one') => call('watchBatchCollection', { method: 'POST', body: {
+      title: 'Release watch', targetState: 'terminal', items: [{ roomId, workOrderId }],
+    } });
+    await deny(create('foreign-phase'));
+    await deny(create('chief'));
+    await deny(create('own-phase', 'wo_foreign'));
+    const created = await create('own-phase');
+    assert.equal(created.status, 201, JSON.stringify(created.jsonBody));
+    const { batchId } = created.jsonBody.batch;
+    assert.equal((await call('watchBatchItem', { batchId })).status, 200);
+    await deny(call('watchBatchItem', { batchId, routeId: 'chief', method: 'DELETE' }));
+    await store.mutateWorkOrder('own-phase', 'wo_one', () => ({ patch: {
+      supersededBy: { roomId: 'foreign-phase', workOrderId: 'wo_one' },
+    } }));
+    await deny(call('watchBatchItem', { batchId }));
+    await deny(call('watchBatchItem', { batchId, method: 'DELETE' }));
+    await store.mutateWorkOrder('own-phase', 'wo_one', () => ({ patch: { supersededBy: null } }));
+    const closed = await call('watchBatchItem', { batchId, method: 'PATCH', body: { action: 'dispose' } });
+    assert.equal(closed.jsonBody.batch.status, 'completed');
+    const watched = await create('own-phase');
+    const wakes = [];
+    await store.updateSession(sessionId, { superMasterActiveTurns: {}, queueActiveTurns: {} });
+    await store.mutateWorkOrder('own-phase', 'wo_one', () => ({ patch: { status: 'completed' } }));
+    await reconcileWatchBatch(store, watched.jsonBody.batch, {
+      nowMs: Date.now(), nodeMap: new Map([['dsh', await store.getAgentNode('dsh')]]),
+      dispatch: async (targetStore, hostId, envelope, options) => {
+        assert.ok(await options.authorizeDispatch());
+        await targetStore.enqueuePendingTurn(hostId, envelope.turnId, envelope);
+        assert.ok(await options.beforeSend());
+        assert.ok(await options.authorizeTransport());
+        wakes.push(envelope);
+      },
+    });
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0].payload.executionMode, 'no_tools');
+    assert.equal(wakes[0].sessionId, sessionId);
+    const pending = await store.getPendingTurn('dsh', wakes[0].turnId);
+    assert.equal((await filterQueuePendingTurns(store, [pending], { forHostPoll: true })).length, 1);
+    const receipt = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'The archived order finished.', turnId: wakes[0].turnId,
+    }) }, { authenticatedHost: { hostId: 'dsh' }, store });
+    assert.equal(receipt.status, 201);
+    const { batches } = await store.getWatchBatchSet(sessionId);
+    assert.equal(batches.find((batch) => batch.batchId === watched.jsonBody.batch.batchId).status, 'completed');
+    await recordChiefProjectTurn(store, await store.getSession(sessionId), source);
+  });
+  await t.test('Owner deny and confirm rules remain hard gates on Project work orders', async () => {
+    await store.saveSuperMasterPolicy('owner', { actionRules: { stop_task: 'deny', append_task: 'confirm' } });
+    const stop = await call('sessionWorkOrdersStop', { method: 'POST', workOrderId: 'wo_one' });
+    assert.equal(stop.status, 403);
+    assert.equal(stop.jsonBody.code, 'SUPER_MASTER_POLICY_DENIED');
+    const append = await call('sessionWorkOrdersAppend', { method: 'POST', workOrderId: 'wo_one', body: { content: 'Add details' } });
+    assert.equal(append.status, 409);
+    assert.equal(append.jsonBody.code, 'SUPER_MASTER_POLICY_CONFIRM_REQUIRED');
+  });
+  for (const name of ['superMasterPullRequests', 'superMasterGithubAuth', 'superMasterBoundedAsk', 'sessionPeerReferencesRead', 'watchBatchCollection']) {
+    await deny(call(name, { method: name === 'superMasterBoundedAsk' ? 'POST' : 'GET', headers: hostHeaders('copilot') }));
   }
 });
 

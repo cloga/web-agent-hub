@@ -14,13 +14,15 @@ test('Project Lead exposes only ledger-bound orchestration on both adapters', as
     const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture', adapterType, runner: {} });
     bridge._hubApiRequest = async (method, path, body) => {
       calls.push({ method, url: new URL(path, 'https://hub.example'), body });
-      return { ok: true, httpStatus: 200, data: {} };
+      return { ok: true, httpStatus: 200, data: { ok: true, receiptScopeVerified: true } };
     };
     const tools = new Map(bridge.buildProjectCoordinatorToolSpecs({
       sessionId: 's_project', projectId: 'proj_one', sourceMessageId: 'm_owner',
     }).map((tool) => [tool.name, tool]));
     assert.deepEqual([...tools.keys()].sort(), [
-      'append_task', 'dispatch_task', 'get_project_directory', 'get_task_status', 'manage_task_followup', 'stop_task',
+      'append_task', 'ask_agents', 'dispatch_task', 'get_github_auth_status', 'get_project_directory',
+      'get_task_status', 'list_repo_pull_requests', 'manage_task_followup', 'manage_watch_batch',
+      'read_session_reference', 'stop_task',
     ]);
     for (const tool of tools.values()) {
       assert.ok(!Object.hasOwn(tool.parameters.properties, 'roomId'));
@@ -46,6 +48,29 @@ test('Project Lead exposes only ledger-bound orchestration on both adapters', as
       assert.ok(!body?.superMasterSessionId && !url.searchParams.has('superMasterSessionId'));
     }
     assert.ok(calls.slice(1).every(({ url }) => url.pathname.startsWith('/api/sessions/s_project/work-orders')));
+    const checks = [
+      ['list_repo_pull_requests', { repo: 'acme/platform' }, '/api/super-master/pull-requests'],
+      ['get_github_auth_status', { hostId: 'h1' }, '/api/super-master/github-auth'],
+      ['ask_agents', { targets: ['h1'], projectRepo: 'acme/platform', question: 'Check the release' }, '/api/super-master/ask-bounded'],
+      ['ask_agents', { receiptRunId: 'smr_one' }, '/api/super-master/runs/smr_one'],
+      ['read_session_reference', { listPhases: true }, '/api/sessions/s_project/peer-references'],
+      ['manage_watch_batch', { action: 'list' }, '/api/sessions/s_project/watch-batches'],
+      ['manage_watch_batch', { action: 'dispose', batchId: 'wb_one' }, '/api/sessions/s_project/watch-batches/wb_one'],
+    ];
+    for (const [name, args, path] of checks) {
+      assert.equal((await tools.get(name).execute(args)).ok, true, name);
+      const { url, body } = calls.at(-1);
+      assert.equal(url.pathname, path);
+      assert.equal(body?.projectCoordinatorSessionId || url.searchParams.get('projectCoordinatorSessionId'), 's_project');
+      assert.equal(body?.sourceMessageId || url.searchParams.get('sourceMessageId'), 'm_owner');
+      assert.ok(!body?.superMasterSessionId && !url.searchParams.has('superMasterSessionId'));
+    }
+    bridge._hubApiRequest = async () => ({ ok: false, httpStatus: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Forbidden' });
+    for (const [name, args] of checks) {
+      const result = await tools.get(name).execute(args);
+      assert.equal(result.httpStatus, 403, name);
+      assert.equal(result.code, 'PROJECT_COORDINATOR_SCOPE_DENIED', name);
+    }
   }
 });
 

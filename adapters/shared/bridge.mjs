@@ -3017,10 +3017,10 @@ export class WebAgentHubBridge {
       && env[TRUSTED_INTERACTIVE_START] === true;
     const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
-    const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
+    const localEditPolicy = isSuperMasterTurn || isProjectLeadTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
     // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
     const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
-      : baseExecMode !== 'no_tools' && isSuperMasterTurn && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+      : baseExecMode !== 'no_tools' && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
     const watchBatchReport = isSuperMasterTurn && payload.watchBatchReport === true && executionMode === 'no_tools';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
@@ -3260,7 +3260,7 @@ export class WebAgentHubBridge {
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
-      const superMasterSystemPrompt = (isSuperMasterTurn && payload.superMasterSystemPrompt)
+      const superMasterSystemPrompt = ((isSuperMasterTurn || isProjectLeadTurn) && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
       let capabilityPacksTurnPrefix = '';

@@ -94,7 +94,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot',
       projectId: 'proj_platform', sourceMessageId: 'm_owner',
       member: { memberId: 'owner', role: 'owner', workspaceKey: 'family' },
-      capabilityPacks: [pack], superMasterSystemPrompt: 'Not for Project Lead', localEditPolicy: 'orchestrate_only',
+      capabilityPacks: [pack], superMasterSystemPrompt: 'Scoped Owner policy', localEditPolicy: 'orchestrate_only',
       ...(adapterType === 'copilot-cli' ? { nativeContextEligible: true, nativeContextSessionId: 'native-lead' } : {}),
     };
     await start('trusted', '', payload, 'server', 'project-lead');
@@ -104,13 +104,18 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.match(trusted.prompt, /\.hub-capabilities\/toolkit/);
     assert.match(trusted.prompt, /已缓存/);
     assert.equal(trusted.nativeContextSessionId, adapterType === 'copilot-cli' ? 'native-lead' : undefined);
-    assert.equal(trusted.executionMode, 'autopilot');
-    assert.equal(trusted.systemPrompt, undefined);
-    const scopedTools = ['append_task', 'dispatch_task', 'get_project_directory', 'get_task_status', 'manage_task_followup', 'stop_task'];
+    assert.equal(trusted.executionMode, 'readonly');
+    assert.equal(trusted.localEditPolicy, 'orchestrate_only');
+    assert.equal(trusted.systemPrompt, 'Scoped Owner policy');
+    const scopedTools = ['append_task', 'ask_agents', 'dispatch_task', 'get_github_auth_status', 'get_project_directory',
+      'get_task_status', 'list_repo_pull_requests', 'manage_task_followup', 'manage_watch_batch',
+      'read_session_reference', 'stop_task'];
     assert.deepEqual(trusted.hubTools.map((tool) => tool.name).sort(), scopedTools);
     assert.ok(!untrusted.hubTools.some((tool) => scopedTools.includes(tool.name)));
     assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
     assert.equal(untrusted.nativeContextSessionId, undefined);
+    assert.equal(untrusted.systemPrompt, undefined);
+    assert.equal(untrusted.localEditPolicy, undefined);
   });
 
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {

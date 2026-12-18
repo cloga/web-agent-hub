@@ -481,7 +481,8 @@ async function pendingWakeRegistration(store, session, record) {
   const watchWake = turnId.startsWith('t_followup_watch_');
   const routedWake = session.sessionRole === require('../lib/workOrderFollowupBatch').ROUTED_FOLLOWUP_ROLE
     && session.hidden && !session.archivedAt && payload?.scopedFollowupRunner === true;
-  if ((!routedWake && !isInteractiveSuperMasterSession(session)) || session.hostId !== hostId || wake?.hostId !== hostId
+  if ((!routedWake && !isInteractiveSuperMasterSession(session) && !(watchWake && isInteractiveProjectLead(session)))
+    || session.hostId !== hostId || wake?.hostId !== hostId
     || session.superMasterCompletedTurns?.[turnId] || session.superMasterLease?.expiresAt > Date.now()
     || wake.deliveredAt || existing?.deliveredAt
     || (existing && existing.hostId !== hostId)

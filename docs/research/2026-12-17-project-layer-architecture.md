@@ -62,6 +62,18 @@ Use the [native select and option groups](https://developer.mozilla.org/en-US/do
 - **Phase history (2026-12-18):** Both stores persist `resetMeta.previousSessionId` on the system notice so a fresh paginated messages request can render the phase divider and link to that Project's archived chat. Legacy notices without this metadata are unchanged. The storage contract and API-backed browser journey verify the round trip.
 - **Deferred:** Full-transcript replay, model-generated handovers, and dispatch-policy parity. None is needed for Wave 1 or depends on #514.
 
+## Project Lead Wave 2
+
+- **verified_at:** 2026-12-18
+- **recheck_trigger:** Project repository identity, host auth/profile bindings, or coordinator phase and work-order ownership changes.
+- **related_assets:** `api/src/lib/projects.js`, `api/test/projects.test.js`, and `adapters/dsh-plugin/test/{delivery-lifecycle,turn-concurrency}.test.mjs` (shared bridge tested with DSH and Copilot CLI).
+
+Following [OWASP object-level authorization](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/) and [LangGraph's explicit private subgraph state](https://docs.langchain.com/oss/python/langgraph/use-subgraphs), reuse Chief's endpoints without inheriting their global visibility:
+
+- PR snapshots require a configured GitHub repo. Read-only asks require an exact Project repo, an online matching checkout for every target, and a receipt bound to the calling phase. Unscoped remote MCP is not available on Project asks. GitHub Auth diagnostics include only profiles linked to matching GitHub workspaces, without OAuth setup IDs.
+- Reference listing, search and reads accept only the current phase and this Project's own archived phases. WatchBatch validates each order and continuation hop against those ledgers, including before a durable no-tools wake. An explicit foreign target returns `403 PROJECT_COORDINATOR_SCOPE_DENIED`, not a partial dispatch.
+- The Owner's `localEditPolicy` is enforced by both runtimes. Work-order actions continue to use the Owner's policy gates; delegation, verification and custom guards are also in the scoped system prompt. Project instructions and scoped Hub Memory remain separate. No Chief global tools, credential mutations, new runtime or storage migration.
+
 ## Project sidebar navigation
 
 - **verified_at:** 2026-12-18

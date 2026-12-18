@@ -354,6 +354,7 @@ export const superMasterMethods = {
     before = '',
     sourceMessageId = '',
     superMasterSessionId = '',
+    projectCoordinatorSessionId = '',
     listPhases,
     query,
     role,
@@ -364,6 +365,7 @@ export const superMasterMethods = {
     const params = new URLSearchParams();
     if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
     if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
+    if (projectCoordinatorSessionId) params.set('projectCoordinatorSessionId', projectCoordinatorSessionId);
     if (refSessionId) params.set('refSessionId', String(refSessionId).trim());
     if (messageId) params.set('messageId', String(messageId).trim());
     if (offset !== undefined && offset !== null && offset !== '') params.set('offset', String(offset));
@@ -402,6 +404,7 @@ export const superMasterMethods = {
 
   async askAgents({
     superMasterSessionId,
+    projectCoordinatorSessionId,
     sourceMessageId = '',
     question = '',
     targets = [],
@@ -416,9 +419,11 @@ export const superMasterMethods = {
     waitMode = 'fast',
     receiptRunId = '',
   } = {}) {
-    const sessionId = String(superMasterSessionId || '').trim();
+    const sessionId = String(projectCoordinatorSessionId || superMasterSessionId || '').trim();
+    const caller = projectCoordinatorSessionId
+      ? { projectCoordinatorSessionId: sessionId, sourceMessageId } : { superMasterSessionId: sessionId };
     if (receiptRunId) {
-      const query = new URLSearchParams({ superMasterSessionId: sessionId });
+      const query = new URLSearchParams(caller);
       const res = await this._hubApiRequest('GET',
         `/api/super-master/runs/${encodeURIComponent(receiptRunId)}?${query}`, null, { timeoutMs: 5000 });
       if (res.ok && res.data?.receiptScopeVerified !== true) {
@@ -432,7 +437,7 @@ export const superMasterMethods = {
       : 75000;
     const deadline = Date.now() + Math.min(overallTimeoutMs, waitMode === 'background' ? 5000 : 25000);
     const body = {
-      superMasterSessionId: sessionId,
+      ...caller,
       sourceMessageId: String(sourceMessageId || '').trim(),
       question: String(question || '').trim(),
       targets: Array.isArray(targets) ? targets : [],
@@ -497,7 +502,7 @@ export const superMasterMethods = {
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
       if (Date.now() >= deadline) continue;
-      const scopeQuery = scoped ? `?${new URLSearchParams({ superMasterSessionId: sessionId })}` : '';
+      const scopeQuery = scoped || projectCoordinatorSessionId ? `?${new URLSearchParams(caller)}` : '';
       const poll = await this._hubApiRequest(
         'GET', `/api/super-master/runs/${encodeURIComponent(runId)}${scopeQuery}`, null,
         { timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())) },
@@ -580,6 +585,11 @@ export const superMasterMethods = {
 
   buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool } = {}) {
     const descriptions = {
+      list_repo_pull_requests: 'Read an exact-head GitHub PR snapshot for a repository in this Project without dispatching an agent.',
+      ask_agents: 'Ask online matching hosts for bounded local read-only checks in an explicit Project repository, or read a receipt from this coordinator phase.',
+      get_github_auth_status: 'Owner only: Read sanitized auth status for GitHub profiles bound to this Project’s matching host workspaces.',
+      read_session_reference: 'List, search or read only this Project Lead’s current and archived phases.',
+      manage_watch_batch: 'Create or manage a durable WatchBatch of work orders from this Project Lead’s current and archived phases.',
       dispatch_task: 'Dispatch to one matching Project host, pinned or selected from candidates. projectRepo defaults to the primary repo; use GitHub owner/repo or the canonical Azure DevOps repo.',
       get_task_status: 'Read one work order or list orders in the current Project Lead ledger.',
       append_task: 'Append requirements to a work order in this Project Lead ledger without increasing permissions.',
@@ -590,11 +600,17 @@ export const superMasterMethods = {
       .filter(({ name }) => Object.hasOwn(descriptions, name))
       .map((spec) => {
         const { roomId, explicitApproval, ...properties } = spec.parameters.properties;
+        if (spec.name === 'ask_agents') delete properties.requiredMcp;
         if (spec.name === 'dispatch_task') {
           properties.candidateHostIds = { ...properties.candidateHostIds,
             description: '1–8 eligible hosts; the Hub selects one. Do not combine with targetHostId or host-specific overrides.' };
           properties.projectRepo = { type: 'string', description: 'Authorized repository; defaults to the Project primary repo.' };
           properties.wakeOnTerminal = { type: 'boolean', description: 'Register a durable notification in the Project Lead ledger when the order reaches a terminal or approval state.' };
+        } else if (['list_repo_pull_requests', 'ask_agents', 'get_github_auth_status', 'read_session_reference'].includes(spec.name)) {
+          if (properties.repo) properties.repo = { type: 'string', description: 'Exact GitHub owner/repo from the Project directory.' };
+          if (properties.projectRepo) properties.projectRepo = { type: 'string', description: 'Required for a new ask: exact repository from the Project directory.' };
+          if (properties.hostId) properties.hostId = { type: 'string', description: 'Exact matching hostId from the Project directory.' };
+          if (properties.listPhases) properties.listPhases = { type: 'boolean', description: 'List current and archived phases of this Project Lead.' };
         }
         return { ...spec, description: descriptions[spec.name], parameters: { ...spec.parameters, properties },
           execute: (args = {}) => args.roomId != null || args.explicitApproval
@@ -656,7 +672,7 @@ export const superMasterMethods = {
         },
         execute: async ({ repo, state = 'open', limit = 20, includeChecks = true } = {}) => {
           notify('正在读取 GitHub PR 快照…');
-          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo: repo ?? '' });
+          const query = new URLSearchParams({ ...caller, sourceMessageId: srcMsgId, repo: repo ?? '' });
           if (state != null) query.set('state', state);
           if (limit != null) query.set('limit', String(limit));
           if (includeChecks != null) query.set('includeChecks', String(includeChecks));
@@ -666,6 +682,7 @@ export const superMasterMethods = {
             ...(!res.ok || res.data?.ok !== true ? {
               status: res.data?.status || 'unavailable',
               error: res.error || 'Hub did not return a GitHub PR snapshot.',
+              ...(res.code ? { code: res.code } : {}),
             } : {}),
           };
         },
@@ -684,7 +701,7 @@ export const superMasterMethods = {
         },
         execute: async ({ hostId, profileId, includeEvents = true } = {}) => {
           notify('正在读取 GitHub Auth 诊断…');
-          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId });
+          const query = new URLSearchParams({ ...caller, sourceMessageId: srcMsgId });
           if (includeEvents != null) query.set('includeEvents', String(includeEvents));
           if (hostId != null) query.set('hostId', hostId);
           if (profileId != null) query.set('profileId', profileId);
@@ -692,7 +709,7 @@ export const superMasterMethods = {
           const ok = res.ok && res.data?.ok === true;
           return {
             ...res.data, ok, httpStatus: res.httpStatus,
-            ...(!ok ? { error: res.error || 'Hub did not return GitHub Auth diagnostics.' } : {}),
+            ...(!ok ? { error: res.error || 'Hub did not return GitHub Auth diagnostics.', ...(res.code ? { code: res.code } : {}) } : {}),
           };
         },
       },
@@ -724,11 +741,11 @@ export const superMasterMethods = {
           const list = Array.isArray(args.targets) ? args.targets : [];
           if (args.receiptRunId) {
             if (list.length || args.question) return { ok: false, code: 'ASK_RECEIPT_ONLY', error: '回查时不能发起新询问。' };
-            return this.askAgents({ superMasterSessionId: smSid, receiptRunId: args.receiptRunId });
+            return this.askAgents({ ...caller, ...(projectCoordinator ? { sourceMessageId: srcMsgId } : {}), receiptRunId: args.receiptRunId });
           }
           notify(`正在并行只读询问 ${list.length} 个 Agent（${list.join(', ')}）…`);
           const res = await this.askAgents({
-            superMasterSessionId: smSid,
+            ...caller,
             sourceMessageId: srcMsgId,
             targets: list,
             question: args.question || '',
@@ -1140,7 +1157,7 @@ export const superMasterMethods = {
             limit: args.limit !== undefined ? args.limit : '',
             before: args.before || '',
             sourceMessageId: srcMsgId,
-            superMasterSessionId: smSid,
+            ...caller,
             listPhases: args.listPhases,
             query: args.query,
             role: args.role,
@@ -1179,13 +1196,15 @@ export const superMasterMethods = {
           }
           const base = `/api/sessions/${encodeURIComponent(smSid)}/watch-batches`;
           const path = individual ? `${base}/${encodeURIComponent(batchId)}` : base;
-          const query = new URLSearchParams({ sourceMessageId: srcMsgId || '' });
+          const projectScope = projectCoordinator ? caller : {};
+          const query = new URLSearchParams({ ...projectScope, sourceMessageId: srcMsgId });
           const res = action === 'create'
-            ? await this._hubApiRequest('POST', path, { title, targetState, quietMode, items, sourceMessageId: srcMsgId })
+            ? await this._hubApiRequest('POST', path, { ...projectScope, title, targetState, quietMode, items, sourceMessageId: srcMsgId })
             : action === 'dispose'
-              ? await this._hubApiRequest('PATCH', path, { action, sourceMessageId: srcMsgId })
+              ? await this._hubApiRequest('PATCH', path, { ...projectScope, action, sourceMessageId: srcMsgId })
               : await this._hubApiRequest(action === 'cancel' ? 'DELETE' : 'GET', `${path}?${query}`);
-          return { ok: res.ok, httpStatus: res.httpStatus, ...res.data, ...(res.error ? { error: res.error } : {}) };
+          return { ok: res.ok, httpStatus: res.httpStatus, ...res.data,
+            ...(res.error ? { error: res.error } : {}), ...(res.code ? { code: res.code } : {}) };
         },
       },
       {
@@ -1337,6 +1356,7 @@ export const superMasterMethods = {
       ? payload.projectRepo.trim()
       : (payload.projectRepo && typeof payload.projectRepo.repo === 'string' ? payload.projectRepo.repo.trim() : '');
     const requiredMcp = typeof payload.requiredMcp === 'string' ? payload.requiredMcp.trim().toLowerCase() : '';
+    const projectScoped = payload.projectScopedAsk === true;
     const attempt = payload.attempt;
     const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
     if (attempt && (this.runner?.askAttemptEvidence !== true || env.hostId !== this.hostId
@@ -1433,12 +1453,13 @@ export const superMasterMethods = {
             if (requestedWorkspacePath && !samePath(ws.path, requestedWorkspacePath)) {
               throw new Error('请求的工作区路径与本机已注册工作区不一致，已拦截静默回退。');
             }
-            if (attempt && (workspaces.length !== 1 || String(ws.git?.repo || '').toLowerCase() !== attempt.repo)) {
+            if ((attempt || projectScoped) && (workspaces.length !== 1
+              || String(ws.git?.repo || '').toLowerCase() !== requestedProjectRepo.toLowerCase())) {
               throw new Error('Registered source scope could not be verified.');
             }
             candidatePath = ws.path;
             resolvedWorkspaceId = String(ws.workspaceId || '').trim();
-          } else if (requestedWorkspacePath && !attempt) {
+          } else if (requestedWorkspacePath && !attempt && !projectScoped) {
             candidatePath = requestedWorkspacePath;
             resolvedWorkspaceId = requestedWorkspaceId;
           } else {

@@ -2854,7 +2854,7 @@ async function submitDirectTurn({
   }) : {};
   const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,
     localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource } = turnPolicy;
-  const superMasterRestrictedEdit = isSuperMasterTurn
+  const superMasterRestrictedEdit = usesRunnerLedger
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
   const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
@@ -2893,6 +2893,7 @@ async function submitDirectTurn({
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
       ...(capabilityPacks.length ? { capabilityPacks } : {}),
+      ...(isProjectLeadTurn ? { superMasterSystemPrompt, localEditPolicy: superMasterLocalEditPolicy } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,
         ...(handoverPhase ? { handoverPhase } : {}),
