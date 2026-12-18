@@ -5,6 +5,7 @@ const MODERN_SSH = 'ssh.dev.azure.com';
 const LEGACY_SSH = 'vs-ssh.visualstudio.com';
 const ORG = '[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?';
 const LEGACY_HOST = new RegExp(`^(${ORG})\\.visualstudio\\.com$`, 'i');
+const ADO_PR_URL = /^(https:\/\/(?:dev\.azure\.com\/[^/]+\/|[a-z\d-]+\.visualstudio\.com\/(?:DefaultCollection\/)?)[^/]+\/_git\/[^/]+)\/pullrequest\/([1-9]\d*)$/i;
 const SAFE_ORG = new RegExp(`^${ORG}$`, 'i');
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
 const MAX_ADO_INPUT = 1024;
@@ -73,4 +74,15 @@ function parseAdoGitRepo(value) {
   return { repo: `${ADO_HOST}/${org}/${project}/${name}`.toLowerCase(), url, host, owner: org, name };
 }
 
-module.exports = { ADO_HOST, isAdoGitHost, parseAdoGitRepo };
+function parseAdoPrUrl(url) {
+  if (typeof url !== 'string' || /[\x00-\x20\x7f]/.test(url)) return null;
+  const match = ADO_PR_URL.exec(url);
+  if (!match) return null;
+  const repository = parseAdoGitRepo(match[1]);
+  const prNumber = Number(match[2]);
+  // PR URLs use the actual repository name, not a clone URL with a .git suffix.
+  if (!repository || !Number.isSafeInteger(prNumber) || match[1].toLowerCase() !== repository.url.toLowerCase()) return null;
+  return { provider: 'ado', repo: repository.repo, prNumber, prUrl: `${repository.url}/pullrequest/${prNumber}` };
+}
+
+module.exports = { ADO_HOST, isAdoGitHost, parseAdoGitRepo, parseAdoPrUrl };

@@ -48,6 +48,11 @@ For a Super Master implementation bound to an ADO repository, submit a structure
 including legacy `DefaultCollection` URLs),
 PR number, 40-character source SHA, risk tier and check evidence. The Hub rejects
 cross-repository or conflicting receipts; prose is not proof.
+Both adapters expose `submit_pr_ready` on an eligible turn with a canonical ADO
+binding. Pass the PR number, source SHA, risk tier and successful check names;
+the browser URL is synthesized from the binding unless a same-repo URL is
+provided. The tool stages evidence only. For ADO it also accepts the existing
+`live_e2e` declaration with a non-exempt track.
 
 The Hub routes an isolated read-only Critic to an updated DSH or Copilot host
 advertising a connected, authenticated `ado` or `azure-devops` MCP. That MCP must
@@ -70,6 +75,24 @@ boundary still requires approval. Approval closes the Decision Inbox item and
 routes verified follow-ups; it does not satisfy a merge-dependent follow-up or complete the PR.
 An authorized human completes it in ADO after confirming the approved head and
 current branch policies; the Hub neither bypasses policy nor reports a merge receipt.
+
+### Phase 1 host lifecycle primitives
+
+The shared adapter can create or reuse an active same-branch PR, edit title or
+description, and read PR state, blocking policy evaluations, current-commit builds
+and review threads. For agent or human review comments, it posts the full fix
+commit SHA before marking the thread `fixed`. A failed resolution can leave the
+reply posted: inspect the thread before retrying. Reopened and pending threads
+count as unresolved; deleted/system-only threads do not. New read-only review
+receipts may opt in with `threadsReviewed: true` and `unresolvedThreadCount: 0`;
+older receipts that omit both fields remain valid.
+
+These primitives use the existing Azure CLI session in the selected `AZURE_CONFIG_DIR`.
+The short-lived bearer is sent only to Azure DevOps, never to the Hub. Heartbeats
+advertise a numeric implementation version, not authentication or write permission.
+The Auto-Complete primitive rechecks the reviewed SHA and sets `bypassPolicy: false`,
+but Azure DevOps does not document an atomic or persistent SHA pin for Auto-Complete.
+The Hub does not call it in Phase 1. See the [verified contracts](research/2026-12-18-ado-pr-lifecycle-contracts.md).
 
 ## Remote operations
 

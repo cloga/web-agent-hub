@@ -98,5 +98,37 @@ test('submit_pr_ready keeps its required fields and rejects duplicate check name
   assert.equal(Object.hasOwn(tool.parameters.properties.passedChecks, 'uniqueItems'), false);
   const candidate = { prNumber: 1, headSha: 'a'.repeat(40), riskTier: 'L2' };
   assert.equal(tool.execute({ ...candidate, passedChecks: ['CI', ' ci '] }).code, 'INVALID_PR_READY');
+  assert.equal(tool.execute({ ...candidate, passedChecks: ['CI'], prUrl: 'https://github.com/cloga/web-agent-hub/pull/1' }).code, 'INVALID_PR_READY');
   assert.equal(tool.execute({ ...candidate, passedChecks: ['CI'] }).ok, true);
+});
+
+test('ADO submit_pr_ready emits a turn-bound receipt that the API accepts', async () => {
+  const { normalizeDeliveryBinding } = await import('../../shared/deliveryLifecycle.mjs');
+  const { default: { extractWorkOrderDeliveryEvidence } } = await import('../../../api/src/lib/workOrderDeliveryEvidence.js');
+  const project = 'abc%20'.repeat(11) + 'project';
+  const repo = `dev.azure.com/fabrikam/${project}/${'test%20'.repeat(12)}repo`;
+  const prUrl = `https://fabrikam.visualstudio.com/DefaultCollection/${project}/_git/${'test%20'.repeat(12)}repo/pullrequest/1`;
+  const headSha = 'a'.repeat(40);
+  const binding = normalizeDeliveryBinding({ repo, workOrderId: 'wo', roomId: 'r', sessionId: 's', turnId: 't', prNumber: 1, headSha });
+  const tool = createPrReadyTool(binding);
+  const args = { prNumber: 1, headSha, riskTier: 'L2', passedChecks: ['CI'], live_e2e: { track: 'canary_observation' } };
+  for (const badUrl of [
+    prUrl.replace('/pullrequest/', '.git/pullrequest/'), prUrl.replace('/1', '/2'),
+    prUrl.replace('repo/pullrequest', 'other/pullrequest'), `${prUrl}?foo=bar`,
+    'https://github.com/cloga/web-agent-hub/pull/1',
+  ]) {
+    assert.equal(tool.execute({ ...args, prUrl: badUrl }).code, 'INVALID_PR_READY', badUrl);
+  }
+  assert.equal(tool.execute({ ...args, prUrl }).ok, true);
+  const deliveryEvidence = tool.finish();
+  const receipt = { role: 'assistant', status: 'completed', turnId: 't', content: 'Staged.', deliveryBinding: binding, deliveryEvidence };
+  const order = { workOrderId: 'wo', roomId: 'r', configSnapshot: { projectRepo: { repo } } };
+  const accepted = extractWorkOrderDeliveryEvidence(receipt, order, { sessionId: 's', turnId: 't' });
+  assert.equal(accepted.provider, 'ado');
+  assert.equal(accepted.repo, repo);
+  assert.equal(accepted.prUrl, prUrl);
+  assert.equal(accepted.headSha, headSha);
+  assert.deepEqual(accepted.live_e2e, args.live_e2e);
+  const autoUrl = createPrReadyTool(binding).execute(args);
+  assert.match(autoUrl.prUrl, /^https:\/\/dev\.azure\.com\/fabrikam\/.+\/pullrequest\/1$/);
 });
