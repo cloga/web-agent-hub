@@ -10582,8 +10582,9 @@
   function findCachedWorkOrderById(workOrderId) {
     const id = String(workOrderId || '').trim();
     if (!id) return null;
+    const projectChats = new Set(state.sessions?.filter(isProjectLead).map((session) => session.sessionId));
     const pools = [
-      ...state.roomWorkOrders.values(),
+      ...[...state.roomWorkOrders].filter(([sessionId]) => !projectChats.has(sessionId)).map(([, orders]) => orders),
       smPanelState.activeWorkOrders,
       smPanelState.delegatedWorkOrders,
       smPanelState.pendingVerifications,
