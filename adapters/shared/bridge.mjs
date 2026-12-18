@@ -3325,12 +3325,8 @@ export class WebAgentHubBridge {
         ]
         : (isProjectLeadTurn && member.role === 'owner' && projectId && sourceMessageId
           ? this.buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool: emitTool })
-          : (payload.isRoom && payload.isRoomLead)
-          ? this.buildMasterToolSpecs({
-            sessionId,
-            sourceMessageId: String(sourceMessageId || '').trim(),
-            onTool: emitTool,
-          })
+          : payload.isRoom && payload.isRoomLead
+          ? this.buildMasterToolSpecs({ sessionId, sourceMessageId: String(sourceMessageId || '').trim(), onTool: emitTool })
           : (prReadyTool ? [prReadyTool] : []));
       if (payload.hubMemoryRecall === true && executionMode !== 'no_tools') {
         hubTools.push(buildReadMemoryTool(this, sessionId, turnId));
