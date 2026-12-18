@@ -882,6 +882,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.dispatchKey ? { dispatchKey: record.dispatchKey } : {}),
     ...(record.continuationOf ? { continuationOf: record.continuationOf } : {}),
     ...(record.continuationReservation ? { continuationReservation: record.continuationReservation } : {}),
+    ...(record.continuationDispatchPending === true ? { continuationDispatchPending: true } : {}),
     ...(record.pivotRoot ? { pivotRoot: record.pivotRoot } : {}),
     ...(record.timeoutMs !== undefined ? { timeoutMs: record.timeoutMs } : {}),
     ...(record.timeoutContinuation ? { timeoutContinuation: record.timeoutContinuation } : {}),

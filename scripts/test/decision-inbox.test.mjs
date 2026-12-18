@@ -49,6 +49,42 @@ test('a project inbox retains individual actions but cannot invoke owner-wide bu
   assert.deepEqual(requests, ['/api/super-master/work-orders/decision/decision']);
 });
 
+test('decision conflicts refresh the card without replaying the rejected request', async () => {
+  for (const [code, remains] of [['STALE_HUMAN_DECISION', true], ['STALE_HUMAN_DECISION', false], ['DECISION_NOT_REQUIRED', false]]) {
+    const order = { roomId: 'sm', workOrderId: 'original', status: 'blocked', bucket: 'needs_decision',
+      updatedAt: '2026-12-17T00:00:00Z' };
+    const latest = { ...order, updatedAt: '2026-12-17T00:01:00Z', humanDecisionVersion: 1,
+      bucket: remains ? 'needs_decision' : 'completed_digest' };
+    const requests = [];
+    let refreshes = 0;
+    const { inbox, list } = makeInbox({
+      api: async (_path, options) => {
+        requests.push(JSON.parse(options.body));
+        if (requests.length === 1) throw Object.assign(new Error('Outdated decision'), { status: 409, data: { code } });
+        return { workOrder: latest };
+      },
+      refresh: async () => {
+        refreshes++;
+        assert.equal(inbox.requests.size, 0);
+        inbox.render([latest]);
+      },
+      onUpdate: () => {},
+    });
+    inbox.render([order]);
+    await inbox.decide(order, 'resolve');
+    assert.equal(refreshes, 1, code);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].expectedUpdatedAt, order.updatedAt);
+    assert.equal(list.children.some((card) => card.dataset.ledgerWoId === order.workOrderId), remains);
+    if (remains) {
+      assert.match(list.textContent, /工单状态有变化.*重新确认/);
+      await inbox.decide(inbox.orders[0], 'resolve');
+      assert.equal(requests[1].expectedUpdatedAt, latest.updatedAt);
+      assert.equal(requests[1].expectedDecisionVersion, latest.humanDecisionVersion);
+    }
+  }
+});
+
 test('rework feedback sits by the actions and only a continuation error offers a draft handoff', async () => {
   const prompts = [];
   let continuation;

@@ -202,8 +202,8 @@ function buildInboxEntry(order) {
   const createdMs = Date.parse(order.createdAt);
   const repo = repository(order);
   const dispatchKey = typeof order.dispatchKey === 'string' ? order.dispatchKey.trim() : '';
-  const eligibleSuccessor = ['running', 'completed', 'done', 'verified'].includes(order.status)
-    || order.verificationStatus === 'verified';
+  const eligibleSuccessor = !order.continuationDispatchPending && !isStopped(order)
+    && (['running', 'completed', 'done', 'verified'].includes(order.status) || order.verificationStatus === 'verified');
   return {
     order,
     createdMs,
@@ -234,12 +234,17 @@ function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
     - (Number.isFinite(a.createdMs) ? a.createdMs : -Infinity)
   ));
   const byLineage = new Map();
+  const byRef = new Map();
   const byRepoDispatchKey = new Map();
   const byRepoNormTitle = new Map();
   const byRepoEligibleTitle = new Map();
   const mergedByPr = new Map();
 
   for (const entry of byCreatedDesc) {
+    const order = entry.order;
+    if (entry.eligibleSuccessor || (order.status === 'retrying' && !order.continuationDispatchPending && hasLiveWork(order))) {
+      byRef.set(`${order.roomId}/${order.workOrderId}`, order);
+    }
     if (hasConfirmedMerge(entry.order)) {
       const key = pullRequestKey(entry.order);
       if (key && !mergedByPr.has(key)) mergedByPr.set(key, entry.order);
@@ -272,19 +277,20 @@ function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
     }
   }
 
-  const firstNewer = (list, rawEntry) => {
+  const firstNewer = (list, rawEntry, excluded = null) => {
     if (!list) return null;
     for (const candidate of list) {
       if (candidate.createdMs <= rawEntry.createdMs) break;
-      if (!isSameWorkOrder(candidate.order, rawEntry.order)) return candidate;
+      if (!isSameWorkOrder(candidate.order, rawEntry.order) && !isSameWorkOrder(candidate.order, excluded)) return candidate;
     }
     return null;
   };
 
-  const findSuccessor = (rawEntry) => {
+  const findSuccessor = (rawEntry, reservedReplacement) => {
     if (!Number.isFinite(rawEntry.createdMs)) return null;
     const raw = rawEntry.order;
-    let best = firstNewer(byLineage.get(`${raw.roomId}/${raw.workOrderId}`), rawEntry);
+    // A reserved replacement must meet the stronger eligibility check above the historical lineage fallback.
+    let best = firstNewer(byLineage.get(`${raw.roomId}/${raw.workOrderId}`), rawEntry, reservedReplacement);
     if (rawEntry.repo) {
       if (rawEntry.dispatchKey) {
         const hit = firstNewer(byRepoDispatchKey.get(`${rawEntry.repo}\0${rawEntry.dispatchKey}`), rawEntry);
@@ -317,16 +323,21 @@ function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible,
       decisionBrief, inboxLabel, ...raw } = order;
     const result = { ...raw, ...(!bucket && !autoArchivedReason && supersededByWorkOrderId ? { supersededByWorkOrderId } : {}) };
-    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
-    // Similarity and same-PR hints are not approval or a supersession write.
-    if (stopped && isFailedHistory(raw) && !hasPendingHumanApproval(raw)
+    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw)
+      && (isStopped(raw) || TERMINAL_STATUSES.has(raw.status));
+    // Supersession hints never replace approval or write back to the source.
+    if (stopped && !hasPendingHumanApproval(raw)
       && !hasBlockedHumanDecision(raw.blockedAsWork)) {
-      const merged = !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
-      const successor = merged || findSuccessor(entry);
+      const replacement = raw.continuationReservation?.replacement;
+      const reserved = replacement && byRef.get(`${replacement.roomId}/${replacement.workOrderId}`);
+      const failed = TERMINAL_STATUSES.has(raw.status) && isFailedHistory(raw);
+      const merged = failed && !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
+      const successor = reserved && !isSameWorkOrder(reserved, raw)
+        ? reserved : merged || (failed && findSuccessor(entry, replacement));
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
-      } else if (Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
+      } else if (failed && Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
     }
     result.bucket = classifyWorkOrder(result, now);
     result.decisionAbandonEligible = isDecisionAbandonEligible(result);

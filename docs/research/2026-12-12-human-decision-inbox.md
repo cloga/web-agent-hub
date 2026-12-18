@@ -46,3 +46,8 @@ Request-level reservations also retain empty selections and already-resolved no-
 - Use the source Super Master only while it is writable; otherwise prefer the selected writable Super Master, then the current phase. Never write into a historical or read-only composer.
 - The authentication recheck sends a standalone turn through the server queue, which drains immediately if idle and otherwise preserves order. It does not consume any composer draft. A failed submission stays visible and retryable on the card. Chat retry closes the inbox before switching, then appends to and focuses the restored draft.
 - Regression: `node --test --test-name-pattern "Decision Inbox recheck" scripts/test/decision-inbox-cleanup-ui.test.mjs`.
+
+## 2026-12-18 — Superseded triage and stale decisions (issue #555)
+
+- Once an explicit continuation starts, archive the inactive incomplete-triage source unless a human approval or decision is pending. For historical reservations, infer supersession only from a visible, started or completed replacement, not from a reservation alone.
+- A stale or no-longer-required decision refreshes the inbox without retrying the mutation. If the card remains, review the refreshed snapshot before acting again. Approval and rework still require the current decision snapshot.
