@@ -41,6 +41,25 @@ test('shared memory tool is readonly and binds its request to the executing turn
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });
 
+test('Project Lead local tool policy fails closed without an explicit trusted grant', async () => {
+  const { resolveTurnLocalEditPolicy } = await import('../../shared/policy.mjs');
+  const lead = { sessionRole: 'project_coordinator' };
+  for (const [payload, trusted] of [[lead, true], [{ ...lead, localEditPolicy: 'allow_edit' }, true],
+    [{ ...lead, localEditPolicy: 'allow_local_edit' }, false]]) {
+    const policy = resolveTurnLocalEditPolicy(payload, trusted);
+    for (const tool of ['edit', 'create', 'powershell', 'bash']) assert.equal(isToolAllowedUnderLocalEditPolicy(tool, policy), false);
+    for (const tool of ['get_project_directory', 'dispatch_task', 'ask_agents', 'list_repo_pull_requests', 'get_github_auth_status']) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(tool, policy), true, tool);
+      assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: tool }, policy), true, tool);
+      assert.equal(isToolAllowedUnderLocalEditPolicy(tool, policy, { serverName: 'external' }), false, tool);
+    }
+  }
+  const optedIn = resolveTurnLocalEditPolicy({ ...lead, localEditPolicy: 'allow_local_edit' }, true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('edit', optedIn), true);
+  const chief = resolveTurnLocalEditPolicy({ isSuperMaster: true, localEditPolicy: 'orchestrate_only', allowLocalEditOnce: true }, true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('powershell', chief), false);
+});
+
 test('Copilot and DSH expose memory recall on indexed Chief and Project Lead turns, never on fallback', async (t) => {
   const workspace = temporary(t);
   for (const adapterType of ['copilot-cli', 'dsh']) {

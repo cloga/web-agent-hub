@@ -11,7 +11,7 @@ const { normalizeGithubRepo } = require('./githubRepoAddress');
 
 const PROJECT_ID = /^proj_[a-z0-9-]{1,64}$/;
 const RESOURCE_ID = /^[a-zA-Z0-9._-]{1,64}$/;
-const EDITABLE = new Set(['name', 'slug', 'description', 'primaryRepo', 'additionalRepos', 'defaultHostId', 'instructions', 'archived']);
+const EDITABLE = new Set(['name', 'slug', 'description', 'primaryRepo', 'additionalRepos', 'defaultHostId', 'instructions', 'archived', 'leadLocalEditPolicy']);
 const CONTEXT_BUDGET = 4500;
 const RECENT_MS = 7 * 86400000;
 const ACTIVE = new Set(['running', 'retrying', 'queued', 'dispatching', 'reworking']);
@@ -65,8 +65,15 @@ function projectText(value, field, limit) {
   return value.trim();
 }
 
+function getProjectLeadLocalEditPolicy(project) {
+  return project?.leadLocalEditPolicy === 'allow_local_edit' ? 'allow_local_edit' : 'orchestrate_only';
+}
+
 function applyProjectInput(input, { ownerMemberId, projectId, existing, nowMs }) {
   validateFields(input, EDITABLE);
+  if (Object.hasOwn(input, 'leadLocalEditPolicy') && !['orchestrate_only', 'allow_local_edit'].includes(input.leadLocalEditPolicy)) {
+    invalid('leadLocalEditPolicy must be orchestrate_only or allow_local_edit.');
+  }
   const data = {
     description: '', additionalRepos: [], defaultHostId: '', instructions: '', archived: false,
     ...existing, ...input,
@@ -87,6 +94,7 @@ function applyProjectInput(input, { ownerMemberId, projectId, existing, nowMs })
     description: projectText(data.description, 'description', 400),
     primaryRepo, additionalRepos, defaultHostId: optionalResourceId(data.defaultHostId, 'defaultHostId'),
     instructions: projectText(data.instructions, 'instructions', 4000),
+    leadLocalEditPolicy: getProjectLeadLocalEditPolicy(data),
     coordinatorSessionId: existing?.coordinatorSessionId || '',
     ...(existing?.coordinatorPending ? { coordinatorPending: true } : {}),
     archived: data.archived, createdAt: existing?.createdAt || now, updatedAt: now,
@@ -127,9 +135,9 @@ function buildProjectContextBlock(project) {
   return context + suffix;
 }
 
-function buildProjectOrchestrationPrompt(policy) {
+function buildProjectOrchestrationPrompt(policy, localEditPolicy) {
   const { normalizeSuperMasterPolicy, SUPER_MASTER_POLICY_ACTIONS } = require('./superMaster');
-  const { localEditPolicy, delegationMode, verificationMode, actionRules, customGuards, parallelVerification } =
+  const { delegationMode, verificationMode, actionRules, customGuards, parallelVerification } =
     normalizeSuperMasterPolicy(policy);
   const decisions = SUPER_MASTER_POLICY_ACTIONS.flatMap(({ key }) => {
     if (actionRules[key] === 'deny') return [`- ${key}: deny. Do not execute or delegate this action.`];
@@ -141,8 +149,9 @@ function buildProjectOrchestrationPrompt(policy) {
     'Use get_project_directory to discover this Project’s repositories and matching workspaces. Do not operate outside those repositories or this Project’s own coordinator phases and work-order ledger.',
     'Use list_repo_pull_requests for GitHub PR and exact-head CI evidence, get_github_auth_status for scoped status only, and ask_agents for bounded read-only checks with an explicit projectRepo. Use read_session_reference for your own phases and manage_watch_batch for durable fan-in, not continuous polling.',
     'Route by toolchain readiness, push health and same-repo delivery evidence. Use dispatch_task with acceptance criteria and an isolated matching worktree, then get_task_status or manage_task_followup. Do not duplicate Hub pre-merge review or merge on its behalf.',
-    `- localEditPolicy=${localEditPolicy}: ${localEditPolicy === 'allow_edit' ? 'Local edits, when needed, are limited to this Project.'
-      : 'Local writes are blocked; use dispatch_task or append_task for authorized execution.'}`,
+    `- localEditPolicy=${localEditPolicy}: ${localEditPolicy === 'allow_local_edit'
+      ? 'Local edits and commands, when permitted by the execution mode and Owner guards, are limited to this Project. Local execution does not authorize bypassing Hub approval or push gates.'
+      : 'Local writes and commands are blocked; use dispatch_task or append_task for authorized execution in isolated worktrees.'}`,
     `- delegationMode=${delegationMode}: ${delegationMode === 'strict'
       ? 'Delegate implementation and multi-step execution; supply concrete acceptance criteria and never use a blocked push route.'
       : 'Prefer delegation to a matching healthy host.'}`,
@@ -190,6 +199,11 @@ function isInteractiveProjectLead(session) {
     && !session.hidden && !session.archivedAt && !session.rolloverTargetId && !session.workOrderId && !session.targetWorkOrderId;
 }
 
+function canRequestProjectLeadLocalEdit(session, member) {
+  return isInteractiveProjectLead(session) && session.scopeKind !== 'fleet_ops'
+    && member?.role === ROLES.OWNER && session.memberId === member.memberId;
+}
+
 async function activeProjectForLead(store, session) {
   if (!isInteractiveProjectLead(session)) return null;
   const project = await store.getProject(session.memberId, session.projectId);
@@ -222,6 +236,7 @@ async function prepareProjectCoordinatorTurn(store, session, member, prompt) {
   if (!project) return { effectivePrompt: prompt };
   const context = buildProjectContextBlock(project);
   return {
+    project,
     effectivePrompt: `${context}\n\n${prompt}`,
     projectSender: { senderType: 'member', senderId: member.memberId },
     projectTurnFields: {
@@ -449,7 +464,7 @@ module.exports = {
   activeCoordinatorProject, activeProjectForLead, applyProjectInput, authenticateProjectCoordinator, authorizeProjectCoordinatorTool,
   buildProjectContextBlock, buildProjectDirectory, buildProjectOrchestrationPrompt, buildProjectOverview, chooseProjectHost,
   isReadableProjectPhase, PROJECT_COORDINATOR_SCOPE_DENIED,
-  isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
+  canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
   enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   prepareProjectCoordinatorTurn, projectError, projectLedgerContainsOrder, projectMatchingHosts, projectOwnsOrder, projectRepos, projectRepoScopes,
   projectWorkspace, matchingProjectWorkspaces, scopedProjectMemories,

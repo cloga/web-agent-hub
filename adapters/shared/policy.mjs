@@ -103,6 +103,14 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'triage_report_unresolved',
 ]);
 
+export function resolveTurnLocalEditPolicy(payload, trustedInteractive) {
+  const policy = String(payload.localEditPolicy || '').trim().toLowerCase();
+  if (payload.isSuperMaster) return policy === 'allow_local_edit' ? 'orchestrate_only' : policy;
+  if (payload.sessionRole !== 'project_coordinator') return '';
+  return trustedInteractive && payload.scopeKind !== 'fleet_ops' && payload.localEditPolicy === 'allow_local_edit'
+    ? 'allow_local_edit' : 'orchestrate_only';
+}
+
 export function isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) {
   const norm = String(localEditPolicy || '').trim().toLowerCase();
   return norm === 'orchestrate_only' || norm === 'readonly';

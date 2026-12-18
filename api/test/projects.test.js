@@ -14,7 +14,7 @@ require('../src/functions/superMasterProjects');
 require('../src/functions/watchBatches');
 const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
 const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
-const { filterQueuePendingTurns, handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
+const { drainSessionQueue, filterQueuePendingTurns, handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
 const { promoteQueuedBlockedWorkOrder, wakeTriage } = require('../src/functions/workOrders');
 Module._load = load;
 
@@ -322,6 +322,8 @@ for (const kind of ['memory', 'azure']) {
       sessionRole: PROJECT_COORDINATOR_ROLE, projectId: id, projectRepo: { repo: 'acme/platform' } });
     assert.equal((await peer.getSession('s_coord')).projectId, id);
     assert.equal(session.sessionRole, PROJECT_COORDINATOR_ROLE);
+    const granted = await store.appendMessage(session.sessionId, { role: 'user', content: 'Run this once', localEditOverride: 'turn_once' });
+    assert.equal((await peer.getMessage(session.sessionId, granted.messageId)).localEditOverride, 'turn_once');
     assert.equal(await peer.deleteProject('owner', id), true);
     assert.equal(await store.getProject('owner', id), null);
     assert.equal((await store.getProject('other', id)).name, 'Platform');
@@ -361,6 +363,112 @@ async function fixture(t, members, kind = 'memory') {
 }
 
 const ownerMembers = [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }];
+
+test('Project local-edit settings default closed and only accept explicit Owner changes', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'guest', role: 'family' }, { memberId: 'other', role: 'owner' }]);
+  const legacy = make({}, { projectId: 'proj_legacy' });
+  delete legacy.leadLocalEditPolicy;
+  await store.saveProject('owner', legacy);
+  const created = await handleProjects(req('POST', 'owner', { ...input, slug: 'new-project' }));
+  assert.equal(created.jsonBody.project.leadLocalEditPolicy, 'orchestrate_only');
+  const read = () => handleProject(req('GET', 'owner', null, legacy.projectId));
+  assert.equal((await read()).jsonBody.project.leadLocalEditPolicy, 'orchestrate_only');
+  const set = (memberId, leadLocalEditPolicy) =>
+    handleProject(req('PATCH', memberId, { leadLocalEditPolicy }, legacy.projectId));
+  assert.equal((await set('guest', 'allow_local_edit')).status, 403);
+  assert.equal((await set('other', 'allow_local_edit')).status, 403);
+  for (const invalid of [true, null, 'allow_edit']) assert.equal((await set('owner', invalid)).status, 400);
+  assert.equal((await set('owner', 'allow_local_edit')).status, 200);
+  assert.equal((await read()).jsonBody.project.leadLocalEditPolicy, 'allow_local_edit');
+  assert.equal((await store.getProject('owner', legacy.projectId)).leadLocalEditPolicy, 'allow_local_edit');
+  assert.equal((await set('owner', 'orchestrate_only')).status, 200);
+});
+
+test('Project Lead local edit overrides are scoped to one Owner input on both adapters', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'guest', role: 'family' }]);
+  await store.saveSuperMasterPolicy('owner', {
+    localEditPolicy: 'allow_edit', delegationMode: 'strict', customGuards: ['Keep the Owner guard.'],
+  });
+  const send = (sessionId, body, memberId = 'owner') =>
+    handleSubmitTurn({ ...req('POST', memberId, { prompt: 'Check the project', executionMode: 'hitl', ...body }),
+      params: { sessionId } });
+  for (const hostId of ['dsh', 'copilot']) {
+    const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', { ...input, slug: `policy-${hostId}` }));
+    const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
+    assert.equal((await send(sessionId, { allowLocalEditOnce: true }, 'guest')).status, 403);
+    for (const [body, policy, mode, marker] of [
+      [{}, 'orchestrate_only', 'readonly', undefined],
+      [{ allowLocalEditOnce: true }, 'allow_local_edit', 'hitl', 'turn_once'],
+      [{ allowLocalEditOnce: 'true' }, 'orchestrate_only', 'readonly', undefined],
+    ]) {
+      const { status, jsonBody } = await send(sessionId, body);
+      assert.equal(status, 202);
+      const { payload } = (await store.getPendingTurn(hostId, jsonBody.turnId)).envelope;
+      assert.equal(payload.localEditPolicy, policy);
+      assert.equal(payload.executionMode, mode);
+      assert.equal(payload.autoApprove, false);
+      assert.match(payload.superMasterSystemPrompt, new RegExp(`localEditPolicy=${policy}:`));
+      assert.match(payload.superMasterSystemPrompt, /delegationMode=strict/);
+      assert.match(payload.superMasterSystemPrompt, /Keep the Owner guard/);
+      assert.equal((await store.getMessage(sessionId, jsonBody.message.messageId)).localEditOverride, marker);
+      await store.ackPendingTurn(hostId, jsonBody.turnId);
+      await handleAppendMessage({ params: { sessionId }, json: async () => ({
+        role: 'assistant', content: 'Done', turnId: jsonBody.turnId,
+      }) }, { authenticatedHost: { hostId }, store });
+    }
+
+    await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'allow_local_edit' }, projectId));
+    const global = await send(sessionId, { allowLocalEditOnce: true, executionMode: 'no_tools' });
+    assert.equal(global.status, 202);
+    const { payload } = (await store.getPendingTurn(hostId, global.jsonBody.turnId)).envelope;
+    assert.equal(payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(payload.executionMode, 'no_tools');
+    assert.equal(global.jsonBody.message.localEditOverride, undefined);
+  }
+  for (const fields of [{ isSuperMaster: true }, { isSuperMaster: true, scopeKind: 'fleet_ops' }]) {
+    const { sessionId } = await store.createSession({ hostId: 'dsh', memberId: 'owner', ...fields });
+    assert.equal((await send(sessionId, { allowLocalEditOnce: true })).status, 403);
+    const queued = await handleSessionQueue({
+      ...req('POST', 'owner', { prompt: 'Check the project', clientItemId: 'chief-once', allowLocalEditOnce: true }),
+      params: { sessionId },
+    });
+    assert.equal(queued.status, 403);
+  }
+});
+
+test('a queued Project Lead grant runs separately and the next Steer cannot inherit it', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', input));
+  const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', {}, projectId));
+  const hostId = (await store.getSession(sessionId)).hostId;
+  const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Check status', ...body }), params: { sessionId } });
+  const settle = async (turnId) => {
+    await store.ackPendingTurn(hostId, turnId);
+    await handleAppendMessage({ params: { sessionId }, json: async () => ({ role: 'assistant', content: 'Done', turnId }) },
+      { authenticatedHost: { hostId }, store });
+    await drainSessionQueue(store, sessionId);
+  };
+  const baseline = await submit({});
+  const grant = await submit({ deliveryMode: 'steer', clientItemId: 'grant', allowLocalEditOnce: true });
+  assert.equal(grant.jsonBody.queued, true);
+  const grantTurn = `t_${grant.jsonBody.queuedTurns[0].id}`;
+  assert.equal(await store.getPendingTurn(hostId, grantTurn), null);
+  await settle(baseline.jsonBody.turnId);
+  const { payload: grantPayload } = (await store.getPendingTurn(hostId, grantTurn)).envelope;
+  assert.equal(grantPayload.deliveryMode, 'normal');
+  assert.equal(grantPayload.localEditPolicy, 'allow_local_edit');
+  assert.equal((await store.getMessage(sessionId, grantPayload.sourceMessageId)).localEditOverride, 'turn_once');
+
+  const next = await submit({ deliveryMode: 'steer', clientItemId: 'no-grant' });
+  assert.equal(next.jsonBody.queued, true);
+  const nextTurn = `t_${next.jsonBody.queuedTurns[0].id}`;
+  assert.equal(await store.getPendingTurn(hostId, nextTurn), null);
+  await settle(grantTurn);
+  const { payload: nextPayload } = (await store.getPendingTurn(hostId, nextTurn)).envelope;
+  assert.equal(nextPayload.deliveryMode, 'normal');
+  assert.equal(nextPayload.localEditPolicy, 'orchestrate_only');
+  assert.equal((await store.getMessage(sessionId, nextPayload.sourceMessageId)).localEditOverride, undefined);
+});
 
 function chiefProjectRequest(method, sessionId, sourceMessageId, { body, query = {}, host = 'dsh' } = {}) {
   const params = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId, ...query });
@@ -467,7 +575,7 @@ test('Chief creates a sidebar-compatible Project and lists only its owner partit
   }, {
     ...body, projectId: '<id>', slug: '<slug>', createdAt: '<date>', updatedAt: '<date>',
     primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'], ownerMemberId: 'owner',
-    archived: false, coordinatorSessionId: '',
+    archived: false, coordinatorSessionId: '', leadLocalEditPolicy: 'orchestrate_only',
   });
   assert.match(project.slug, /^[a-z0-9-]{1,64}$/);
   assert.deepEqual((await handleProjects(req('GET', 'owner'))).jsonBody.projects, [project, archived]);
@@ -478,7 +586,7 @@ test('Chief creates a sidebar-compatible Project and lists only its owner partit
 
   const list = await call('GET');
   assert.equal(list.status, 200);
-  const { ownerMemberId, description, instructions, createdAt, ...summary } = project;
+  const { ownerMemberId, description, instructions, createdAt, leadLocalEditPolicy, ...summary } = project;
   assert.deepEqual(list.jsonBody, { ok: true, projects: [summary] });
   assert.deepEqual((await call('GET', { query: { repo: 'https://github.com/Acme/Docs' } })).jsonBody.projects, [summary]);
   assert.deepEqual((await call('GET', { query: { repo: 'acme/missing' } })).jsonBody.projects, []);

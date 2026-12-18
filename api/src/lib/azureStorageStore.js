@@ -2181,6 +2181,7 @@ class AzureStorageStore {
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
       ...(message.effectiveModel ? { effectiveModel: String(message.effectiveModel).slice(0, 80) } : {}),
       ...(message.requestedModel ? { requestedModel: String(message.requestedModel).slice(0, 80) } : {}),
+      ...(message.role === 'user' && message.localEditOverride === 'turn_once' ? { localEditOverride: 'turn_once' } : {}),
       ...(typeof message.modelConfirmed === 'boolean' ? { modelConfirmed: message.modelConfirmed } : {}),
       ...(message.status ? { status: String(message.status).slice(0, 20) } : {}),
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
