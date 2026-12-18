@@ -281,22 +281,24 @@ test('missing Git or an unusable merge base falls back to all non-browser checks
   assert.match(safeChildren[0][1].at(-1), /--fast-stages=web$/);
 });
 
-test('Git mode passes the selected merge base to cache checks and normalizes duplicate paths', () => {
+test('Git mode passes the target commit to release guardrails and normalizes duplicate paths', () => {
   const head = 'a'.repeat(40);
   const ancestor = 'b'.repeat(40);
+  const target = 'c'.repeat(40);
   const git = (_command, args) => {
     const command = args[0] === '-c' ? args[4] : args[0];
-    return { status: 0, stdout: command === 'rev-parse' ? head : command === 'merge-base' ? ancestor
+    return { status: 0, stdout: command === 'rev-parse' ? (args.at(-1) === 'release^{commit}' ? target : head)
+      : command === 'merge-base' ? ancestor
       : command === 'ls-files' ? 'Web/styles.css\0'
         : args.includes('--cached') ? 'M\0web\\styles.css\0' : 'M\0web/styles.css\0' };
   };
   const { output, children, options } = harness({ git });
   assert.equal(runFast(['--base', 'release'], options), 0);
-  assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, ancestor);
+  assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, target);
   assert.match(output.join('\n'), new RegExp(`${process.platform === 'win32' ? 1 : 2} changed file`));
 });
 
-test('--files overrides only discovery when an explicit --base sets the cache baseline', () => {
+test('--files overrides only discovery when an explicit --base sets the release baseline', () => {
   const ancestor = 'c'.repeat(40);
   const git = (_command, args) => {
     assert.ok(['rev-parse', 'merge-base'].includes(args[0]), `unexpected discovery: ${args.join(' ')}`);
@@ -304,7 +306,7 @@ test('--files overrides only discovery when an explicit --base sets the cache ba
   };
   const { children, options } = harness({ git });
   assert.equal(runFast(['--files', 'web/styles.css', '--base', 'HEAD~2'], options), 0);
-  assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, ancestor);
+  assert.equal(children[0][2].env.REPO_GUARDRAILS_BASE, 'a'.repeat(40));
   assert.match(children[0][1].at(-1), /=web$/);
 });
 
