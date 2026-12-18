@@ -534,8 +534,15 @@ async function pendingWakeRegistration(store, session, record) {
 
 async function filterQueuePendingTurns(store, records, { forHostPoll = false } = {}) {
   const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
+  const { filterProjectPatrolPendingTurn, isProjectPatrolTurn } = require('../lib/projectPatrolWake');
   const allowed = [];
   for (const record of records) {
+    if (isProjectPatrolTurn(record.turnId)) {
+      if (await filterProjectPatrolPendingTurn(store, record, { forHostPoll, resolveMember: (current) =>
+        resolveQueueMember(store, record.envelope?.payload?.member?.memberId, current, record.hostId, record.envelope),
+      })) allowed.push(record);
+      continue;
+    }
     const fencedAppend = isFencedAppendPending(record);
     const session = record.sessionId ? await store.getSession(record.sessionId) : null;
     if (session?.deferredBackgroundWake?.turnId === record.turnId) continue;
@@ -859,6 +866,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
 // Older queue-only orphan cleanup could leave a wake registered solely on
 // Super Master. Observe both shapes without redispatching the hidden prompt.
 async function reconcileBackgroundWake(store, session, turnId, { idle, now, graceMs, confirmMs, hostStartedMs, heartbeatSeenAt }) {
+  const { isProjectPatrolSourceBinding, isProjectPatrolTurn } = require('../lib/projectPatrolWake');
+  const patrol = isProjectPatrolTurn(turnId);
   const observed = session.superMasterActiveTurns[turnId];
   const { hostId, sessionId } = session;
   if (observed?.hostId !== hostId || observed.runnerEpoch !== runnerEpoch(session)
@@ -877,7 +886,8 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
       return { abort: true };
     }
     const active = { ...latest.superMasterActiveTurns };
-    const lastActivity = queued ? resolveActiveTurnTimestampMs(turnId, queued)
+    const lastActivity = patrol && wake.pollExposedAt && !wake.deliveredAt ? Date.parse(wake.pollExposedAt)
+      : queued ? resolveActiveTurnTimestampMs(turnId, queued)
       : (wake.deliveredAt ? Date.parse(wake.deliveredAt) : started);
     if (!idle || !Number.isFinite(lastActivity) || (now - lastActivity < graceMs && !restartedSince(lastActivity))
       || latest.superMasterLease?.expiresAt > Date.now() || latest.queueDispatch
@@ -909,11 +919,12 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
     // retire against a receipt scan from an older version of the transcript.
     if (now - idleSince < confirmMs || latest.messageSeq !== session.messageSeq
       || latest.messageCount !== session.messageCount) return { abort: true };
-    if (isDependencyStallTurn(latest, turnId) && heartbeatSeenAt
+    if ((patrol || isDependencyStallTurn(latest, turnId)) && heartbeatSeenAt
       && (await store.getHost(hostId))?.lastSeenAt !== heartbeatSeenAt) return { abort: true };
-    const source = await store.getMessage(sessionId, wake.sourceMessageId);
+    const source = !patrol && await store.getMessage(sessionId, wake.sourceMessageId);
     // Urgent follow-up batches are visible system messages, not user input.
-    const matchesSource = isInternalHandbackTurn(turnId)
+    const matchesSource = patrol ? isProjectPatrolSourceBinding(turnId, wake.sourceMessageId)
+      : isInternalHandbackTurn(turnId)
       ? source?.hidden === true && require('../lib/leadTriage').isLeadTriageHandbackMessage(source)
       : isDependencyStallWake(turnId) ? isDependencyStallWakeMessage(source, turnId) : isFollowupWakeMessage(source);
     if (!matchesSource) return { abort: true };

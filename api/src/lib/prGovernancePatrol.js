@@ -12,6 +12,8 @@ const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { sendToGroup } = require('./webPubSub');
 const { runningMergeScope, reconcileRunningMergedOrder } = require('./workOrderMergeReconciliation');
+const projectPatrol = require('./projectPatrolWake');
+const { projectRepos } = require('./projects');
 const throughputWake = require('./superMasterThroughputWake');
 const { currentInconclusiveState, INCONCLUSIVE_STATUSES, workOrderGeneration } = require('./dueWorkOrderSweep');
 const { hasHumanBoundary, HUMAN_TIER } = require('./humanBoundaryGate');
@@ -30,6 +32,7 @@ const DEFAULT_MAX_CHECK_PAGES = 10;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8500;
 const CAS_ATTEMPTS = 8;
 const MAX_RUNNING_MERGE_READS = 4;
+const MAX_PROJECT_STALLS_PER_REPO = 6;
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const GITHUB_WEB_ORIGIN = 'https://github.com';
@@ -164,9 +167,9 @@ function createMemoryTableEmulator() {
   };
 }
 
-async function openGovernanceTable(store) {
+async function openGovernanceTable(store, { readOnly = false } = {}) {
   if (store?.sessionsTable) {
-    if (typeof store._ensureInit === 'function') await store._ensureInit();
+    if (!readOnly && typeof store._ensureInit === 'function') await store._ensureInit();
     return store.sessionsTable;
   }
   let table = memoryTables.get(store);
@@ -1872,6 +1875,7 @@ async function runPrGovernancePatrol({
     const existingRows = await listJsonEntities(table, prPart);
     const existingByNumber = new Map(existingRows.map(({ entity, value }) => [value.prNumber, { entity, value }]));
     let incompleteCheckPrCount = 0;
+    const repoStalls = [];
 
     if (result.readbackState === READBACK_STATES.COMPLETE) {
       const seenNumbers = new Set(result.prs.map(({ prNumber }) => prNumber));
@@ -1894,7 +1898,9 @@ async function runPrGovernancePatrol({
             return null;
           });
         });
-        mergeStalls.push(...stalls.filter(Boolean));
+        const found = stalls.filter(Boolean);
+        mergeStalls.push(...found);
+        repoStalls.push(...found);
       }
       const evaluatedPrs = await mapWithBoundedConcurrency(result.prs, 6, async (pr) => {
         const prev = existingByNumber.get(pr.prNumber)?.value;
@@ -1922,12 +1928,13 @@ async function runPrGovernancePatrol({
         });
         if (!saved.written) return null;
         const actions = await persistTriage(table, headPart, saved.value, nowMs);
-        return { paused: saved.value.timingPaused, alerts: saved.result, actions };
+        return { paused: saved.value.timingPaused, alerts: saved.result, actions, stall: stalledPrFinding(saved.value, nowMs) };
       });
       for (const entry of evaluatedPrs.filter(Boolean)) {
         if (entry.paused) incompleteCheckPrCount += 1;
         newAlerts.push(...entry.alerts);
         newTriageActionCount += entry.actions;
+        if (entry.stall) repoStalls.push(entry.stall);
       }
       if (leaseLost) break;
 
@@ -1974,6 +1981,8 @@ async function runPrGovernancePatrol({
         pageCheckpoint: result.pageCheckpoint || null,
         incompleteCheckPrCount,
         error: result.error,
+        projectStalls: repoStalls.map((item) => projectPatrol.prPatrolFinding(item, repo)).filter(Boolean)
+          .sort((a, b) => a.prNumber - b.prNumber).slice(0, MAX_PROJECT_STALLS_PER_REPO),
       },
     }));
 
@@ -2051,17 +2060,54 @@ async function runPrGovernancePatrol({
   };
 }
 
-function stalledPrFindings(snapshot, nowMs) {
-  return snapshot.pullRequests.flatMap((pr) => {
-    if (pr.timingPaused || pr.isDraft || pr.observationState !== READBACK_STATES.COMPLETE
-      || Date.parse(pr.lastObservedAt) !== nowMs || pr.blockedWork?.state === 'human_decision') return [];
-    const block = pr.blockedWork;
-    const persistedBlock = (block?.state === 'needs_rework' || block?.probe?.status === 'exhausted_unconfirmed')
-      && nowMs - Date.parse(block.firstObservedAt) >= READY_GATE_UNHANDLED_MS;
-    if (!pr.emittedReadyAlert && !persistedBlock
-      && (block?.state === 'in_progress' || !pr.emittedMilestones?.['2h'])) return [];
-    return [{ kind: 'stalled_pr', repo: pr.repo, prNumber: pr.prNumber }];
+function stalledPrFinding(pr, observedAt) {
+  if (pr.timingPaused || pr.isDraft || pr.observationState !== READBACK_STATES.COMPLETE
+    || Date.parse(pr.lastObservedAt) !== observedAt || pr.blockedWork?.state === 'human_decision') return null;
+  const block = pr.blockedWork;
+  const persistedBlock = (block?.state === 'needs_rework' || block?.probe?.status === 'exhausted_unconfirmed')
+    && observedAt - Date.parse(block.firstObservedAt) >= READY_GATE_UNHANDLED_MS;
+  if (!pr.emittedReadyAlert && !persistedBlock
+    && (block?.state === 'in_progress' || !pr.emittedMilestones?.['2h'])) return null;
+  return { kind: 'stalled_pr', repo: pr.repo, prNumber: pr.prNumber };
+}
+
+async function readProjectPrStalls(store, memberId, repos, nowMs) {
+  const githubRepos = [...new Set(repos.map(normalizeRepo).filter(Boolean))].sort();
+  if (!githubRepos.length) return [];
+  const table = await openGovernanceTable(store, { readOnly: true });
+  const scopeHash = scopeHashOf(memberId);
+  return (await mapWithBoundedConcurrency(githubRepos, 6, async (repo) => {
+    const { value } = await readJsonEntity(table, repoPartitionKey(scopeHash), repoHashOf(repo));
+    const observedAt = Date.parse(value?.lastCheckedAt);
+    if (value?.repo !== repo || value.readbackState !== READBACK_STATES.COMPLETE
+      || !(observedAt <= nowMs && nowMs - observedAt <= 2 * PATROL_INTERVAL_MS)) return [];
+    // Older patrol rows have the same observations in their PR entities.
+    const items = value.projectStalls ?? (await listJsonEntities(table, prPartitionKey(scopeHash, repo)))
+      .map(({ value: pr }) => stalledPrFinding(pr, observedAt)).filter(Boolean);
+    return items.map((item) => projectPatrol.prPatrolFinding(item, repo)).filter(Boolean)
+      .sort((a, b) => a.prNumber - b.prNumber).slice(0, MAX_PROJECT_STALLS_PER_REPO);
+  })).flat();
+}
+
+async function routePrStallWakes({ store, member, nowMs, findings }) {
+  if (!findings.length) return [];
+  const projects = (await store.listProjects(member.memberId)).filter((project) => !project.archived);
+  const ownedRepos = new Set();
+  const wakes = [];
+  for (const project of projects) {
+    const repos = projectRepos(project);
+    const owned = findings.filter(({ repo }) => repos.includes(normalizeRepo(repo)));
+    if (!owned.length) continue;
+    for (const { repo } of owned) ownedRepos.add(repo);
+    wakes.push(await projectPatrol.wakeProjectLeadOnPatrol({
+      store, member, project, nowMs, source: 'pr_governance', findings: owned,
+    }));
+  }
+  const unowned = findings.filter(({ repo }) => !ownedRepos.has(repo));
+  if (unowned.length) await throughputWake.wakeSuperMasterOnStall({
+    store, member, nowMs, source: 'pr_governance', findings: unowned,
   });
+  return wakes;
 }
 
 async function runPrGovernancePatrolTick({
@@ -2110,9 +2156,9 @@ async function runPrGovernancePatrolTick({
         summary: result.snapshot?.summary,
       });
       if (!result.skipped && owner.length === 1 && owner[0] === member) {
-        await throughputWake.wakeSuperMasterOnStall({
-          store, member, nowMs, source: 'pr_governance',
-          findings: [...result.mergeStalls, ...stalledPrFindings(result.snapshot, nowMs)],
+        results.at(-1).projectWakes = await routePrStallWakes({
+          store, member, nowMs,
+          findings: [...result.mergeStalls, ...result.snapshot.pullRequests.map((pr) => stalledPrFinding(pr, nowMs)).filter(Boolean)],
         });
       }
     } catch (error) {
@@ -2146,6 +2192,7 @@ module.exports = {
   filterWorkspacesForMember,
   fetchRepoOpenPullRequests,
   readPrGovernanceSnapshot,
+  readProjectPrStalls,
   runPrGovernancePatrol,
   runPrGovernancePatrolTick,
 };

@@ -53,6 +53,8 @@ const { isInteractiveSuperMasterSession } = require('./superMaster');
 const { DEPENDENCY_STALL_WAKE, hasStalledDependency, currentDependencyStallNotice,
   recordDependencyStallWake } = require('./workOrderDependencyWake');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
+const { isReadableProjectPhase, projectOwnsOrder } = require('./projects');
+const { patrolId } = require('./projectPatrolWake');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
@@ -143,6 +145,55 @@ const MAX_STATE_BYTES = 24_000;
 const MAX_RESOLVED_ALERTS = 16;
 const MAX_CAS_RETRIES = 6;
 const MAX_EVIDENCE_ITEMS = 8;
+const FACTORY_PATROL_REASONS = {
+  roomBatchSweep: ['room_sweep_timeouts'],
+  schedulerFollowup: ['queued_blocked', 'queued_blocked_dead_prereq', 'dependencies_ready_not_promoted',
+    'queued_blocked_never_checked', 'followup_stalled', 'merge_reconciliation_stalled', 'verified_merge_stalled',
+    'handback_stalled', 'scheduler_recovery_exhausted'],
+  verification: ['verification_pending', 'verification_lease_expired', 'verification_rework_stalled',
+    'verification_runtime_failed', 'verification_config_fallback'],
+};
+
+function buildFactoryPatrolFinding({ plane, state, ...cause }) {
+  if (!['failed', 'missed_trigger'].includes(state) || !Object.hasOwn(FACTORY_PATROL_REASONS, plane)
+    || !FACTORY_PATROL_REASONS[plane].includes(cause.reason) || !patrolId(cause.roomId)
+    || (cause.workOrderId && !patrolId(cause.workOrderId))) return null;
+  return {
+    plane, state, kind: 'critical_factory_health', roomId: cause.roomId,
+    ...(cause.workOrderId ? { workOrderId: cause.workOrderId } : {}), reason: cause.reason,
+  };
+}
+
+function projectPatrolEvidence(groups, projectForItem) {
+  const causes = [];
+  const scopes = new Set();
+  const firstByProject = new Map();
+  for (const [defaultReason, items] of groups) {
+    for (const item of items) {
+      const roomId = patrolId(item.roomId);
+      const workOrderId = patrolId(item.workOrderId);
+      const projectId = roomId && (!item.workOrderId || workOrderId) && projectForItem(item);
+      scopes.add(projectId || null);
+      if (!projectId) continue;
+      item.projectId = projectId;
+      const reason = defaultReason === 'queued_blocked' ? item.reason : defaultReason;
+      item.reason ||= reason;
+      const cause = { projectId, roomId, ...(workOrderId ? { workOrderId } : {}), reason };
+      if (!firstByProject.has(projectId)) firstByProject.set(projectId, cause);
+      else if (causes.length < MAX_EVIDENCE_ITEMS) causes.push(cause);
+    }
+  }
+  // Decide ownership across all offending items, before reducing the report.
+  const projectId = scopes.size === 1 ? scopes.values().next().value : null;
+  return { ...(projectId ? { projectId } : {}), causes: [...firstByProject.values(), ...causes].slice(0, MAX_EVIDENCE_ITEMS) };
+}
+
+function scopedPatrolEvidence(evidence, globalFailure) {
+  return {
+    ...(evidence.causes.length ? { causes: evidence.causes } : {}),
+    ...(!globalFailure && evidence.projectId ? { projectId: evidence.projectId } : {}),
+  };
+}
 const MAX_VERIFIED_PR_READS = 8;
 const MAX_PERSISTED_STALL_KEYS = 256;
 const VERIFIED_MERGE_SCAN = Symbol('verifiedMergeScan');
@@ -447,7 +498,7 @@ function evaluateExplicitHeartbeat(plane, heartbeat, nowMs, expectedIntervalMs, 
   return null;
 }
 
-async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds }) {
+async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds, projectForItem }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const maxLagMs = thresholds.roomSweepMaxLagMs;
   const base = {
@@ -501,12 +552,8 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
   const slowRooms = Array.isArray(snapshot.cursor?.slowRooms) ? snapshot.cursor.slowRooms : [];
   const repeatedSlowRooms = slowRooms
     .filter((entry) => entry && Number(entry.timeouts || 0) >= 3)
-    .slice(0, MAX_EVIDENCE_ITEMS)
-    .map((entry) => ({
-      roomId: redact(entry.roomId, 80),
-      stage: String(entry.stage || ''),
-      timeouts: Number(entry.timeouts || 0),
-    }));
+    .map((entry) => ({ roomId: entry.roomId, stage: String(entry.stage || ''), timeouts: Number(entry.timeouts || 0) }));
+  const patrol = projectPatrolEvidence([['room_sweep_timeouts', repeatedSlowRooms]], projectForItem);
 
   const recentSweepFailureAnomalies = (Array.isArray(anomalies) ? anomalies : [])
     .filter((a) => a && !String(a.source || '').startsWith('factory_metamonitor:')
@@ -543,8 +590,13 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
   const nextExpectedAt = isoOrNull(snapshot.notBeforeMs);
   const lagMs = Math.max(0, nowMs - snapshot.notBeforeMs);
   const missedWindows = lagMs > 0 ? Math.floor(lagMs / expectedIntervalMs) : 0;
+  const cadenceReason = lagMs >= maxLagMs
+    ? `roomBatchSweep missed expected ${Math.round(expectedIntervalMs / 1000)}s cadence by ${Math.round(lagMs / 1000)}s.` : '';
 
   if (snapshot.lastError || recentSweepFailureAnomalies.length > 0 || repeatedSlowRooms.length > 0) {
+    const failureReason = snapshot.lastError || (repeatedSlowRooms.length > 0
+      ? `roomBatchSweep has ${repeatedSlowRooms.length} room(s) failing repeatedly.`
+      : 'roomBatchSweep recorded recent execution failure anomalies.');
     return {
       ...base,
       state: PLANE_STATES.FAILED,
@@ -552,15 +604,15 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
       nextExpectedAt,
       lagMs,
       missedWindows,
-      slowRoomFailures: repeatedSlowRooms,
-      reason: snapshot.lastError
-        || (repeatedSlowRooms.length > 0
-          ? `roomBatchSweep has ${repeatedSlowRooms.length} room(s) failing repeatedly.`
-          : 'roomBatchSweep recorded recent execution failure anomalies.'),
+      slowRoomFailures: repeatedSlowRooms.slice(0, MAX_EVIDENCE_ITEMS).map((item) => ({
+        ...item, roomId: redact(item.roomId, 80),
+      })),
+      ...scopedPatrolEvidence(patrol, cadenceReason || snapshot.lastError || recentSweepFailureAnomalies.length),
+      reason: [cadenceReason, failureReason].filter(Boolean).join(' '),
     };
   }
 
-  if (lagMs >= maxLagMs) {
+  if (cadenceReason) {
     return {
       ...base,
       state: PLANE_STATES.MISSED_TRIGGER,
@@ -568,7 +620,7 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
       nextExpectedAt,
       lagMs,
       missedWindows: Math.max(1, missedWindows),
-      reason: `roomBatchSweep missed expected ${Math.round(expectedIntervalMs / 1000)}s cadence by ${Math.round(lagMs / 1000)}s.`,
+      reason: cadenceReason,
     };
   }
 
@@ -772,7 +824,7 @@ async function checkVerifiedMergeCandidates(candidates, { signal, env, concurren
 
 async function evaluateSchedulerFollowupPlane({
   orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env, priorScan,
-  store, sessionById, dependencyRepair, members,
+  store, sessionById, dependencyRepair, members, projectForItem,
 }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.schedulerStallMs;
@@ -1138,6 +1190,11 @@ async function evaluateSchedulerFollowupPlane({
   const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
   const lastSuccessAt = isoOrNull(latestSuccessMs);
   const reconciliationFailures = failedItems.concat([...(dependencyRepair?.noticeFailures?.values() || [])]);
+  const patrol = projectPatrolEvidence([
+    ['queued_blocked', stalledQueuedBlocked], ['followup_stalled', stalledFollowups],
+    ['merge_reconciliation_stalled', stalledMergeReconciliations], ['verified_merge_stalled', stalledVerifiedMerges],
+    ['handback_stalled', stalledHandbacks], ['scheduler_recovery_exhausted', reconciliationFailures],
+  ], projectForItem);
   const summary = {
     ...base,
     [VERIFIED_MERGE_SCAN]: scan,
@@ -1153,11 +1210,14 @@ async function evaluateSchedulerFollowupPlane({
   };
 
   if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
-    return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
+    return { ...summary, ...scopedPatrolEvidence(patrol, true), state: hbOverride.state, reason: hbOverride.reason };
   }
+  const patrolDetails = scopedPatrolEvidence(patrol, scan.overflow || verifiedMergeChecks.unavailable
+    || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER);
   if (reconciliationFailures.length > 0) {
     return {
       ...summary,
+      ...patrolDetails,
       state: PLANE_STATES.FAILED,
       reason: `schedulerFollowup detected ${reconciliationFailures.length} exhausted recovery/reconciliation item(s).`,
     };
@@ -1168,6 +1228,7 @@ async function evaluateSchedulerFollowupPlane({
   if (totalStalled > 0 || scan.overflow || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
     return {
       ...summary,
+      ...patrolDetails,
       state: PLANE_STATES.MISSED_TRIGGER,
       reason: stalledVerifiedMerges.length
         ? `schedulerFollowup has ${totalStalled} overdue item(s), including ${stalledVerifiedMerges.length} verified PR(s) last confirmed open without a merge owner after 15 minutes.`
@@ -1205,7 +1266,7 @@ async function evaluateSchedulerFollowupPlane({
   };
 }
 
-function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds }) {
+function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, pausedPlanes, planeHeartbeat, thresholds, projectForItem }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.verificationStallMs;
   const base = {
@@ -1352,6 +1413,11 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
     .slice(0, MAX_EVIDENCE_ITEMS);
 
   const hbOverride = evaluateExplicitHeartbeat('verification', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
+  const patrol = projectPatrolEvidence([
+    ['verification_pending', stalledPending], ['verification_lease_expired', expiredLeases],
+    ['verification_rework_stalled', stalledReworks], ['verification_runtime_failed', failedVerifiers],
+    ['verification_config_fallback', premergeConfigFallbacks],
+  ], projectForItem);
   const summary = {
     ...base,
     lastSuccessAt: isoOrNull(latestSuccessMs),
@@ -1363,8 +1429,9 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
   };
 
   if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
-    return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
+    return { ...summary, ...scopedPatrolEvidence(patrol, true), state: hbOverride.state, reason: hbOverride.reason };
   }
+  const patrolDetails = scopedPatrolEvidence(patrol, recentVerifierAnomalies.length || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER);
   if (premergeConfigFallbacks.length || failedVerifiers.length || recentVerifierAnomalies.length) {
     const failures = failedVerifiers.length + recentVerifierAnomalies.length;
     const runtimeReason = failures ? `verification control plane recorded ${failures} verifier runtime failure(s).` : '';
@@ -1372,6 +1439,7 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
       ? `${premergeConfigFallbacks.length} recent capable-host work order(s) fell back to legacy_dual: ${PREMERGE_REPO_UNCONFIGURED}.` : '';
     return {
       ...summary,
+      ...patrolDetails,
       state: PLANE_STATES.FAILED,
       reason: [configReason, runtimeReason].filter(Boolean).join(' '),
       ...(configReason ? { nextAction: 'inspect_premerge_repo_configuration' } : {}),
@@ -1381,6 +1449,7 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
   if (totalStalled > 0 || hbOverride?.state === PLANE_STATES.MISSED_TRIGGER) {
     return {
       ...summary,
+      ...patrolDetails,
       state: PLANE_STATES.MISSED_TRIGGER,
       reason: totalStalled > 0
         ? `verification control plane has ${totalStalled} stalled pending/verifying/rework item(s).`
@@ -1667,10 +1736,16 @@ function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, threshold
     const severity = isPaused ? 'P2' : 'P0';
     const nextAction = planeReport.nextAction || BOUNDED_NEXT_ACTIONS[planeId]?.[planeReport.state] || 'inspect_control_plane_readonly';
 
+    const { projectId, causes, ...priorFields } = prior || {};
+    const patrol = {
+      ...(planeReport.projectId ? { projectId: planeReport.projectId } : {}),
+      ...(planeReport.causes?.length ? { causes: planeReport.causes } : {}),
+    };
     if (prior && prior.dedupeKey === dedupeKey && prior.status === 'open') {
       deduplicatedCount += 1;
       active.push({
-        ...prior,
+        ...priorFields,
+        ...patrol,
         lastSeenAt: nowIso,
         occurrences: Number(prior.occurrences || 1) + 1,
         nextAction,
@@ -1692,6 +1767,7 @@ function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, threshold
       ? new Date(nowMs + thresholds.pausedReviewWindowMs).toISOString()
       : new Date(nowMs + P0_FIRST_ACTION_SLA_MS).toISOString();
     const alert = {
+      ...patrol,
       alertId: `fm_${hashId([planeId, planeReport.state, nowIso])}`,
       dedupeKey,
       plane: planeId,
@@ -1793,6 +1869,8 @@ async function evaluateFactorySnapshot({
   let ordersReadError = null;
   const ordersByRoom = new Map();
   const sessionById = new Map();
+  const projectByRoom = new Map();
+  const projectByOrder = new Map();
   let anomalies = [];
 
   try {
@@ -1810,10 +1888,22 @@ async function evaluateFactorySnapshot({
 
   if (!sessionsReadError) {
     try {
+      if (owners.length === 1) {
+        const projects = await store.listProjects(owners[0].memberId, { abortSignal: readSignal, readOnly: true });
+        const activeById = new Map(projects.filter((project) => !project.archived).map((project) => [project.projectId, project]));
+        for (const session of sessions) {
+          const project = activeById.get(session.projectId);
+          if (project && isReadableProjectPhase(project, session)) projectByRoom.set(session.sessionId, project);
+        }
+      }
+    } catch (error) {
+      console.warn('[factory-metamonitor] Project scopes unavailable; preserving global alert routing.', error.name);
+    }
+    try {
       if (typeof store.listWorkOrders !== 'function') {
         throw new Error('Store does not expose listWorkOrders.');
       }
-      const ownerRooms = sessions.filter((s) => isOperationalWorkOrderOwner(s) && !s.archivedAt
+      const ownerRooms = sessions.filter((s) => isOperationalWorkOrderOwner(s) && (!s.archivedAt || projectByRoom.has(s.sessionId))
         && (s.sessionRole !== PROJECT_COORDINATOR_ROLE || owners.some((owner) => canMemberAccessSession(owner, s))));
       const lists = await mapWithConcurrency(ownerRooms, thresholds.roomReadConcurrency, async (room) => ({
         roomId: room.sessionId,
@@ -1822,7 +1912,13 @@ async function evaluateFactorySnapshot({
       for (const { roomId, list } of lists) {
         const normalized = (Array.isArray(list) ? list : []).map((wo) => ({ ...wo, roomId: wo.roomId || roomId }));
         ordersByRoom.set(roomId, normalized);
-        for (const wo of normalized) orders.push(wo);
+        for (const wo of normalized) {
+          orders.push(wo);
+          const project = projectByRoom.get(roomId);
+          if (wo.roomId === roomId && projectOwnsOrder(project, wo, roomId)) {
+            projectByOrder.set(`${roomId}/${wo.workOrderId}`, project.projectId);
+          }
+        }
       }
     } catch (error) {
       ordersReadError = redact(error?.message || String(error), 240);
@@ -1837,20 +1933,22 @@ async function evaluateFactorySnapshot({
     anomalies = [];
   }
 
+  const projectForItem = ({ roomId, workOrderId }) => workOrderId
+    ? projectByOrder.get(`${roomId}/${workOrderId}`) : projectByRoom.get(roomId)?.projectId;
   const [roomBatchSweep, schedulerFollowup, fleetReport] = await Promise.all([
     evaluateRoomBatchSweepPlane({
-      store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds,
+      store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds, projectForItem,
     }),
     evaluateSchedulerFollowupPlane({
       orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet,
       planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds, readSignal, env,
       priorScan: persistedState?.verifiedMergeScan,
-      store, sessionById, dependencyRepair, members: resolvedMembers,
+      store, sessionById, dependencyRepair, members: resolvedMembers, projectForItem,
     }),
     fleetRead,
   ]);
   const verification = evaluateVerificationPlane({
-    orders, readError: ordersReadError, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.verification, thresholds,
+    orders, readError: ordersReadError, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.verification, thresholds, projectForItem,
   });
   const cadence = evaluateCadencePlane({
     sessions, members: resolvedMembers, readError: sessionsReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.cadence, thresholds,
@@ -1952,6 +2050,8 @@ function compactStateForStorage(snapshot, priorState, intervalMs) {
     occurrences: Number(alert.occurrences || 1),
     reason: redact(alert.reason || '', 200),
     lagMs: alert.lagMs ?? null,
+    ...(alert.status === 'open' && alert.projectId ? { projectId: alert.projectId } : {}),
+    ...(alert.status === 'open' && alert.causes?.length ? { causes: alert.causes } : {}),
   });
 
   const payload = {
@@ -2151,6 +2251,7 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
 }
 
 module.exports = {
+  buildFactoryPatrolFinding,
   FLEET_HEALTH_REPORT,
   CONTROL_PLANES,
   PLANE_STATES,

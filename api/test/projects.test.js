@@ -582,7 +582,8 @@ test('Chief creates a sidebar-compatible Project and lists only its owner partit
     archived: false, coordinatorSessionId: '', leadLocalEditPolicy: 'orchestrate_only',
   });
   assert.match(project.slug, /^[a-z0-9-]{1,64}$/);
-  assert.deepEqual((await handleProjects(req('GET', 'owner'))).jsonBody.projects, [project, archived]);
+  const unroll = ({ statusSnapshot, ...row }) => row;
+  assert.deepEqual((await handleProjects(req('GET', 'owner'))).jsonBody.projects.map(unroll), [project, archived]);
   const conflict = await call('POST', { body: { name: 'Another name', primaryRepo: 'acme/PLATFORM' } });
   assert.equal(conflict.status, 409);
   assert.equal(conflict.jsonBody.code, 'PROJECT_PRIMARY_REPO_EXISTS');
@@ -591,11 +592,211 @@ test('Chief creates a sidebar-compatible Project and lists only its owner partit
   const list = await call('GET');
   assert.equal(list.status, 200);
   const { ownerMemberId, description, instructions, createdAt, leadLocalEditPolicy, ...summary } = project;
-  assert.deepEqual(list.jsonBody, { ok: true, projects: [summary] });
-  assert.deepEqual((await call('GET', { query: { repo: 'https://github.com/Acme/Docs' } })).jsonBody.projects, [summary]);
+  assert.equal(list.jsonBody.ok, true);
+  assert.deepEqual(list.jsonBody.projects.map(unroll), [summary]);
+  assert.deepEqual((await call('GET', { query: { repo: 'https://github.com/Acme/Docs' } })).jsonBody.projects.map(unroll), [summary]);
   assert.deepEqual((await call('GET', { query: { repo: 'acme/missing' } })).jsonBody.projects, []);
   assert.deepEqual((await call('GET', { query: { includeArchived: 'true', repo: 'acme/platform' } }))
     .jsonBody.projects.map(({ projectId }) => projectId), [project.projectId, archived.projectId]);
+});
+
+test('Project directory and Chief snapshot are bounded, readonly, and isolate patrol evidence', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh' });
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const sessionId = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody.sessionId;
+  const sibling = make({ slug: 'other', primaryRepo: 'other/repo', additionalRepos: [] }, { projectId: 'proj_other' });
+  await store.saveProject('owner', sibling);
+  const offline = make({ slug: 'offline', primaryRepo: 'other/offline', additionalRepos: [] }, { projectId: 'proj_offline' });
+  await store.saveProject('owner', offline);
+  for (const [workOrderId, fields] of [
+    ['active', { status: 'running' }],
+    ['verify', { status: 'completed', verificationStatus: 'pending_verification' }],
+    ['owner', { status: 'needs_human_decision' }],
+  ]) {
+    await store.createWorkOrder(sessionId, {
+      workOrderId, projectId, createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: 'acme/platform' }, ...fields,
+    });
+  }
+  const cause = { projectId, roomId: sessionId, workOrderId: 'verify', reason: 'verification_pending' };
+  await store.saveProtocolProbe('!factory-metamonitor:state', undefined, {
+    owner: 'owner',
+    alerts: { active: [
+      { plane: 'verification', state: 'missed_trigger', severity: 'P0', status: 'open', causes: [cause, { ...cause, projectId: sibling.projectId, roomId: 'foreign-ledger' }], reason: 'sensitive internal details' },
+      { plane: 'fleetHealth', state: 'failed', severity: 'P0', status: 'open' },
+    ] },
+  });
+  const source = await store.appendMessage(sessionId, { role: 'user', senderId: 'owner', content: 'Inspect this Project.' });
+  await recordChiefProjectTurn(store, await store.getSession(sessionId), source);
+  const directory = (id) => handleProjectDirectory({
+    ...req('GET', null, undefined, id),
+    headers: { 'x-hub-host-id': 'dsh', 'x-hub-host-token': 'fixture-dsh' },
+    query: new URLSearchParams({ projectCoordinatorSessionId: sessionId, sourceMessageId: source.messageId }),
+  });
+  assert.deepEqual((await directory(projectId)).jsonBody.patrol.factoryAlerts.map(({ plane, causes }) => [plane, causes]),
+    [['verification', [{ roomId: sessionId, workOrderId: 'verify', reason: 'verification_pending' }]]]);
+  const denied = await directory(sibling.projectId);
+  assert.equal(denied.status, 403);
+  assert.equal(denied.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+
+  const { projects } = (await handleProjects(req('GET', 'owner'))).jsonBody;
+  const { statusSnapshot } = projects.find((project) => project.projectId === projectId);
+  const { health, activeCount, pendingVerificationCount, waitingOnOwnerCount, patrolAlertCount, statusLine, updatedAt } = statusSnapshot;
+  assert.deepEqual({ health, activeCount, pendingVerificationCount, waitingOnOwnerCount, patrolAlertCount },
+    { health: 'red', activeCount: 1, pendingVerificationCount: 1, waitingOnOwnerCount: 1, patrolAlertCount: 1 });
+  assert.ok(statusLine.length <= 300 && Number.isFinite(Date.parse(updatedAt)));
+  assert.equal(projects.find((project) => project.projectId === sibling.projectId).statusSnapshot.health, 'red');
+  assert.equal(projects.find((project) => project.projectId === offline.projectId).statusSnapshot.health, 'yellow');
+  const chief = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
+  const human = await store.appendMessage(chief.sessionId, { role: 'user', content: 'List Projects.' });
+  await recordChiefProjectTurn(store, chief, human);
+  const chiefList = await routes.get('superMasterProjects').handler(chiefProjectRequest('GET', chief.sessionId, human.messageId));
+  const entry = chiefList.jsonBody.projects.find((project) => project.projectId === projectId);
+  assert.equal(entry.statusSnapshot.statusLine, statusLine);
+  assert.doesNotMatch(JSON.stringify(chiefList.jsonBody), /foreign-ledger|sensitive internal details/);
+
+  const probe = await store.getProtocolProbe('!factory-metamonitor:state');
+  await store.saveProtocolProbe('!factory-metamonitor:state', probe.etag, { owner: 'owner', alerts: { active: [] } });
+  await store.mutateWorkOrder(sessionId, 'owner', () => ({ patch: { status: 'queued_blocked' } }));
+  const projectHealth = async () => (await handleProjects(req('GET', 'owner'))).jsonBody.projects
+    .find((project) => project.projectId === projectId).statusSnapshot.health;
+  assert.equal(await projectHealth(), 'yellow');
+  await store.mutateWorkOrder(sessionId, 'owner', () => ({ patch: { status: 'completed' } }));
+  assert.equal(await projectHealth(), 'green');
+});
+
+test('Copilot patrol wakes require a matching readonly host and separate factory and PR cooldowns', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { wakeProjectLeadOnPatrol } = require('../src/lib/projectPatrolWake');
+  const member = ownerMembers[0];
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, leadLocalEditPolicy: 'allow_local_edit' }))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, projectId))).jsonBody;
+  const project = await store.getProject('owner', projectId);
+  const foreign = { projectId: 'proj_other', roomId: 'foreign-ledger', workOrderId: 'foreign-order', reason: 'verification_pending' };
+  const factory = [{ ...foreign, plane: 'verification', state: 'missed_trigger' },
+    { ...foreign, projectId, roomId: sessionId, workOrderId: 'own-order', plane: 'verification', state: 'missed_trigger',
+      raw: 'not-patrol-metadata' }];
+  const wake = (source, findings) => wakeProjectLeadOnPatrol({ store, member, project, source, findings });
+  const host = await store.getHost('copilot');
+  await store.upsertHost({ ...host, controlPlane: { sdkAvailable: true, readonlyCapable: false } });
+  assert.equal((await wake('factory_metamonitor', factory)).reason, 'readonly_host_unavailable');
+  await store.upsertHost({ ...host, controlPlane: { sdkAvailable: true, readonlyCapable: true } });
+  assert.equal((await wake('factory_metamonitor', factory)).reason, 'enqueued');
+  assert.equal((await wake('factory_metamonitor', factory)).reason, 'cooldown');
+  const [pending] = await store.listPendingTurns('copilot');
+  assert.match(pending.envelope.payload.prompt, /own-order/);
+  assert.doesNotMatch(pending.envelope.payload.prompt, /foreign-ledger|not-patrol-metadata/);
+  assert.equal(pending.envelope.payload.localEditPolicy, 'orchestrate_only');
+  assert.equal((await filterQueuePendingTurns(store, [pending], { forHostPoll: true })).length, 1);
+  await handleAppendMessage({
+    params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'Patrol report', turnId: pending.turnId,
+      runnerEpoch: pending.envelope.payload.runnerEpoch, participantId: pending.envelope.payload.participantId,
+    }),
+  }, { authenticatedHost: { hostId: 'copilot' }, store });
+  assert.equal((await wake('pr_governance', [{ repo: 'acme/platform', kind: 'stalled_pr', prNumber: 42 }])).reason, 'enqueued');
+  const prWake = (await store.listPendingTurns('copilot')).find(({ turnId }) => turnId !== pending.turnId);
+  assert.ok(prWake);
+  const latest = await store.getProject('owner', projectId);
+  await store.saveProject('owner', { ...latest, archived: true }, { expected: latest });
+  assert.deepEqual(await filterQueuePendingTurns(store, [prWake], { forHostPoll: true }), []);
+  assert.equal(await store.getPendingTurn('copilot', prWake.turnId), null);
+  for (const index of ['queueActiveTurns', 'superMasterActiveTurns']) {
+    assert.equal((await store.getSession(sessionId))[index]?.[prWake.turnId], undefined);
+  }
+});
+
+for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_before_transport', 'lost_pending',
+  'polled_then_revoked', 'replaced_pending']) {
+  test(`Project patrol ${scenario} recovery fences unfinished dispatch and releases the correct turn`, async (t) => {
+    const store = await fixture(t, ownerMembers);
+    const dispatch = require('../src/lib/sessionTurnDispatch');
+    const { wakeProjectLeadOnPatrol } = require('../src/lib/projectPatrolWake');
+    const member = ownerMembers[0];
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
+    const project = await store.getProject('owner', projectId);
+    const host = await store.getHost('dsh');
+    await store.upsertHost({ ...host, controlPlane: { scopedTools: true } });
+    const deny = () => store.upsertHost({ ...host, controlPlane: { scopedTools: false } });
+    const send = dispatch.dispatchTurnStartReliably;
+    let delivery;
+    t.mock.method(dispatch, 'dispatchTurnStartReliably', (s, hostId, envelope, opts) => send(s, hostId, envelope, {
+      ...opts,
+      beforeSend: async () => {
+        delivery = await store.getPendingTurn(hostId, envelope.turnId);
+        assert.ok(delivery);
+        assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+        assert.ok(await store.getPendingTurn(hostId, envelope.turnId), 'An in-flight writer still owns its pending row');
+        const registered = await opts.beforeSend();
+        if (scenario === 'transport_veto') await deny();
+        if (scenario === 'lost_before_transport') await store.ackPendingTurn(hostId, envelope.turnId);
+        if (scenario === 'ambiguous_dispatch_error') throw new Error('test: storage reply lost after registration');
+        return registered;
+      },
+    }));
+    const result = await wakeProjectLeadOnPatrol({ store, member, project, source: 'pr_governance',
+      findings: [{ kind: 'stalled_pr', repo: 'acme/platform', prNumber: 42 }] });
+    assert.ok(delivery);
+    const { turnId } = delivery;
+    const assertActive = async (active) => {
+      const current = await store.getSession(sessionId);
+      assert.equal(Boolean(current.queueActiveTurns?.[turnId]), active);
+      assert.equal(Boolean(current.superMasterActiveTurns?.[turnId]), active);
+    };
+    if (['transport_veto', 'ambiguous_dispatch_error', 'lost_before_transport'].includes(scenario)) {
+      assert.equal(result.reason, scenario === 'ambiguous_dispatch_error' ? 'wake_failed' : 'dispatch_deferred');
+    } else if (scenario === 'replaced_pending') {
+      assert.equal(result.reason, 'enqueued');
+      const replacement = await store.enqueuePendingTurn('dsh', turnId, delivery.envelope, { ttlMs: 120_000 });
+      assert.notEqual(replacement.expiresAt, delivery.expiresAt);
+      assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+      assert.deepEqual(await store.getPendingTurn('dsh', turnId), replacement);
+      assert.equal((await store.getSession(sessionId)).queueActiveTurns[turnId].pollExposedAt, undefined);
+      assert.equal((await filterQueuePendingTurns(store, [replacement], { forHostPoll: true })).length, 1);
+      await assertActive(true);
+      return;
+    } else {
+      assert.equal(result.reason, 'enqueued');
+      if (scenario === 'polled_then_revoked') {
+        assert.equal((await filterQueuePendingTurns(store, [delivery], { forHostPoll: true })).length, 1);
+        await deny();
+        assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+        assert.equal(await store.getPendingTurn('dsh', turnId), null, 'Revoked delivery must not occupy the pending queue');
+      } else {
+        await store.ackPendingTurn('dsh', turnId);
+      }
+      await assertActive(true);
+      const started = Date.now();
+      const recover = (now, activeTurnIds = []) => recoverHostQueues(store, 'dsh', {
+        idle: true, activeSessionIds: [], activeTurnIds, now, orphanIdleGraceMs: 1, orphanIdleConfirmMs: 50,
+      });
+      await recover(started + 10, [turnId]);
+      await assertActive(true);
+      await recover(started + 20);
+      await assertActive(true);
+      await recover(started + 100);
+    }
+    assert.equal(await store.getPendingTurn('dsh', turnId), null);
+    await assertActive(false);
+  });
+}
+
+test('only the production Project shows its owner’s current failed canary', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const canary = require('../src/lib/postDeployCanary');
+  const { loadProjectPatrolEvidence } = require('../src/lib/projects');
+  const primary = make({ primaryRepo: 'cloga/web-agent-hub' });
+  const additional = make({ primaryRepo: 'other/repo', additionalRepos: ['cloga/web-agent-hub'] }, { projectId: 'proj_additional' });
+  t.mock.method(canary, 'readPostDeployCanary', async () => ({
+    status: 'failed', releaseSha: 'a'.repeat(40), observedAt: now, memberId: 'owner',
+    hosts: [{ hostId: 'private-host' }], fallbackReason: 'private-details',
+  }));
+  const read = (owner) => loadProjectPatrolEvidence(store, owner, [primary, additional], Date.now());
+  const rows = await read('owner');
+  assert.deepEqual(rows.get(primary.projectId).postDeployCanary, { status: 'failed', releaseSha: 'a'.repeat(40), observedAt: now });
+  assert.equal(rows.get(additional.projectId).postDeployCanary, undefined);
+  assert.equal((await read('other')).get(primary.projectId).postDeployCanary, undefined);
 });
 const directSession = (store, memberId = 'owner') => store.createSession({
   memberId, hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',

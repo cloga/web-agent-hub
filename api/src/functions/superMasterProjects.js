@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, findMemberById } = require('../lib/auth');
-const { applyProjectInput, normalizeRepo, projectError, validateFields } = require('../lib/projects');
+const { applyProjectInput, loadProjectStatusSnapshots, normalizeRepo, projectError, validateFields } = require('../lib/projects');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
@@ -52,10 +52,13 @@ async function listProjects(store, memberId, query) {
   if (repoFilter !== null && !repo) {
     throw projectError(400, 'INVALID_PROJECT', 'Invalid repo filter.');
   }
-  const projects = await store.listProjects(memberId);
-  return projects.filter((project) => (includeArchived === 'true' || !project.archived)
-    && (!repo || [project.primaryRepo, ...project.additionalRepos].some((value) => normalizeRepo(value) === repo)))
-    .map(projectSummary);
+  const projects = (await store.listProjects(memberId)).filter((project) => (includeArchived === 'true' || !project.archived)
+    && (!repo || [project.primaryRepo, ...project.additionalRepos].some((value) => normalizeRepo(value) === repo)));
+  const snapshots = await loadProjectStatusSnapshots(store, memberId, projects);
+  return projects.map((project) => ({
+    ...projectSummary(project),
+    ...(snapshots.has(project.projectId) ? { statusSnapshot: snapshots.get(project.projectId) } : {}),
+  }));
 }
 
 async function createProject(request, store, memberId) {

@@ -8,6 +8,7 @@ const { eligibleMemory, hasSensitiveMemoryContent, projectRepoScopes, sortHubMem
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
 const { normalizeGithubRepo } = require('./githubRepoAddress');
+const { mapWithConcurrency } = require('./storeShared');
 
 const PROJECT_ID = /^proj_[a-z0-9-]{1,64}$/;
 const RESOURCE_ID = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -255,7 +256,7 @@ async function resolveProjectOrderCoordinator(store, order, { includeRollingOver
 function isProjectBackgroundWakeSource(message) {
   const kind = message?.superMasterVerificationMeta?.kind;
   return message?.role === 'system'
-    && ['work_order_followup', 'dependency_upstream_stalled', 'lead_triage_handback'].includes(kind);
+    && ['work_order_followup', 'dependency_upstream_stalled', 'lead_triage_handback', 'project_patrol'].includes(kind);
 }
 
 function projectBackgroundWakeFields(project, session) {
@@ -447,7 +448,41 @@ function projectMatchingHosts(project, hosts, nowMs) {
     || a.hostId.localeCompare(b.hostId)).slice(0, 20);
 }
 
-function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, nowMs }) {
+async function loadProjectPatrolEvidence(store, memberId, projects, nowMs) {
+  const { buildFactoryPatrolFinding, METAMONITOR_STATE_KEY } = require('./factoryMetamonitor');
+  const { readProjectPrStalls } = require('./prGovernancePatrol');
+  const { readPostDeployCanary } = require('./postDeployCanary');
+  const { SOURCE_REPO } = require('./postMergeDeployEvidence');
+  const repos = projects.flatMap(projectRepos);
+  const [slot, stalls, canary] = await Promise.all([
+    store.getProtocolProbe(METAMONITOR_STATE_KEY, { readOnly: true }),
+    readProjectPrStalls(store, memberId, repos, nowMs),
+    projects.some(({ primaryRepo }) => primaryRepo === SOURCE_REPO) ? readPostDeployCanary(store) : null,
+  ]);
+  const active = slot?.value?.owner === memberId ? slot.value.alerts?.active || [] : [];
+  return new Map(projects.map((project) => {
+    const factoryAlerts = active.flatMap((alert) => {
+      if (alert.status !== 'open' || alert.severity !== 'P0') return [];
+      const { plane, state } = alert;
+      const causes = (alert.causes || []).filter(({ projectId }) => projectId === project.projectId)
+        .map((cause) => buildFactoryPatrolFinding({ ...cause, plane, state })).filter(Boolean)
+        .slice(0, 6).map(({ roomId, workOrderId, reason }) => ({ roomId, ...(workOrderId ? { workOrderId } : {}), reason }));
+      return causes.length ? [{ plane, state, severity: 'P0', causes }] : [];
+    }).slice(0, 3);
+    const scopedRepos = projectRepos(project);
+    const prStalls = stalls.filter(({ repo }) => scopedRepos.includes(repo));
+    const failed = project.primaryRepo === SOURCE_REPO && canary?.status === 'failed' && canary.memberId === memberId;
+    return [project.projectId, {
+      factoryAlerts, prStalls: prStalls.slice(0, 6), prStallCount: prStalls.length,
+      ...(failed ? { postDeployCanary: { status: 'failed',
+        releaseSha: /^[a-f0-9]{40}$/.test(canary.releaseSha) ? canary.releaseSha : null,
+        observedAt: Number.isFinite(Date.parse(canary.observedAt)) ? new Date(canary.observedAt).toISOString() : null,
+      } } : {}),
+    }];
+  }));
+}
+
+function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, patrol, nowMs }) {
   const repos = projectRepos(project);
   const matchingHosts = hosts.flatMap((host) => {
     if (!host.registered || !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false
@@ -477,7 +512,73 @@ function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, ph
     title: compact(order.title, 120), status: compact(order.status, 40),
     verificationStatus: compact(order.verificationStatus, 40), updatedAt: orderTime(order),
   }));
-  return { primaryRepo: repos[0], additionalRepos: repos.slice(1), hosts: matchingHosts, workOrders: activeOrders };
+  return {
+    primaryRepo: repos[0], additionalRepos: repos.slice(1), hosts: matchingHosts, workOrders: activeOrders,
+    patrol: patrol || { factoryAlerts: [], prStalls: [], prStallCount: 0 },
+  };
+}
+
+function projectOrderSignals(order) {
+  const { status, verificationStatus } = order;
+  const closed = order.closed === true || order.closedAt || order.archivedAt || order.humanResolvedAt || order.supersededBy
+    || order.supersededByWorkOrderId || order.supersededAt || order.autoArchivedReason === 'superseded'
+    || order.revokedAt || order.stoppedAt || order.cancelledAt || CLOSED.has(status) || CLOSED.has(verificationStatus);
+  return {
+    closed,
+    active: !closed && ACTIVE.has(status),
+    pending: !closed && (VERIFYING.has(verificationStatus) || status === 'pending_verification'),
+    waiting: !closed && (status === 'needs_human_decision'
+      || verificationStatus === 'needs_human_decision' || hasHumanBoundary(order) || order.pendingApproval === true),
+    queuedBlocked: !closed && BLOCKED.has(status),
+  };
+}
+
+async function loadProjectStatusSnapshots(store, memberId, projects, nowMs = Date.now()) {
+  const activeProjects = projects.filter((project) => !project.archived);
+  if (!activeProjects.length) return new Map();
+  const [sessions, hosts, nodes, patrolById] = await Promise.all([
+    store.listSessionsForMember(memberId), store.listHosts(), store.listAgentNodes(),
+    loadProjectPatrolEvidence(store, memberId, activeProjects, nowMs),
+  ]);
+  const projectById = new Map(activeProjects.map((project) => [project.projectId, project]));
+  const sessionById = new Map(sessions.filter((session) => session.memberId === memberId).map((s) => [s.sessionId, s]));
+  const hostById = new Map(hosts.map((host) => [host.hostId, host]));
+  const nodeById = new Map(nodes.map((node) => [node.agentId, node]));
+  const ledgers = [...sessionById.values()].filter((session) => !session.hidden && (
+    session.kind === 'room' || session.isSuperMaster
+    || (projectById.has(session.projectId) && isReadableProjectPhase(projectById.get(session.projectId), session))));
+  const workOrders = (await mapWithConcurrency(ledgers, 4,
+    ({ sessionId }) => store.listWorkOrders(sessionId, 200, { includeAll: true, projection: 'summary' }))).flat()
+    .filter((order) => !isInternalWorkOrder(order) && (!order.createdBy?.memberId || order.createdBy.memberId === memberId));
+  return new Map(activeProjects.map((project) => {
+    let activeCount = 0, pendingVerificationCount = 0, waitingOnOwnerCount = 0, blockedCount = 0;
+    for (const order of workOrders) {
+      const ledger = sessionById.get(order.roomId);
+      if (!ledger || !isProjectWorkOrder(project, order, ledger)) continue;
+      const signals = projectOrderSignals(order);
+      if (signals.active) activeCount++;
+      if (signals.pending) pendingVerificationCount++;
+      if (signals.waiting) waitingOnOwnerCount++;
+      if (signals.queuedBlocked) blockedCount++;
+    }
+    const patrol = patrolById.get(project.projectId);
+    const failedCanary = Boolean(patrol.postDeployCanary);
+    const patrolAlertCount = patrol.factoryAlerts.length + patrol.prStallCount + Number(failedCanary);
+    const lead = sessionById.get(project.coordinatorSessionId);
+    const node = nodeById.get(lead?.hostId);
+    const coordinatorOnline = !project.coordinatorPending && isInteractiveProjectLead(lead) && matchesCoordinator(project, lead)
+      && node?.enabled !== false && !node?.disabled && isProjectHostHealthy(hostById.get(lead.hostId), nowMs);
+    const health = patrol.factoryAlerts.length || waitingOnOwnerCount || failedCanary ? 'red'
+      : patrol.prStallCount || blockedCount || !coordinatorOnline ? 'yellow' : 'green';
+    const blockers = [
+      patrolAlertCount ? `${patrolAlertCount} patrol` : '', blockedCount ? `${blockedCount} queued/blocked` : '',
+      failedCanary ? 'canary failed' : '', !coordinatorOnline ? 'Lead offline' : '',
+    ].filter(Boolean);
+    const statusLine = [`${activeCount} active, ${pendingVerificationCount} pending verification`,
+      `${waitingOnOwnerCount} waiting on owner`, blockers.join(', ')].filter(Boolean).join('; ').slice(0, 300);
+    return [project.projectId, { health, activeCount, pendingVerificationCount, waitingOnOwnerCount, patrolAlertCount,
+      statusLine, updatedAt: new Date(nowMs).toISOString() }];
+  }));
 }
 
 function buildProjectOverview({ project, sessions, workOrders, memories, hosts, nowMs }) {
@@ -502,17 +603,12 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
   const recentCompleted = [];
   for (const order of rows) {
     const { status, verificationStatus } = order;
-    const closed = order.closed === true || order.closedAt || order.humanResolvedAt || order.supersededBy
-      || order.supersededByWorkOrderId || order.supersededAt || order.autoArchivedReason === 'superseded'
-      || order.revokedAt || order.stoppedAt || order.cancelledAt || CLOSED.has(status) || CLOSED.has(verificationStatus);
-    const waiting = !closed && (status === 'needs_human_decision'
-      || verificationStatus === 'needs_human_decision' || hasHumanBoundary(order) || order.pendingApproval === true);
-    const pending = !closed && (VERIFYING.has(verificationStatus) || status === 'pending_verification');
+    const { closed, waiting, pending, active, queuedBlocked } = projectOrderSignals(order);
     const completedAt = Date.parse(order.completedAt || order.finishedAt || orderTime(order));
     const completed = !closed && !waiting && !pending && DONE.has(status) && completedAt <= nowMs && completedAt >= nowMs - RECENT_MS;
-    if (!closed && ACTIVE.has(status)) counts.active++;
+    if (active) counts.active++;
     if (pending) counts.pendingVerification++;
-    if (!closed && BLOCKED.has(status)) counts.queuedBlocked++;
+    if (queuedBlocked) counts.queuedBlocked++;
     if (waiting) counts.waitingOnYou++;
     if (completed) counts.completedRecent++;
     const summary = {
@@ -537,6 +633,7 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 module.exports = {
   activeCoordinatorProject, activeProjectForLead, applyProjectInput, authenticateProjectCoordinator, authorizeProjectCoordinatorTool,
   buildProjectContextBlock, buildProjectDirectory, buildProjectOrchestrationPrompt, buildProjectOverview, chooseProjectHost,
+  loadProjectPatrolEvidence, loadProjectStatusSnapshots,
   isProjectBackgroundWakeSource, isReadableProjectPhase, projectBackgroundWakeFields, PROJECT_COORDINATOR_SCOPE_DENIED,
   canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
   enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,

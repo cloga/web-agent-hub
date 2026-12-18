@@ -17,7 +17,7 @@ const { loadGithubReadinessBindings, mergeAgentWithHeartbeat } = require('./host
 const {
   activeCoordinatorProject, applyProjectInput, authenticateProjectCoordinator, buildProjectDirectory, buildProjectOverview,
   chooseProjectHost, getProjectLeadLocalEditPolicy, isProjectSessionBusy, isProjectWorkOrder, isReadableProjectPhase, matchesCoordinator, matchesProjectPhase,
-  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
+  loadProjectPatrolEvidence, loadProjectStatusSnapshots, matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
   validateFields, validateProjectId,
 } = require('../lib/projects');
 
@@ -62,17 +62,20 @@ function ownerRoute(handler, hostCaller) {
 const handleProjectDirectory = ownerRoute(async (request, store, member, boundProject) => {
   const project = boundProject || await getProject(request, store, member);
   const nowMs = Date.now();
-  const [{ hosts, nodeMap }, sessions] = await Promise.all([
+  const [{ hosts, nodeMap }, sessions, patrolById] = await Promise.all([
     loadProjectHosts(store, { member, nowMs }),
     project.coordinatorSessionId && !project.archived && !project.coordinatorPending
       ? store.listSessionsForMember(project.ownerMemberId) : [],
+    project.archived ? new Map() : loadProjectPatrolEvidence(store, member.memberId, [project], nowMs),
   ]);
   const phaseById = new Map(sessions.filter((phase) => isReadableProjectPhase(project, phase)).map((phase) => [phase.sessionId, phase]));
   const active = await activeCoordinatorProject(store, phaseById.get(project.coordinatorSessionId));
   const workOrders = active?.projectId === project.projectId
     ? (await mapWithConcurrency([...phaseById.keys()], 4,
       (id) => store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }))).flat() : [];
-  return reply(200, buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, nowMs }));
+  return reply(200, buildProjectDirectory({
+    project, member, hosts, nodeMap, workOrders, phaseById, patrol: patrolById.get(project.projectId), nowMs,
+  }));
 }, async (request, store) => {
   const hostAuth = await authenticateHostRequestAsync(request, store);
   if (!hostAuth) return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };
@@ -134,7 +137,14 @@ async function overview(store, project) {
 }
 
 const handleProjects = ownerRoute(async (request, store, member) => {
-  if (request.method === 'GET') return reply(200, { projects: (await store.listProjects(member.memberId)).map(projectSettings) });
+  if (request.method === 'GET') {
+    const projects = await store.listProjects(member.memberId);
+    const snapshots = await loadProjectStatusSnapshots(store, member.memberId, projects);
+    return reply(200, { projects: projects.map((project) => ({
+      ...projectSettings(project),
+      ...(snapshots.has(project.projectId) ? { statusSnapshot: snapshots.get(project.projectId) } : {}),
+    })) });
+  }
   const project = applyProjectInput(await readJson(request), {
     ownerMemberId: member.memberId, projectId: `proj_${randomUUID()}`, nowMs: Date.now(),
   });

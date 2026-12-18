@@ -80,6 +80,16 @@ Project Lead is `orchestrate_only` on both adapters unless the Project Owner ena
 
 The composer resets the checkbox as it submits. The Hub checks the Owner and Project binding at dispatch, stores `localEditOverride: turn_once` on that user message, and never treats the badge or recovery history as authorization for a new turn. Turns that allow local edits run separately from steerable orchestration-only turns. The scoped directory and other Wave 2 tools remain available during the hard lock.
 
+### Project patrol and Chief status rollup
+
+PR governance routes stalls for configured primary and additional repositories to their active Project Leads, not Chief. The factory metamonitor delegates a persistent P0 only when all offending evidence identifies one active Project; mixed, fleet, cadence and unreadable alerts stay with Chief. Project-local causes of a mixed alert are still visible to that Project. An unavailable Lead leaves a recorded wake outcome and does not redirect that Project's findings to Chief.
+
+Automatic patrol turns use the same runner lease and durable pending queue as other Project Lead background turns. They require a healthy, online read-only host with the bound primary checkout, carry at most six structured findings, and have a one-hour cooldown per Project and patrol source. They cannot inherit interactive local-edit grants.
+
+A rejected unexposed dispatch releases both turn registrations and removes only its matching pending delivery. After host poll exposure, recovery waits for a terminal receipt or confirmed idle heartbeats. A missed factory sweep cadence remains a Chief alert even when the same alert includes Project-local room failures.
+
+`get_project_directory` reads scoped factory causes, recent confirmed PR stalls, and the current failed production canary only for the Hub Project and its canary owner. Both Project list routes expose a deterministic `statusSnapshot`: red for P0, owner waits or a failed canary; yellow for PR stalls, queued/blocked orders or a Lead offline; otherwise green. List responses provide counts and a short status line rather than patrol details. No reads contact GitHub or invoke a model.
+
 ## Project sidebar navigation
 
 - **verified_at:** 2026-12-18
