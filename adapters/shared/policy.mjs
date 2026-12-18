@@ -119,6 +119,12 @@ export function needsSeparateProjectLeadTurn(payload, running, trustedInteractiv
   return activePolicy !== resolveTurnLocalEditPolicy(payload, trustedInteractive);
 }
 
+export function canSteerProjectLeadParent(payload, running, trustedInteractive) {
+  const expectedParent = payload.sessionRole === 'project_coordinator' && payload.projectLeadSteerParentTurnId;
+  return (!expectedParent || expectedParent === running.turnId)
+    && !needsSeparateProjectLeadTurn(payload, running, trustedInteractive);
+}
+
 export function resolveTurnExecutionMode(payload, localEditPolicy) {
   const rawMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
   const mode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawMode) ? rawMode : 'hitl';

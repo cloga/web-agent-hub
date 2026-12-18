@@ -18,7 +18,7 @@ import {
   isToolAllowedUnderLocalEditPolicy,
   isSuperMasterRestrictedLocalEditPolicy,
   isPermissionAllowedUnderLocalEditPolicy,
-  needsSeparateProjectLeadTurn,
+  canSteerProjectLeadParent,
   resolveMemberWorkspace,
   resolveTurnExecutionMode,
   resolveTurnLocalEditPolicy,
@@ -1093,9 +1093,7 @@ export class WebAgentHubBridge {
 
   async _trySteerRunningTurn(env, queueKey, running, nativeSteer) {
     const { sessionId, turnId, payload = {} } = env;
-    const projectLead = payload.sessionRole === 'project_coordinator';
-    if (needsSeparateProjectLeadTurn(payload, running, env[TRUSTED_INTERACTIVE_START])
-      || (projectLead && payload.projectLeadSteerParentTurnId && payload.projectLeadSteerParentTurnId !== running.turnId)) return false;
+    if (!canSteerProjectLeadParent(payload, running, env[TRUSTED_INTERACTIVE_START])) return false;
     const controller = nativeSteer ? new AbortController() : null;
     if (controller) {
       // Keep ambiguous SDK delivery visible to heartbeat recovery until it resolves.
@@ -1107,7 +1105,7 @@ export class WebAgentHubBridge {
     try {
       const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
       if (controller?.signal.aborted) return true;
-      if (this.activeSessionTurns.get(queueKey) !== running || ((nativeSteer || projectLead) && running.closing) || this.stopped) return false;
+      if (this.activeSessionTurns.get(queueKey) !== running || ((nativeSteer || running.projectLeadLocalEditPolicy) && running.closing) || this.stopped) return false;
       const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
       if (!prompt || typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
@@ -2057,8 +2055,7 @@ export class WebAgentHubBridge {
       const queueKey = resolveTurnQueueKey(sid, env.payload?.participantId);
       const deliveryMode = String((env.payload && env.payload.deliveryMode) || 'normal').toLowerCase();
       const running = sid ? this.activeSessionTurns.get(queueKey) : null;
-      const interactiveChief = isInteractiveSuperMaster(env.payload);
-      const coordinatorSteer = interactiveChief || env.payload?.sessionRole === 'project_coordinator'
+      const coordinatorSteer = isInteractiveSuperMaster(env.payload) || env.payload?.sessionRole === 'project_coordinator'
         || Boolean(running?.projectLeadLocalEditPolicy);
 
       const externallyLocked = Boolean(!running && sid && this._isExternallyLocked(sid));
@@ -2149,7 +2146,7 @@ export class WebAgentHubBridge {
 
       if (running) {
         const nativeSteer = nativeSuperMasterSteer(running);
-        if (deliveryMode === 'steer' && (!interactiveChief || nativeSteer)) {
+        if (deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
           if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !coordinatorSteer });
           if (nativeSteer) {
