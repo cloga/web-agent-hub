@@ -185,7 +185,7 @@ function resolveRequiredBaseline(repoRoot, baseRef, git) {
   let baseline = baseRef;
   if (!baseline) {
     const mergeBase = gitResult(repoRoot, git, ['merge-base', 'origin/main', 'HEAD']);
-    baseline = mergeBase.status === 0 ? mergeBase.stdout.trim() : 'HEAD^';
+    baseline = mergeBase.status === 0 ? 'origin/main' : 'HEAD^';
   }
   const resolved = gitResult(repoRoot, git, ['rev-parse', '--verify', '--end-of-options', `${baseline}^{commit}`]);
   if (resolved.status !== 0) {
@@ -202,24 +202,36 @@ export function verifyAdapterVersionFloor({
   const currentVersions = verifyAdapterVersions(repoRoot);
   const baseline = resolveRequiredBaseline(repoRoot, baseRef, git);
 
-  const readBaselinePackage = (file) => {
-    const res = gitResult(repoRoot, git, ['show', `${baseline}:${file}`]);
-    if (res.status !== 0) throw new Error(`Adapter version baseline ${baseline} is missing ${file}`);
+  const readPackage = (commit, file) => {
+    const res = gitResult(repoRoot, git, ['show', `${commit}:${file}`]);
+    if (res.status !== 0) throw new Error(`Adapter version baseline ${commit} is missing ${file}`);
     let parsed;
     try {
       parsed = JSON.parse(res.stdout);
     } catch {
-      throw new Error(`Adapter version baseline ${baseline} has invalid JSON in ${file}`);
+      throw new Error(`Adapter version baseline ${commit} has invalid JSON in ${file}`);
     }
     if (!validSemver(parsed?.version)) {
-      throw new Error(`Adapter version baseline ${baseline} has invalid version in ${file}: ${parsed?.version}`);
+      throw new Error(`Adapter version baseline ${commit} has invalid version in ${file}: ${parsed?.version}`);
     }
     return parsed;
   };
 
-  const baseDsh = readBaselinePackage(DSH_PACKAGE_FILE);
+  const parentsResult = gitResult(repoRoot, git, ['show', '-s', '--format=%P', 'HEAD']);
+  if (parentsResult.status !== 0) throw new Error('Cannot read Git parents for the adapter version check.');
+  const parents = parentsResult.stdout.trim().split(/\s+/);
+  // PR CI can check out a merge commit; compare the source branch to the target.
+  const source = parents.length === 2 && parents.includes(baseline)
+    ? parents.find((parent) => parent !== baseline) : 'HEAD';
+  const forkResult = gitResult(repoRoot, git, ['merge-base', '--all', baseline, source]);
+  const fork = forkResult.stdout?.trim();
+  if (forkResult.status !== 0 || !/^[a-f0-9]{40,64}$/.test(fork)) {
+    throw new Error('Adapter version guard requires a unique merge base with the target.');
+  }
+
+  const baseDsh = readPackage(baseline, DSH_PACKAGE_FILE);
   const baseVersions = {
-    'copilot-cli': readBaselinePackage(COPILOT_PACKAGE_FILE).version,
+    'copilot-cli': readPackage(baseline, COPILOT_PACKAGE_FILE).version,
     dsh: baseDsh.version,
   };
   const minShellVersion = JSON.parse(fs.readFileSync(path.join(repoRoot, DSH_PACKAGE_FILE), 'utf8')).dsh.minShellVersion;
@@ -228,7 +240,15 @@ export function verifyAdapterVersionFloor({
     const cmp = compareSemver(currentVersions[adapter], baseVersions[adapter]);
     if (cmp < 0) {
       errors.push(`${adapter} version downgrade detected: baseline ${baseVersions[adapter]} -> current ${currentVersions[adapter]} (version must not decrease).`);
-    } else if (adapter === 'dsh' && cmp === 0 && minShellVersion !== baseDsh.dsh?.minShellVersion) {
+    }
+    if (cmp === 0 && fork !== baseline) {
+      const file = adapter === 'dsh' ? DSH_PACKAGE_FILE : COPILOT_PACKAGE_FILE;
+      if (compareSemver(baseVersions[adapter], readPackage(fork, file).version) > 0
+        && compareSemver(readPackage(source, file).version, baseVersions[adapter]) === 0) {
+        errors.push(`${adapter} adapter version collision: the PR and target independently claimed ${baseVersions[adapter]}. Choose a newer version.`);
+      }
+    }
+    if (adapter === 'dsh' && cmp === 0 && minShellVersion !== baseDsh.dsh?.minShellVersion) {
       errors.push('DSH minShellVersion changes require a new shell package version.');
     }
   }

@@ -201,7 +201,7 @@ export function detectChanges({ cwd = root, base, files: explicitFiles, env = pr
   }
   if (!baseline) return fallback(unusableRef ? `cannot determine merge base for ${unusableRef}: no common ancestor`
     : `cannot resolve Git baseline (${base ?? 'origin/main, main or HEAD~1'})`);
-  if (explicitFiles) return { files: explicitFiles, mergeBase };
+  if (explicitFiles) return { files: explicitFiles, mergeBase, baseline };
 
   const diff = ['diff', '--name-status', '--no-renames', '--no-ext-diff', '--no-textconv', '-z'];
   const sources = [
@@ -312,8 +312,8 @@ export function runFast(args, { env = process.env, log = console.log, git, run =
     ? { files: explicitFiles } : !explicitFiles && hasGitScopeOverride(childEnv)
       ? { files: [], reason: 'Git scope is overridden by an unaudited environment setting' }
       : detectChanges({ base: flags.base, files: explicitFiles, env: childEnv, git });
-  const { files, reason, mergeBase } = change;
-  if (mergeBase) childEnv.REPO_GUARDRAILS_BASE = mergeBase;
+  const { files, reason, baseline } = change;
+  if (baseline) childEnv.REPO_GUARDRAILS_BASE = baseline;
   const browserMode = flags.full || flags['with-browser'] ? 'all' : (flags.browser ?? false);
   const selected = selectChecks(files, { fallback: Boolean(reason), browser: browserMode });
   const api = !flags.full && !reason && selected.includes('api')

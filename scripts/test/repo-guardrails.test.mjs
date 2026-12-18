@@ -611,6 +611,56 @@ test('adapter version floor rejects version downgrades even without source chang
   assert.throws(() => verifyAdapterVersionFloor({ repoRoot: root, baseRef }), /downgrade|must not decrease|4\.5\.6.*4\.5\.5/i);
 });
 
+test('independent adapter bumps may not claim the same already-released version', (t) => {
+  const { root, git, baseRef, setVersions } = adapterVersionFixture(t);
+  const commit = (message) => {
+    git('add', '.');
+    git('commit', '--quiet', '-m', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const competingVersions = { worker: '1.2.4', dsh: '4.5.7' };
+  setVersions(competingVersions);
+  const target = commit('Publish adapter versions on main');
+  git('update-ref', 'refs/remotes/origin/main', target);
+  git('switch', '--quiet', '-c', 'candidate', baseRef);
+  setVersions(competingVersions);
+  fs.appendFileSync(path.join(root, 'adapters/copilot-worker/src/runner.mjs'), 'export const candidateBehavior = true;\n');
+  commit('Independently claim the same versions');
+
+  const verify = (base = target) => verifyAdapterVersionFloor({ repoRoot: root, baseRef: base });
+  const rejectsBoth = (error) => {
+    assert.match(error.message, /copilot-cli.*version collision.*1\.2\.4/i);
+    assert.match(error.message, /dsh.*version collision.*4\.5\.7/i);
+    return true;
+  };
+  assert.throws(() => verify(), rejectsBoth);
+  assert.throws(() => verify(''), rejectsBoth);
+
+  git('switch', '--quiet', 'main');
+  git('merge', '--quiet', '--no-ff', '-m', 'Simulate GitHub PR checkout', 'candidate');
+  assert.throws(() => verify(), rejectsBoth);
+  setVersions({ worker: '1.2.5', dsh: '4.5.8' });
+  assert.deepEqual(verify().currentVersions, { 'copilot-cli': '1.2.5', dsh: '4.5.8' });
+});
+
+test('a branch forked after the release can keep both adapter versions unchanged', (t) => {
+  const { root, git, setVersions } = adapterVersionFixture(t);
+  setVersions({ worker: '1.2.4', dsh: '4.5.7' });
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'Publish versions before branching');
+  git('switch', '--quiet', '-c', 'candidate');
+  fs.appendFileSync(path.join(root, 'adapters/copilot-worker/src/runner.mjs'), 'export const candidateBehavior = true;\n');
+  git('commit', '--quiet', '-am', 'Change runtime only');
+  git('switch', '--quiet', 'main');
+  write(root, 'README.md', 'Another update to main.\n');
+  git('add', 'README.md');
+  git('commit', '--quiet', '-m', 'Advance main without adapter bumps');
+  const target = git('rev-parse', 'HEAD');
+  git('switch', '--quiet', 'candidate');
+  const result = verifyAdapterVersionFloor({ repoRoot: root, baseRef: target });
+  assert.deepEqual(result.currentVersions, result.baseVersions);
+});
+
 test('DSH minShellVersion must be supported by the package and change only with a shell release', (t) => {
   const { root, baseRef, setVersions } = adapterVersionFixture(t);
   setVersions({ minShellVersion: '5.0.0' });

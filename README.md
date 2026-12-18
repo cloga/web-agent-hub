@@ -90,6 +90,10 @@ fast mode runs all non-browser core checks; pass `--base HEAD~1` explicitly to
 check just the last commit and worktree changes. Affected API/Web contract tests
 run even when their test files live in the other suite.
 
+Adapter guardrails compare release versions with the target commit, not just
+the branch point. If both sides independently claim the same new adapter
+version, use a newer version; runtime-only edits can keep the existing version.
+
 For Git-discovered, API-only changes, local fast mode follows static CommonJS
 and ESM dependencies in reverse to run affected API tests, including changed
 and newly added standalone tests. Pinned legacy tests with opaque dependencies

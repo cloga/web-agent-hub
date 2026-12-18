@@ -6066,44 +6066,49 @@ button.queue-item-quote:hover {
 }
 
 .msg-actions.has-reply-provenance {
-  flex-wrap: wrap;
+  position: relative;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+.has-reply-provenance .msg-action-more {
+  display: inline-flex;
+}
+
+.has-reply-provenance .msg-action-btn.is-overflowed {
+  position: absolute;
+  inset-inline-start: 0;
+  visibility: hidden;
+}
+
+.has-reply-provenance .msg-action-copy .msg-action-label {
+  min-width: 3em;
 }
 
 .reply-provenance {
-  flex: 0 0 100%;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-muted);
-  overflow-wrap: anywhere;
-}
-
-.reply-provenance > summary {
-  min-height: 34px;
-  padding: 7px 4px;
-  cursor: pointer;
-}
-
-.reply-provenance-fields {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  max-width: calc(100% - 18px);
-  vertical-align: top;
-}
-
-.reply-provenance-fields > span {
-  min-width: 0;
 }
 
 .reply-provenance .turn-duration-meta {
+  font: inherit;
   opacity: 1;
   margin: 0;
   padding: 0;
 }
 
 .reply-provenance-details {
-  padding: 2px 4px 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .composer-menu-option svg {

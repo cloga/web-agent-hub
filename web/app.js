@@ -8216,12 +8216,20 @@
     }
   }
 
-  function openMsgMoreMenu({ anchorBtn, msgRow, previewText, primaryItems, secondaryItems }) {
+  function openMsgMoreMenu({ anchorBtn, msgRow, previewText, primaryItems, secondaryItems, provenance }) {
     if (activeMsgMenu && activeMsgMenu.anchorBtn === anchorBtn) {
       closeMsgMoreMenu();
       return;
     }
     closeMsgMoreMenu();
+
+    const appendProvenance = (container) => {
+      if (!provenance) return;
+      const info = document.createElement('div');
+      info.className = 'reply-provenance-details';
+      info.textContent = provenance;
+      container.appendChild(info);
+    };
 
     if (isMobileActionSheetViewport()) {
       const backdrop = document.createElement('div');
@@ -8287,6 +8295,7 @@
       }
       for (const item of sec) appendSheetItem(item);
       sheet.appendChild(list);
+      appendProvenance(list);
 
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
@@ -8331,7 +8340,7 @@
     popover.className = 'msg-more-popover';
     popover.setAttribute('role', 'menu');
 
-    for (const item of (Array.isArray(secondaryItems) ? secondaryItems : [])) {
+    for (const item of [...primaryItems, ...secondaryItems]) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'msg-more-popover-item';
@@ -8360,6 +8369,7 @@
       });
       popover.appendChild(btn);
     }
+    appendProvenance(popover);
 
     popover.style.visibility = 'hidden';
     document.body.appendChild(popover);
@@ -8484,6 +8494,77 @@
     });
   }
 
+  const observedReplyActions = new Map();
+  let replyActionsObserver;
+
+  function measureReplyActions(actions, width, compact) {
+    const provenance = actions.querySelector('.reply-provenance');
+    const more = actions.querySelector('.msg-action-more');
+    const buttons = [...actions.querySelectorAll('.msg-action-btn:not(.msg-action-more)')];
+    const gap = parseFloat(getComputedStyle(actions).columnGap);
+    const widths = buttons.map((btn) => btn.getBoundingClientRect().width + gap);
+    const moreWidth = more.getBoundingClientRect().width + gap;
+    const textWidth = provenance.scrollWidth;
+    let visible = compact ? buttons.findIndex((btn) => btn.classList.contains('msg-action-secondary')) : buttons.length;
+    if (visible < 0) visible = buttons.length;
+    let used = widths.slice(0, visible).reduce((sum, size) => sum + size, 0);
+    const showMore = visible < buttons.length || used + textWidth > width;
+    if (showMore) {
+      used += moreWidth;
+      // Protect quote and copy before spending the remaining space on text.
+      while (visible > 0) {
+        const secondary = buttons[visible - 1].classList.contains('msg-action-secondary');
+        if (used + (secondary ? textWidth : Math.min(textWidth, 24)) <= width) break;
+        used -= widths[--visible];
+      }
+    }
+    return () => {
+      if (activeMsgMenu?.anchorBtn === more
+        && (!showMore || buttons.some((btn, i) => btn.classList.contains('is-overflowed') !== (i >= visible)))) {
+        closeMsgMoreMenu();
+      }
+      buttons.forEach((btn, i) => btn.classList.toggle('is-overflowed', i >= visible));
+      more.classList.toggle('is-overflowed', !showMore);
+      more.setAttribute('aria-haspopup', compact ? 'dialog' : 'menu');
+    };
+  }
+
+  function syncReplyActionObservers(container) {
+    const bars = [...container.querySelectorAll('.has-reply-provenance')];
+    if (!replyActionsObserver && bars.length) {
+      const compact = window.matchMedia('(max-width: 768px), (hover: none)');
+      const applyLayouts = (entries) => {
+        const updates = [];
+        for (const [actions, width] of entries) {
+          if (!observedReplyActions.has(actions) || !width || observedReplyActions.get(actions) === width) continue;
+          observedReplyActions.set(actions, width);
+          updates.push(measureReplyActions(actions, width, compact.matches));
+        }
+        updates.forEach((apply) => apply());
+      };
+      replyActionsObserver = new ResizeObserver((entries) => {
+        applyLayouts(entries.map(({ target, contentRect }) => [target, contentRect.width]));
+      });
+      compact.addEventListener('change', () => {
+        const entries = [...observedReplyActions.keys()].map((actions) => {
+          observedReplyActions.set(actions, 0);
+          return [actions, actions.getBoundingClientRect().width];
+        });
+        applyLayouts(entries);
+      });
+    }
+    for (const actions of observedReplyActions.keys()) {
+      if (container.contains(actions)) continue;
+      replyActionsObserver.unobserve(actions);
+      observedReplyActions.delete(actions);
+    }
+    for (const actions of bars) {
+      if (observedReplyActions.has(actions)) continue;
+      observedReplyActions.set(actions, 0);
+      replyActionsObserver.observe(actions);
+    }
+  }
+
   function computeMessagesRenderSignature(list) {
     return JSON.stringify(Array.isArray(list) ? list : []);
   }
@@ -8538,8 +8619,32 @@
     for (const candidate of candidates) {
       const completed = candidate._completedTimeline;
       const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
+      let carriedMenuButton = null;
+      if (old && old._renderSignature === candidate._renderSignature) {
+        const nextActions = candidate.querySelector('.has-reply-provenance');
+        const previousActions = nextActions && old.querySelector('.has-reply-provenance');
+        if (previousActions) {
+          const previousButtons = previousActions.querySelectorAll('.msg-action-btn');
+          nextActions.querySelectorAll('.msg-action-btn').forEach((btn, i) => {
+            const prev = previousButtons[i];
+            btn.classList.toggle('is-overflowed', Boolean(prev?.classList.contains('is-overflowed')));
+            if (btn.classList.contains('msg-action-more') && prev?.hasAttribute('aria-haspopup')) {
+              btn.setAttribute('aria-haspopup', prev.getAttribute('aria-haspopup'));
+              if (prev === activeMsgMenu?.anchorBtn) {
+                carriedMenuButton = btn;
+                candidate.classList.add('has-open-menu');
+                btn.setAttribute('aria-expanded', 'true');
+              }
+            }
+          });
+        }
+      }
       const same = old && old._renderSignature === candidate._renderSignature && (old.isEqualNode(candidate)
         || (candidate.classList.contains('dispatch-notice-row') && old.firstElementChild.isEqualNode(candidate.firstElementChild)));
+      if (carriedMenuButton && !same) {
+        candidate.classList.remove('has-open-menu');
+        carriedMenuButton.setAttribute('aria-expanded', 'false');
+      }
       const reuseDispatchGroup = old?._dispatchGroup && candidate._dispatchGroup;
       const live = candidate._liveTurn;
       const reuseLive = live && old?._liveTurn;
@@ -8591,6 +8696,10 @@
       const next = cursor.nextElementSibling;
       cursor.remove();
       cursor = next;
+    }
+    if (container === els.messages) {
+      if (activeMsgMenu && !container.contains(activeMsgMenu.anchorBtn)) closeMsgMoreMenu();
+      syncReplyActionObservers(container);
     }
     if (focused?.isConnected && container.contains(focused) && document.activeElement === document.body) {
       focused.focus({ preventScroll: true });
@@ -9079,13 +9188,11 @@
     const recordedMs = meta.durationMs ?? message.durationMs;
     const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
     const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
-    const effortContext = requestedEffort ? `请求${requestedEffort}，未确认`
-      : modelDefault ? '模型默认，未确认' : configuredEffort ? `配置${configuredEffort}，未确认` : '未确认';
-    const modelContext = meta.configuredModel ? `配置 ${meta.configuredModel}，未确认`
-      : requestedModel ? `请求 ${requestedModel}，未确认` : '未确认';
     const fields = [
-      `模型：${evidence.model ? `响应报告 ${evidence.model}` : modelContext}`,
-      `推理：${observedEffort ? `响应报告${observedEffort}` : effortContext}`,
+      `模型：${evidence.model || meta.configuredModel || '未知'}`,
+      `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || '未知'}`,
+      `耗时：${durationMs === null ? '未知' : formatTurnDuration(durationMs, { live: false })}`,
+      `节点：${meta.replyNodeAlias || '未知'}`,
     ];
     const notes = [
       requestedModel && `请求模型：${requestedModel}`,
@@ -9094,39 +9201,28 @@
       requestedEffort ? `请求推理档位：${requestedEffort}` : modelDefault ? '模型默认：未指定推理档位' : '',
       configuredEffort && `配置推理档位：${configuredEffort}`,
       observedEffort ? `响应报告推理档位：${observedEffort}` : '实际推理档位未报告',
-      !measured && durationMs !== null && '耗时为关联提问与回复的时间差，非执行计时',
+      measured ? '耗时为执行计时' : durationMs !== null && '耗时为关联提问与回复的时间差，非执行计时',
       meta.effortFallback && '请求档位未被采用，已回退',
       meta.isOneTurnOverride && '仅本轮覆写',
     ].filter(Boolean);
 
-    const details = document.createElement('details');
-    details.className = 'reply-provenance';
-    const summary = document.createElement('summary');
-    summary.title = notes.join(' · ');
     const line = document.createElement('span');
-    line.className = 'reply-provenance-fields';
-    for (const field of fields) {
+    line.className = 'reply-provenance';
+    line.title = [fields.join(' · '), ...notes].join('\n');
+    for (const [i, field] of fields.entries()) {
+      if (i) line.append(' · ');
       const label = document.createElement('span');
       label.textContent = field;
+      if (i === 2 && durationMs !== null) {
+        const value = document.createElement('span');
+        value.className = 'turn-duration-meta';
+        value.textContent = field.slice('耗时：'.length);
+        label.textContent = '耗时：';
+        label.append(value);
+      }
       line.appendChild(label);
     }
-    const timing = document.createElement('span');
-    timing.textContent = durationMs === null ? '耗时：未记录' : measured ? '耗时：' : '耗时估算：';
-    if (durationMs !== null) {
-      const value = document.createElement('span');
-      value.className = 'turn-duration-meta';
-      value.textContent = formatTurnDuration(durationMs, { live: false });
-      timing.appendChild(value);
-    }
-    const node = document.createElement('span');
-    node.textContent = `节点：${meta.replyNodeAlias || '未记录'}`;
-    line.append(timing, node);
-    summary.appendChild(line);
-    const info = document.createElement('div');
-    info.className = 'reply-provenance-details';
-    info.textContent = summary.title;
-    details.append(summary, info);
-    return details;
+    return line;
   }
 
   const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
@@ -10939,7 +11035,7 @@
     }
     state.deferredRenderMessages = false;
     boundMessageWindow();
-    closeMsgMoreMenu();
+    if (!activeMsgMenu?.anchorBtn.closest('.has-reply-provenance')) closeMsgMoreMenu();
     const activeSession = getActiveSession();
     const phaseQuery = renderArchivedSuperMasterPhaseBar(activeSession);
     let phaseMatches = 0;
@@ -11573,12 +11669,9 @@
       if (m.content || !isUser || canReplyQuote) {
         const actions = document.createElement('div');
         actions.className = 'msg-actions';
-
-        let copyBtn = null;
-        if (m.content) {
-          copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
-          actions.appendChild(copyBtn);
-        }
+        const provenance = !inRoomRender && m.role === 'assistant' && !m._nativeHistory
+          && (isTurnTerminalMessage(m) || m.reasoningMeta) ? buildReplyProvenance(m, prompts.get(m.turnId)) : null;
+        const primaryItems = [];
 
         if (canReplyQuote) {
           const replyQuoteBtn = createMsgIconActionBtn({
@@ -11588,10 +11681,34 @@
             ariaLabel: '引用回复',
             extraClass: 'msg-action-reply',
           });
-          replyQuoteBtn.addEventListener('click', () => {
+          const quote = () => {
             setPendingReplyTo(buildReplyQuoteTarget(m, activeRoom));
-          });
+          };
+          replyQuoteBtn.addEventListener('click', quote);
           actions.appendChild(replyQuoteBtn);
+          primaryItems.push({
+            button: replyQuoteBtn,
+            icon: 'reply',
+            title: '引用回复',
+            desc: replyQuoteBtn.title,
+            onSelect: quote,
+          });
+        }
+        if (m.content) {
+          const copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
+          actions.appendChild(copyBtn);
+          primaryItems.push({
+            button: copyBtn,
+            icon: 'copy',
+            title: '复制消息',
+            desc: '复制此条消息完整正文',
+            onSelect: async () => {
+              if (await copyRawText(m.content)) {
+                flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
+                showMsgActionToast('已复制消息');
+              }
+            },
+          });
         }
 
         const turnBundle = msgToTurnBundle.get(m);
@@ -11622,6 +11739,17 @@
             },
           });
         }
+        if (canDispatch) {
+          secondaryItems.push({
+            key: 'dispatch',
+            icon: 'send',
+            title: '转为派单',
+            desc: '指定节点与模式生成正式工单',
+            onSelect: () => {
+              openDispatchModal({ message: m, sourceSession: activeRoom });
+            },
+          });
+        }
         if (showCopyTurn) {
           secondaryItems.push({
             key: 'copy-turn',
@@ -11635,19 +11763,8 @@
             },
           });
         }
-        if (canDispatch) {
-          secondaryItems.push({
-            key: 'dispatch',
-            icon: 'send',
-            title: '转为派单',
-            desc: '指定节点与模式生成正式工单',
-            onSelect: () => {
-              openDispatchModal({ message: m, sourceSession: activeRoom });
-            },
-          });
-        }
 
-        if (secondaryItems.length > 0) {
+        if (secondaryItems.length > 0 || provenance) {
           for (const item of secondaryItems) {
             const secondaryBtn = createMsgIconActionBtn({
               icon: item.icon,
@@ -11657,6 +11774,7 @@
               extraClass: 'msg-action-secondary',
             });
             secondaryBtn.addEventListener('click', item.onSelect);
+            item.button = secondaryBtn;
             actions.appendChild(secondaryBtn);
           }
           const moreBtn = createMsgIconActionBtn({
@@ -11666,36 +11784,9 @@
             ariaLabel: '更多操作',
             extraClass: 'msg-action-more',
           });
-          moreBtn.setAttribute('aria-haspopup', 'menu');
+          moreBtn.setAttribute('aria-haspopup', isMobileActionSheetViewport() ? 'dialog' : 'menu');
           moreBtn.setAttribute('aria-expanded', 'false');
-
-          const primaryItems = [];
-          if (canReplyQuote) {
-            primaryItems.push({
-              key: 'reply-quote',
-              icon: 'reply',
-              title: '引用回复',
-              desc: '在当前会话中引用此条消息并回复',
-              onSelect: () => {
-                setPendingReplyTo(buildReplyQuoteTarget(m, activeRoom));
-              },
-            });
-          }
-          if (m.content) {
-            primaryItems.push({
-              key: 'copy-msg',
-              icon: 'copy',
-              title: '复制消息',
-              desc: '复制此条消息完整正文',
-              onSelect: async () => {
-                const ok = await copyRawText(m.content || '');
-                if (ok) {
-                  if (copyBtn) flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
-                  showMsgActionToast('已复制消息');
-                }
-              },
-            });
-          }
+          if (provenance) moreBtn.classList.add('is-overflowed');
 
           const senderLabel = isUser
             ? (m.senderName || '我')
@@ -11707,12 +11798,14 @@
 
           moreBtn.addEventListener('click', (e) => {
             e.stopPropagation();
+            const overflowed = (items) => provenance ? items.filter(({ button }) => button.classList.contains('is-overflowed')) : items;
             openMsgMoreMenu({
               anchorBtn: moreBtn,
               msgRow: moreBtn.closest('.msg-row'),
               previewText,
-              primaryItems,
-              secondaryItems,
+              primaryItems: overflowed(primaryItems),
+              secondaryItems: overflowed(secondaryItems),
+              provenance: provenance?.title,
             });
           });
           actions.appendChild(moreBtn);
@@ -11720,10 +11813,9 @@
 
         if (!isUser) {
           globalThis.HubToolTelemetry?.decorateMessage(actions, m.reasoningMeta);
-          if (!inRoomRender && m.role === 'assistant' && !m._nativeHistory
-            && (isTurnTerminalMessage(m) || m.reasoningMeta)) {
+          if (provenance) {
             actions.classList.add('has-reply-provenance');
-            actions.appendChild(buildReplyProvenance(m, prompts.get(m.turnId)));
+            actions.appendChild(provenance);
           } else {
             const durationMs = resolveMessageDurationMs(m, prompts.get(inRoomRender ? m.replyToTurnId : m.turnId));
             if (durationMs !== null) {

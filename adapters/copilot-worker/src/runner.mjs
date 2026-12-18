@@ -3079,6 +3079,7 @@ export function createCopilotRunner({
       const mcpMeta = { servers: new Map() };
       let contextUsage = null;
       let assistantUsage = null;
+      let configuredModel = '';
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
       let confirmAskAbort;
@@ -3094,6 +3095,12 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (enteredSendAndWait && evType === 'session.model_change' && !ev.checkpoint && !ev.agentId && !ev.agent_id
+            && typeof evData.newModel === 'string') {
+            // Legacy effectiveModel can also come from session history and is not turn configuration.
+            const model = evData.newModel.trim();
+            configuredModel = model === 'auto' ? '' : model;
+          }
           if (enteredSendAndWait && !isAsk) {
             const usage = readCopilotUsageEvent(ev);
             if (usage && evType === 'session.usage_info') contextUsage = usage;
@@ -3243,6 +3250,7 @@ export function createCopilotRunner({
           text: state.fullText,
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
+          ...(configuredModel ? { configuredModel } : {}),
           responseEvidence: copilotReplyEvidence(state),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
           ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {

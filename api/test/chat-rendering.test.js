@@ -1495,10 +1495,16 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             };
             assertReceiptsAbsent();
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === (mode === 'room' ? 3 : 4),
-              'Context, verification and execution trace remain in every mode; single chat and Super Master add provenance');
-            check(Boolean(messages.querySelector('details.reply-provenance')) === (mode !== 'room'),
-              'Reply provenance disclosure is restricted to single chat and Super Master');
+            check(details.length === 3, 'Only context, verification and execution trace are disclosures');
+            const provenance = messages.querySelector('.msg-actions > .reply-provenance');
+            check(Boolean(provenance) === (mode !== 'room'), 'Only single chat and Super Master show inline provenance');
+            if (provenance) {
+              check(provenance.textContent === '模型：未知 · 推理：未知 · 耗时：1s · 节点：Fixture node',
+                'The footer uses the completion snapshot, with Unknown for missing fields');
+            }
+            const userActions = messages.querySelector('[data-message-id="ctx"] .msg-actions');
+            check(userActions?.children[0]?.classList.contains('msg-action-reply')
+              && userActions?.children[1]?.classList.contains('msg-action-copy'), 'User quote precedes copy');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             const disclosureKeys = new Set(details.map((el) => el.dataset.collapseKey));
             for (const el of details) el.open = true;
