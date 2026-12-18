@@ -344,11 +344,22 @@ function archivedSuperMasterResponse(session) {
   } };
 }
 
-async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
-  const authorized = (next) => isPrimaryPhase(next) && next.memberId === member.memberId
+function canAccessRolloverSuccessor(session, next, member, nodeMap) {
+  return isPrimaryPhase(next) && next.memberId === member.memberId
     && next.previousSessionId === session.sessionId
     && canMemberAccessSession(member, next, nodeMap.get(next.hostId) || null, nodeMap);
-  const forbidden = { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+}
+
+const forbiddenSuccessor = { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+
+async function rejectArchivedSuperMasterSend(store, session, member, nodeMap) {
+  const successorId = session.nextSessionId || session.rolloverTargetId;
+  const successor = successorId && await store.getSession(successorId);
+  if (successor && !canAccessRolloverSuccessor(session, successor, member, nodeMap)) return forbiddenSuccessor;
+  return archivedSuperMasterResponse(session);
+}
+
+async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   const deferred = { status: 409, jsonBody: {
     error: '当前还有执行中或待处理的指令，请处理后再开启新阶段。', code: 'SUPER_MASTER_TURN_ACTIVE',
   } };
@@ -356,7 +367,7 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   let snapshot;
   if (successorId) {
     const successor = await store.getSession(successorId);
-    if (successor && !authorized(successor)) return forbidden;
+    if (successor && !canAccessRolloverSuccessor(session, successor, member, nodeMap)) return forbiddenSuccessor;
     if (session.archivedAt) {
       if (!successor || successor.archivedAt || successor.rolloverTargetId) return archivedSuperMasterResponse(session);
       return { status: 200, jsonBody: { session: successor, previousSession: session } };
@@ -379,7 +390,7 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
     leaseToken: session.superMasterLease?.token,
   });
   if (!result) return deferred;
-  if (!authorized(result.session)) return forbidden;
+  if (!canAccessRolloverSuccessor(session, result.session, member, nodeMap)) return forbiddenSuccessor;
   void dispatchHandoverBrief(store, result.session).catch((error) => {
     console.warn('[super-master] Could not dispatch phase handover brief:', error.message);
   });
@@ -876,7 +887,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 module.exports = {
   withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice, postNativeCompactionNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
+  archivedSuperMasterResponse, rejectArchivedSuperMasterSend, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
   checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
   runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery, recordNativeBackgroundWakeDelivery,
 };

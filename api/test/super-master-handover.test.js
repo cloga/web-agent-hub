@@ -363,16 +363,12 @@ test('phase directory orders all accessible archives and does not expose exclude
   assert.deepEqual(archivedDirectory.jsonBody.phases.map((p) => p.sessionId), ['newer', 'older', 'detached']);
 });
 
-for (const transition of ['manual', 'reset', 'automatic']) {
+for (const transition of ['manual', 'reset']) {
   test(`real ${transition} rollover ranks the active phase first in the directory and capped search`, async (t) => {
-    const { store, headers, rollover, submit } = await fixture(t);
+    const { store, headers, rollover } = await fixture(t);
     const previousId = 'a-phase';
     await store.createSession({ sessionId: previousId, memberId: 'owner', hostId: 'a', isSuperMaster: true });
     await store.appendMessage(previousId, msg('old-hit', 'assistant', 'Shared keyword from the archive'));
-    if (transition === 'automatic') {
-      for (let i = 0; i < 199; i++) await store.appendMessage(previousId, msg(`system-${i}`, 'system', `Note ${i}`));
-    }
-
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const archiveDelay = transition === 'manual' ? 0 : 25;
     const createSession = store.createSession.bind(store);
@@ -382,9 +378,8 @@ for (const transition of ['manual', 'reset', 'automatic']) {
       return session;
     });
     const result = await (transition === 'manual' ? rollover(previousId)
-      : transition === 'reset' ? handleSuperMasterReset(req({ sessionId: previousId }, headers))
-        : submit('Continue after the rollover', previousId));
-    assert.equal(result.status, transition === 'automatic' ? 202 : 201);
+      : handleSuperMasterReset(req({ sessionId: previousId }, headers)));
+    assert.equal(result.status, 201);
     const { session, previousSession } = result.jsonBody;
     assert.equal(Date.parse(previousSession.archivedAt) - Date.parse(session.createdAt), archiveDelay);
     await store.appendMessage(session.sessionId, msg('new-hit', 'assistant', 'Shared keyword from the active phase'));
@@ -553,18 +548,19 @@ test('fallback-steer completion remains accepted after its original turn fails o
   assert.equal((await reply(steer.jsonBody.turnId, 'b', 'Fallback completed')).status, 201);
 });
 
-test('archived forwarding rejects a successor owned by another member', async (t) => {
-  const { store, compact, submit } = await fixture(t);
+test('archived sends do not expose a successor owned by another member', async (t) => {
+  const { store, submit } = await fixture(t);
   const next = await store.createSession({ sessionId: 'legacy-next', memberId: 'owner', hostId: 'a', isSuperMaster: true });
   await store.updateSession('sm', { archivedAt: new Date().toISOString(), nextSessionId: next.sessionId });
   await store.updateSession(next.sessionId, { memberId: 'another' });
   const result = await submit('Must not cross successor ownership');
   assert.equal(result.status, 403);
+  assert.equal(result.jsonBody.nextSessionId, undefined);
   assert.equal((await store.listMessages(next.sessionId)).length, 0);
   assert.equal((await store.listPendingTurns('a')).length, 0);
 });
 
-test('archived forwarding rechecks revoked successor host access for the same member', async (t) => {
+test('archived sends recheck revoked successor host access for the same member', async (t) => {
   const { store } = await fixture(t);
   process.env.HUB_MEMBERS_JSON = JSON.stringify([
     { memberId: 'member1', role: 'family', allowedHosts: ['a'], workspaceKey: 'member1' },

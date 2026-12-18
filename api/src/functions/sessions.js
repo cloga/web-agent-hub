@@ -57,7 +57,7 @@ const {
 } = require('../lib/superMaster');
 const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
+  archivedSuperMasterResponse, rejectArchivedSuperMasterSend, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
   recordSuperMasterDelivery, postNativeCompactionNotice,
 } = require('../lib/superMasterSessions');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
@@ -2678,7 +2678,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     }
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
       if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
-      if (latest.archivedAt || latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
+      if (latest.archivedAt || latest.rolloverTargetId) return rejectArchivedSuperMasterSend(store, latest, member, nodeMap);
       const submit = async (target) => {
         if (target.memberId !== member.memberId
           || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
