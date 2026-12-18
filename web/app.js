@@ -6440,8 +6440,13 @@
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
       inboxOptions: projectInboxOptions,
-      changePhase: changeProjectLeadPhase,
-      rememberSession: (session) => rememberSuperMasterTransition(session),
+      settingsTitle: (project) => coordinatorSettingsTitle(project),
+      chiefRole: () => branding.displayRole('chief'),
+      openSettings: openLeadSettings,
+      rememberSession: (session, queue) => {
+        rememberSuperMasterTransition(session);
+        if (queue) serverQueue.accept(queue, session.sessionId);
+      },
     });
     for (const section of orderSidebarSections({
       'super-master': smSec,
@@ -9609,32 +9614,28 @@
       info.className = 'sm-policy-row-info';
       const label = document.createElement('div');
       label.className = 'sm-policy-row-label';
-      label.textContent = def.label;
+      label.textContent = coordinatorActionLabel(def.key, def.label);
       const desc = document.createElement('div');
       desc.className = 'sm-policy-row-desc';
-      desc.textContent = def.description;
+      const descriptionKey = `coordinatorActionDescription_${def.key}`;
+      desc.textContent = window.SidebarI18n.has(descriptionKey) ? nav(descriptionKey) : def.description;
       info.appendChild(label);
       info.appendChild(desc);
 
       const seg = document.createElement('div');
       seg.className = 'sm-policy-seg';
       const cur = actionsMap[def.key] || 'allow';
-      const opts = [
-        { val: 'allow', text: '自主' },
-        { val: 'confirm', text: '确认' },
-        { val: 'deny', text: '禁止' },
-      ];
-      for (const opt of opts) {
+      for (const decision of ['allow', 'confirm', 'deny']) {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `sm-policy-seg-btn${cur === opt.val ? ` active is-${opt.val}` : ''}`;
-        btn.textContent = opt.text;
+        btn.className = `sm-policy-seg-btn${cur === decision ? ` active is-${decision}` : ''}`;
+        btn.textContent = nav(`coordinatorDecision_${decision}`);
         btn.addEventListener('click', () => {
           if (!smPanelState.draftPolicy) {
             smPanelState.draftPolicy = JSON.parse(JSON.stringify(smPanelState.policy));
           }
           if (!smPanelState.draftPolicy.actionRules) smPanelState.draftPolicy.actionRules = {};
-          smPanelState.draftPolicy.actionRules[def.key] = opt.val;
+          smPanelState.draftPolicy.actionRules[def.key] = decision;
           renderSuperMasterPolicyForm();
         });
         seg.appendChild(btn);
@@ -9650,7 +9651,7 @@
     if (guards.length === 0) {
       const hint = document.createElement('div');
       hint.className = 'sm-policy-empty-hint';
-      hint.textContent = '当前无自定义规则（默认全自主推进）。';
+      hint.textContent = nav('coordinatorNone');
       els.smPolicyCustomList.appendChild(hint);
     } else {
       guards.forEach((rule, idx) => {
@@ -9661,7 +9662,7 @@
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'btn-ghost-sm';
-        del.textContent = '移除';
+        del.textContent = nav('coordinatorRemove');
         del.addEventListener('click', () => {
           smPanelState.draftPolicy.customGuards.splice(idx, 1);
           renderSuperMasterPolicyForm();
@@ -9681,7 +9682,7 @@
     if (packs.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'mcp-settings-hint';
-      empty.textContent = '尚未挂载通用能力包。可选择上方提供的预设，或输入 GitHub 能力仓库后点击「添加」。';
+      empty.textContent = nav('coordinatorPackNone');
       els.smCapList.appendChild(empty);
       return;
     }
@@ -9704,7 +9705,7 @@
       repoSpan.textContent = pack.repo || pack.name || 'unknown';
       const refSpan = document.createElement('span');
       refSpan.className = 'sm-cap-item-ref';
-      refSpan.textContent = `ref: ${pack.ref || 'main'} · 只读目录 .hub-capabilities/${pack.id || ''}`;
+      refSpan.textContent = nav('coordinatorPackPath', pack.ref || 'main', `.hub-capabilities/${pack.id || ''}`);
       meta.appendChild(repoSpan);
       meta.appendChild(refSpan);
       main.appendChild(cb);
@@ -9713,7 +9714,7 @@
       const rmBtn = document.createElement('button');
       rmBtn.type = 'button';
       rmBtn.className = 'btn-ghost-sm';
-      rmBtn.textContent = '移除';
+      rmBtn.textContent = nav('coordinatorRemove');
       rmBtn.addEventListener('click', () => {
         draft.capabilityPacks.splice(idx, 1);
         renderSuperMasterCapabilityPacks();
@@ -9730,7 +9731,7 @@
     const ref = String(rawRef || '').trim() || 'main';
     if (!repo) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = '仓库格式无效，请输入 owner/repo 或完整 GitHub 仓库地址。';
+        els.smPolicyError.textContent = nav('coordinatorPackInvalid');
         els.smPolicyError.classList.remove('hidden');
       }
       return false;
@@ -9743,12 +9744,12 @@
       smPanelState.draftPolicy.capabilityPacks = [];
     }
     if (smPanelState.draftPolicy.capabilityPacks.some((p) => String(p.repo || '').toLowerCase() === repo.toLowerCase())) {
-      if (els.smPolicyStatus) els.smPolicyStatus.textContent = `仓库 ${repo} 已在列表中`;
+      if (els.smPolicyStatus) els.smPolicyStatus.textContent = nav('coordinatorPackDuplicate', repo);
       return false;
     }
     if (smPanelState.draftPolicy.capabilityPacks.length >= 8) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = '最多支持挂载 8 个通用能力包。';
+        els.smPolicyError.textContent = nav('coordinatorPackLimit');
         els.smPolicyError.classList.remove('hidden');
       }
       return false;
@@ -9766,70 +9767,164 @@
     return true;
   }
 
-  function renderSuperMasterHostSelect() {
-    if (!els.smSettingsHostSelect) return;
+  const coordinatorModal = els.smPolicyModal;
+  const leadSlots = Object.fromEntries(['host', 'scope', 'policy'].map((name) =>
+    [name, document.getElementById(`lead-settings-${name}`)]));
+  const coordinatorPhaseError = document.getElementById('coordinator-phase-error');
+  const coordinatorHistoryError = document.getElementById('sm-history-error');
+  const chiefHostSwitch = document.getElementById('sm-settings-host-switch');
+  const chiefHostFeedback = document.getElementById('sm-settings-host-feedback');
+  let coordinatorSettings;
+
+  function coordinatorSettingsTitle(project) {
+    const title = nav('brandingCoordinatorSettings', branding.displayRole(project ? 'lead' : 'chief'));
+    return project ? `${title} · ${project.name}` : title;
+  }
+
+  function coordinatorActionLabel(key, fallback) {
+    const copyKey = `coordinatorAction_${key}`;
+    return window.SidebarI18n.has(copyKey) ? nav(copyKey) : fallback || key;
+  }
+
+  function chiefSettingsHostReady(host) {
+    return host?.online && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].some((status) =>
+      [host.health, host.status].includes(status))
+      && (host.adapterType !== 'copilot-cli' || (!host.authDegraded && host.controlPlane?.sdkAvailable !== false
+        && host.capabilities?.sdkAvailable !== false
+        && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
+  }
+
+  function renderSuperMasterHostSelect(session = coordinatorSettings?.session) {
     const hosts = Array.isArray(state.hosts) ? state.hosts : [];
-    const activeSm = getActiveSession();
-    const currentSmHostId = (activeSm && activeSm.isSuperMaster && activeSm.hostId)
-      || state.superMasterHostId
-      || '';
-    els.smSettingsHostSelect.replaceChildren();
-    const autoOpt = document.createElement('option');
-    autoOpt.value = '';
-    autoOpt.textContent = '自动选择在线节点';
-    els.smSettingsHostSelect.appendChild(autoOpt);
-    for (const h of hosts) {
-      const opt = document.createElement('option');
-      opt.value = h.hostId;
-      opt.textContent = `${h.displayName || h.hostId}${h.online ? '（在线）' : '（离线）'}`;
-      opt.title = hostTooltip(h);
-      els.smSettingsHostSelect.appendChild(opt);
-    }
-    els.smSettingsHostSelect.value = hosts.some((h) => h.hostId === currentSmHostId) ? currentSmHostId : '';
+    const currentId = session?.hostId;
+    const activeHost = hosts.find((host) => host.hostId === currentId);
+    const candidates = [...hosts].sort((a, b) => Number(Boolean(chiefSettingsHostReady(b))) - Number(Boolean(chiefSettingsHostReady(a)))
+      || (a.displayName || a.hostId).localeCompare(b.displayName || b.hostId));
+    els.smSettingsHostSelect.replaceChildren(new Option(nav('coordinatorAutomatic'), ''), ...candidates.map((host) => {
+      const ready = chiefSettingsHostReady(host);
+      const workspaces = host.online ? host.workspaceTree || [] : [];
+      const memory = host.loadSummary?.memoryPct;
+      const option = new Option([
+        host.displayName || host.hostId,
+        nav(host.online ? 'online' : 'offline'),
+        nav(ready ? 'coordinatorReady' : 'coordinatorNotReady'),
+        nav(workspaces.some(({ git }) => git?.pushHealth === 'ok') ? 'coordinatorPushReady' : 'coordinatorPushUnverified'),
+        nav(workspaces.some(({ git }) => git?.canCreatePr === true) ? 'coordinatorPrReady' : 'coordinatorPrUnverified'),
+        nav(Number.isFinite(memory) ? 'coordinatorRam' : 'coordinatorRamUnknown', memory),
+      ].join(' · '), host.hostId);
+      option.title = hostTooltip(host);
+      option.disabled = !ready;
+      return option;
+    }));
+    els.smSettingsHostSelect.value = chiefSettingsHostReady(activeHost) ? currentId : '';
     els.smSettingsHostSelect.title = els.smSettingsHostSelect.selectedOptions[0]?.title || '';
-    if (els.smSettingsHostHint) {
-      const activeHost = hosts.find((h) => h.hostId === currentSmHostId);
-      const hostLabel = activeHost ? (activeHost.displayName || activeHost.hostId) : (currentSmHostId || '自动选择');
-      els.smSettingsHostHint.textContent = `当前承载宿主：${hostLabel}。切换后点击「保存配置」生效。`;
-      els.smSettingsHostHint.title = activeHost ? hostTooltip(activeHost) : currentSmHostId;
+    const warning = Boolean(currentId && !chiefSettingsHostReady(activeHost));
+    els.smSettingsHostHint.dataset.state = warning ? 'warning' : '';
+    if (currentId) {
+      const badge = document.createElement('span');
+      badge.className = 'project-host-badge';
+      badge.dataset.tone = warning ? 'warning' : 'positive';
+      badge.textContent = nav(warning ? 'coordinatorUnavailableHost' : 'coordinatorReady');
+      els.smSettingsHostHint.replaceChildren(`${nav('coordinatorCurrentHost', activeHost?.displayName || currentId)} `, badge);
+    } else {
+      els.smSettingsHostHint.textContent = nav('coordinatorNoBinding');
     }
+    els.smSettingsHostHint.title = activeHost ? hostTooltip(activeHost) : (currentId || '');
+  }
+
+  function setCoordinatorPhaseButtons(enabled) {
+    for (const button of [els.smResetBtn, els.smRolloverBtn, els.smCompactBtn]) button.disabled = !enabled;
+  }
+
+  function showCoordinatorError(element, message) {
+    element.textContent = message;
+    element.classList.toggle('hidden', !message);
+  }
+
+  function renderPhaseHistory(phases) {
+    els.smHistorySelect.replaceChildren(new Option(`${nav('coordinatorHistory')}…`, ''));
+    for (const phase of phases) {
+      const date = new Date(phase.archivedAt || phase.createdAt);
+      const time = Number.isFinite(date.getTime()) ? date.toLocaleString(window.SidebarI18n.getLanguage()) : '';
+      els.smHistorySelect.add(new Option([phase.current ? nav('coordinatorCurrentPhase') : '', time, phase.title]
+        .filter(Boolean).join(' · ') || phase.sessionId, phase.sessionId));
+    }
+    els.smHistorySelect.disabled = !phases.length;
+  }
+
+  function openCoordinatorSettings(context) {
+    coordinatorSettings = context;
+    coordinatorModal.dataset.scope = context.project ? 'lead' : 'chief';
+    const heading = document.getElementById('sm-policy-modal-title');
+    heading.textContent = coordinatorSettingsTitle(context.project);
+    for (const [attribute, property] of [['copy', 'textContent'], ['label', 'ariaLabel'], ['placeholder', 'placeholder']]) {
+      for (const node of coordinatorModal.querySelectorAll(`[data-settings-${attribute}]`)) {
+        node[property] = nav(node.getAttribute(`data-settings-${attribute}`));
+      }
+    }
+    for (const node of coordinatorModal.querySelectorAll('[data-chief-settings]')) node.classList.toggle('hidden', !!context.project);
+    for (const [key, slot] of Object.entries(leadSlots)) {
+      slot.classList.toggle('hidden', !context.project);
+      slot.replaceChildren(...(context.panels?.[key] ? [context.panels[key]] : []));
+    }
+    els.smResetConfirm.classList.add('hidden');
+    els.smResetCarryCheckbox.checked = true;
+    showCoordinatorError(coordinatorPhaseError, '');
+    showCoordinatorError(coordinatorHistoryError, '');
+    setCoordinatorPhaseButtons(Boolean(context.session && !context.session.archivedAt));
+    renderPhaseHistory([]);
+    coordinatorModal.classList.remove('hidden');
+    if (!coordinatorModal.open) coordinatorModal.showModal();
+    coordinatorModal.querySelector('.sm-modal-body').scrollTop = 0;
+    heading.focus({ preventScroll: true });
+  }
+
+  function openLeadSettings(project, panels) {
+    const session = !project.archived && project.coordinatorSessionId
+      ? state.sessions.find((item) => item.sessionId === project.coordinatorSessionId)
+        || { sessionId: project.coordinatorSessionId, projectId: project.projectId } : null;
+    const context = { project, panels, session };
+    openCoordinatorSettings(context);
+    void api(`/api/projects/${encodeURIComponent(project.projectId)}/phases`).then(({ phases }) => {
+      if (coordinatorSettings === context) renderPhaseHistory(phases);
+    }).catch((error) => {
+      if (coordinatorSettings === context) showCoordinatorError(coordinatorHistoryError, `${nav('coordinatorHistoryFailed')} ${error.message}`);
+    });
+    return () => { if (coordinatorSettings === context) closeSuperMasterPolicyModal(); };
   }
 
   const smMemorySection = document.getElementById('sm-memory-section');
-  const smMemory = smMemorySection && window.HubMemory?.mount(smMemorySection, {
-    api, canReview: () => state.member?.role === 'owner',
-  });
+  let smMemory;
+  let smMemoryLanguage;
 
   async function openSuperMasterPolicyModal() {
-    if (!els.smPolicyModal) return;
-    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
-    if (els.smPolicyStatus) els.smPolicyStatus.textContent = '';
-    if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
-    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
-    const activeSmForActions = state.sessions.find((s) => s.sessionId === state.activeSessionId);
-    const canManageActiveSm = Boolean(activeSmForActions && activeSmForActions.isSuperMaster && !activeSmForActions.archivedAt);
-    if (els.smResetBtn) els.smResetBtn.disabled = !canManageActiveSm;
+    const context = { session: getActiveSession() };
+    openCoordinatorSettings(context);
+    showCoordinatorError(els.smPolicyError, '');
+    els.smPolicyStatus.textContent = '';
+    showCoordinatorError(chiefHostFeedback, '');
     renderSuperMasterHostSelect();
-    if (els.smHistorySelect) {
-      els.smHistorySelect.textContent = '';
-      const placeholder = document.createElement('option');
-      placeholder.value = '';
-      placeholder.textContent = '回看历史阶段…';
-      els.smHistorySelect.appendChild(placeholder);
-      const phaseTime = (session) => Date.parse(session.archivedAt || session.createdAt) || 0;
-      const archives = state.sessions.filter((s) => s.isSuperMaster && s.archivedAt)
-        .sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
-      for (const session of archives) {
-        const option = document.createElement('option');
-        option.value = session.sessionId;
-        option.textContent = `${new Date(session.archivedAt).toLocaleString()} · ${session.title || 'Super Master'}`;
-        els.smHistorySelect.appendChild(option);
-      }
+    renderPhaseHistory(state.sessions.filter((item) => item.isSuperMaster && !item.hidden && item.archivedAt
+      && !['super_master_verifier', 'super_master_lead_triage'].includes(item.sessionRole))
+      .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || a.sessionId.localeCompare(b.sessionId)));
+    window.HubProjects?.renderManaged(document.getElementById('chief-managed-projects'), closeSuperMasterPolicyModal);
+    const language = window.SidebarI18n.getLanguage();
+    if (smMemoryLanguage !== language) {
+      smMemorySection.querySelector('.coordinator-memory-content')?.remove();
+      const panel = document.createElement('div');
+      panel.className = 'coordinator-memory-content';
+      smMemorySection.append(panel);
+      smMemory = window.HubMemory?.mount(panel, { api, canReview: () => state.member?.role === 'owner' });
+      smMemoryLanguage = language;
     }
-    els.smPolicyModal.classList.remove('hidden');
     void smMemory?.load();
+    els.smPolicySaveBtn.disabled = true;
+    smPanelState.draftPolicy = structuredClone(smPanelState.policy);
+    renderSuperMasterPolicyForm();
+    renderSuperMasterCapabilityPacks();
     try {
       const data = await api('/api/super-master/policy');
+      if (coordinatorSettings !== context) return;
       if (data && data.policy) {
         smPanelState.policy = data.policy;
         smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
@@ -9837,8 +9932,10 @@
           smPanelState.policyActions = data.actions;
         }
       }
-    } catch {
-      // use cached policy
+      els.smPolicySaveBtn.disabled = false;
+    } catch (error) {
+      if (coordinatorSettings !== context) return;
+      showCoordinatorError(els.smPolicyError, nav('coordinatorReadPolicyFailed', error.message));
     }
     smPanelState.draftPolicy = JSON.parse(JSON.stringify(smPanelState.policy));
     renderSuperMasterPolicyForm();
@@ -9850,7 +9947,7 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn-ghost-sm';
-        button.textContent = `+ 挂载 ${toolkit.name}`;
+        button.textContent = nav('coordinatorPackPreset', toolkit.name);
         button.addEventListener('click', () => addCapabilityPackToDraft(toolkit.repo, toolkit.ref || 'main'));
         els.smCapPresets.append(button);
       }
@@ -9858,14 +9955,19 @@
   }
 
   function closeSuperMasterPolicyModal() {
-    if (els.smPolicyModal) els.smPolicyModal.classList.add('hidden');
+    if (!coordinatorModal.open) return;
+    coordinatorSettings = null;
+    coordinatorModal.close();
+    coordinatorModal.classList.add('hidden');
+    for (const slot of Object.values(leadSlots)) slot.replaceChildren();
+    setCoordinatorPhaseButtons(true);
   }
 
   async function saveSuperMasterPolicyDraft() {
     if (!smPanelState.draftPolicy) return;
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     if (els.smPolicySaveBtn) els.smPolicySaveBtn.disabled = true;
-    if (els.smPolicyStatus) els.smPolicyStatus.textContent = '正在保存…';
+    if (els.smPolicyStatus) els.smPolicyStatus.textContent = nav('coordinatorSaving');
     try {
       const data = await api('/api/super-master/policy', {
         method: 'PUT',
@@ -9884,29 +9986,15 @@
         smPanelState.draftPolicy = JSON.parse(JSON.stringify(data.policy));
         smPanelState.activeGuardCount = Number(data.activeGuardCount || 0);
       }
-      let hostSwitched = false;
-      const activeSm = getActiveSession();
-      const nextHostId = els.smSettingsHostSelect ? (els.smSettingsHostSelect.value || '') : '';
-      const prevHostId = (activeSm && activeSm.isSuperMaster && activeSm.hostId) || '';
-      if (els.smSettingsHostSelect) {
-        state.superMasterHostId = nextHostId;
-      }
-      if (nextHostId && nextHostId !== prevHostId) {
-        await createSuperMasterSession({ hostId: nextHostId });
-        hostSwitched = true;
-      }
-      renderSuperMasterHostSelect();
       renderSuperMasterPolicyForm();
       renderSuperMasterCapabilityPacks();
       renderSuperMasterTopbarBadges();
       if (els.smPolicyStatus) {
-        els.smPolicyStatus.textContent = hostSwitched
-          ? '配置已生效（承载宿主已切换，能力包/护栏下一轮生效）'
-          : '配置已生效（下一轮对话即时注入）';
+        els.smPolicyStatus.textContent = nav('coordinatorSaved');
       }
     } catch (err) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = (err && err.message) || '保存失败';
+        els.smPolicyError.textContent = err.message;
         els.smPolicyError.classList.remove('hidden');
       }
       if (els.smPolicyStatus) els.smPolicyStatus.textContent = '';
@@ -9934,11 +10022,34 @@
 
   if (els.smPolicyBtn) els.smPolicyBtn.addEventListener('click', () => { openSuperMasterPolicyModal(); });
   if (els.smPolicyClose) els.smPolicyClose.addEventListener('click', closeSuperMasterPolicyModal);
-  if (els.smPolicyModal) {
-    els.smPolicyModal.addEventListener('click', (e) => {
-      if (e.target === els.smPolicyModal) closeSuperMasterPolicyModal();
-    });
-  }
+  coordinatorModal.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    closeSuperMasterPolicyModal();
+  });
+  chiefHostSwitch.addEventListener('click', async () => {
+    const context = coordinatorSettings;
+    const hostId = els.smSettingsHostSelect.value;
+    chiefHostSwitch.disabled = true;
+    showCoordinatorError(chiefHostFeedback, '');
+    try {
+      const { session } = await api('/api/sessions', {
+        method: 'POST', body: JSON.stringify({ isSuperMaster: true, sessionRole: 'super_master', title: 'Super Master', hostId }),
+      });
+      rememberSuperMasterTransition(session);
+      state.superMasterHostId = session.hostId;
+      if (coordinatorSettings === context) {
+        if (state.activeSessionId !== session.sessionId || context.session.hostId !== session.hostId) await selectSession(session.sessionId);
+        if (coordinatorSettings !== context) return;
+        context.session = session;
+        renderSuperMasterHostSelect(session);
+        showCoordinatorError(chiefHostFeedback, nav('coordinatorHostSwitched'));
+      }
+    } catch (error) {
+      if (coordinatorSettings === context) showCoordinatorError(chiefHostFeedback, error.message);
+    } finally {
+      chiefHostSwitch.disabled = false;
+    }
+  });
   if (els.smPolicyCustomAddBtn) {
     els.smPolicyCustomAddBtn.addEventListener('click', () => {
       const val = String((els.smPolicyCustomInput && els.smPolicyCustomInput.value) || '').trim();
@@ -9989,7 +10100,7 @@
         capabilityPacks: existingPacks,
       };
       renderSuperMasterPolicyForm();
-      if (els.smPolicyStatus) els.smPolicyStatus.textContent = '已恢复行为策略与权限护栏默认值（保留能力包配置），点击「保存配置」生效';
+      if (els.smPolicyStatus) els.smPolicyStatus.textContent = nav('coordinatorDefaultsStaged');
     });
   }
   if (els.smSettingsHostSelect) {
@@ -10009,22 +10120,24 @@
   if (els.smPolicySaveBtn) {
     els.smPolicySaveBtn.addEventListener('click', () => { saveSuperMasterPolicyDraft(); });
   }
-  if (els.smRolloverBtn) {
-    els.smRolloverBtn.addEventListener('click', () => { rolloverSuperMasterSession(); });
-  }
-  if (els.smCompactBtn) {
-    els.smCompactBtn.addEventListener('click', () => { rolloverSuperMasterSession({ compact: true }); });
-  }
-  if (els.smResetBtn) {
-    els.smResetBtn.addEventListener('click', () => { openSuperMasterResetConfirm(); });
-  }
+  els.smRolloverBtn.addEventListener('click', () => { void runCoordinatorPhase('rollover'); });
+  els.smCompactBtn.addEventListener('click', () => { void runCoordinatorPhase('compact'); });
+  els.smResetBtn.addEventListener('click', () => {
+    const sessionId = coordinatorSettings?.session?.sessionId;
+    if (!sessionId) return;
+    els.smResetCarryCheckbox.checked = true;
+    const queuedCount = countCoordinatorQueuedTurns(sessionId);
+    els.smResetCarryLabelText.textContent = queuedCount > 0 ? nav('coordinatorCarryCount', queuedCount) : nav('coordinatorCarry');
+    showCoordinatorError(coordinatorPhaseError, '');
+    els.smResetConfirm.classList.remove('hidden');
+  });
   if (els.smResetCancelBtn) {
     els.smResetCancelBtn.addEventListener('click', () => {
       if (els.smResetConfirm) els.smResetConfirm.classList.add('hidden');
     });
   }
   if (els.smResetConfirmBtn) {
-    els.smResetConfirmBtn.addEventListener('click', () => { resetSuperMasterSession(); });
+    els.smResetConfirmBtn.addEventListener('click', () => { void runCoordinatorPhase('reset'); });
   }
   els.smInlineResetCancel.addEventListener('click', () => els.smInlineResetDialog.close());
   els.smInlineResetDialog.addEventListener('cancel', (event) => {
@@ -10053,11 +10166,46 @@
     }
   });
   if (els.smHistorySelect) {
-    els.smHistorySelect.addEventListener('change', () => {
-      if (!els.smHistorySelect.value) return;
-      closeSuperMasterPolicyModal();
-      selectSession(els.smHistorySelect.value);
+    els.smHistorySelect.addEventListener('change', async () => {
+      const id = els.smHistorySelect.value;
+      if (!id) return;
+      showCoordinatorError(coordinatorHistoryError, '');
+      try {
+        await selectSession(id);
+        closeSuperMasterPolicyModal();
+      } catch (error) {
+        showCoordinatorError(coordinatorHistoryError, error.message);
+      }
     });
+  }
+
+  async function runCoordinatorPhase(action) {
+    const context = coordinatorSettings;
+    if (!context?.session || context.phasePending) return;
+    const carryQueue = els.smResetCarryCheckbox.checked;
+    showCoordinatorError(coordinatorPhaseError, '');
+    if (!context.project) {
+      if (getActiveSession()?.sessionId !== context.session.sessionId) {
+        showCoordinatorError(coordinatorPhaseError, nav('coordinatorUnavailable'));
+        return;
+      }
+      if (action === 'reset') await resetSuperMasterSession({ carryQueue, errorTarget: coordinatorPhaseError });
+      else await rolloverSuperMasterSession({ compact: action === 'compact', errorTarget: coordinatorPhaseError });
+      return;
+    }
+    context.phasePending = true;
+    setCoordinatorPhaseButtons(false);
+    els.smResetConfirmBtn.disabled = true;
+    try {
+      await changeProjectLeadPhase(action, context.session, { carryQueue });
+      if (coordinatorSettings === context) closeSuperMasterPolicyModal();
+    } catch (error) {
+      if (coordinatorSettings === context) showCoordinatorError(coordinatorPhaseError, error.message);
+    } finally {
+      context.phasePending = false;
+      if (coordinatorSettings === context) setCoordinatorPhaseButtons(true);
+      els.smResetConfirmBtn.disabled = false;
+    }
   }
 
   function isOlderRunnerSnapshot(record, current) {
@@ -10077,20 +10225,20 @@
   }
 
   function rememberSuperMasterTransition(session, previousSession, { carryQueue = true } = {}) {
+    let activeLeadMoved = false;
     for (const record of [previousSession, session].filter(Boolean)) {
       const index = state.sessions.findIndex((s) => s.sessionId === record.sessionId);
       const current = index >= 0 ? state.sessions[index] : null;
       if (isOlderRunnerSnapshot(record, current)) continue;
-      if (current && current.hostId !== record.hostId) {
+      if (current && (current.hostId !== record.hostId || current.agentType !== record.agentType)) {
         const stream = state.sessionStreams.get(record.sessionId);
         if (stream && !record.superMasterActiveTurns?.[stream.turnId]) {
           state.sessionStreams.delete(record.sessionId);
           if (record.sessionId === state.activeSessionId) applyActiveStreamSnapshot(record.sessionId);
         }
         if (isProjectLead(record) && record.sessionId === state.activeSessionId) {
-          state.selectedHostId = record.hostId;
           state.selectedModel = '';
-          renderHosts();
+          activeLeadMoved = true;
         }
       }
       if (index >= 0) state.sessions[index] = preserveNewerChatPreferences(record, state.sessions[index]);
@@ -10103,14 +10251,12 @@
         : state.queuedTurns.filter((turn) => turn.sessionId !== previousSession.sessionId);
       state.sessionStreams.delete(previousSession.sessionId);
     }
-    renderSessions();
+    if (activeLeadMoved) renderHosts();
+    else renderSessions();
   }
 
-  function superMasterResetCarryLabel(sessionId) {
-    const queuedCount = state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
-    return queuedCount > 0
-      ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
-      : '自动将待发送队列带入新会话继续发送';
+  function countCoordinatorQueuedTurns(sessionId) {
+    return state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
   }
 
   function openInlineSuperMasterResetConfirm() {
@@ -10118,20 +10264,12 @@
     if (!active?.isSuperMaster || active.archivedAt || els.smResetConfirmBtn?.disabled || els.smInlineResetDialog.open) return;
     els.smInlineResetDialog.dataset.sessionId = active.sessionId;
     els.smInlineResetCarry.checked = true;
-    els.smInlineResetCarryLabel.textContent = superMasterResetCarryLabel(active.sessionId);
+    const queuedCount = countCoordinatorQueuedTurns(active.sessionId);
+    els.smInlineResetCarryLabel.textContent = queuedCount > 0
+      ? `自动将当前 ${queuedCount} 条待发送消息带入新会话继续发送`
+      : '自动将待发送队列带入新会话继续发送';
     els.smInlineResetError.classList.add('hidden');
     els.smInlineResetDialog.showModal();
-  }
-
-  function openSuperMasterResetConfirm() {
-    const active = getActiveSession();
-    if (!active?.isSuperMaster || active.archivedAt || !els.smResetConfirm) return;
-    if (els.smResetCarryCheckbox) els.smResetCarryCheckbox.checked = true;
-    if (els.smResetCarryLabelText) {
-      els.smResetCarryLabelText.textContent = superMasterResetCarryLabel(active.sessionId);
-    }
-    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
-    els.smResetConfirm.classList.remove('hidden');
   }
 
   async function resetSuperMasterSession({ carryQueue, errorTarget = els.smPolicyError } = {}) {
@@ -10197,7 +10335,7 @@
     button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
   }
 
-  async function rolloverSuperMasterSession({ compact = false, inline = false } = {}) {
+  async function rolloverSuperMasterSession({ compact = false, inline = false, errorTarget = els.smPolicyError } = {}) {
     const buttons = [els.smRolloverBtn, els.smCompactBtn].filter(Boolean);
     if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
     const active = getActiveSession();
@@ -10207,7 +10345,7 @@
       inlineSuperMasterRolloverPending = true;
       syncInlineSuperMasterRolloverButton();
     }
-    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    errorTarget?.classList.add('hidden');
     try {
       const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
         method: 'POST', body: JSON.stringify({ sessionId: active.sessionId }),
@@ -10228,9 +10366,9 @@
     } catch (error) {
       if (inline) {
         showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
-      } else if (els.smPolicyError) {
-        els.smPolicyError.textContent = error.message || (compact ? '压缩上下文失败，请重试。' : '开启新阶段失败，请重试。');
-        els.smPolicyError.classList.remove('hidden');
+      } else if (errorTarget) {
+        errorTarget.textContent = error.message;
+        errorTarget.classList.remove('hidden');
       }
     } finally {
       for (const button of buttons) button.disabled = false;
@@ -10242,22 +10380,24 @@
   }
 
   let projectPhaseChanging = false;
-  async function changeProjectLeadPhase(action) {
-    const active = getActiveSession();
-    if (!canManageProjectLead(active) || projectPhaseChanging) throw new Error('当前项目会话无法切换阶段。');
+  async function changeProjectLeadPhase(action, active = getActiveSession(), { carryQueue = true } = {}) {
+    if (!active?.projectId || active.archivedAt || projectPhaseChanging) throw new Error(nav('coordinatorUnavailable'));
+    const startingSessionId = state.activeSessionId;
     projectPhaseChanging = true;
     try {
       const data = await api(`/api/projects/${encodeURIComponent(active.projectId)}/coordinator`, {
-        method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId }),
+        method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId, ...(action === 'reset' ? { carryQueue } : {}) }),
       });
       rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
+      if (data.previousQueue) serverQueue.accept(data.previousQueue, data.previousSession?.sessionId);
+      if (data.queue) serverQueue.accept(data.queue, data.session.sessionId);
       window.HubProjects?.remember(data.project);
-      if (state.activeSessionId !== active.sessionId) return;
+      if (state.activeSessionId !== startingSessionId) return;
       if (data.session.sessionId !== active.sessionId) {
-        const draft = els.promptInput.value;
+        const draft = startingSessionId === active.sessionId ? els.promptInput.value : readDraft(active.sessionId);
         if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
-        await selectSession(data.session.sessionId);
-      } else if (data.message) {
+        await selectSession(data.session.sessionId, { expandTree: false });
+      } else if (data.message && state.activeSessionId === active.sessionId) {
         state.messages = mergePagedMessages(state.messages, [data.message]);
         renderMessages();
       }

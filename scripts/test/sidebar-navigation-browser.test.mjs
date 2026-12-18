@@ -312,8 +312,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     const registration = t.mock.method(Module, '_load', function (name, ...args) {
       return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
     });
-    const { handleProjectCoordinator } = require('../../api/src/functions/projects.js');
+    const { handleProjectCoordinator, handleProjectPhases } = require('../../api/src/functions/projects.js');
     const { handleListMessages } = require('../../api/src/functions/sessions.js');
+    // Load the lazy queue route while Azure registration is stubbed for browser-only CI.
+    require('../../api/src/functions/sessionQueue.js');
     const { signSessionToken } = require('../../api/src/lib/auth.js');
     const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
     registration.mock.restore();
@@ -353,18 +355,21 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
       projectId: 'proj_platform', ownerMemberId: 'probe', defaultHostId: 'retired-host' };
-    let session, archivedPhase, created, backedPhase = false, failHostRefresh = false, role = 'member';
+    let session, created, backedPhase = false, failHostRefresh = false, deferPlacementOnce = false, role = 'member';
+    const archives = new Map();
+    const hostRequests = [];
     let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
     const phaseRequests = [];
     let releaseTurn;
     const turnResponse = new Promise((resolve) => { releaseTurn = resolve; });
     t.after(releaseTurn);
-    const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe' };
+    const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe', hostId: 'host-0' };
     const otherLead = { sessionId: 'other-lead', title: 'Other Lead', sessionRole: 'project_coordinator',
       projectId: 'proj_other', memberId: 'probe' };
     const items = [];
     const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
     const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
+      loadSummary: { memoryPct: 47 },
       workspaceTree: [{ workspaceId: 'repo', path: '/repo', git }] };
     const hosts = [
       { hostId: 'host-1', displayName: 'A different Git server', online: true, managed: true,
@@ -389,6 +394,9 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       if (pathname === '/api/auth/me') return json({ authenticated: true, member: { memberId: 'probe', role } });
       if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
       if (pathname === '/api/hosts') return json({ hosts });
+      if (pathname === '/api/super-master/policy') return json({ policy: { delegationMode: 'prefer_delegate', verificationMode: 'light',
+        actionRules: { destructive_git: 'deny' }, customGuards: ['Fixture custom guard'] },
+      actions: [{ key: 'destructive_git', label: '破坏性 Git 操作', description: ' fixture description' }] });
       if (pathname === '/api/projects') {
         if (method === 'POST') {
           created = { ...route.request().postDataJSON(), projectId: 'proj_created' };
@@ -399,20 +407,28 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       if (pathname === '/api/projects/proj_platform') {
         assert.equal(method, 'PATCH', 'click does not load an overview');
         project = { ...project, ...route.request().postDataJSON() };
+        if (deferPlacementOnce) {
+          deferPlacementOnce = false;
+          return json({ project, placementWarning: { code: 'PROJECT_NO_HOST' } });
+        }
         return json({ project });
       }
       if (pathname === '/api/projects/proj_platform/coordinator') {
         assert.equal(method, 'POST');
         const body = route.request().postDataJSON();
-        if (body.hostId) {
-          session = { ...session, hostId: body.hostId, runnerEpoch: 2 };
-          return json({ project, sessionId: session.sessionId, session });
+        if (body.action === 'switchHost') {
+          hostRequests.push(body);
+          session = { ...session, hostId: body.hostId || 'host-0', workspaceId: 'repo', workspacePath: '/repo',
+            runnerEpoch: (session.runnerEpoch || 1) + 1 };
+          return json({ project, sessionId: session.sessionId, session, queue: {
+            sessionId: session.sessionId, queueVersion: hostRequests.length,
+            queuedTurns: body.hostId ? [{ id: 'q_switch', prompt: 'Queued after host switch' }] : [],
+          } });
         }
         if (body.action) {
           phaseRequests.push(body);
           if (!backedPhase) {
-            const host = hosts.find((record) => record.hostId === session.hostId);
-            await store.upsertHost({ ...host, adapterType: 'dsh' });
+            for (const host of hosts.filter((record) => record.online)) await store.upsertHost({ ...host, adapterType: 'dsh' });
             await store.createSession({ ...session, projectRepo: project.primaryRepo });
             await store.saveProject('probe', { ...project, ownerMemberId: 'probe' });
             await store.appendMessage(session.sessionId, { role: 'user', content: transcript });
@@ -421,12 +437,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
           const result = await handleProjectCoordinator({ method, headers, params: { projectId: project.projectId }, json: async () => body });
           if (result.jsonBody.session) session = result.jsonBody.session;
           if (result.jsonBody.project) project = result.jsonBody.project;
-          if (result.jsonBody.previousSession) archivedPhase = result.jsonBody.previousSession;
+          if (result.jsonBody.previousSession) archives.set(result.jsonBody.previousSession.sessionId, result.jsonBody.previousSession);
           return json(result.jsonBody, result.status);
         }
         bindings++;
         session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
-          projectId: project.projectId, title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
+          projectId: project.projectId, title: project.name, hostId: 'host-1', workspaceId: 'other', updatedAt: new Date().toISOString() };
         project = { ...project, coordinatorSessionId: session.sessionId };
         return json({ project, sessionId: session.sessionId });
       }
@@ -445,8 +461,19 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       }
       if (pathname === '/api/projects/proj_platform/hosts') {
         if (failHostRefresh) return json({ error: 'Fixture host refresh failed' }, 503);
-        return json({ matchingHosts: [{ hostId: 'host-0', displayName: matchingHost.displayName, online: true,
-          executionHealthy: true, pushHealth: 'ok', canCreatePr: true, memoryPct: 47 }] });
+        const matchingHosts = hosts.filter(({ hostId }) => ['host-0', 'host-next'].includes(hostId)).map((host) => ({
+          hostId: host.hostId, displayName: host.displayName, online: true, primaryMatch: true,
+          executionHealthy: true, pushHealth: 'ok', canCreatePr: true, memoryPct: 47,
+        }));
+        return json({ matchingHosts, currentHost: session && {
+          hostId: session.hostId, displayName: hosts.find(({ hostId }) => hostId === session.hostId)?.displayName,
+          eligible: matchingHosts.some(({ hostId }) => hostId === session.hostId),
+        } });
+      }
+      if (pathname === '/api/projects/proj_platform/phases') {
+        if (!backedPhase) return json({ phases: [] });
+        const result = await handleProjectPhases({ method, headers, params: { projectId: project.projectId } });
+        return json(result.jsonBody, result.status);
       }
       if (pathname.startsWith('/api/memory') && searchParams.get('projectId') === project.projectId) {
         if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItems: 20, activeCount: items.filter((item) => item.active !== false).length,
@@ -459,7 +486,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         return json({ item: items[0] });
       }
       if (pathname === '/api/sessions') return json({
-        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean),
+        sessions: [session, ...archives.values(), chief, otherLead].filter(Boolean),
       });
       const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
       if (pathname === `/api/sessions/${session?.sessionId}/turns` && method === 'POST') {
@@ -476,7 +503,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
           queuedTurns: [{ ...body, id: 'queued-without-grant', sessionId: session.sessionId }] }, 201);
       }
       if (endpoint === 'messages') {
-        if (backedPhase && (sessionId === session.sessionId || sessionId === archivedPhase?.sessionId)) {
+        if (backedPhase && (sessionId === session.sessionId || archives.has(sessionId))) {
           const result = await handleListMessages({ headers, params: { sessionId }, url: route.request().url() });
           return json(result.jsonBody, result.status);
         }
@@ -506,10 +533,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await disclosure.press('Enter');
     const platform = section.getByRole('button', { name: /Platform.*acme\/platform/ });
     await platform.waitFor();
-    const dialog = page.locator('.project-dialog[open]');
+    const dialog = page.locator('.project-dialog[open], #sm-policy-modal[open]');
     const inBounds = () => dialog.evaluate((el) => {
       const editor = el.querySelector('.project-editor-content');
+      const scroller = el.querySelector('.sm-modal-body');
       return el.scrollWidth <= el.clientWidth + 1 && (!editor || editor.scrollWidth <= editor.clientWidth + 1)
+        && (!scroller || scroller.scrollWidth <= scroller.clientWidth + 1)
         && el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
     });
     const preferred = dialog.getByRole('combobox', { name: /首选宿主机|Preferred host/ });
@@ -525,6 +554,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       assert.equal(await slug.inputValue(), expectedSlug);
     };
     await section.getByRole('button', { name: /· Platform$/ }).click();
+    await dialog.getByRole('heading', { name: english ? 'Lead settings · Platform' : '赛博灯神配置 · Platform' }).waitFor();
+    await dialog.getByRole('heading', { name: english ? 'Inherited from Chief' : '继承自 赛博智囊' }).waitFor();
+    await dialog.getByText('Fixture custom guard', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: english ? 'Reset and hand over' : '重置并交接新会话' }).waitFor();
     await repo.fill('https://github.com/Acme/Another-Repo');
     await expectDetails('Platform', 'platform');
     await name.fill('Changed name');
@@ -634,10 +667,19 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.getByRole('button', { name: '归档', exact: true }).click();
     await dialog.getByText('Docs convention', { exact: false }).waitFor({ state: 'hidden' });
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    const leadSettings = page.locator('#project-settings-btn');
+    await leadSettings.click();
+    await page.locator('#chat-role-badge[data-hub-role="lead"]').waitFor();
     const card = dialog.getByRole('listitem').filter({ hasText: 'Matching fixture host' });
     await card.getByText('内存 47%', { exact: true }).waitFor();
-    assert.equal(await dialog.evaluate((el) => el.matches(':modal')), false);
+    assert.equal(await dialog.evaluate((el) => el.matches(':modal')), true);
+    const currentHost = dialog.locator('#lead-settings-host .coordinator-current-host');
+    await currentHost.getByText(/未匹配主仓库工作区/).waitFor();
+    assert.equal(await currentHost.getAttribute('data-state'), 'warning');
+    const switchHost = dialog.getByRole('button', { name: '切换宿主', exact: true });
+    assert.ok((await switchHost.boundingBox()).y < 275, 'host switch is on the first screen');
+    assert.ok((await preferred.boundingBox()).height >= 36, 'host selector is a full-size touch target');
+    await capture('lead-host-warning');
     assert.equal(await preferred.inputValue(), 'retired-host');
     assert.match(await preferred.locator('option:checked').textContent(), /不在当前宿主机列表中/);
     await dialog.locator('[name=name]').fill('Platform edited');
@@ -653,23 +695,24 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     const save = dialog.getByRole('button', { name: '保存', exact: true });
     const remove = dialog.getByRole('button', { name: '删除项目', exact: true });
     assert.ok(await remove.evaluate((el) => {
-      const scroll = el.closest('form').querySelector('.project-editor-content');
-      const header = el.closest('dialog').querySelector('header');
+      const modal = el.closest('dialog');
+      const scroll = modal.querySelector('.sm-modal-body');
+      const header = modal.querySelector('.modal-header');
       scroll.scrollTop = scroll.scrollHeight;
-      const save = el.parentElement.querySelector('[type=submit]').getBoundingClientRect();
       return header.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top + 1
-        && scroll.getBoundingClientRect().bottom <= save.top && el.getBoundingClientRect().right < save.left;
-    }), 'header and separated actions remain visible outside the scrolled form');
+        && !el.parentElement.querySelector('[type=submit]');
+    }), 'header stays reachable and delete is separate from save');
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(project.defaultHostId, 'retired-host');
     assert.equal(project.leadLocalEditPolicy, 'allow_local_edit');
     const chip = page.getByRole('checkbox', { name: '本轮允许本机执行' });
     assert.equal(await chip.isVisible(), false);
-    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await leadSettings.click();
     assert.equal(await policy.inputValue(), 'allow_local_edit');
     await policy.selectOption('orchestrate_only');
     await card.getByRole('button', { name: '设为首选' }).click();
+    await dialog.getByText('配置已保存，下轮对话生效。', { exact: true }).waitFor();
     assert.equal(await preferred.inputValue(), 'host-0');
     if (width === 360) {
       failHostRefresh = true;
@@ -679,6 +722,9 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       failHostRefresh = false;
       await dialog.getByRole('button', { name: '刷新', exact: true }).click();
       await dialog.getByText(/Fixture host refresh failed/).waitFor({ state: 'hidden' });
+      deferPlacementOnce = true;
+      await save.click();
+      await dialog.getByText(/项目已保存，但未能切换宿主/).waitFor();
     }
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
@@ -686,14 +732,20 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(new URL(page.url()).searchParams.get('session'), 's_coord');
     assert.ok(chatLedgerReads > 0);
     hosts.push({ ...matchingHost, hostId: 'host-next', displayName: 'Second matching host' });
-    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
-    await preferred.locator('option[value="host-next"]').waitFor({ state: 'attached' });
+    await leadSettings.click();
+    await dialog.getByRole('listitem').filter({ hasText: 'Second matching host' }).getByText('内存 47%').waitFor();
     await preferred.selectOption('host-next');
-    await dialog.getByRole('button', { name: '切换当前会话宿主', exact: true }).click();
-    await dialog.waitFor({ state: 'hidden' });
+    await switchHost.click();
+    await currentHost.getByText(/Second matching host.*可执行/).waitFor();
+    const switchedQueueItem = page.locator('#queue-list').getByText('Queued after host switch', { exact: true });
+    await switchedQueueItem.waitFor({ state: 'attached' });
     assert.equal(session.hostId, 'host-next');
     assert.equal(project.defaultHostId, 'host-0', 'a chat-only switch does not overwrite the preferred host');
-    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await preferred.selectOption('');
+    await switchHost.click();
+    await currentHost.getByText(/Matching fixture host.*可执行/).waitFor();
+    await switchedQueueItem.waitFor({ state: 'detached' });
+    assert.deepEqual(hostRequests.map(({ hostId }) => hostId), ['host-next', '']);
     await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
     const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
@@ -771,9 +823,27 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await chiefHistory.finished();
     await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
     assert.equal(await chip.isVisible(), false);
-    await page.waitForLoadState('networkidle');
+    if (english) {
+      await page.locator('#sidebar-language-btn').evaluate((element) => element.click());
+    }
+    await page.locator('#sm-policy-btn').click();
+    const settingsModal = page.locator('#sm-policy-modal[open][data-scope=chief]');
+    await settingsModal.getByRole('heading', { name: english ? 'Chief settings' : '赛博智囊配置' }).waitFor();
+    const chiefHost = settingsModal.locator('#sm-settings-host-select option[value="host-0"]');
+    assert.match(await chiefHost.textContent(), english ? /Push-ready workspace.*PR-ready workspace.*RAM 47%/ : /工作区可推送.*工作区可创建 PR.*内存 47%/);
+    await settingsModal.locator('#sm-settings-host-hint .project-host-badge[data-tone="positive"]').waitFor();
+    await settingsModal.getByRole('heading', { name: english ? 'Managed Projects' : '管辖项目' }).waitFor();
+    await settingsModal.getByRole('combobox', { name: english ? 'Review phase history' : '回看历史阶段' }).waitFor();
+    await settingsModal.getByText(english ? 'Destructive Git operations' : '破坏性 Git 操作', { exact: true }).waitFor();
+    assert.ok(await inBounds());
+    await capture('chief-settings');
+    await settingsModal.getByRole('button', { name: /Platform edited.*acme\/platform/ }).click();
+    await page.waitForURL((url) => url.searchParams.get('session') === successorId);
+    await page.getByText('One local turn', { exact: true }).waitFor();
+    if (english) await page.locator('#sidebar-language-btn').evaluate((element) => element.click());
     await page.goto(`${site.url}/?session=${successorId}`);
     await previous.waitFor();
+    await page.waitForLoadState('networkidle');
     if (touch) await page.locator('#menu-btn').tap();
     const selected = section.locator('.project-list-item[aria-current="true"]');
     await selected.waitFor();
@@ -790,6 +860,31 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       assert.equal((await settings.boundingBox()).width, 28);
     }
     await capture('sidebar');
+    if (touch) await page.locator('#sidebar-close-btn').tap();
+    await leadSettings.click();
+    const history = dialog.getByRole('combobox', { name: '回看历史阶段' });
+    await history.locator('option[value="s_coord"]').waitFor({ state: 'attached' });
+    await history.selectOption('s_coord');
+    await archive.waitFor();
+    await archive.getByRole('button', { name: '返回当前会话' }).click();
+    await leadSettings.click();
+    const carryQueue = width === 390;
+    if (carryQueue) {
+      await store.updateSession(successorId, { queuedTurns: [
+        { id: 'q_first', prompt: 'First carried input', createdBy: 'probe' },
+        { id: 'q_second', prompt: 'Second carried input', createdBy: 'probe' },
+      ] });
+    }
+    await dialog.getByRole('button', { name: '重置并交接新会话', exact: true }).click();
+    await dialog.getByRole('checkbox', { name: /自动将.*待发送/ }).setChecked(carryQueue);
+    await dialog.getByRole('button', { name: '确认重置并交接', exact: true }).click();
+    await page.waitForURL((url) => url.searchParams.get('session') === session?.sessionId && session.sessionId !== successorId);
+    assert.deepEqual(phaseRequests.at(-1), { action: 'reset', fromSessionId: successorId, carryQueue });
+    if (carryQueue) {
+      const queueList = page.locator('#queue-list');
+      await queueList.getByText('Second carried input', { exact: true }).waitFor();
+      assert.equal(await queueList.getByText('First carried input', { exact: true }).count(), 0, 'dispatched input is no longer queued');
+    }
     assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);

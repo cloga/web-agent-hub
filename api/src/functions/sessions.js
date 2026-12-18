@@ -13,7 +13,7 @@ const {
   isInteractiveProjectLead, isProjectCoordinator,
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
-const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
+const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload, projectLeadTurnBody } = require('../lib/projectCoordinator');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
@@ -470,12 +470,16 @@ async function handleCreateSession(request) {
 
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const isSuperMaster = Boolean(body.isSuperMaster) || String(body.sessionRole || '').trim().toLowerCase() === 'super_master';
+  const automaticSwitch = isSuperMaster && body.hostId === '';
   let hostId = sanitizeId(body.hostId || '');
   if (!hostId && isSuperMaster) {
     const candidateIds = Array.from(new Set([...nodeMap.keys(), ...hostMap.keys()]))
       .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
       .filter((id) => isHostExecutionHealthy(hostMap.get(id) || {}, { requireSdk: true }));
     const onlineCandidate = selectSuperMasterHost(eligibleSuperMasterHosts(member, hostMap, nodeMap))?.hostId;
+    if (automaticSwitch && !onlineCandidate) {
+      return { status: 409, jsonBody: { code: 'SUPER_MASTER_NO_HOST', error: 'No healthy online Chief host is available.' } };
+    }
     hostId = onlineCandidate || candidateIds[0] || sanitizeId(member.allowedHosts[0] || 'home-pc', 'home-pc');
   }
   if (!hostId) {
@@ -522,7 +526,7 @@ async function handleCreateSession(request) {
       .filter((s) => s && s.kind !== 'room' && s.isSuperMaster && !s.archivedAt && !s.hidden && s.sessionRole !== VERIFIER_ROLE && s.memberId === member.memberId)
       .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
     if (existingSm) {
-      const requestedHostId = sanitizeId(body.hostId || '');
+      const requestedHostId = automaticSwitch ? hostId : sanitizeId(body.hostId || '');
       const needsHostSwitch = Boolean(requestedHostId && requestedHostId !== existingSm.hostId);
       const hasModelInput = typeof body.preferredModel === 'string';
       const nextPreferredModel = hasModelInput
@@ -2745,10 +2749,10 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         return { status: error.status, jsonBody: { error: error.message, code: error.code } };
       }
       const response = await submitDirectTurn({
-        store, session: target, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
-        executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
+        store, session: target, member, hostMap, nodeMap, body: projectLeadTurnBody(body, current, target, hostMap),
+        prompt, attachments, pageContext, executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
       });
-      if (target.hostId !== session.hostId && response.status < 300) response.jsonBody.session = target;
+      if (runnerEpoch(target) !== runnerEpoch(session) && response.status < 300) response.jsonBody.session = target;
       return response;
     }, { waitMs: 3000, preparationOwner: options.preparationOwner });
   }

@@ -12,7 +12,7 @@
     slugHelp: ['1–64 lowercase letters, digits or hyphens.', '1–64 个小写字母、数字或连字符。'],
     description: ['Description', '描述'], instructions: ['Project instructions (do not enter credentials)', '项目规则（请勿输入凭据）'],
     basics: ['Basic information', '基础信息'], routing: ['Repository & host', '仓库与宿主机'],
-    guidance: ['Description & instructions', '描述与项目规则'],
+    guidance: ['Description & instructions', '描述与项目规则'], repositories: ['Project & repositories', '项目与仓库'],
     leadLocalEditPolicy: ['Allow Project Lead to edit and run commands locally', '允许 Project Lead 本机直接编辑/运行命令'],
     leadLocalEditHelp: ['Off: local writes and commands are blocked; dispatch coding and tests to isolated worktrees. On: this Project Lead can edit and run commands locally within the selected execution mode.',
       '关闭：硬拦截本机编辑与命令，改代码、跑测试须派发到独立 worktree。开启：该项目的 Lead 可按所选执行模式在本机编辑和运行命令。'],
@@ -20,12 +20,11 @@
     leadLocalEditOn: ['On · allow local execution', '开启 · 允许本机执行'],
     leadLocalEditOnce: ['Allow local execution this turn', '本轮允许本机执行'],
     defaultHostId: ['Preferred host', '首选宿主机'], autoHost: ['Automatic (no preference)', '自动选择（不指定）'],
-    hostHelp: ['Automatic uses an eligible online host for the primary repository.', '自动选择会使用符合主仓库要求的在线宿主机。'],
+    hostHelp: ['Save to set the preference, or switch the current chat without changing it.', '保存会更新首选宿主，也可只切换当前会话。'],
     savedHostUnavailable: ['Not in the current host list', '不在当前宿主机列表中'],
     archived: ['Archived', '已归档'], save: ['Save', '保存'], remove: ['Delete project', '删除项目'],
     confirmDelete: ['Delete this project? Its chat history will be kept.', '删除此项目？历史对话会保留。'],
     inbox: ['Project Decision Inbox', '项目决策收件箱'], memory: ['Project Memory', '项目记忆'],
-    settings: ['Project Settings & Hosts', '项目设置与宿主机'],
     noHost: ['No healthy online host has the primary repository. Check matching hosts and the preferred host.',
       '没有健康在线的宿主机匹配主仓库。请检查匹配的宿主机和首选宿主机。'],
     unarchive: ['Unarchive this project in Settings to open its chat.', '请在项目设置中取消归档，再打开会话。'],
@@ -33,8 +32,7 @@
     healthy: ['Execution ready', '可执行'], unhealthy: ['Execution unavailable', '暂不可执行'],
     unknownExecution: ['Execution unknown', '执行状态未知'],
     matchingHosts: ['Matching hosts', '匹配的宿主机'], otherHosts: ['Other hosts', '其他宿主机'], useHost: ['Set as preferred', '设为首选'],
-    switchHost: ['Switch chat host', '切换当前会话宿主'], compact: ['Compact context', '压缩上下文'],
-    rollover: ['Start a new phase', '开启新阶段'], chooseHost: ['Select a matching host first.', '请先选择匹配的宿主机。'],
+    switchNow: ['Switch now', '立即切换'], additionalOnly: ['Additional repo only', '仅匹配附加仓库'],
     enterRepo: ['Enter a valid primary repository to find matching hosts.', '输入有效的主仓库地址以查找匹配的宿主机。'],
     noMatch: ['No host reports a workspace for this repository. Other hosts are listed in the picker.',
       '没有宿主机上报此仓库的工作区。下拉框仍会列出其他宿主机。'],
@@ -47,6 +45,7 @@
     ram: ['RAM', '内存'],
   };
   const label = (key) => copy[key][window.SidebarI18n.getLanguage() === 'en' ? 0 : 1];
+  const t = window.SidebarI18n.t;
   const endpoint = (id) => `/api/projects${id ? `/${encodeURIComponent(id)}` : ''}`;
   const foldStorageKey = 'hub_projects_fold_v1';
   const controls = Object.fromEntries(['inbox', 'memory', 'settings'].map((key) => [key, document.getElementById(`project-${key}-btn`)]));
@@ -151,7 +150,7 @@
       settings.type = 'button';
       settings.addEventListener('click', () => openEditor(current, project));
       settings.replaceChildren(controls.settings?.querySelector('svg')?.cloneNode(true) || node('span', '…'));
-      settings.setAttribute('aria-label', `${label('settings')} · ${project.name}`);
+      settings.setAttribute('aria-label', current.settingsTitle(project));
       settings.title = settings.getAttribute('aria-label');
       row.append(item, settings);
       if (current.launchError?.projectId === project.projectId) {
@@ -159,6 +158,7 @@
       }
       current.list.append(row);
     }
+    current.renderManaged?.();
   }
 
   async function load(current) {
@@ -187,12 +187,6 @@
       reset();
       const dialog = node('dialog', '', 'project-dialog');
       dialog.setAttribute('aria-labelledby', 'project-dialog-title');
-      dialog.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && !dialog.matches(':modal')) {
-          event.stopPropagation();
-          dialog.close();
-        }
-      });
       const current = { memberId: member.memberId, ...actions, dialog, projects: [], collapsed: loadCollapsed() };
       view = current;
       current.list = node('div', '', 'project-list');
@@ -221,23 +215,18 @@
     return section;
   }
 
-  function show(current, title, kind = 'settings') {
+  function show(current, title, kind) {
     const heading = node('h2', title);
     heading.id = 'project-dialog-title';
     const top = node('header', '', 'project-actions project-dialog-header');
-    const editing = kind === 'create' || kind === 'settings';
+    const editing = kind === 'create';
     if (editing) heading.tabIndex = -1;
     top.append(heading, button('close', () => current.dialog.close(), editing ? 'secondary' : undefined));
     const body = node('div', '', 'project-panel');
     const { dialog } = current;
-    const modal = kind !== 'settings';
-    if (dialog.open && dialog.matches(':modal') !== modal) dialog.close();
     dialog.dataset.panel = kind;
     dialog.replaceChildren(top, body);
-    if (!dialog.open) {
-      if (modal) dialog.showModal();
-      else dialog.show();
-    }
+    if (!dialog.open) dialog.showModal();
     return body;
   }
 
@@ -305,8 +294,10 @@
     for (const [key, control] of Object.entries(controls)) {
       if (!control) continue;
       control.classList.toggle('hidden', !project);
-      control.setAttribute('aria-label', label(key));
-      control.title = label(key);
+      if (key === 'settings' && !project) continue;
+      const title = key === 'settings' ? current.settingsTitle(project) : label(key);
+      control.setAttribute('aria-label', title);
+      control.title = title;
     }
     if (changed) {
       updateBadge(current);
@@ -386,9 +377,10 @@
   }
 
   function openEditor(current, project) {
-    const panel = show(current, project ? `${label('settings')} · ${project.name}` : window.SidebarI18n.t('newProject'),
-      project ? 'settings' : 'create');
+    const panels = project && Object.fromEntries(['host', 'scope', 'policy'].map((key) => [key, node('div', '', 'sm-settings-section')]));
+    const panel = panels?.scope || show(current, t('newProject'), 'create');
     const form = node('form', '', 'project-editor');
+    if (project) form.id = 'lead-project-form';
     const content = node('div', '', 'project-editor-content');
     const fields = {};
     function fieldRow(key, tag, { max, required = false, hint } = {}) {
@@ -432,11 +424,13 @@
 
     const basics = group('basics', fieldRow('name', 'input', { max: 80, required: true }),
       fieldRow('slug', 'input', { max: 64, required: true, hint: 'slugHelp' }));
-    const routing = group('routing', fieldRow('primaryRepo', 'input', { max: 1024, required: true, hint: 'repoHelp' }),
-      fieldRow('defaultHostId', 'select', { hint: 'hostHelp' }), fieldRow('additionalRepos', 'textarea', { max: 5124 }));
+    const repoRow = fieldRow('primaryRepo', 'input', { max: 1024, required: true, hint: 'repoHelp' });
+    const hostRow = fieldRow('defaultHostId', 'select', { hint: project ? 'hostHelp' : undefined });
+    const extraRepoRow = fieldRow('additionalRepos', 'textarea', { max: 5124 });
+    const routing = group('routing', repoRow, ...(project ? [] : [hostRow]), extraRepoRow);
     const guidance = group('guidance', fieldRow('description', 'textarea', { max: 400 }),
-      fieldRow('instructions', 'textarea', { max: 4000 }),
-      fieldRow('leadLocalEditPolicy', 'select', { hint: 'leadLocalEditHelp' }));
+      fieldRow('instructions', 'textarea', { max: 4000 }));
+    const localEdit = fieldRow('leadLocalEditPolicy', 'select', { hint: 'leadLocalEditHelp' });
     for (const [value, key] of [['orchestrate_only', 'leadLocalEditOff'], ['allow_local_edit', 'leadLocalEditOn']]) {
       const option = node('option', label(key));
       option.value = value;
@@ -445,6 +439,7 @@
     const savedLocalEditPolicy = project?.leadLocalEditPolicy === 'allow_local_edit' ? 'allow_local_edit' : 'orchestrate_only';
     fields.leadLocalEditPolicy.value = savedLocalEditPolicy;
     content.append(basics, routing, guidance);
+    if (!project) content.append(localEdit);
 
     if (!project) {
       let suggestName = true;
@@ -463,48 +458,7 @@
     const archive = node('input');
     archive.type = 'checkbox';
     archive.checked = Boolean(project?.archived);
-    if (project) {
-      const row = node('label', '', 'project-archive');
-      row.append(archive, node('span', label('archived')));
-      content.append(row);
-    }
     const line = status();
-    const activeLead = project && !project.archived && current.activeSession?.sessionId === project.coordinatorSessionId
-      && current.activeSession.projectId === project.projectId && !current.activeSession.archivedAt;
-    if (activeLead) {
-      const sessionId = project.coordinatorSessionId;
-      const leadActions = node('div', '', 'project-actions');
-      const run = async (action) => {
-        if (current.getActiveSessionId() !== sessionId || save.disabled) return;
-        save.disabled = true;
-        for (const control of leadActions.children) control.disabled = true;
-        line.textContent = label('loading');
-        try {
-          if (action === 'switchHost') {
-            const hostId = fields.defaultHostId.value;
-            if (!hostId) throw new Error(label('chooseHost'));
-            const data = await current.api(`${endpoint(project.projectId)}/coordinator`, {
-              method: 'POST', body: JSON.stringify({ hostId }),
-            });
-            rememberProject(current, data.project);
-            current.rememberSession(data.session);
-          } else {
-            await current.changePhase(action);
-          }
-          if (panel.isConnected) current.dialog.close();
-        } catch (error) {
-          line.dataset.state = 'error';
-          line.textContent = error.message;
-        } finally {
-          save.disabled = false;
-          for (const control of leadActions.children) control.disabled = false;
-        }
-      };
-      for (const action of ['switchHost', 'compact', 'rollover']) {
-        leadActions.append(button(action, () => void run(action), 'secondary'));
-      }
-      content.append(leadActions);
-    }
     const footer = node('footer', '', 'project-editor-footer');
     const actions = node('div', '', 'project-actions project-editor-actions');
     const save = button('save', null, 'primary');
@@ -512,13 +466,38 @@
     const remove = project && button('remove', () => {
       if (window.confirm(label('confirmDelete'))) void submit(true);
     }, 'danger');
-    if (remove) actions.append(remove);
     actions.append(save);
     footer.append(line, actions);
-    form.append(content, footer);
+    form.append(content);
     panel.append(form);
-    mountHostPicker(current, project, fields.primaryRepo, fields.defaultHostId);
-    current.dialog.querySelector('h2').focus({ preventScroll: true });
+    let close = () => current.dialog.close();
+    if (project) {
+      panel.prepend(node('h4', label('repositories'), 'sm-policy-section-title'));
+      const archiveLabel = node('label', '', 'project-archive');
+      archiveLabel.append(archive, node('span', label('archived')));
+      const danger = node('div', '', 'project-actions project-danger-zone');
+      danger.append(archiveLabel, remove);
+      content.append(danger);
+      save.setAttribute('form', form.id);
+      panels.host.append(hostRow);
+      const inherited = node('div', '', 'sm-settings-section');
+      const memory = node('details', '', 'sm-memory-section');
+      memory.append(node('summary', t('coordinatorMemory')));
+      memory.addEventListener('toggle', () => {
+        if (memory.open && !memory.querySelector('.coordinator-memory-content')) {
+          const contents = node('div', '', 'coordinator-memory-content');
+          memory.append(contents);
+          void window.HubMemory.mount(contents, { api: current.api, project, prefix: 'lead-settings-memory' }).load();
+        }
+      });
+      panels.policy.append(node('h4', t('coordinatorPolicy'), 'sm-policy-section-title'), localEdit, inherited, memory, footer);
+      close = current.openSettings(project, panels);
+      void renderInheritedPolicy(current, inherited);
+    } else {
+      form.append(footer);
+      current.dialog.querySelector('h2').focus({ preventScroll: true });
+    }
+    mountHostPicker(current, project, fields.primaryRepo, fields.defaultHostId, save);
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       void submit(false);
@@ -547,11 +526,15 @@
           renderList(current);
         } else {
           rememberProject(current, data.project);
-          if (data.session) current.rememberSession(data.session);
+          if (data.session) current.rememberSession(data.session, data.queue);
           if (current.ledger?.projectId === project?.projectId) void refreshLedger(current);
+          if (data.placementWarning) {
+            line.dataset.state = 'error';
+            line.textContent = t('coordinatorPlacementDeferred');
+            return;
+          }
         }
-        if (!current.dialog.open || !panel.isConnected) return;
-        current.dialog.close();
+        if (panel.isConnected) close();
       } catch (error) {
         line.dataset.state = 'error';
         line.textContent = error.message;
@@ -559,6 +542,30 @@
         save.disabled = false;
         if (remove) remove.disabled = false;
       }
+    }
+  }
+
+  async function renderInheritedPolicy(current, panel) {
+    const title = current.chiefRole();
+    panel.append(node('h5', t('coordinatorInherited', title), 'sm-policy-section-title'));
+    try {
+      const { policy, actions } = await current.api('/api/super-master/policy');
+      if (!panel.isConnected) return;
+      const list = node('dl', '', 'coordinator-inherited');
+      const add = (name, value) => list.append(node('dt', name), node('dd', value || t('coordinatorNone')));
+      add(t('coordinatorDelegation'), t(`coordinatorDelegation_${policy.delegationMode === 'prefer_delegate' ? 'prefer_delegate' : 'strict'}`));
+      add(t('coordinatorVerification'), t(`coordinatorVerification_${policy.verificationMode === 'light' ? 'light' : 'strict'}`));
+      add(t('coordinatorActionRules'), Object.entries(policy.actionRules || {}).filter(([, decision]) => ['confirm', 'deny'].includes(decision))
+        .map(([key, decision]) => {
+          const copyKey = `coordinatorAction_${key}`;
+          const action = window.SidebarI18n.has(copyKey) ? t(copyKey) : actions?.find((item) => item.key === key)?.label || key;
+          return `${action}: ${t(`coordinatorDecision_${decision}`)}`;
+        }).join('\n'));
+      add(t('coordinatorCustom'), policy.customGuards?.join('\n'));
+      add(t('coordinatorPacks'), policy.capabilityPacks?.filter((pack) => pack.enabled !== false).map((pack) => pack.repo).join('\n'));
+      panel.append(list);
+    } catch (error) {
+      if (panel.isConnected) panel.append(node('p', t('coordinatorReadPolicyFailed', error.message), 'error-text'));
     }
   }
 
@@ -572,7 +579,7 @@
     const adoRemote = /^(?:(?:ssh\.)?dev\.azure\.com|[a-z0-9-]+\.visualstudio\.com)$/i;
     const git = repo && (host.workspaceTree || []).filter(({ workspaceId, path, git }) => workspaceId && path?.trim()
       && projectRepoKey(git?.repo) === repo && (!git.remoteHost || (repo.startsWith('dev.azure.com/')
-        ? adoRemote.test(git.remoteHost) : git.remoteHost === 'github.com')))
+        ? adoRemote.test(git.remoteHost) : ['github.com', 'ssh.github.com'].includes(git.remoteHost))))
       .sort((a, b) => Number(b.git.pushHealth === 'ok') - Number(a.git.pushHealth === 'ok')
         || Number(b.git.canCreatePr === true) - Number(a.git.canCreatePr === true)
         || a.workspaceId.localeCompare(b.workspaceId))[0]?.git;
@@ -600,7 +607,7 @@
     return badges;
   }
 
-  function mountHostPicker(current, project, repoInput, select) {
+  function mountHostPicker(current, project, repoInput, select, save) {
     const section = node('section', '', 'project-hosts');
     const header = node('div', '', 'project-actions project-host-header');
     const line = status();
@@ -609,11 +616,29 @@
     const refresh = button('refresh', () => void loadHosts(), 'secondary');
     header.append(node('h3', label('matchingHosts')), refresh);
     section.append(header, line, list);
-    select.parentElement.after(section);
+    const hostRow = select.parentElement;
+    hostRow.after(section);
+    const hosting = node('p', '', 'coordinator-current-host');
+    hosting.setAttribute('role', 'status');
+    const feedback = status();
+    const canSwitch = Boolean(project?.coordinatorSessionId && !project.archived);
+    const controls = node('div', '', 'project-actions coordinator-host-controls');
+    const swap = node('button', t('coordinatorSwitch'), 'btn-secondary');
+    swap.type = 'button';
+    swap.addEventListener('click', () => void changeHost(select.value, false));
+    if (project) {
+      select.classList.add('sm-settings-host-select');
+      hostRow.before(hosting);
+      select.before(controls);
+      controls.append(select);
+      if (canSwitch) controls.append(swap);
+      section.before(feedback);
+    }
 
-    const savedId = project?.defaultHostId || '';
+    let savedId = project?.defaultHostId || '';
     const savedRepo = project && projectRepoKey(project.primaryRepo);
-    let hosts = [], projectMatches = [], errors = [], loading = false;
+    let hosts = [], projectMatches = [], boundHost, errors = [], loading = false, changing = false, hasMatches = false;
+    let eligibleIds = new Set();
     render(savedId);
     repoInput.addEventListener('input', () => render());
     void loadHosts();
@@ -631,20 +656,40 @@
         || a.displayName.localeCompare(b.displayName) || a.hostId.localeCompare(b.hostId));
       const matches = ordered.filter((host) => host.matching);
       const others = ordered.filter((host) => !host.matching);
-      select.replaceChildren(new Option(label('autoHost'), ''));
+      const authoritative = Boolean(project && repo && repo === savedRepo && hasMatches);
+      eligibleIds = new Set((authoritative ? projectMatches.filter((host) => host.primaryMatch && host.executionHealthy)
+        : matches.filter((host) => !canSwitch && host.online && host.executionHealthy !== false)).map((host) => host.hostId));
+      select.replaceChildren(new Option(project ? t('coordinatorLeadAutomatic') : label('autoHost'), ''));
       for (const [key, choices] of [['matchingHosts', matches], ['otherHosts', others]]) {
         if (!choices.length) continue;
         const group = node('optgroup');
         group.label = label(key);
-        group.append(...choices.map((host) => new Option([
-          `${host.displayName || host.hostId} (${host.hostId})`, ...hostBadges(host).map(({ text }) => text),
-        ].join(' · '), host.hostId)));
+        group.append(...choices.map((host) => {
+          const option = new Option([
+            `${host.displayName || host.hostId} (${host.hostId})`,
+            ...(host.primaryMatch === false ? [label('additionalOnly')] : []), ...hostBadges(host).map(({ text }) => text),
+          ].join(' · '), host.hostId);
+          option.disabled = Boolean(project && !eligibleIds.has(host.hostId));
+          return option;
+        }));
         select.append(group);
       }
       for (const id of new Set([savedId, selected])) {
-        if (id && !candidates.has(id)) select.append(new Option(`${id} · ${label('savedHostUnavailable')}`, id));
+        if (id && !candidates.has(id)) {
+          const option = new Option(`${id} · ${label('savedHostUnavailable')}`, id);
+          option.disabled = Boolean(project);
+          select.append(option);
+        }
       }
       select.value = selected;
+      if (project) {
+        const known = current.getSessions().find((item) => item.sessionId === project.coordinatorSessionId);
+        const id = boundHost?.hostId || known?.hostId;
+        hosting.dataset.state = id && !boundHost?.eligible ? 'warning' : '';
+        hosting.textContent = id ? `${t('coordinatorCurrentHost', boundHost?.displayName || id)} · ${t(boundHost?.eligible
+          ? 'coordinatorReady' : 'coordinatorProjectHostIssue')}` : canSwitch && loading ? label('loading') : t('coordinatorNoBinding');
+        syncSwitchButton();
+      }
 
       line.dataset.state = errors.length && !loading ? 'error' : '';
       line.textContent = loading ? label('loading') : errors.length ? errors.join(' ')
@@ -660,9 +705,68 @@
           if (tone) chip.dataset.tone = tone;
           badges.append(chip);
         }
-        card.append(identity, button('useHost', () => { select.value = host.hostId; select.focus(); }, 'secondary'), badges);
+        if (host.primaryMatch === false) badges.append(node('span', label('additionalOnly'), 'project-host-badge'));
+        const actions = node('div', '', 'project-actions project-host-card-actions');
+        const prefer = button('useHost', () => {
+          select.value = host.hostId;
+          if (project) void changeHost(host.hostId, true);
+          else select.focus();
+        }, 'secondary');
+        prefer.disabled = Boolean(project && (!eligibleIds.has(host.hostId) || changing));
+        actions.append(prefer);
+        if (canSwitch) {
+          const now = button('switchNow', () => void changeHost(host.hostId, false), 'secondary');
+          now.disabled = !eligibleIds.has(host.hostId) || changing;
+          actions.append(now);
+        }
+        card.append(identity, actions, badges);
         return card;
       }));
+    }
+
+    select.addEventListener('change', syncSwitchButton);
+
+    function syncSwitchButton() {
+      swap.disabled = changing || loading || (select.value !== '' && !eligibleIds.has(select.value));
+    }
+
+    async function changeHost(hostId, prefer) {
+      if (changing || save.disabled || (hostId && !eligibleIds.has(hostId))) return;
+      changing = true;
+      save.disabled = true;
+      feedback.dataset.state = '';
+      feedback.textContent = label('loading');
+      render();
+      try {
+        const request = endpoint(project.projectId);
+        const data = await current.api(prefer ? request : `${request}/coordinator`, {
+          method: prefer ? 'PATCH' : 'POST',
+          body: JSON.stringify(prefer ? { defaultHostId: hostId }
+            : { action: 'switchHost', fromSessionId: project.coordinatorSessionId, hostId }),
+        });
+        if (current !== view) return;
+        if (prefer) savedId = data.project.defaultHostId;
+        rememberProject(current, data.project);
+        if (data.session) {
+          current.rememberSession(data.session, data.queue);
+          const selectedHost = projectMatches.find((host) => host.hostId === data.session.hostId);
+          boundHost = { hostId: data.session.hostId, displayName: selectedHost?.displayName, eligible: true };
+        }
+        if (data.placementWarning) {
+          feedback.dataset.state = 'error';
+          feedback.textContent = t('coordinatorPlacementDeferred');
+        } else {
+          feedback.textContent = t(prefer && !data.session ? 'coordinatorSaved' : 'coordinatorHostSwitched');
+        }
+        await loadHosts();
+      } catch (error) {
+        feedback.dataset.state = 'error';
+        feedback.textContent = error.code === 'PROJECT_NO_HOST' ? label('noHost') : error.message;
+      } finally {
+        changing = false;
+        save.disabled = false;
+        render();
+      }
     }
 
     async function loadHosts() {
@@ -673,11 +777,15 @@
       const requests = [current.api('/api/hosts')];
       if (project) requests.push(current.api(`${endpoint(project.projectId)}/hosts`));
       const [all, matching] = await Promise.allSettled(requests);
-      if (!section.isConnected || !current.dialog.open) return;
+      if (!section.isConnected || (!project && !current.dialog.open)) return;
       errors = [];
       if (all.status === 'fulfilled') hosts = all.value.hosts;
       else errors.push(`${label('hostListError')} ${all.reason.message}`);
-      if (matching?.status === 'fulfilled') projectMatches = matching.value.matchingHosts;
+      if (matching?.status === 'fulfilled') {
+        hasMatches = true;
+        projectMatches = matching.value.matchingHosts;
+        boundHost = matching.value.currentHost;
+      }
       else if (matching) errors.push(`${label('hostMatchError')} ${matching.reason.message}`);
       loading = false;
       refresh.removeAttribute('aria-disabled');
@@ -691,11 +799,38 @@
     void window.HubMemory.mount(panel, { api: current.api, project, prefix: 'project-memory-panel' }).load();
   }
 
+  function renderManaged(panel, close) {
+    const current = view;
+    if (!current) return;
+    current.renderManaged = () => {
+      if (panel.closest('dialog').dataset.scope !== 'chief' || !panel.closest('dialog').open) return;
+      const header = node('div', '', 'project-actions project-host-header');
+      const add = node('button', '+', 'project-button project-button-secondary');
+      add.type = 'button';
+      add.setAttribute('aria-label', t('newProject'));
+      add.title = t('newProject');
+      add.addEventListener('click', () => { close(); openEditor(current); });
+      header.append(node('h4', t('coordinatorManaged'), 'sm-policy-section-title'), add);
+      const list = node('div', '', 'project-list');
+      if (!current.projects.length) list.append(node('p', current.error || (current.loading ? label('loading') : t('emptyProjects')), 'project-status'));
+      for (const project of current.projects) {
+        const item = node('button', '', 'project-list-item');
+        item.type = 'button';
+        item.append(node('span', project.name, 'project-row-name'),
+          node('small', `${displayRepo(project.primaryRepo)}${project.archived ? ` · ${label('archived')}` : ''}`, 'project-row-repo'));
+        item.addEventListener('click', () => { close(); void launchProject(current, project); });
+        list.append(item);
+      }
+      panel.replaceChildren(header, list);
+    };
+    current.renderManaged();
+  }
+
   for (const [key, open] of [['inbox', openLedger], ['memory', openMemory], ['settings', openEditor]]) {
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
   window.HubProjects = {
-    section, reset, refreshLedger, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
+    section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
     takeLocalEditOverride: localEditOverride.take,
     remember(project) { if (view && project) rememberProject(view, project); },
   };

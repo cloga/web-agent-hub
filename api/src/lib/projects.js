@@ -432,17 +432,18 @@ function isProjectWorkOrder(project, order, ownerSession) {
 function projectMatchingHosts(project, hosts, nowMs) {
   const repos = projectRepos(project);
   return hosts.flatMap((host) => {
-    const workspace = projectWorkspace(host, repos[0])
+    const primary = projectWorkspace(host, repos[0]);
+    const workspace = primary
       || repos.slice(1).flatMap((repo) => matchingProjectWorkspaces(host, repo)).sort(workspaceOrder)[0];
-    const online = isHostOnline(host, nowMs);
+    const online = host.status !== 'offline' && isHostOnline(host, nowMs);
     if (!workspace || (!online && !host.registered)) return [];
     return [{
       hostId: host.hostId, displayName: compact(host.displayName || host.hostId, 80), online,
-      executionHealthy: online && isHostExecutionHealthy(host, { requireSdk: host.adapterType === 'copilot-cli' }),
+      executionHealthy: isProjectHostHealthy(host, nowMs), primaryMatch: Boolean(primary),
       pushHealth: workspace.git.pushHealth || 'unknown', canCreatePr: workspace.git.canCreatePr === true,
       memoryPct: projectHostTelemetry(host, nowMs).loadSummary.memoryPct,
     }];
-  }).sort((a, b) => Number(b.online) - Number(a.online)
+  }).sort((a, b) => Number(b.primaryMatch) - Number(a.primaryMatch) || Number(b.online) - Number(a.online)
     || Number(b.executionHealthy) - Number(a.executionHealthy)
     || Number(b.pushHealth === 'ok' && b.canCreatePr) - Number(a.pushHealth === 'ok' && a.canCreatePr)
     || a.hostId.localeCompare(b.hostId)).slice(0, 20);

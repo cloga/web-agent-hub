@@ -489,8 +489,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const app = window.uxFixture;
         const host = app.state.hosts[0];
         app.openDispatchModal({ sourceSession: app.state.sessions[0], message: { content: 'Dispatch fixture' } });
-        app.state.superMasterHostId = host.hostId;
-        app.renderSuperMasterHostSelect();
+        app.renderSuperMasterHostSelect({ hostId: host.hostId });
         app.openMcpSettingsModal();
         app.openRoomMemberModal(host.hostId);
         const roomCard = app.buildRoomParticipantCard(host.hostId, host);

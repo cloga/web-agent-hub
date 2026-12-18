@@ -360,13 +360,13 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         'legacy archive order is stable, newest by archive date even after old phases receive updates');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = theme;
-        const box = modal.querySelector('.modal-card').getBoundingClientRect();
+        const box = modal.getBoundingClientRect();
         check(box.left >= 0 && box.right <= innerWidth, 'settings modal fits viewport');
         check([button, compactButton].every((node) => node.getBoundingClientRect().height >= 32), 'phase action touch targets');
         check(![modal.querySelector('.sm-modal-body'), button, compactButton, history].some((node) => node.scrollWidth > node.clientWidth + 1),
           'no rollover/settings horizontal overflow: ' + theme);
       }
-      modal.classList.add('hidden');
+      app.closeSuperMasterPolicyModal();
       state.messages = [];
       state.queuedTurns = [];
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
@@ -508,7 +508,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
       state.activeSessionId = old.sessionId;
-      modal.classList.add('hidden');
+      app.closeSuperMasterPolicyModal();
       input.value = 'Carry the manual phase draft';
       app.saveDraft(next.sessionId, '');
       const rolloverAction = () => document.querySelector('[data-action="inline-sm-rollover"]');
@@ -564,7 +564,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       releaseSessionList(); await staleArchiveList;
       await app.openSuperMasterPolicyModal();
       check([...history.options].some((option) => option.value === old.sessionId), 'stale refresh does not hide the new archive');
-      modal.classList.add('hidden');
+      app.closeSuperMasterPolicyModal();
       app.saveDraft(next.sessionId, '');
       mode = 'queued-steer';
       const savedAlert = window.alert;
@@ -637,10 +637,10 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       resetBtn.click();
       check(!resetConfirm.classList.contains('hidden'), 'clicking reset opens inline confirmation');
       check(resetCarryCheckbox.checked === true, 'carryQueue defaults to checked');
-      check(resetCarryLabel.textContent.includes('2 条'), 'confirmation shows live queued count');
+      check(resetCarryLabel.textContent.includes('2'), 'confirmation shows live queued count');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = theme;
-        const box = modal.querySelector('.modal-card').getBoundingClientRect();
+        const box = modal.getBoundingClientRect();
         check(box.left >= 0 && box.right <= innerWidth, 'reset confirm modal fits viewport: ' + theme);
         check(resetBtn.getBoundingClientRect().height >= 32 && resetConfirmBtn.getBoundingClientRect().height >= 32, 'reset touch targets');
         check(![modal.querySelector('.sm-modal-body'), resetConfirm, resetBtn, resetConfirmBtn].some((node) => node.scrollWidth > node.clientWidth + 1),
@@ -661,7 +661,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       return { calls, resetCalls, width: innerWidth };
     } finally {
       restore(); Object.assign(state, saved);
-      modal.classList.add('hidden');
+      app.closeSuperMasterPolicyModal();
       resetConfirm.classList.add('hidden');
       input.value = '';
       document.documentElement.dataset.theme = 'business';
