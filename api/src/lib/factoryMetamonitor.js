@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { loadMembers, canMemberAccessSession } = require('./auth');
+const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { readFleetHealth } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
@@ -12,6 +13,7 @@ const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
 const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
 const { deliveryAppends, isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const {
@@ -1811,9 +1813,8 @@ async function evaluateFactorySnapshot({
       if (typeof store.listWorkOrders !== 'function') {
         throw new Error('Store does not expose listWorkOrders.');
       }
-      const ownerRooms = sessions.filter((s) => s && !s.archivedAt && (
-        s.kind === 'room' || (s.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(s.sessionRole))
-      ));
+      const ownerRooms = sessions.filter((s) => isOperationalWorkOrderOwner(s) && !s.archivedAt
+        && (s.sessionRole !== PROJECT_COORDINATOR_ROLE || owners.some((owner) => canMemberAccessSession(owner, s))));
       const lists = await mapWithConcurrency(ownerRooms, thresholds.roomReadConcurrency, async (room) => ({
         roomId: room.sessionId,
         list: await store.listWorkOrders(room.sessionId, 200, { includeAll: true, abortSignal: readSignal }),

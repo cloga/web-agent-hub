@@ -51,30 +51,37 @@ function sortProjects(projects) {
     || a.slug.localeCompare(b.slug) || a.projectId.localeCompare(b.projectId));
 }
 
-async function getRow(store, partitionKey, rowKey) {
+async function getRow(store, partitionKey, rowKey, abortSignal) {
   try {
-    return await store.sessionsTable.getEntity(partitionKey, rowKey);
+    return await store.sessionsTable.getEntity(partitionKey, rowKey, { abortSignal });
   } catch (error) {
     if (error.statusCode === 404) return null;
     throw error;
   }
 }
 
-async function listAzureProjects(store, memberId, { readOnly = false } = {}) {
-  if (!readOnly) await store._ensureInit();
+async function listAzureProjects(store, memberId, { readOnly = false, abortSignal } = {}) {
+  abortSignal?.throwIfAborted();
   const partition = projectPartition(memberId);
+  if (!readOnly) await store._ensureInit();
   const projects = [];
   for await (const row of store.sessionsTable.listEntities({
     queryOptions: { filter: `PartitionKey eq '${partition}' and RowKey ge 'proj_'` },
+    abortSignal,
   })) {
     projects.push(checkedProject(memberId, row.rowKey, JSON.parse(row.payloadJson)));
   }
+  abortSignal?.throwIfAborted();
   return sortProjects(projects);
 }
 
-async function getAzureProject(store, memberId, projectId) {
-  await store._ensureInit();
-  const row = await getRow(store, projectPartition(memberId), validateProjectId(projectId));
+async function getAzureProject(store, memberId, projectId, { readOnly = false, abortSignal } = {}) {
+  abortSignal?.throwIfAborted();
+  const partition = projectPartition(memberId);
+  const rowKey = validateProjectId(projectId);
+  if (!readOnly) await store._ensureInit();
+  const row = await getRow(store, partition, rowKey, abortSignal);
+  abortSignal?.throwIfAborted();
   return row ? checkedProject(memberId, projectId, JSON.parse(row.payloadJson)) : null;
 }
 

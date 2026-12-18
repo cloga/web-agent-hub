@@ -381,7 +381,7 @@ test('Azure memory persists per member and atomically rejects concurrent capacit
   await assert.rejects(saveSuperMasterMemory(first, 'owner', entry()), /storage failure/);
 });
 
-const { dreamingEvidenceInputs, evidenceKey } = require('../src/lib/hubMemoryDreamingEvidence');
+const { dreamingEvidenceInputs, evidenceKey, verifyDreamingEvidence } = require('../src/lib/hubMemoryDreamingEvidence');
 const { queueDreamingProposals, listDreamingProposals, reviewDreamingProposal } = require('../src/lib/hubMemoryProposals');
 const dreamOwner = { role: 'owner', memberId: 'owner' };
 const dreamRepo = 'repo:acme/platform';
@@ -417,6 +417,24 @@ async function dreamingFixture(azure = false, now = Date.parse('2026-12-17T00:00
   const review = (row, action, at = now, store = first) => reviewDreamingProposal(store, dreamOwner, row.id, action, row.revision, at);
   return { first, second, provenance, session, order, entities, table, now, ref, nextRun, candidate, queue, list, review };
 }
+
+test('Patch B: Dreaming collects and revalidates verified Project Lead evidence', async () => {
+  const { provenance: store, order: verified, now } = await dreamingFixture();
+  const session = await store.createSession({ sessionId: 'project-lead', sessionRole: 'project_coordinator',
+    hostId: 'h1', memberId: dreamOwner.memberId });
+  const order = await store.createWorkOrder(session.sessionId, { ...verified, roomId: session.sessionId });
+  const sources = (source = session, actor = dreamOwner) => dreamingEvidenceInputs([{ order, session: source }], actor, now);
+  assert.equal(sources().length, 1);
+  const [{ ref, scope, fingerprint }] = sources();
+  assert.equal(scope, dreamRepo);
+  const verify = () => verifyDreamingEvidence(store, dreamOwner, ref, fingerprint, now);
+  assert.equal(await verify(), dreamRepo);
+  assert.deepEqual(sources(session, { ...dreamOwner, memberId: 'other' }), []);
+  assert.deepEqual(sources({ ...session, isSuperMaster: true, sessionRole: 'super_master_routed_followup' }), []);
+  await store.mutateSession(session.sessionId, () => ({ patch: { hidden: true } }));
+  assert.deepEqual(sources(await store.getSession(session.sessionId)), []);
+  assert.equal(await verify(), null);
+});
 
 test('Dreaming rejects forged references, credentials and cross-scope targets; duplicates and ambiguous subjects never write', async () => {
   const f = await dreamingFixture();

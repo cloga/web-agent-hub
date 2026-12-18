@@ -5,6 +5,7 @@ const { canMemberAccessAgentNode, canMemberAccessSession, loadMembers } = requir
 const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
@@ -461,7 +462,7 @@ async function buildLedgerPrIndex(store, member, accessibleSessions, nodeMap, ta
   const targetRepoSet = new Set(targetRepos);
   const index = new Map(); // `${repo}#${prNumber}` -> array of work order records
   const unreadableRepos = new Set();
-  const ownerSessions = accessibleSessions.filter((s) => s.kind === 'room' || s.isSuperMaster);
+  const ownerSessions = accessibleSessions.filter(isOperationalWorkOrderOwner);
   const listsByOwner = await Promise.all(ownerSessions.map(async (ownerSession) => ({
     ownerSession,
     list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true, projection: 'full' }),
@@ -1653,7 +1654,7 @@ async function readPrGovernanceSnapshot({
   const sessionById = new Map(accessibleSessions.map((session) => [session.sessionId, session]));
   const accessByOrder = new Map();
   function readAccessibleStoredOrder(link) {
-    if (!sessionById.has(link.roomId)) return null;
+    if (!isOperationalWorkOrderOwner(sessionById.get(link.roomId))) return null;
     const key = `${link.roomId}/${link.workOrderId}`;
     if (!accessByOrder.has(key)) {
       accessByOrder.set(key, store.getWorkOrder(link.roomId, link.workOrderId).then((order) => (

@@ -51,6 +51,24 @@ const failed = (extra = {}) => ({
   configSnapshot: { projectRepo: { repo: 'org/repo' } }, ...extra,
 });
 
+test('Patch B: proactive scan reports stalled verification only for visible, authorized Project Lead work', async () => {
+  const { store, sessions, orders } = fixture();
+  store.getGithubConfig = async () => null;
+  for (const [sessionId, extras] of [
+    ['lead', {}], ['hidden-lead', { hidden: true }], ['foreign-lead', { memberId: 'other' }],
+    ['routed', { sessionRole: 'super_master_routed_followup', isSuperMaster: true }],
+  ]) {
+    sessions.push({ sessionId, memberId: member.memberId, hostId: 'h1', kind: 'direct',
+      sessionRole: 'project_coordinator', ...extras });
+    orders.set(sessionId, [failed({ roomId: sessionId, workOrderId: sessionId, status: 'completed',
+      verificationStatus: 'pending_verification', verificationStartedAt: iso(-3600000) })]);
+  }
+  const stalled = (result) => result.findings.filter(({ category }) => category === 'stalled_verification')
+    .map(({ workOrderId }) => workOrderId);
+  assert.deepEqual(stalled(await proactive.scanSuperMasterProactive({ store, member: { ...member, role: 'owner' }, nowMs: NOW })), ['lead']);
+  assert.deepEqual(stalled(await proactive.scanSuperMasterProactive({ store, member, nowMs: NOW })), []);
+});
+
 test('only an overdue, current and owned incomplete triage is reported read-only', async () => {
   const f = fixture();
   f.store.getSession = async (id) => f.sessions.find((s) => s.sessionId === id);

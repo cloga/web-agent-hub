@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const test = require('node:test');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
-const { aggregatePrDeliveryMetrics } = require('../src/lib/prDeliveryMetrics');
+const { aggregatePrDeliveryMetrics, loadPrDeliveryMetrics } = require('../src/lib/prDeliveryMetrics');
 const { handlePrDeliveryMetrics } = require('../src/functions/prDeliveryMetrics');
 
 const HOUR = 3600000;
@@ -144,6 +144,28 @@ const request = (query = '', headers = { cookie: `hub_session=${signSessionToken
   url: `http://localhost/api/super-master/pr-metrics${query}`, headers,
 });
 const workspace = (workspaceId, repo) => ({ workspaceId, path: `/fixture/${workspaceId}`, git: { repo, remoteHost: 'github.com' } });
+
+test('Patch B: metrics count authorized Project Lead deliveries, not hidden or internal ledgers', async () => {
+  const store = new MemoryStore();
+  const owner = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  await store.saveAgentNode({ agentId: 'shared', allowedMembers: ['family', 'owner'] });
+  await store.upsertHost({ hostId: 'shared', workspaceTree: [workspace('visible', REPO)] });
+  for (const [sessionId, extras, pr] of [
+    ['lead', {}, 1], ['hidden-lead', {}, 2], ['foreign-lead', { memberId: 'other' }, 3],
+    ['triage', { isSuperMaster: true, sessionRole: 'super_master_lead_triage' }, 4],
+  ]) {
+    await store.createSession({ sessionId, memberId: owner.memberId, hostId: 'shared', workspaceId: 'visible',
+      sessionRole: 'project_coordinator', projectRepo, ...extras });
+    if (sessionId === 'hidden-lead') await store.mutateSession(sessionId, () => ({ patch: { hidden: true } }));
+    await store.createWorkOrder(sessionId, order(pr, -2, 5));
+  }
+  const read = (member) => loadPrDeliveryMetrics({ store, member, nowMs: NOW, repoFilter: REPO });
+  const { current } = await read(owner);
+  assert.equal(current.mergedCount, 1);
+  assert.equal(current.firstPassRate, 1);
+  assert.deepEqual(current.totalMs, { count: 1, p50Ms: 5 * HOUR, p90Ms: 5 * HOUR });
+  assert.equal((await read({ ...owner, memberId: 'family', role: 'family' })).current.mergedCount, 0);
+});
 
 test('GET honors member, host, room workspace and repo ACL; reads only stored summaries and patrol data', async (t) => {
   t.mock.method(globalThis, 'fetch', () => assert.fail('Metrics must not make network calls'));

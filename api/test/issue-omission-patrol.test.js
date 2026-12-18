@@ -8,6 +8,7 @@ const { runIssueOmissionPatrol } = require('../src/lib/issueOmissionPatrol');
 const { summarizeAnomalies } = require('../src/lib/anomalyInbox');
 const { buildReflection } = require('../src/lib/autonomousPatrol');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('../src/lib/protocol');
 const { indexedTable } = require('./helpers/indexed-table');
 
 const repo = 'example/hub';
@@ -21,11 +22,17 @@ const issue = (number, state = 'open', labels = ['P0']) => ({
   number, state, labels: labels.map((name) => ({ name })), html_url: `${web}/issues/${number}`,
 });
 
-function fixture(kind) {
-  const store = kind === 'memory' ? new MemoryStore() : Object.assign(Object.create(AzureStorageStore.prototype), {
+function patrolStore(kind) {
+  return kind === 'memory' ? new MemoryStore() : Object.assign(Object.create(AzureStorageStore.prototype), {
     _ensureInit: async () => {},
+    _ledgerRevision: 0,
+    hostsTable: indexedTable().table,
     sessionsTable: indexedTable({ emptyPage: true, serverPageSize: 1 }).table,
   });
+}
+
+function fixture(kind) {
+  const store = patrolStore(kind);
   const orders = new Map();
   store.getSession = async (roomId) => ({ sessionId: roomId, kind: 'room', projectRepo: { repo } });
   store.getWorkOrder = async (_roomId, id) => orders.get(id) || null;
@@ -86,7 +93,103 @@ function github({ tracked = [], linked = {}, prStates = {}, production = {}, fai
 
 const kinds = ({ findings }) => findings.map((item) => [item.kind, item.issue, item.prNumber]);
 
+const project = {
+  projectId: 'proj_lead', ownerMemberId: 'owner', slug: 'lead', primaryRepo: 'example/primary', additionalRepos: [repo],
+};
+
+async function projectIssueFixture(kind) {
+  const store = patrolStore(kind);
+  await store.saveProject(project.ownerMemberId, project);
+  const session = (sessionId) => store.createSession({ sessionId, hostId: 'h1', sessionRole: PROJECT_COORDINATOR_ROLE,
+    memberId: project.ownerMemberId, projectId: project.projectId, projectRepo: { repo: project.primaryRepo } });
+  const link = async (roomId, workOrderId, prNumbers = []) => {
+    await store.createWorkOrder(roomId, { workOrderId, createdAt: at, status: 'running',
+      projectId: project.projectId, createdBy: { memberId: project.ownerMemberId }, configSnapshot: { projectRepo: { repo } } });
+    await store.saveWorkOrderIssueLink({
+      issue: ref(11), roomId, workOrderId, sourceCreatedAt: at, linkedAt: at, prNumbers,
+    }, async () => true);
+  };
+  const reader = github({ tracked: [issue(11)], linked: { 11: issue(11) } });
+  return { store, session, link, scan: (signal) => runIssueOmissionPatrol({ store, repo, reader, now, signal }) };
+}
+
 for (const kind of ['memory', 'azure']) {
+  test(`${kind}: Patch B links additional repos through a read-only, abortable Project lookup`, async (t) => {
+    const { store, session, link, scan } = await projectIssueFixture(kind);
+    const lead = await session('lead');
+    await link(lead.sessionId, 'project-active');
+    const signal = new AbortController().signal;
+    if (kind === 'azure') {
+      t.mock.method(store, '_ensureInit', () => assert.fail('Read-only preview must not initialize storage'));
+      t.mock.method(store.sessionsTable, 'getEntity');
+    }
+    const result = await scan(signal);
+    if (kind === 'azure') {
+      assert.equal(store._ensureInit.mock.callCount(), 0);
+      const read = store.sessionsTable.getEntity.mock.calls.filter(({ arguments: args }) => args[1] === project.projectId);
+      assert.equal(read.length, 1);
+      assert.equal(read[0].arguments[2]?.abortSignal, signal);
+    }
+    assert.deepEqual(kinds(result), []);
+    assert.equal(result.issues[0].orders[0].active, true);
+    for (const patch of [{ hidden: true }, { sessionRole: ROUTED_FOLLOWUP_ROLE, isSuperMaster: true }, { memberId: 'other' }]) {
+      store.getSession = async () => ({ ...lead, ...patch });
+      const excluded = await scan(signal);
+      assert.deepEqual(kinds(excluded), [['orders_unknown', ref(11).key, undefined]]);
+      assert.deepEqual(excluded.issues[0].orders, []);
+    }
+  });
+
+  test(`${kind}: Patch B keeps later order and PR evidence after any unreadable link`, async (t) => {
+    const { store, session, link, scan } = await projectIssueFixture(kind);
+    await session('suspect');
+    await session('lead');
+    await link('suspect', 'bad', [99]);
+    await link('lead', 'later1', [21]);
+    await link('lead', 'later2');
+    const linkedIds = [];
+    for await (const { workOrderId } of store.listWorkOrderIssueLinks(ref(11), { strict: true })) linkedIds.push(workOrderId);
+    assert.deepEqual(linkedIds, ['bad', 'later1', 'later2']);
+    const unreadable = () => { throw new Error('Fixture storage unavailable'); };
+    for (const [label, method, predicate, transform] of [
+      ['missing project ID', 'getSession', (id) => id === 'suspect', (s) => ({ ...s, projectId: undefined })],
+      ['malformed project ID', 'getSession', (id) => id === 'suspect', (s) => ({ ...s, projectId: 'bad' })],
+      ['invalid member ID', 'getSession', (id) => id === 'suspect', (s) => ({ ...s, memberId: '' })],
+      ['unreadable session', 'getSession', (id) => id === 'suspect', unreadable],
+      ['unreadable order', 'getWorkOrder', (id) => id === 'suspect', unreadable],
+      ['unreadable Project', 'getProject', () => true, unreadable],
+    ]) {
+      await t.test(label, async (sub) => {
+        const get = store[method].bind(store);
+        let failedLink = false;
+        sub.mock.method(store, method, async (...args) => {
+          if (failedLink || !predicate(args[0])) return get(...args);
+          failedLink = true;
+          return transform(await get(...args));
+        });
+        const result = await scan();
+        assert.deepEqual(kinds(result), [
+          ['duplicate_active_orders', ref(11).key, undefined],
+          ['merged_without_deploy', ref(11).key, 21],
+          ['orders_unknown', ref(11).key, undefined],
+        ]);
+      });
+    }
+  });
+
+  test(`${kind}: Project reads reject an aborted signal without touching Azure`, async (t) => {
+    const { store } = await projectIssueFixture(kind);
+    if (kind === 'azure') {
+      t.mock.method(store, '_ensureInit', () => assert.fail('Aborted read must not initialize storage'));
+      t.mock.method(store.sessionsTable, 'getEntity', () => assert.fail('Aborted read must not fetch a row'));
+      t.mock.method(store.sessionsTable, 'listEntities', () => assert.fail('Aborted read must not scan rows'));
+    }
+    const reason = new Error('Project read cancelled');
+    const options = { readOnly: true, abortSignal: AbortSignal.abort(reason) };
+    await assert.rejects(store.getProject(project.ownerMemberId, project.projectId, options), (error) => error === reason);
+    await assert.rejects(store.listProjects(project.ownerMemberId, options), (error) => error === reason);
+  });
+
   test(`${kind}: reports omissions and retries do not duplicate or conflate inbox items`, async () => {
     const { store, link } = fixture(kind);
     await link(11, 'blocked', { status: 'blocked' }, [21]);

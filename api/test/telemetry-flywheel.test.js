@@ -78,6 +78,33 @@ async function fixture() {
   return store;
 }
 
+test('Patch B: flywheel aggregates reasoning and tools from the authorized Project Lead only', async () => {
+  const store = new MemoryStore();
+  await store.saveAgentNode({ agentId: 'shared', allowedMembers: [member.memberId] });
+  await store.upsertHost({ hostId: 'shared', workspaceTree: [workspace('visible', REPO)] });
+  for (const [sessionId, extras] of [
+    ['lead', {}], ['hidden-lead', {}], ['foreign-lead', { memberId: 'other' }],
+    ['triage', { isSuperMaster: true, sessionRole: 'super_master_lead_triage' }],
+  ]) {
+    await store.createSession({ sessionId, memberId: owner.memberId, hostId: 'shared', workspaceId: 'visible',
+      sessionRole: 'project_coordinator', projectRepo: { repo: REPO }, ...extras });
+    await store.appendMessage(sessionId, { role: 'assistant', senderHostId: 'shared', createdAt: iso(-1),
+      reasoningMeta: {
+        responseEvidence: { source: 'primary-assistant-response', effort: 'low' }, toolCalls: 2,
+        toolBreakdown: [{ tool: 'project_tool', calls: 2 }],
+      } });
+    if (sessionId === 'hidden-lead') await store.mutateSession(sessionId, () => ({ patch: { hidden: true } }));
+  }
+  const read = async (actor) => (await loadTelemetryFlywheel({ store, member: actor, nowMs: NOW, repoFilter: REPO })).report;
+  const report = await read(owner);
+  assert.equal(report.reasoning.tierCounts.low, 1);
+  assert.equal(report.reviewFriction.avgToolCalls, 2);
+  assert.equal(report.toolHealth.totalCalls, 2);
+  const family = await read(member);
+  assert.equal(family.reasoning.tierCounts.low ?? 0, 0);
+  assert.equal(family.toolHealth.totalCalls, 0);
+});
+
 test('flywheel reuses stored telemetry under strict member, workspace and repository ACLs', async (t) => {
   const store = await fixture();
   t.mock.method(globalThis, 'fetch', () => assert.fail('Flywheel must not call an external API'));

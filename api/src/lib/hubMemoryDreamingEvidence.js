@@ -6,7 +6,8 @@ const { hasSensitiveMemoryContent, normalizeScope } = require('./hubMemory');
 const { ROLES, sanitizeId } = require('./protocol');
 const { getMainReceipt } = require('./workOrderAppendLifecycle');
 const { isTerminalExecutionReceipt, matchesExecutionReceipt, WORK_ORDER_BLOCKED_RE } = require('./workOrderDeliveryEvidence');
-const { canAccessWorkOrder, isVisibleWorkOrderOwner } = require('./workOrderVisibility');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
+const { canAccessWorkOrder, canMemberAccessSessionRecord } = require('./workOrderVisibility');
 
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validId = (value) => typeof value === 'string' && Boolean(value) && sanitizeId(value) === value;
@@ -16,11 +17,10 @@ function evidenceInput(order, session, member, nowMs) {
   const repo = order?.configSnapshot?.projectRepo?.repo || order?.projectRepo?.repo;
   const scope = repo && normalizeScope(`repo:${repo}`);
   const verifiedAt = Date.parse(order?.verifiedAt);
-  if (!scope || !session || session.memberId !== member.memberId || session.hidden || session.archivedAt
-    || (!session.isSuperMaster && session.kind !== 'room') || order.roomId !== session.sessionId
+  if (!scope || !isOperationalWorkOrderOwner(session) || session.memberId !== member.memberId || session.archivedAt
+    || order.roomId !== session.sessionId
     || !validId(order.roomId) || !validId(order.workOrderId)
     || [order.roomId, order.workOrderId, scope].some(hasSensitiveMemoryContent)
-    || ['super_master_verifier', 'super_master_lead_triage'].includes(session.sessionRole)
     || order.internal || order.automationMeta?.kind === 'dreaming'
     || order.status !== 'completed' || order.verificationStatus !== 'verified'
     || order.stoppedAt || order.archivedAt || order.supersededBy || order.revokedAt
@@ -47,7 +47,7 @@ async function verifyDreamingEvidence(store, member, ref, fingerprint, nowMs) {
   const source = evidenceInput(order, session, member, nowMs);
   if (!source || evidenceKey(source.ref) !== evidenceKey(ref) || source.fingerprint !== fingerprint) return null;
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-  return isVisibleWorkOrderOwner(member, session, nodeMap) && canAccessWorkOrder(member, order, nodeMap) ? source.scope : null;
+  return canMemberAccessSessionRecord(member, session, nodeMap) && canAccessWorkOrder(member, order, nodeMap) ? source.scope : null;
 }
 
 // This is a point read of the assigned execution's canonical terminal output, not a history search.
