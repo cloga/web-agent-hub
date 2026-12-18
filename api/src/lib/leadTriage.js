@@ -570,9 +570,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) return { saved: await recordDelivery() };
-    const activate = async (trigger) => {
+    const activate = async (trigger, { localEditPolicy } = {}) => {
       if (!await authorizeDispatch()) return null;
-      await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
+      await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true, localEditPolicy });
       const saved = await recordDelivery();
       if (!saved.result) {
         await store.mutateSession(parent.sessionId, (session) => {
@@ -590,7 +590,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       && existingPending.envelope?.payload?.sourceMessageId === existingTrigger.messageId
       && existingPending.envelope?.payload?.runnerEpoch === runnerEpoch(runner)
       && !runner.nativeContextNeedsCheckpoint) {
-      return { saved: await activate(existingTrigger) };
+      return { saved: await activate(existingTrigger, existingPending.envelope.payload) };
     }
     if (existingPending && existingPending.sessionId === parent.sessionId
       && existingPending.envelope?.payload?.sourceMessageId === existingTrigger.messageId) {
@@ -645,7 +645,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     let saved;
     const delivery = await dispatch(store, parent.hostId, envelope, { requireDurability: true, authorizeDispatch, registerActive: false,
       beforeSend: async () => {
-        saved = await activate(trigger);
+        saved = await activate(trigger, envelope.payload);
         return Boolean(saved?.result);
       } });
     if (!saved && delivery?.reason === 'already_delivered') {
@@ -657,7 +657,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
       }
     }
     if (!saved && delivery?.reason !== 'already_delivered' && await store.getPendingTurn(parent.hostId, turnId)) {
-      saved = await activate(trigger);
+      saved = await activate(trigger, envelope.payload);
     }
     return { saved };
   });

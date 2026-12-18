@@ -39,6 +39,7 @@ export async function verifyQueueUi(evaluate, viewport) {
     let failSave = false;
     let timelineMessages = [];
     const appended = new Map();
+    const declinedMessage = '当前轮次与排队消息的本机执行权限不同，已保留在原队列位置。';
     const make = (id, sessionId = 'queue-session') => ({
       id, sessionId, prompt: 'A complete queued message ' + id + ' with enough text to test truncation',
       attachments: id === 'q1' ? [{ attachmentId: 'image' }] : [],
@@ -73,6 +74,10 @@ export async function verifyQueueUi(evaluate, viewport) {
         }
         if (failAppend) { failAppend = false; throw new Error('response lost after commit'); }
       } else if (method === 'POST' && match[2] === 'steer') {
+        if (item?.allowLocalEditOnce) return { ok: true, json: async () => ({
+          ...serverSnapshot(), queued: true, steerDeclinedReason: 'local_edit_policy_mismatch',
+          steerDeclinedMessage: declinedMessage,
+        }) };
         server = server.filter((entry) => entry.id !== itemId);
       } else if (method === 'DELETE') {
         if (editLock && (!itemId || itemId === editLock.itemId)) {
@@ -412,6 +417,25 @@ export async function verifyQueueUi(evaluate, viewport) {
         await settle();
         check(!q('.queue-list').hidden && q('.queue-list').lastElementChild.textContent.includes('New prompt expands queue'),
           'composer append expands queue and renders new message');
+      }
+
+      for (const [role, label] of [
+        [{ sessionRole: 'project_coordinator' }, 'Project Lead'],
+        [{ isSuperMaster: true, sessionRole: 'super_master', title: 'Super Master' }, '赛博智囊'],
+        [{ title: 'Release notes' }, 'Release notes'],
+      ]) {
+        reset('copilot-cli', 2);
+        Object.assign(state.sessions[0], role);
+        server[0].allowLocalEditOnce = true;
+        handleHubEvent({ type: 'session.queue.updated', sessionId: 'queue-session', payload: serverSnapshot() });
+        await click('立即插队第 1 条');
+        check(q('.turn-rail-preview-idx')?.textContent === label, 'declined Steer identifies the current role: ' + label);
+        const reason = q('.turn-rail-preview-text');
+        check(reason?.textContent === declinedMessage && reason.getClientRects().length
+          && reason.scrollWidth <= reason.clientWidth + 1, 'shows the complete backend reason without horizontal clipping');
+        check(q('[data-queue-id="q1"] .queue-item-local-edit')?.textContent === '本轮本机执行'
+          && !q('[data-queue-id="q2"] .queue-item-local-edit'), 'only the one-time grant is labelled');
+        checkLayout();
       }
 
       reset('copilot-cli');

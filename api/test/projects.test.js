@@ -457,6 +457,14 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
   const grant = await submit({ deliveryMode: 'steer', clientItemId: 'grant', allowLocalEditOnce: true });
   assert.equal(grant.jsonBody.queued, true);
   const grantTurn = `t_${grant.jsonBody.queuedTurns[0].id}`;
+  const manualSteer = await handleSessionQueue({
+    ...req('POST', 'owner', {}), params: { sessionId, itemId: grant.jsonBody.queuedTurns[0].id },
+  }, { operation: 'STEER' });
+  assert.equal(manualSteer.status, 202);
+  assert.equal(manualSteer.jsonBody.queued, true);
+  assert.equal(manualSteer.jsonBody.steerDeclinedReason, 'local_edit_policy_mismatch');
+  assert.match(manualSteer.jsonBody.steerDeclinedMessage, /本机执行权限不同/);
+  assert.deepEqual(manualSteer.jsonBody.queuedTurns.map(({ id }) => id), grant.jsonBody.queuedTurns.map(({ id }) => id));
   assert.equal(await store.getPendingTurn(hostId, grantTurn), null);
   await settle(baseline.jsonBody.turnId);
   const { payload: grantPayload } = (await store.getPendingTurn(hostId, grantTurn)).envelope;
@@ -473,6 +481,69 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
   assert.equal(nextPayload.deliveryMode, 'normal');
   assert.equal(nextPayload.localEditPolicy, 'orchestrate_only');
   assert.equal((await store.getMessage(sessionId, nextPayload.sourceMessageId)).localEditOverride, undefined);
+});
+
+test('Project Lead manual Steer waits for the lease and rechecks policy before dispatch', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  for (const [hostId, leadLocalEditPolicy, nextPolicy] of [
+    ['dsh', 'orchestrate_only'], ['copilot', 'allow_local_edit'], ['dsh', 'allow_local_edit', 'orchestrate_only'],
+  ]) {
+    const slug = `steer-${hostId}-${leadLocalEditPolicy.replaceAll('_', '-')}`;
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug, leadLocalEditPolicy }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Check status', ...body }), params: { sessionId } });
+    const parent = await submit({ executionMode: 'autopilot' });
+    assert.equal(parent.status, 202);
+    const waiting = await submit({ deliveryMode: 'queue', clientItemId: 'steer', reasoningEffort: 'high' });
+    const itemId = waiting.jsonBody.queuedTurns[0].id;
+    const steer = () => handleSessionQueue({
+      ...req('POST', 'owner', {}), params: { sessionId, itemId },
+    }, { operation: 'STEER' });
+    const leaseHeld = Promise.withResolvers();
+    const releaseLease = Promise.withResolvers();
+    const reserved = Promise.withResolvers();
+    const mutateSession = store.mutateSession.bind(store);
+    const observeReservation = t.mock.method(store, 'mutateSession', async (...args) => {
+      const result = await mutateSession(...args);
+      if (result.session?.queueDispatch?.itemId === itemId) reserved.resolve();
+      return result;
+    });
+    const lease = withSuperMasterLease(store, sessionId, () => {
+      leaseHeld.resolve();
+      return releaseLease.promise;
+    });
+    await leaseHeld.promise;
+    const pending = steer();
+    try {
+      await Promise.race([pending, reserved.promise]);
+      assert.equal(await store.getPendingTurn(hostId, `t_${itemId}`), null, 'the current lease still fences dispatch');
+      if (nextPolicy) {
+        const project = await store.getProject('owner', projectId);
+        await store.saveProject('owner', { ...project, leadLocalEditPolicy: nextPolicy }, { expected: project });
+      }
+    } finally {
+      releaseLease.resolve();
+      await lease;
+      observeReservation.mock.restore();
+    }
+    const steered = await pending;
+    assert.equal(steered.status, 202);
+    if (nextPolicy) {
+      assert.equal(steered.jsonBody.queued, true);
+      assert.equal(steered.jsonBody.steerDeclinedReason, 'local_edit_policy_mismatch');
+      assert.deepEqual(steered.jsonBody.queuedTurns.map(({ id }) => id), [itemId]);
+      assert.equal(await store.getPendingTurn(hostId, `t_${itemId}`), null);
+      assert.equal(await store.getMessage(sessionId, `m_t_${itemId}`), null);
+      assert.equal((await store.getSession(sessionId)).queueDispatch, null);
+      continue;
+    }
+    assert.equal(steered.jsonBody.queued, false);
+    const { payload } = (await store.getPendingTurn(hostId, `t_${itemId}`)).envelope;
+    assert.equal(payload.deliveryMode, 'steer');
+    assert.equal(payload.localEditPolicy, leadLocalEditPolicy);
+    assert.equal(payload.projectLeadSteerParentTurnId, parent.jsonBody.turnId);
+    assert.deepEqual((await store.getSession(sessionId)).queueActiveTurns[`t_${itemId}`].parentTurnIds, [parent.jsonBody.turnId]);
+  }
 });
 
 function chiefProjectRequest(method, sessionId, sourceMessageId, { body, query = {}, host = 'dsh' } = {}) {

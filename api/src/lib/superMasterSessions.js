@@ -824,7 +824,7 @@ async function recordNativeBackgroundWakeDelivery(store, session, trigger, turnI
     },
   });
   if (!await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
-    registerQueueActive: true, nativeWakeOutboxId: outboxId,
+    registerQueueActive: true, nativeWakeOutboxId: outboxId, localEditPolicy: payload.localEditPolicy,
   })) {
     // On a definite veto remove only this claim's immutable packet, not a later attempt's.
     if (claimSuffix) await store.deleteQueueOutbox(session.sessionId, outboxId);
@@ -869,6 +869,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
         [turnId]: {
           ...latest.queueActiveTurns?.[turnId],
           hostId: session.hostId, createdAt: latest.queueActiveTurns?.[turnId]?.createdAt || new Date().toISOString(),
+          ...(reasoningOrOpts.localEditPolicy ? { localEditPolicy: reasoningOrOpts.localEditPolicy } : {}),
           ...(reasoningOrOpts.nativeWakeOutboxId ? { nativeWakeOutboxId: reasoningOrOpts.nativeWakeOutboxId } : {}),
         },
       } } : {}),

@@ -9,12 +9,12 @@ const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const {
-  activeProjectForLead, canRequestProjectLeadLocalEdit, enableShareIfNotCoordinator, getProjectLeadLocalEditPolicy,
+  activeProjectForLead, canRequestProjectLeadLocalEdit, enableShareIfNotCoordinator,
   isInteractiveProjectLead, isProjectCoordinator,
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
 const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload, projectLeadTurnBody } = require('../lib/projectCoordinator');
-const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
+const { parseInteractiveTurnReasoning, resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
@@ -64,7 +64,6 @@ const {
   recordSuperMasterDelivery, postNativeCompactionNotice,
 } = require('../lib/superMasterSessions');
 const {
-  SUPER_MASTER_REASONING_EFFORTS,
   buildMessageReasoningMeta,
   attachReplyReasoningMeta,
 } = require('../lib/superMasterReasoning');
@@ -2797,13 +2796,10 @@ async function submitDirectTurn({
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
   const { project, effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(
     store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
-  const canEdit = project && canRequestProjectLeadLocalEdit(session, member);
-  const projectDefault = getProjectLeadLocalEditPolicy(canEdit ? project : null);
-  const localEditOverride = canEdit && projectDefault === 'orchestrate_only' && body.allowLocalEditOnce === true
-    && !options.nativeReplayMessageId ? 'turn_once' : '';
-  const projectLeadLocalEditPolicy = localEditOverride ? 'allow_local_edit' : projectDefault;
-  // A local-edit turn must start with its own tools, not inherit the running turn's tools via Steer.
-  if (isProjectLeadTurn && projectLeadLocalEditPolicy === 'allow_local_edit' && deliveryMode === 'steer') deliveryMode = 'normal';
+  const { isInteractiveHumanSession, recheckCoordinatorSteer, resolveProjectLeadTurnEditPolicy } =
+    require('../lib/sessionQueue');
+  const { localEditPolicy: projectLeadLocalEditPolicy, localEditOverride } = resolveProjectLeadTurnEditPolicy(
+    project, session, member, body, { replay: Boolean(options.nativeReplayMessageId) });
   const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
   if (options.nativeReplayMessageId && (!(isInteractiveSuperMasterSession(session) || isProjectLeadTurn)
     || replaySource?.role !== 'user' || replaySource.hidden)) {
@@ -2812,21 +2808,11 @@ async function submitDirectTurn({
   const isSuperMasterTurn = Boolean(session.isSuperMaster);
   const model = resolveSessionModelPreference({ session, host: hostMap.get(session.hostId), bodyModel: body.model });
   const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
-  const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !usesRunnerLedger && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
   let directChatReasoningEffort = '';
-  const rawEffort = usesRunnerLedger ? String(body.reasoningEffort ?? '').trim().toLowerCase() : '';
-  const rawSuperMasterTurnReasoningOverride = isProjectLeadTurn && rawEffort === 'model-default' ? 'auto' : rawEffort;
-  if (usesRunnerLedger && rawSuperMasterTurnReasoningOverride
-    && !SUPER_MASTER_REASONING_EFFORTS.includes(rawSuperMasterTurnReasoningOverride)) {
-    return {
-      status: 400,
-      jsonBody: {
-        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-        code: 'INVALID_REASONING_EFFORT',
-      },
-    };
-  }
+  const { effort: turnOverrideEffort = '', error: invalidEffort } =
+    usesRunnerLedger ? parseInteractiveTurnReasoning(body.reasoningEffort, isProjectLeadTurn) : {};
+  if (invalidEffort) return invalidEffort;
   if (isDirectChatTurn) {
     const directHostAdapter = hostMap.get(session.hostId)?.adapterType
       || nodeMap.get(session.hostId)?.adapterType
@@ -2847,6 +2833,18 @@ async function submitDirectTurn({
       };
     }
     directChatReasoningEffort = directResolved.reasoningEffort;
+  }
+
+  const resolvePolicy = () => resolveInteractiveTurnPolicy({
+    store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
+    projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort,
+    prompt, effectivePrompt, attachments, pageContext,
+  });
+  const steerParentTurnId = options.coordinatorSteerParentTurnId;
+  const steeredPolicy = usesRunnerLedger && deliveryMode === 'steer' ? await resolvePolicy() : null;
+  if (steeredPolicy) {
+    const declined = await recheckCoordinatorSteer(store, session, body, steeredPolicy.localEditPolicy, options);
+    if (declined) return declined;
   }
 
   // The original request and a reclaiming heartbeat can both reach the first transcript write.
@@ -2871,11 +2869,7 @@ async function submitDirectTurn({
     });
   }
 
-  const turnPolicy = usesRunnerLedger ? await resolveInteractiveTurnPolicy({
-    store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
-    projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
-    prompt, effectivePrompt, attachments, pageContext,
-  }) : {};
+  const turnPolicy = steeredPolicy || (usesRunnerLedger ? await resolvePolicy() : {});
   const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,
     localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource } = turnPolicy;
   const superMasterRestrictedEdit = usesRunnerLedger
@@ -2886,9 +2880,8 @@ async function submitDirectTurn({
   const handover = isSuperMasterTurn
     ? await prepareSuperMasterHandover(store, session, member, nodeMap, history, { phase: handoverPhase })
     : isProjectLeadTurn ? projectHandoverContext(session) : '';
-  const superMasterSteerParentTurnId = options.superMasterSteerParentTurnId;
   const recordDelivery = (preparationOwner) => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode,
-    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner, handoverPhase });
+    { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId: steerParentTurnId, preparationOwner, handoverPhase });
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -2914,6 +2907,7 @@ async function submitDirectTurn({
         ? { foregroundInteractive: true } : {}),
       ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
       ...(isProjectLeadTurn ? projectLeadRunnerPayload(session, userMessage.messageId) : {}),
+      ...(isProjectLeadTurn && steerParentTurnId ? { projectLeadSteerParentTurnId: steerParentTurnId } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
       ...(capabilityPacks.length ? { capabilityPacks } : {}),
@@ -2927,7 +2921,7 @@ async function submitDirectTurn({
             turnProfile: 'super_master_interactive',
             ...(options.queuedAt ? { queuedAt: options.queuedAt } : {}),
             ...(executionMode === 'autopilot' ? { superMasterNativeAutopilot: true } : {}),
-            ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
+            ...(steerParentTurnId ? { superMasterSteerParentTurnId: steerParentTurnId } : {}),
           } : {}),
         reportFailureToHub: true,
         sourceMessageId: userMessage.messageId,

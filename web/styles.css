@@ -5623,7 +5623,14 @@ button.queue-item-quote:hover {
   color: var(--text);
 }
 
-.queue-item-badge {
+.queue-item-local-edit {
+  display: block;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.queue-item-badge,
+.queue-item-local-edit {
   color: var(--text-muted);
 }
 

@@ -141,6 +141,44 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.gates.get('next')();
   });
 
+  test(`${adapterType}: same-policy Project Lead Steer uses the runner without cancelling the parent`, async (t) => {
+    const h = harness(t, adapterType);
+    for (const policy of ['orchestrate_only', 'allow_local_edit']) {
+      const lead = { sessionRole: 'project_coordinator', foregroundInteractive: true, localEditPolicy: policy };
+      const active = h.start(policy, '', lead, 'server', policy);
+      await until(() => h.gates.has(policy));
+      const child = `${policy}-child`;
+      await h.start(child, '', { ...lead, deliveryMode: 'steer' }, 'server', policy);
+      assert.equal(h.steers.at(-1)?.turnId, child);
+      assert.equal(h.calls.at(-1).signal.aborted, false);
+      assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+      h.gates.get(policy)();
+      await active;
+    }
+  });
+
+  test(`${adapterType}: unsupported or stale Project Lead Steer waits for the parent without cancelling`, async (t) => {
+    const h = harness(t, adapterType);
+    h.bridge.runner.steer = async () => false;
+    const lead = { sessionRole: 'project_coordinator', foregroundInteractive: true, localEditPolicy: 'orchestrate_only' };
+    const active = h.start('parent', '', lead, 'server', 'project-lead');
+    await until(() => h.gates.has('parent'));
+    await h.start('child', '', { ...lead, deliveryMode: 'steer', projectLeadSteerParentTurnId: 'parent' }, 'server', 'project-lead');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    assert.equal(h.calls[0].signal.aborted, false);
+    h.bridge.runner.steer = async () => assert.fail('must not steer into a different parent');
+    await h.start('stale', '', { ...lead, deliveryMode: 'steer', projectLeadSteerParentTurnId: 'old-parent' }, 'server', 'project-lead');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 2);
+    assert.equal(h.calls[0].signal.aborted, false);
+    assert.deepEqual(h.warnings, []);
+    h.gates.get('parent')();
+    await active;
+    await until(() => h.gates.has('child'));
+    h.gates.get('child')();
+    await until(() => h.gates.has('stale'));
+    h.gates.get('stale')();
+  });
+
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
     const h = harness(t, adapterType, { maxQueuedTurns: 2 });
     const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);

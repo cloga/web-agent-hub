@@ -66,6 +66,7 @@ an older item does not acknowledge the new input as dispatched. Explicit
 Queue still acknowledges enqueue with the latest snapshot. Regression coverage:
 `session-queue-api.test.js`, `work-order-followup.test.js`, and
 `chat-rendering.test.js`.
+
    Legacy replies can preview the source when it is loaded in the current timeline.
    Carried items keep their excerpt, but do not fetch or quote another phase's transcript.
 6. Only existing send-authorized session members may mutate queues; queued sends
@@ -107,6 +108,18 @@ that returns while background work is pending ends local streaming, not the
 work-order turn; idle recovery honors the ledger's wait deadline. Legacy
 assistant completions remain supported; neither a receipt nor a wait replaces
 independent GitHub verification of the exact PR head.
+
+**2026-12-18 — Chief and Project Lead Steer.** Both roles require one
+uncancelled parent and a known, matching local-edit policy. Project Lead's
+one-turn grant counts toward the item's effective policy; it cannot change the
+running turn's tools. Steer sends text into the parent and cannot change its
+reasoning, model, or tools; attachments, page context, and explicit non-Autopilot
+modes need a separate start. A `202` with `queued: true` from
+`POST /api/sessions/{sessionId}/queue/{itemId}/steer` includes
+`steerDeclinedReason` and `steerDeclinedMessage` without reordering the item.
+Chief's native lane requires a compatible Copilot SDK parent. If a Project Lead
+runner lacks or declines native Steer, the shared bridge runs the accepted
+message separately without cancelling the parent.
 
 ## Rejected / deferred
 

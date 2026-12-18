@@ -65,6 +65,57 @@ function usesRunnerLedger(session) {
   return session.isSuperMaster || isInteractiveProjectLead(session);
 }
 
+function resolveProjectLeadTurnEditPolicy(project, session, member, item, { replay = false } = {}) {
+  const canEdit = project && canRequestProjectLeadLocalEdit(session, member);
+  const defaultPolicy = getProjectLeadLocalEditPolicy(canEdit ? project : null);
+  const localEditOverride = canEdit && defaultPolicy === 'orchestrate_only' && item.allowLocalEditOnce === true && !replay
+    ? 'turn_once' : '';
+  return { localEditPolicy: localEditOverride ? 'allow_local_edit' : defaultPolicy, localEditOverride };
+}
+
+function declineSteer(reason, message) {
+  return { allowed: false, reason, message };
+}
+
+function steerDeclinedResponse({ reason, message }) {
+  return { status: 202, jsonBody: { steerDeclinedReason: reason, steerDeclinedMessage: message } };
+}
+
+function steerTransitionBusy() {
+  return declineSteer('transition_busy', '宿主正在交接或处理另一条指令，消息已保留在原队列位置。');
+}
+
+function coordinatorSteerEligibility(session, item, localEditPolicy, expectedParentId = '') {
+  const parents = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => !turn.parentTurnIds?.length);
+  const [[parentTurnId, parent] = []] = parents;
+  const runner = session.superMasterActiveTurns?.[parentTurnId];
+  if (parents.length !== 1 || parent.hostId !== session.hostId || parent.cancelRequestedAt
+    || runner?.cancelRequestedAt || (expectedParentId && parentTurnId !== expectedParentId)) {
+    return declineSteer('active_parent_unavailable', '当前没有可接收插队的单一运行轮次，消息将按原队列顺序发送。');
+  }
+  if (!parent.localEditPolicy || parent.localEditPolicy !== localEditPolicy) {
+    return declineSteer('local_edit_policy_mismatch', parent.localEditPolicy
+      ? '当前轮次与排队消息的本机执行权限不同，已保留在原队列位置。'
+      : '无法确认当前轮次的本机执行权限，消息已保留在原队列位置。');
+  }
+  // Steer only sends a prompt. Attachments, page content and explicit tool modes need a separate start.
+  if (item.attachments?.length || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) {
+    return declineSteer('requires_separate_turn', '这条消息包含附件、页面上下文或独立执行模式，需等待当前轮次结束后单独发送。');
+  }
+  return { allowed: true, reason: '', message: '', parentTurnId };
+}
+
+async function recheckCoordinatorSteer(store, session, item, localEditPolicy, { coordinatorSteerParentTurnId, preparationOwner }) {
+  if (!coordinatorSteerParentTurnId) return steerDeclinedResponse(
+    declineSteer('active_parent_unavailable', '无法确认原插队目标，消息将按原队列顺序发送。'));
+  const current = await store.getSession(session.sessionId);
+  if (!current || current.queueDispatch?.leaseOwner !== preparationOwner || current.hostId !== session.hostId) {
+    throw new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+  }
+  const decision = coordinatorSteerEligibility(current, item, localEditPolicy, coordinatorSteerParentTurnId);
+  return decision.allowed ? null : steerDeclinedResponse(decision);
+}
+
 function isClosedQueuePhase(session) {
   return (isOrdinarySuperMaster(session) || isProjectCoordinator(session))
     && (session.archivedAt || session.rolloverTargetId);
@@ -808,23 +859,37 @@ function createQueueService({
     const owner = crypto.randomUUID();
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
       if (isClosedQueuePhase(latest)) return { abort: true };
-      const project = isProjectCoordinator(latest) ? await activeProjectForLead(store, latest) : null;
-      if (isProjectCoordinator(latest) && !project) return { abort: true };
-      const previous = latest.queueDispatch;
-      if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
-      const rebuildInput = previous?.inputOutboxId && usesRunnerLedger(latest);
-      if ((rebuildInput || project) && latest.superMasterLease?.expiresAt > now) return { abort: true };
       const steerSuperMaster = steerItemId && isInteractiveSuperMasterSession(latest);
-      if ((steerSuperMaster || (steerItemId && isInteractiveProjectLead(latest))) && latest.queuePaused) return { abort: true };
+      const steerProjectLead = steerItemId && isInteractiveProjectLead(latest);
+      const steerCoordinator = steerSuperMaster || steerProjectLead;
+      const defer = (decision) => ({ abort: true, result: steerCoordinator ? { steerDeclined: decision } : null });
+      const project = isProjectCoordinator(latest) ? await activeProjectForLead(store, latest) : null;
+      if (isProjectCoordinator(latest) && !project) {
+        return defer(declineSteer('project_unavailable', '此项目会话已切换，消息仍保留在原队列。'));
+      }
+      const previous = latest.queueDispatch;
+      if (previous && (Date.parse(previous.leaseExpiresAt) > now || (steerCoordinator && previous.itemId !== steerItemId))) {
+        return defer(steerTransitionBusy());
+      }
+      const rebuildInput = previous?.inputOutboxId && usesRunnerLedger(latest);
+      // A new manual Steer reserves the queue item, then takes the normal runner lease in submit.
+      if ((rebuildInput || (project && (!steerProjectLead || previous))) && latest.superMasterLease?.expiresAt > now) {
+        return defer(steerTransitionBusy());
+      }
+      if (steerCoordinator && latest.queuePaused) {
+        return defer(declineSteer('queue_paused', '队列已暂停；请先处理被中断的轮次。'));
+      }
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
       if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) {
-        if (steerSuperMaster) return { abort: true };
+        if (steerCoordinator) return defer(declineSteer('recovering_turn', '正在恢复上一轮，消息已保留在原队列位置。'));
         throw new QueueError(409, '正在恢复刚才的消息，请稍后插队。');
       }
-      if (!replay && liveEditLock(latest, now)) return { abort: true };
+      if (!replay && liveEditLock(latest, now)) {
+        return defer(declineSteer('queue_editing', '队列正在编辑，消息已保留在原队列位置。'));
+      }
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
-      if (!previous && latest.queueOutbox?.length) return { abort: true };
+      if (!previous && latest.queueOutbox?.length) return defer(steerTransitionBusy());
       const savedInput = previous?.inputOutboxId && await store.getQueueOutbox(sessionId, previous.inputOutboxId);
       if (previous?.inputOutboxId && !savedInput?.body) {
         throw new QueueError(503, 'Saved queue input is unavailable; its reservation is retained for recovery.');
@@ -834,18 +899,13 @@ function createQueueService({
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
         || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
       if (!item) {
-        if (steerSuperMaster) return { abort: true };
+        if (steerCoordinator) return { abort: true };
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
-      if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
-        const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
-        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditPolicy !== 'orchestrate_only'
-          || getProjectLeadLocalEditPolicy(project) !== 'orchestrate_only' || item.allowLocalEditOnce === true
-          || item.reasoningEffort || item.attachments?.length
-          || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+      if (!previous && item.awaitingSettleConfirm) {
+        return defer(declineSteer('recovering_turn', '正在确认上一轮已结束，消息已保留在原队列位置。'));
       }
-      if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {
         const notBeforeMs = Date.parse(item.notBeforeAt);
         if (Number.isFinite(notBeforeMs) && notBeforeMs > now) return { abort: true };
@@ -858,20 +918,28 @@ function createQueueService({
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
       }
-      let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
-      if (!previous && steerSuperMaster) {
-        // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
-        if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
-          || item.superMasterOrchestrateOnly === true
-          || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
-        const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>
-          turn.hostId === latest.hostId && !turn.steerParentTurnId && !turn.cancelRequestedAt);
-        const active = latest.queueActiveTurns?.[parent?.[0]];
-        if (!parent || !active || active.cancelRequestedAt
-          || !(active.superMasterNativeAutopilot || isBackgroundWake(parent[0]))) return { abort: true };
-        const host = await store.getHost(latest.hostId);
-        if (host?.adapterType !== 'copilot-cli' || host.controlPlane?.sdkAvailable === false) return { abort: true };
-        superMasterSteerParentTurnId = parent[0];
+      let coordinatorSteerParentTurnId = previous?.coordinatorSteerParentTurnId || previous?.superMasterSteerParentTurnId;
+      if (!previous && steerCoordinator) {
+        if (latest.memberId !== member.memberId) throw new QueueError(403, 'Only the session owner may steer this queue.');
+        const author = item.createdBy === member.memberId ? member : await resolveMember(item.createdBy, latest);
+        if (!author) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
+        const { localEditPolicy } = steerProjectLead ? resolveProjectLeadTurnEditPolicy(project, latest, author, item)
+          : await require('./superMasterVerificationHandlers').loadSuperMasterPolicy(store, author, {
+            orchestrateOnly: item.superMasterOrchestrateOnly === true,
+          });
+        const decision = coordinatorSteerEligibility(latest, item, localEditPolicy);
+        if (!decision.allowed) return defer(decision);
+        if (steerSuperMaster) {
+          const parent = latest.superMasterActiveTurns?.[decision.parentTurnId];
+          const active = latest.queueActiveTurns[decision.parentTurnId];
+          const host = await store.getHost(latest.hostId);
+          if (parent?.hostId !== latest.hostId || parent.steerParentTurnId
+            || !(active.superMasterNativeAutopilot || isBackgroundWake(decision.parentTurnId))
+            || host?.adapterType !== 'copilot-cli' || host.controlPlane?.sdkAvailable === false) {
+            return defer(declineSteer('native_steer_unavailable', '当前宿主或轮次不支持即时插队，消息已保留在原队列位置。'));
+          }
+        }
+        coordinatorSteerParentTurnId = decision.parentTurnId;
       }
       const reservation = {
         itemId: item.id, turnId: previous?.turnId || `t_${item.id}`,
@@ -888,9 +956,8 @@ function createQueueService({
         ...(item.sourceTurnId || previous?.sourceTurnId
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
-        ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
-        deliveryMode: previous?.deliveryMode || (steerItemId
-          && (!isInteractiveProjectLead(latest) || hasActiveTurns(latest)) ? 'steer' : 'normal'),
+        ...(coordinatorSteerParentTurnId ? { coordinatorSteerParentTurnId } : {}),
+        deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
       return { patch: { ...wakeYield, queueDispatch: reservation },
@@ -904,6 +971,7 @@ function createQueueService({
       }
     }
     if (!claim) return null;
+    if (claim.steerDeclined) return steerDeclinedResponse(claim.steerDeclined);
     return finishPreparation(sessionId, session, claim, owner);
   }
 
@@ -978,7 +1046,7 @@ function createQueueService({
           turnId: claim.reservation.turnId,
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
-          superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          coordinatorSteerParentTurnId: claim.reservation.coordinatorSteerParentTurnId || claim.reservation.superMasterSteerParentTurnId,
           superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
@@ -1011,6 +1079,15 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
+        if (claim.reservation.steeredBy && usesRunnerLedger(session)
+          && (response.jsonBody.steerDeclinedReason || response.jsonBody.code === 'SUPER_MASTER_TRANSITION_BUSY')) {
+          const { session: released, result } = await store.mutateSession(sessionId, (latest) =>
+            latest.queueDispatch?.leaseOwner === owner ? {
+              patch: queuePatch(latest, { queueDispatch: null }), result: true,
+            } : { abort: true });
+          if (result) await broadcast(released);
+          return response.jsonBody.steerDeclinedReason ? response : steerDeclinedResponse(steerTransitionBusy());
+        }
         if (claim.recoveredInput && usesRunnerLedger(session) && response.status === 409) {
           throw new QueueError(409, response.jsonBody.error);
         }
@@ -1051,7 +1128,9 @@ function createQueueService({
             || entry.envelope.payload.sourceMessageId !== active.sourceMessageId) return { abort: true };
         }
         const active = { ...(latest.queueActiveTurns || {}) };
-        const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
+        const steerParentId = claim.reservation.coordinatorSteerParentTurnId || claim.reservation.superMasterSteerParentTurnId;
+        const parents = steerParentId ? [steerParentId]
+          : Object.keys(active).filter((id) => !active[id].parentTurnIds?.length);
         const nowIso = new Date().toISOString();
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
@@ -1059,7 +1138,7 @@ function createQueueService({
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
-          ...(projectLead && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
+          ...(usesRunnerLedger(latest) && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(entry.envelope.payload?.restartReplayEligible === true ? { restartReplayEligible: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
@@ -1072,8 +1151,7 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || entry.envelope.payload.deliveryMode === 'steer')
-            ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
+          ...(claim.reservation.deliveryMode === 'steer' ? { parentTurnIds: parents } : {}),
         };
         const handoverPhase = envelopes[0]?.envelope.payload?.handoverPhase;
         const handover = deliveryPatch(latest, claim.reservation.turnId, handoverPhase);
@@ -1948,6 +2026,8 @@ module.exports = {
   bindDirectAssistantSteers,
   belongsToSuperMasterSteer,
   createQueueService,
+  recheckCoordinatorSteer,
+  resolveProjectLeadTurnEditPolicy,
   sanitizeQueuedReplyTo,
   queueSnapshot,
   persistedQueueExecutionOptions,

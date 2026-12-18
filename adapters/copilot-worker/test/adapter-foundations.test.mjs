@@ -60,6 +60,17 @@ test('Project Lead local tool policy fails closed without an explicit trusted gr
   assert.equal(isToolAllowedUnderLocalEditPolicy('powershell', chief), false);
 });
 
+test('Copilot Project Lead Steer compares effective, trusted local policy', async () => {
+  const { needsSeparateProjectLeadTurn } = await import('../../shared/policy.mjs');
+  const lead = (localEditPolicy) => ({ sessionRole: 'project_coordinator', localEditPolicy });
+  const running = { projectLeadLocalEditPolicy: 'allow_local_edit' };
+  assert.equal(needsSeparateProjectLeadTurn(lead('allow_local_edit'), running, true), false);
+  assert.equal(needsSeparateProjectLeadTurn(lead('allow_local_edit'), running, false), true);
+  assert.equal(needsSeparateProjectLeadTurn(lead('orchestrate_only'), running, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(lead('orchestrate_only'), {}, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(lead(), { projectLeadLocalEditPolicy: 'orchestrate_only' }, true), true);
+});
+
 test('Copilot and DSH expose memory recall on indexed Chief and Project Lead turns, never on fallback', async (t) => {
   const workspace = temporary(t);
   for (const adapterType of ['copilot-cli', 'dsh']) {

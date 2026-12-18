@@ -162,6 +162,7 @@ async function seedCallback(store, kind) {
   };
   const turnId = await dispatch();
   assert.ok(await store.getPendingTurn('home-pc', turnId));
+  assert.equal((await store.getSession('s')).queueActiveTurns[turnId].localEditPolicy, 'orchestrate_only');
   return { turnId, dispatch };
 }
 
@@ -491,6 +492,13 @@ test('Super Master native Steer targets the active Copilot turn without dispatch
   assert.equal(starts().length, 3);
   session = await store.getSession('s');
   assert.deepEqual(session.queuedTurns, []);
+  await store.saveSuperMasterPolicy('owner', { localEditPolicy: 'readonly' });
+  const { jsonBody: queued } = await send({ prompt: 'Use the new policy', deliveryMode: 'steer', clientItemId: 'new-policy' });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.steerDeclinedReason, 'local_edit_policy_mismatch');
+  assert.match(queued.steerDeclinedMessage, /本机执行权限不同/);
+  assert.equal(starts().length, 3);
+  await handleSessionQueue(request({ method: 'DELETE', itemId: queued.queuedTurns[0].id }));
   await handleAppendMessage(request({ host: 'home-pc', body: {
     turnId: parent.turnId, content: 'Done', steeredTurnIds: [redirect.turnId, moved.turnId],
   } }));
