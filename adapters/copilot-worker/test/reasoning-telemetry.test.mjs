@@ -158,6 +158,7 @@ test('runner (SDK): correlates final reply segments by apiCallId and reads missi
 
   const runner = createCopilotRunner({
     sessionStateRoot: root,
+    sessionMapPath: '',
     sdkLoader: async () => ({ CopilotClient: class {
       async start() {}
       async stop() {}
