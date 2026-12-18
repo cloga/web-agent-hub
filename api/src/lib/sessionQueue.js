@@ -15,6 +15,7 @@ const { deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
+const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -462,6 +463,7 @@ function createQueueService({
           queuedTurns: queue,
           queueCollapsed: false,
           queueReceipts: [...receipts, { memberId: member.memberId, clientItemId: key, itemId: newId }].slice(-50),
+          ...(interactiveSuperMaster ? { lastHumanActivityAt: now } : {}),
         };
       } else if (!itemId) {
         if (method === 'DELETE') {
@@ -793,8 +795,7 @@ function createQueueService({
       }
       if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
-      if (!previous && ((!steerItemId && hasActiveTurns(latest))
-        || (latest.queueOutbox || []).length)) return { abort: true };
+      if (!previous && latest.queueOutbox?.length) return { abort: true };
       const item = previous?.inputOutboxId
         ? { ...(await store.getQueueOutbox(sessionId, previous.inputOutboxId)).body, id: previous.itemId }
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
@@ -808,6 +809,11 @@ function createQueueService({
       if (!previous && !steerItemId && item.notBeforeAt) {
         const notBeforeMs = Date.parse(item.notBeforeAt);
         if (Number.isFinite(notBeforeMs) && notBeforeMs > now) return { abort: true };
+      }
+      let wakeYield = null;
+      if (!previous && !steerItemId && hasActiveTurns(latest)) {
+        wakeYield = await pendingWakeYieldPatch(store, latest);
+        if (!wakeYield) return { abort: true };
       }
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
@@ -846,8 +852,16 @@ function createQueueService({
         deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
-      return { patch: { queueDispatch: reservation }, result: { reservation, item, recoveredInput: Boolean(previous?.inputOutboxId) } };
+      return { patch: { ...wakeYield, queueDispatch: reservation },
+        result: { reservation, item, recoveredInput: Boolean(previous?.inputOutboxId) } };
     });
+    if (session?.deferredBackgroundWake) {
+      try {
+        await reconcileDeferredBackgroundWake(store, session);
+      } catch (error) {
+        console.error('[session.queue] Background yield will be reconciled on the next drain.', sessionId, error.message);
+      }
+    }
     if (!claim) return null;
     return finishPreparation(sessionId, session, claim, owner);
   }
@@ -865,12 +879,28 @@ function createQueueService({
       ...(superMasterLeaseToken ? { superMasterLeaseToken } : {}),
       leaseOwner: owner, leaseExpiresAt: new Date(Date.now() + PREPARATION_TTL_MS).toISOString(),
     };
-    const { session, result } = await store.mutateSession(sessionId, (latest) =>
-      latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
+    const clientItemId = body.clientItemId || turnId;
+    const { session, result } = await store.mutateSession(sessionId, (latest) => {
+      if (body.deliveryMode !== 'steer' && isInteractiveSuperMasterSession(latest)
+        && (hasActiveBackgroundWake(latest) || latest.queueReceipts?.some((receipt) =>
+          receipt.memberId === member.memberId && receipt.clientItemId === clientItemId))) {
+        return { abort: true, result: 'queue' };
+      }
+      return latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
         || (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId))
         || (isInteractiveSuperMasterSession(latest)
           && ((latest.queuedTurns || []).some((item) => item.nativeReplayMessageId) || hasPendingNativeWakeReplay(latest)))
-        ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
+        ? { abort: true } : { patch: { queueDispatch: reservation,
+          ...(isInteractiveSuperMasterSession(latest) ? { lastHumanActivityAt: createdAt } : {}) }, result: true };
+    });
+    if (result === 'queue') {
+      await store.deleteQueueOutbox(sessionId, inputOutboxId);
+      const snapshot = await mutate(sessionId, member, 'POST', '', {
+        ...body, clientItemId,
+        replyTo: body.replyToMessageId ? { ...body.replyTo, messageId: body.replyToMessageId } : null,
+      });
+      return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ...snapshot, queued: true } };
+    }
     if (!result) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
       if (session?.archivedAt || session?.rolloverTargetId) {
@@ -1510,6 +1540,8 @@ function createQueueService({
       const basePatch = {
         ...(settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {}),
         ...(superMasterChanged ? { superMasterActiveTurns: superMasterActive } : {}),
+        ...(interactive && parentIsActiveForHost && !isBackgroundWake(parentTurnId)
+          ? { lastHumanActivityAt: new Date().toISOString() } : {}),
       };
       const recoveryPlan = wantsRecovery && (!restartReplay
         || (parentIsActiveForHost && latest.hostId === hostId && recoveryTurnId === parentTurnId))

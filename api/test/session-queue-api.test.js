@@ -23,6 +23,8 @@ const { PREMERGE_REQUIRED_CHECKS } = require('../src/lib/githubIssueEvidence');
 const { computeDispatchKey } = require('../src/lib/workOrders');
 const { readPostDeployCanary } = require('../src/lib/postDeployCanary');
 const { handleAckPendingTurn, handleListPendingTurns, handleHostHeartbeat } = require('../src/functions/hosts');
+const { registerWorkOrderFollowup, markFollowupWakePending, wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+const { LEAD_TRIAGE_INCOMPLETE, handbackIncompleteLeadTriage, isLeadTriageHandbackRetryDue } = require('../src/lib/leadTriage');
 Module._load = originalLoad;
 
 function request({ method = 'POST', member = 'owner', itemId = '', body = {}, host = '' } = {}) {
@@ -84,6 +86,7 @@ test('durable background dispatch skips PubSub only after its dispatch and trans
         return true;
       },
     });
+
     assert.deepEqual(result, { sent: true, transport: 'http_pending_queue' });
     assert.deepEqual(guards.slice(-3), ['dispatch', 'before', 'transport']);
   }
@@ -103,6 +106,169 @@ test('durable background dispatch skips PubSub only after its dispatch and trans
   await dispatchTurnStartReliably(store, 'home-pc', { ...envelope, turnId: 't_no_pending' });
   assert.equal(events.at(-1)?.turnId, 't_no_pending');
   assert.equal(events.at(-1)?.type, 'turn.start');
+});
+
+async function seedCallback(store, kind) {
+  await store.updateSession('s', { isSuperMaster: true, sessionRole: 'super_master' });
+  const triage = kind === 'triage';
+  await store.createWorkOrder('s', {
+    roomId: 's', workOrderId: 'wo_callback', ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 's', status: 'completed',
+    targetHostIds: ['home-pc'],
+    verificationStatus: triage ? LEAD_TRIAGE_INCOMPLETE : 'verified',
+    ...(triage ? { triageAttempts: 1, triageParentHandbackLeaseUntil: 0 } : { verificationRunId: 'vr_callback' }),
+  });
+  if (!triage) {
+    await registerWorkOrderFollowup(store, 's', 'wo_callback', {
+      precondition: { kind: 'verified' }, nextGoal: 'Report completion',
+      ownerMemberId: 'owner', ownerSuperMasterSessionId: 's',
+    });
+    const marked = await markFollowupWakePending(store, 's', 'wo_callback', { trigger: 'verified', eventKey: 'callback' });
+    assert.equal(marked.triggered, true);
+  }
+  const dispatch = async (nowMs) => {
+    const opts = {
+      store, nowMs, order: await store.getWorkOrder('s', 'wo_callback'), dispatch: dispatchTurnStartReliably,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({ member: { memberId: 'owner' }, policy: { localEditPolicy: 'orchestrate_only' } }),
+    };
+    const order = triage ? await handbackIncompleteLeadTriage(opts) : await wakeWorkOrderFollowup(opts);
+    return triage ? order.triageParentTurnId : order.followupHook.wakeTurnId;
+  };
+  const turnId = await dispatch();
+  assert.ok(await store.getPendingTurn('home-pc', turnId));
+  return { turnId, dispatch };
+}
+
+for (const kind of ['followup', 'triage']) {
+  test(`an unpolled ${kind} yields to human input and is retried once after the human turn`, async (t) => {
+    const { store, events } = await fixture(t, kind === 'triage' ? 'copilot-cli' : 'dsh');
+    const { turnId, dispatch } = await seedCallback(store, kind);
+    const body = { prompt: 'Human first', ...(kind === 'followup' ? { clientItemId: 'human-first' } : {}) };
+    const sent = await handleSubmitTurn(request({ body }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.jsonBody));
+    assert.equal(await store.getPendingTurn('home-pc', turnId), null);
+    const session = await store.getSession('s');
+    assert.equal(session.queueActiveTurns[turnId], undefined);
+    assert.equal(session.superMasterActiveTurns[turnId], undefined);
+    const order = await store.getWorkOrder('s', 'wo_callback');
+    if (kind === 'triage') {
+      assert.equal(isLeadTriageHandbackRetryDue(order), true);
+    } else {
+      assert.equal(order.followupHook.status, 'wake_pending');
+      assert.equal(order.followupHook.wakeAttempts, 0);
+    }
+    const user = (await store.listMessages('s', 20)).find((msg) => msg.role === 'user');
+    assert.equal(user?.content, 'Human first');
+    assert.equal(sent.jsonBody.turnId, user.turnId);
+    assert.deepEqual(sent.jsonBody.message, user);
+    assert.equal(sent.jsonBody.realtimeDispatched, true);
+    assert.equal(sent.jsonBody.queued, undefined);
+    assert.equal(sent.jsonBody.queueVersion, undefined);
+    assert.equal(events.find((event) => event.type === 'turn.start')?.turnId, user.turnId);
+    if (body.clientItemId) {
+      const retriedSend = await handleSubmitTurn(request({ body }));
+      assert.equal(retriedSend.status, 202);
+      assert.deepEqual(retriedSend.jsonBody, { turnId: user.turnId, message: user, realtimeDispatched: false });
+      assert.equal(events.filter((event) => event.type === 'turn.start').length, 1);
+    }
+    const now = Date.now();
+    const settled = await handleAppendMessage(request({ host: 'home-pc', body: {
+      messageId: 'human-final', turnId: user.turnId, role: 'assistant', content: 'Human done', runnerEpoch: 1,
+    } }));
+    assert.equal(settled.status < 300, true, JSON.stringify(settled.jsonBody));
+    const completedAt = Date.parse((await store.getSession('s')).lastHumanActivityAt);
+    assert.ok(completedAt >= now);
+    assert.equal(Boolean(await dispatch(completedAt + 44999)), false);
+    assert.equal(await dispatch(completedAt + 45000), turnId);
+    assert.ok(await store.getPendingTurn('home-pc', turnId));
+    const retried = await store.getWorkOrder('s', 'wo_callback');
+    assert.equal(kind === 'triage' ? retried.triageParentHandbackAttempt : retried.followupHook.wakeAttempts, 1);
+  });
+}
+
+test('when send drains an older FIFO item it returns the new input in the updated queue snapshot', async (t) => {
+  const { store, events } = await fixture(t);
+  await seedCallback(store, 'followup');
+  await store.updateSession('s', { queuePaused: { turnId: 'paused-turn' } });
+  const older = await handleSubmitTurn(request({ body: {
+    prompt: 'Older input', deliveryMode: 'queue', clientItemId: 'older-input',
+  } }));
+  assert.equal(older.status, 202);
+  assert.equal(older.jsonBody.queued, true);
+  await store.updateSession('s', { queuePaused: null });
+
+  const sent = await handleSubmitTurn(request({ body: { prompt: 'New input', clientItemId: 'new-input' } }));
+  assert.equal(sent.status, 202);
+  assert.equal(sent.jsonBody.queued, true);
+  assert.deepEqual(sent.jsonBody.queuedTurns.map((item) => item.prompt), ['New input']);
+  assert.equal(sent.jsonBody.queueVersion, (await store.getSession('s')).queueVersion);
+  assert.equal(sent.jsonBody.turnId, undefined);
+  assert.equal(events.find((event) => event.type === 'turn.start')?.turnId, `t_${older.jsonBody.queuedTurns[0].id}`);
+});
+
+test('queue-item Steer returns the matching normal dispatch receipt if no native parent can be steered', async (t) => {
+  const { store } = await fixture(t);
+  await seedCallback(store, 'followup');
+  await store.updateSession('s', { queuePaused: { turnId: 'paused-turn' } });
+  const added = await handleSessionQueue(request({ body: { prompt: 'Send from queue', clientItemId: 'queued-steer' } }));
+  const [item] = added.jsonBody.queuedTurns;
+  await store.updateSession('s', { queuePaused: null });
+
+  const sent = await handleSessionQueue(request({ itemId: item.id }), { operation: 'STEER' });
+  assert.equal(sent.status, 202);
+  assert.equal(sent.jsonBody.queued, false);
+  assert.deepEqual(sent.jsonBody.queuedTurns, []);
+  assert.equal(sent.jsonBody.turnId, `t_${item.id}`);
+  assert.equal(sent.jsonBody.message?.content, 'Send from queue');
+  assert.equal(sent.jsonBody.realtimeDispatched, true);
+});
+
+test('a polled callback gets its reply sequence before newly submitted human input even before ACK', async (t) => {
+  const { store } = await fixture(t, 'copilot-cli');
+  const { turnId } = await seedCallback(store, 'followup');
+  const poll = await handleListPendingTurns(request({ host: 'home-pc' }));
+  assert.deepEqual(poll.jsonBody.pendingTurns.map((pending) => pending.turnId), [turnId]);
+  const sent = await handleSubmitTurn(request({ body: { prompt: 'Human input', clientItemId: 'same-request' } }));
+  assert.equal(sent.status, 202, JSON.stringify(sent.jsonBody));
+  assert.equal(sent.jsonBody.queued, true);
+  assert.equal(sent.jsonBody.queuedTurns[0].prompt, 'Human input');
+  assert.equal((await store.listMessages('s', 20)).some((row) => row.role === 'user'), false);
+  assert.ok(await store.getPendingTurn('home-pc', turnId), 'pre-ACK poll exposure prevents withdrawal');
+  const duplicate = await handleSubmitTurn(request({ body: { prompt: 'Human input', clientItemId: 'same-request' } }));
+  assert.equal(duplicate.jsonBody.queuedTurns.length, 1);
+  const settled = await handleAppendMessage(request({ host: 'home-pc', body: {
+    messageId: 'callback-final', role: 'assistant', turnId, content: 'Callback result', runnerEpoch: 1,
+  } }));
+  assert.equal(settled.status < 300, true, JSON.stringify(settled.jsonBody));
+  const reply = await store.getMessage('s', 'callback-final');
+  const user = (await store.listMessages('s', 20)).find((row) => row.role === 'user');
+  assert.ok(user?.seq > reply.seq, 'queue drain saves the user input after the callback reply');
+});
+
+test('a heartbeat finishes an interrupted background withdrawal without exposing the old pending turn', async (t) => {
+  const { store } = await fixture(t);
+  const { turnId } = await seedCallback(store, 'followup');
+  const mutate = store.mutateWorkOrder.bind(store);
+  let interrupted = false;
+  t.mock.method(store, 'mutateWorkOrder', async (...args) => {
+    if (!interrupted && (await store.getSession('s')).deferredBackgroundWake) {
+      interrupted = true;
+      throw new Error('test interruption');
+    }
+    return mutate(...args);
+  });
+  const sent = await handleSubmitTurn(request({ body: { prompt: 'Human first' } }));
+  assert.equal(sent.status, 202);
+  assert.ok(interrupted && (await store.getSession('s')).deferredBackgroundWake);
+  const poll = await handleListPendingTurns(request({ host: 'home-pc' }));
+  assert.equal(poll.jsonBody.pendingTurns.some((pending) => pending.turnId === turnId), false);
+  await recoverHostQueues(store, 'home-pc');
+  assert.equal((await store.getSession('s')).deferredBackgroundWake, null);
+  assert.equal(await store.getPendingTurn('home-pc', turnId), null);
+  const order = await store.getWorkOrder('s', 'wo_callback');
+  assert.equal(order.followupHook.status, 'wake_pending');
+  assert.equal(order.followupHook.wakeAttempts, 0);
 });
 
 test('large foreground starts wake capable hosts by user and keep the original HTTP envelope', async (t) => {
@@ -247,7 +413,11 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(new Set([...starts(), workerStart].map((event) => event.turnId)).size, 5);
     assert.equal((await store.getWorkOrder('s', orderId)).status, 'running');
 
-    assert.equal((await send({ prompt: 'Standalone no-tools steer', deliveryMode: 'steer', executionMode: 'no_tools' })).status, 202);
+    const standalone = await send({ prompt: 'Standalone no-tools steer', deliveryMode: 'steer', executionMode: 'no_tools' });
+    assert.equal(standalone.status, 202);
+    assert.equal(standalone.jsonBody.turnId, starts().at(-1).turnId);
+    assert.equal(standalone.jsonBody.message?.content, 'Standalone no-tools steer');
+    assert.notEqual(standalone.jsonBody.queued, true);
     assert.equal(starts().at(-1).payload.turnProfile, 'super_master_interactive');
     assert.equal(starts().at(-1).payload.executionMode, 'no_tools');
     assert.equal(starts().at(-1).payload.superMasterNativeAutopilot, undefined);
@@ -471,6 +641,12 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     await reconcileAllExpiredRoomBatches(store);
     // Clear the in-flight verification turn on `s` so single-flight permits the terminal follow-up wake on the next sweep.
     await store.updateSession('s', { queueActiveTurns: {}, superMasterActiveTurns: {} });
+    await reconcileAllExpiredRoomBatches(store);
+    if (mode !== 'registration failure') {
+      assert.equal((await store.getWorkOrder('s', orderId)).followupHook.wakeAttempts, 0,
+        'the completed foreground turns still protect the human cooldown');
+    }
+    t.mock.timers.tick(45000);
     await reconcileAllExpiredRoomBatches(store);
     const terminal = await store.getWorkOrder('s', orderId);
     assert.equal(terminal.status, 'completed');

@@ -253,6 +253,7 @@ function directHistoryFunctions() {
   });
   const functions = vm.runInContext(`${directHistorySource}
     ${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+    ${slice('function backgroundTurnSource(', 'function buildTurnPromptRef(')}
     ${slice('function coveredAssistantProgress(', 'function updateLiveStreamRowInPlace(')}
     ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
     ${slice('function isTurnTerminalMessage(', 'function pruneCompletedRoomStreams(')}
@@ -549,14 +550,16 @@ test('direct-chat replay keeps a queued prompt and its live trace together despi
   ctx.state = { messages: [previous, final, active] };
   const rows = merge(ctx.state.messages, reconcile([native], true), directReplay);
   assert.deepEqual(replayIds(rows), ['previous', 'unkeyed', 'final', 'queued']);
-  const { entries } = order(rows, [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
-  assert.deepEqual(replayIds(entries), ['previous', 'final', 'unkeyed', 'queued', 'live']);
+  const { entries, replyContexts } = order(rows,
+    [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
+  assert.deepEqual(replayIds(entries), ['previous', 'unkeyed', 'final', 'queued', 'live']);
+  assert.equal(replyContexts.get(entries[2]).messageId, previous.messageId);
   const before = { ...native, messageId: 'before-start', createdAt: replayAt(41) };
   const progress = { role: 'assistant', messageId: 'progress', content: 'Working.', createdAt: replayAt(43) };
   const lateReplay = merge(rows, reconcile([before, progress], true), directReplay);
   const stream = { turnId: active.turnId, traceStartedAt: Date.parse(replayAt(42)), text: '' };
   assert.deepEqual(replayIds(order(lateReplay, [stream], false, {}).entries),
-    ['previous', 'final', 'unkeyed', 'before-start', 'queued', 'progress', 'live']);
+    ['previous', 'unkeyed', 'final', 'before-start', 'queued', 'progress', 'live']);
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
@@ -916,7 +919,7 @@ test('message signatures detect equal-length edits and attachment/metadata chang
 });
 
 function loadTimelineOrder() {
-  const start = source.indexOf('  function unplacedLiveTurnSource(');
+  const start = source.indexOf('  function backgroundTurnSource(');
   const end = source.indexOf('  function renderLiveTurnContent(', start);
   const orderStart = source.indexOf('  function coveredAssistantProgress(');
   const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
@@ -931,12 +934,12 @@ function loadTimelineOrder() {
   });
 }
 
-test('live turns keep their anchors and label only evidenced sources at the bottom', () => {
+test('direct live turns stay at the bottom and label only evidenced sources', () => {
   const order = loadTimelineOrder();
   const oldestAt = 1767225600000;
   const root = 't_1767225590000_1234abcd';
   const page = { hasMore: true };
-  const newest = { messageId: 'newer', role: 'user', turnId: 'recent', createdAt: new Date(oldestAt).toISOString() };
+  const newest = { messageId: 'newer', role: 'user', turnId: 'recent', content: 'Latest', createdAt: new Date(oldestAt).toISOString() };
   const older = { ...newest, messageId: 'older', turnId: root, createdAt: new Date(oldestAt - 9999).toISOString() };
   const entries = (turnId, { messages = [newest], inRoom = false, replyToTurnId, paging = page,
     queued, steeredTurnIds } = {}) =>
@@ -945,12 +948,19 @@ test('live turns keep their anchors and label only evidenced sources at the bott
 
   const anchored = entries(root, { messages: [older, newest] });
   assert.equal(anchored[0], older);
-  assert.equal(anchored[1]._liveTurnAnchor.sourceLabel, '');
-  assert.equal(anchored[2], newest);
+  assert.equal(anchored[1], newest);
+  assert.equal(anchored[2]._liveTurnAnchor.sourceLabel, '');
+  const room = entries('room-turn', { messages: [older, newest], inRoom: true, replyToTurnId: root });
+  assert.equal(room[1]._liveTurnAnchor.stream.turnId, 'room-turn');
+  assert.equal(room[2], newest);
+  const roomReply = { messageId: 'room-reply', turnId: 'room-turn', role: 'assistant', replyToTurnId: root };
+  assert.deepEqual(Array.from(order([older, newest, roomReply], [], true, {}).entries), [older, roomReply, newest]);
   for (const turnId of ['t_followup_a1b2', 't_followup_batch_a1b2']) {
     assert.equal(label(turnId), '后台自动跟进');
   }
-  for (const turnId of ['t_triage_handback_a1b2', 't_sm_triage_a1b2', 't_sm_verify_a1b2', 't_verify_a1b2']) {
+  assert.equal(label('t_triage_handback_a1b2'), '后台分诊接管');
+  assert.equal(label('t_native_wake_a1b2'), '后台上下文恢复');
+  for (const turnId of ['t_sm_triage_a1b2', 't_sm_verify_a1b2', 't_verify_a1b2']) {
     assert.equal(label(turnId), '后台自动处理');
   }
   assert.equal(label(root), '较早消息触发');
@@ -966,6 +976,23 @@ test('live turns keep their anchors and label only evidenced sources at the bott
     'the old prompt is not an anchor for a newer steer whose prompt is missing');
   assert.equal(label('app_hub-'.padEnd(40, 'a')), '来源暂不明确', 'native streams have no known Hub prompt');
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
+});
+
+test('direct replies keep their stored sequence and reference only intervened prompts', () => {
+  const order = loadTimelineOrder();
+  const user = { messageId: 'human', role: 'user', turnId: 'human-turn', seq: 1, content: 'Check the release' };
+  const callback = { messageId: 'background', role: 'assistant', turnId: 't_followup_first', seq: 2, content: 'Callback finished' };
+  const peer = { messageId: 'peer', role: 'peer_agent', seq: 3, content: 'Cross-session update' };
+  const reply = { messageId: 'reply', role: 'assistant', turnId: user.turnId, seq: 4, content: 'Release checked' };
+  const history = order([user, callback, peer, reply], [], false, {});
+  assert.deepEqual(Array.from(history.entries, (row) => row.messageId), ['human', 'background', 'peer', 'reply']);
+  assert.equal(history.roots.get(reply), user.turnId, 'Copy Turn still owns the separated reply');
+  assert.equal(history.replyContexts.get(reply).messageId, user.messageId);
+  assert.equal(history.replyContexts.get(callback).sourceLabel, '后台自动跟进');
+  assert.equal(order([user, { role: 'system', hidden: true }, reply], [], false, {}).replyContexts.has(reply), false);
+  const live = order([user, callback, peer], [{ turnId: user.turnId, text: '' }], false, {}).entries.at(-1)._liveTurnAnchor;
+  assert.equal(live.promptMessageId, user.messageId);
+  assert.equal(live.promptContext, user.content);
 });
 
 test('steer acknowledgments and snapshots use revision order, not stream timestamps', () => {
@@ -1265,7 +1292,8 @@ test('real browser: live activity announces its source without moving or clippin
           await page.evaluate(renderLocalState, 'idle');
           for (const mode of ['single', 'super-master', 'room']) {
             for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'],
-              ['triage', ' · 后台自动处理'], ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
+              ['triage', mode === 'room' ? ' · 后台自动处理' : ' · 后台分诊接管'],
+              ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
               ...(mode === 'room' ? [['summary', ' · 后台自动处理'], ['summary-rejoin', ' · 后台自动处理']] : [])]) {
               await page.evaluate(({ mode, scenario, earlier, latest, roomTurn, opaqueRoot }) => {
                 const { state, handleHubEvent, renderMessages } = window.uxFixture;
@@ -1320,7 +1348,10 @@ test('real browser: live activity announces its source without moving or clippin
               }
               assert.equal(await status.textContent(), expected, fixture);
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
-                scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+                mode === 'room' && scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+              if (mode !== 'room' && scenario === 'anchored') {
+                assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+              }
               assert.ok(await status.evaluate((el) => {
                 const range = document.createRange();
                 range.selectNodeContents(el);
@@ -1334,8 +1365,12 @@ test('real browser: live activity announces its source without moving or clippin
                 const live = await row.elementHandle();
                 await page.evaluate(() => window.uxFixture.loadEarlierMessages());
                 assert.equal(await status.textContent(), '进行中 · 1 项运行中', fixture);
-                assert.ok(await live.evaluate((el) => el.isConnected && el.previousElementSibling?.dataset.messageId === 'earlier'),
-                  `${fixture}: loading the prompt reanchors the same live row`);
+                assert.ok(await live.evaluate((el, expected) => el.isConnected
+                  && el.previousElementSibling?.dataset.messageId === expected, mode === 'room' ? 'earlier' : 'latest'),
+                `${fixture}: loading the prompt keeps the same room anchor or direct bottom position`);
+                if (mode !== 'room') {
+                  assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+                }
                 await live.dispose();
               }
             }
@@ -1981,8 +2016,9 @@ test('real browser: running-tool silence badge and interleaved prompt context re
           const { state, handleHubEvent } = window.uxFixture;
           const now = Date.now();
           state.messages.push(
-            { messageId: 'u-interleaved', turnId: 't-silent', role: 'user', content: '做一下今日标准组合 PR2', createdAt: new Date(now - 180000).toISOString() },
-            { messageId: 'a-native-gap', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: new Date(now - 150000).toISOString() },
+            { messageId: 'u-interleaved', turnId: 't-silent', role: 'user', seq: 10, content: '做一下今日标准组合 PR2', createdAt: new Date(now - 180000).toISOString() },
+            { messageId: 'a-background-gap', turnId: 't_triage_handback_gap', role: 'assistant', seq: 11,
+              content: '以上分析与研究方向已完成说明。', createdAt: new Date(now - 150000).toISOString() },
           );
           handleHubEvent({
             type: 'turn.tool',
@@ -2002,9 +2038,14 @@ test('real browser: running-tool silence badge and interleaved prompt context re
         const live = page.locator('[data-live-single-stream]');
         const promptRef = live.locator('[data-live-prompt-context]');
         await promptRef.waitFor({ timeout: 3000 });
-        assert.equal(await promptRef.textContent(), '正在回应：做一下今日标准组合 PR2');
+        assert.equal(await promptRef.textContent(), '↩ 回应：做一下今日标准组合 PR2');
         assert.ok(await promptRef.evaluate((node) => node.nextElementSibling?.classList.contains('turn-timeline')),
           'prompt context remains above the timeline, not inside the footer');
+        const callback = page.locator('[data-message-id="a-background-gap"]');
+        assert.equal(await callback.locator('.live-turn-prompt-ref').textContent(), '后台分诊接管');
+        assert.ok((await live.boundingBox()).y > (await callback.boundingBox()).y);
+        await promptRef.click();
+        await page.locator('[data-message-id="u-interleaved"].is-jump-highlight').waitFor();
         const freshness = live.locator('[data-live-freshness]');
         await freshness.waitFor({ state: 'visible', timeout: 3000 });
         assert.match(await freshness.textContent(), /^静默 1m \d+s$/);
@@ -2028,6 +2069,19 @@ test('real browser: running-tool silence badge and interleaved prompt context re
         });
         await live.locator('.live-progress-current').filter({ hasText: '（第 13 步）' }).waitFor({ timeout: 3000 });
         assert.equal(await freshness.isVisible(), false, 'fresh progress hides silence badge');
+        await page.evaluate(() => {
+          const { state, renderMessages } = window.uxFixture;
+          state.streamingTurnId = '';
+          state.sessionStreams.delete('chat');
+          state.messages.push({ messageId: 'a-human-final', turnId: 't-silent', role: 'assistant', seq: 12, content: '完成。' });
+          renderMessages();
+        });
+        const final = page.locator('[data-message-id="a-human-final"]');
+        const finalRef = final.getByRole('button', { name: '↩ 回应：做一下今日标准组合 PR2' });
+        await finalRef.waitFor();
+        assert.ok((await final.boundingBox()).y > (await callback.boundingBox()).y);
+        await finalRef.click();
+        await page.locator('[data-message-id="u-interleaved"].is-jump-highlight').waitFor();
       } finally {
         await page.close();
       }

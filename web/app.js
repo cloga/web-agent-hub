@@ -9085,9 +9085,18 @@
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
-  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory) {
+  function backgroundTurnSource(turnId) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
-    if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
+    if (turnId?.startsWith('t_triage_handback_')) return '后台分诊接管';
+    if (turnId?.startsWith('t_native_wake_')) return '后台上下文恢复';
+    return '';
+  }
+
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory, inRoom) {
+    if (inRoom && turnId?.startsWith('t_triage_handback_')) return '后台自动处理';
+    const backgroundSource = backgroundTurnSource(turnId);
+    if (backgroundSource) return backgroundSource;
+    if (automaticRoomSummary || /^(?:t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
       return '后台自动处理';
     }
     // An opaque root can also be a new prompt whose message hasn't arrived yet.
@@ -9098,6 +9107,19 @@
       return '本轮提问尚未同步';
     }
     return '来源暂不明确';
+  }
+
+  function buildTurnPromptRef(messageId, snippet) {
+    const node = document.createElement(messageId ? 'button' : 'span');
+    node.className = 'live-turn-prompt-ref';
+    node.textContent = `↩ 回应：${snippet}`;
+    node.title = node.textContent;
+    if (messageId) {
+      node.type = 'button';
+      node.dataset.promptMessageId = messageId;
+      node.addEventListener('click', () => jumpToMessageById(messageId));
+    }
+    return node;
   }
 
   function renderLiveTurnContent(row, stream) {
@@ -9143,23 +9165,16 @@
     else if (durationEl) durationEl.after(createLiveTurnTimerEl(stream.startedAt));
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
-    const promptContext = row._liveTurn.promptContext || '';
-    let promptRef = row.querySelector('[data-live-prompt-context]');
+    const { promptContext, promptMessageId } = row._liveTurn;
+    const promptRef = row.querySelector('[data-live-prompt-context]');
     if (!promptContext) {
       promptRef?.remove();
-      promptRef = null;
-    } else {
-      if (!promptRef) {
-        promptRef = document.createElement('div');
-        promptRef.className = 'live-turn-prompt-ref';
-        promptRef.dataset.livePromptContext = '1';
-        timeline.before(promptRef);
-      }
-      const refText = `正在回应：${promptContext}`;
-      if (promptRef.textContent !== refText) {
-        promptRef.textContent = refText;
-        promptRef.title = refText;
-      }
+    } else if (promptRef?.textContent !== `↩ 回应：${promptContext}`
+      || (promptRef.dataset.promptMessageId || '') !== (promptMessageId || '')) {
+      const next = buildTurnPromptRef(promptMessageId, promptContext);
+      next.dataset.livePromptContext = '1';
+      if (promptRef) promptRef.replaceWith(next);
+      else timeline.before(next);
     }
 
     const hint = stream.tool || '';
@@ -9193,9 +9208,27 @@
     });
   }
 
+  function visibleTimelineMessage(msg) {
+    if (msg.hidden === true) return false;
+    return Boolean((msg.role === 'user' && typeof stripSystemInjections === 'function'
+      ? stripSystemInjections(msg.content || '') : String(msg.content || '').trim())
+      || msg.attachments?.length || msg.role === 'peer_agent' || msg.compactMeta || msg.resetMeta
+      || msg.superMasterVerificationMeta || msg.dispatchMeta || msg.workOrderMeta || msg.superMasterRun
+      || (msg.status === 'failed' && msg.turnId));
+  }
+
+  function formatTimelinePrompt(msg) {
+    const cleaned = typeof stripSystemInjections === 'function'
+      ? stripSystemInjections(msg.content || '') : String(msg.content || '');
+    const text = cleaned.replace(/[#*`>_~[\]()]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (text) return text.length > 32 ? `${text.slice(0, 32)}…` : text;
+    return msg.attachments?.length ? `[${msg.attachments.length} 个附件]` : '原提问';
+  }
+
   function orderChatMessages(messages, streams, inRoom, paging, directHistory = !inRoom) {
     if (directHistory) messages = orderDirectHistoryBySequence(messages, streams[0]);
-    const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
+    const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId
+      && (inRoom || visibleTimelineMessage(msg))).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
     const roots = new Map();
@@ -9228,8 +9261,8 @@
       if (!replies.has(root)) replies.set(root, []);
       replies.get(root).push(msg);
     }
-    const ordered = unthreaded.flatMap((msg) => msg.role === 'user' && replies.has(msg.turnId)
-      ? [msg, ...replies.get(msg.turnId)] : [msg]);
+    const ordered = inRoom ? unthreaded.flatMap((msg) => msg.role === 'user' && replies.has(msg.turnId)
+      ? [msg, ...replies.get(msg.turnId)] : [msg]) : messages;
     const after = new Map();
     const covered = new Set();
     for (const [key, final] of finals) {
@@ -9244,45 +9277,46 @@
     )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
-      const promptRoot = (directHistory && stream.steeredTurnIds?.at(-1)) || root;
+      const promptRoot = (!inRoom && stream.steeredTurnIds?.at(-1)) || root;
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
         && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
       const promptAnchor = prompts.get(promptRoot);
       const ownedAnchor = ordered.findLast(owned);
-      let anchor = ownedAnchor || promptAnchor || null;
-      if (directHistory && promptAnchor) {
-        // Replay can add unkeyed progress after the prompt without proving that it belongs
-        // to the active turn. Keep it above the live row without claiming it for Copy Turn.
-        const promptIndex = ordered.indexOf(promptAnchor);
-        const nextPrompt = ordered.findIndex((msg, index) => index > promptIndex
-          && msg.role === 'user' && msg.turnId && msg.turnId !== promptRoot);
-        anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
-      }
+      const anchor = inRoom ? (ownedAnchor || promptAnchor || null) : null;
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
       const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
-        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
-      const formatPromptContext = (msg) => {
-        if (!msg || msg.role !== 'user') return '';
-        const cleaned = typeof stripSystemInjections === 'function'
-          ? stripSystemInjections(msg.content || '')
-          : String(msg.content || '');
-        const text = String(cleaned || '')
-          .replace(/[#*`>_~[\]()]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (text) return text.length > 32 ? `${text.slice(0, 32)}…` : text;
-        if (Array.isArray(msg.attachments) && msg.attachments.length > 0) return `[${msg.attachments.length} 个附件]`;
-        return '';
-      };
+        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory, inRoom);
       const promptIdx = promptAnchor ? ordered.indexOf(promptAnchor) : -1;
-      const anchorIdx = anchor ? ordered.indexOf(anchor) : -1;
+      const anchorIdx = !inRoom ? ordered.length - 1 : (anchor ? ordered.indexOf(anchor) : -1);
       const separatedFromPrompt = promptIdx >= 0 && anchorIdx > promptIdx
-        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && msg.hidden !== true);
-      const promptContext = separatedFromPrompt ? formatPromptContext(promptAnchor) : '';
-      after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel, promptContext } });
+        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && visibleTimelineMessage(msg));
+      after.get(anchor).push({ _liveTurnAnchor: {
+        stream, root, progress, covered: duplicates, sourceLabel,
+        promptContext: separatedFromPrompt ? formatTimelinePrompt(promptAnchor) : '',
+        promptMessageId: separatedFromPrompt ? promptAnchor.messageId : '',
+      } });
+    }
+    const replyContexts = new Map();
+    if (!inRoom) {
+      const seen = new Set();
+      let previous;
+      for (const msg of ordered) {
+        if (covered.has(msg) || !visibleTimelineMessage(msg)) continue;
+        if (msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta) {
+          const user = prompts.get(roots.get(msg));
+          if (user && seen.has(user) && previous !== user) {
+            replyContexts.set(msg, { messageId: user.messageId, snippet: formatTimelinePrompt(user) });
+          } else if (!user) {
+            const sourceLabel = backgroundTurnSource(msg.turnId);
+            if (sourceLabel) replyContexts.set(msg, { sourceLabel });
+          }
+        }
+        if (msg.role === 'user') seen.add(msg);
+        previous = msg;
+      }
     }
     return {
       entries: [...ordered.flatMap((msg) => [
@@ -9290,6 +9324,7 @@
       ]), ...(after.get(null) || [])],
       prompts,
       roots,
+      replyContexts,
     };
   }
 
@@ -11386,7 +11421,8 @@
 
     // Keep stored receipts in the paging window, not in the timeline.
     const visibleMessages = state.messages.filter((message) => !isHiddenSuperMasterReceipt(message));
-    const { entries, prompts, roots } = orderChatMessages(visibleMessages, liveStreams, inRoomRender, state.messagePaging, directHistory);
+    const { entries, prompts, roots, replyContexts } = orderChatMessages(visibleMessages, liveStreams, inRoomRender,
+      state.messagePaging, directHistory);
     const orderedMessages = attachCompletedExecutionTraces(entries, completedTraces, {
       directHistory, history: visibleMessages, isVisibleAnchor: (message) => !isSuperMasterReceiptMessage(message),
     });
@@ -11399,7 +11435,7 @@
     const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
 
-    // Copy the same owned replies the timeline places under each prompt.
+    // Copy owned replies even when other turns are displayed between them and the prompt.
     const msgToTurnBundle = new WeakMap();
     for (const entry of orderedMessages) {
       if (!entry?.content || entry.dispatchMeta || entry.superMasterRun) continue;
@@ -11793,6 +11829,15 @@
         });
         bubble.prepend(quoteBtn);
       }
+      const replyContext = phaseQuery ? null : replyContexts.get(m);
+      if (replyContext?.snippet) {
+        row.appendChild(buildTurnPromptRef(replyContext.messageId, replyContext.snippet));
+      } else if (replyContext?.sourceLabel) {
+        const label = document.createElement('span');
+        label.className = 'live-turn-prompt-ref';
+        label.textContent = replyContext.sourceLabel;
+        row.appendChild(label);
+      }
       const timelineTrace = replyTimelines.get(m);
       if (timelineTrace) {
         if (hasExecutionEvidence(timelineTrace)) row.dataset.completedTraceTurnId = timelineTrace.turnId;
@@ -11993,7 +12038,7 @@
       }
       // Copy-turn actions close over the whole bundle, not just this message.
       appendRow(row);
-      row._renderSignature = computeMessagesRenderSignature([m, msgToTurnBundle.get(m)]);
+      row._renderSignature = `${computeMessagesRenderSignature([m, msgToTurnBundle.get(m)])}:${JSON.stringify(replyContext || null)}`;
     }
 
     renderingMessage = null;

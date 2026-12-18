@@ -5101,6 +5101,7 @@ body.msg-sheet-open {
 }
 
 .live-turn-prompt-ref {
+  align-self: flex-start;
   margin-top: 4px;
   max-width: 100%;
   min-width: 0;
@@ -5110,6 +5111,21 @@ body.msg-sheet-open {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+button.live-turn-prompt-ref {
+  min-height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.live-turn-prompt-ref:hover,
+button.live-turn-prompt-ref:focus-visible {
+  text-decoration: underline;
 }
 
 .activity-trace {

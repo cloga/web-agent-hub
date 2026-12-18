@@ -4,6 +4,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const { canMemberAccessSession } = require('./auth');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
+const { deferBackgroundWakeForHuman, isUrgentBackgroundWake } = require('./backgroundWakePriority');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { redact } = require('./anomalyInbox');
 const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
@@ -484,6 +485,29 @@ async function authorizeLeadTriageHandback(store, session, order, meta, member, 
     && await canAccessLeadTriage(store, member, parent, order, nodeMap);
 }
 
+function ownsHandbackReceipt(order, { sessionId, hostId, turnId }, handbackAt) {
+  return isIncompleteForHandback(order) && !order.continuationReservation && !order.supersededByWorkOrderId
+    && order.triageParentTurnId === turnId && order.triageParentSessionId === sessionId
+    && order.triageParentHostId === hostId && order.triageParentHandbackAt === handbackAt;
+}
+
+async function leadTriageYieldTarget(store, wake, source) {
+  const { roomId, workOrderId } = source.superMasterVerificationMeta;
+  const order = await store.getWorkOrder(roomId, workOrderId);
+  const handbackAt = order?.triageParentHandbackAt;
+  return handbackAt && ownsHandbackReceipt(order, wake, handbackAt) && !isUrgentBackgroundWake(order)
+    ? { roomId, workOrderId, handbackAt } : null;
+}
+
+async function rearmYieldedLeadTriage(store, wake, { roomId, workOrderId, handbackAt }) {
+  await store.mutateWorkOrder(roomId, workOrderId, (order) => ownsHandbackReceipt(order, wake, handbackAt)
+    ? { patch: {
+      triageParentHandbackAttempt: Math.max(0, handbackAttempt(order) - 1),
+      triageParentHandbackAt: '', triageParentHandbackLeaseUntil: 0,
+      triageParentTurnId: '', triageParentSessionId: '', triageParentHostId: '', triageParentDelivery: '',
+    } } : { abort: true });
+}
+
 async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, buildRunnerContext, authorizeRunner, nowMs }) {
   if (!hasLeadTriageHandbackIntent(order)) return order;
   const { roomId, workOrderId } = order;
@@ -495,11 +519,12 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const latest = await store.getWorkOrder(roomId, workOrderId);
   if (!pending(latest)) return latest;
   const {
-    superMasterRunnerPayload, runnerEpoch, shouldDeferBackgroundWake, shouldDeferNativeBackgroundCheckpoint,
+    superMasterRunnerPayload, runnerEpoch, shouldDeferNativeBackgroundCheckpoint,
   } = require('./superMaster');
   const parent = await resolveLeadTriageParent(store, latest);
-  if (!parent || shouldDeferBackgroundWake(parent) || !await authorizeRunner(parent, latest)) return latest;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (!parent || deferBackgroundWakeForHuman(parent, { nowMs: now, urgent: isUrgentBackgroundWake(latest) })
+    || !await authorizeRunner(parent, latest)) return latest;
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
     pending(current) && !(Number(current.triageParentHandbackLeaseUntil) > now)
@@ -527,7 +552,8 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current) || !pending(current) || (Number.isFinite(nowMs) ? nowMs : Date.now()) >= leaseUntil) return false;
     const resolved = await resolveLeadTriageParent(store, current);
-    if (shouldDeferBackgroundWake(resolved)) {
+    if (deferBackgroundWakeForHuman(resolved, { nowMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
+      urgent: isUrgentBackgroundWake(current) })) {
       deferredByBusyRunner = true;
       return false;
     }
@@ -879,5 +905,6 @@ module.exports = {
   parseLeadTriageDecision, leadContinuationAuthorized,
   planLeadTriage, leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, closeIncompleteLeadTriage, canAccessLeadTriage,
   LEAD_TRIAGE_HANDBACK, resolveLeadTriageParent, needsLeadTriageHandback, hasLeadTriageHandbackIntent, isLeadTriageHandbackRetryDue, handbackIncompleteLeadTriage,
+  leadTriageYieldTarget, rearmYieldedLeadTriage,
   isLeadTriageHandbackMessage, isIncompleteForHandback, authorizeLeadTriageHandback, hasHandbackBoundary, handbackIds, handbackDelivery,
 };

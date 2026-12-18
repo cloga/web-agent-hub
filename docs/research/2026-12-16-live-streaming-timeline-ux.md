@@ -15,3 +15,9 @@
 2. **Retention:** exercise reconnect gaps, steered ordinal offsets, late step updates, and legacy hint echoes. Non-stepped progress uses the last observed prose epoch to break ties at the same tool ordinal. Bound tool rows and signal missing rows without evicting observed narration.
 3. **Safety:** use the existing safe Markdown renderer and telemetry decoration; raw HTML and unsafe links stay inert.
 4. **Handoff:** the live row and final text survive `turn.done` and delayed history. Saved Markdown controls adopt the final attachment and sender context without moving surrounding prose. Closed live previews stay accessible; only collapsed completed panels become inert. Explicitly opened groups, selections, and reduced-motion preferences survive. A plain reply has no tool group. A runtime budget alert appears once per turn after the timeline parts, not inside a tool group.
+
+**2026-12-18 — interleaved direct chat.** Keep stored sequence and place the
+live row after visible history, even if a callback or cross-session message
+separates it from its prompt. Use a jump-back reference only across a visible
+gap. Prompt ownership for Copy Turn and Native History deduplication remains
+separate from display position. Room replies and live rows remain threaded.

@@ -2203,7 +2203,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     }, { steer: true });
   }
   if (session.isSuperMaster) {
-    return submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
+    return require('./sessionQueue').submitInteractiveSessionTurn(store, session, member, body);
   }
   return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
 }

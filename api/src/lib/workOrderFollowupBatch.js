@@ -5,6 +5,7 @@ const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_RO
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
 const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, isSuperMasterHostCapable } = require('./superMaster');
+const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { isHostOnline } = require('./hostCapacity');
 const {
@@ -37,18 +38,6 @@ const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
 const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
-
-function isRealL3Followup(order) {
-  return order.escalationTier === 'needs_human_decision' || order.pendingHumanApproval === true
-    || order.pendingApproval === true || order.verificationStatus === 'escalated';
-}
-
-function isUrgentFollowupTrigger(order, hook) {
-  if (!order || !hook) return false;
-  if (hook.urgent === true) return true;
-  if (order.automationMeta?.kind === 'ledger_wave') return true;
-  return isRealL3Followup(order);
-}
 
 function classifyFollowupRiskClass(order, hook) {
   if (!order || !hook) return 'low';
@@ -232,7 +221,7 @@ async function dispatchBatchBucket({
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
   const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
-  if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
+  if (deferBackgroundWakeForHuman(parent, { nowMs, urgent })) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
       await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
@@ -368,7 +357,7 @@ async function dispatchBatchBucket({
     originRoundKey: originRoundKeyOf(o),
   }));
   const quietPolicy = computeFollowupQuietNotificationPolicy({
-    isRealL3: claimedOrders.some(isRealL3Followup),
+    isRealL3: claimedOrders.some(isUrgentBackgroundWake),
     isFullCompletion: false,
     quietMode: Boolean(contextPreview.policy?.quietMode),
   });
@@ -379,7 +368,9 @@ async function dispatchBatchBucket({
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-      || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
+      || deferBackgroundWakeForHuman(resolved, {
+        ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : ''), nowMs, urgent,
+      })) return false;
     if (reroutedHost) {
       const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
       if (!isHostOnline(currentHost) || !isSuperMasterHostCapable(currentHost, { requireConfirmedSdk: true })
