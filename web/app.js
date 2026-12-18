@@ -6437,6 +6437,7 @@
     const projectSection = window.HubProjects?.section({
       member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
+      createProjectIcon: () => createSidebarLeadingIcon('layers'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
       inboxOptions: projectInboxOptions,
