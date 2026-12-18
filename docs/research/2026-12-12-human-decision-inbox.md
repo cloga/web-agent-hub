@@ -51,3 +51,10 @@ Request-level reservations also retain empty selections and already-resolved no-
 
 - Once an explicit continuation starts, archive the inactive incomplete-triage source unless a human approval or decision is pending. For historical reservations, infer supersession only from a visible, started or completed replacement, not from a reservation alone.
 - A stale or no-longer-required decision refreshes the inbox without retrying the mutation. If the card remains, review the refreshed snapshot before acting again. Approval and rework still require the current decision snapshot.
+
+## 2026-12-18 — Shared Project and Global Inbox (#593)
+
+- Use the same modal and tabs for both scopes. The [WAI-ARIA dialog pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/) defines focus containment and restoration. Only the card list scrolls in the ledger view; keep the header actions and tabs visible at 360px. Scope changes reset Issue views and hide global PR metrics in projects.
+- Project Issue lookup filters both source work orders and PR/deployment evidence to the owner's bound project. Project bulk requests explicitly confirm at most 100 displayed order IDs, bind the retry key to the project, and recheck project/order ownership and eligibility before each write. Unbound historical orders remain readable but are not eligible for project bulk operations. Unscoped requests retain their existing contract.
+- `test:ci` covers Chromium layout and scope switching, exact bulk selection and replay, and denial of cross-project evidence and archive requests. Keep source asset URLs unstamped: SWA deployment generates content-hash query parameters for all shipped assets.
+- Recheck when changing modal scroll ownership, project phase visibility, or bulk selection semantics.

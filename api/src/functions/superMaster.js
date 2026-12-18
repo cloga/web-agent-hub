@@ -380,9 +380,11 @@ async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { p
   return { accessibleSessions, workOrdersByOwner };
 }
 
-async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources, scopedProject } = {}) {
+async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources, scopedProject, boundProjectId } = {}) {
   const workOrdersByOwner = sources || await Promise.all(
-    (await loadHumanWorkOrderLedgers(store, member, nodeMap)).map(async ({ session: ownerSession, project }) => ({
+    (await loadHumanWorkOrderLedgers(store, member, nodeMap))
+      .filter(({ project }) => !boundProjectId || (project?.projectId === boundProjectId && project.ownerMemberId === member.memberId))
+      .map(async ({ session: ownerSession, project }) => ({
       ownerSession, project,
       list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true }),
     })),
@@ -455,6 +457,7 @@ function summarizeWorkOrder(ownerSession, wo, projection = null) {
   return {
     workOrderId: wo.workOrderId,
     ownerKind,
+    ...(wo.projectId ? { projectId: wo.projectId } : {}),
     origin: wo.dispatchedBySuperMasterSessionId || ownerKind === 'super_master' ? 'super_master' : 'room',
     roomId: ownerSession.sessionId,
     roomTitle: ownerKind === 'room' ? (ownerSession.title || 'Group Chat') : '',
@@ -655,14 +658,15 @@ const ledgerIssueFailure = (context, error) => {
 };
 const repoSlug = (value) => normalizeRepo(typeof value === 'string' ? value : value?.repo);
 
-async function ledgerIssueAccess(request, store) {
+async function ledgerIssueAccess(request, store, projectId = null) {
   const member = authenticateMemberRequest(request);
-  if (!member) return null;
+  if (!member || (projectId !== null && member.role !== ROLES.OWNER)) return null;
   const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   return async (roomId, workOrderId) => {
     const session = await store.getSession(roomId);
     const ledger = await resolveHumanWorkOrderLedger(store, member, session, nodes);
     if (!ledger || !canMemberAccessSession(member, session, nodes.get(session.hostId), nodes)) return null;
+    if (projectId !== null && (ledger.project?.projectId !== projectId || ledger.project.ownerMemberId !== member.memberId)) return null;
     const order = await store.getWorkOrder(roomId, workOrderId);
     if (!humanLedgerContainsOrder(ledger, order) || order.roomId !== roomId
       || isInternalWorkOrder(order) || !canAccessWorkOrder(member, order, nodes)) return null;
@@ -760,13 +764,15 @@ async function handleLedgerIssueLookup(request, context) {
   if (!authenticateMemberRequest(request)) return ledgerIssueResponse(401, { code: 'UNAUTHORIZED', error: 'Unauthorized' });
   const params = new URL(request.url).searchParams;
   const ref = parseIssueRef(params.get('issue'));
+  const projectId = params.get('projectId');
   const requestedPage = Number(params.get('prPage') ?? 1);
   if (!ref || !Number.isSafeInteger(requestedPage) || requestedPage < 1) {
     return ledgerIssueResponse(400, { code: 'INVALID_LEDGER_ISSUE', error: 'Use owner/repo#number and a positive PR page.' });
   }
   try {
+    if (projectId !== null) validateProjectId(projectId);
     const store = getStore();
-    const readSource = await ledgerIssueAccess(request, store);
+    const readSource = await ledgerIssueAccess(request, store, projectId);
     if (!readSource) return unavailableIssueLink();
     const links = [];
     for await (const link of store.listWorkOrderIssueLinks(ref)) {
@@ -776,7 +782,7 @@ async function handleLedgerIssueLookup(request, context) {
     const reader = createGitHubIssueReader(ref.repo);
     const { issue, unavailable } = await reader.getIssue(ref);
     const readOrders = async () => {
-      const current = await ledgerIssueAccess(request, store);
+      const current = await ledgerIssueAccess(request, store, projectId);
       const orders = [];
       if (!current) return orders;
       for (const link of links) {
@@ -804,6 +810,7 @@ async function handleLedgerIssueLookup(request, context) {
     const pullRequests = numbers.map((number) => byNumber.get(number) || unknownPullRequest(number));
     return ledgerIssueResponse(200, { issue, workOrders, pullRequests, pullRequestPage: pagination });
   } catch (error) {
+    if (error.code === 'INVALID_PROJECT') return ledgerIssueResponse(400, { code: error.code, error: error.message });
     return ledgerIssueFailure(context, error);
   }
 }
@@ -941,25 +948,36 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
   let body;
   try { body = await request.json(); } catch {}
+  const scoped = body?.projectId !== undefined;
+  const explicit = scoped || body?.scope !== 'stale';
   if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).some((key) => !['scope', 'workOrderIds', 'note', 'idempotencyKey'].includes(key))
+    || Object.keys(body).some((key) => !['scope', 'workOrderIds', 'note', 'idempotencyKey', 'projectId'].includes(key))
     || typeof body.idempotencyKey !== 'string' || !/^[\w-]{8,128}$/.test(body.idempotencyKey)
     || !['stale', 'ids', 'needs_decision'].includes(body.scope)
     || (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 2000))
-    || (body.scope === 'stale' && body.workOrderIds !== undefined)
-    || (body.scope !== 'stale' && (!Array.isArray(body.workOrderIds) || body.workOrderIds.length < 1 || body.workOrderIds.length > 100
+    || (scoped && body.scope === 'ids')
+    || (!explicit && body.workOrderIds !== undefined)
+    || (explicit && (!Array.isArray(body.workOrderIds) || body.workOrderIds.length < 1 || body.workOrderIds.length > 100
       || new Set(body.workOrderIds).size !== body.workOrderIds.length
       || body.workOrderIds.some((id) => typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id))))) {
-    return { status: 400, jsonBody: { error: 'Provide an idempotencyKey (8..128 word characters or hyphens), scope=stale or scope=ids/needs_decision with 1..100 unique workOrderIds, and an optional note of at most 2000 characters.', code: 'INVALID_BULK_RESOLVE' } };
+    return { status: 400, jsonBody: { error: 'Provide an idempotencyKey, a supported scope, 1..100 unique workOrderIds for explicit or project requests, and an optional note of at most 2000 characters.', code: 'INVALID_BULK_RESOLVE' } };
   }
+  if (scoped && member.role !== ROLES.OWNER) return { status: 403, jsonBody: { error: 'Forbidden', code: 'FORBIDDEN' } };
   const workOrders = [], notifications = [];
   let resolvedCount = 0, alreadyResolvedCount = 0;
   let store, failure, remainingCount = 0, cleanupSummary = null;
   try {
     store = getStore();
+    const projectId = scoped ? validateProjectId(body.projectId) : '';
+    if (scoped) {
+      const project = await store.getProject(member.memberId, projectId);
+      if (!project || project.archived || project.coordinatorPending) {
+        return { status: 404, jsonBody: { error: 'Project not found.', code: 'PROJECT_NOT_FOUND' } };
+      }
+    }
     const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
     const unavailableIds = new Set();
-    const rawRecords = await loadInboxRecords(store, member, nodeMap, { unavailableIds });
+    const rawRecords = await loadInboxRecords(store, member, nodeMap, { unavailableIds, boundProjectId: projectId });
     const projector = createWorkOrderInboxProjector(rawRecords.map(({ order }) => order));
     const projected = projector.projectAll();
     const records = rawRecords.map((record, index) => ({ ...record, projection: projected[index] }));
@@ -975,7 +993,8 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     if (body.scope === 'stale') {
       cleanupSummary = summarizeStaleCleanupCandidates(records.map(({ projection }) => projection), { batchLimit: 100 });
     }
-    const fingerprint = JSON.stringify([body.scope, [...(body.workOrderIds || [])].sort(), (body.note || '').trim()]);
+    const fingerprint = JSON.stringify([body.scope, [...(body.workOrderIds || [])].sort(), (body.note || '').trim(),
+      ...(scoped ? [projectId] : [])]);
     let reservation = await store.getBulkResolveRequest(member.memberId, body.idempotencyKey);
     if (reservation && reservation.fingerprint !== fingerprint) {
       return { status: 409, jsonBody: { code: 'IDEMPOTENCY_CONFLICT', error: 'Use a new request key for a different archive request.' } };
@@ -990,7 +1009,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     let selected;
     const reservedNoops = reservation?.selection.filter((entry) => entry.alreadyResolved
       && !replay.some(({ order }) => order.roomId === entry.roomId && order.workOrderId === entry.workOrderId)).length || 0;
-    if (replay.length && body.scope !== 'stale' && replay.length + reservedNoops !== body.workOrderIds.length) {
+    if (replay.length && explicit && replay.length + reservedNoops !== body.workOrderIds.length) {
       return { status: 409, jsonBody: {
         code: 'BULK_RESOLVE_INCOMPLETE', error: 'The previous batch only partially completed. Refresh and explicitly confirm the remaining records with a new request key.',
         alreadyResolvedCount: replay.length + reservedNoops, remainingCount: body.workOrderIds.length - replay.length - reservedNoops, refreshRequired: true,
@@ -1002,7 +1021,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       selected = replay;
       if (body.scope === 'stale') remainingCount = records.filter(({ projection }) => projection.staleEligible && !projection.humanResolvedAt).length;
     }
-    else if (body.scope === 'stale') {
+    else if (!explicit) {
       const eligible = records.filter(({ projection }) => projection.staleEligible && !projection.humanResolvedAt);
       selected = eligible.slice(0, 100);
       remainingCount = eligible.length - selected.length;
@@ -1054,6 +1073,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
         const currentNodes = reviewed.projectId ? new Map((await store.listAgentNodes()).map((node) => [node.agentId, node])) : nodeMap;
         const ledger = await resolveHumanWorkOrderLedger(store, member, session, currentNodes);
         if (!humanLedgerContainsOrder(ledger, latest) || latest.roomId !== reviewed.roomId
+          || (scoped && (ledger.project?.projectId !== projectId || ledger.project.ownerMemberId !== member.memberId))
           || !canAccessWorkOrder(member, latest, currentNodes)) {
           return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Work-order access changed.' } } };
         }
@@ -1096,6 +1116,7 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       workOrders.push(order);
     }
   } catch (error) {
+    if (error.code === 'INVALID_PROJECT') return { status: 400, jsonBody: { error: error.message, code: error.code } };
     context?.error?.('Bulk human resolution unavailable', error);
     failure = { code: 'BULK_RESOLVE_UNAVAILABLE', error: 'Refresh and retry the archive request.' };
   }

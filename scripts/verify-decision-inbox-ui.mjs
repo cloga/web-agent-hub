@@ -311,7 +311,11 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     const app = layoutFixture;
     app.smPanelState.activeWorkOrders = orders;
     app.renderSuperMasterTopbarBadges();
-    app.renderSuperMasterLedgerList();
+    const restoreInitial = app.setSuperMasterTestHooks({ api: async () => ({
+      workOrders: orders, offset: 0, total: orders.length, hasMore: false,
+    }) });
+    await app.openSuperMasterLedgerModal();
+    restoreInitial();
     const badge = document.getElementById('sm-ledger-badge');
     check(badge.textContent === '1' && !badge.classList.contains('hidden'), 'real topbar counts decisions only');
     app.handleHubEvent({ type: 'room.work_order', sessionId: 'sm', payload: { workOrder: {
@@ -319,7 +323,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
       updatedAt: '9999-01-01T00:00:00Z', bucket: 'completed_digest',
     } } });
     check(badge.classList.contains('hidden'), 'real WebPubSub path immediately clears decision badge');
-    check(app.smPanelState.inbox.orders.find((order) => order.workOrderId === 'new').bucket === 'completed_digest', 'real inbox wiring receives updated group');
+    document.getElementById('inbox-tab-completed_digest').click();
+    check(list.querySelector('[data-ledger-wo-id="new"]'), 'real inbox wiring receives updated group');
+    app.decisionInboxModal.close();
     const previous = { sessionId: app.state.activeSessionId, sessions: app.state.sessions, messages: app.state.messages };
     const clickOrders = [
       { roomId: 'bucket-sm', workOrderId: 'blocked-rework', status: 'failed', verificationStatus: 'escalated',
@@ -348,8 +354,8 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
         row.querySelector('.dispatch-notice-btn').click();
         await app.smPanelState.loadPromise;
         await new Promise((resolve) => setTimeout(resolve, 0));
-        check(app.smPanelState.inbox.selected === order.bucket,
-          'actual chat detail click selects ' + order.bucket + ' for ' + order.workOrderId + ', got ' + app.smPanelState.inbox.selected);
+        check(tabs.querySelector('[aria-selected="true"]').id === 'inbox-tab-' + order.bucket,
+          'actual chat detail click selects ' + order.bucket + ' for ' + order.workOrderId);
         const card = list.querySelector('[data-ledger-wo-id="' + order.workOrderId + '"]');
         check(card, 'clicked work order is visible after ledger refresh');
         if (order.bucket === 'needs_decision') {
@@ -372,9 +378,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     app.smPanelState.activeWorkOrders = [];
     app.smPanelState.delegatedWorkOrders = [];
     app.smPanelState.pendingVerifications = [];
-    app.smPanelState.inbox = null;
     app.state.roomWorkOrders.delete('sm');
-    modal.classList.add('hidden');
+    app.decisionInboxModal.close();
+    app.decisionInboxModal.forget(app.globalInboxSource);
     document.documentElement.dataset.theme = 'business';
     delete window.inboxUiFixture;
   })()`);
@@ -384,7 +390,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
 
 async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }) {
   const fixture = '[data-ledger-wo-id="sample-accepted"]';
-  await evaluate(`(() => {
+  await evaluate(`(async () => {
     const app = layoutFixture;
     const list = document.getElementById('sm-ledger-list');
     const modal = document.getElementById('sm-ledger-modal');
@@ -450,11 +456,10 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       copied = text;
     } } });
     Object.defineProperty(document, 'execCommand', { configurable: true, value: () => { legacyCopyAttempts++; return true; } });
-    modal.classList.remove('hidden');
     app.smPanelState.activeWorkOrders = orders;
-    app.renderSuperMasterLedgerList();
-    const inbox = app.smPanelState.inbox;
-    check(inbox.selected === 'needs_decision', 'real ledger opens needs decision');
+    await app.openSuperMasterLedgerModal('sample-human');
+    reads = 0;
+    check(document.getElementById('inbox-tab-needs_decision').getAttribute('aria-selected') === 'true', 'real ledger opens needs decision');
     toggle('查看详情', card('human'));
     check(card('human').querySelector('.inbox-brief').textContent.includes('两轮提交的说明都缺最后一项')
       && card('human').querySelector('[data-decision-action="write_direction"]'), 'two non-passes are not feature failures; human action remains');
@@ -465,10 +470,12 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       && !card('triage').querySelector('[data-decision-action]'), 'triage takes its reason from the record and does not request approval');
     toggle('查看详情', card('triage'));
     document.getElementById('inbox-tab-completed_digest').click();
-    inbox.render([...orders, ...Array.from({ length: 223 }, (_, index) => ({ ...orders[0], workOrderId: 'synthetic-' + index }))]);
+    app.smPanelState.activeWorkOrders = [...orders, ...Array.from({ length: 223 }, (_, index) => ({ ...orders[0], workOrderId: 'synthetic-' + index }))];
+    app.decisionInboxModal.render(app.globalInboxSource);
     check(list.querySelectorAll('.inbox-card').length === 227 && !list.querySelector('.inbox-markdown, .inbox-review, pre'),
       'hundreds of folded cards never parse or mount heavy material');
-    inbox.render(orders);
+    app.smPanelState.activeWorkOrders = orders;
+    app.decisionInboxModal.render(app.globalInboxSource);
     for (const [id, result] of [['unknown', '当前结论未确认'], ['delivered', '执行已结束，未确认验收通过'],
       ['incomplete', '暂未通过验收，不等于功能失败']]) {
       toggle('查看详情', card(id));
@@ -490,7 +497,8 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
         restore(); if (clip) Object.defineProperty(navigator, 'clipboard', clip); else delete navigator.clipboard;
         if (exec) Object.defineProperty(document, 'execCommand', exec); else delete document.execCommand;
         app.smPanelState.activeWorkOrders = []; app.smPanelState.delegatedWorkOrders = [];
-        app.smPanelState.inbox = null; modal.classList.add('hidden');
+        app.decisionInboxModal.close();
+        app.decisionInboxModal.forget(app.globalInboxSource);
         document.documentElement.dataset.theme = 'business'; delete window.acceptanceFixture;
       },
     };

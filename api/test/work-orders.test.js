@@ -296,8 +296,9 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
     makeReq({ params: { roomId, workOrderId }, body, headers: { cookie } }),
     { method: body ? 'PUT' : 'GET' },
   );
-  const lookup = (key, cookie = ownerCookie, prPage = 1) => handleLedgerIssueLookup({
-    headers: { cookie }, url: `http://localhost/?issue=${encodeURIComponent(key)}&prPage=${prPage}`,
+  const lookup = (key, cookie = ownerCookie, prPage = 1, projectId = '') => handleLedgerIssueLookup({
+    headers: { cookie }, url: `http://localhost/?issue=${encodeURIComponent(key)}&prPage=${prPage}`
+      + (projectId ? `&projectId=${encodeURIComponent(projectId)}` : ''),
   });
   for (const [roomId, workOrderId, status, verificationStatus, slug] of [
     ['room_a', 'wo_a', 'completed', 'verified', repo],
@@ -419,6 +420,19 @@ test('Issue ledger persists scoped links and keeps verification and delivery evi
   assert.equal((await sourceOnly('room_b', 'wo_b')).status, 404, 'Source detail still checks the revoked repository');
   assert.equal(githubCalls.length, countBeforeSource, 'Source-only detail has no upstream dependency');
   privateIssue = false;
+  const projectId = 'proj_issue', leadId = 'issue_lead';
+  await store.createSession({ sessionId: leadId, memberId: 'owner', projectId, sessionRole: 'project_coordinator',
+    kind: 'direct', projectRepo: repo });
+  await store.saveProject('owner', { projectId, ownerMemberId: 'owner', coordinatorSessionId: leadId,
+    slug: 'issue-test', primaryRepo: repo });
+  await store.createWorkOrder(leadId, { workOrderId: 'wo_proj', projectId, createdBy: { memberId: 'owner' },
+    configSnapshot: { projectRepo: repo } });
+  assert.equal((await save(leadId, 'wo_proj', issue, [14])).status, 200);
+  const scoped = (await lookup(issue, ownerCookie, 1, projectId)).jsonBody;
+  assert.deepEqual(scoped.workOrders.map((order) => order.workOrderId), ['wo_proj']);
+  assert.deepEqual(scoped.pullRequests.map((pr) => pr.number), [14]);
+  assert.equal((await lookup(issue, ownerCookie, 1, 'proj_other')).status, 404);
+  assert.equal((await lookup(issue, ownerCookie, 1, 'invalid')).status, 400);
   t.mock.method(store, 'saveWorkOrderIssueLink', async () => { throw new Error('synthetic storage failure'); });
   const failed = await save('room_a', 'wo_a', issue, [12]);
   assert.equal(failed.status, 503);

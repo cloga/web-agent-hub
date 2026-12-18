@@ -403,7 +403,7 @@
     static createChatActions({
       api, serverQueue, isQueueSnapshot, getSessions, getExecutionMode, getActiveSession, getCurrentSuperMasterSession,
       isWritableSuperMasterSession, selectSession, closeLedger, promptInput, saveDraft, autoResizePrompt,
-      syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError, chatLabel = 'Super Master',
+      syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError, chatLabel = 'Super Master', isActive = () => true,
     }) {
       function getTarget(order) {
         const sourceId = order.dispatchedBySuperMasterSessionId || order.roomId;
@@ -444,6 +444,7 @@
             return result;
           });
           serverQueue.accept(snapshot, sessionId);
+          if (!isActive()) return;
           const writableTarget = getSessions().find((session) => session.sessionId === sessionId && isWritableSuperMasterSession(session))
             || getTarget(order);
           if (writableTarget) {
@@ -475,9 +476,9 @@
     constructor({ tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue,
       onBulkUpdate = (orders) => orders.forEach((order) => onUpdate(order)), onBulkSettled = () => {},
       confirm = (message) => root.confirm(message), getMemberId = () => '', renderMarkdown, copyText,
-      allowBulk = true, tabIdPrefix = 'inbox' }) {
+      allowBulk = true, tabIdPrefix = 'inbox', isActive = () => true, projectId }) {
       Object.assign(this, { tabs, list, api, onUpdate, refresh, navigate, stop, chatRetry, recheck, openIssue, onBulkUpdate,
-        onBulkSettled, confirm, getMemberId, renderMarkdown, copyText, allowBulk, tabIdPrefix });
+        onBulkSettled, confirm, getMemberId, renderMarkdown, copyText, allowBulk, tabIdPrefix, isActive, projectId });
       this.selected = '';
       this.bulkSelected = new Set();
       this.orders = [];
@@ -491,6 +492,7 @@
     }
 
     render(orders, { focusWorkOrderId = '' } = {}) {
+      if (!this.isActive()) return;
       for (const [id, disclosure] of this.disclosures) this.saveDisclosure(id, disclosure);
       this.disclosures.clear();
       orders = inboxOrders(orders);
@@ -557,7 +559,7 @@
       if (this.selected === 'needs_decision' && (eligible.size || this.bulkRequest?.scope === 'needs_decision')) {
         this.list.append(this.decisionBulkControls(visible.filter((order) => eligible.has(order.workOrderId)).map((order) => order.workOrderId)));
       }
-      const summary = cleanupSummaryFor(orders);
+      const summary = cleanupSummaryFor(this.bulkOrders(orders));
       const retryStale = this.bulkRequest?.scope === 'stale';
       if (this.allowBulk && (retryStale || (this.selected === 'completed_digest' && summary.eligibleCount > 0))) {
         const cleanup = element('div', 'inbox-cleanup');
@@ -581,6 +583,9 @@
         node?.focus({ preventScroll: true });
         if (node && selection) node.setSelectionRange(...selection);
       }
+      if (mayRestoreFocus && !this.list.contains(document.activeElement)) {
+        this.tabs.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
+      }
       if (tableScroll.size) {
         for (const table of this.list.querySelectorAll(tableSelector)) {
           if (tableScroll.has(table.dataset.inboxFocus)) table.scrollLeft = tableScroll.get(table.dataset.inboxFocus);
@@ -589,8 +594,13 @@
       this.list.scrollTop = scrollTop;
     }
 
+    bulkOrders(orders) {
+      return this.projectId ? orders.filter((order) => order.projectId === this.projectId) : orders;
+    }
+
     canSelectDecision(order) {
-      return this.allowBulk && order.bucket === 'needs_decision' && order.decisionAbandonEligible === true
+      return this.allowBulk && (!this.projectId || order.projectId === this.projectId)
+        && order.bucket === 'needs_decision' && order.decisionAbandonEligible === true
         && !this.pending.has(`${order.roomId}:${order.workOrderId}`);
     }
 
@@ -1045,7 +1055,12 @@
       if (this.bulkRequest && this.bulkRequest.scope !== scope) return;
       if (workOrderIds && !workOrderIds.length) return;
       const abandon = scope === 'needs_decision';
-      const preview = cleanupSummaryFor(this.orders);
+      const eligibleOrders = this.bulkOrders(this.orders);
+      const preview = cleanupSummaryFor(eligibleOrders);
+      const projectStaleIds = this.projectId && !abandon ? [...new Set(eligibleOrders
+        .filter((order) => order.bucket === 'completed_digest' && order.staleEligible === true && !order.humanResolvedAt)
+        .map((order) => order.workOrderId))].slice(0, BULK_BATCH_LIMIT) : null;
+      if (projectStaleIds && !projectStaleIds.length && !this.bulkRequest) return;
       const previewExcluded = formatExcludedReasons(preview.excludedSummary);
       const confirmLines = abandon ? [
         `确定放弃并关闭${this.bulkRequest ? '上次请求中的' : '本批'} ${workOrderIds.length} 条待拍板工单？`,
@@ -1060,8 +1075,10 @@
         '不会关闭待人工拍板、多次升级保护项、执行中、登录待办或待审批任务，也不会标记验收通过。',
       ];
       if (!this.confirm(confirmLines.join('\n'))) return;
+      const ids = abandon ? workOrderIds : projectStaleIds;
       this.bulkRequest ||= {
-        scope, ...(abandon ? { workOrderIds } : {}),
+        scope, ...(ids ? { workOrderIds: ids } : {}),
+        ...(this.projectId ? { projectId: this.projectId } : {}),
         note: abandon ? '用户批量放弃并关闭待拍板工单' : '用户从任务看板批量关闭历史项',
         idempotencyKey: `bulk_${crypto.randomUUID()}`,
       };

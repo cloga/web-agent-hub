@@ -146,10 +146,18 @@ function fixture() {
       loading: false, error: '', lastSyncAt: 0, syncing: false,
       activeWorkOrders: [], delegatedWorkOrders: [], pendingVerifications: [],
     },
-    els: { smLedgerError: error, smLedgerModal: { contains: () => false, classList: { contains: () => false } } },
+    els: {},
+    globalInboxSource: {},
+    decisionInboxModal: {
+      isBulkPending: () => false,
+      render() {
+        calls.ledger++;
+        error.textContent = context.smPanelState.error;
+        error.hidden = !error.textContent;
+      },
+    },
     refreshRenderedSmVerificationCards() { calls.cards++; },
     renderSuperMasterTopbarBadges() { calls.badges++; },
-    renderSuperMasterLedgerList() { calls.ledger++; },
     renderMessages() { calls.messages++; },
     refreshRenderedWorkOrderCards() { calls.workOrderCards++; },
     syncRoomSubviewUI() { calls.subviews++; },
@@ -160,7 +168,7 @@ function fixture() {
   load(context, 'computeMessagesRenderSignature', 'captureMessageDetails', 'restoreMessageDetails',
     'isProjectLead', 'isArchivedChatPhase',
     'mergeWorkOrderSnapshot', 'findCachedWorkOrderById', 'upsertSuperMasterWorkOrder', 'refreshSuperMasterWorkOrderViews',
-    'getRoomWorkOrders', 'upsertRoomWorkOrder', 'renderSuperMasterLedgerError',
+    'getRoomWorkOrders', 'upsertRoomWorkOrder',
     'readWorkOrderLedger', 'loadSuperMasterPanelState', 'reloadSuperMasterPanelState', 'syncSuperMasterAndSessionState', 'handleHubEvent',
     'resolveLiveWorkOrderVerificationState', 'loadRoomWorkOrders',
     'getSuperMasterWorkOrderLinks', 'isSuperMasterReceiptMessage', 'isHiddenSuperMasterReceipt');
@@ -224,28 +232,59 @@ test('work-order links open the focused ledger outside rooms and preserve room n
   }
 });
 
-test('focused ledger clears hiding filters and locates the target after asynchronous loading', async () => {
+test('project inbox chat actions target the bound writable Lead and do not navigate after switching scope', async () => {
+  const project = { projectId: 'proj_one', coordinatorSessionId: 'lead' };
+  const lead = { ...project, sessionId: 'lead', sessionRole: 'project_coordinator', memberId: 'owner' };
+  const unrelated = { ...lead, sessionId: 'other', projectId: 'proj_two' };
   const calls = [];
-  const modal = { classList: { contains: () => true, remove: (name) => calls.push(['modal', name]) } };
-  let items = [];
-  const card = {
-    dataset: { ledgerWoId: 'target' }, offsetWidth: 100,
-    scrollIntoView: () => calls.push(['scroll']),
-    classList: { remove() {}, add: (name) => calls.push(['highlight', name]) },
-    querySelectorAll: () => [],
-  };
+  let release, active = true;
+  const { DecisionInbox } = vm.runInNewContext(`${inboxSource}\n({ DecisionInbox })`);
+  const c = vm.createContext({
+    window: { DecisionInbox }, state: { member: { memberId: 'owner' }, sessions: [lead, unrelated] },
+    getActiveSession: () => unrelated, isReadonlyWatchSession: (session) => session.readonly === true,
+    selectSession: async (id) => calls.push(['select', id]), syncRoomSubviewUI: () => calls.push(['room']),
+    api: async (path) => { calls.push(['post', path]); return { queued: true }; },
+    serverQueue: { async append(id, payload, post) {
+      const snapshot = await post(payload);
+      await new Promise((resolve) => { release = resolve; });
+      return snapshot;
+    }, accept: (_snapshot, id) => calls.push(['receipt', id]) },
+    QueueManager: { isQueueSnapshot: () => true }, els: {}, saveDraft() {}, autoResizePrompt() {},
+    syncComposerActionButtons() {}, showTurnRailPreview() {}, formatSyncNetworkError() {}, applyInboxUpdates() {},
+  });
+  load(c, 'inboxOptions');
+  const actions = c.inboxOptions(() => calls.push(['close']), async () => calls.push(['refresh']), () => active, project);
+  const pending = actions.recheck({ roomId: unrelated.sessionId }, 'Recheck safely');
+  await new Promise(setImmediate);
+  active = false;
+  release();
+  await pending;
+  assert.deepEqual(calls.splice(0), [['post', '/api/sessions/lead/turns'], ['receipt', 'lead']]);
+  active = true;
+  await actions.stop({ roomId: 'lead', workOrderId: 'wo' });
+  await actions.navigate('execution', true);
+  assert.deepEqual(calls.splice(0), [['post', '/api/sessions/lead/work-orders/wo/stop'], ['refresh'],
+    ['close'], ['select', 'execution'], ['room']]);
+  lead.readonly = true;
+  await assert.rejects(() => actions.recheck({ roomId: unrelated.sessionId }, 'Do not write'), /Project Lead/);
+  assert.deepEqual(calls, []);
+});
+
+test('focused work orders use the active project ledger when it owns the card', async () => {
+  const calls = [];
+  const project = {}, global = {};
   const c = vm.createContext({
     document: { activeElement: null },
     state: { activeSessionId: 'sm' },
-    els: { smLedgerModal: modal, smLedgerList: { querySelectorAll: () => items },
-      smLedgerClose: { focus: () => calls.push(['focus']) } },
-    smPanelState: { ledgerFilter: 'in_progress' },
-    renderSuperMasterLedgerList: () => assert.equal(c.smPanelState.ledgerFilter, 'all'),
-    loadSuperMasterPanelState: async () => { items = [card]; },
+    globalInboxSource: global,
+    decisionInboxModal: { open: (source, { focusWorkOrderId }) => calls.push([source, focusWorkOrderId]) },
+    window: { HubProjects: { inboxSourceFor: (id) => id === 'target' ? project : null } },
   });
   load(c, 'openSuperMasterLedgerModal');
   await c.openSuperMasterLedgerModal('target');
-  assert.deepEqual(calls, [['modal', 'hidden'], ['focus'], ['scroll'], ['highlight', 'is-focus-highlight']]);
+  await c.openSuperMasterLedgerModal('another');
+  await c.openSuperMasterLedgerModal();
+  assert.deepEqual(calls, [[project, 'target'], [global, 'another'], [global, '']]);
 });
 
 test('host update deferrals use Chinese text while unknown errors retain a bounded summary', () => {
@@ -614,35 +653,17 @@ test('ledger failures remain visible until retry succeeds, with one request shar
   assert.equal(c.smPanelState.activeWorkOrders[0].verificationStatus, 'verified');
 });
 
-function loadLedgerRenderer(context, DecisionInbox) {
-  DecisionInbox.createChatActions = () => ({});
-  Object.assign(context, {
-    window: { DecisionInbox },
-    serverQueue: {}, QueueManager: {},
-    getActiveSession: undefined, getCurrentSuperMasterSession: undefined, isWritableSuperMasterSession: undefined,
-    selectSession: undefined, closeSuperMasterLedgerModal: undefined, saveDraft: undefined, autoResizePrompt: undefined,
-    syncComposerActionButtons: undefined, formatSyncNetworkError: undefined,
-  });
-  load(context, 'getGlobalLedgerWorkOrders', 'renderSuperMasterLedgerList');
-}
-
 test('post-cleanup refresh waits for a pre-POST load and then requests a fresh ledger', async () => {
   const { context: c } = fixture();
-  let refresh, release;
-  c.els.smLedgerList = {};
-  loadLedgerRenderer(c, class {
-    constructor(options) { refresh = options.refresh; }
-    render() {}
-  });
+  let release;
   const offsets = [];
   c.api = async (route) => {
     offsets.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
     if (offsets.length === 1) return new Promise((resolve) => { release = resolve; });
     return page([latest, { ...latest, workOrderId: 'arrived' }]);
   };
-  c.renderSuperMasterLedgerList();
   const prePostLoad = c.loadSuperMasterPanelState();
-  const postCleanupRefresh = refresh();
+  const postCleanupRefresh = c.reloadSuperMasterPanelState({ afterBulk: true });
   assert.deepEqual(offsets, [0]);
   release(page([old]));
   await Promise.all([prePostLoad, postCleanupRefresh]);
@@ -652,31 +673,26 @@ test('post-cleanup refresh waits for a pre-POST load and then requests a fresh l
 
 test('events during post-cleanup reconciliation cause one follow-up refresh after bulk settles', async () => {
   const { context: c } = fixture();
-  let refresh, settle, release;
+  let bulkPending = true, release;
   const timers = [], requests = [];
   c.setTimeout = (callback) => { timers.push(callback); return timers.length; };
-  c.els.smLedgerList = {};
-  loadLedgerRenderer(c, class {
-    constructor(options) { refresh = options.refresh; settle = options.onBulkSettled; this.bulkPending = true; }
-    render() {}
-  });
-  load(c, 'scheduleSuperMasterLedgerRefresh');
+  c.decisionInboxModal.isBulkPending = () => bulkPending;
+  load(c, 'scheduleSuperMasterLedgerRefresh', 'settleGlobalInboxBulk');
   c.api = async (route) => {
     requests.push(Number(new URL(route, 'http://localhost').searchParams.get('offset')));
     if (requests.length === 1) return new Promise((resolve) => { release = resolve; });
     return page([{ ...latest, bucket: 'completed_digest' }]);
   };
-  c.renderSuperMasterLedgerList();
   c.scheduleSuperMasterLedgerRefresh();
   assert.equal(timers.length, 0, 'Events during the POST are covered by its refresh');
-  const reconciled = refresh({ afterBulk: true });
+  const reconciled = c.reloadSuperMasterPanelState({ afterBulk: true });
   c.scheduleSuperMasterLedgerRefresh();
   c.scheduleSuperMasterLedgerRefresh();
   assert.equal(timers.length, 0, 'Do not launch parallel GETs during the reconciliation');
   release(page([{ ...old, bucket: 'needs_decision' }]));
   await reconciled;
-  c.smPanelState.inbox.bulkPending = false;
-  settle?.();
+  bulkPending = false;
+  c.settleGlobalInboxBulk();
   assert.equal(timers.length, 1);
   await timers[0]();
   assert.deepEqual(requests, [0, 0]);

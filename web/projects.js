@@ -97,6 +97,7 @@
   }
 
   function reset() {
+    view?.inboxModal.closeSource(view.ledger);
     view?.dialog.close();
     view?.dialog.remove();
     view = undefined;
@@ -297,11 +298,16 @@
       ? current.projects.find((item) => item.projectId === session.projectId && !item.archived
         && item.coordinatorSessionId === session.sessionId)
       : null;
-    const changed = current.active?.projectId !== project?.projectId;
+    const changed = current.active?.projectId !== project?.projectId
+      || current.active?.coordinatorSessionId !== project?.coordinatorSessionId;
     if (changed && current.active && current.dialog.open) current.dialog.close();
     current.active = project;
     localEditOverride.render(session, project);
-    if (changed) current.ledger = project ? { projectId: project.projectId, orders: [] } : null;
+    if (changed) {
+      current.inboxModal.closeSource(current.ledger);
+      current.ledger = project ? createLedger(current, project) : null;
+    }
+    if (project) current.ledger.title = project.name;
     for (const [key, control] of Object.entries(controls)) {
       if (!control) continue;
       control.classList.toggle('hidden', !project);
@@ -325,10 +331,11 @@
   function refreshLedger(current = view) {
     const ledger = current?.ledger;
     if (!ledger || ledger.pending) return ledger?.pending;
+    const revision = ledger.revision;
     ledger.pending = (async () => {
       try {
         const { orders } = await current.readLedger(ledger.projectId);
-        ledger.orders = orders;
+        if (revision === ledger.revision) ledger.orders = orders;
         ledger.error = '';
       } catch (error) {
         ledger.error = error.message;
@@ -336,48 +343,45 @@
         ledger.pending = null;
         if (current === view && current.ledger === ledger) {
           updateBadge(current);
-          ledger.render?.();
+          current.inboxModal.render(ledger);
         }
       }
     })();
     return ledger.pending;
   }
 
-  function openLedger(current, project) {
-    const ledger = current.ledger;
-    const panel = show(current, `${label('inbox')} · ${project.name}`, 'inbox');
-    const line = status();
-    const tabs = node('div', '', 'sm-ledger-filters');
-    tabs.id = 'project-inbox-tabs';
-    tabs.setAttribute('role', 'tablist');
-    tabs.setAttribute('aria-label', label('inbox'));
-    const list = node('div', '', 'sm-ledger-list');
-    list.id = 'project-inbox-list';
-    list.setAttribute('role', 'list');
-    const refresh = async () => {
-      if (ledger.pending) await ledger.pending;
-      if (current.ledger === ledger) await refreshLedger(current);
-    };
-    panel.append(button('refresh', () => { line.textContent = label('loading'); void refresh(); }), line, tabs, list);
-    const inbox = new window.DecisionInbox({
-      ...current.inboxOptions(project, () => current.dialog.close(), refresh),
-      tabs, list, api: current.api, allowBulk: false, tabIdPrefix: 'project-inbox', getMemberId: () => current.memberId, refresh,
-      onUpdate: (updated) => {
-        ledger.orders = ledger.orders.map((order) => order.roomId === updated.roomId
-          && order.workOrderId === updated.workOrderId ? { ...order, ...updated } : order);
-        if (current.ledger === ledger) {
-          updateBadge(current);
-          ledger.render();
-        }
+  function createLedger(current, project) {
+    const ledger = {
+      projectId: project.projectId, orders: [], revision: 0,
+      getOrders: () => ledger.orders,
+      getError: () => ledger.error,
+      refresh: async () => {
+        if (ledger.pending) await ledger.pending;
+        if (current !== view || current.ledger !== ledger) return;
+        await refreshLedger(current);
+        if (ledger.error) throw new Error(ledger.error);
       },
-    });
-    ledger.render = () => {
-      if (!panel.isConnected || !current.dialog.open) return;
-      line.textContent = ledger.pending && !ledger.orders.length ? label('loading') : ledger.error || '';
-      inbox.render(ledger.orders);
+      options: (close, isActive) => current.inboxOptions(close, ledger.refresh, isActive, current.active),
     };
-    void refreshLedger(current);
-    ledger.render();
+    return ledger;
+  }
+
+  function applyLedgerUpdates(orders) {
+    const current = view, ledger = current?.ledger;
+    if (!ledger) return;
+    const updates = new Map(orders.map((order) => [`${order.roomId}/${order.workOrderId}`, order]));
+    let changed = false;
+    ledger.orders = ledger.orders.map((order) => {
+      const update = updates.get(`${order.roomId}/${order.workOrderId}`);
+      if (!update || (update.projectId && update.projectId !== ledger.projectId)) return order;
+      changed = true;
+      return { ...order, ...update };
+    });
+    if (changed) {
+      ledger.revision++;
+      updateBadge(current);
+      current.inboxModal.render(ledger);
+    }
   }
 
   function slugify(value) {
@@ -691,11 +695,17 @@
     void window.HubMemory.mount(panel, { api: current.api, project, prefix: 'project-memory-panel' }).load();
   }
 
-  for (const [key, open] of [['inbox', openLedger], ['memory', openMemory], ['settings', openEditor]]) {
+  controls.inbox?.addEventListener('click', () => {
+    if (!view?.ledger) return;
+    if (view.dialog.open) view.dialog.close();
+    void view.inboxModal.open(view.ledger, { opener: controls.inbox });
+  });
+  for (const [key, open] of [['memory', openMemory], ['settings', openEditor]]) {
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
   window.HubProjects = {
-    section, reset, refreshLedger, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
+    section, reset, refreshLedger, applyLedgerUpdates, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
+    inboxSourceFor: (id) => view?.ledger?.orders.some((order) => order.workOrderId === id) ? view.ledger : null,
     takeLocalEditOverride: localEditOverride.take,
     remember(project) { if (view && project) rememberProject(view, project); },
   };

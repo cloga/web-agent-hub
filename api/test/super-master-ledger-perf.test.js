@@ -625,6 +625,46 @@ test('projectWorkOrderInbox O(N) successor indexing handles 700 orders with fail
     `expected O(N) projection <1000ms ${windows ? 'CPU' : 'wall time'} for 700 orders, got ${elapsedMs.toFixed(1)}ms`);
 });
 
+test('project bulk archives only confirmed eligible orders in the owned project', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  const memberId = 'owner_bulk_157', repo = 'cloga/web-agent-hub', at = '2025-01-01T00:00:00.000Z';
+  async function phase(projectId, workOrderIds) {
+    const session = await store.createSession({
+      memberId, projectId, projectRepo: repo, sessionRole: 'project_coordinator', kind: 'direct', title: projectId,
+    });
+    await store.saveProject(memberId, {
+      projectId, slug: projectId.replace('_', '-'), ownerMemberId: memberId, coordinatorSessionId: session.sessionId, primaryRepo: repo,
+    });
+    for (const workOrderId of workOrderIds) {
+      await store.createWorkOrder(session.sessionId, {
+        projectId, workOrderId, status: 'failed', title: workOrderId, createdBy: { memberId },
+        configSnapshot: { projectRepo: repo }, createdAt: at, updatedAt: at, completedAt: at,
+      });
+    }
+    return session.sessionId;
+  }
+  const own = await phase('proj_bulk', ['selected', 'unselected']);
+  const other = await phase('proj_other', ['foreign']);
+  const send = (workOrderIds, idempotencyKey, projectId = 'proj_bulk', caller = memberId) => handleSuperMasterWorkOrdersBulkResolve(makeReq({
+    method: 'POST', headers: { cookie: cookieFor(caller) },
+    body: { scope: 'stale', projectId, workOrderIds, idempotencyKey },
+  }));
+  assert.equal((await send(['selected', 'foreign'], 'mixed_project')).status, 404);
+  assert.equal((await send(['selected'], 'member_project', 'proj_bulk', 'member_a_157')).status, 403);
+  assert.equal((await send(['selected'], 'other_owner', 'proj_bulk', 'owner_157')).status, 404);
+  assert.ok(!(await store.getWorkOrder(own, 'selected')).humanResolvedAt);
+  const result = await send(['selected'], 'archive_project');
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody.workOrders.map((order) => order.workOrderId), ['selected']);
+  assert.equal(result.jsonBody.remainingCount, 1);
+  assert.equal((await send(['selected'], 'archive_project')).jsonBody.alreadyResolvedCount, 1);
+  assert.equal((await send(['foreign'], 'archive_project', 'proj_other')).status, 409);
+  assert.ok(!(await store.getWorkOrder(own, 'unselected')).humanResolvedAt);
+  assert.ok(!(await store.getWorkOrder(other, 'foreign')).humanResolvedAt);
+});
+
 test('bulk-resolve scope=stale returns accurate candidate/limit/excluded feedback for zero, small, >100, and needs_decision sets', async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);

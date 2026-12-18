@@ -70,7 +70,7 @@
 
   let windowHours = 24;
   let active;
-  const visible = () => !modal.classList.contains('hidden') && !app.classList.contains('hidden');
+  const visible = () => modal.dataset.inboxScope !== 'project' && !modal.classList.contains('hidden') && !app.classList.contains('hidden');
 
   function badge(comparison) {
     const labels = { improved: '改善', regressed: '回退', flat: '持平', insufficient_data: '不可比' };
@@ -179,7 +179,8 @@
     else reset();
   };
   const observer = new MutationObserver(observeVisibility);
-  for (const node of [modal, app]) observer.observe(node, { attributes: true, attributeFilter: ['class'] });
+  observer.observe(modal, { attributes: true, attributeFilter: ['class', 'data-inbox-scope'] });
+  observer.observe(app, { attributes: true, attributeFilter: ['class'] });
   document.getElementById('sm-ledger-refresh-btn')?.addEventListener('click', load);
   window.addEventListener('pagehide', reset);
   window.addEventListener('pageshow', (event) => {

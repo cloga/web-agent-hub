@@ -215,6 +215,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (mcpSettingsJs) await evaluate(mcpSettingsJs);
       if (azureJs) await evaluate(azureJs);
       if (inboxJs) await evaluate(inboxJs);
+      await evaluate(fs.readFileSync(new URL('../web/ledger-issue.js', import.meta.url), 'utf8'));
+      await evaluate(fs.readFileSync(new URL('../web/decision-inbox-modal.js', import.meta.url), 'utf8'));
       await evaluate(composerMenusJs);
       await evaluate(timelineJs);
       await evaluate(directHistoryJs);
@@ -227,7 +229,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       renderHostUpdateBanner,
       renderQueueBanner, renderStreamingControls, showTurnRailPreview,
       serverQueue, queueRequest, beginQueueEdit, finishQueueEdit, enqueueComposerDraft,
-      smPanelState, renderSuperMasterLedgerList, renderSuperMasterTopbarBadges,
+      smPanelState, decisionInboxModal, globalInboxSource, openSuperMasterLedgerModal, renderSuperMasterTopbarBadges,
       rolloverSuperMasterSession, resetSuperMasterSession, openSuperMasterResetConfirm, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
       setSuperMasterTestHooks(hooks) {
         const original = { api, selectSession, showTurnRailPreview };

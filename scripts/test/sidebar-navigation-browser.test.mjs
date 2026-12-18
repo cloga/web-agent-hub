@@ -375,8 +375,14 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
           git: { repo: 'dev.azure.com/acme/my%20project/hub', remoteHost: 'ssh.dev.azure.com', pushHealth: 'warning' } }] },
       { hostId: 'stale-guest', online: false, managed: false },
     ];
-    const order = { title: '<img src=x> approval', workOrderId: 'o', roomId: 'chief',
-      bucket: 'needs_decision', status: 'blocked', decisionAbandonEligible: true };
+    const order = { title: '<img src=x> approval', workOrderId: 'o', roomId: 's_coord', projectId: project.projectId,
+      projectRepo: 'acme/platform', bucket: 'needs_decision', status: 'blocked', decisionAbandonEligible: true };
+    const digest = Array.from({ length: 16 }, (_, index) => ({
+      ...order, title: `Historical item ${index}`, workOrderId: `history-${index}`, bucket: 'completed_digest',
+      status: 'failed', decisionAbandonEligible: false, staleEligible: index === 0,
+    }));
+    let bulkWrites = 0, scopedLookups = 0, issueLinks = 0;
+    let holdLedger, finishLedger;
     const capture = async (state) => {
       if (!process.env.PROJECT_SCREENSHOT_DIR) return;
       await mkdir(process.env.PROJECT_SCREENSHOT_DIR, { recursive: true });
@@ -433,12 +439,33 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       if (pathname === '/api/super-master/work-orders') {
         const scoped = searchParams.get('projectId') === project.projectId;
         if (scoped) scopedReads++;
-        const workOrders = scoped ? [order] : [order, { ...order, workOrderId: 'unrelated', title: 'Unrelated approval' }];
+        if (scoped && holdLedger) await holdLedger;
+        const workOrders = scoped ? [order, ...digest] : [{ ...order, roomId: 'chief', projectId: '',
+          bucket: 'needs_decision', workOrderId: 'unrelated', title: 'Unrelated approval' }, ...digest];
         return json({ workOrders, offset: 0, total: workOrders.length, hasMore: false });
+      }
+      if (pathname === '/api/super-master/work-orders/s_coord/o/github-issue') {
+        issueLinks++;
+        return json({ repo: 'acme/platform', link: null, workOrder: order });
+      }
+      if (pathname === '/api/super-master/work-orders/github-issue') {
+        assert.equal(searchParams.get('projectId'), project.projectId);
+        assert.equal(searchParams.get('issue'), 'acme/platform#7');
+        scopedLookups++;
+        return json({ issue: { key: 'acme/platform#7', url: 'https://github.com/acme/platform/issues/7', state: 'open' },
+          workOrders: [{ ...order, prNumbers: [] }], pullRequests: [] });
+      }
+      if (pathname === '/api/super-master/work-orders/bulk-resolve') {
+        const { projectId, scope, workOrderIds } = route.request().postDataJSON();
+        assert.deepEqual({ projectId, scope, workOrderIds },
+          { projectId: project.projectId, scope: 'stale', workOrderIds: ['history-0'] });
+        bulkWrites++;
+        Object.assign(digest[0], { staleEligible: false, humanResolvedAt: new Date().toISOString() });
+        return json({ workOrders: [digest[0]], resolvedCount: 1, remainingCount: 0 });
       }
       if (pathname === '/api/super-master/work-orders/o/decision') {
         const { roomId, action } = route.request().postDataJSON();
-        assert.deepEqual({ roomId, action }, { roomId: 'chief', action: 'resolve' });
+        assert.deepEqual({ roomId, action }, { roomId: 's_coord', action: 'resolve' });
         decisions++;
         Object.assign(order, { bucket: 'completed_digest', humanResolvedAt: new Date().toISOString() });
         return json({ workOrder: order });
@@ -597,19 +624,97 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(await section.locator('[aria-current=true]').count(), 1);
     await page.locator('#project-inbox-badge').getByText('1', { exact: true }).waitFor();
     await capture('chat');
-    await page.getByRole('button', { name: '项目决策收件箱' }).click();
-    await dialog.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();
-    await dialog.getByRole('tab', { name: /自动推进中/ }).waitFor();
-    await dialog.getByRole('tab', { name: /静默验收摘要/ }).waitFor();
-    assert.equal(await dialog.getByText('Unrelated approval').count(), 0);
-    assert.equal(await dialog.locator('img').count(), 0);
-    assert.equal(await dialog.locator('[data-bulk-resolve], .inbox-select').count(), 0);
-    assert.ok(scopedReads > 0 && await inBounds());
+    const inbox = page.locator('#sm-ledger-modal');
+    await page.locator('#project-inbox-btn').click();
+    assert.equal(await dialog.count(), 0);
+    await inbox.getByRole('heading', { name: /Platform/ }).waitFor();
+    await inbox.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();
+    await inbox.getByRole('tab', { name: /自动推进中/ }).waitFor();
+    await inbox.getByRole('tab', { name: /静默验收摘要/ }).waitFor();
+    assert.equal(await inbox.getByText('Unrelated approval').count(), 0);
+    assert.equal(await inbox.locator('img').count(), 0);
+    assert.equal(await inbox.locator('#sm-pr-metrics-strip').isVisible(), false);
+    assert.ok(scopedReads > 0);
+    const refresh = inbox.locator('.mcp-modal-header-actions').getByRole('button', { name: '刷新', exact: true });
+    const close = inbox.locator('.mcp-modal-header-actions').getByRole('button', { name: '关闭', exact: true });
+    await close.waitFor();
+    assert.equal(await close.textContent(), '×');
+    assert.ok(await refresh.evaluate((button) => {
+      const title = document.getElementById('sm-ledger-scope-title');
+      const original = title.textContent;
+      title.textContent = 'LongProjectName'.repeat(12);
+      const box = button.getBoundingClientRect();
+      const header = button.closest('.modal-header').getBoundingClientRect();
+      const close = button.nextElementSibling.getBoundingClientRect();
+      const fits = box.height >= 36 && box.top >= header.top && box.bottom <= header.bottom
+        && box.right <= close.left && close.right <= header.right;
+      title.textContent = original;
+      return fits;
+    }), 'refresh is not clipped by the header or the close button');
+    await inbox.getByRole('button', { name: /Issue/ }).click();
+    await inbox.getByRole('button', { name: '返回任务看板' }).click();
+    await inbox.locator('#sm-ledger-issue-query').fill('acme/platform#7');
+    await inbox.getByRole('button', { name: '反查', exact: true }).click();
+    await inbox.getByRole('link', { name: 'acme/platform#7' }).waitFor();
+    await inbox.getByRole('button', { name: '返回任务看板' }).click();
+    assert.equal(issueLinks, 1);
+    assert.equal(scopedLookups, 1);
+    await inbox.getByRole('tab', { name: /静默验收摘要/ }).click();
+    assert.ok(await inbox.evaluate((modal) => {
+      const card = modal.firstElementChild, list = modal.querySelector('.sm-ledger-list');
+      const header = card.firstElementChild, tabs = modal.querySelector('.sm-ledger-filters');
+      const [beforeHeader, beforeTabs] = [header, tabs].map((node) => node.getBoundingClientRect().top);
+      list.scrollTop = list.scrollHeight;
+      const bounds = card.getBoundingClientRect();
+      return list.scrollTop > 0 && beforeHeader === header.getBoundingClientRect().top && beforeTabs === tabs.getBoundingClientRect().top
+        && bounds.left >= 0 && bounds.right <= innerWidth && card.scrollWidth <= card.clientWidth + 1
+        && list.scrollWidth <= list.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth
+        && (innerWidth > 768 || (bounds.top === 0 && Math.abs(bounds.height - innerHeight) <= 1));
+    }), 'one fullscreen mobile shell scrolls only its ledger cards');
+    await inbox.locator('#sm-ledger-list').evaluate((list) => { list.scrollTop = 0; });
+    page.once('dialog', (confirmation) => confirmation.accept());
+    await inbox.locator('[data-bulk-resolve=stale]').click();
+    await inbox.getByText(/已关闭 1 条历史项/).waitFor();
+    assert.equal(bulkWrites, 1);
+    await inbox.getByRole('tab', { name: /待你拍板/ }).click();
     await capture('inbox');
-    await dialog.locator('[data-decision-action=resolve]').click();
-    await dialog.getByRole('tab', { name: /待你拍板.*0/ }).waitFor();
+    await inbox.locator('[data-decision-action=resolve]').click();
+    await inbox.getByRole('tab', { name: /待你拍板.*0/ }).waitFor();
+    await page.locator('#project-inbox-badge').waitFor({ state: 'hidden' });
     assert.equal(decisions, 1);
-    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await inbox.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#project-inbox-btn').evaluate((node) => node === document.activeElement), true);
+    await page.locator('#project-inbox-btn').click();
+    assert.equal(await inbox.locator('#sm-ledger-issue-query').inputValue(), '');
+    await page.waitForFunction(() => !document.getElementById('sm-ledger-refresh-btn').disabled);
+    holdLedger = new Promise((resolve) => { finishLedger = resolve; });
+    t.after(finishLedger);
+    const scopedRequest = (url) => new URL(url).pathname === '/api/super-master/work-orders'
+      && new URL(url).searchParams.get('projectId') === project.projectId;
+    const pending = page.waitForRequest((request) => scopedRequest(request.url()));
+    await refresh.click();
+    await pending;
+    assert.equal(await refresh.isDisabled(), true);
+    await page.locator('.sidebar .sm-entry-btn').evaluate((node) => node.click());
+    await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    await inbox.waitFor({ state: 'hidden' });
+    await page.locator('#sm-ledger-btn').click();
+    await inbox.getByRole('heading', { name: /任务看板/ }).waitFor();
+    await inbox.getByText('Unrelated approval', { exact: true }).waitFor();
+    assert.equal(await inbox.locator('#sm-pr-metrics-strip').isVisible(), true);
+    const response = page.waitForResponse((response) => scopedRequest(response.url()));
+    holdLedger = null;
+    finishLedger();
+    await response;
+    assert.equal(await inbox.getByText('<img src=x> approval', { exact: true }).count(), 0);
+    if (touch) await close.click();
+    else await inbox.click({ position: { x: 1, y: 1 } });
+    await inbox.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#sm-ledger-btn').evaluate((node) => node === document.activeElement), true);
+    if (touch) await page.locator('#menu-btn').click();
+    await platform.click();
+    await page.waitForURL((url) => url.searchParams.get('session') === 's_coord');
     await page.getByRole('button', { name: '项目记忆' }).click();
     await dialog.getByText('继承的全局记忆（只读）', { exact: true }).click();
     await dialog.getByText('Global preference', { exact: true }).waitFor();
