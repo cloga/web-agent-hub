@@ -76,7 +76,9 @@ const handleProjectDirectory = ownerRoute(async (request, store, member, boundPr
   const query = request.query || new URL(request.url).searchParams;
   const sessionId = query.get('projectCoordinatorSessionId');
   const session = sessionId && sessionId.length <= 64 && await store.getSession(sessionId);
-  const actor = await authenticateProjectCoordinator(request, store, session, query.get('sourceMessageId'), hostAuth);
+  const actor = await authenticateProjectCoordinator(request, store, session, query.get('sourceMessageId'), hostAuth, {
+    allowBackgroundWake: true,
+  });
   if (actor.ok && actor.project.projectId !== validateProjectId(request.params?.projectId)) {
     return { ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project Lead cannot read another Project.' };
   }

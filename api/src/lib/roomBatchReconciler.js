@@ -1095,13 +1095,13 @@ function createRoomBatchReconciler({
         } else if (next.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
           // Only retry handbacks recorded by this flow; legacy rows are scan-only.
           if (isLeadTriageHandbackRetryDue(next, nowMs)
-            && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master')) await wakeTriage(store, next, { nowMs });
+            && (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master' || next.projectId)) await wakeTriage(store, next, { nowMs });
           else await runFollowupReconcile(next);
         } else if (hasAutonomyExhaustionSignal(next)) {
           await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
         } else {
           let handledTimeout = false;
-          if (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master') {
+          if (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master' || next.projectId) {
             if (isWorkOrderTimeout(next) && !next.supersededBy
               && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
@@ -1241,13 +1241,6 @@ function createRoomBatchReconciler({
         checkDeadline();
       };
       const runLegacy = async (legacy) => {
-        if (typeof reconcileFollowup === 'function') {
-          for (const order of legacy.filter((item) => item.projectId)) {
-            checkDeadline();
-            await reconcileFollowup(store, order, nowMs);
-          }
-          legacy = legacy.filter((item) => !item.projectId);
-        }
         if (legacy.length >= 2) {
           await flushFollowupBatches(store, legacy, nowMs, { deferredRooms, immediateBacklog: true });
           checkDeadline();
@@ -1273,8 +1266,8 @@ function createRoomBatchReconciler({
         if (Date.now() >= flushDeadline) break;
         const prior = followupBackoffs.get(key);
         if (prior?.retryAtMs > nowMs) continue;
-        const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal && !order.projectId);
-        const legacy = orders.filter((order) => order.followupHook && (!order.followupHook.wakeOnTerminal || order.projectId));
+        const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal);
+        const legacy = orders.filter((order) => order.followupHook && !order.followupHook.wakeOnTerminal);
         try {
           await withRoomSweepDeadline(Math.min(flushDeadline, Date.now() + ROOM_SWEEP_FOLLOWUP_GROUP_MS), async (signal) => {
             signal.throwIfAborted();

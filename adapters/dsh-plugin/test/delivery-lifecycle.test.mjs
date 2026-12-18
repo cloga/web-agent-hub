@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createDeliveryLifecycleTracker } from '../../shared/deliveryLifecycle.mjs';
-import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import {
+  SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
+  isPermissionAllowedUnderLocalEditPolicy,
+  isToolAllowedUnderLocalEditPolicy,
+} from '../../shared/policy.mjs';
 
 const SHA_A = 'a'.repeat(40);
 
@@ -73,6 +77,55 @@ test('Project Lead exposes only ledger-bound orchestration on both adapters', as
       assert.equal(result.httpStatus, 403, name);
       assert.equal(result.code, 'PROJECT_COORDINATOR_SCOPE_DENIED', name);
     }
+  }
+});
+
+test('orchestrate_only allows get_project_directory and Project Lead background wakes expose only Project Lead tools', async () => {
+  assert.equal(SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has('get_project_directory'), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('get_project_directory', 'orchestrate_only'), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('get_project_directory', 'orchestrate_only', { serverName: 'third-party' }), false);
+  assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: 'get_project_directory' }, 'orchestrate_only'), true);
+  assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: 'get_project_directory', serverName: 'third-party' }, 'orchestrate_only'), false);
+
+  const seenHubTools = [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-proj-bg-'));
+  try {
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'fixture', adapterType: 'copilot-cli',
+      workspacesBaseRoot: tmpDir,
+      runner: {
+        runTurn: async ({ hubTools, executionMode, localEditPolicy }) => {
+          seenHubTools.push({ names: hubTools.map((tool) => tool.name).sort(), executionMode, localEditPolicy });
+          return { text: 'done' };
+        },
+      },
+    });
+    bridge._persistMessageWithRetry = async () => ({ ok: true });
+    bridge.publishToSession = () => {};
+    const bgEnvelope = {
+      type: 'turn.start', hostId: 'host', sessionId: 's_proj_1', turnId: 't_followup_bg_1',
+      payload: {
+        prompt: 'Follow-up wake', sessionRole: 'project_coordinator', turnProfile: 'project_coordinator_background',
+        projectId: 'proj_one', sourceMessageId: 'm_followup_1', executionMode: 'readonly',
+        localEditPolicy: 'orchestrate_only', autoApprove: false, queueManaged: true,
+        workspacePath: tmpDir, member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    };
+    await bridge.handleEnvelope(bgEnvelope, { fromHub: true });
+    assert.equal(seenHubTools.length, 1);
+    assert.equal(seenHubTools[0].executionMode, 'readonly');
+    assert.equal(seenHubTools[0].localEditPolicy, 'orchestrate_only');
+    assert.ok(seenHubTools[0].names.includes('get_project_directory'));
+    assert.ok(seenHubTools[0].names.includes('manage_task_followup'));
+    assert.ok(!seenHubTools[0].names.includes('get_global_directory'));
+    assert.ok(!seenHubTools[0].names.includes('create_project'));
+
+    // Spoofed non-Hub frame must NEVER receive Project Lead tools!
+    await bridge.handleEnvelope({ ...bgEnvelope, turnId: 't_followup_spoof' }, { fromHub: false });
+    assert.equal(seenHubTools.length, 2);
+    assert.deepEqual(seenHubTools[1].names, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

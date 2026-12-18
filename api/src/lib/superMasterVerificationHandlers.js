@@ -91,10 +91,22 @@ const {
   isOrderTerminal,
   markFollowupWakePending,
   matchesFollowupWake,
-  notifyProjectFollowup,
   wakeWorkOrderFollowup,
   reconcileWorkOrderFollowup,
 } = require('./workOrderFollowup');
+const {
+  activeCoordinatorProject,
+  buildProjectContextBlock,
+  buildProjectOrchestrationPrompt,
+  isProjectCoordinator,
+  isReadableProjectPhase,
+  matchingProjectWorkspaces,
+  normalizeRepo: normalizeProjectRepo,
+  projectOwnsOrder,
+  projectRepos,
+  resolveProjectOrderCoordinator,
+} = require('./projects');
+const { compactProjectLead, projectHandoverContext } = require('./projectCoordinator');
 const {
   isUrgentFollowupTrigger,
   flushCoalescedFollowupBatches,
@@ -188,6 +200,34 @@ function createSuperMasterVerificationHandlers({
     buildRunnerContext: async (session, { prepareCheckpoint = false, followupOrders } = {}) => {
       const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
       if (!member) return null;
+      if (isProjectCoordinator(session)) {
+        const project = await activeCoordinatorProject(store, session);
+        if (!project || member.role !== ROLES.OWNER || member.memberId !== project.ownerMemberId) return null;
+        const [policy, { hostMap }] = await Promise.all([
+          loadSuperMasterPolicy(store, member, { orchestrateOnly: true }),
+          loadNodeAndHostMaps(store),
+        ]);
+        let runnerSession = session;
+        if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) {
+          try {
+            const compacted = await compactProjectLead(store, runnerSession, hostMap.get(runnerSession.hostId));
+            runnerSession = compacted.session;
+          } catch (error) {
+            if (error?.code === 'PROJECT_COORDINATOR_BUSY') return null;
+            throw error;
+          }
+        }
+        if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) return null;
+        return {
+          runnerSession,
+          project,
+          member: toPublicMember(member),
+          policy,
+          superMasterSystemPrompt: buildProjectOrchestrationPrompt(policy),
+          hubMemoryContext: true,
+          handoverContext: [buildProjectContextBlock(project), projectHandoverContext(runnerSession)].filter(Boolean).join('\n\n'),
+        };
+      }
       const [policy, memory, { nodeMap, hostMap }, history] = await Promise.all([
         loadSuperMasterPolicy(store, member), loadSuperMasterMemoryBlock(store, member.memberId),
         loadNodeAndHostMaps(store), store.listMessagePage(session.sessionId, { limit: 80 }),
@@ -208,34 +248,6 @@ function createSuperMasterVerificationHandlers({
   });
 
   async function closeAndHandBackTriage(store, order, reason, handbackBoundary = null, nowMs = Date.now()) {
-    if (order.projectId) {
-      if (!await resolveLeadTriageParent(store, order)) return order;
-      const boundary = { boundary: 'project_scope_handback', reason, at: new Date(nowMs).toISOString(), ...handbackBoundary };
-      const closed = await closeIncompleteLeadTriage(store, order, reason, null, boundary);
-      const attempt = handbackAttempt(order);
-      const receiptDue = (latest) => isIncompleteForHandback(latest) && !latest.humanApprovedAt
-        && handbackAttempt(latest) === attempt && (latest.triageParentHandbackAttempt || 0) < attempt;
-      if (!receiptDue(closed)) return closed || order;
-      const parent = await resolveLeadTriageParent(store, closed);
-      if (!parent) return closed;
-      const key = crypto.createHash('sha256').update(`${order.roomId}:${order.workOrderId}:${attempt}`).digest('hex').slice(0, 32);
-      const message = await store.appendMessage(parent.sessionId, {
-        messageId: `m_project_triage_${key}`, role: 'system', senderType: 'system', senderName: 'Project Lead Triage',
-        content: `Automatic recovery could not finish for ${order.workOrderId}. Review the work order in this Project ledger.`,
-      }, { insertOnly: true });
-      const receipt = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => receiptDue(latest)
-        ? { patch: { triageParentHandbackAttempt: attempt, triageParentHandbackAt: message.createdAt }, result: true }
-        : { abort: true });
-      if (!receipt.result) return receipt.workOrder || closed;
-      const sent = await sendToGroup({
-        group: sessionGroup(parent.sessionId),
-        message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId: parent.sessionId }),
-      });
-      if (!sent?.sent && sent?.reason !== 'pubsub_not_configured') {
-        console.warn('[work-order] Project triage handback saved; realtime delivery unconfirmed.', order.workOrderId);
-      }
-      return notifyProjectFollowup(store, receipt.workOrder, sendToGroup, nowMs);
-    }
     const closed = await closeIncompleteLeadTriage(store, order, reason, null, handbackBoundary);
     return handbackIncompleteLeadTriage({ store, order: closed, reason, nowMs, ...handbackOptions(store) });
   }
@@ -243,7 +255,6 @@ function createSuperMasterVerificationHandlers({
   const wakeTriage = async (store, order, opts = {}) => {
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     if (order.verificationStatus === LEAD_TRIAGE_INCOMPLETE) {
-      if (order.projectId) return closeAndHandBackTriage(store, order, order.triageReason, null, nowMs);
       return handbackIncompleteLeadTriage({ store, order, nowMs, ...handbackOptions(store) });
     }
     if (order.triageRecoverySessionId) return resumeLeadReassignment(store, order);
@@ -330,6 +341,9 @@ function createSuperMasterVerificationHandlers({
           const ownerSession = await s.getSession(current.roomId);
           const projectRepo = current.configSnapshot?.projectRepo || current.projectRepo || null;
           if (!member || !ownerSession || !projectRepo?.repo) return [];
+          const project = current.projectId ? await activeCoordinatorProject(s, parent) : null;
+          if (current.projectId && (!project || project.projectId !== current.projectId
+            || !projectRepos(project).includes(normalizeProjectRepo(projectRepo)))) return [];
           const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
             loadNodeAndHostMaps(s),
             requiresRepoWrite(hostRecoveryExecutionMode(current)) ? loadGithubReadinessBindings(s, member) : null,
@@ -346,6 +360,7 @@ function createSuperMasterVerificationHandlers({
           return infos.flatMap((info) => {
             const merged = mergedHosts.get(info.hostId);
             if (!merged) return [];
+            if (current.projectId && !matchingProjectWorkspaces(merged, projectRepo).length) return [];
             const workspace = resolveWorkOrderNodeWorkspace({
               hostId: info.hostId, hostInfo: info, hostRecord: merged, agentNode: nodeMap.get(info.hostId), member, projectRepo,
             });
@@ -356,7 +371,7 @@ function createSuperMasterVerificationHandlers({
         },
         reassignOrder: async ({ store: s, order: current, parent, targetHost, source, dispatchKey, prompt, automationMeta, recoveryLease }) => {
           const member = loadMembers().find((candidate) => candidate.memberId === parent.memberId);
-          const ownerSession = await s.getSession(current.roomId);
+          const ownerSession = current.projectId ? parent : await s.getSession(current.roomId);
           if (!member || !ownerSession) return { ok: false, status: 403, code: 'FORBIDDEN' };
           const activeFollowup = current.followupHook && !TERMINAL_FOLLOWUP_STATUSES.has(current.followupHook.status)
             ? {
@@ -383,7 +398,7 @@ function createSuperMasterVerificationHandlers({
               riskActions: current.configSnapshot?.detectedHighRiskActions || [],
               continuationOf: source,
               dispatchKey,
-              superMasterSessionId: current.dispatchedBySuperMasterSessionId,
+              superMasterSessionId: current.projectId ? parent.sessionId : current.dispatchedBySuperMasterSessionId,
               automationMeta,
               ...(activeFollowup ? { followup: activeFollowup, wakeOnTerminal: activeFollowup.wakeOnTerminal } : {}),
             },
@@ -400,12 +415,8 @@ function createSuperMasterVerificationHandlers({
         }, nowMs);
       }
       if (recovery.fallback === 'close_only') {
-        if (order.projectId) return closeAndHandBackTriage(store, order, recovery.reason, null, nowMs);
         return closeIncompleteLeadTriage(store, order, recovery.reason);
       }
-    }
-    if (order.projectId) {
-      return closeAndHandBackTriage(store, order, order.triageReason || 'Review the Project work order.', null, nowMs);
     }
     return wakeLeadTriage({
       store, order, dispatch: dispatchTurnStartReliably,
@@ -414,34 +425,43 @@ function createSuperMasterVerificationHandlers({
       buildRunnerContext: async (session) => {
         const member = loadMembers().find((candidate) => candidate.memberId === session.memberId);
         if (!member) return null;
+        const orderRepo = order.configSnapshot?.projectRepo || order.projectRepo;
+        if (order.projectId) {
+          const project = await activeCoordinatorProject(store, session);
+          if (!project || project.projectId !== order.projectId
+            || !projectRepos(project).includes(normalizeProjectRepo(orderRepo))) return null;
+        }
         const [policy, { candidates: hosts }] = await Promise.all([
-          loadSuperMasterPolicy(store, member),
-          listRepositoryEvidence(store, member, order.configSnapshot?.projectRepo || order.projectRepo),
+          loadSuperMasterPolicy(store, member, order.projectId ? { orchestrateOnly: true } : undefined),
+          listRepositoryEvidence(store, member, orderRepo),
         ]);
+        const scopedHosts = order.projectId
+          ? hosts.filter((host) => matchingProjectWorkspaces(host, orderRepo).length > 0)
+          : hosts;
         const { reasoningEffort, reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isTriage: true });
         return {
           member: toPublicMember(member),
-          superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+          superMasterSystemPrompt: order.projectId
+            ? buildProjectOrchestrationPrompt(policy)
+            : buildSuperMasterSystemPrompt(policy),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
-          recoveryCandidates: hosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })),
+          recoveryCandidates: scopedHosts.slice(0, 12).map(({ hostId, online, adapterType }) => ({ hostId, online, adapterType })),
         };
       },
     });
   };
 
-  const wakeFollowup = async (store, order, nowMs = Date.now()) => order.projectId
-    ? notifyProjectFollowup(store, order, sendToGroup, nowMs) : wakeWorkOrderFollowup({
+  const wakeFollowup = async (store, order, nowMs = Date.now()) => wakeWorkOrderFollowup({
     store, order, nowMs, ...handbackOptions(store),
   });
 
-  const reconcileFollowup = async (store, order, nowMs = Date.now()) => order.projectId
-    ? notifyProjectFollowup(store, order, sendToGroup, nowMs) : reconcileWorkOrderFollowup({
+  const reconcileFollowup = async (store, order, nowMs = Date.now()) => reconcileWorkOrderFollowup({
     store, order, nowMs, ...handbackOptions(store),
   });
 
   const flushFollowupBatches = async (store, orders, nowMs = Date.now(), options = {}) => flushCoalescedFollowupBatches({
-    store, orders: orders.filter((order) => !order.projectId), nowMs,
+    store, orders, nowMs,
     ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
     ...handbackOptions(store, options),
   });
@@ -454,7 +474,6 @@ function createSuperMasterVerificationHandlers({
   }
 
   async function wakeTerminalFollowup(store, order, nowMs = Date.now()) {
-    if (order.projectId) return order.followupHook ? wakeFollowup(store, order, nowMs) : order;
     if (order.followupHook?.status !== FOLLOWUP_STATUSES.REGISTERED
       || order.followupHook.precondition?.kind !== 'terminal'
       || order.followupHook.wakeEventKey
@@ -464,7 +483,7 @@ function createSuperMasterVerificationHandlers({
   }
 
   const detectMissedFollowups = async (store, orders, nowMs = Date.now(), options = {}) => detectAndRedeliverMissedFollowups({
-    store, orders: orders.filter((order) => !order.projectId), nowMs,
+    store, orders, nowMs,
     ...(options?.immediateBacklog ? { immediateBacklog: true } : {}),
     ...handbackOptions(store, options),
   });
@@ -482,20 +501,26 @@ function createSuperMasterVerificationHandlers({
 
   async function recoverLeadTriage(store, order, child) {
     const ownerSession = await store.getSession(order.roomId);
-    const parent = order.projectId ? await resolveLeadTriageParent(store, order)
+    const projectResolved = order.projectId ? await resolveProjectOrderCoordinator(store, order) : null;
+    const parent = order.projectId ? projectResolved?.coordinator || null
       : await store.getSession(child.parentSuperMasterSessionId);
     const member = loadMembers().find((candidate) => candidate.memberId === child.memberId);
     const projectRepo = order.configSnapshot?.projectRepo;
     const validParent = order.projectId
-      ? parent && parent.sessionId === ownerSession?.sessionId && child.parentSuperMasterSessionId === parent.sessionId
+      ? Boolean(projectResolved && isReadableProjectPhase(projectResolved.project, ownerSession)
+        && child.parentSuperMasterSessionId === parent.sessionId
         && child.sessionRole === LEAD_TRIAGE_ROLE && child.targetWorkOrderRoomId === order.roomId
-        && child.targetWorkOrderId === order.workOrderId && child.sessionId === order.triageWakeSessionId
+        && child.targetWorkOrderId === order.workOrderId && child.sessionId === order.triageWakeSessionId)
       : parent?.isSuperMaster;
     if (!ownerSession || !validParent || parent.memberId !== child.memberId
       || !member || child.archivedAt) return { handled: false, boundary: 'invalid_triage_owner' };
     if (!projectRepo?.repo) {
       return { handled: false, boundary: 'missing_project_repo',
         reason: '安全改派受限：工单未绑定 projectRepo，需回交父 Super Master 主会话决策。' };
+    }
+    if (projectResolved && !projectRepos(projectResolved.project).includes(normalizeProjectRepo(projectRepo))) {
+      return { handled: false, boundary: 'project_repo_out_of_scope',
+        reason: '安全改派受限：工单仓库已超出当前 Project 范围，拒绝跨仓改派。' };
     }
     const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
     if (!await canAccessLeadTriage(store, member, child, order, nodeMap)) {
@@ -504,26 +529,34 @@ function createSuperMasterVerificationHandlers({
     }
     const priorHosts = new Set(order.targetHostIds || Object.keys(order.nodes || {}));
     const isWriteTask = requiresRepoWrite(order.configSnapshot?.executionMode);
+    const githubConfig = projectResolved && isWriteTask ? await loadGithubReadinessBindings(store, member) : null;
     const roomScope = ownerSession.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
-    const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession.participantConfigs, {
+    const effectiveHostMap = projectResolved
+      ? new Map([...hostMap].map(([hostId, host]) => [hostId, mergeAgentWithHeartbeat(
+        nodeMap.get(hostId), host, Date.now(), member, githubConfig, { preserveReportedGitCapabilities: true },
+      )]))
+      : hostMap;
+    const infos = buildParticipantInfos([...effectiveHostMap.keys()], effectiveHostMap, nodeMap, ownerSession.participantConfigs, {
       projectRepo, toolkits: ownerSession.toolkits || [], member,
     });
     const hosts = infos.filter((info) => !priorHosts.has(info.hostId) && (!roomScope || roomScope.has(info.hostId))
       && canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed).flatMap((info) => {
-      const host = hostMap.get(info.hostId);
+      const host = effectiveHostMap.get(info.hostId);
       const node = nodeMap.get(info.hostId);
+      if (projectResolved && !matchingProjectWorkspaces(host, projectRepo).length) return [];
       const workspace = resolveWorkOrderNodeWorkspace({ hostId: info.hostId, hostInfo: info, hostRecord: host,
         agentNode: node, member, projectRepo });
       return workspace.ready && (!isWriteTask || workspace.matchedGit?.pushHealth !== 'blocked')
         ? [{
-          ...host,
-          ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
+          ...hostMap.get(info.hostId),
+          ...(projectResolved ? host : mergeAgentWithHeartbeat(node, host, Date.now(), member)),
           matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
           matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
           matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
         }] : [];
     });
-    const res = await recoverTimedOutWorkOrder({ store, workOrder: order, ownerSession, member, hosts,
+    const res = await recoverTimedOutWorkOrder({
+      store, workOrder: order, ownerSession: projectResolved ? parent : ownerSession, member, hosts,
       dispatch: dispatchAutomaticWorkOrder, leadTriageSessionId: child.sessionId });
     return res.handled ? res : { ...res, boundary: res.boundary || 'reassign_gate_rejected' };
   }
@@ -560,7 +593,6 @@ function createSuperMasterVerificationHandlers({
 
   async function routeVerifiedFollowup(store, order) {
     if (!order.followupHook || TERMINAL_FOLLOWUP_STATUSES.has(order.followupHook.status)) return order;
-    if (order.projectId) return wakeFollowup(store, order);
     const marked = await markFollowupWakePending(store, order.roomId, order.workOrderId);
     if (!marked.triggered) return marked.workOrder || order;
     if (!marked.workOrder.followupHook?.wakeOnTerminal) return wakeFollowup(store, marked.workOrder);
@@ -604,28 +636,44 @@ function createSuperMasterVerificationHandlers({
       return { workOrder: await routeTriage(store, workOrder, 'execution', '执行节点基础设施或授权故障。',
         (latest) => isSingleHostInfraFailure(latest) && !latest.pendingHumanApproval && !latest.pendingApproval) };
     }
-    if (!workOrder.projectId && isWorkOrderTimeout(workOrder)) {
-      const ownerSession = await store.getSession(roomId);
-      const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+    if (isWorkOrderTimeout(workOrder)) {
+      const projectResolved = workOrder.projectId ? await resolveProjectOrderCoordinator(store, workOrder) : null;
+      if (workOrder.projectId && !projectResolved) return { workOrder };
+      const ownerSession = projectResolved ? projectResolved.coordinator : await store.getSession(roomId);
+      const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
+        loadNodeAndHostMaps(store),
+        projectResolved && requiresRepoWrite(workOrder.configSnapshot?.executionMode)
+          ? loadGithubReadinessBindings(store, member)
+          : null,
+      ]);
       const projectRepo = workOrder.configSnapshot?.projectRepo;
+      if (projectResolved && (!projectRepo?.repo || !projectRepos(projectResolved.project).includes(normalizeProjectRepo(projectRepo)))) {
+        return { workOrder };
+      }
       const roomScope = ownerSession?.kind === 'room' ? new Set(getRoomHostIds(ownerSession)) : null;
-      const infos = buildParticipantInfos([...hostMap.keys()], hostMap, nodeMap, ownerSession?.participantConfigs, {
+      const effectiveHostMap = projectResolved
+        ? new Map([...hostMap].map(([hostId, host]) => [hostId, mergeAgentWithHeartbeat(
+          nodeMap.get(hostId), host, Date.now(), member, githubConfig, { preserveReportedGitCapabilities: true },
+        )]))
+        : hostMap;
+      const infos = buildParticipantInfos([...effectiveHostMap.keys()], effectiveHostMap, nodeMap, ownerSession?.participantConfigs, {
         projectRepo, toolkits: ownerSession?.toolkits || [], member,
       });
       const hosts = infos.flatMap((info) => {
-        const host = hostMap.get(info.hostId);
+        const host = effectiveHostMap.get(info.hostId);
         const node = nodeMap.get(info.hostId) || null;
         if (!canMemberAccessAgentNode(member, info.hostId, node)
           || (roomScope && !roomScope.has(info.hostId))
           || !canMemberDispatchHost(member, info.hostId, info, nodeMap).allowed) return [];
+        if (projectResolved && !matchingProjectWorkspaces(host, projectRepo).length) return [];
         const workspace = resolveWorkOrderNodeWorkspace({
           hostId: info.hostId, hostInfo: info, hostRecord: host,
           agentNode: node, member, projectRepo,
         });
         if (!workspace.ready || workspace.matchedGit?.pushHealth === 'blocked') return [];
         return [{
-          ...host,
-          ...mergeAgentWithHeartbeat(node, host, Date.now(), member),
+          ...hostMap.get(info.hostId),
+          ...(projectResolved ? host : mergeAgentWithHeartbeat(node, host, Date.now(), member)),
           matchedWorkspaceCanCreatePr: workspace.matchedGit?.canCreatePr ?? null,
           matchedWorkspaceCanGitPush: workspace.matchedGit?.canGitPush ?? null,
           matchedWorkspacePushHealth: workspace.matchedGit?.pushHealth ?? null,
@@ -634,10 +682,12 @@ function createSuperMasterVerificationHandlers({
       const sessions = await store.listSessionsForMember(member.memberId, member.role === ROLES.OWNER);
       const owners = sessions.filter((candidate) => candidate.sessionId !== roomId
         && isWorkOrderOwnerSession(candidate) && candidate.sessionRole !== VERIFIER_ROLE
+        && (projectResolved ? isReadableProjectPhase(projectResolved.project, candidate) : !isProjectCoordinator(candidate))
         && canMemberAccessSession(member, candidate, nodeMap.get(candidate.hostId) || null, nodeMap));
       const replacementOrders = (await Promise.all(owners.map((candidate) => (
         store.listWorkOrders(candidate.sessionId, 200, { includeAll: true })
-      )))).flat().filter((order) => (order.targetHostIds || Object.keys(order.nodes || {}))
+      )))).flat().filter((order) => (!projectResolved || projectOwnsOrder(projectResolved.project, order, order.roomId))
+        && (order.targetHostIds || Object.keys(order.nodes || {}))
         .every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null)));
       const recovery = await recoverTimedOutWorkOrder({
         store, workOrder, ownerSession, member, hosts, replacementOrders, dispatch: dispatchAutomaticWorkOrder,

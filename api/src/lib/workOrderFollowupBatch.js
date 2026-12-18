@@ -206,9 +206,12 @@ function computeFollowupQuietNotificationPolicy({
 }
 
 function batchScopeKeyOf(order, hook) {
+  const ownerScope = order.projectId
+    ? `project:${order.projectId}`
+    : (hook.ownerSuperMasterSessionId || order.dispatchedBySuperMasterSessionId || order.roomId || '');
   return [
     hook.ownerMemberId || '',
-    hook.ownerSuperMasterSessionId || order.dispatchedBySuperMasterSessionId || order.roomId || '',
+    ownerScope,
     hook.projectRepo || order.configSnapshot?.projectRepo?.repo || '',
     hook.toolScope || 'default',
   ].join('|');
@@ -246,14 +249,27 @@ async function dispatchBatchBucket({
     return { dispatched: false, count: 0 };
   }
 
+  const { activeCoordinatorProject, isProjectCoordinator, projectBackgroundWakeFields } = require('./projects');
+  const isProjectLead = isProjectCoordinator(parent);
+  const activeProject = isProjectLead ? await activeCoordinatorProject(store, parent) : null;
+  if (isProjectLead && (!activeProject || activeProject.projectId !== first.projectId)) {
+    return { dispatched: false, count: 0 };
+  }
+
   const authorizedOrders = [];
   for (const order of bucketOrders) {
-    if (await authorizeRunner(parent, order)) {
+    const scopeOk = isProjectLead
+      ? order.projectId === activeProject.projectId
+        && (await resolveFollowupOwnerSession(store, order, { includeRollingOver: true }))?.sessionId === parent.sessionId
+      : !order.projectId;
+    if (scopeOk && await authorizeRunner(parent, order)) {
       authorizedOrders.push(order);
     } else {
       await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
         disposition: 'blocked',
-        note: '当前 Super Master 对该工单的 ACL 已撤销，拒绝唤醒。',
+        note: isProjectLead
+          ? '当前 Project Lead 对该工单的授权或仓库范围已撤销，拒绝唤醒。'
+          : '当前 Super Master 对该工单的 ACL 已撤销，拒绝唤醒。',
       });
     }
   }
@@ -290,7 +306,7 @@ async function dispatchBatchBucket({
   const allowDefaultFallback = modelRouting.source !== 'explicit_lock'
     && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
-  if (!modelRouting.allowed) {
+  if (!modelRouting.allowed && !isProjectLead) {
     const candidates = allHosts.filter((host) => host.hostId !== parent.hostId
       && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
       && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)))
@@ -306,17 +322,21 @@ async function dispatchBatchBucket({
     }
   }
   const useHighRiskSdkDefault = !modelRouting.allowed && allowDefaultFallback && highestRisk === 'high'
-    && canUseHighRiskSdkDefault(hostRecord, nowMs);
+    && (canUseHighRiskSdkDefault(hostRecord, nowMs) || (isProjectLead && (!hostRecord || isHostOnline(hostRecord, nowMs))));
   if (!modelRouting.allowed && allowDefaultFallback && (highestRisk !== 'high' || useHighRiskSdkDefault)) {
     modelRouting = {
       ...modelRouting,
       allowed: true,
       confirmedModel: '',
       fallbackToSessionDefault: true,
-      code: useHighRiskSdkDefault ? 'OK_HIGH_RISK_SDK_DEFAULT' : 'OK_SESSION_DEFAULT_FALLBACK',
+      code: useHighRiskSdkDefault
+        ? (isProjectLead ? 'OK_PROJECT_LEAD_DEFAULT' : 'OK_HIGH_RISK_SDK_DEFAULT')
+        : 'OK_SESSION_DEFAULT_FALLBACK',
       ...(useHighRiskSdkDefault ? {
-        source: 'auto_wake_sdk_default',
-        reason: 'Online readonly SDK host has no live catalog; using its configured default without a model override.',
+        source: isProjectLead ? 'auto_wake_project_lead_default' : 'auto_wake_sdk_default',
+        reason: isProjectLead
+          ? 'Project Lead host has no live catalog; using its configured session default without a model override.'
+          : 'Online readonly SDK host has no live catalog; using its configured default without a model override.',
       } : {}),
     };
   }
@@ -449,10 +469,12 @@ async function dispatchBatchBucket({
       superMasterSystemPrompt: contextPreview.superMasterSystemPrompt }
       : await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: claimedOrders });
     if (!context || context.policy?.lockedAutoWakeModel !== contextPreview.policy?.lockedAutoWakeModel
-      || (useHighRiskSdkDefault && !canUseHighRiskSdkDefault(await store.getHost(destination.hostId)))
+      || (useHighRiskSdkDefault && !isProjectLead && !canUseHighRiskSdkDefault(await store.getHost(destination.hostId)))
       || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
-    const { runnerSession, policy, handoverContext, ...runnerContext } = context;
+    const { runnerSession, project, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
+    const runnerProject = isProjectLead ? (project || await activeCoordinatorProject(store, runner)) : null;
+    if (isProjectLead && (!runnerProject || runnerProject.projectId !== activeProject.projectId)) return { saved: false };
     const trigger = await store.getMessage(destination.sessionId, messageId) || await store.appendMessage(destination.sessionId, {
       messageId,
       role: 'system',
@@ -500,7 +522,9 @@ async function dispatchBatchBucket({
       safePacket,
       '</untrusted_followup_batch_packet>',
       '<followup_batch_instructions>',
-      '重点工单合批跟进已持久唤醒当前 Super Master（独立有界上下文，未修改主会话模型设置）。',
+      isProjectLead
+        ? '重点工单合批跟进已持久唤醒当前 Project Lead（仅限本 Project 授权与仓库范围，未修改主会话模型设置，不具备 Chief 权限）。'
+        : '重点工单合批跟进已持久唤醒当前 Super Master（独立有界上下文，未修改主会话模型设置）。',
       '- 请逐项核对每张工单的权威状态与前置条件（pr_merged 须有可信同仓指定 PR 合并证据；失败/L3 不得自动放行）。',
       '- 逐项通过 dispatch_task(followupOf) 或 manage_task_followup(action="dispose") 清账。',
       '- 内部处理不刷主聊天；仅当全部跟进完成时用 1 句话汇报里程碑，真实 L3 仅提醒人类决策不代决策。',
@@ -508,20 +532,20 @@ async function dispatchBatchBucket({
     ].join('\n');
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
-      ...superMasterRunnerPayload(runner, { background: true }),
+      ...(isProjectLead
+        ? projectBackgroundWakeFields(runnerProject, runner)
+        : { ...superMasterRunnerPayload(runner, { background: true }), workspacePath: runner.workspacePath || undefined, isSuperMaster: true }),
       ...(modelRouting.confirmedModel ? { model: modelRouting.confirmedModel } : {}),
       autoWakeModelRouting: modelRouting,
       quietPolicy,
       ...(reroutedHost ? { scopedFollowupRunner: true, routedOwnerSessionId: parent.sessionId } : {}),
-      workspacePath: runner.workspacePath || undefined,
-      isSuperMaster: true,
       sourceMessageId: trigger.messageId,
       reportFailureToHub: true,
       queueManaged: true,
       executionMode: 'readonly',
       deliveryMode: 'queue',
       autoApprove: false,
-      localEditPolicy: policy?.localEditPolicy || 'orchestrate_only',
+      localEditPolicy: isProjectLead ? 'orchestrate_only' : (policy?.localEditPolicy || 'orchestrate_only'),
       prompt: [handoverContext, wakePrompt].filter(Boolean).join('\n'),
     }, {
       sessionId: destination.sessionId,

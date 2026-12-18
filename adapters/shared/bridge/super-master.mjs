@@ -7,6 +7,13 @@ import { annotateGitHubPrompt, resolveGitHubProfileForRepo } from '../githubAuth
 import { askProjectRepoInput, canonicalAskScope } from '../interactive-wrap.mjs';
 import { ensureWorkspaceDir, resolveMemberWorkspace, validateRequestedWorkspacePath } from '../policy.mjs';
 
+export function isBackgroundProjectLead(payload) {
+  return Boolean(payload?.sessionRole === 'project_coordinator' && !payload.isSuperMaster
+    && payload.turnProfile === 'project_coordinator_background' && payload.sourceMessageId
+    && payload.projectId && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId
+    && payload.executionMode === 'readonly');
+}
+
 export const superMasterMethods = {
   async _postSuperMasterAnswer(replyPath, body, { signal, isExpired, telemetry } = {}) {
     const started = performance.now();

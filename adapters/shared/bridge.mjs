@@ -36,7 +36,7 @@ import { createTurnRunawayGuard } from './runawayGuard.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
-import { superMasterMethods } from './bridge/super-master.mjs';
+import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
@@ -54,6 +54,7 @@ const LIVE_PROGRESS_GRACE_MS = 180_000;
 const EXTERNAL_SESSION_ID_PATTERN = /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|hub-[\da-f]{32})$/i;
 const TRUSTED_SUPER_MASTER_START = Symbol('trusted-super-master-start');
 const TRUSTED_INTERACTIVE_START = Symbol('trusted-interactive-start');
+const TRUSTED_PROJECT_LEAD_BG = Symbol('trusted-project-lead-background');
 const MAX_DEFERRED_DRAINING_STEERS = 64;
 const DEFERRED_DRAINING_STEER_TTL_MS = 5 * 60 * 1000;
 const NON_FILE_TOOLS = new Set(['ask_user', 'ask_user_question', 'report_intent', 'task_complete', 'think', 'update_todo']);
@@ -1654,12 +1655,12 @@ export class WebAgentHubBridge {
           || env.payload?.restartReplayEligible || env.payload?.foregroundInteractive) return;
       } else {
         const trustedSuperMaster = isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload);
-        const trustedInteractive = isForegroundInteractiveTurn(env.payload);
-        if (trustedSuperMaster || trustedInteractive) {
-          env = {
-            ...env,
+        const trustedInteractive = isForegroundInteractiveTurn(env.payload), trustedProjectBg = isBackgroundProjectLead(env.payload);
+        if (trustedSuperMaster || trustedInteractive || trustedProjectBg) {
+          env = { ...env,
             ...(trustedSuperMaster ? { [TRUSTED_SUPER_MASTER_START]: true } : {}),
             ...(trustedInteractive ? { [TRUSTED_INTERACTIVE_START]: true } : {}),
+            ...(trustedProjectBg ? { [TRUSTED_PROJECT_LEAD_BG]: true } : {}),
           };
         }
       }
@@ -1761,14 +1762,13 @@ export class WebAgentHubBridge {
       this._preparingTurns.set(turnId, preparing);
       this._notifyActiveSessions();
       try {
-        const preserveTrustedSuperMaster = Boolean(env[TRUSTED_SUPER_MASTER_START]);
-        const preserveTrustedInteractive = Boolean(env[TRUSTED_INTERACTIVE_START]);
+        const preserveTrustedSuperMaster = Boolean(env[TRUSTED_SUPER_MASTER_START]), preserveTrustedInteractive = Boolean(env[TRUSTED_INTERACTIVE_START]), preserveTrustedProjectBg = Boolean(env[TRUSTED_PROJECT_LEAD_BG]);
         env = await this._authorizeAzureTaskContext(env);
-        if (preserveTrustedSuperMaster || preserveTrustedInteractive) {
-          env = {
-            ...env,
+        if (preserveTrustedSuperMaster || preserveTrustedInteractive || preserveTrustedProjectBg) {
+          env = { ...env,
             ...(preserveTrustedSuperMaster ? { [TRUSTED_SUPER_MASTER_START]: true } : {}),
             ...(preserveTrustedInteractive ? { [TRUSTED_INTERACTIVE_START]: true } : {}),
+            ...(preserveTrustedProjectBg ? { [TRUSTED_PROJECT_LEAD_BG]: true } : {}),
           };
         }
         if (preparing.cancelled || this.stopped) return;
@@ -3017,7 +3017,7 @@ export class WebAgentHubBridge {
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
     const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
-      && env[TRUSTED_INTERACTIVE_START] === true;
+      && (env[TRUSTED_INTERACTIVE_START] === true || env[TRUSTED_PROJECT_LEAD_BG] === true);
     const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
