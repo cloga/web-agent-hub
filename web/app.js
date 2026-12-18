@@ -9786,7 +9786,7 @@
   function chiefSettingsHostReady(host) {
     return host?.online && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].some((status) =>
       [host.health, host.status].includes(status))
-      && (host.adapterType !== 'copilot-cli' || (host.controlPlane?.sdkAvailable !== false
+      && (host.adapterType !== 'copilot-cli' || (!host.authDegraded && host.controlPlane?.sdkAvailable !== false
         && host.capabilities?.sdkAvailable !== false
         && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
   }
@@ -9798,19 +9798,34 @@
     const candidates = [...hosts].sort((a, b) => Number(Boolean(chiefSettingsHostReady(b))) - Number(Boolean(chiefSettingsHostReady(a)))
       || (a.displayName || a.hostId).localeCompare(b.displayName || b.hostId));
     els.smSettingsHostSelect.replaceChildren(new Option(nav('coordinatorAutomatic'), ''), ...candidates.map((host) => {
-      const option = new Option(`${host.displayName || host.hostId} · ${nav(host.online ? 'online' : 'offline')} · ${nav(
-        chiefSettingsHostReady(host) ? 'coordinatorReady' : 'coordinatorNotReady')}`, host.hostId);
+      const ready = chiefSettingsHostReady(host);
+      const workspaces = host.online ? host.workspaceTree || [] : [];
+      const memory = host.loadSummary?.memoryPct;
+      const option = new Option([
+        host.displayName || host.hostId,
+        nav(host.online ? 'online' : 'offline'),
+        nav(ready ? 'coordinatorReady' : 'coordinatorNotReady'),
+        nav(workspaces.some(({ git }) => git?.pushHealth === 'ok') ? 'coordinatorPushReady' : 'coordinatorPushUnverified'),
+        nav(workspaces.some(({ git }) => git?.canCreatePr === true) ? 'coordinatorPrReady' : 'coordinatorPrUnverified'),
+        nav(Number.isFinite(memory) ? 'coordinatorRam' : 'coordinatorRamUnknown', memory),
+      ].join(' · '), host.hostId);
       option.title = hostTooltip(host);
-      option.disabled = !chiefSettingsHostReady(host);
+      option.disabled = !ready;
       return option;
     }));
     els.smSettingsHostSelect.value = chiefSettingsHostReady(activeHost) ? currentId : '';
     els.smSettingsHostSelect.title = els.smSettingsHostSelect.selectedOptions[0]?.title || '';
     const warning = Boolean(currentId && !chiefSettingsHostReady(activeHost));
     els.smSettingsHostHint.dataset.state = warning ? 'warning' : '';
-    els.smSettingsHostHint.textContent = currentId
-      ? `${nav('coordinatorCurrentHost', activeHost?.displayName || currentId)} · ${nav(warning
-        ? 'coordinatorUnavailableHost' : 'coordinatorReady')}` : nav('coordinatorNoBinding');
+    if (currentId) {
+      const badge = document.createElement('span');
+      badge.className = 'project-host-badge';
+      badge.dataset.tone = warning ? 'warning' : 'positive';
+      badge.textContent = nav(warning ? 'coordinatorUnavailableHost' : 'coordinatorReady');
+      els.smSettingsHostHint.replaceChildren(`${nav('coordinatorCurrentHost', activeHost?.displayName || currentId)} `, badge);
+    } else {
+      els.smSettingsHostHint.textContent = nav('coordinatorNoBinding');
+    }
     els.smSettingsHostHint.title = activeHost ? hostTooltip(activeHost) : (currentId || '');
   }
 
@@ -10018,7 +10033,7 @@
         method: 'POST', body: JSON.stringify({ isSuperMaster: true, sessionRole: 'super_master', title: 'Super Master', hostId }),
       });
       rememberSuperMasterTransition(session);
-      state.superMasterHostId = hostId;
+      state.superMasterHostId = session.hostId;
       if (coordinatorSettings === context) {
         if (state.activeSessionId !== session.sessionId || context.session.hostId !== session.hostId) await selectSession(session.sessionId);
         if (coordinatorSettings !== context) return;

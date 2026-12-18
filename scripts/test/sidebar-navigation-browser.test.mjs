@@ -367,6 +367,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     const items = [];
     const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
     const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
+      loadSummary: { memoryPct: 47 },
       workspaceTree: [{ workspaceId: 'repo', path: '/repo', git }] };
     const hosts = [
       { hostId: 'host-1', displayName: 'A different Git server', online: true, managed: true,
@@ -668,6 +669,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(await currentHost.getAttribute('data-state'), 'warning');
     const switchHost = dialog.getByRole('button', { name: '切换宿主', exact: true });
     assert.ok((await switchHost.boundingBox()).y < 275, 'host switch is on the first screen');
+    assert.ok((await preferred.boundingBox()).height >= 36, 'host selector is a full-size touch target');
+    await capture('lead-host-warning');
     assert.equal(await preferred.inputValue(), 'retired-host');
     assert.match(await preferred.locator('option:checked').textContent(), /不在当前宿主机列表中/);
     await dialog.locator('[name=name]').fill('Platform edited');
@@ -811,6 +814,9 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await page.locator('#sm-policy-btn').click();
     const settingsModal = page.locator('#sm-policy-modal[open][data-scope=chief]');
     await settingsModal.getByRole('heading', { name: english ? 'Chief settings' : '赛博智囊配置' }).waitFor();
+    const chiefHost = settingsModal.locator('#sm-settings-host-select option[value="host-0"]');
+    assert.match(await chiefHost.textContent(), english ? /Push-ready workspace.*PR-ready workspace.*RAM 47%/ : /工作区可推送.*工作区可创建 PR.*内存 47%/);
+    await settingsModal.locator('#sm-settings-host-hint .project-host-badge[data-tone="positive"]').waitFor();
     await settingsModal.getByRole('heading', { name: english ? 'Managed Projects' : '管辖项目' }).waitFor();
     await settingsModal.getByRole('combobox', { name: english ? 'Review phase history' : '回看历史阶段' }).waitFor();
     await settingsModal.getByText(english ? 'Destructive Git operations' : '破坏性 Git 操作', { exact: true }).waitFor();
@@ -822,6 +828,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     if (english) await page.locator('#sidebar-language-btn').evaluate((element) => element.click());
     await page.goto(`${site.url}/?session=${successorId}`);
     await previous.waitFor();
+    await page.waitForLoadState('networkidle');
     if (touch) await page.locator('#menu-btn').tap();
     const selected = section.locator('.project-list-item[aria-current="true"]');
     await selected.waitFor();

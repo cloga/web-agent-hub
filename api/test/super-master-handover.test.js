@@ -2714,6 +2714,24 @@ test('native context bypasses both Hub pressure thresholds', () => {
   assert.equal(contextPressure({ contextBytes: 2 * 1024 * 1024 + 1 }, [], native), false);
 });
 
+test('explicit Automatic moves an existing Chief to a healthy host without replacing its session', async (t) => {
+  const { store, headers, switchHost } = await fixture(t);
+  for (const hostId of ['a', 'c']) {
+    await store.upsertHost({ ...await store.getHost(hostId), status: 'offline' });
+  }
+  const reused = await handleCreateSession(req({ isSuperMaster: true }, headers));
+  assert.equal(reused.jsonBody.session.hostId, 'a', 'omitting hostId only opens the existing Chief');
+  const moved = await switchHost('');
+  assert.equal(moved.status, 200);
+  assert.equal(moved.jsonBody.session.sessionId, 'sm');
+  assert.equal(moved.jsonBody.session.hostId, 'b');
+  await store.upsertHost({ ...await store.getHost('b'), status: 'offline' });
+  const unavailable = await switchHost('');
+  assert.equal(unavailable.status, 409);
+  assert.equal(unavailable.jsonBody.code, 'SUPER_MASTER_NO_HOST');
+  assert.equal((await store.getSession('sm')).hostId, 'b');
+});
+
 test('manual compaction retains the same session, preferences, history and work-order room', async (t) => {
   const { store, submit, reply, compact, sent, headers } = await fixture(t);
   const first = await submit('Previous phase objective');

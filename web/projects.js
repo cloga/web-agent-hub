@@ -622,6 +622,7 @@
     swap.type = 'button';
     swap.addEventListener('click', () => void changeHost(select.value, false));
     if (project) {
+      select.classList.add('sm-settings-host-select');
       hostRow.before(hosting);
       select.before(controls);
       controls.append(select);
