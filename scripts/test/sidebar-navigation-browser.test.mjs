@@ -314,6 +314,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     });
     const { handleProjectCoordinator, handleProjectPhases } = require('../../api/src/functions/projects.js');
     const { handleListMessages } = require('../../api/src/functions/sessions.js');
+    // Load the lazy queue route while Azure registration is stubbed for browser-only CI.
+    require('../../api/src/functions/sessionQueue.js');
     const { signSessionToken } = require('../../api/src/lib/auth.js');
     const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
     registration.mock.restore();
