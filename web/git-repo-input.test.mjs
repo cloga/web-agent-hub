@@ -56,3 +56,35 @@ test('Web and API reject unsafe addresses and keep wildcard and provider scopes 
     assert.equal(githubAuth.normalizeRepo(address), '');
   }
 });
+
+test('Extracts the case-preserving display name from validated Git repository addresses', () => {
+  for (const [address, name] of [
+    ['cloga/Trinity-Alpha', 'Trinity-Alpha'],
+    ['https://github.com/cloga/Trinity-Alpha', 'Trinity-Alpha'],
+    ['git@github.com:cloga/Trinity-Alpha.git', 'Trinity-Alpha'],
+    ['ssh://git@github.com/cloga/Trinity-Alpha.GIT/', 'Trinity-Alpha'],
+    ['https://dev.azure.com/org/O365%20Core/_git/FlightReview', 'FlightReview'],
+    ['https://org.visualstudio.com/DefaultCollection/Proj/_git/Review%20Portal.git/', 'Review Portal'],
+    ['git@ssh.dev.azure.com:v3/org/proj/FlightReview', 'FlightReview'],
+    ['ssh://org@vs-ssh.visualstudio.com/v3/org/proj/Review%20Portal', 'Review Portal'],
+    ['dev.azure.com/org/proj/Review%20Portal', 'Review Portal'],
+    ['https://gitlab.example.com/team/My-Repo.git', 'My-Repo'],
+    ['ssh://git@git.example.com:2222/team/My-Repo.git', 'My-Repo'],
+    [`cloga/${'A'.repeat(100)}.git`, 'A'.repeat(80)],
+  ]) {
+    assert.ok(web.normalize(address)?.repo, address);
+    assert.equal(web.extractRepoName(address), name, address);
+  }
+});
+
+test('Does not extract a display name from empty, incomplete, or invalid addresses', () => {
+  for (const address of [
+    '', 'owner', 'owner/', 'cloga/*', 'https://github.com/cloga',
+    'https://github.com/cloga/Trinity-Alpha/issues',
+    'https://dev.azure.com/org/proj/_git/%ZZ',
+    'git@ssh.dev.azure.com:v3/org/proj', 'https://gitlab.example.com/team/',
+  ]) {
+    assert.ok(!web.normalize(address)?.repo, address);
+    assert.equal(web.extractRepoName(address), '', address);
+  }
+});

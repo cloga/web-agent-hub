@@ -17,14 +17,14 @@
     if (!name || name.length > 100 || name === '.' || name.includes('..') || /\.git$/i.test(name)) return null;
     const transport = /^ssh:/i.test(prefix) ? 'ssh://git@github.com/'
       : /^git@/i.test(prefix) ? 'git@github.com:' : 'https://github.com/';
-    return { repo: `${owner}/${name}`.toLowerCase(), url: `${transport}${owner}/${name}.git` };
+    return { repo: `${owner}/${name}`.toLowerCase(), url: `${transport}${owner}/${name}.git`, repoName: name };
   }
 
   function normalizeGithub(value, wildcard = false) {
     return parseGithub(value, wildcard)?.repo || '';
   }
 
-  function normalize(raw) {
+  function parse(raw) {
     const text = String(raw || '');
     const input = text.trim();
     const invalid = () => ({ error: '仓库地址格式不合法，请使用 owner/repo 或完整 Git 地址。' });
@@ -45,7 +45,7 @@
         const parts = [decodeURIComponent(project), decodeURIComponent(name).replace(/\.git$/i, '')];
         if (parts.some((part) => !/^[a-z0-9_][a-z0-9_. -]{0,63}$/i.test(part) || /[. ]$|\.\./.test(part))
           || /\.git$/i.test(parts[1])) return invalid();
-        return { repo: `dev.azure.com/${org}/${parts.join('/')}`.toLowerCase().replace(/ /g, '%20'), url: input };
+        return { repo: `dev.azure.com/${org}/${parts.join('/')}`.toLowerCase().replace(/ /g, '%20'), url: input, repoName: parts[1] };
       } catch {
         return invalid();
       }
@@ -68,8 +68,18 @@
     const [owner, last] = parts;
     const name = last.replace(/\.git$/i, '');
     if ([owner, name].some((part) => !/^[a-z0-9][a-z0-9._-]{0,99}$/i.test(part) || part.includes('..'))) return invalid();
-    return { repo: `${host}/${owner}/${name}`.toLowerCase(), url: input };
+    return { repo: `${host}/${owner}/${name}`.toLowerCase(), url: input, repoName: name };
   }
 
-  window.HubGitRepoInput = { normalize, normalizeGithub };
+  function normalize(raw) {
+    const parsed = parse(raw);
+    if (!parsed?.repo) return parsed;
+    return { repo: parsed.repo, url: parsed.url };
+  }
+
+  function extractRepoName(raw) {
+    return parse(raw)?.repoName?.slice(0, 80) || '';
+  }
+
+  window.HubGitRepoInput = { normalize, normalizeGithub, extractRepoName };
 })();
