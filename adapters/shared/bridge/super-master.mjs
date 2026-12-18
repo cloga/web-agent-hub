@@ -916,7 +916,7 @@ export const superMasterMethods = {
             },
             adoReview: {
               type: 'object',
-              description: 'Independent Azure DevOps PR, diff and required-check observations; only for the isolated ADO Critic.',
+              description: 'Independent Azure DevOps PR, diff and required-check observations; only for the isolated ADO Critic. If you reviewed threads, include both thread review fields.',
               properties: {
                 provider: { type: 'string', enum: ['ado'] },
                 repo: { type: 'string' },
@@ -931,6 +931,8 @@ export const superMasterMethods = {
                 mergeSha: { type: 'string' },
                 diffReviewed: { type: 'boolean' },
                 requiredPoliciesReviewed: { type: 'boolean' },
+                threadsReviewed: { type: 'boolean' },
+                unresolvedThreadCount: { type: 'integer', minimum: 0 },
                 requiredChecks: { type: 'array', items: { type: 'string' } },
                 checkRuns: {
                   type: 'array',

@@ -12,7 +12,7 @@
 
 ## Adopted guardrails
 
-- [Policy evaluations](https://learn.microsoft.com/en-us/rest/api/azure/devops/policy/evaluations/list?view=azure-devops-rest-7.1) use `7.1-preview.1` and `vstfs:///CodeReview/CodeReviewId/{projectId}/{prId}`. Track enabled blocking evaluations independently from Builds 7.1 (`status`, `result`, `sourceBranch`, `sourceVersion`). A PR merge-ref build can attest the synthetic merge SHA, not source SHA by itself. A green build does not imply policy approval.
+- [Policy evaluations](https://learn.microsoft.com/en-us/rest/api/azure/devops/policy/evaluations/list?view=azure-devops-rest-7.1) use `7.1-preview.1` and `vstfs:///CodeReview/CodeReviewId/{projectId}/{prId}`. Track blocking evaluations separately from [Builds 7.1](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/builds/list?view=azure-devops-rest-7.1): request `repositoryId`, `repositoryType=TfsGit` and `queryOrder=queueTimeDescending`; accept only rows with the expected repository ID, ref and SHA. A merge-ref build represents the synthetic SHA; green builds do not imply policy approval.
 - Scope the token to the bound host profile and Azure DevOps endpoint; bound requests, reject redirects, omit raw output and test mismatched repositories/SHAs. Reply before resolving and recount reopened/unknown status without treating truncated comment text as missing threads.
 
 ## Rejected / deferred

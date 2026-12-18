@@ -54,6 +54,35 @@ test('DSH bridge: verify_task schema exposes severity, findings, in_progress, ob
   assert.equal(calls[0].body.expectedCursor, 0);
 });
 
+test('verify_task declares and forwards both legacy and thread-reviewed ADO receipts', async (t) => {
+  const { default: { validateAdoReview } } = await import('../../../api/src/lib/adoPremerge.js');
+  const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'host', hostToken: 'test', runner: {} });
+  const post = t.mock.method(bridge, '_hubApiRequest', async () => ({ ok: true, httpStatus: 200 }));
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 's_sm' }).find(({ name }) => name === 'verify_task');
+  const schema = tool.parameters.properties.adoReview;
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.properties.threadsReviewed, { type: 'boolean' });
+  assert.deepEqual(schema.properties.unresolvedThreadCount, { type: 'integer', minimum: 0 });
+
+  const binding = {
+    provider: 'ado', repo: 'dev.azure.com/fabrikam/project/example', prNumber: 22, headSha: SHA_A,
+    prUrl: 'https://dev.azure.com/fabrikam/project/_git/example/pullrequest/22', requiredChecks: ['Build'],
+  };
+  const legacy = {
+    ...binding, status: 'active', isDraft: false, targetRef: 'refs/heads/main',
+    targetSha: 'b'.repeat(40), mergeBaseSha: 'c'.repeat(40), diffReviewed: true, requiredPoliciesReviewed: true,
+    checkRuns: [{ name: 'Build', id: 21, sourceSha: SHA_A, status: 'completed', conclusion: 'success' }],
+  };
+  for (const adoReview of [legacy, { ...legacy, threadsReviewed: true, unresolvedThreadCount: 0 }]) {
+    assert.deepEqual(schema.required.filter((key) => !Object.hasOwn(adoReview, key)), []);
+    assert.deepEqual(Object.keys(adoReview).filter((key) => !Object.hasOwn(schema.properties, key)), []);
+    await tool.execute({ workOrderId: 'wo_ado', verdict: 'approve', evidence: 'Verified exact ADO PR.', adoReview });
+    const body = post.mock.calls.at(-1).arguments[2];
+    assert.deepEqual(body.adoReview, adoReview);
+    assert.deepEqual(validateAdoReview(binding, body.adoReview, 'main'), adoReview);
+  }
+});
+
 test('DSH adapter: generic tool_activity fails closed and authoritative failure lifecycle persists failed_or_timed_out', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-dsh-lifecycle-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

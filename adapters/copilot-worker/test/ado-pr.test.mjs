@@ -84,7 +84,8 @@ test('snapshot keeps reopened and pending threads actionable, and excludes stale
     if (path.endsWith('/builds')) {
       const sourceBranch = query.get('branchName');
       assert.equal(query.get('repositoryId'), repositoryId);
-      const build = { id: 12, status: 'completed', result: 'succeeded', sourceBranch, definition: { id: 3, name: 'Build' } };
+      const build = { id: 12, status: 'completed', result: 'succeeded', sourceBranch,
+        repository: { id: repositoryId, type: 'TfsGit' }, definition: { id: 3, name: 'Build' } };
       return sourceBranch === sourceRefName
         ? { value: [{ ...build, id: 11, sourceVersion: targetSha }] }
         : query.has('continuationToken')
@@ -107,7 +108,36 @@ test('snapshot keeps reopened and pending threads actionable, and excludes stale
   assert.deepEqual([filePath, lineStart, lineEnd, isHumanOrAgent], ['/file.js', 12, 13, true]);
   assert.equal(comments[0].authorId, identityId);
   assert.equal(comments[0].content.length, 4000);
-  assert.equal(calls.filter(({ path }) => path.endsWith('/builds')).length, 3);
+  const buildQueries = calls.filter(({ path }) => path.endsWith('/builds')).map(({ query }) => query);
+  assert.equal(buildQueries.length, 3);
+  assert(buildQueries.every((query) => query.get('repositoryType') === 'TfsGit'
+    && query.get('queryOrder') === 'queueTimeDescending'));
+});
+
+test('snapshot rejects cross-repo and unbound build rows even when the ref and SHA match', async () => {
+  const fork = { id: '43915cec-b3ec-46c9-a0af-967d0faa0792', project: { id: projectId } };
+  const { calls, options } = harness(({ path, query }) => {
+    if (path.endsWith('/threads') || path.endsWith('/evaluations')) return { value: [] };
+    if (!path.endsWith('/builds')) return { ...pr, forkSource: { repository: fork } };
+    const sourceBranch = query.get('branchName');
+    const isSourceRef = sourceBranch === sourceRefName;
+    const expectedRepo = isSourceRef ? fork.id : repositoryId;
+    const otherRepo = isSourceRef ? repositoryId : fork.id;
+    const build = { status: 'completed', result: 'succeeded', sourceBranch, sourceVersion: isSourceRef ? headSha : mergeSha };
+    const n = isSourceRef ? 100 : 200;
+    return { value: [
+      { ...build, id: n + 5, repository: { id: expectedRepo, type: 'GitHub' } },
+      { ...build, id: n + 4, repository: { id: otherRepo, type: 'TfsGit' } },
+      { ...build, id: n + 3 },
+      { ...build, id: n + 2, repository: { id: expectedRepo }, deleted: true },
+      { ...build, id: n + 1, repository: { id: expectedRepo.toUpperCase(), type: 'TfsGit' } },
+    ] };
+  });
+  const snapshot = await readAdoPrSnapshot(request, options);
+  const buildQueries = calls.filter(({ path }) => path.endsWith('/builds')).map(({ query }) =>
+    [query.get('branchName'), query.get('repositoryId')]);
+  assert.deepEqual(buildQueries.sort(), [[sourceRefName, fork.id], [`refs/pull/${prNumber}/merge`, repositoryId]]);
+  assert.deepEqual(snapshot.builds.map(({ id }) => id), [201, 101]);
 });
 
 test('creation reuses an active same-branch PR and metadata edits cannot include completion fields', async () => {

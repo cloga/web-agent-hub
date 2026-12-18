@@ -269,14 +269,18 @@ async function readPolicies(request, projectId, prNumber) {
 
 async function readBuilds(request, repositoryId, sourceRef, sourceSha) {
   if (!sourceSha) return [];
+  const expectedRepo = repositoryId.toLowerCase();
   let continuationToken;
   const matches = [];
   for (let page = 0; page < MAX_PAGES; page++) {
     const { data, continuation } = await request('build/builds', { query: {
-      repositoryId, branchName: sourceRef, $top: PAGE_SIZE, ...(continuationToken ? { continuationToken } : {}),
+      repositoryId, repositoryType: 'TfsGit', branchName: sourceRef, queryOrder: 'queueTimeDescending',
+      $top: PAGE_SIZE, ...(continuationToken ? { continuationToken } : {}),
     } });
     for (const build of list(data)) {
-      if (build?.deleted || build?.sourceBranch !== sourceRef || sha(build.sourceVersion) !== sourceSha) continue;
+      if (lower(build?.repository?.id) !== expectedRepo
+        || (build.repository.type != null && lower(build.repository.type) !== 'tfsgit')
+        || build.deleted || build.sourceBranch !== sourceRef || sha(build.sourceVersion) !== sourceSha) continue;
       if (!id(build.id) || !build.status) throw badResponse('Azure DevOps returned an invalid build.');
       matches.push({ id: build.id, definitionId: build.definition?.id ?? null,
         name: text(build.definition?.name), sourceRef, sourceSha, status: text(build.status), result: text(build.result) });
