@@ -41,6 +41,7 @@
       const url = new URL(raw);
       return url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.search && !url.hash
         && ((['microsoft.com', 'www.microsoft.com', 'aka.ms'].includes(url.hostname) && url.pathname === '/devicelogin')
+          || (url.hostname === 'login.microsoft.com' && url.pathname === '/device')
           || (url.hostname === 'login.microsoftonline.com' && url.pathname === '/common/oauth2/deviceauth')) ? url.href : '';
     } catch { return ''; }
   }

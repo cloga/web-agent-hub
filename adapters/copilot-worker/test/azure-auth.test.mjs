@@ -154,11 +154,15 @@ test('management never mutates the native default profile or accepts traversal',
 test('Device Code parser rejects untrusted or credential-bearing URLs', () => {
   for (const uri of ['https://evil.test/devicelogin', 'https://microsoft.com.evil.test/devicelogin',
     'https://microsoft.com/devicelogin?token=SECRET', 'https://login.microsoftonline.com/evil',
+    'https://login.microsoft.com/evil', 'https://login.microsoft.com/device?code=SECRET',
+    'https://login.microsoft.com.evil.test/device', 'http://login.microsoft.com/device',
     'https://user:pass@' + 'microsoft.com/devicelogin']) {
     assert.equal(parseAzureDeviceCode(`Open ${uri} and enter the code ABCD12345`), null);
   }
   assert.deepEqual(parseAzureDeviceCode('\u001b[33mOpen https://aka.ms/devicelogin and enter the code ABCD12345 to authenticate.\u001b[0m'),
     { verificationUri: 'https://aka.ms/devicelogin', userCode: 'ABCD12345' });
+  assert.deepEqual(parseAzureDeviceCode('To sign in, use a web browser to open the page https://login.microsoft.com/device and enter the code ABCD12345 to authenticate.'),
+    { verificationUri: 'https://login.microsoft.com/device', userCode: 'ABCD12345' });
   assert.equal(parseAzureDeviceCode('Open https://aka.ms/devicelogin and enter the code ABCD12'), null);
 });
 
