@@ -862,10 +862,10 @@ class MemoryStore {
     return structuredClone(partition?.get(validateProjectId(projectId)) || null);
   }
 
-  async saveProject(memberId, project, { expected } = {}) {
+  async saveProject(memberId, project, options) {
     const key = projectPartition(memberId);
     const partition = this.projects.get(key) || new Map();
-    validateWrite(memberId, project, [...partition.values()], expected);
+    validateWrite(memberId, project, [...partition.values()], options);
     partition.set(project.projectId, structuredClone(project));
     this.projects.set(key, partition);
     return structuredClone(project);

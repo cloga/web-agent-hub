@@ -9,7 +9,7 @@ import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
-import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 
 export const RUNTIME_VERSION = '0.2.118';
 
@@ -1196,6 +1196,8 @@ export function createCordisRunner(ctx) {
         };
         const activeTurn = {
           sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools,
+          ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
+            && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
           ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
             && ownNativeTurn === openNativeTurn && boundTools.includes(spec),
         };
@@ -1479,9 +1481,10 @@ export function startRuntime(ctx, opts = {}) {
     }
     const toolName = req.toolName || '';
     // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
-    const permissionRequest = req.kind == null && isAdoMcpTool(String(toolName).trim().toLowerCase())
-      ? { ...req, kind: 'mcp' }
-      : req;
+    const registeredHubTool = SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner'
+      && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
+    const kind = registeredHubTool ? 'custom-tool'
+      : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);
     return bridge.requestWebApproval({
       sessionId: active.sessionId,
       participantId: active.participantId,
@@ -1490,7 +1493,7 @@ export function startRuntime(ctx, opts = {}) {
       executionMode: active.executionMode || 'hitl',
       localEditPolicy: active.localEditPolicy || '',
       toolName,
-      permissionRequest,
+      permissionRequest: { ...req, kind, registeredHubTool },
       summary: formatApprovalReason(req),
       signal: req && req.signal,
     });

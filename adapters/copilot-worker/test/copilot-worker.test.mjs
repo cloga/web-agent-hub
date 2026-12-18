@@ -3429,16 +3429,27 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
             async sendAndWait(req) {
               capturedSendPrompt = String((req && req.prompt) || '');
               const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
-              if (!opts.tools?.some((tool) => tool.name === 'triage_reassign')) {
+              if (dirTool && !opts.tools?.some((tool) => tool.name === 'triage_reassign') && req.prompt !== 'Family Chief') {
                 const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
                 const authTool = (opts.tools || []).find((t) => t.name === 'get_github_auth_status');
                 const watchTool = (opts.tools || []).find((t) => t.name === 'manage_watch_batch');
+                const listProjectsTool = opts.tools.find((t) => t.name === 'list_projects');
+                const createProjectTool = opts.tools.find((t) => t.name === 'create_project');
                 assert.ok(dirTool && dirTool.skipPermission === true);
                 assert.ok(askTool && askTool.skipPermission === true);
                 assert.ok(watchTool && watchTool.skipPermission === true);
                 assert.ok(authTool && authTool.skipPermission === true);
+                assert.ok(listProjectsTool?.skipPermission && createProjectTool?.skipPermission);
                 await dirTool.handler({});
                 await authTool.handler({ hostId: 'dsh-a' });
+                for (const [tool, toolArgs] of [
+                  [listProjectsTool, { repo: 'example/infra' }],
+                  [createProjectTool, { name: 'Infra', primaryRepo: 'example/infra' }],
+                ]) {
+                  assert.equal(await opts.hooks.onPreToolUse({ toolName: tool.name, toolArgs }), undefined);
+                  assert.equal((await opts.onPermissionRequest({ kind: 'custom-tool', toolName: tool.name })).kind, 'approve-once');
+                  await tool.handler(toolArgs);
+                }
                 await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
                 await watchTool.handler({ action: 'list' });
               }
@@ -3452,6 +3463,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
 
     const runner = createCopilotRunner({
       backend: 'sdk',
+      ownerOnly: false,
       sdkLoader: async () => fakeSdkModule,
       logger: { info() {}, warn() {}, error() {} },
     });
@@ -3503,10 +3515,12 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       [
         'append_task',
         'ask_agents',
+        'create_project',
         'dispatch_task',
         'get_github_auth_status',
         'get_global_directory',
         'get_task_status',
+        'list_projects',
         'list_repo_pull_requests',
         'manage_task_followup',
         'manage_watch_batch',
@@ -3521,6 +3535,11 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
     assert.deepEqual(Object.fromEntries(new URL(authCall.url).searchParams), {
       superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1', hostId: 'dsh-a', includeEvents: 'true',
     });
+    const projectCalls = apiCalls.filter((call) => new URL(call.url).pathname === '/api/super-master/projects');
+    assert.deepEqual(projectCalls.map(({ url, method, body }) => [method, Object.fromEntries(new URL(url).searchParams), body]), [
+      ['GET', { superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1', repo: 'example/infra' }, null],
+      ['POST', { superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1' }, { name: 'Infra', primaryRepo: 'example/infra' }],
+    ]);
     assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_cp_super_master_1/watch-batches?sourceMessageId=msg_cp_sm_human_1')));
     await bridge.handleEnvelope({
       v: '1.0', type: 'turn.start', sessionId: 'sm_triage_copilot', turnId: 't_sm_triage_copilot',
@@ -3532,6 +3551,22 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
     });
     assert.deepEqual(capturedSessionOpts.tools.map(({ name }) => name).sort(),
       ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
+    for (const [index, fields] of [
+      { prompt: 'Normal chat' },
+      { prompt: 'Project Lead', sessionRole: 'project_coordinator' },
+      { prompt: 'Family Chief', isSuperMaster: true, member: { memberId: 'family', role: 'family', workspaceKey: 'owner' } },
+    ].entries()) {
+      capturedSessionOpts = null;
+      await bridge.handleEnvelope({
+        v: '1.0', type: 'turn.start', sessionId: `scoped_${index}`, turnId: `scoped_turn_${index}`,
+        payload: {
+          executionMode: 'readonly', sourceMessageId: `msg_scoped_${index}`,
+          member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...fields,
+        },
+      });
+      assert.ok(capturedSessionOpts, fields.prompt);
+      assert.ok(!capturedSessionOpts.tools?.some(({ name }) => ['list_projects', 'create_project'].includes(name)), fields.prompt);
+    }
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
     assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_cp_super_master_1');

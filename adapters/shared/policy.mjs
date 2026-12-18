@@ -81,10 +81,13 @@ export function isAdoMcpServer(name) {
   return ADO_MCP_SERVERS.has(String(name || '').trim().toLowerCase());
 }
 
+export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_project']);
+
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
   'list_repo_pull_requests',
   'get_github_auth_status',
+  ...SUPER_MASTER_PROJECT_TOOLS,
   'ask_agents',
   'dispatch_task',
   'append_task',
@@ -112,7 +115,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { s
     const requestKind = String(kind || '').trim().toLowerCase();
     return !serverName && (!requestKind || requestKind === 'hook');
   }
-  if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return true;
+  if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !serverName;
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
   if (isAdoMcpTool(name)) return ADO_MCP_READ_TOOLS.has(name.replace(ADO_MCP_PREFIX_RE, ''));
@@ -141,6 +144,13 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
   const serverName = String(req.serverName || '').trim().toLowerCase();
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
+  if (SUPER_MASTER_PROJECT_TOOLS.has(name)) {
+    if (kind !== 'mcp' || !serverName) {
+      return kind === 'custom-tool' && !req.serverName && req.registeredHubTool === true;
+    }
+  } else if ((kind === 'mcp' || kind === 'custom-tool') && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) {
+    return !req.serverName;
+  }
   if (name && (UNSAFE_READONLY_TOOL_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name))) return false;
   const adoToolServer = adoMcpToolServer(name);
   if (adoToolServer || isAdoMcpServer(serverName)) {
@@ -151,7 +161,6 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
     return kind === 'hook' && isToolAllowedUnderLocalEditPolicy(name, localEditPolicy, req);
   }
   if (kind === 'mcp') {
-    if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !req.serverName;
     if (!name || ACTIONS_MUTATION_RE.test(name)) return false;
     const githubServer = serverName === 'github' || serverName === 'github-mcp-server';
     if (githubServer) {

@@ -516,7 +516,56 @@ export const superMasterMethods = {
     };
   },
 
-  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
+  buildSuperMasterProjectToolSpecs(sessionId, sourceMessageId, notify) {
+    const call = async (method, { repo, includeArchived } = {}, body = null) => {
+      const query = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId });
+      const repoFilter = typeof repo === 'string' ? repo.trim() : repo;
+      if (repoFilter != null && repoFilter !== '') query.set('repo', repoFilter);
+      if (includeArchived != null) query.set('includeArchived', String(includeArchived));
+      const res = await this._hubApiRequest(method, `/api/super-master/projects?${query}`, body, { timeoutMs: 12000 });
+      const ok = res.ok && res.data?.ok === true;
+      return { ...res.data, ok, httpStatus: res.httpStatus, ...(!ok ? { error: res.error || 'Hub did not return a Project result.' } : {}) };
+    };
+    return [
+      {
+        name: 'list_projects',
+        description: 'List Hub Projects for the current Owner. Filter by primary or additional repo; archived Projects are excluded by default.',
+        parameters: {
+          type: 'object',
+          properties: { repo: { type: 'string' }, includeArchived: { type: 'boolean', default: false } },
+          additionalProperties: false,
+        },
+        execute: async (input = {}) => {
+          notify('正在查询项目列表…');
+          return call('GET', input);
+        },
+      },
+      {
+        name: 'create_project',
+        description: 'Create a Hub Project only when the Owner asks. Use GitHub owner/repo or an Azure DevOps Git URL. No repository, coordinator, or work order is created. On a conflict, report the existing Project.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', maxLength: 80 },
+            primaryRepo: { type: 'string' },
+            additionalRepos: { type: 'array', maxItems: 5, items: { type: 'string' } },
+            defaultHostId: { type: 'string' },
+            description: { type: 'string', maxLength: 400 },
+            instructions: { type: 'string', maxLength: 4000 },
+          },
+          required: ['name', 'primaryRepo'],
+          additionalProperties: false,
+        },
+        execute: async (input = {}) => {
+          notify('正在创建项目…');
+          return call('POST', undefined, input);
+        },
+      },
+    ];
+  },
+
+  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null,
+    submitDispatch, includeProjectTools = false } = {}) {
     const smSid = String(sessionId || '').trim();
     const defaultRoomId = ownerSessionId || smSid;
     const srcMsgId = String(sourceMessageId || '').trim();
@@ -596,6 +645,7 @@ export const superMasterMethods = {
           };
         },
       },
+      ...(includeProjectTools ? this.buildSuperMasterProjectToolSpecs(smSid, srcMsgId, notify) : []),
       {
         name: 'ask_agents',
         description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',

@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { projectError, validateProjectId } = require('./projects');
+const { normalizeRepo, projectError, validateProjectId } = require('./projects');
 
 function projectPartition(memberId) {
   if (typeof memberId !== 'string' || !memberId || memberId.length > 128) {
@@ -18,11 +18,20 @@ function checkedProject(memberId, rowKey, project) {
   return project;
 }
 
-function validateWrite(memberId, project, projects, expected) {
+function validateWrite(memberId, project, projects, { expected, rejectActiveRepoDuplicate } = {}) {
   checkedProject(memberId, validateProjectId(project?.projectId), project);
   const siblings = projects.filter((item) => item.projectId !== project.projectId);
   const current = projects.find((item) => item.projectId === project.projectId) || null;
   assertUnchanged(current, expected);
+  if (rejectActiveRepoDuplicate && !project.archived) {
+    const repo = normalizeRepo(project.primaryRepo);
+    const duplicate = siblings.find((item) => !item.archived && normalizeRepo(item.primaryRepo) === repo);
+    if (duplicate) {
+      throw Object.assign(projectError(409, 'PROJECT_PRIMARY_REPO_EXISTS', 'An active Project already uses this primary repository.'), {
+        existingProject: duplicate,
+      });
+    }
+  }
   if (siblings.some((item) => item.slug === project.slug)) {
     throw projectError(409, 'PROJECT_SLUG_EXISTS', 'This Project slug is already in use.');
   }
@@ -79,7 +88,7 @@ async function writeAzureProject(store, memberId, plan) {
     if (guard && (!guard.etag || guard.etag === '*')) throw new Error('Project write requires a storage ETag.');
     const fence = { partitionKey, rowKey: 'guard', revision: randomUUID() };
     try {
-      // The guard covers slug and coordinator uniqueness along with the project mutation.
+      // The guard covers uniqueness checks along with the project mutation.
       await store.sessionsTable.submitTransaction([
         guard ? ['update', fence, 'Replace', { etag: guard.etag }] : ['create', fence],
         action,
@@ -92,9 +101,9 @@ async function writeAzureProject(store, memberId, plan) {
   throw projectError(409, 'PROJECT_CHANGED', 'The Project changed. Refresh and retry.');
 }
 
-async function saveAzureProject(store, memberId, project, { expected } = {}) {
+async function saveAzureProject(store, memberId, project, options) {
   await writeAzureProject(store, memberId, async (partitionKey) => {
-    validateWrite(memberId, project, await listAzureProjects(store, memberId), expected);
+    validateWrite(memberId, project, await listAzureProjects(store, memberId), options);
     return ['upsert', { partitionKey, rowKey: project.projectId, payloadJson: JSON.stringify(project) }, 'Replace'];
   });
   return structuredClone(project);

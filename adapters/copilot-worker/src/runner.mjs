@@ -42,6 +42,7 @@ import {
   isToolAllowedUnderLocalEditPolicy,
   isTurnLifecycleToolName,
   SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
+  SUPER_MASTER_PROJECT_TOOLS,
   isPermissionAllowedUnderLocalEditPolicy,
   isRestrictedToolMode,
   READONLY_EXCLUDED_TOOLS,
@@ -151,6 +152,15 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
   return Boolean(normalized) && normalized === scope;
 }
 
+function isLocalProjectToolRequest(req, lowerToolName) {
+  return SUPER_MASTER_PROJECT_TOOLS.has(lowerToolName) && !req.serverName
+    && String(req.kind || '').trim().toLowerCase() !== 'mcp';
+}
+
+function isOtherHubOrchestrationTool(lowerToolName) {
+  return SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName) && !SUPER_MASTER_PROJECT_TOOLS.has(lowerToolName);
+}
+
 function readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName) {
   const nameServer = extractHookMcpServerPrefix(lowerToolName);
   if (!isAdoMcpServer(nameServer) && !isAdoMcpServer(req.serverName)) return null;
@@ -171,7 +181,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
   if (isTurnLifecycleToolName(lowerToolName)) return isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
-    if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
+    if (isOtherHubOrchestrationTool(lowerToolName)) return false;
     if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
       return false;
     }
@@ -2094,10 +2104,13 @@ export function createCopilotRunner({
       ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
+    const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
     const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter((spec) => !readonly
-        || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly', { kind: 'custom-tool' }))
+      ? ctx.hubTools.filter(({ name }) => (ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
+        && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))
       : [];
+    const registeredProjectTools = new Set(allowedHubToolSpecs.map(({ name }) => name)
+      .filter((name) => SUPER_MASTER_PROJECT_TOOLS.has(name)));
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
       toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy }),
@@ -2299,6 +2312,9 @@ export function createCopilotRunner({
         });
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
+      const canInvokeProjectTool = (req, name, kind) => registeredProjectTools.has(name)
+        && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
+        && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
       const wrapAtToolBoundary = (req = {}, failed = false) => {
         const { toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
@@ -2348,7 +2364,8 @@ export function createCopilotRunner({
             : policyDecision;
         },
         readonlyPreToolUse: (req, rawToolName, lowerToolName) => {
-          if (!readonly && !isNoTools) return;
+          const projectTool = isLocalProjectToolRequest(req, lowerToolName);
+          if (!readonly && !isNoTools && !projectTool) return;
           if (isNoTools || (lowerToolName === 'ask_user' && !hasUserInputHandler)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
@@ -2370,7 +2387,7 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy denied this lifecycle tool call.' };
           }
-          if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
+          if (isAsk && isOtherHubOrchestrationTool(lowerToolName)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
               kind: 'pre_tool_use',
@@ -2378,6 +2395,13 @@ export function createCopilotRunner({
               reasonCode: 'ask_hub_orchestration_blocked',
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
+          }
+          if (projectTool) {
+            // Returning 'ask' would strip native permission provenance.
+            if (canInvokeProjectTool(req, rawToolName, req.kind ?? 'hook')) return;
+            logAndRecordDenial({ phase: 'pre_tool_use', kind: 'pre_tool_use', toolName: rawToolName,
+              reasonCode: 'chief_project_scope_denied' });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'This tool is limited to the current Owner Chief turn.' };
           }
           const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk, mcpScope?.name);
           if (adoPermission === false || isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
@@ -2410,6 +2434,7 @@ export function createCopilotRunner({
         onPermissionRequest: async (req) => {
           activity.touch();
           const reqToolName = String((req && req.toolName) || '').trim();
+          const lowerToolName = reqToolName.toLowerCase();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
           const toolName = reqToolName || reqKind || 'tool';
           if (execMode === 'no_tools') {
@@ -2420,6 +2445,12 @@ export function createCopilotRunner({
               reasonCode: 'no_tools_isolation',
             });
             return denyTool('No-tools game isolation: answer directly without calling tools.');
+          }
+          if (isLocalProjectToolRequest(req, lowerToolName)) {
+            if (canInvokeProjectTool(req, reqToolName, reqKind)) return { kind: 'approve-once' };
+            logAndRecordDenial({ phase: 'permission_request', kind: reqKind, toolName,
+              reasonCode: 'chief_project_scope_denied' });
+            return denyTool('This tool is limited to the current Owner Chief turn.');
           }
           if (readonly) {
             if (reqKind === 'hook') {
@@ -2439,7 +2470,7 @@ export function createCopilotRunner({
                 ? 'Tool is outside the scoped Super Master ask.'
                 : 'Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
             }
-            if (isAsk && (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(reqToolName.toLowerCase())
+            if (isAsk && (isOtherHubOrchestrationTool(lowerToolName)
               || reqKind === 'custom-tool' || (reqKind === 'mcp'
               && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))) {
               logAndRecordDenial({
