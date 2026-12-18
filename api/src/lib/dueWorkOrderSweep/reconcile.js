@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('../anomalyInbox');
 const { hasHumanBoundary } = require('../humanBoundaryGate');
 const { roomSweepSignal, withRoomSweepDeadline } = require('../roomSweepDeadline');
-const { hasPendingVerificationBaseRetry } = require('../workOrderSerialVerification');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('../workOrderSerialVerification');
 const {
   WORK_ORDER_SWEEP_STATES,
   INCONCLUSIVE_STATUSES,
@@ -1063,6 +1063,32 @@ async function persistDueSweepState(store, room, patch, nowMs) {
   }, { preserveUpdatedAt: true });
 }
 
+function rememberVerificationBaseRetry(refs, order) {
+  const { roomId, workOrderId, verificationBaseRetry: { notBefore } } = order;
+  const generation = workOrderGeneration(order).key;
+  if (refs.length < DEFAULT_RESERVED_DUE_CAPACITY && !refs.some((ref) =>
+    ref.roomId === roomId && ref.workOrderId === workOrderId
+      && ref.generation === generation && ref.notBefore === notBefore)) {
+    refs.push({ roomId, workOrderId, generation, notBefore });
+  }
+}
+
+async function dispatchRememberedVerificationBaseRetry(store, ref, nowMs, trigger) {
+  const { roomId, workOrderId, generation, notBefore } = ref;
+  const matches = (order) => isVerificationBaseRetryDue(order, nowMs)
+    && Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')
+    && workOrderGeneration(order).key === generation && order.verificationBaseRetry.notBefore === notBefore;
+  const order = await store.getWorkOrder(roomId, workOrderId);
+  if (!matches(order)) return true;
+  const result = await trigger(store, roomId, order, {
+    nowMs,
+    preparationGuard: (latest, leaseUntil) => Boolean(leaseUntil)
+      || (matches(latest) && latest.dispatchedBySuperMasterSessionId === order.dispatchedBySuperMasterSessionId
+        && latest.ownerKind === order.ownerKind && isDeepStrictEqual(latest.verificationBaseRetry, order.verificationBaseRetry)),
+  });
+  return !matches(result?.workOrder || order);
+}
+
 module.exports = {
   DUE_SWEEP_PAGE_SIZE,
   DEFAULT_RESERVED_DUE_CAPACITY,
@@ -1078,4 +1104,6 @@ module.exports = {
   listWorkOrdersPageIsolated,
   collectDuePriorityCandidates,
   persistDueSweepState,
+  rememberVerificationBaseRetry,
+  dispatchRememberedVerificationBaseRetry,
 };

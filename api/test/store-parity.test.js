@@ -1137,6 +1137,34 @@ test('an Azure room sweep losing the CAS on an expired row cannot erase its chec
   assert.deepEqual(await a.claimRoomBatchSweep(122_000, 242_000), { cursor }, 'expired replacement lease retains cursor');
 });
 
+test('verification retry shares the scan fence but does not wait for or move the scan throttle', async (t) => {
+  for (const [label, grabStores] of [
+    ['memory', () => { const store = new MemoryStore(); return [store, store]; }],
+    ['Azure', () => {
+      const store = createAzureStore();
+      return [store, Object.assign(createAzureStore(), { sessionsTable: store.sessionsTable })];
+    }],
+  ]) await t.test(label, async () => {
+    const [a, b] = grabStores();
+    const cursor = { roomId: 'room', baseRetries: [{ roomId: 'room', workOrderId: 'retry' }] };
+    const options = { baseRetryOnly: true };
+    assert.equal(await a.claimRoomBatchSweep(1_000, 121_000, options), false, 'no pending retry');
+    assert.ok(await a.claimRoomBatchSweep(1_000, 121_000));
+    assert.equal(await b.claimRoomBatchSweep(2_000, 122_000, options), false, 'scan owns the lease');
+    assert.equal(await a.finishRoomBatchSweep(121_000, 61_000, cursor), true);
+    const claims = await Promise.all([a, b].map((s) => s.claimRoomBatchSweep(2_000, 122_000, options)));
+    assert.deepEqual(claims.filter(Boolean), [{ cursor, nextScanAt: 61_000 }]);
+    assert.equal(await a.claimRoomBatchSweep(61_000, 181_000), false, 'retry owns the lease');
+    const recovered = await b.claimRoomBatchSweep(122_000, 242_000, options);
+    assert.deepEqual(recovered, { cursor, nextScanAt: 61_000 }, 'expired retry leaves the checkpoint intact');
+    assert.equal(await a.finishRoomBatchSweep(122_000, 61_000, null), false);
+    const { baseRetries, ...remaining } = recovered.cursor;
+    assert.equal(await b.finishRoomBatchSweep(242_000, recovered.nextScanAt, remaining), true);
+    assert.equal(await a.claimRoomBatchSweep(123_000, 243_000, options), false, 'drained cursor has no retry');
+    assert.deepEqual(await a.claimRoomBatchSweep(123_000, 243_000), { cursor: remaining });
+  });
+});
+
 test('room sweep keyset pages agree across stores despite inserts, deletes and reordered activity', async () => {
   for (const store of [new MemoryStore(), createAzureStore()]) {
     for (const id of ['z', 'a', 'Z']) {

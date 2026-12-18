@@ -6,8 +6,8 @@ import { test } from 'node:test';
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
-test('sidebar mounts Projects after Favorites without changing the order of other navigation', () => {
-  const expected = ['super-master', 'favorites', 'projects', 'machines', 'rooms', 'game-room'];
+test('sidebar section order excludes Favorites and mounts Projects before Machines', () => {
+  const expected = ['super-master', 'projects', 'machines', 'rooms', 'game-room'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -18,17 +18,35 @@ test('sidebar mounts Projects after Favorites without changing the order of othe
   const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
-  const nodes = { smSec: expected[0], renderFavoritesSection: () => expected[1], isMachineViewActive: false,
-    window: { HubProjects: { section: () => expected[2] } }, embedMode: false, state: {}, api() {},
-    isGameRoomActive: false, activeSession: null,
-    loadSessions() {}, selectSession() {}, toggleSidebar() {}, projectInboxOptions() {}, changeProjectLeadPhase() {},
-    machinesSec: expected[3], roomSec: expected[4], gameNavSec: expected[5] };
+  const nodes = { smSec: expected[0], projectSection: expected[1],
+    machinesSec: expected[2], roomSec: expected[3], gameNavSec: expected[4] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
   assert.deepEqual(mounted, expected);
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
-    ['favoritesSection', 'empty', 'section', 'offlineSection']);
+    ['empty', 'section', 'offlineSection']);
+});
+
+test('ordinary sidebar session reads ignore stale responses and respond to account changes', async () => {
+  const state = { member: { memberId: 'owner' } };
+  const pending = [];
+  const context = vm.createContext({ state, api: (route) => {
+    assert.equal(route, '/api/sessions');
+    return new Promise((resolve) => pending.push(resolve));
+  } });
+  vm.runInContext(app.slice(app.indexOf('  let sidebarSessionsRequest'), app.indexOf('  function createMachineSessionItem(')), context);
+  const older = context.fetchSidebarSessions();
+  const newer = context.fetchSidebarSessions();
+  const response = { memberId: 'owner', sessions: [{ sessionId: 'latest' }] };
+  pending[1](response);
+  assert.equal(await newer, response);
+  pending[0]({ memberId: 'owner', sessions: [] });
+  assert.equal(await older, null);
+  const beforeSwitch = context.fetchSidebarSessions();
+  state.member = { memberId: 'member' };
+  pending[2](response);
+  await assert.rejects(beforeSwitch, /账号已切换/);
 });
 
 test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {
@@ -656,165 +674,4 @@ test('renderMessages guards hidden messages, empty assistant rows, and orphan co
 
 test('turn.done suppresses completed trace retention for silent empty replies', () => {
   assert.match(app, /hasSilentEmptyReply[\s\S]*?env\.payload\.length === 0/);
-});
-
-test('sidebar Collapse All / Expand All includes Favorites, tracks aggregate state, and persists fold preference (#335)', () => {
-  const storage = new Map();
-  const makeEl = () => {
-    const classes = new Set();
-    const attrs = new Map();
-    return {
-      title: '',
-      classList: {
-        toggle: (name, force) => { if (force) classes.add(name); else classes.delete(name); },
-        contains: (name) => classes.has(name),
-      },
-      setAttribute: (name, value) => attrs.set(name, String(value)),
-      getAttribute: (name) => attrs.get(name) ?? null,
-    };
-  };
-  const els = {
-    sidebarFoldAllBtn: makeEl(),
-    sidebarFoldCollapseIcon: makeEl(),
-    sidebarFoldExpandIcon: makeEl(),
-  };
-  const state = {
-    member: { memberId: 'owner' },
-    foldableWorkspaceKeys: ['h1:ws1'],
-    foldableMachineKeys: ['box'],
-    foldableAgentIds: ['h1'],
-    hasFoldableFavorites: true,
-    hasFoldableRooms: true,
-    hasFoldableGameRooms: true,
-    anyWorkspaceExpanded: true,
-    roomsCollapsed: false,
-    gameRoomsCollapsed: false,
-    gameRoom: { expandedGameTypes: new Set(['undercover']) },
-    machinesSectionCollapsed: false,
-    collapsedMachines: new Set(),
-    collapsedAgents: new Set(),
-    expandedSessionLists: new Set(['h1:ws1']),
-    workspaceExpandPref: { 'h1:ws1': true },
-  };
-  const favView = { collapsed: false };
-  let renders = 0;
-  const context = vm.createContext({
-    state,
-    els,
-    nav: (key) => ({ expandAll: 'Expand all', collapseAll: 'Collapse all' }[key] || key),
-    localStorage: {
-      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-      setItem: (k, v) => storage.set(k, String(v)),
-    },
-    currentFavorites: () => favView,
-    renderSessions: () => {
-      renders += 1;
-      state.anyWorkspaceExpanded = (state.hasFoldableFavorites && !favView.collapsed)
-        || (state.hasFoldableRooms && !state.roomsCollapsed)
-        || (state.hasFoldableGameRooms && !state.gameRoomsCollapsed)
-        || !state.machinesSectionCollapsed;
-      context.updateSidebarFoldAllButton();
-    },
-  });
-  vm.runInContext(
-    app.slice(app.indexOf('  const WORKSPACE_FOLD_STORAGE_KEY'), app.indexOf('  const MACHINE_ORDER_STORAGE_KEY')),
-    context,
-  );
-  vm.runInContext(
-    app.slice(app.indexOf('  function loadFavoritesCollapsed('), app.indexOf('  function loadStringOrder(')),
-    context,
-  );
-  vm.runInContext(
-    app.slice(app.indexOf('  function saveWorkspaceExpandPref('), app.indexOf('  function uncollapseMachineForHost(')),
-    context,
-  );
-  vm.runInContext(
-    app.slice(app.indexOf('  function hasFoldableSidebarSections('), app.indexOf('  function sliceVisibleWorkspaceSessions(')),
-    context,
-  );
-
-  assert.equal(context.loadFavoritesCollapsed(), false, 'Favorites defaults to expanded when unset');
-  context.updateSidebarFoldAllButton();
-  assert.equal(els.sidebarFoldAllBtn.getAttribute('aria-label'), 'Collapse all');
-  assert.equal(els.sidebarFoldCollapseIcon.classList.contains('hidden'), false);
-  assert.equal(els.sidebarFoldExpandIcon.classList.contains('hidden'), true);
-
-  // Collapse All folds Favorites together with all other sidebar groups and persists it.
-  context.toggleAllWorkspaces();
-  assert.equal(renders, 1);
-  assert.equal(favView.collapsed, true);
-  assert.equal(storage.get('hub_favorites_fold_v1'), 'true');
-  assert.equal(context.loadFavoritesCollapsed(), true);
-  assert.equal(state.roomsCollapsed, true);
-  assert.equal(state.gameRoomsCollapsed, true);
-  assert.equal(state.machinesSectionCollapsed, true);
-  assert.equal(state.workspaceExpandPref['h1:ws1'], false);
-  assert.equal(els.sidebarFoldAllBtn.getAttribute('aria-label'), 'Expand all');
-  assert.equal(els.sidebarFoldCollapseIcon.classList.contains('hidden'), true);
-  assert.equal(els.sidebarFoldExpandIcon.classList.contains('hidden'), false);
-
-  // Opening only Favorites flips aggregate state back to Collapse All.
-  context.setFavoritesCollapsed(false);
-  context.renderSessions();
-  assert.equal(storage.get('hub_favorites_fold_v1'), 'false');
-  assert.equal(state.anyWorkspaceExpanded, true);
-  assert.equal(els.sidebarFoldAllBtn.getAttribute('aria-label'), 'Collapse all');
-
-  // Collapse All from Favorites-only-open state folds Favorites again, then Expand All opens everything.
-  context.toggleAllWorkspaces();
-  assert.equal(favView.collapsed, true);
-  assert.equal(storage.get('hub_favorites_fold_v1'), 'true');
-  assert.equal(els.sidebarFoldAllBtn.getAttribute('aria-label'), 'Expand all');
-
-  // Simulate machinesSectionCollapsed skipping foldableWorkspaceKeys collection during renderSessions.
-  state.foldableWorkspaceKeys = [];
-  context.toggleAllWorkspaces();
-  assert.equal(favView.collapsed, false);
-  assert.equal(storage.get('hub_favorites_fold_v1'), 'false');
-  assert.equal(context.loadFavoritesCollapsed(), false);
-  assert.equal(state.roomsCollapsed, false);
-  assert.equal(state.gameRoomsCollapsed, false);
-  assert.equal(state.machinesSectionCollapsed, false);
-  assert.equal(state.workspaceExpandPref['h1:ws1'], true);
-  assert.equal(els.sidebarFoldAllBtn.getAttribute('aria-label'), 'Collapse all');
-
-  // Favorites alone still makes the sidebar-wide toggle available.
-  state.foldableWorkspaceKeys = [];
-  state.foldableMachineKeys = [];
-  state.foldableAgentIds = [];
-  state.hasFoldableRooms = false;
-  state.hasFoldableGameRooms = false;
-  assert.equal(context.hasFoldableSidebarSections(), true);
-
-  // When Favorites is unavailable (e.g. embed/signed-out), toggleAllWorkspaces does not clobber stored preference.
-  storage.set('hub_favorites_fold_v1', 'true');
-  state.hasFoldableFavorites = false;
-  state.hasFoldableRooms = true;
-  state.anyWorkspaceExpanded = false;
-  context.toggleAllWorkspaces();
-  assert.equal(storage.get('hub_favorites_fold_v1'), 'true');
-
-  // Storage failures never throw during read/write and preserve in-memory Favorites fold state.
-  const denyContext = vm.createContext({
-    localStorage: {
-      getItem: () => { throw new Error('denied'); },
-      setItem: () => { throw new Error('denied'); },
-    },
-    currentFavorites: () => favView,
-  });
-  vm.runInContext(
-    app.slice(app.indexOf('  const WORKSPACE_FOLD_STORAGE_KEY'), app.indexOf('  const MACHINE_ORDER_STORAGE_KEY')),
-    denyContext,
-  );
-  vm.runInContext(
-    app.slice(app.indexOf('  function loadFavoritesCollapsed('), app.indexOf('  function loadStringOrder(')),
-    denyContext,
-  );
-  vm.runInContext(
-    app.slice(app.indexOf('  function saveFavoritesCollapsed('), app.indexOf('  function uncollapseMachineForHost(')),
-    denyContext,
-  );
-  assert.equal(denyContext.loadFavoritesCollapsed(), false);
-  denyContext.setFavoritesCollapsed(true);
-  assert.equal(favView.collapsed, true);
 });

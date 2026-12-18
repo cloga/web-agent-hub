@@ -8,8 +8,8 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
-  const one = '.workspace-sessions .has-favorite-star:has(.tree-session-actions > button:only-child)';
-  const two = '.workspace-sessions .has-favorite-star:has(.tree-session-actions > button + button)';
+  const one = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button:only-child)';
+  const two = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button + button)';
   const room = '.room-list .tree-session-item:has(.tree-session-actions > button + button)';
   const cases = [
     [one, 'current', 1], [two, 'current', 2], [room, 'current', 2],
@@ -45,7 +45,6 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         const actions = item.querySelector('.tree-session-actions');
         const box = actions.getBoundingClientRect();
         const fade = getComputedStyle(actions, '::before');
-        const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
         const buttons = [...actions.querySelectorAll('button')];
         const rowBox = row.getBoundingClientRect();
         const itemStyle = getComputedStyle(item);
@@ -64,11 +63,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
           fitsButtons: Math.abs(box.width - buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)) <= 0.1,
           rowHeight: rowBox.height, titleWidth: title.width,
           clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(fade.width) }, title),
-          hasStar: Boolean(star),
-          starClear: !star || (separate(star, title) && separate(star, box)),
-          starAlignedWithActions: !star || centered(star, box),
           singleRow: centered(title, box) && centered(title, rowBox),
-          fallbackSpaced: title.top - rowBox.top >= 4 && box.top > title.bottom && rowBox.bottom - box.bottom >= 4,
         };
       })()`);
       const idle = await measure();
@@ -88,7 +83,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         else row.setAttribute('aria-current', current);
         item.parentElement.style.inlineSize = inlineSize;
       })()`);
-      results.push({ label, state, count, star: selector !== room, mobile: touch || viewport <= 768, idle, hover, focus });
+      results.push({ label, state, count, mobile: touch || viewport <= 768, idle, hover, focus });
     }
   }
   await evaluate(`(() => {
@@ -101,7 +96,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage }) {
+export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage }) {
   const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
@@ -224,7 +219,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     await evaluate(directHistoryJs);
     await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
+      refreshSessionsStatus, deleteWebSession, toggleSidebar,
       renderMessages, buildSuperMasterOrders, handleHubEvent, upsertSessionStream,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
@@ -352,7 +347,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             .every((el) => (el.title || '').includes((el.querySelector('.tree-session-title')?.textContent || el.textContent).trim())),
           actionTargets: [...document.querySelectorAll('.tree-session-item button:not(.tree-session-row)')]
             .map((el) => ({ width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height })),
-          starCount: document.querySelectorAll('.workspace-sessions .favorite-star').length,
           idleActions: q('.tree-session-actions') ? getComputedStyle(q('.tree-session-actions')).opacity : null,
         };
       })()`);
@@ -366,7 +360,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions?.getBoundingClientRect();
-          const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
             || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
           return {
@@ -374,7 +367,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             actions: actions ? getComputedStyle(actions).opacity : null,
             metadata: item.querySelector('.tree-session-meta') ? getComputedStyle(item.querySelector('.tree-session-meta')).visibility : null,
             clearOfTitle: box ? separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title) : false,
-            starClear: !star || (separate(star, title) && (!box || separate(star, box))),
           };
         })()`);
         const idle = await measureInteraction();
@@ -402,10 +394,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (!touch && sidebar === 288) {
         metrics.wideSingleRow = await evaluate(`(() => {
           document.documentElement.style.setProperty('--sidebar-width', '340px');
-          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const item = document.querySelector('.workspace-sessions .tree-session-item:has(.tree-session-actions)');
           const row = item.querySelector('.tree-session-row').getBoundingClientRect();
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
-          const star = item.querySelector('.favorite-star').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
@@ -414,16 +405,14 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             rowHeight: row.height,
             titleWidth: title.width,
             clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
-            starClear: separate(star, title) && separate(star, box),
           };
           document.documentElement.style.setProperty('--sidebar-width', '288px');
           return result;
         })()`);
         await send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
         metrics.narrowDesktop = await evaluate(`(() => {
-          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const item = document.querySelector('.workspace-sessions .tree-session-item:has(.tree-session-actions)');
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
-          const star = item.querySelector('.favorite-star').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
@@ -431,8 +420,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           return {
             titleWidth: title.width,
             clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
-            starClear: separate(star, title) && separate(star, box),
-            starAlignedWithActions: Math.abs(star.top - box.top) <= 1,
           };
         })()`);
         metrics.actionRows.push(...await measureSessionActionRows({ send, evaluate, viewport: 768, touch: false }));
@@ -560,39 +547,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (verifyExperiencePage) await verifyExperiencePage(evaluate, viewport);
       if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport);
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
-      if (verifyFavoritesPage && (viewport <= 390 || sidebar === 280)) await verifyFavoritesPage(evaluate, viewport, {
-        async activate(selector, keyboard = false) {
-          const point = await evaluate(`(() => {
-            const el = document.querySelector(${JSON.stringify(selector)});
-            if (!el) throw new Error('Missing Favorites control: ' + ${JSON.stringify(selector)});
-            el.scrollIntoView({ block: 'center' });
-            if (${keyboard}) el.focus();
-            const rect = el.getBoundingClientRect();
-            return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-          })()`);
-          if (keyboard) {
-            const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-            await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
-            await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
-          } else if (touch) {
-            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-          } else {
-            // A real pointer enters the row before pressing a hover-revealed action.
-            await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
-            assert.ok(await evaluate(`document.querySelector(${JSON.stringify(selector)}).contains(document.elementFromPoint(${point.x}, ${point.y}))`),
-              `Favorites control is not hit-testable after hover: ${selector}`);
-            await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
-            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
-          }
-        },
-        async capture() {
-          if (!artifactDir) return;
-          fs.mkdirSync(artifactDir, { recursive: true });
-          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
-          fs.writeFileSync(path.join(artifactDir, `favorites-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
-        },
-      });
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
       results.push(metrics);
     }

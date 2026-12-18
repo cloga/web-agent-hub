@@ -28,7 +28,7 @@ const {
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
   fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta,
   rolloverSuperMasterSession, buildStoredHandover, INTERNAL_SUPER_MASTER_ROLES,
-  watchBatchProperties, currentExecutor, sweepMemoryPage, observeCommittedOperations,
+  watchBatchProperties, planRoomBatchSweepClaim, currentExecutor, sweepMemoryPage, observeCommittedOperations,
 } = require('./storeShared');
 
 class MemoryStore {
@@ -84,15 +84,23 @@ class MemoryStore {
     return true;
   }
 
-  async claimRoomBatchSweep(nowMs, leaseUntil) {
-    if (this.roomBatchSweepNotBefore > nowMs) return false;
+  async claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly = false } = {}) {
+    const claim = planRoomBatchSweepClaim(this.roomBatchSweepCursor ?? null, nowMs, {
+      notBefore: this.roomBatchSweepNotBefore, retryReady: this.roomBatchRetryReady,
+      nextScanAt: this.roomBatchNextScanAt, baseRetryOnly,
+    });
+    if (!claim) return false;
     this.roomBatchSweepNotBefore = leaseUntil;
-    return { cursor: structuredClone(this.roomBatchSweepCursor ?? null) };
+    this.roomBatchRetryReady = false;
+    this.roomBatchNextScanAt = claim.nextScanAt;
+    return structuredClone(claim);
   }
 
   async finishRoomBatchSweep(leaseUntil, nextAt, cursor = null) {
     if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
     this.roomBatchSweepNotBefore = nextAt;
+    this.roomBatchRetryReady = Boolean(cursor?.baseRetries?.length);
+    this.roomBatchNextScanAt = undefined;
     this.roomBatchSweepCursor = structuredClone(cursor);
     return true;
   }

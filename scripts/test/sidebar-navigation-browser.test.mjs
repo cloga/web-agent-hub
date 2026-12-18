@@ -25,6 +25,7 @@ for (const width of [360, 1280]) {
       const { pathname } = new URL(request.url());
       const json = (body) => route.fulfill({ json: body });
       if (pathname === '/api/auth/me') return json({ authenticated: true, member });
+      if (pathname === '/api/projects') return json({ projects: [] });
       if (pathname === '/api/fleet/health') {
         assert.equal(member.role, 'owner');
         return json({
@@ -134,6 +135,7 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
         settings = patch.reset ? defaults : { brand: brandPatch, roles };
         return json({ branding: settings });
       }
+      if (pathname === '/api/projects') return json({ projects: [] });
       if (pathname === '/api/hosts') return json({ hosts: [{ hostId: 'host', displayName: 'Test agent', adapterType: 'dsh', online: true }] });
       if (pathname === '/api/sessions') return json({ sessions });
       if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
@@ -227,27 +229,27 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['收藏', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+  'zh-CN': { heads: ['项目', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Favorites', 'Machines', 'Group Chat', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+  en: { heads: ['Projects', 'Machines', 'Group Chat', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
 const current = '.session-list [aria-current="true"]';
+const projectTitle = 'Flight Review'.repeat(12);
+const projectRepo = `dev.azure.com/o365exchange/o365%20core/flightreview-${'long-branch-name-'.repeat(8)}`;
 
 async function seed(page, touch) {
   await page.evaluate(renderLocalState, 'idle');
   await page.evaluate(() => {
-    const { state, currentFavorites, renderSessions } = window.uxFixture;
+    const { state, renderSessions } = window.uxFixture;
+    state.member.role = 'owner';
     const now = Date.now();
     const items = [0, 7, 180, 1440].map((minutes, i) => ({
       sessionId: i ? `history-${i}` : 'chat', hostId: 'host-0', workspaceId: 'repo',
       title: ['Chat', 'Build', 'Review', 'Archive'][i], updatedAt: new Date(now - minutes * 60_000).toISOString(),
     }));
     state.sessions = [...items, { sessionId: 'room', kind: 'room', title: 'Team', participants: [] }];
-    currentFavorites().snapshot = { memberId: state.member.memberId, revision: 1,
-      items: items.map((item, i) => ({ ...item, key: JSON.stringify([item.sessionId]), machine: 'Box', agent: 'DSH',
-        workspaceTitle: 'Demo', online: true, busy: i === 1 })) };
     // Include a finished game: the capsule counts live games, not total games.
     state.gameRoom.games = Array.from({ length: 6 }, (_, i) => ({ gameType: 'undercover', gameId: `g${i}`,
       title: `Board ${i}`, phase: i === 5 ? 'finished' : 'active', round: 1 }));
@@ -264,13 +266,18 @@ async function checkCopy(page, language) {
   assert.equal(await page.locator('html').getAttribute('lang'), language);
   assert.deepEqual(await page.locator(`${header} .sidebar-section-title`).allTextContents(), expected.heads);
   assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
-  assert.deepEqual(await page.locator('.favorite-open .tree-session-time').allTextContents(), expected.times);
+  for (const [i, title] of ['Chat', 'Build', 'Review', 'Archive'].entries()) {
+    const row = page.locator('.machines-section .tree-session-row').filter({
+      has: page.getByText(title, { exact: true }),
+    });
+    assert.equal(await row.locator('.tree-session-time').textContent(), expected.times[i]);
+  }
   assert.equal(await page.locator('.game-entity-count').first().textContent(), expected.count);
-  for (const selector of ['.game-entity-row .room-create-btn', '.favorite-more', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
+  for (const selector of ['.game-entity-row .room-create-btn', '.project-section .room-create-btn', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
     const label = await page.locator(selector).first().getAttribute('aria-label');
     assert.ok(label && /\p{Script=Han}/u.test(label) === (language === 'zh-CN'), `${language}: ${selector} aria-label: ${label}`);
   }
-  for (const selector of [header, '.game-entity-main', '.favorite-open']) {
+  for (const selector of [header, '.game-entity-main']) {
     const titles = await page.locator(selector).evaluateAll(nodes => nodes.map(n => n.title));
     assert.ok(titles.length && titles.every(text => text && /\p{Script=Han}/u.test(text) === (language === 'zh-CN')),
       `${language}: ${selector} titles: ${titles}`);
@@ -282,7 +289,7 @@ async function checkSidebarLanguage(page, language) {
   const leaks = await page.locator('#sidebar').evaluate((sidebar, language) => {
     // Fixture-provided names are intentionally English; brand/product names may remain unchanged in Chinese.
     const wrong = language === 'en' ? /\p{Script=Han}/u :
-      /\b(?:Favorites|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|spectate|rounds?|remove favorite|reorder|rename|delete)\b/i;
+      /\b(?:Projects|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|new project|spectate|rounds?|reorder|rename|delete)\b/i;
     const found = [];
     for (const el of [sidebar, ...sidebar.querySelectorAll('*')]) {
       if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;
@@ -449,7 +456,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         return json({ item: items[0] });
       }
       if (pathname === '/api/sessions') return json({
-        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean), favorites: { memberId: 'probe', revision: 1, items: [] },
+        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean),
       });
       const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
       if (endpoint === 'messages') {
@@ -475,7 +482,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await page.locator('#app-view').waitFor();
     if (touch) await page.locator('#menu-btn').tap();
     const section = page.locator('.project-section');
-    await section.locator('summary').click();
+    const header = section.locator(':scope > .sidebar-section-header');
+    const disclosure = header.locator('.sidebar-section-title-wrap');
+    await disclosure.waitFor();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
+    assert.equal(await disclosure.locator('svg.sidebar-section-icon').count(), 1);
+    await disclosure.press('Enter');
     const platform = section.getByRole('button', { name: /Platform.*acme\/platform/ });
     await platform.waitFor();
     const dialog = page.locator('.project-dialog[open]');
@@ -503,7 +515,11 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await expectDetails('Changed name', 'platform');
     await dialog.getByRole('button', { name: /^(关闭|Close)$/ }).click();
 
-    const create = section.getByRole('button', { name: english ? 'New project' : '新建项目', exact: true });
+    const create = header.getByRole('button', { name: english ? 'New project' : '新建项目', exact: true });
+    assert.equal(await create.locator('svg').count(), 1);
+    assert.equal(await create.getAttribute('title'), english ? 'New project' : '新建项目');
+    assert.equal(await section.getByRole('button', { name: english ? 'New project' : '新建项目', exact: true }).count(), 1);
+    await disclosure.click();
     await create.click();
     await preferred.locator('option[value="host-0"]').waitFor({ state: 'attached' });
     assert.equal(await preferred.locator('option').first().textContent(), english ? 'Automatic (no preference)' : '自动选择（不指定）');
@@ -557,6 +573,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await expectDetails('Another-Repo', 'keep-this-slug');
     await dialog.getByRole('button', { name: /^(关闭|Close)$/ }).click();
     if (english) await page.locator('#sidebar-language-btn').click();
+    await disclosure.click();
     await platform.click();
     await page.waitForURL((url) => url.searchParams.get('session') === 's_coord');
     assert.equal(bindings, 1);
@@ -683,6 +700,36 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await previous.waitFor();
     assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
     assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
+    await page.waitForLoadState('networkidle');
+    if (touch) await page.locator('#menu-btn').tap();
+    await disclosure.click();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');
+    const [chiefHistory] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions/chief/messages'),
+      page.locator('.sm-entry-btn').click(),
+    ]);
+    assert.equal(chiefHistory.status(), 200);
+    await chiefHistory.finished();
+    await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    await page.waitForLoadState('networkidle');
+    await page.goto(`${site.url}/?session=${successorId}`);
+    await previous.waitFor();
+    if (touch) await page.locator('#menu-btn').tap();
+    const selected = section.locator('.project-list-item[aria-current="true"]');
+    await selected.waitFor();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'true', 'entering the coordinator unfolds Projects');
+    for (const theme of ['tech', 'business', 'playful']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await checkCurrent(page, '.project-list-item');
+      const settings = selected.locator('..').locator('.project-row-settings');
+      await selected.press('Tab');
+      assert.deepEqual(await settings.evaluate(async (el) => {
+        await Promise.all(el.getAnimations().map(a => a.finished.catch(() => {})));
+        return [el.matches(':focus-visible'), getComputedStyle(el).opacity];
+      }), [true, '1']);
+      assert.equal((await settings.boundingBox()).width, 28);
+    }
+    await capture('sidebar');
     assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
@@ -722,12 +769,12 @@ for (const [width, touch] of [[1280, false], [360, true]]) {
       const { pathname } = new URL(route.request().url());
       const json = (body) => route.fulfill({ json: body });
       if (pathname === '/api/auth/me') return json({ authenticated: true, member: { memberId: 'probe', role: 'owner' } });
+      if (pathname === '/api/projects') return json({ projects: [] });
       if (pathname === '/api/hosts') return json({ hosts: [{
         hostId: 'worker', displayName: 'Worker', adapterType: touch ? 'copilot-cli' : 'dsh', online: true,
         workspaceTree: [{ workspaceId: 'repo', title: 'Repo', sessions: [{ sessionId: 'native-execution', title: 'Native execution', updatedAt }] }],
       }] });
-      if (pathname === '/api/sessions') return json({ memberId: 'probe', sessions,
-        favorites: { memberId: 'probe', revision: 1, items: [] } });
+      if (pathname === '/api/sessions') return json({ memberId: 'probe', sessions });
       if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
       if (pathname === '/api/super-master/work-orders') return json({ workOrders: [order], hasMore: false, total: 1, offset: 0 });
       const [, id, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|queue)$/) || [];
@@ -785,16 +832,16 @@ async function checkLayout(page) {
   assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
   `four headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
-  const xs = await page.locator('.favorite-open .tree-session-title, .game-entity-name, .machine-group-name, .room-list .tree-session-title')
+  const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
-  assert.ok(xs.length >= 9 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
+  assert.ok(xs.length === 6 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
   const clips = await page.evaluate(() => {
     const drawer = document.querySelector('.sidebar').getBoundingClientRect();
     const problems = [];
     if (document.documentElement.scrollWidth > innerWidth || drawer.left < -1 || drawer.right > innerWidth + 1) {
       problems.push({ viewport: innerWidth, document: document.documentElement.scrollWidth, drawer: [drawer.left, drawer.right] });
     }
-    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.favorite-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
+    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.project-list-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
       const box = el.getBoundingClientRect();
       if (box.width && (el.scrollWidth > el.clientWidth + 1 || box.left < drawer.left - 1 || box.right > drawer.right + 1)) problems.push(el.className);
     }
@@ -808,7 +855,7 @@ async function checkLayout(page) {
 }
 
 async function checkDisclosures(page, language) {
-  for (const [section, count] of [['favorites', 4], ['machines', 2], ['rooms', 1], ['games', 3]]) {
+  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 3]]) {
     const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
     const badge = button.locator('.sidebar-section-count:visible');
     assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);
@@ -830,20 +877,23 @@ async function checkDisclosures(page, language) {
 
 async function checkCurrent(page, selector) {
   const selected = page.locator(current);
-  assert.equal(await selected.count(), 1, 'one current location, even when its favorite and source are both present');
+  assert.equal(await selected.count(), 1, 'exactly one current location');
   assert.equal(await selected.evaluate((el, selector) => el.matches(selector), selector), true, `expected selection at ${selector}`);
-  const paint = await selected.evaluate(el => {
+  const paint = await selected.evaluate(async el => {
     const wrapper = el.matches('.tree-session-item > .tree-session-row') ? el.parentElement : null;
     const target = wrapper || el;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.all(target.getAnimations().map(a => a.finished.catch(() => {})));
     const ref = document.createElement('span');
     ref.style.backgroundColor = `color-mix(in srgb, var(--accent) 12%, ${wrapper ? 'var(--surface)' : 'transparent'})`;
     ref.style.boxShadow = 'inset 2.5px 0 0 var(--accent)';
     target.append(ref);
-    const matches = ['backgroundColor', 'boxShadow'].every(key => getComputedStyle(target)[key] === getComputedStyle(ref)[key])
-      && (!wrapper || getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(el).boxShadow === 'none');
-    ref.remove(); return matches;
+    const styles = (node) => ['backgroundColor', 'boxShadow'].map(key => getComputedStyle(node)[key]);
+    const result = { actual: styles(target), expected: styles(ref), inner: wrapper ? styles(el) : null };
+    ref.remove(); return result;
   });
-  assert.ok(paint, 'current location paints one 12% accent fill and inset 2.5px indicator');
+  assert.deepEqual(paint.actual, paint.expected, 'current location paints one 12% accent fill and inset 2.5px indicator');
+  if (paint.inner) assert.deepEqual(paint.inner, ['rgba(0, 0, 0, 0)', 'none'], 'wrapper owns selection paint');
 }
 
 async function checkActions(page, touch) {
@@ -852,10 +902,7 @@ async function checkActions(page, touch) {
     for (let el = node; el; el = el.parentElement) { const s = getComputedStyle(el); opacity *= s.opacity; if (s.visibility === 'hidden' || s.display === 'none') return 0; }
     return opacity;
   };
-  for (const [rowSelector, open, selector] of [
-    ['.favorite-row', '.favorite-open', '.favorite-star'], ['.favorite-row', '.favorite-open', '.favorite-more'],
-    ['.game-entity-row', '.game-entity-main', '.room-create-btn'],
-  ]) {
+  for (const [rowSelector, open, selector] of [['.game-entity-row', '.game-entity-main', '.room-create-btn']]) {
     const row = page.locator(rowSelector).first(), action = row.locator(selector);
     if (touch) {
       await action.scrollIntoViewIfNeeded();
@@ -883,34 +930,31 @@ async function checkActions(page, touch) {
   }
 }
 
-async function checkAliasNavigation(page, touch) {
+async function checkMachineNavigation(page, touch) {
   const { session, messages } = await page.evaluate(() => ({
-    session: uxFixture.state.sessions.find(s => s.sessionId === 'chat'), messages: uxFixture.state.messages,
+    session: uxFixture.state.sessions.find(s => s.sessionId === 'history-1'), messages: uxFixture.state.messages,
   }));
-  // Only service replies are synthetic. Favorite-open, selectSession, rerender and drawer handlers are real.
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === '/api/sessions' && route.request().method() === 'POST') return route.fulfill({ json: { session } });
     if (path === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
-    if (path === '/api/sessions/chat/messages') return route.fulfill({ json: { messages, session } });
-    if (path === '/api/sessions/chat/queue') return route.fulfill({ json: { sessionId: 'chat', queuedTurns: [], queueVersion: 1 } });
+    if (path === '/api/sessions/history-1/messages') return route.fulfill({ json: { messages, session } });
+    if (path === '/api/sessions/history-1/queue') return route.fulfill({ json: { sessionId: 'history-1', queuedTurns: [], queueVersion: 1 } });
     return route.fallback();
   });
-  await page.locator('.favorite-open').first().click();
-  await page.locator('.favorite-open[aria-current="true"]').waitFor({ state: 'attached' });
+  const build = page.locator('.machines-section .tree-session-row').filter({ has: page.getByText('Build', { exact: true }) });
+  await build.click();
   if (touch) {
     await page.waitForFunction(() => !document.querySelector('.sidebar').classList.contains('open'));
     await page.locator('#menu-btn').tap();
   }
-  await checkCurrent(page, '.favorite-open');
-  await page.locator('.machines-section .tree-session-row').filter({ has: page.getByText('Chat', { exact: true }) }).click();
+  assert.equal(await build.getAttribute('aria-current'), 'true');
   await checkCurrent(page, '.tree-session-row');
 }
 
 async function checkGameNavigation(page, touch) {
   const games = await page.evaluate(() => uxFixture.state.gameRoom.games);
   await page.route('**/api/games', route => route.fulfill({ json: { games } }));
-  const finalGame = { ...games.at(-1), seats: [], events: [], winner: 'civilian' };
+  const finalGame = { ...games.at(-1), seats: [], speeches: [], events: [], winner: 'civilian' };
   await page.route(`**/api/games/${finalGame.gameId}?*`, route => route.fulfill({ json: { game: finalGame, ttsEnabled: false } }));
   const showDrawer = async () => {
     if (touch && !await page.locator('.sidebar.open').count()) await page.locator('#menu-btn').tap();
@@ -935,29 +979,30 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     const browser = await launchBrowser(); t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch, locale, reducedMotion: 'reduce' });
     page.setDefaultTimeout(5000);
+    let ownerProjects = [];
+    await page.route('**/api/projects', route => route.fulfill({ json: { projects: ownerProjects } }));
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.stack));
     await page.goto(site.url); await seed(page, touch);
+    const projectsDisclosure = page.locator('[data-sidebar-disclosure="projects"]');
+    await projectsDisclosure.click();
+    await page.getByText(initial === 'en' ? 'Use + to create a project' : '点 + 新建项目', { exact: true }).waitFor();
+    await projectsDisclosure.click();
+    ownerProjects = [
+      { projectId: 'flight', name: projectTitle, primaryRepo: projectRepo },
+    ];
     assert.equal(await page.evaluate(() => matchMedia('(hover: none)').matches), touch);
     await checkLayout(page); await checkCopy(page, initial); await checkCurrent(page, '.tree-session-row');
     const sm = await page.locator('.sm-entry-btn').evaluate(el => { const s = getComputedStyle(el); return [s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth,s.boxShadow]; });
     assert.deepEqual(sm, ['0px','0px','0px','0px','none'], 'inactive Super Master has no permanent outline');
-    const [smIcon, favIcon] = await Promise.all([
-      page.locator('.super-master-section .sm-entry-icon').evaluate(el => ({
-        tags: [...el.children].map(c => c.tagName.toLowerCase()),
-        html: el.innerHTML,
-      })),
-      page.locator('.favorites-section .sidebar-section-icon').evaluate(el => ({
-        tags: [...el.children].map(c => c.tagName.toLowerCase()),
-        html: el.innerHTML,
-      })),
-    ]);
-    assert.deepEqual(smIcon.tags, ['circle', 'polygon'], 'Super Master uses compass icon (circle + needle), not star');
-    assert.deepEqual(favIcon.tags, ['path'], 'Favorites keeps star path icon');
-    assert.notEqual(smIcon.html, favIcon.html, 'Super Master and Favorites use distinct icons');
-    assert.equal(await page.locator('.favorite-row .session-status-dot').count(), 1, 'only busy Build, not idle history, shows a dot');
-    const dots = await page.locator('.favorite-row .session-status-dot,.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
+    const smIcon = await page.locator('.super-master-section .sm-entry-icon')
+      .evaluate(el => [...el.children].map(c => c.tagName.toLowerCase()));
+    assert.deepEqual(smIcon, ['circle', 'polygon'], 'Super Master keeps its compass icon');
+    assert.equal(await page.locator('.favorites-section, .favorite-star, .has-favorite-star').count(), 0);
+    const dots = await page.locator('.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
       const s = getComputedStyle(n), r = n.getBoundingClientRect(); return [r.width, r.height, s.backgroundColor];
     }));
-    assert.equal(dots.length, 3, 'two online machines and one busy favorite');
+    assert.equal(dots.length, 2, 'two online machines');
     assert.ok(dots.every(([w,h,bg]) => w === 6 && h === 6 && bg !== 'rgba(0, 0, 0, 0)'), `6px solid active dots: ${JSON.stringify(dots)}`);
     await checkActions(page, touch);
     await checkDisclosures(page, initial);
@@ -974,75 +1019,85 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await checkCopy(page, next); await checkCurrent(page, '.tree-session-row');
     await rooms.click(); await checkLayout(page);
     await page.reload(); await seed(page, touch); await checkCopy(page, next);
-    await checkAliasNavigation(page, touch);
+    await checkMachineNavigation(page, touch);
     await checkGameNavigation(page, touch);
-    // Verify top-right Collapse All / Expand All controls Favorites alongside Game Room, Rooms & Machines,
-    // updates aggregate button state accurately, and persists Favorites fold state across reloads (#335).
     const foldAllBtn = page.locator('#sidebar-fold-all-btn');
-    const favDisclosure = page.locator('[data-sidebar-disclosure="favorites"]');
+    const projectRows = page.locator('.project-list-row:visible');
     const machinesDisclosure = page.locator('[data-sidebar-disclosure="machines"]');
     const roomsDisclosure = page.locator('[data-sidebar-disclosure="rooms"]');
     const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
     const expectedLabel = (key) => page.evaluate((k) => window.SidebarI18n.t(k), key);
-    for (const disclosure of [favDisclosure, machinesDisclosure, roomsDisclosure, gamesDisclosure]) {
+    for (const disclosure of [projectsDisclosure, machinesDisclosure, roomsDisclosure, gamesDisclosure]) {
       if (await disclosure.getAttribute('aria-expanded') === 'false') {
         await disclosure.click();
       }
     }
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    await projectRows.first().waitFor();
+    const repo = projectRows.locator('.project-row-repo');
+    assert.equal(await repo.textContent(), projectRepo.replace('dev.azure.com/', '').replace('%20', ' '));
+    assert.equal(await repo.getAttribute('title'), projectRepo);
+    for (const text of ['.project-row-name', '.project-row-repo']) {
+      const size = await projectRows.locator(text).evaluate(el => {
+        const style = getComputedStyle(el), row = el.closest('.project-list-row');
+        const settings = row.querySelector('.project-row-settings');
+        return { nowrap: style.whiteSpace, ellipsis: style.textOverflow, overflow: style.overflow, fontSize: style.fontSize,
+          clipped: el.scrollWidth > el.clientWidth, fits: row.scrollWidth <= row.clientWidth + 1
+            && el.getBoundingClientRect().right <= settings.getBoundingClientRect().left };
+      });
+      assert.deepEqual(size, { nowrap: 'nowrap', ellipsis: 'ellipsis', overflow: 'hidden', fontSize: text.endsWith('name') ? '13px' : '11px',
+        clipped: true, fits: true });
+    }
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
 
-    // Direction 1: Collapse All folds Favorites alongside other groups and switches button to Expand All.
     await foldAllBtn.click();
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Favorites');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 0);
-    assert.equal(await favDisclosure.locator('.sidebar-section-count').textContent(), '4');
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Projects');
+    assert.equal(await projectRows.count(), 0);
+    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
     assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Machines');
     assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'true');
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
 
-    // Aggregate state: opening only Favorites must switch the toggle back to Collapse All.
-    await favDisclosure.click();
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    await projectsDisclosure.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true');
+    assert.equal(await projectRows.count(), 1);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'),
-      'button must not report all collapsed while Favorites is expanded');
+      'button must not report all collapsed while Projects is expanded');
     await foldAllBtn.click();
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Favorites when only Favorites is open');
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Projects when only Projects is open');
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'true');
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
 
     // Persistence across reload (collapsed state).
     await page.reload(); await seed(page, touch);
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'false', 'collapsed Favorites persists across reload');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 0);
-    assert.equal(await favDisclosure.locator('.sidebar-section-count').textContent(), '4');
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'collapsed Projects persists across reload');
+    assert.equal(await projectRows.count(), 0);
+    await projectsDisclosure.locator('.sidebar-section-count:text-is("1")').waitFor();
 
-    // Direction 2: Expand All re-expands Favorites alongside other groups and persists across reload.
+    // Expand All reopens Projects alongside the other groups.
     if (await foldAllBtn.getAttribute('aria-label') === await expectedLabel('collapseAll')) {
       await foldAllBtn.click();
       assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     }
     await foldAllBtn.click();
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Favorites');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Projects');
+    assert.equal(await projectRows.count(), 1);
     assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Machines');
     assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('hub_favorites_fold_v1')), 'false');
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'false');
 
     // Persistence across reload (expanded state).
     await page.reload(); await seed(page, touch);
-    assert.equal(await favDisclosure.getAttribute('aria-expanded'), 'true', 'expanded Favorites persists across reload');
-    assert.equal(await page.locator('.favorites-section .favorite-row').count(), 4);
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'expanded Projects persists across reload');
+    await projectRows.first().waitFor();
+    assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
   });
 }

@@ -1139,6 +1139,13 @@ function buildStoredHandover(previousSessionId, summary, recentOffset) {
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+
+function planRoomBatchSweepClaim(cursor, nowMs, { notBefore = 0, retryReady = false, nextScanAt = notBefore,
+  baseRetryOnly = false } = {}) {
+  if (notBefore > nowMs && (!baseRetryOnly || !retryReady)) return false;
+  if (!baseRetryOnly) return { cursor };
+  return cursor?.baseRetries?.length ? { cursor, nextScanAt } : false;
+}
 const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-outbox-cleanup' };
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 const WATCH_BATCH_PARTITION = 'watch-batch';
@@ -1244,7 +1251,7 @@ module.exports = {
   fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
   sanitizeHiddenWorkspaces, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
-  ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
+  ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepMemoryPage, sweepTableRows, observeCommittedOperations,
 };

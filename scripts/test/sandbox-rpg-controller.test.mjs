@@ -177,7 +177,7 @@ test('GameRoomController instantiates cleanly as a standalone global controller 
       requests.push({ url, body: JSON.parse(options.body) });
       return { game: { ...gr.activeGame, revision: 2, sceneState: 'updated' } };
     },
-    clearPendingReplyTo() {}, currentFavorites: () => ({}),
+    clearPendingReplyTo() {},
     embedMode: false, renderSessions() {}, syncGameQuery() {},
   });
   const ok = await ctl.submitSandboxAction({ type: 'event', text: 'Direct controller test' });
