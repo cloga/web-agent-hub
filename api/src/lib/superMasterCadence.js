@@ -15,6 +15,7 @@ const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline')
 const { eligibleMemory, hasSensitiveMemoryContent, memoryScope, normalizeScope } = require('./hubMemory');
 const { dreamingEvidenceInputs, evidenceKey, readDreamingReceipt } = require('./hubMemoryDreamingEvidence');
 const { queueDreamingProposals } = require('./hubMemoryProposals');
+const { sliceUtf8Bytes } = require('./workOrderHandover');
 
 const LEASE_MS = 5 * 60000;
 const MAX_ACTIONS = 3;
@@ -220,40 +221,64 @@ function dreamingPrompt({ report, dreamingSessions, proposalInputs, memories }, 
   const fits = () => Buffer.byteLength(render()) <= MAX_PROMPT_BYTES;
   const append = (list, value) => {
     list.push(value);
-    if (!fits()) list.pop();
-    return list.at(-1) === value;
+    if (fits()) return true;
+    list.pop();
+    return false;
   };
+  const lists = [[digest.slowTools, slowTools], [digest.failingTools, failingTools], [digest.repeatCategories, repeatCategories]];
+  const changes = deltaVsLastBaseline?.changes || {};
+  const deltaKeys = [...new Set([...report.bottlenecks.map((row) => row.metric), 'firstPassRate', ...Object.keys(changes)])]
+    .filter((key) => Object.hasOwn(changes, key));
   const evidence = {};
   const inputs = proposalInputs.filter((item) => item.scope === scope).slice(0, 3);
   if (inputs.length) {
+    const targets = memories.filter((item) => memoryScope(item) === scope).slice(0, 5)
+      .map((item) => ({ id: item.id, title: item.title, kind: item.memoryKind || item.category }));
     const review = {
-      instruction: 'Optionally end with one fenced json object {state:"weekly_dreaming",candidates:[{op,targetMemoryId,evidenceRef,reason,draft?}]}. Max 5. Add uses null ID; update/archive use a target ID. Copy only listed evidence refs. Reason max 240 chars. Add/update draft: scope,category (preference/decision/cluster_lesson/routing_rule), memoryKind (preference/decision/rule/fact), title (80), content (400), optional tags/expiresAt. Archive has no draft. No secrets, evidence quotes, or live status in memory.',
+      instruction: 'Optional final JSON fence {state:"weekly_dreaming",candidates:[{op,targetMemoryId,evidenceRef,reason,draft}]}. <=5 add/update/archive; copy refs/IDs (add:null). reason<=240. Draft except archive: scope,category,title,content,memoryKind?,tags?,expiresAt?. Category=preference/decision/cluster_lesson/routing_rule. No secrets/quotes/live status.',
       scope, evidence: [], targets: [],
     };
     metadata.memoryReview = review;
-    for (const { ref, summary, fingerprint } of inputs) {
-      if (append(review.evidence, { ref, ...summary })) evidence[evidenceKey(ref)] = fingerprint;
-    }
-    if (!review.evidence.length) delete metadata.memoryReview;
-    else {
-      for (const item of memories.filter((item) => memoryScope(item) === scope).slice(0, 5)) {
-        append(review.targets, { id: item.id, title: item.title, kind: item.memoryKind || item.category });
+    const originalPurpose = metadata.purpose;
+    metadata.purpose = 'Review weekly patterns.';
+    const leadingDeltas = deltaKeys.slice(0, 2);
+    for (const key of leadingDeltas) digest.deltaVsLastBaseline.changes[key] = changes[key];
+    metadata.sessions = dreamingSessions.slice(0, 1);
+    let primary;
+    // Reserve both channels together. Compact display labels, never evidence or target IDs.
+    for (const [labelBytes, titleBytes] of [[Infinity, Infinity], [Infinity, 24], [48, 24], [24, 24], [12, 12], [8, 12]]) {
+      for (const [rows, [first]] of lists) {
+        if (first) rows[0] = [sliceUtf8Bytes(first[0], labelBytes, '...'), first[1]];
       }
+      review.targets = targets.slice(0, 1).map((target) => ({ ...target, title: sliceUtf8Bytes(target.title, titleBytes, '...') }));
+      primary = inputs.find(({ ref }) => append(review.evidence, { ref }));
+      if (primary) break;
+    }
+    if (!primary) {
+      delete metadata.memoryReview;
+      metadata.purpose = originalPurpose;
+      metadata.sessions = [];
+      for (const [rows] of lists) rows.length = 0;
+      for (const key of leadingDeltas) delete digest.deltaVsLastBaseline.changes[key];
+    } else {
+      evidence[evidenceKey(primary.ref)] = primary.fingerprint;
+      const details = { ref: primary.ref, ...primary.summary };
+      review.evidence[0] = details;
+      if (!fits()) review.evidence[0] = { ref: primary.ref };
+      for (const { ref, summary, fingerprint } of inputs) {
+        if (ref !== primary.ref && append(review.evidence, { ref, ...summary })) evidence[evidenceKey(ref)] = fingerprint;
+      }
+      for (const target of targets.slice(1)) append(review.targets, target);
     }
   }
-  const lists = [[digest.slowTools, slowTools], [digest.failingTools, failingTools], [digest.repeatCategories, repeatCategories]];
-  for (const [target, rows] of lists) if (rows.length) append(target, rows[0]);
-  if (deltaVsLastBaseline) {
-    const changes = deltaVsLastBaseline.changes;
-    const first = report.bottlenecks.map((row) => row.metric);
-    for (const key of new Set([...first, 'firstPassRate', ...Object.keys(changes)])) {
-      if (!Object.hasOwn(changes, key)) continue;
-      digest.deltaVsLastBaseline.changes[key] = changes[key];
-      if (!fits()) delete digest.deltaVsLastBaseline.changes[key];
-    }
+  for (const [target, rows] of lists) if (!target.length && rows.length) append(target, rows[0]);
+  for (const key of deltaKeys) {
+    if (Object.hasOwn(digest.deltaVsLastBaseline.changes, key)) continue;
+    digest.deltaVsLastBaseline.changes[key] = changes[key];
+    if (!fits()) delete digest.deltaVsLastBaseline.changes[key];
   }
   for (const [target, rows] of lists) for (const row of rows.slice(1)) append(target, row);
-  for (const session of dreamingSessions) append(metadata.sessions, session);
+  for (const session of dreamingSessions.slice(metadata.sessions.length)) append(metadata.sessions, session);
   return { prompt: render(), evidence };
 }
 

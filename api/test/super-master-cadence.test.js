@@ -10,6 +10,7 @@ Module._load = function (name) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore } = require('../src/lib/store');
+const { saveHubMemory } = require('../src/lib/hubMemory');
 const { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence } = require('../src/lib/superMasterCadence');
 const { captureTelemetryBaseline, loadTelemetryFlywheel } = require('../src/lib/telemetryFlywheel');
 require('../src/functions/hosts');
@@ -37,7 +38,7 @@ async function healthyHost(store, hostId, memberId) {
 const successfulDispatch = async () => ({ status: 201, jsonBody: { workOrder: { workOrderId: 'wo_dispatched' } } });
 const tick = (args) => runSuperMasterCadence({ dispatch: successfulDispatch, ...args });
 
-test('Weekly Dreaming compares before capture and fits populated telemetry into 1800 UTF-8 bytes', async () => {
+async function assertPopulatedDreamingPrompt(withReview) {
   const store = await fixture();
   const owner = { ...member, role: 'owner' };
   const nowMs = Date.now() + 1000;
@@ -60,8 +61,10 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   }));
   await store.appendMessage('sm_a', { role: 'assistant', content: 'PRIVATE_REASONING_BODY', createdAt: earlier(1000), senderHostId: 'h1',
     reasoningMeta: { effectiveEffort: 'high', toolCalls: 1, durationMs: 29000, ttftMs: 1200, toolBreakdown: tools } });
+  const evidenceRef = { type: 'work_order', roomId: 'sm_a', workOrderId: `wo_${'verified'.repeat(7)}` };
   await store.createWorkOrder('sm_a', {
-    workOrderId: 'full-telemetry', targetHostId: 'h1', targetWorkspaceId: 'ws', projectRepo: { repo: 'org/repo' },
+    workOrderId: evidenceRef.workOrderId, targetHostId: 'h1', targetWorkspaceId: 'ws', projectRepo: { repo: 'org/repo' },
+    ...(withReview ? { status: 'completed', verificationStatus: 'verified', verifiedAt: earlier(1000) } : {}),
     createdAt: earlier(5 * 3600000), completedAt: earlier(3 * 3600000), verificationStartedAt: earlier(2 * 3600000),
     mergeState: { status: 'merged', repo: 'org/repo', prNumber: 199, mergedAt: earlier(60000) },
     releaseStatus: { deployed: { status: 'confirmed', verifiedAt: earlier(1000) } },
@@ -70,11 +73,24 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
       lastRoundRepeatCategories: Array.from({ length: 5 }, (_, i) => `category_${i}_${'y'.repeat(36)}`),
     },
   });
+  let target;
+  if (withReview) {
+    await store.createWorkOrder('sm_a', {
+      workOrderId: `wo_${'overflow'.repeat(7)}`, targetHostId: 'h1', projectRepo: { repo: 'org/repo' },
+      createdAt: earlier(6 * 3600000), status: 'completed', verificationStatus: 'verified', verifiedAt: earlier(1000),
+    });
+    target = await saveHubMemory(store, owner.memberId, {
+      id: `sm_${'a'.repeat(77)}`, scope: 'repo:org/repo', category: 'decision',
+      title: '\u56de\u5f52'.repeat(40), content: 'PRIVATE_MEMORY_CONTENT',
+    });
+  }
   const prompts = [];
   const outcome = await tick({ store, nowMs, members: [owner], dispatch: async ({ body }) => {
     assert.equal(body.executionMode, 'readonly');
     prompts.push(body.prompt);
-    return successfulDispatch();
+    return { status: 201, jsonBody: {
+      workOrder: { workOrderId: 'wo_dispatched', nodes: { h1: { execSessionId: 'exec', turnId: 'turn' } } },
+    } };
   } });
   assert.equal(outcome.dispatched, 1);
   assert.ok(Buffer.byteLength(prompts[0]) <= 1800);
@@ -82,10 +98,13 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   assert.match(boundary, /^READONLY L1\. No external communications, mail or Teams\./);
   assert.match(boundary, /Do not read private conversations.*at most 3 readonly checks within 5 minutes/);
   assert.doesNotMatch(json, /PRIVATE_/);
-  const { flywheelDigest, reasoningTelemetry } = JSON.parse(json);
+  const { flywheelDigest, reasoningTelemetry, memoryReview, sessions } = JSON.parse(json);
   assert.deepEqual(Object.values(flywheelDigest.prStageP50Ms), [7200000, 3600000, 7140000, 59000]);
   assert.equal(flywheelDigest.firstPassRate, 0);
-  assert.equal(flywheelDigest.slowTools[0][0], tools[0].tool);
+  assert.ok(flywheelDigest.slowTools.length, 'leading slow tool must remain available');
+  const [toolLabel, p95] = flywheelDigest.slowTools[0];
+  assert.ok(withReview ? tools[0].tool.startsWith(toolLabel.replace(/\.\.\.$/, '')) : toolLabel === tools[0].tool);
+  assert.equal(p95, 9900);
   assert.equal(flywheelDigest.failingTools[0][1], 1);
   assert.equal(flywheelDigest.repeatCategories[0][1], 1);
   assert.deepEqual(flywheelDigest.openP0Planes, ['cadence']);
@@ -93,13 +112,27 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   assert.equal(flywheelDigest.deltaVsLastBaseline.capturedAt, earlier(60000));
   assert.equal(flywheelDigest.deltaVsLastBaseline.changes.repeatCategoryBlocks, 5);
   assert.equal(reasoningTelemetry.durP95, 29000);
+  if (withReview) {
+    assert.ok(sessions.some((session) => session.sessionId === 'sm_a'));
+    assert.deepEqual(memoryReview.evidence.map(({ ref }) => ref), [evidenceRef]);
+    assert.equal(memoryReview.targets[0].id, target.id);
+    assert.equal(memoryReview.targets[0].kind, 'decision');
+    assert.ok(memoryReview.targets[0].title.startsWith('\u56de\u5f52'));
+    const { dreamingRun } = (await store.getSession('sm_a')).superMasterCadence.tasks.weekly_dreaming;
+    assert.deepEqual(Object.keys(dreamingRun.evidence), [`sm_a:${evidenceRef.workOrderId}`]);
+  } else assert.equal(memoryReview, undefined);
   const { report } = await loadTelemetryFlywheel({ store, member: owner, nowMs });
   assert.deepEqual(report.baselineHistory.map((row) => row.source), ['weekly_dreaming', 'manual']);
   assert.equal(report.toolHealth.topFailing.length, 5);
   assert.equal(report.toolHealth.topSlow.length, 5);
   assert.equal(report.reviewFriction.topRepeatCategories.length, 5);
   assert.ok(flywheelDigest.slowTools.length + flywheelDigest.failingTools.length + flywheelDigest.repeatCategories.length < 15);
-});
+}
+
+test('Weekly Dreaming compares before capture and fits populated telemetry into 1800 UTF-8 bytes',
+  () => assertPopulatedDreamingPrompt(false));
+test('Weekly Dreaming fits populated telemetry alongside verified evidence and a scoped target into 1800 UTF-8 bytes',
+  () => assertPopulatedDreamingPrompt(true));
 
 async function recordCriticalFallback(store, nowMs, sessionId = 'sm_a', repo = 'org/repo') {
   await store.updateSession(sessionId, { projectRepo: { repo } });
