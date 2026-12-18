@@ -1040,6 +1040,29 @@ function normalizeReplyToMeta(raw) {
   };
 }
 
+const NATIVE_COMPACTION_REASON = 'native_sdk_compaction';
+
+function normalizeNativeCompaction(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    || !Number.isSafeInteger(raw.count) || raw.count <= 0) return null;
+  const stats = { count: raw.count };
+  for (const key of ['failedCount', 'preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
+    if (Number.isSafeInteger(raw[key]) && raw[key] > 0) stats[key] = raw[key];
+  }
+  return stats;
+}
+
+function normalizeCompactMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const reason = typeof raw.reason === 'string' ? raw.reason.slice(0, 40) : '';
+  const stats = raw.native === true && reason === NATIVE_COMPACTION_REASON ? normalizeNativeCompaction(raw) : null;
+  return {
+    ...(Number.isSafeInteger(raw.runnerEpoch) && raw.runnerEpoch > 0 ? { runnerEpoch: raw.runnerEpoch } : {}),
+    ...(reason ? { reason } : {}),
+    ...(stats ? { native: true, ...stats } : {}),
+  };
+}
+
 async function rolloverSuperMasterSession(store, sessionId, handoverSummary, options = {}) {
   const { boundHandoverText, HANDOVER_BYTES } = require('./superMasterHandover');
   const { hasSuperMasterPhaseQueueWork } = require('./superMaster');
@@ -1250,7 +1273,8 @@ module.exports = {
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
   fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
-  sanitizeHiddenWorkspaces, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
+  sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta, normalizeNativeCompaction, NATIVE_COMPACTION_REASON,
+  rolloverSuperMasterSession, buildStoredHandover,
   ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepMemoryPage, sweepTableRows, observeCommittedOperations,

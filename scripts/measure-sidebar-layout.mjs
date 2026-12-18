@@ -224,7 +224,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
-      renderQueueBanner, renderStreamingControls,
+      renderQueueBanner, renderStreamingControls, showTurnRailPreview,
       serverQueue, queueRequest, beginQueueEdit, finishQueueEdit, enqueueComposerDraft,
       smPanelState, renderSuperMasterLedgerList, renderSuperMasterTopbarBadges,
       rolloverSuperMasterSession, resetSuperMasterSession, openSuperMasterResetConfirm, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,

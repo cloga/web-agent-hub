@@ -4108,6 +4108,11 @@ body.is-resizing-sidebar {
   min-width: 0;
 }
 
+.context-native-compact-divider {
+  border-top-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+
 .context-compact-action-btn {
   min-height: 34px;
   max-width: 100%;
@@ -4121,7 +4126,12 @@ body.is-resizing-sidebar {
   cursor: pointer;
 }
 
-.context-compact-action-btn:hover,
+.context-compact-action-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.context-compact-action-btn:not(:disabled):hover,
 .context-compact-action-btn:focus-visible {
   background: var(--surface-muted);
 }
@@ -7509,6 +7519,11 @@ button.queue-item-quote:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.turn-rail-preview.is-error .turn-rail-preview-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .msg-row.turn-jump-flash .msg-bubble {

@@ -26,7 +26,7 @@ const {
   MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
-  fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta,
+  fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta,
   rolloverSuperMasterSession, buildStoredHandover, INTERNAL_SUPER_MASTER_ROLES,
   watchBatchProperties, planRoomBatchSweepClaim, currentExecutor, sweepMemoryPage, observeCommittedOperations,
 } = require('./storeShared');
@@ -1097,6 +1097,7 @@ class MemoryStore {
     const sessionSeq = Number.isInteger(existingSession && existingSession.messageSeq) ? existingSession.messageSeq : 0;
     const seq = existingSeq || explicitSeq || (Math.max(maxListSeq, sessionSeq, list.length) + 1);
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const compactMeta = normalizeCompactMeta(message.compactMeta);
     const entry = {
       messageId,
       seq,
@@ -1123,10 +1124,7 @@ class MemoryStore {
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
-      ...(message.compactMeta ? { compactMeta: {
-        runnerEpoch: message.compactMeta.runnerEpoch,
-        ...(typeof message.compactMeta.reason === 'string' ? { reason: message.compactMeta.reason.slice(0, 40) } : {}),
-      } } : {}),
+      ...(compactMeta ? { compactMeta } : {}),
       ...messageResetMeta(message),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
