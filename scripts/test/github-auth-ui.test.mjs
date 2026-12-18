@@ -1669,6 +1669,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const config = page.waitForResponse((response) => response.url().endsWith('/api/github-auth/config'));
         await refresh.click();
         await config;
+        await refresh.and(page.locator('button:enabled')).waitFor();
         assert.equal(await card.evaluate((element) => {
           const bounds = element.getBoundingClientRect();
           return document.documentElement.scrollWidth <= innerWidth && [...element.querySelectorAll('button')].every((button) => {
