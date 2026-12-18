@@ -22,7 +22,8 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       if (path === '/api/azure/bindings') { bindings = JSON.parse(options.body).bindings; return { bindings }; }
       if (path.endsWith('/cancel')) return cancel ? cancel() : { operationId: uuid, cancelRequested: true };
       if (path.includes('/operations/')) {
-        const reply = { ...operation, status, phase, verificationUri: 'https://microsoft.com/devicelogin', userCode: 'ABCD12345',
+        const expectedUri = operation.hostId === 'copilot-cli' ? 'https://login.microsoft.com/device' : 'https://microsoft.com/devicelogin';
+        const reply = { ...operation, status, phase, verificationUri: expectedUri, userCode: 'ABCD12345',
           ...(status === 'succeeded' ? { profile: { profileId: operation.profileId, status: 'authenticated', subscriptions: [], user: 'new@example.com' } } : {}),
           ...overrides };
         return read ? read(reply) : reply;
@@ -90,6 +91,7 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       status = 'code_ready';
       phase = undefined;
       for (const update of [{ userCode: '------' }, { verificationUri: 'https://microsoft.com/devicelogin?code=ABCD12345' },
+        { verificationUri: 'https://login.microsoft.com/device?code=ABCD12345' }, { verificationUri: 'https://login.microsoft.com/evil' },
         { verificationUri: 'https://example.test/devicelogin' }, { operationId: 'other' }, { hostId: 'other' }, { profileId: 'other' },
         { status: 'unexpected' }, { status: ['code_ready'] }]) {
         overrides = update;
@@ -99,7 +101,8 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       }
       overrides = undefined;
       await panel.poll();
-      check(panel.code.textContent === 'ABCD12345' && panel.link.href === 'https://microsoft.com/devicelogin', 'code and safe link');
+      const expectedUri = host.hostId === 'copilot-cli' ? 'https://login.microsoft.com/device' : 'https://microsoft.com/devicelogin';
+      check(panel.code.textContent === 'ABCD12345' && panel.link.href === expectedUri, 'code and safe link');
       let copied;
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (value) => { copied = value; } } });
       panel.copy.click();

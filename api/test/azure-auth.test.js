@@ -97,6 +97,12 @@ test('Phase 2 operations are durable, owner-only, host-bound, sanitized and sing
   const state = await handlers.handleGetAzureOperation(request({}, 'owner', { operationId }));
   assert.equal(state.jsonBody.userCode, 'ABCD12345');
   assert.doesNotMatch(JSON.stringify(state), /SECRET|accessToken|Bearer/);
+  const record = { operationId, hostId: 'pc', profileId: 'team', action: 'login', expiresAt: started.jsonBody.expiresAt };
+  assert.equal(azure.safeOperationStatus({ status: 'code_ready', verificationUri: 'https://login.microsoft.com/device', userCode: 'ABCD12345' }, record).verificationUri,
+    'https://login.microsoft.com/device');
+  for (const badUri of ['https://login.microsoft.com/evil', 'https://login.microsoft.com/device?code=ABCD12345', 'http://login.microsoft.com/device']) {
+    assert.equal(azure.safeOperationStatus({ status: 'code_ready', verificationUri: badUri, userCode: 'ABCD12345' }, record).status, 'failed');
+  }
   assert.equal((await handlers.handleAzureAuthStatus(hostRequest({ ...progress, profileId: 'other' }))).status, 404);
   globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
   assert.equal((await handlers.handleCancelAzureOperation(request({}, 'owner', { operationId }))).status, 503);
