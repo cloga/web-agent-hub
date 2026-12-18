@@ -98,13 +98,25 @@ test('runner (SDK): only a producing model on the retained primary response is e
     { events: [sessionModel, response('Answer', undefined)], configuredModel: 'configured-model', effort: 'max' },
     { events: [sessionModel, response('Answer', 'response-model'), sessionModel], configuredModel: 'configured-model', model: 'response-model' },
     { events: [{ type: 'session.start', data: { selectedModel: 'requested-model' } },
-      { ...sessionModel, checkpoint: true }, { ...sessionModel, agentId: 'delegated' }, response('Answer', undefined)] },
-    { events: [sessionModel, { type: 'session.model_change', data: { newModel: 'auto' } }, response('Answer', undefined)] },
+      { ...sessionModel, checkpoint: true }, { ...sessionModel, agentId: 'delegated' }, response('Answer', undefined)],
+      configuredModel: 'requested-model' },
+    { events: [sessionModel, { type: 'session.model_change', data: { newModel: 'auto' } }, response('Answer', undefined)], configuredModel: '' },
     { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
-      model: undefined, text: 'Answer' },
-    { events: [response('First', 'first-model'), response('Second', 'second-model')], model: undefined },
+      configuredModel: 'requested-model', text: 'Answer' },
+    { events: [response('First', 'first-model'), response('Second', 'second-model')], configuredModel: 'requested-model' },
     { events: [response('Thinking aloud', 'discarded-model'), { type: 'tool.execution_start', data: { toolName: 'view' } },
-      response('Answer', undefined)], model: undefined },
+      response('Answer', undefined)], configuredModel: 'requested-model' },
+    { events: [
+      { type: 'assistant.usage', data: { usageId: 'first', reasoningEffort: 'high' } },
+      response('First', 'common-model', { apiCallId: 'first' }),
+      { type: 'assistant.usage', data: { apiCallId: 'second', reasoningEffort: 'low' } },
+      response('Second', 'common-model', { apiCallId: 'second' }),
+    ], configuredModel: 'requested-model', model: 'common-model' },
+    { events: [
+      { type: 'assistant.usage', data: { apiCallId: 'answer', model: 'common-model', reasoningEffort: 'max' } },
+      response('First chunk', undefined, { apiCallId: 'answer', chunkIndex: 0, chunkCount: 2 }),
+      response('Second chunk', undefined, { apiCallId: 'answer', chunkIndex: 1, chunkCount: 2 }),
+    ], configuredModel: 'requested-model', model: 'common-model', responseEffort: 'max' },
   ];
   for (const [index, fixture] of cases.entries()) {
     events = fixture.events;
@@ -117,11 +129,68 @@ test('runner (SDK): only a producing model on the retained primary response is e
     assert.equal(result.telemetry.requestedEffort, requestedEffort);
     assert.equal(result.telemetry.configuredEffort, requestedEffort);
     assert.equal(result.telemetry.effectiveEffort, undefined);
-    assert.equal(result.configuredModel, fixture.configuredModel);
+    assert.equal(result.configuredModel, fixture.configuredModel || undefined);
     if (fixture.text) assert.equal(result.text, fixture.text);
     assert.deepEqual(result.responseEvidence, fixture.model
-      ? { source: 'primary-assistant-response', model: fixture.model } : undefined);
+      ? { source: 'primary-assistant-response', model: fixture.model,
+        ...(fixture.responseEffort ? { effort: fixture.responseEffort } : {}) } : undefined);
   }
+});
+
+test('runner (SDK): correlates final reply segments by apiCallId and reads missing fields from the session tail', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-usage-tail-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sid = 'usage-session';
+  fs.mkdirSync(path.join(root, sid));
+  const record = (usageId, model, reasoningEffort, interactionType = 'conversation-agent') => ({
+    type: 'session.usage_record', data: {
+      apiCallIdFromUsageId: true, usage: { accounting: { usageId }, model, reasoningEffort, interactionType },
+    },
+  });
+  const message = (apiCallId, content) => ({ type: 'assistant.message', data: { apiCallId, content } });
+  fs.writeFileSync(path.join(root, sid, 'events.jsonl'), [
+    'x'.repeat(1024 * 1024),
+    JSON.stringify(record('unrelated', 'other-model', 'low')),
+    JSON.stringify(record('b', 'actual-model', 'medium')),
+    JSON.stringify(record('b', 'delegated-model', 'low', 'subagent')),
+    '{"incomplete":',
+  ].join('\n'));
+
+  const runner = createCopilotRunner({
+    sessionStateRoot: root,
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: class {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        let emit;
+        return {
+          sessionId: sid,
+          on(fn) { emit = fn; return () => {}; },
+          async sendAndWait() {
+            emit(record('discarded', 'other-model', 'low'));
+            emit(message('discarded', 'Planning'));
+            emit({ type: 'tool.execution_start', data: { toolName: 'view' } });
+            emit({ type: 'assistant.usage', data: { apiCallId: 'b', model: 'actual-model' } });
+            emit({ type: 'assistant.message_delta', data: { deltaContent: 'First ' } });
+            emit(message('a', 'First'));
+            emit({ ...record('a', 'delegated-model', 'low'), parentToolCallId: 'parent' });
+            emit(record('a', 'actual-model', 'MEDIUM'));
+            emit(message('b', 'Second'));
+          },
+        };
+      }
+    } }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const result = await runner.runTurn({
+    sessionId: 'usage-hub', prompt: 'Check', executionMode: 'readonly',
+    member: { memberId: 'owner', role: 'owner' }, onDelta() {}, onTool() {},
+  });
+  assert.match(result.text, /First\s+Second/);
+  assert.deepEqual(result.responseEvidence, {
+    source: 'primary-assistant-response', model: 'actual-model', effort: 'medium',
+  });
 });
 
 test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort, and attaches privacy-free turnTelemetry to messages and turn.done', async (t) => {

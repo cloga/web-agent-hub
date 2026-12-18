@@ -51,6 +51,7 @@ const INCLUDE_FILES = [
   'adapters/shared/premerge.mjs',
   'adapters/shared/releaseBundle.mjs',
   'adapters/shared/runawayGuard.mjs',
+  'adapters/shared/reply-evidence.mjs',
   'adapters/shared/sleepInhibitor.mjs',
   'adapters/shared/tool-telemetry.mjs',
   'adapters/shared/tool-trace.mjs',

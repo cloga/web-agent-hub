@@ -41,11 +41,11 @@ const ACTIVE_TURN_EVENT_TYPES = new Set([
   'subagent.completed',
 ]);
 
-export function defaultSessionStateRoot(env = process.env) {
+export function defaultSessionStateRoot(env = process.env, configDir = '') {
   if (env.COPILOT_SESSION_STATE_ROOT) {
     return path.resolve(env.COPILOT_SESSION_STATE_ROOT);
   }
-  return path.join(os.homedir(), '.copilot', 'session-state');
+  return path.resolve(configDir || env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'session-state');
 }
 
 export function isPidAlive(pid) {

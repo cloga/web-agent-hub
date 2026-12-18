@@ -22,6 +22,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
+import { primaryResponseEvidence } from '../../shared/reply-evidence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -735,6 +736,24 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   const agentId = String(ev.agentId || ev.agent_id || (toolEvent && data.agentId) || '').trim();
   const callId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
 
+  if (etype === 'assistant.usage' || etype === 'session.usage_record') {
+    const usage = copilotResponseUsage(ev);
+    if (usage?.id) {
+      const byId = state.replyUsageById ??= new Map();
+      if (!byId.has(usage.id) && byId.size >= MAX_COPILOT_REPLY_CALLS) byId.delete(byId.keys().next().value);
+      byId.set(usage.id, mergeCopilotUsage(byId.get(usage.id), usage));
+      state.replyWindowHasLinkedUsage = true;
+    } else if (usage) {
+      const previous = state.legacyReplyUsage;
+      state.legacyReplyUsage = previous ? {
+        model: previous.model === usage.model ? usage.model : '',
+        effort: previous.effort === usage.effort ? usage.effort : '',
+      } : usage;
+    }
+  }
+  if ((ev.parentToolCallId || data.parentToolCallId || data.agentId)
+    && /^assistant\.(?:message(?:_delta)?|turn_start)$/.test(etype)) return;
+
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
     const safeLabel = sanitizeRelayText(label, 60) || 'subagent';
@@ -851,7 +870,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   }
 
   const archiveTransition = () => {
-    state.replyModelCandidate = null;
+    resetCopilotReplySegments(state);
     const text = state.fullText;
     if (text) {
       if (text.trim()) state.lastTransitionText = text;
@@ -866,7 +885,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     if (chunk) {
       state.pendingTransitionEcho = '';
       if (msgId) state.streamedMsgIds.add(msgId);
-      if (chunk.trim()) state.textAfterLastWorkTool = true;
+      if (chunk.trim()) {
+        state.textAfterLastWorkTool = true;
+        const pending = state.replyPendingMessages ??= new Set();
+        if (pending.size < MAX_COPILOT_REPLY_CALLS) pending.add(msgId);
+        else if (!pending.has(msgId)) state.replySegmentsOverflow = true;
+      }
       let out = chunk;
       if (state.needsParagraphBreak && state.fullText.trim() && chunk.trim()) {
         if (!state.fullText.endsWith('\n\n') && !chunk.startsWith('\n\n')) {
@@ -883,6 +907,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const text = String(data.content || data.text || '');
     const normText = text.trim();
     const alreadyAtTail = Boolean(normText && state.fullText.trimEnd().endsWith(normText));
+    const pending = state.replyPendingMessages;
+    const completesStream = pending?.has(msgId) || (alreadyAtTail && pending?.has(''));
     if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0 && hasCopilotWorkToolRequests(data.toolRequests)) {
       state.sawToolRound = true;
       const echoed = normText && normText === state.pendingTransitionEcho;
@@ -896,7 +922,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       archiveTransition();
       return;
     }
-    if (text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail) {
+    const contributesText = text && (!msgId || !state.streamedMsgIds.has(msgId)) && !alreadyAtTail;
+    if (contributesText) {
       if (msgId) state.streamedMsgIds.add(msgId);
       if (normText) state.textAfterLastWorkTool = true;
       const prefix = state.fullText && !state.fullText.endsWith('\n\n')
@@ -906,19 +933,21 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.fullText += prefix + text;
       onDelta(prefix + text);
     }
-    if (normText && normText === state.fullText.trim()) {
-      // Session/model-change events are configuration; only this completed primary message identifies its producer.
-      const model = typeof data.model === 'string' ? data.model.trim() : '';
-      const candidate = state.replyModelCandidate;
-      state.replyModelCandidate = {
-        text: normText,
-        model: candidate?.text === normText && candidate.model !== model ? '' : model,
-      };
+    if (normText && (contributesText || completesStream)) {
+      pending?.delete(msgId);
+      if (alreadyAtTail) pending?.delete('');
+      const segments = state.replySegments ??= [];
+      if (segments.length < MAX_COPILOT_REPLY_CALLS) {
+        segments.push({ id: copilotCallId(data.apiCallId), model: copilotEvidenceModel(data.model) });
+      } else {
+        state.replySegmentsOverflow = true;
+      }
     }
   } else if (etype === 'assistant.intent') {
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
     if (intent) onTool(intent);
   } else if (etype === 'assistant.turn_start') {
+    resetCopilotReplySegments(state);
     state.pendingTransitionEcho = '';
     if (state.fullText.trim()) state.needsParagraphBreak = true;
     onTool('正在思考并规划下一步…');
@@ -1044,6 +1073,7 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
   const summary = String(state.taskCompleteSummary || '').trim();
   if (state.taskCompleteToolCalled && summary) {
     if (!hasVisibleText) {
+      resetCopilotReplySegments(state);
       if (state.fullText) onReset?.({ archivedText: null });
       const trailingVisible = state.textAfterLastWorkTool ? String(state.lastTransitionText || '').trim() : '';
       if (trailingVisible && !summary.includes(trailingVisible) && !trailingVisible.includes(summary)) {
@@ -1058,12 +1088,14 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     const normSummary = summary.replace(/\r\n?/g, '\n');
     if (normSummary.includes(visibleTrimmed) && normSummary.length > visibleTrimmed.length
       && (visibleTrimmed.length >= 16 || normSummary.startsWith(visibleTrimmed))) {
+      resetCopilotReplySegments(state);
       onReset?.({ archivedText: null });
       state.fullText = summary;
       onDelta(summary);
       return;
     }
     if (!visibleTrimmed.includes(normSummary)) {
+      resetCopilotReplySegments(state);
       const prefix = state.fullText.endsWith('\n\n') ? '' : (state.fullText.endsWith('\n') ? '\n' : '\n\n');
       state.fullText += prefix + summary;
       onDelta(prefix + summary);
@@ -1076,17 +1108,108 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     onDelta(state.fullText);
   } else if (summary && (!state.sawToolRound || !hasVisibleText)
     && !state.fullText.includes(summary)) {
+    resetCopilotReplySegments(state);
     const prefix = hasVisibleText ? '\n\n' : '';
     state.fullText += prefix + summary;
     onDelta(prefix + summary);
   }
 }
 
-function copilotReplyEvidence(state) {
-  const candidate = state.replyModelCandidate;
-  return candidate?.model && candidate.model.toLowerCase() !== 'auto' && candidate.text === state.fullText.trim()
-    ? { source: 'primary-assistant-response', model: candidate.model }
-    : undefined;
+const MAX_COPILOT_REPLY_CALLS = 256;
+const COPILOT_USAGE_TAIL_BYTES = 512 * 1024;
+
+function resetCopilotReplySegments(state) {
+  state.replySegments = [];
+  state.replySegmentsOverflow = false;
+  state.replyPendingMessages?.clear();
+  state.legacyReplyUsage = undefined;
+  state.replyWindowHasLinkedUsage = false;
+}
+
+function copilotEvidenceString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function copilotEvidenceModel(value) {
+  const model = copilotEvidenceString(value);
+  return model.toLowerCase() === 'auto' ? '' : model;
+}
+
+function copilotCallId(value) {
+  return typeof value === 'string' && value.trim() ? value : '';
+}
+
+function copilotResponseUsage(ev) {
+  const data = ev.data;
+  if (!data || ev.checkpoint || ev.agentId || ev.agent_id || data.agentId || data.agent_id
+    || ev.parentToolCallId || data.parentToolCallId) return undefined;
+  const durable = ev.type === 'session.usage_record';
+  const usage = durable ? data.usage : data;
+  if (!usage || usage.parentToolCallId || usage.agentId
+    || /sub.?agent|auxiliary|compaction|title|summari[sz]|embedding/i.test(usage.interactionType || '')) return undefined;
+  const id = copilotCallId(durable ? usage.accounting?.usageId : (usage.apiCallId || usage.usageId || usage.accounting?.usageId));
+  const model = copilotEvidenceModel(usage.model);
+  const effort = normalizeReasoningEffort(usage.reasoningEffort);
+  // A durable record without its accounting identity is not a legacy primary-call event.
+  return (model || effort) && (id || !durable) ? { id, model, effort } : undefined;
+}
+
+function mergeCopilotUsage(previous, next) {
+  if (!previous) return next;
+  const merge = (a, b) => a === null || (a && b && a !== b) ? null : a || b;
+  return { model: merge(previous.model, next.model), effort: merge(previous.effort, next.effort) };
+}
+
+function copilotReplySegments(state) {
+  return !state.replySegmentsOverflow && !state.replyPendingMessages?.size ? state.replySegments || [] : [];
+}
+
+function copilotReplyEvidence(state, persistedUsage) {
+  const segments = copilotReplySegments(state);
+  return primaryResponseEvidence(segments.map(({ id, model }) => {
+    const live = id ? state.replyUsageById?.get(id) : undefined;
+    const disk = id ? persistedUsage?.get(id) : undefined;
+    const legacy = segments.length === 1 && !state.replyWindowHasLinkedUsage ? state.legacyReplyUsage : undefined;
+    const usage = disk ? mergeCopilotUsage(live, disk) : live || legacy;
+    const conflictingModel = usage?.model === null || (model && usage?.model && model !== usage.model);
+    return { model: model || usage?.model, effort: conflictingModel ? undefined : usage?.effort };
+  }));
+}
+
+async function readCopilotReplyUsageTail(state, sessionId, root, logger) {
+  const missing = new Set(copilotReplySegments(state).filter(({ id, model }) => {
+    const usage = state.replyUsageById?.get(id);
+    return id && ((!model && !usage?.model) || !usage?.effort);
+  }).map(({ id }) => id));
+  if (!missing.size || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(sessionId || '')) return undefined;
+  try {
+    const file = await fs.promises.open(path.join(root, sessionId, 'events.jsonl'), 'r');
+    let tail;
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || !stat.size) return undefined;
+      const buf = Buffer.allocUnsafe(Math.min(stat.size, COPILOT_USAGE_TAIL_BYTES));
+      const offset = stat.size - buf.length;
+      const { bytesRead } = await file.read(buf, 0, buf.length, offset);
+      tail = buf.toString('utf8', 0, bytesRead).split('\n');
+      if (offset > 0) tail.shift();
+    } finally {
+      await file.close();
+    }
+    const usageById = new Map();
+    for (const line of tail) {
+      if (!line.includes('session.usage_record')) continue;
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event?.type !== 'session.usage_record') continue;
+      const usage = copilotResponseUsage(event);
+      if (usage && missing.has(usage.id)) usageById.set(usage.id, mergeCopilotUsage(usageById.get(usage.id), usage));
+    }
+    return usageById;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') logger.debug?.('[copilot-worker] Could not read persisted reply usage.');
+    return undefined;
+  }
 }
 
 export function resolveDisableBuiltinMcps({ ownerOnly = true, env = process.env } = {}) {
@@ -1253,7 +1376,7 @@ export function createCopilotRunner({
   mcpServers = null,
   defaultModel = process.env.COPILOT_WORKER_DEFAULT_MODEL || '',
   sessionMapPath = process.env.COPILOT_WORKER_SESSION_MAP_PATH || path.join(os.homedir(), '.copilot', 'web-agent-hub-session-map.json'),
-  sessionStateRoot = defaultSessionStateRoot(),
+  sessionStateRoot = defaultSessionStateRoot(process.env, configDir),
   turnTimeoutMs = configuredTurnTimeoutMs(),
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   softWrapUpMs = Number(process.env.COPILOT_WORKER_SOFT_WRAP_UP_MS ?? DEFAULT_SOFT_WRAP_UP_MS),
@@ -2200,6 +2323,8 @@ export function createCopilotRunner({
     let turnRef = null;
     let effectiveSdkSid = existingSid || '';
     let usedEffortFallback = false;
+    let configuredModel = '';
+    let configuredEffort = '';
     let nativeContextVerified = false;
     let healthy = false;
     let reconnect = false;
@@ -2606,6 +2731,9 @@ export function createCopilotRunner({
           turnRef = ws.turnRef;
           turnRef.current = turnBindings;
           isResumedSession = true;
+          configuredModel = modelChanged ? copilotEvidenceModel(safeModel) : ws.configuredModel;
+          configuredEffort = modelChanged ? (usedEffortFallback ? '' : reasoningEffort)
+            : effortChanged && !usedEffortFallback ? reasoningEffort : ws.configuredEffort;
           if (!modelChanged && !effortChanged && ws.effortFallback) {
             usedEffortFallback = true;
             telemetry.recordEffortFallback();
@@ -2725,11 +2853,14 @@ export function createCopilotRunner({
           let currentOpts = initialOpts;
           while (true) {
             try {
-              return await withBoundedTimeout(
+              const opened = await withBoundedTimeout(
                 withAbortSignal(() => openFn(currentOpts), abortSignal),
                 lifecycleTimeoutMs,
                 timeoutLabel,
               );
+              configuredModel = copilotEvidenceModel(currentOpts.model);
+              configuredEffort = normalizeReasoningEffort(currentOpts.reasoningEffort);
+              return opened;
             } catch (err) {
               const errMsg = err && err.message ? err.message : String(err || '');
               if (abortSignal?.aborted || isCopilotAuthError(errMsg)
@@ -3079,7 +3210,6 @@ export function createCopilotRunner({
       const mcpMeta = { servers: new Map() };
       let contextUsage = null;
       let assistantUsage = null;
-      let configuredModel = '';
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
       let confirmAskAbort;
@@ -3095,11 +3225,15 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
-          if (enteredSendAndWait && evType === 'session.model_change' && !ev.checkpoint && !ev.agentId && !ev.agent_id
-            && typeof evData.newModel === 'string') {
-            // Legacy effectiveModel can also come from session history and is not turn configuration.
-            const model = evData.newModel.trim();
-            configuredModel = model === 'auto' ? '' : model;
+          const modelChange = evType === 'session.model_change';
+          if ((evType === 'session.start' || evType === 'session.resume' || (modelChange && enteredSendAndWait))
+            && !ev.checkpoint && !ev.agentId && !ev.agent_id && !evData.agentId && !evData.agent_id) {
+            const selectedModel = modelChange ? evData.newModel : evData.selectedModel;
+            if (typeof selectedModel === 'string') configuredModel = copilotEvidenceModel(selectedModel);
+            if (Object.hasOwn(evData, 'reasoningEffort')) {
+              configuredEffort = !evData.reasoningEffortModel || evData.reasoningEffortModel === configuredModel
+                ? normalizeReasoningEffort(evData.reasoningEffort) : '';
+            }
           }
           if (enteredSendAndWait && !isAsk) {
             const usage = readCopilotUsageEvent(ev);
@@ -3160,7 +3294,7 @@ export function createCopilotRunner({
             onMcpStatus: ctx.onMcpStatus,
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
           });
-          processCopilotJsonlEvent(ev, state, trackedCtx);
+          if (enteredSendAndWait) processCopilotJsonlEvent(ev, state, trackedCtx);
         })
         : null;
 
@@ -3234,6 +3368,16 @@ export function createCopilotRunner({
         if (ctx.signal && ctx.signal.aborted) throw new Error('Copilot turn cancelled.');
         if (state.errors.length > 0) throw new Error(state.errors[0]);
         finalizeCopilotText(state, ctx);
+        const persistedUsage = !isAsk
+          ? await withAbortSignal(
+            () => readCopilotReplyUsageTail(state, effectiveSdkSid,
+              scoped ? path.join(configDirectory, 'session-state') : sessionStateRoot, logger),
+            AbortSignal.timeout(200),
+          ).catch((error) => {
+            if (error.name !== 'TimeoutError') throw error;
+            logger.debug?.('[copilot-worker] Persisted reply usage read timed out.');
+          })
+          : undefined;
         const eventsModel = !isAsk && effectiveSdkSid && (!state.observedModel || state.observedModel === 'auto')
           ? readCopilotSessionModel(effectiveSdkSid, { sessionStateRoot })
           : '';
@@ -3251,7 +3395,7 @@ export function createCopilotRunner({
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           ...(configuredModel ? { configuredModel } : {}),
-          responseEvidence: copilotReplyEvidence(state),
+          responseEvidence: copilotReplyEvidence(state, persistedUsage),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
           ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {
             ...nativeCompaction, ...(failedCompactionCount ? { failedCount: failedCompactionCount } : {}),
@@ -3260,8 +3404,7 @@ export function createCopilotRunner({
            ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: {
             ...telemetry.snapshot(),
-            // Acceptance by the SDK describes the session configuration, not the response.
-            ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
+            ...(configuredEffort ? { configuredEffort } : {}),
           },
         };
       } catch (error) {
@@ -3383,6 +3526,8 @@ export function createCopilotRunner({
             sessionKey,
             model: safeModel,
             reasoningEffort,
+            configuredModel,
+            configuredEffort,
             turnRef,
             effortFallback: usedEffortFallback,
           } : null,
