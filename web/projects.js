@@ -315,6 +315,11 @@
     ledger.render();
   }
 
+  function slugify(value) {
+    return value.normalize('NFKD').replace(/\p{M}/gu, '')
+      .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, 64).replace(/-$/, '');
+  }
+
   function openEditor(current, project) {
     const panel = show(current, project ? `${label('settings')} · ${project.name}` : label('create'), project ? 'settings' : 'create');
     const form = node('form', '', 'project-editor');
@@ -368,11 +373,17 @@
     content.append(basics, routing, guidance);
 
     if (!project) {
+      let suggestName = true;
       let suggestSlug = true;
       fields.slug.addEventListener('input', () => { suggestSlug = false; });
       fields.name.addEventListener('input', () => {
-        if (suggestSlug) fields.slug.value = fields.name.value.normalize('NFKD').replace(/\p{M}/gu, '')
-          .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, 64).replace(/-$/, '');
+        suggestName = false;
+        if (suggestSlug) fields.slug.value = slugify(fields.name.value);
+      });
+      fields.primaryRepo.addEventListener('input', () => {
+        const repoName = window.HubGitRepoInput.extractRepoName(fields.primaryRepo.value);
+        if (suggestName) fields.name.value = repoName;
+        if (suggestSlug) fields.slug.value = slugify(fields.name.value || repoName);
       });
     }
     const archive = node('input');
